@@ -9,7 +9,12 @@ from pathlib import Path
 from miles.ray.checkpointer import CheckpointerContext
 from miles.utils.args.component_orchestrator import LoadRequest
 from miles.utils.args.schema import A, Arg, BaseConfig
-from miles.utils.checkpoint_service.adapter import is_adapter_checkpoint, resolve_rl_adapter, validate_adapter_critic
+from miles.utils.checkpoint_service.adapter import (
+    is_adapter_checkpoint,
+    local_base_paths,
+    resolve_rl_adapter,
+    validate_adapter_critic,
+)
 from miles.utils.checkpoint_service.committer import CheckpointCommitter
 from miles.utils.checkpoint_service.manifest import (
     CommittedAttempt,
@@ -83,21 +88,14 @@ def create_checkpointer(args: Namespace, context: CheckpointerContext) -> Checkp
 def prepare_args(args: Namespace) -> None:
     """Refuse options that save outside a step's attempt directory or that this service does not run, then resolve
     remote checkpoints and adapter roots before the trainer reads its arguments."""
-    local_base = None
-    if args.load is not None and not is_remote_uri(args.load) and is_lora_enabled(args):
-        local_base = Path(args.load).resolve()
+    bases = {path for _, path in local_base_paths(args)} if is_lora_enabled(args) else set()
     for flag, path in (("--save", args.save), ("--critic-save", args.critic_save)):
         if is_remote_uri(path):
             raise ValueError(
                 f"{flag} {path} is remote, but checkpoints are written to a local directory. Set {flag} to a local "
                 "directory and --save-upload-uri to the remote prefix the committed steps are uploaded to."
             )
-        if (
-            local_base is not None
-            and path is not None
-            and Path(path).resolve() == local_base
-            and committed_steps(local_base)
-        ):
+        if path is not None and Path(path).resolve() in bases and committed_steps(path):
             raise ValueError(f"Use a separate {flag} directory for LoRA. Retention could prune the frozen base.")
     if args.megatron_config is not None:
         raise ValueError(

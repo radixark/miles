@@ -115,7 +115,8 @@ checkpoint index against the file list. An unreadable index in an older step blo
 step's upload. The local adapter link stays in place. The uploader stores its target as a plain
 `iter_N/adapter/` directory, including the training state, distributed adapter weights,
 optimizer state when saved, and the PEFT export when available. The frozen base stays
-separate. Keep both local save roots distinct from the frozen base's service root.
+separate. Keep both local save roots distinct from the frozen base's service root,
+including a base supplied by `--ref-load` or `--hf-checkpoint`.
 For a remote frozen base, give `--save-upload-uri` a different prefix from
 `--load` so adapter retention cannot prune the base. You can upload back to the adapter's
 own prefix. Keep `--load` local when downloading an adapter. Adapter downloads use

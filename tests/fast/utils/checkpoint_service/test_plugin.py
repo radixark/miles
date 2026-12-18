@@ -125,6 +125,7 @@ def _validation_args(**overrides) -> SimpleNamespace:
             "custom_megatron_post_save_hook_path": None,
             "lora_rank": 0,
             "hf_checkpoint": None,
+            "ref_load": None,
             "lora_adapter_path": None,
             "resolved_adapter_step": None,
             "save": "/ckpt/run",
@@ -538,13 +539,14 @@ def test_ppo_checks_the_default_critic_save_before_loading_the_base(tmp_path):
 
 
 @pytest.mark.parametrize("flag", ["save", "critic_save"])
-def test_adapter_retention_cannot_prune_a_local_base_service_root(tmp_path, flag):
+@pytest.mark.parametrize("source", ["load", "ref_load", "hf_checkpoint"])
+def test_adapter_retention_cannot_prune_a_local_base_service_root(tmp_path, flag, source):
     base, run = tmp_path / "base", tmp_path / "run"
     commit_local_step(base, 1)
     _commit_adapter(run, 3)
     alias = tmp_path / "alias"
     alias.symlink_to(base)
-    args = _validation_args(load=str(base), lora_adapter_path=str(run), **{flag: str(alias)})
+    args = _validation_args(lora_adapter_path=str(run), **{source: str(base), flag: str(alias)})
     with pytest.raises(ValueError, match="frozen base"):
         prepare_args(args)
 
@@ -584,7 +586,7 @@ def test_downloading_an_adapter_preserves_a_cached_base_at_the_same_step(tmp_pat
     assert read_training_state(Path(args.lora_adapter_path))["iteration"] == 0
 
 
-@pytest.mark.parametrize("flag", ["load", "hf_checkpoint"])
+@pytest.mark.parametrize("flag", ["load", "ref_load", "hf_checkpoint"])
 def test_adapter_download_refuses_a_cache_aliasing_the_base(tmp_path, monkeypatch, flag):
     base = tmp_path / "base"
     commit_local_step(base, 0)

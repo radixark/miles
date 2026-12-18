@@ -1,5 +1,6 @@
 """Single-LoRA RL checkpoints use a committed adapter link locally and a plain directory remotely."""
 
+from argparse import Namespace
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -7,6 +8,13 @@ from miles.backends.training_utils.checkpoint.adapter.adapter_dir import TRAININ
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import ADAPTER_STATE_DIRNAME, adapter_shard_sizes
 from miles.backends.training_utils.checkpoint.adapter.commit import resolve_adapter_dir
 from miles.backends.training_utils.checkpoint.adapter.parametrization import PARAMETRIZATION_FILENAME
+
+
+def local_base_paths(args: Namespace) -> Iterator[tuple[str, Path]]:
+    """Megatron can initialize from the reference or HF weights when --load has no checkpoint."""
+    for flag, path in (("--load", args.load), ("--ref-load", args.ref_load), ("--hf-checkpoint", args.hf_checkpoint)):
+        if path and "://" not in path:
+            yield flag, Path(path).resolve()
 
 
 def adapter_path(root: Path, step: int) -> Path:

@@ -11,7 +11,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from miles.utils.checkpoint_service.adapter import is_adapter_checkpoint, resolve_rl_adapter, validate_adapter_critic
+from miles.utils.checkpoint_service.adapter import (
+    is_adapter_checkpoint,
+    local_base_paths,
+    resolve_rl_adapter,
+    validate_adapter_critic,
+)
 from miles.utils.checkpoint_service.manifest import step_name
 from miles.utils.checkpoint_service.upload.object_store import (
     ObjectStore,
@@ -71,13 +76,10 @@ def resolve_remote_load(args, *, adapter_uri: str | None = None) -> None:
         # A previously downloaded base can have the same step number as the adapter.
         download_dir = download_dir / "adapters"
         cache = download_dir.resolve()
-        for flag, base in (("--load", args.load), ("--hf-checkpoint", args.hf_checkpoint)):
-            if base is None:
-                continue
-            local = Path(base).resolve()
+        for flag, local in local_base_paths(args):
             if cache.is_relative_to(local) or local.is_relative_to(cache):
                 raise ValueError(
-                    f"Adapter download directory {cache} overlaps {flag} {base}. Use a separate --load-download-dir."
+                    f"Adapter download directory {cache} overlaps {flag} {local}. Use a separate --load-download-dir."
                 )
     for flag, save_root in (("--save", args.save), ("--critic-save", args.critic_save)):
         if save_root is not None and download_dir.resolve().is_relative_to(Path(save_root).resolve()):
