@@ -6,6 +6,7 @@ import logging
 from argparse import Namespace
 from pathlib import Path
 
+from miles.backends.training_utils.checkpoint.tracker import CHECKPOINT_TRACKER_FILENAME
 from miles.ray.checkpointer import CheckpointerContext
 from miles.utils.args.component_orchestrator import LoadRequest
 from miles.utils.args.schema import A, Arg, BaseConfig
@@ -86,6 +87,26 @@ def create_checkpointer(args: Namespace, context: CheckpointerContext) -> Checkp
     )
 
 
+def _is_adapter_output_load(args: Namespace) -> bool:
+    """Megatron launchers also pass --save as --load, falling back to --ref-load for the frozen weights."""
+    if args.train_backend != "megatron" or not args.lora_adapter_path or not args.ref_load:
+        return False
+    if (
+        not args.load
+        or not args.save
+        or is_remote_uri(args.load)
+        or Path(args.load).resolve() != Path(args.save).resolve()
+    ):
+        return False
+    committed = resolve_committed_attempt(args.load, step=None)
+    if committed is None:
+        return False
+    root = compute_attempt_dir(args.load, step=committed.step, attempt=committed.attempt)
+    return not (root / CHECKPOINT_TRACKER_FILENAME).exists() and is_adapter_checkpoint(
+        root, committed.step, committed.files.get("save", [])
+    )
+
+
 def _cleanup_can_remove_base(root: Path, bases: set[Path]) -> bool:
     if root in bases and committed_steps(root):
         return True
@@ -101,6 +122,8 @@ def _cleanup_can_remove_base(root: Path, bases: set[Path]) -> bool:
 def prepare_args(args: Namespace) -> None:
     """Refuse options that save outside a step's attempt directory or that this service does not run, then resolve
     remote checkpoints and adapter roots before the trainer reads its arguments."""
+    if _is_adapter_output_load(args):
+        args.load = None  # leave Megatron to select --ref-load, including its own --ref-ckpt-step
     bases = {path for _, path in local_base_paths(args)} if is_lora_enabled(args) else set()
     for flag, path in (("--save", args.save), ("--critic-save", args.critic_save)):
         if is_remote_uri(path):

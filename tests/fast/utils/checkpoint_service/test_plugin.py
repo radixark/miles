@@ -21,6 +21,7 @@ from miles.backends.training_utils.checkpoint.adapter.commit import commit_adapt
 from miles.ray.placement_group import _resumed_checkpoint_root
 from miles.utils.args.checkpointer_args import prepare_checkpointer_args
 from miles.utils.args.component_orchestrator import LoadRequest
+from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.checkpoint_service.manifest import commit_step, compute_attempt_dir, list_attempt_files
 from miles.utils.checkpoint_service.plugin import prepare_args, resolve_load
 from miles.utils.checkpoint_service.upload import download as checkpoint_download
@@ -488,9 +489,7 @@ def test_unsupported_remote_adapter_loads_fail_before_download(overrides, messag
         prepare_args(_validation_args(lora_adapter_path="s3://bucket/run", **overrides))
 
 
-def test_ppo_checks_the_default_critic_save_before_loading_the_base(tmp_path):
-    base = tmp_path / "run_critic"
-    commit_local_step(base, 1, {"iter_0000001/model.distcp": b"base", "latest_checkpointed_iteration.txt": b"1"})
+def _megatron_lora_flags(tmp_path):
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
@@ -505,11 +504,9 @@ def test_ppo_checks_the_default_critic_save_before_loading_the_base(tmp_path):
             }
         )
     )
-    flags = [
+    return [
         "--custom-checkpointer-path",
         "miles.utils.checkpoint_service.plugin.create_checkpointer",
-        "--advantage-estimator",
-        "ppo",
         "--kl-coef",
         "0",
         "--hf-checkpoint",
@@ -531,9 +528,46 @@ def test_ppo_checks_the_default_critic_save_before_loading_the_base(tmp_path):
         str(tmp_path / "run") + "/",
         "--save-interval",
         "1",
-        "--load",
-        str(base),
     ]
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_megatron_launcher_resumes_an_adapter_with_the_output_as_load(tmp_path, direct):
+    run, base = tmp_path / "run", tmp_path / "base"
+    adapter, _ = _commit_adapter(run, 3)
+    (base / "iter_0000009").mkdir(parents=True)
+    (base / "latest_checkpointed_iteration.txt").write_text("9")
+    flags = [*_megatron_lora_flags(tmp_path), "--load", str(run), "--ref-load", str(base)]
+    cfg = parse_megatron_test_config(*flags, "--lora-adapter-path", str(adapter if direct else run))
+    actor = compute_trainer_ckpt_load_config(cfg, cfg.raw_megatron.trainers[0])
+    assert actor.load == str(base) and actor.finetune and not actor.adapter_no_load_optim
+    assert cfg.lora_adapter_path == str(adapter)
+    assert _resumed_checkpoint_root(cfg, 3) == str(adapter.parent.parent)
+
+
+@pytest.mark.parametrize("adapter_selected", [False, True])
+def test_megatron_output_load_requires_an_explicit_adapter_and_an_adapter_only_run(tmp_path, adapter_selected):
+    run = tmp_path / "run"
+    if adapter_selected:
+        commit_local_step(run, 1, {"iter_0000001/model.distcp": b"base", "latest_checkpointed_iteration.txt": b"1"})
+    else:
+        _commit_adapter(run, 3)
+    args = _validation_args(
+        train_backend="megatron",
+        save=str(run),
+        load=str(run),
+        ref_load=str(tmp_path / "reference"),
+        lora_rank=2,
+        lora_adapter_path="/other/adapter" if adapter_selected else None,
+    )
+    with pytest.raises(ValueError, match="--save.*frozen base"):
+        prepare_args(args)
+
+
+def test_ppo_checks_the_default_critic_save_before_loading_the_base(tmp_path):
+    base = tmp_path / "run_critic"
+    commit_local_step(base, 1, {"iter_0000001/model.distcp": b"base", "latest_checkpointed_iteration.txt": b"1"})
+    flags = [*_megatron_lora_flags(tmp_path), "--advantage-estimator", "ppo", "--load", str(base)]
     with pytest.raises(ValueError, match="--critic-save.*frozen base"):
         parse_megatron_test_config(*flags)
     other = str(tmp_path / "other")

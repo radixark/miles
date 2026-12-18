@@ -97,6 +97,9 @@ For example, add these flags to the original training command with the service e
 For a local resume, use `--lora-adapter-path /ckpt/run` without the download flags. A service
 root selects the newest committed step or, on Megatron, the one named by `--ckpt-step`.
 The selector applies to the adapter only. A direct adapter path keeps its usual behavior.
+Some Megatron launchers also pass the output directory as `--load`. When its latest
+commit is an adapter without a model tracker, pass `--lora-adapter-path` explicitly
+and keep the frozen weights in a separate `--ref-load` directory.
 PPO requires a step that saved both the adapter and its critic. For a local Megatron
 resume, point `--critic-load` at that run's `--critic-save` root.
 A remote adapter restores its own critic automatically. The frozen base can come from a
