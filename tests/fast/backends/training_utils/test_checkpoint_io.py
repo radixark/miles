@@ -3,6 +3,7 @@
 import multiprocessing
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -85,7 +86,13 @@ def _check_local_prepare_failure(rank, root):
         with pytest.raises((RuntimeError, OSError), match="Not a directory"):
             write_checkpoint_dir(parent / "snapshot", write_shards)
         assert not entered
+        with patch.object(Path, "touch", side_effect=OSError("marker failed")):
+            with pytest.raises(io.CheckpointWriteError, match="marker failed"):
+                write_checkpoint_dir(root / "marked", write_shards, completion_marker=".complete")
         dist.barrier()
+        assert not (root / "marked").exists()
+        write_checkpoint_dir(root / "retry", write_shards, completion_marker=".complete")
+        assert (root / "retry/.complete").is_file()
     finally:
         dist.destroy_process_group()
 

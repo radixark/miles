@@ -213,6 +213,11 @@ def is_complete_hf_export(path: str | Path) -> bool:
     return (Path(path) / HF_EXPORT_COMPLETE_MARKER).exists()
 
 
+def native_hf_protected_paths(args, source: str | Path) -> tuple[str | Path | None, ...]:
+    # Creating a local directory named after a Hub ID would shadow the repo on restart.
+    return (source, args.ref_load, *args.sglang.engine_model_paths, args.backend.load, args.backend.save)
+
+
 def validate_hf_export_dirs(save_hf: str | None, eval_hf_dir: str, rollout_id: int) -> Path:
     """Eval retires its snapshots, so its staging tree must not own periodic exports."""
     if not eval_hf_dir.strip():

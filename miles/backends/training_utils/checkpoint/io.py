@@ -42,13 +42,7 @@ def write_checkpoint_dir(
     prepare_error = [None]
     if is_rank0:
         try:
-            target = resolve_checkpoint_destination(path)
-            for source in protected_paths:
-                if source is None:
-                    continue
-                protected = Path(source).expanduser().resolve()
-                if protected.is_relative_to(target) or target.is_relative_to(protected):
-                    raise ValueError(f"Checkpoint destination {target} overlaps protected checkpoint {protected}")
+            target = resolve_checkpoint_destination(path, protected_paths=protected_paths)
             if checkpoint_dir.exists():
                 if not overwrite:
                     raise FileExistsError(f"checkpoint {checkpoint_dir} already exists")
@@ -73,21 +67,19 @@ def write_checkpoint_dir(
     # An adapter gathers tensors too. Do not enter its collectives while a peer reports a model write failure.
     if error is None and write_adapter is not None:
         error = _run_checkpoint_phase(lambda: write_adapter(checkpoint_dir))
-    try:
-        if error is not None:
-            raise error
-        if is_rank0:
-            if completion_marker is not None:
-                (checkpoint_dir / completion_marker).touch()
-    except Exception as exc:
-        if is_rank0:
-            try:
-                shutil.rmtree(checkpoint_dir)
-            except OSError:
-                logger.exception(f"Failed to clean up checkpoint {checkpoint_dir}")
-        if completion_marker is not None and isinstance(exc, _WRITE_ERRORS):
-            raise CheckpointWriteError(str(exc)) from exc
-        raise
+    if error is None and completion_marker is not None:
+        # No rank can report success until rank zero has published the marker.
+        error = _run_checkpoint_phase(lambda: (checkpoint_dir / completion_marker).touch() if is_rank0 else None)
+    if error is None:
+        return
+    if is_rank0:
+        try:
+            shutil.rmtree(checkpoint_dir)
+        except OSError:
+            logger.exception(f"Failed to clean up checkpoint {checkpoint_dir}")
+    if completion_marker is not None and isinstance(error, _WRITE_ERRORS):
+        raise CheckpointWriteError(str(error)) from error
+    raise error
 
 
 def _run_checkpoint_phase(action: Callable[[], None]) -> Exception | None:

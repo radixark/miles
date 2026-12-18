@@ -740,3 +740,38 @@ def test_named_native_trainer_pins_its_own_source(actor, tmp_path, monkeypatch, 
     expected = (actor.args.hf_checkpoint, None) if override == "local" else ("example/b", "b" * 40)
     assert (trainer.hf_checkpoint, trainer.hf_checkpoint_revision) == expected
     assert trainer.ref_load == str(reference)
+
+
+@pytest.mark.parametrize("backend", ["fsdp", "torchtitan"])
+@pytest.mark.parametrize("staging", [False, True])
+def test_native_destination_overlap_is_rejected_before_training(actor, tmp_path, monkeypatch, backend, staging):
+    if backend == "torchtitan":
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+    extra = ["--save", str(tmp_path / "native")]
+    target = str(tmp_path / "native/hf/step_{rollout_id}")
+    if staging:
+        target = actor.args.save_hf
+        prompts = tmp_path / "eval.jsonl"
+        prompts.write_text("{}\n")
+        extra.extend(
+            [
+                "--eval-num-gpus",
+                "1",
+                "--eval-interval",
+                "1",
+                "--eval-hf-dir",
+                str(tmp_path / "native/eval"),
+                "--eval-prompt-data",
+                "dummy",
+                str(prompts),
+            ]
+        )
+    with pytest.raises(ValueError, match="overlaps protected checkpoint"):
+        _parse_export_args(monkeypatch, backend, actor.args.hf_checkpoint, target, *extra)
+
+
+def test_relative_export_cannot_shadow_a_hub_id_on_restart(policy_cache, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="overlaps protected checkpoint"):
+        _parse_export_args(monkeypatch, "fsdp", "example/a", "example/a/step_{rollout_id}")
+    assert not Path("example/a").exists()

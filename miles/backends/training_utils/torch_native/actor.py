@@ -53,7 +53,7 @@ from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.file_utils import atomic_write_text, fsync_path, mkdir_durable
-from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
+from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER, native_hf_protected_paths
 from miles.utils.lora.utils import build_lora_config, exports_hf_snapshots, lora_rollout_enabled
 from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.object_store import StoreObjectRef
@@ -200,14 +200,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             path,
             partial(self._snapshot_publisher.write_model, weights=None, hf_checkpoint=str(self._hf_export_source)),
             completion_marker=HF_EXPORT_COMPLETE_MARKER,
-            protected_paths=(
-                self._hf_export_source,
-                self.args.ref_load,
-                *self.args.sglang.engine_model_paths,
-                self.args.backend.load,
-                self.args.backend.save,
-                protected_eval_dir,
-            ),
+            protected_paths=(*native_hf_protected_paths(self.args, self._hf_export_source), protected_eval_dir),
         )
 
     def _restore_published_weight_version(self, start_rollout_id: int) -> None:

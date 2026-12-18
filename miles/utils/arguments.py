@@ -51,6 +51,7 @@ from miles.utils.args.custom_function import (
 )
 from miles.utils.args.runtime import AllConfig
 from miles.utils.args.schema import reset_arg
+from miles.utils.args.trainer_utils import compute_trainer_config
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.config_snapshot.generated_value_registry import generated_value_registry
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
@@ -60,7 +61,13 @@ from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_config
 from miles.utils.file_arg_utils import resolve_file_arg
 from miles.utils.file_utils import resolve_checkpoint_destination
 from miles.utils.function_registry import load_function
-from miles.utils.hf_utils.config import is_dsa, load_hf_config, resolve_hf_checkpoint, validate_hf_export_dirs
+from miles.utils.hf_utils.config import (
+    is_dsa,
+    load_hf_config,
+    native_hf_protected_paths,
+    resolve_hf_checkpoint,
+    validate_hf_export_dirs,
+)
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
@@ -519,7 +526,23 @@ def parse_args_and_get_parser(
     values.update(RouterConfig.from_args(args))
     config = AllConfig.model_validate(values)
     _check_non_gpu_whole_host_args(config)
+    _check_native_hf_destinations(config)
     return config, parser
+
+
+def _check_native_hf_destinations(config: AllConfig) -> None:
+    if config.train_backend == "megatron" or (config.save_hf is None and config.eval_hf_dir is None):
+        return
+    # Check effective per-trainer paths now. The worker rechecks the actual step and local cache before writing.
+    for trainer in config.raw_megatron.trainers:
+        if trainer.role != ACTOR_ROLE:
+            continue
+        args = compute_trainer_config(config, trainer)
+        protected = native_hf_protected_paths(args, args.hf_checkpoint)
+        if args.save_hf is not None:
+            resolve_checkpoint_destination(args.save_hf.format(rollout_id=0), protected_paths=protected)
+        if config.eval_uses_snapshots and config.eval_hf_dir is not None:
+            resolve_checkpoint_destination(Path(config.eval_hf_dir) / "step_0", protected_paths=protected)
 
 
 def _check_non_gpu_whole_host_args(args: AllConfig) -> None:
