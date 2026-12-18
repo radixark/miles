@@ -20,12 +20,15 @@ class TextRouter:
     def _select_experts(self, scores, expert_bias_E=None):
         return scores.topk(self.top_k, dim=-1).indices
 
-    def route(self, scores, *, normalize):
+    def route(self, logits, *, normalize):
+        scores = logits.softmax(dim=-1, dtype=torch.float32)
         indices = self._select_experts(scores)
-        weights = scores.gather(-1, indices)
         if normalize:
-            weights = weights / weights.sum(-1, keepdim=True)
-        return weights, indices
+            # Replayed experts may all have underflowed in the full softmax.
+            weights = logits.gather(-1, indices).softmax(dim=-1, dtype=torch.float32)
+        else:
+            weights = scores.gather(-1, indices)
+        return scores, weights, indices
 
 
 class GroupedExperts:
@@ -103,10 +106,11 @@ class TextDecoder(BaseModel):
             raise ValueError("The Transformers text decoder supports data parallelism only")
 
     def _apply_fsdp(self, *, parallelism_context, training, parallelism):
-        # Plain HF parameters have no SPMD annotations. Use only the data-shard axis.
+        # A replicated data-parallel group must also reduce gradients across replicas.
+        mesh = ["dp_replicate", "dp_shard"] if parallelism_context.dp_replicate_enabled else "dp_shard"
         apply_fsdp_to_decoder(
             self,
-            parallelism_context.get_mesh("dp_shard"),
+            parallelism_context.get_mesh(mesh),
             param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
             reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
             pp_enabled=False,

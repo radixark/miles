@@ -197,6 +197,8 @@ jobs:
     name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }}${{ matrix.true_on_policy && ' true on-policy' || '' }}${{ matrix.fp8 && ' fp8' || '' }}${{ matrix.ep && ' ep' || '' }}${{ matrix.opd && ' opd' || '' }})
     strategy:
       fail-fast: false
+      # Leave later rows in Actions until there is room in the shared eight-host TPU pool.
+      max-parallel: 4
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-latest
