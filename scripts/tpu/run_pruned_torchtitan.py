@@ -9,6 +9,7 @@ Args:
     --recipe: Use two_step for PR validation or smoke for the three-rollout nightly check.
     --model-dir: Local directory shared by all three commands for model weights.
     --data-dir: Local directory for the math datasets.
+    --kv-cache-dtype: GLM-5.3-Flash requires fp8_e4m3. Other policies default to bfloat16.
 
 Example:
     python -m scripts.tpu.run_pruned_torchtitan prepare --model-name Qwen3.5-35B-A3B
@@ -58,6 +59,7 @@ Policy = Literal[
 class PrunedArgs(ScriptArgs):
     model_name: Policy = "Qwen3.5-35B-A3B"
     recipe: Literal["two_step", "smoke"] = "two_step"
+    kv_cache_dtype: str | None = None
 
     # A preconverted checkpoint placed under model_dir on both hosts.
     prepared_checkpoint: str | None = None
@@ -79,6 +81,12 @@ class PrunedArgs(ScriptArgs):
             r"[a-zA-Z0-9][a-zA-Z0-9._-]*", self.prepared_checkpoint
         ):
             raise ValueError("--prepared-checkpoint must be a directory name under --model-dir")
+        if self.model_name == "GLM-5.3-Flash":
+            if self.kv_cache_dtype not in (None, "fp8_e4m3"):
+                raise ValueError("GLM-5.3-Flash sparse MLA requires --kv-cache-dtype fp8_e4m3")
+            self.kv_cache_dtype = "fp8_e4m3"
+        elif self.kv_cache_dtype is None:
+            self.kv_cache_dtype = ScriptArgs.kv_cache_dtype
 
     @property
     def slice_hosts(self) -> tuple[str, ...]:
@@ -140,7 +148,7 @@ class PrunedArgs(ScriptArgs):
                 )
             else:
                 engine = (
-                    "--attention-backend pallas_tpu_mla_sparse --kv-cache-dtype fp8_e4m3 --page-size 128 --language-model-only "
+                    "--attention-backend pallas_tpu_mla_sparse --page-size 128 --language-model-only "
                     "--max-mamba-cache-size 64 --mamba-radix-cache-strategy extra_buffer --disable-shared-experts-fusion "
                     f"--enable-attn-tp-input-scattered --ep-size {ep} "
                 )

@@ -43,6 +43,9 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, recipe, 
     assert any("prepare_deepseek_bf16" in cmd for cmd in commands) == name.startswith(("DeepSeek-", "Kimi-", "GLM-"))
     assert ("--sglang-ep-size 4 " in train) == (name != "gemma-4-31B-it")
     assert ("--ep-size 4 " in commands[-1]) == (name != "gemma-4-31B-it")
+    assert commands[-1].split().count("--kv-cache-dtype") == 1
+    dtype = "fp8_e4m3" if name == "GLM-5.3-Flash" else "bfloat16"
+    assert f"--kv-cache-dtype {dtype} " in commands[-1]
     if name == "Kimi-K3":
         assert any("--kimi-experts 128" in cmd for cmd in commands)
         assert path.endswith("-128e")
@@ -149,6 +152,11 @@ def test_all_pruned_checkpoints_have_a_launcher():
     assert set(get_args(Policy)) == CHECKPOINTS.keys()
 
 
+def test_glm_rejects_an_incompatible_kv_cache():
+    with pytest.raises(ValueError, match="--kv-cache-dtype fp8_e4m3"):
+        PrunedArgs(model_name="GLM-5.3-Flash", kv_cache_dtype="bfloat16")
+
+
 @pytest.fixture
 def pruned_builder():
     # CPU runners without the optional TorchTitan package still exercise downloads, conversion and launch arguments.
@@ -158,6 +166,17 @@ def pruned_builder():
     from miles.backends.torchtitan_utils.models.pruned import build_model_config
 
     return build_model_config, ParallelismConfig()
+
+
+@pytest.fixture
+def packed_v4_builder(pruned_builder, monkeypatch):
+    from miles import platforms
+    from miles.backends.torchtitan_utils.models.pruned.deepseek_v4 import PackedV4Attention
+
+    monkeypatch.setattr(
+        platforms.current_platform, "titan_passthrough_attention_types", lambda: (PackedV4Attention.Config,)
+    )
+    return pruned_builder
 
 
 @pytest.mark.parametrize(
@@ -288,8 +307,8 @@ def test_indexed_attention_never_selects_another_document_or_an_unfinished_pool(
         assert mask[row].nonzero().flatten().tolist() == visible
 
 
-def test_contiguous_v4_keeps_all_three_hash_routers(pruned_builder):
-    build, parallelism = pruned_builder
+def test_contiguous_v4_keeps_all_three_hash_routers(packed_v4_builder):
+    build, parallelism = packed_v4_builder
     text = SimpleNamespace(
         num_hidden_layers=6,
         hc_mult=4,
@@ -306,8 +325,10 @@ def test_contiguous_v4_keeps_all_three_hash_routers(pruned_builder):
         build("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
 
 
-def test_v4_router_compressor_and_sink_gradients(pruned_builder):
-    build, parallelism = pruned_builder
+def test_v4_router_compressor_and_sink_gradients(packed_v4_builder, monkeypatch):
+    from miles import platforms
+
+    build, parallelism = packed_v4_builder
     text = SimpleNamespace(
         num_hidden_layers=4,
         hc_mult=4,
@@ -321,6 +342,10 @@ def test_v4_router_compressor_and_sink_gradients(pruned_builder):
         ],
     )
     hf = SimpleNamespace(model_type="deepseek_v4", miles_source_layer_ids=[0, 2, 3, 4], get_text_config=lambda: text)
+    with monkeypatch.context() as unsupported:
+        unsupported.setattr(platforms, "current_platform", platforms.Platform())
+        with pytest.raises(ValueError, match="Packed DeepSeek V4 Flash attention is unsupported"):
+            build("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
     config = build("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
     assert config.compress_ratios == (1, 4, 128, 4)
     for layer in config.layers:
