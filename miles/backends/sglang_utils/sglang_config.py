@@ -3,6 +3,7 @@
 import argparse
 import logging
 from argparse import Namespace
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,6 +15,7 @@ from miles.backends.sglang_utils.arguments import (
     _SKIPPED_SERVER_ARGS,
     _add_prefixed_server_args,
     collect_eval_sglang_overrides,
+    sglang_attention_dp_enabled,
 )
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_scaling_config import ServerGroupScalingConfig, SglangScalingConfig
@@ -317,6 +319,15 @@ class SglangConfig(FrozenStrictBaseModel):
     def get_value(self, name: str, group: ServerGroupConfig) -> Any:
         return group.overrides.get(name, self.base_args[name])
 
+    def _all_group_args(self) -> list[dict[str, Any]]:
+        groups = [
+            self.base_args | group.overrides
+            for model in self.models
+            for group in model.server_groups
+            if group.worker_type != WorkerType.PLACEHOLDER
+        ]
+        return groups or [self.base_args]
+
     def _actor_group_args(self) -> list[dict[str, Any]]:
         groups = [
             self.base_args | group.overrides
@@ -329,13 +340,7 @@ class SglangConfig(FrozenStrictBaseModel):
 
     def values(self, name: str) -> list[Any]:
         """Effective values of ``name`` across all non-placeholder server groups (or base_args if none)."""
-        groups = [
-            self.base_args | group.overrides
-            for model in self.models
-            for group in model.server_groups
-            if group.worker_type != WorkerType.PLACEHOLDER
-        ]
-        dicts = groups or [self.base_args]
+        dicts = self._all_group_args()
         if any(name not in g for g in dicts):
             raise AttributeError(f"No common field {name!r}")
         return [g[name] for g in dicts]
@@ -348,13 +353,7 @@ class SglangConfig(FrozenStrictBaseModel):
         return [g[name] for g in dicts]
 
     def common_value(self, name: str) -> Any:
-        values = [
-            self.base_args | group.overrides
-            for model in self.models
-            for group in model.server_groups
-            if group.worker_type != WorkerType.PLACEHOLDER
-        ]
-        return _list_of_dicts_get(values or [self.base_args], name)
+        return _list_of_dicts_get(self._all_group_args(), name)
 
     def actor_value(self, name: str) -> Any:
         """The actor engines' value of ``name``; raises when their groups disagree.
@@ -363,14 +362,45 @@ class SglangConfig(FrozenStrictBaseModel):
         its samples. A frozen reference, reward or eval model may set ``name`` differently. With no actor engine
         (``--debug-train-only``) the base args stand in.
         """
-        values = [
-            self.base_args | group.overrides
-            for model in self.models
-            if model.update_weights
-            for group in model.server_groups
-            if group.worker_type != WorkerType.PLACEHOLDER
-        ]
-        return _list_of_dicts_get(values or [self.base_args], name)
+        return _list_of_dicts_get(self._actor_group_args(), name)
+
+    def actor_speculative_algorithm(self) -> str | None:
+        """Effective speculative decoding algorithm for actor engines, or None when none enables it."""
+        return next((v for v in self.actor_values("speculative_algorithm") if v is not None), None)
+
+    def actor_has_attention_dp(self, *, is_enabled: Callable[..., bool] = sglang_attention_dp_enabled) -> bool:
+        """Whether any updatable actor server group enables attention DP."""
+        return any(is_enabled(attn_dp_size=v) for v in self.actor_values("attn_dp_size"))
+
+    def fp8_moe_scale_formats(self) -> set[str | None]:
+        """Distinct FP8 MoE scale formats (``"ue8m0"`` or ``None`` for FP32) required by actor server groups."""
+        runner_backends = self.actor_values("moe_runner_backend")
+        a2a_backends = (
+            self.actor_values("moe_a2a_backend")
+            if any(runner == "auto" for runner in runner_backends)
+            else [None] * len(runner_backends)
+        )
+        return {
+            (
+                "ue8m0"
+                if (
+                    runner_backend == "deep_gemm"
+                    or (runner_backend == "auto" and a2a_backend in ("deepep", "mooncake"))
+                )
+                else None
+            )
+            for runner_backend, a2a_backend in zip(runner_backends, a2a_backends, strict=True)
+        }
+
+    def resolve_fp8_moe_scale_format(self) -> str | None:
+        """Resolve the single FP8 MoE scale format across actor server groups; fail loud if groups disagree."""
+        moe_scale_formats = self.fp8_moe_scale_formats()
+        assert len(moe_scale_formats) == 1, (
+            "Heterogeneous FP8 MoE scale formats across rollout server groups are not supported: "
+            f"resolved {sorted('fp32' if fmt is None else fmt for fmt in moe_scale_formats)}. "
+            "Align moe_runner_backend / moe_a2a_backend across prefill and decode groups or use BF16."
+        )
+        return next(iter(moe_scale_formats))
 
     @classmethod
     def add_arguments(cls, parser: argparse.ArgumentParser) -> None:
@@ -420,6 +450,11 @@ class SglangConfig(FrozenStrictBaseModel):
     @property
     def has_pd_disaggregation(self) -> bool:
         return any(m.has_pd_disaggregation for m in self.models)
+
+    def has_updatable_pd_disaggregation(self, *, include_eval: bool = False) -> bool:
+        return any(
+            m.has_pd_disaggregation for m in self.models if m.update_weights or (include_eval and m.name == "eval")
+        )
 
 
 def _validate_pp_layer_partition(partition: str, models: list[ModelConfig]) -> None:

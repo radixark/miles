@@ -110,7 +110,9 @@ def compute_engine_layout_key(server_args: ServerArgs, gpu_count: int) -> tuple[
         "ep_size": server_args.ep_size,
         "pp_size": server_args.pp_size,
         "attn_dp_size": server_args.attn_dp_size,
+        "attn_cp_size": server_args.attn_cp_size,
         "dp_size": server_args.dp_size,
+        "moe_dp_size": server_args.moe_dp_size,
         "speculative_algorithm": server_args.speculative_algorithm,
         "speculative_draft_model_path": server_args.speculative_draft_model_path,
         "enable_multi_layer_eagle": server_args.enable_multi_layer_eagle,
@@ -118,14 +120,33 @@ def compute_engine_layout_key(server_args: ServerArgs, gpu_count: int) -> tuple[
     return tuple(sorted(fields.items()))
 
 
-def query_engine_server_args(
+def query_engine_server_info(
     cell_updaters_of_cell_id: dict[str, _RolloutCellUpdater],
     engine_cell_ids: Sequence[str],
-) -> dict[int, ServerArgs | None]:
-    """Query /server_info once per rollout engine; errored engines map to None."""
-    return {
-        rollout_engine_ind: _query_server_args(cell_updaters_of_cell_id[cell_id])
+) -> dict[int, dict | None]:
+    """Query /server_info concurrently for every rollout engine; errored engines map to None."""
+    futures = [
+        (rollout_engine_ind, cell_updaters_of_cell_id[cell_id].submit_client_call("get_server_info"))
         for rollout_engine_ind, cell_id in enumerate(engine_cell_ids)
+    ]
+    results: dict[int, dict | None] = {}
+    first_error: BaseException | None = None
+    for rollout_engine_ind, future in futures:
+        try:
+            results[rollout_engine_ind] = future.result()
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise first_error
+    return results
+
+
+def parse_engine_server_args(raw_server_info_by_ind: Mapping[int, dict | None]) -> dict[int, ServerArgs | None]:
+    """Convert raw /server_info payloads into ServerArgs instances; errored engines stay None."""
+    return {
+        rollout_engine_ind: None if data is None else create_server_args_from_dict(data)
+        for rollout_engine_ind, data in raw_server_info_by_ind.items()
     }
 
 
