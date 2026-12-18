@@ -79,6 +79,14 @@ def ray_availability() -> BackendAvailability:
     return BackendAvailability(True, "ray is importable")
 
 
+def monarch_availability() -> BackendAvailability:
+    try:
+        import monarch  # noqa: F401
+    except ImportError:
+        return BackendAvailability(False, "torchmonarch is not installed; it is the `monarch` extra")
+    return BackendAvailability(True, "monarch is importable")
+
+
 def _compute_can_i_target(resource: str) -> list[str]:
     target, _, subresource = resource.partition("/")
     return [target, f"--subresource={subresource}"] if subresource else [target]
@@ -115,6 +123,8 @@ def availability_of_run(*, config: command_utils.ExecuteTrainConfig) -> BackendA
             return ray_availability()
         case ClusterBackend.KUBERNETES:
             return kubernetes_availability_of_namespace(config.namespace, namespace_source=RUN_NAMESPACE_ENV_VAR)
+        case ClusterBackend.MONARCH:
+            return monarch_availability()
 
 
 def require_backend(backend: str) -> str:

@@ -145,6 +145,18 @@ class TestAvailabilityOfRun:
 
         assert cluster_backends.availability_of_run(config=_run_config(ClusterBackend.RAY)).available
 
+    def test_a_monarch_run_is_probed_by_importing_monarch(self, monkeypatch):
+        """A monarch lane needs only its optional dependency; without it the lane fails with that reason."""
+        monkeypatch.setattr(
+            cluster_backends,
+            "monarch_availability",
+            lambda: cluster_backends.BackendAvailability(False, "torchmonarch is not installed"),
+        )
+
+        availability = cluster_backends.availability_of_run(config=_run_config(ClusterBackend.MONARCH))
+
+        assert availability == cluster_backends.BackendAvailability(False, "torchmonarch is not installed")
+
 
 class TestRequireBackend:
     def test_skips_with_the_reason_attached(self, monkeypatch):
