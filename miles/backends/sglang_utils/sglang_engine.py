@@ -180,6 +180,7 @@ def _compute_server_args(
     if engine_info_bootstrap_port is not None:
         kwargs["engine_info_bootstrap_port"] = engine_info_bootstrap_port
 
+    lora_requires_pinned = False
     if is_multi_lora_enabled(args):
         kwargs["enable_lora"] = True
         kwargs["max_loras_per_batch"] = args.multi_lora_n_adapters
@@ -192,6 +193,7 @@ def _compute_server_args(
         attention_dp = sglang_attention_dp_enabled(
             attn_dp_size=effective_attn_dp_size
         ) or args.sglang.actor_has_attention_dp(is_enabled=sglang_attention_dp_enabled)
+        lora_requires_pinned = attention_dp
         kwargs["enable_lora"] = True
         # attention DP serves only pinned adapters (sgl-project/sglang#36389), and SGLang never pins the last slot
         kwargs["max_loras_per_batch"] = 2 if attention_dp else 1
@@ -227,6 +229,12 @@ def _compute_server_args(
     # Last, so a per-group override wins over every args-derived default above.
     if sglang_overrides:
         kwargs.update(sglang_overrides)
+
+    if lora_requires_pinned and kwargs["max_loras_per_batch"] < 2:
+        raise ValueError(
+            "LoRA with attention DP requires max_loras_per_batch >= 2 for pinned adapter registration, "
+            f"got {kwargs['max_loras_per_batch']} (overrides={sglang_overrides})"
+        )
 
     unused_keys = set(kwargs.keys())
     for name in _record_field_names(ServerArgs):

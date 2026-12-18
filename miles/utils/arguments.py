@@ -1293,7 +1293,7 @@ def is_pd_disaggregation_enabled(
     )
     if resolved_sglang is not None:
         sglang_pd = (
-            resolved_sglang.has_updatable_pd_disaggregation(include_eval=bool(args.eval_num_gpus))
+            resolved_sglang.has_updatable_pd_disaggregation
             if weight_updates_only
             else resolved_sglang.has_pd_disaggregation
         )
@@ -1315,8 +1315,9 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) ->
     if sglang is None or not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
         return
 
-    # Only inspect checkpoint/device metadata when actor server groups would disagree on FP8 MoE scale format.
-    if len(sglang.fp8_moe_scale_formats()) <= 1:
+    # Only inspect checkpoint/device metadata when actor server groups would disagree on FP8 MoE scale format
+    # and routed experts actually go through the blockwise FP8 quantizer (not mxfp8/mxfp4).
+    if args.rollout_routed_expert_format is not None or len(sglang.fp8_moe_scale_formats()) <= 1:
         return
 
     has_cli_fp8 = any(isinstance(q, str) and q.lower() == "fp8" for q in sglang.actor_values("quantization"))
@@ -1350,14 +1351,16 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) ->
 
     import torch
 
-    if torch.cuda.is_available():
-        from miles.backends.megatron_utils.sglang import should_deepgemm_weight_requant_ue8m0
+    if not torch.cuda.is_available():
+        return
 
-        if not (
-            should_deepgemm_weight_requant_ue8m0
-            and should_deepgemm_weight_requant_ue8m0(weight_block_size=weight_block_size, grouped_moe=True)
-        ):
-            return
+    from miles.backends.megatron_utils.sglang import should_deepgemm_weight_requant_ue8m0
+
+    if not (
+        should_deepgemm_weight_requant_ue8m0
+        and should_deepgemm_weight_requant_ue8m0(weight_block_size=weight_block_size, grouped_moe=True)
+    ):
+        return
 
     sglang.resolve_fp8_moe_scale_format()
 
