@@ -438,7 +438,12 @@ class SglangConfig(FrozenStrictBaseModel):
         local = self.base_args | overrides
         disk = engine_loads_adapter_from_disk(args)
         pinned = sglang_attention_dp_enabled(attn_dp_size=local["attn_dp_size"])
-        if not disk and (model is None or model.update_weights):
+        registers = (
+            not args.debug_skip_weight_update
+            and not args.debug_rollout_only
+            and (model is None or model.update_weights)
+        )
+        if registers:
             pinned |= self.actor_has_attention_dp(model.name if model else None)
 
         result = {"enable_lora": True}
@@ -451,7 +456,7 @@ class SglangConfig(FrozenStrictBaseModel):
         paths = overrides.get("lora_paths", result.get("lora_paths", local.get("lora_paths"))) or []
         enabled = overrides.get("enable_lora", True)
         reserved = {path["lora_name"] for path in paths if isinstance(path, dict) and path.get("pinned")}
-        if pinned:
+        if registers and pinned:
             reserved.add(LORA_ADAPTER_NAME)
         # SGLang keeps the last slot available for an unpinned request.
         minimum = len(reserved) + 1
