@@ -471,6 +471,8 @@ class SglangConfig(FrozenStrictBaseModel):
         SglangClientConfig.add_arguments(parser=parser)
 
         _add_prefixed_primary_server_args(parser)
+        # Preserve an omitted capacity until the single-adapter policy can size its own pool.
+        parser.set_defaults(sglang_max_loras_per_batch=None)
         _add_prefixed_server_args(
             parser,
             flag_prefix="eval-sglang",
@@ -548,6 +550,9 @@ def _extract_base_args(args: Namespace) -> dict[str, Any]:
     parser = argparse.ArgumentParser(add_help=False)
     _add_prefixed_primary_server_args(parser)
     values = vars(args)
+    if args.sglang_max_loras_per_batch is None and (is_multi_lora_enabled(args) or not lora_rollout_enabled(args)):
+        # All other deployments keep the upstream default in their serialized server arguments.
+        values = values | {"sglang_max_loras_per_batch": parser.get_default("sglang_max_loras_per_batch")}
     return {
         action.dest.removeprefix("sglang_"): values[action.dest]
         for action in parser._actions
@@ -560,8 +565,6 @@ def _add_prefixed_primary_server_args(parser: argparse.ArgumentParser) -> None:
     _add_prefixed_server_args(
         parser, flag_prefix="sglang", dest_prefix="sglang_", skipped_args=_SKIPPED_SERVER_ARGS, inherit=False
     )
-    # An omitted capacity is derived per engine. Preserve explicitly supplied CLI values.
-    parser.set_defaults(sglang_max_loras_per_batch=None)
 
 
 def _list_of_dicts_get(dicts: list[dict[str, Any]], key: str) -> Any:
