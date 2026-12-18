@@ -48,7 +48,7 @@ class EvalConfig(BaseConfig):
                 "`{eval_hf_dir}/step_{rollout_id}`). Point at tmpfs (e.g. /dev/shm/...) to "
                 "avoid disk. Keep this directory separate from --save-hf. "
                 "When unset and --save-hf is set, eval reuses the --save-hf "
-                "checkpoints instead of exporting its own snapshots."
+                "checkpoints during training. On resume, the initial eval exports the restored weights temporarily."
             )
         ),
     ] = None

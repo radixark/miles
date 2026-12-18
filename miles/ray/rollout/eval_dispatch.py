@@ -6,6 +6,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER, validate_hf_export_dirs
 
@@ -76,17 +77,20 @@ class EvalDispatcher:
         exported_dir = None
         require_marker = hf_dir is None
         if hf_dir is None:
-            if self.args.eval_hf_dir is None:
-                # On resume the save predates this driver. During training an old .complete can survive a failed retry.
-                if not resume and self._periodic_export_rollout_id != rollout_id:
+            if self.args.eval_hf_dir is None and not resume:
+                if self._periodic_export_rollout_id != rollout_id:
                     await self.rollout_manager.report_eval_skip(rollout_id, "export_failed")
                     return
                 hf_dir = self.args.save_hf.format(rollout_id=rollout_id)
             else:
                 try:
-                    # Use the same resolved parent for export, evaluation and eventual cleanup.
-                    staging = validate_hf_export_dirs(self.args.save_hf, self.args.eval_hf_dir, rollout_id)
-                    path = staging / f"step_{rollout_id}"
+                    if self.args.eval_hf_dir is None:
+                        # An old .complete cannot identify the save we restored. Never overwrite the periodic copy.
+                        periodic = Path(self.args.save_hf.format(rollout_id=rollout_id))
+                        path = periodic.parent.resolve() / f".resume-{rollout_id}-{uuid4().hex}"
+                    else:
+                        staging = validate_hf_export_dirs(self.args.save_hf, self.args.eval_hf_dir, rollout_id)
+                        path = staging / f"step_{rollout_id}"
                     hf_dir = str(path)
                     export_time = await self._export(rollout_id, hf_dir)
                 except Exception as e:
@@ -135,6 +139,9 @@ class EvalDispatcher:
     def _retire(self, exported_dir: _EvalSnapshot | None) -> None:
         """Every settled point retires exactly one snapshot, whatever its outcome."""
         if exported_dir is None:
+            return
+        if self.args.eval_hf_dir is None:
+            exported_dir.remove()
             return
         self._exported.append(exported_dir)
         while len(self._exported) > self.args.eval_keep_snapshots:

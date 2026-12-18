@@ -258,7 +258,7 @@ class TestApiServerWiring:
 
 
 class TestCheckpointPublication:
-    async def test_resume_reuses_previous_snapshot_but_training_requires_a_fresh_export(self, monkeypatch):
+    async def test_resume_exports_restored_weights_then_training_reuses_successful_saves(self, monkeypatch):
         events = []
         args = _make_args(
             start_rollout_id=1,
@@ -274,6 +274,7 @@ class TestCheckpointPublication:
         await with_disposer(train_driver.train, _startup_info(args))
 
         assert components.actor_model.saved == [1, 2]
+        assert [e for e in events if "export_hf" in e] == ["actor_export_hf:0"]
         assert [e for e in events if e.startswith(("eval:", "eval_skip:"))] == [
             "eval:0",
             "eval:1",

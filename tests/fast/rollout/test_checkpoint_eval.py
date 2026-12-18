@@ -565,16 +565,20 @@ async def test_reuse_skips_failed_or_missing_exports_even_with_an_old_marker(dis
     assert (old / ".complete").exists()
 
 
-async def test_resume_can_reuse_a_completed_export_from_before_launch(dispatcher_env):
+async def test_failed_resume_export_never_falls_back_to_old_marker(dispatcher_env, tmp_path):
+    old = tmp_path / "3"
+    old.mkdir()
+    (old / ".complete").touch()
     manager = FakeManagerActor()
     dispatcher, _ = make_dispatcher(
-        dispatcher_env, manager, FakeActorModel(), eval_hf_dir=None, save_hf="/hf/{rollout_id}"
+        dispatcher_env, manager, FakeActorModel(fail=True), eval_hf_dir=None, save_hf=str(tmp_path / "{rollout_id}")
     )
+
     await dispatcher.dispatch(3, resume=True)
-    assert manager.eval_calls[0][:2] == (3, "/hf/3")
-    assert manager.marker_flags == [True]
-    manager.finish()
-    await dispatcher.drain()
+
+    assert manager.eval_calls == []
+    assert manager.skip_calls == [(3, "export_failed")]
+    assert (old / ".complete").exists()
 
 
 async def test_dispatcher_caller_supplied_dir_skips_marker(dispatcher_env):

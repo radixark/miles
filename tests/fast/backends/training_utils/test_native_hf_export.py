@@ -2,7 +2,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import safetensors.torch
@@ -14,6 +14,7 @@ from miles.backends.fsdp_utils.hf_weight_iterator import FSDPHfWeightIterator
 from miles.backends.torchtitan_utils import hf_weight_iterator as titan
 from miles.backends.training_utils.torch_native import actor as native
 from miles.backends.training_utils.weight_update.protocols.ici import UpdateWeightFromIci
+from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER, is_complete_hf_export
 
@@ -351,6 +352,35 @@ def test_failed_replacement_reports_no_export_and_finishes_native_save(actor, tm
     actor._save_checkpoint.assert_called_once()
     assert actor.finalize_save.call_count == 2
     actor.finalize_save.assert_called_with(wait=True)
+
+
+async def test_resume_evaluates_restored_weights_and_retires_only_its_own_export(actor, tmp_path, monkeypatch):
+    monkeypatch.setattr("miles.backends.fsdp_utils.dtensor.current_platform.current_device", lambda: "cpu")
+    model = GPT2LMHeadModel(actor.hf_config)
+    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+    actor.args.eval_uses_snapshots = True
+    actor.args.eval_max_in_flight = 2
+    actor.args.offload_train = False
+    assert actor.save_model(4)
+    old = tmp_path / "hf-004"
+    original = model.transformer.wte.weight.detach().clone()
+    with torch.no_grad():
+        model.transformer.wte.weight.add_(1)
+
+    # A new driver has no result for the save that produced the restored weights.
+    manager = AsyncMock()
+    trainer = SimpleNamespace(export_hf=AsyncMock(side_effect=actor.export_hf))
+    dispatcher = EvalDispatcher(actor.args, trainer, manager)
+    await dispatcher.dispatch(4, resume=True)
+
+    path = Path(manager.eval.call_args.kwargs["hf_dir"])
+    assert path != old and is_complete_hf_export(path)
+    restored = GPT2LMHeadModel.from_pretrained(path, local_files_only=True)
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+    await dispatcher.drain()
+    assert not path.exists()
+    previous = GPT2LMHeadModel.from_pretrained(old, local_files_only=True)
+    torch.testing.assert_close(previous.transformer.wte.weight, original, rtol=0, atol=0)
 
 
 def test_export_preserves_tool_chat_template(actor, tmp_path, monkeypatch):

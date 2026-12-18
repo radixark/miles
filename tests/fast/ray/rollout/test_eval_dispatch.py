@@ -29,7 +29,7 @@ class FakeRolloutManager:
 
 
 def make_dispatcher(**overrides) -> EvalDispatcher:
-    args = make_args(eval_keep_snapshots=2, **overrides)
+    args = make_args(eval_hf_dir="/eval", eval_keep_snapshots=2, **overrides)
     return EvalDispatcher(args, actor_model=None, rollout_manager=FakeRolloutManager())
 
 
