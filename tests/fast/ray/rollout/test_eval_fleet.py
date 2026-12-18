@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 from tests.fast.ray.rollout.conftest import make_args as _make_args
-from tests.fast.ray.rollout.conftest import make_rollout_config
+from tests.fast.ray.rollout.conftest import make_inference_controller_config, make_rollout_config
 
 import miles.ray.rollout.eval_fleet as eval_fleet_mod
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
@@ -21,8 +21,10 @@ from miles.ray.rollout.eval_fleet import (
 )
 from miles.ray.rollout.rollout_server import RolloutServer
 from miles.rollout.checkpoint_eval import EvalSkip
+from miles.rollout.generate_utils.generate_endpoint_utils import compute_routing_headers
 from miles.utils.args.component_rollout import InferenceRuntimeMutState
 from miles.utils.context_lock import ContextLock
+from miles.utils.types import Sample
 from miles.utils.workers.rpc.client.misc import RpcWorkerCallError, ServerRestartedError
 from miles.utils.workers.worker_handle import WorkerUnreachableError
 from miles.utils.workers.worker_spec import HostAndPort
@@ -102,8 +104,8 @@ class HangingEngine(FakeEngine):
 def router_probes(monkeypatch):
     probes: list[SimpleNamespace] = []
 
-    async def record_probe(url, *, json_payload=None, timeout=180.0):
-        probes.append(SimpleNamespace(url=url, json_payload=json_payload, timeout=timeout))
+    async def record_probe(url, *, json_payload=None, headers=None, timeout=180.0):
+        probes.append(SimpleNamespace(url=url, json_payload=json_payload, headers=headers, timeout=timeout))
 
     monkeypatch.setattr(eval_fleet_mod, "wait_http_ok", record_probe)
     return probes
@@ -330,6 +332,27 @@ class TestRouterProbe:
         assert pin == EvalFleetPin(skip_reason=None)
         assert [probe.url for probe in router_probes] == ["http://10.9.9.9:39999/generate"]
         assert router_probes[0].json_payload["sampling_params"]["max_new_tokens"] == 1
+
+    @pytest.mark.parametrize("already_synced", [False, True])
+    @pytest.mark.parametrize(
+        "policy,carries_key",
+        [("consistent_hashing", True), ("manual", True), ("round_robin", False), (None, False)],
+    )
+    async def test_the_probe_carries_the_routing_key_the_router_policy_requires(
+        self, router_probes, policy, carries_key, already_synced
+    ):
+        """sgl-router answers 400 to a keyless request under a key-routing policy, which the probe reads as not ready."""
+        engine = FakeEngine([])
+        engine.weight_version = "5"
+        args = make_inference_controller_config(make_args(sglang_router_policy=policy))
+        fleet = make_fleet(args, [engine])
+
+        pin = await fleet.check_version("5") if already_synced else await fleet.pin("/snap/step_5", "5")
+
+        assert pin == EvalFleetPin(skip_reason=None)
+        (probe,) = router_probes
+        assert list(probe.headers) == (["X-SMG-Routing-Key"] if carries_key else [])
+        assert list(probe.headers) == list(compute_routing_headers(args, Sample(routing_key="k")))
 
 
 class FakeInferenceController:
