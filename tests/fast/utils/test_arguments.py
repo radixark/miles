@@ -5554,6 +5554,8 @@ class TestPdWeightUpdateValidation:
             lora_rank=0,
             lora_adapter_path=None,
             lora_train_only=False,
+            colocate=False,
+            lora_sync_sends_base=False,
             check_weight_update_equal=False,
             rollout_routed_expert_format=None,
             update_weight_transfer_mode="broadcast_packed",
@@ -5637,6 +5639,20 @@ class TestPdWeightUpdateValidation:
             {"lora_rank": 8},
         ):
             _check_pd_weight_update_args(self._ns(hf_checkpoint="/fake/ckpt", **overrides), sglang=sglang)
+        actor = SimpleNamespace(role=arguments_module.ACTOR_ROLE, overrides={"hf_checkpoint": "/bf16"})
+        monkeypatch.setattr(
+            arguments_module,
+            "load_hf_config",
+            lambda path: SimpleNamespace(quantization_config=None) if path == "/bf16" else hf_config,
+        )
+        _check_pd_weight_update_args(args, sglang=sglang, trainers=[actor])
+        actor.overrides["hf_checkpoint"] = "/fp8"
+        with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
+            _check_pd_weight_update_args(self._ns(hf_checkpoint="/bf16"), sglang=sglang, trainers=[actor])
+        with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
+            _check_pd_weight_update_args(
+                self._ns(hf_checkpoint="/fp8", lora_rank=8, colocate=True, lora_sync_sends_base=True), sglang=sglang
+            )
         hf_config.quantization_config["ignored_layers"] = ["model.layers.0.mlp.experts"]
         _check_pd_weight_update_args(args, sglang=sglang)
         hf_config.quantization_config = None
