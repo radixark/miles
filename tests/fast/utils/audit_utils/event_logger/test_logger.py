@@ -5,12 +5,7 @@ from typing import Any
 import pytest
 
 from miles.utils.audit_utils.event_logger import logger as event_logger_module
-from miles.utils.audit_utils.event_logger.logger import (
-    EVENTS_DIRNAME,
-    EventLogger,
-    EventReader,
-    detect_fuse_mount,
-)
+from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME, EventLogger, EventReader, detect_fuse_mount
 from miles.utils.audit_utils.event_logger.models import MetricEvent, TrainEngineLocalWeightChecksumEvent
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 
