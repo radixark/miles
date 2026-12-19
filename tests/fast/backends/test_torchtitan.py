@@ -928,13 +928,15 @@ def test_gated_delta_layers_get_the_tpu_gated_delta_and_attention_layers_tpu_fla
 
 
 @pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
-def test_gpt_oss_grouped_linears_use_static_bias_only_on_tpu(request, tpu):
+def test_gpt_oss_uses_static_experts_and_fixed_reduction_projections_only_on_tpu(request, tpu):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.common.linear import ColumnParallelLinear, RowParallelLinear
     from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
 
     from miles.backends.torchtitan_utils.config import build_model_config
     from miles.backends.torchtitan_utils.models.gpt_oss.gpt_oss_moe import TpuGptOssGroupedLinear
+    from miles.backends.torchtitan_utils.models.gpt_oss.linear import TpuGptOssOutput, TpuGptOssQKV
 
     if tpu:
         request.getfixturevalue("on_tpu")
@@ -944,11 +946,45 @@ def test_gpt_oss_grouped_linears_use_static_bias_only_on_tpu(request, tpu):
     expected = TpuGptOssGroupedLinear if tpu else GptOssGroupedLinear
     with torch.device("meta"):
         for layer in model.layers:
+            assert type(layer.attention.qkv_linear.wqkv.build()) is (TpuGptOssQKV if tpu else ColumnParallelLinear)
+            assert type(layer.attention.wo.build()) is (TpuGptOssOutput if tpu else RowParallelLinear)
             experts = layer.feed_forward.routed_experts
             for config in (experts.w13, experts.w2):
                 linear = config.build()
                 assert type(linear) is expected
                 assert linear.bias.shape == linear.weight.shape[:-1]
+
+
+@pytest.mark.parametrize("width, output", [(576, 512), (512, 576)])
+def test_gpt_oss_tpu_projection_uses_fixed_reduction_for_forward_and_dx(monkeypatch, width, output):
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.models.gpt_oss.linear import TpuGptOssQKV
+
+    calls = []
+
+    def matmul(x, weight):
+        calls.append((x.shape, weight.shape))
+        return x @ weight.to(x.dtype).t()
+
+    monkeypatch.setitem(sys.modules, "sglang_tpu.rl.true_on_policy", SimpleNamespace(matmul=matmul))
+    linear = TpuGptOssQKV.Config(in_features=width, out_features=output, bias=True, inplace_wgrad_accum=False).build()
+    linear.bfloat16()
+    rng = torch.Generator().manual_seed(7)
+    with torch.no_grad():
+        linear.weight.random_(-8, 9, generator=rng)
+        linear.bias.fill_(0.375)
+    x = torch.randint(-8, 9, (7, width), generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    y = linear(x)
+    ref = (x.float() @ linear.weight.float().t() + linear.bias).bfloat16()
+    torch.testing.assert_close(y, ref, atol=0, rtol=0)
+    dy = torch.randint(-8, 9, y.shape, generator=rng, dtype=y.dtype)
+    inputs = (x, linear.weight, linear.bias)
+    actual = torch.autograd.grad(y, inputs, dy)
+    expected = (dy @ linear.weight, dy.t() @ x, dy.float().sum(0).bfloat16())
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    padded_width = 1024 if width == 576 else 512
+    padded_output = 1024 if output == 576 else 512
+    assert calls == [((7, padded_width), (output, padded_width)), ((7, padded_output), (width, padded_output))]
 
 
 @pytest.mark.parametrize("offsets, rows", [([2, 2, 5], 7), ([0, 0, 0], 4), ([1, 3, 5], 5)])
@@ -998,23 +1034,38 @@ def test_tpu_flash_rejects_a_different_transform_with_the_same_name():
         _local_attention_sinks(GptOssAttention()._apply_sinks, 4)
 
 
-def test_gpt_oss_refuses_ulysses_on_tpu(on_tpu):
+def test_gpt_oss_tpu_sinks_and_gradients_follow_the_cp_head_shard(rank_1_of_4_mesh):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.gpt_oss import build_model_config
+
+    from miles.backends.torchtitan_utils.config import _local_attention_sinks
+
+    attention = build_model_config("debugmodel", parallelism=ParallelismConfig()).layers[0].attention.build()
+    attention.sinks = torch.nn.Parameter(torch.arange(8.0))
+    sinks = _local_attention_sinks(attention._apply_sinks, 2, rank_1_of_4_mesh.get_group())
+    torch.testing.assert_close(sinks, torch.tensor([2.0, 3.0]))
+    sinks.sum().backward()
+    torch.testing.assert_close(attention.sinks.grad, torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]))
+
+
+def test_gpt_oss_rejects_uneven_ulysses_kv_heads_on_tpu(on_tpu):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
 
     from miles.backends.torchtitan_utils.config import build_model_config
 
-    with pytest.raises(NotImplementedError, match="sinks are not sharded over CP"):
+    with pytest.raises(ValueError, match="8 key/value heads do not divide by 16"):
         build_model_config(
-            _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"),
-            parallelism=ParallelismConfig(context_parallel_degree=2),
+            _config_args(titan_model_name="gpt_oss", titan_model_flavor="20b"),
+            parallelism=ParallelismConfig(context_parallel_degree=16),
         )
 
 
-def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu):
+@pytest.mark.parametrize("cp", [1, 2, 4])
+def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu, cp):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
-    from torchtitan.config.transform.base import convert_config_type
 
     from miles.backends.torchtitan_utils.config import (
         TpuFlashInnerAttention,
@@ -1024,13 +1075,14 @@ def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu)
 
     # gpt-oss: sliding windows of 128 tokens on the even layers, full attention on the odd ones
     model = build_model_config(
-        _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"), parallelism=ParallelismConfig()
+        _config_args(titan_model_name="gpt_oss", titan_model_flavor="20b"),
+        parallelism=ParallelismConfig(context_parallel_degree=cp),
     )
     inner = [layer.attention.inner_attention for layer in model.layers]
-    assert {type(config) for config in inner} == {TpuFlashInnerAttention.Config}
+    expected = UlyssesTpuFlashInnerAttention if cp > 1 else TpuFlashInnerAttention
+    assert {type(config) for config in inner} == {expected.Config}
     assert [config.window_size for config in inner] == [128 if i % 2 == 0 else None for i in range(len(inner))]
     assert model.first_full_attention is model.layers[1].attention
-    assert convert_config_type(inner[0], UlyssesTpuFlashInnerAttention).window_size == 128
 
 
 @pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
