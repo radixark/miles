@@ -224,8 +224,42 @@ def get_qwen3_8_next_mtp_block_spec(config, transformer_layer_spec=None, *, vp_s
         routing_replay_manager.enabled = prev_r3
 
 
-def _roll_seq_dim0(x: Tensor, packed_seq_params=None) -> Tensor:
-    """Shift sequence tokens left by 1 along dim 0, zeroing packed-sequence boundaries."""
+def _call_roll_tensor(x: Tensor, *, dims: int, cp_group, packed_seq_params=None) -> Tensor:
+    """Invoke Megatron ``roll_tensor`` across API versions (list vs single-tensor signature)."""
+    from megatron.core.transformer.multi_token_prediction import roll_tensor
+
+    params = list(inspect.signature(roll_tensor).parameters)
+    if params and params[0] == "tensors":
+        return roll_tensor([x], shifts=-1, dims=dims, cp_group=cp_group, packed_seq_params=packed_seq_params)[0]
+    out, _ = roll_tensor(x, shifts=-1, dims=dims, cp_group=cp_group, packed_seq_params=packed_seq_params)
+    return out
+
+
+def _roll_seq_dim0(
+    x: Tensor,
+    packed_seq_params=None,
+    *,
+    cp_group=None,
+    sequence_parallel: bool = False,
+    tp_group=None,
+) -> Tensor:
+    """Shift sequence tokens left by 1 along dim 0, respecting CP and packed-sequence boundaries."""
+    cp_size = cp_group.size() if cp_group is not None else 1
+    if cp_size > 1:
+        sp_group = tp_group if (sequence_parallel and tp_group is not None and tp_group.size() > 1) else None
+        if sp_group is not None:
+            from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+
+            x = gather_from_sequence_parallel_region(x, group=sp_group)
+        # Megatron's packed-sequence roll_tensor expects sequence on the last dim (dims=-1):
+        # move dim 0 -> -1, roll across CP ranks, then move back.
+        x_last = x.movedim(0, -1).contiguous()
+        rolled_last = _call_roll_tensor(x_last, dims=-1, cp_group=cp_group, packed_seq_params=packed_seq_params)
+        rolled = rolled_last.movedim(-1, 0).contiguous()
+        if sp_group is not None:
+            rolled = rolled.chunk(sp_group.size(), dim=0)[sp_group.rank()].contiguous()
+        return rolled
+
     rolled = torch.roll(x, shifts=-1, dims=0)
     cu = (
         getattr(packed_seq_params, "cu_seqlens_q", None) if packed_seq_params is not None else None
@@ -246,10 +280,7 @@ def _roll_last_dim(x: Tensor, cp_group=None, packed_seq_params=None) -> Tensor:
     """Shift labels/masks left by 1 along the last dim, respecting CP and packed boundaries."""
     cp_size = cp_group.size() if cp_group is not None else 1
     if cp_size > 1:
-        from megatron.core.transformer.multi_token_prediction import roll_tensor
-
-        out, _ = roll_tensor(x, shifts=-1, dims=-1, cp_group=cp_group, packed_seq_params=packed_seq_params)
-        return out
+        return _call_roll_tensor(x, dims=-1, cp_group=cp_group, packed_seq_params=packed_seq_params)
 
     rolled = torch.roll(x, shifts=-1, dims=-1)
     cu = (
@@ -448,7 +479,10 @@ def _install_chunked_mtp_loss(chunk_size: int = DEFAULT_MTP_CE_CHUNK_SIZE) -> No
         hidden_states_list = list(torch.chunk(hidden_states, n_chunks, dim=0))
         main_hidden = hidden_states_list[0]
 
-        mtp_labels = _roll_last_dim(input_ids, cp_group, packed_seq_params) if labels is None else labels
+        derived_labels_from_input_ids = labels is None
+        mtp_labels = (
+            _roll_last_dim(input_ids, cp_group, packed_seq_params) if derived_labels_from_input_ids else labels
+        )
         if mtp_labels.ndim == 1:
             mtp_labels = mtp_labels.unsqueeze(0)
 
@@ -458,6 +492,19 @@ def _install_chunked_mtp_loss(chunk_size: int = DEFAULT_MTP_CE_CHUNK_SIZE) -> No
             loss_mask = loss_mask.float()
             if loss_mask.ndim == 1:
                 loss_mask = loss_mask.unsqueeze(0)
+        if derived_labels_from_input_ids:
+            # Mirror Megatron multi_token_prediction.py: input_loss_masks is aligned with input_ids,
+            # so roll loss_mask in lockstep when labels are derived from input_ids.
+            loss_mask = _roll_last_dim(loss_mask, cp_group, packed_seq_params)
+
+        cp_size = cp_group.size() if cp_group is not None else 1
+        calculate_per_token_loss = bool(
+            getattr(config, "calculate_per_token_loss", False)  # config-access-exempt: optional Megatron loss flag
+        )
+        original_num_tokens = loss_mask.sum() if calculate_per_token_loss else None
+        if original_num_tokens is not None and cp_size > 1:
+            original_num_tokens = original_num_tokens.detach().clone()
+            torch.distributed.all_reduce(original_num_tokens, op=torch.distributed.ReduceOp.SUM, group=cp_group)
 
         weight = output_weight if output_weight is not None else output_layer.weight
         if getattr(config, "mtp_detach_heads", False):  # config-access-exempt: optional Megatron MTP detach flag
@@ -487,7 +534,17 @@ def _install_chunked_mtp_loss(chunk_size: int = DEFAULT_MTP_CE_CHUNK_SIZE) -> No
                 layer_mask = layer_mask * (cur_mtp_input_mask > 0.5).float()
 
             head_h = hidden_states_list[depth + 1]
-            raw_mean_loss, raw_total_loss = compute_chunked_mtp_ce_loss(
+            local_tokens = layer_mask.sum()
+            if cp_size > 1:
+                global_tokens = local_tokens.detach().clone()
+                torch.distributed.all_reduce(global_tokens, op=torch.distributed.ReduceOp.SUM, group=cp_group)
+                denom = global_tokens.clamp_min(1.0)
+                cp_scale = float(cp_size)
+            else:
+                denom = local_tokens.clamp_min(1.0)
+                cp_scale = 1.0
+
+            _, raw_total_loss = compute_chunked_mtp_ce_loss(
                 head_h,
                 weight,
                 mtp_labels,
@@ -495,12 +552,12 @@ def _install_chunked_mtp_loss(chunk_size: int = DEFAULT_MTP_CE_CHUNK_SIZE) -> No
                 chunk_size=chunk_size,
                 use_checkpoint=True,
             )
-            mean_loss = ce_weight * raw_mean_loss
-            denom = layer_mask.sum().clamp_min(1.0)
+            weighted_total_loss = ce_weight * raw_total_loss
+            mean_loss = (weighted_total_loss * cp_scale) / denom
             _record_mtp_loss(
                 MTPLossLoggingHelper,
                 mean_loss=mean_loss,
-                loss_sum=ce_weight * raw_total_loss,
+                loss_sum=weighted_total_loss,
                 layer_mask=layer_mask,
                 denom=denom,
                 depth=depth,
@@ -508,7 +565,14 @@ def _install_chunked_mtp_loss(chunk_size: int = DEFAULT_MTP_CE_CHUNK_SIZE) -> No
                 metric_avg_group=metric_avg_group,
             )
             if torch.is_grad_enabled():
-                main_hidden = MTPLossAutoScaler.apply(main_hidden, mean_loss * scale_factor)
+                if calculate_per_token_loss and original_num_tokens is not None:
+                    # Match Megatron's per-token loss convention: finalize_model_grads sums across
+                    # DP*CP and divides by total original tokens, so pass the local token-sum loss
+                    # rescaled by the CP-global orig/rolled token ratio (no cp_scale factor).
+                    scaled_mtp = weighted_total_loss * (original_num_tokens / denom) * scale_factor
+                    main_hidden = MTPLossAutoScaler.apply(main_hidden, scaled_mtp)
+                else:
+                    main_hidden = MTPLossAutoScaler.apply(main_hidden, mean_loss * scale_factor)
 
         return main_hidden
 
@@ -609,15 +673,40 @@ def install_qwen3_8_next_mtp_hooks(
         hidden_states_list = [hidden_states]
         cur_h = h_in
         cur_dec = dec_in
-        use_recompute = recompute and model.training
+        use_recompute = recompute and model.training and torch.is_grad_enabled()
         repeated = getattr(
             model.mtp, "mtp_use_repeated_layer", False
         )  # config-access-exempt: optional Megatron repeated MTP layer flag
 
+        cp_group = getattr(
+            model.mtp, "cp_group", None
+        )  # config-access-exempt: Megatron MTP block optionally stores cp_group
+        sequence_parallel = bool(
+            getattr(cfg, "sequence_parallel", False)  # config-access-exempt: optional Megatron SP flag
+        )
+        tp_group = None
+        if cp_group is None or sequence_parallel:
+            try:
+                from megatron.core import parallel_state as mpu
+
+                if mpu.is_initialized():
+                    if cp_group is None:
+                        cp_group = mpu.get_context_parallel_group()
+                    if sequence_parallel:
+                        tp_group = mpu.get_tensor_model_parallel_group()
+            except Exception:
+                pass
+
         for iteration in range(cfg.mtp_num_layers):
             layer_idx = 0 if repeated else iteration
             layer = model.mtp.layers[layer_idx]
-            cur_dec = _roll_seq_dim0(cur_dec, packed_seq_params)
+            cur_dec = _roll_seq_dim0(
+                cur_dec,
+                packed_seq_params,
+                cp_group=cp_group,
+                sequence_parallel=sequence_parallel,
+                tp_group=tp_group,
+            )
 
             def _run_layer(h_arg, d_arg, _layer=layer):
                 return _layer._proj_and_transformer_layer(
@@ -637,6 +726,14 @@ def install_qwen3_8_next_mtp_hooks(
                 )
 
             if use_recompute:
+                # Megatron's reentrant CheckpointFunction is a torch.autograd.Function: when ALL
+                # tensor inputs have requires_grad=False (as under mtp_detach_heads), PyTorch
+                # omits grad_fn on the output so CheckpointFunction.backward never runs. That
+                # silently zeroes gradients on MTP layer weights and leaves recompute caches
+                # unpopped. Marking a fresh detached leaf requires_grad=True preserves detachment
+                # from the main decoder graph while ensuring CheckpointFunction.backward runs.
+                if not cur_h.requires_grad and not cur_dec.requires_grad:
+                    cur_h = cur_h.detach().requires_grad_(True)
                 cur_h = tensor_parallel.checkpoint(_run_layer, False, cur_h, cur_dec)
             else:
                 cur_h = _run_layer(cur_h, cur_dec)

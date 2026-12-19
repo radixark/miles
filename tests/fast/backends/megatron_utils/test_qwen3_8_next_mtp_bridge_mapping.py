@@ -12,13 +12,25 @@ from miles.utils.args.runtime import TrainerConfig
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
+_STUB_PREFIXES = ("megatron", "mbridge", "miles_plugins", "test_qwen3_8_next_raw_export_module")
+
+
 @pytest.fixture(autouse=True)
 def _reset_stubs_after_test():
-    saved = dict(sys.modules)
+    saved = {
+        name: mod
+        for name, mod in sys.modules.items()
+        if name == _STUB_PREFIXES[0] or any(name == p or name.startswith(f"{p}.") for p in _STUB_PREFIXES)
+    }
     yield
-    for name in set(sys.modules) - set(saved):
-        del sys.modules[name]
-    sys.modules.update(saved)
+    for name in list(sys.modules):
+        if any(name == p or name.startswith(f"{p}.") for p in _STUB_PREFIXES):
+            if name in saved:
+                sys.modules[name] = saved[name]
+            else:
+                del sys.modules[name]
+    for name, mod in saved.items():
+        sys.modules[name] = mod
 
 
 def _install_qwen3_8_next_stubs():
@@ -501,6 +513,359 @@ def test_packed_sequence_rolls_zero_document_boundaries():
     labels = torch.tensor([[10, 11, 12, 20, 21, 22, 23]])
     rolled_last = mtp_mod._roll_last_dim(labels, cp_group=None, packed_seq_params=packed)
     assert rolled_last.tolist() == [[11, 12, 0, 21, 22, 23, 0]]
+
+
+@pytest.mark.parametrize("api_style", ["list", "tuple"])
+def test_roll_seq_dim0_and_last_dim_cp_moves_seq_to_last_dim(api_style: str):
+    """Under CP>1, _roll_seq_dim0 moves dim 0 to -1, calls roll_tensor(..., dims=-1), and restores."""
+    mtp_mod = _load_qwen3_8_next_mtp_module()
+    mtp_core = sys.modules["megatron.core.transformer.multi_token_prediction"]
+    seen_calls = []
+
+    def _shift_last(t: torch.Tensor) -> torch.Tensor:
+        out = torch.roll(t, shifts=-1, dims=-1).clone()
+        out[..., -1] = 0
+        return out
+
+    if api_style == "list":
+
+        def roll_tensor(tensors, shifts=-1, dims=-1, cp_group=None, packed_seq_params=None):
+            seen_calls.append((api_style, len(tensors), tuple(tensors[0].shape), shifts, dims))
+            return [_shift_last(t) for t in tensors]
+
+    else:
+
+        def roll_tensor(tensor, shifts=-1, dims=-1, cp_group=None, packed_seq_params=None):
+            seen_calls.append((api_style, 1, tuple(tensor.shape), shifts, dims))
+            return _shift_last(tensor), None
+
+    mtp_core.roll_tensor = roll_tensor
+
+    class _FakeCPGroup:
+        def size(self):
+            return 2
+
+    cp_group = _FakeCPGroup()
+    x = torch.arange(1, 25, dtype=torch.float32).view(6, 2, 2)  # [s=6, b=2, H=2]
+    rolled = mtp_mod._roll_seq_dim0(x, packed_seq_params=None, cp_group=cp_group)
+
+    assert seen_calls == [(api_style, 1, (2, 2, 6), -1, -1)]
+    expected = torch.roll(x, shifts=-1, dims=0).clone()
+    expected[-1] = 0
+    assert torch.equal(rolled, expected)
+
+    labels = torch.tensor([[10, 11, 12, 13]])
+    rolled_lbl = mtp_mod._roll_last_dim(labels, cp_group=cp_group, packed_seq_params=None)
+    assert rolled_lbl.tolist() == [[11, 12, 13, 0]]
+
+
+def _install_chunked_process_harness(mtp_mod):
+    """Install stubbed Megatron process_mtp_loss modules and return (patched_fn, captured_losses)."""
+    mtp_core = sys.modules["megatron.core.transformer.multi_token_prediction"]
+    gpt_model_mod = types.ModuleType("megatron.core.models.gpt.gpt_model")
+    captured: list[torch.Tensor] = []
+
+    class _AutoScaler(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, output, mtp_loss):
+            captured.append(mtp_loss.detach().clone())
+            return output
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            return grad_output, torch.ones((), dtype=grad_output.dtype, device=grad_output.device)
+
+    class _LoggingHelper:
+        records: list[dict] = []
+
+        @classmethod
+        def save_loss_to_tracker(cls, **kwargs):
+            cls.records.append(kwargs)
+
+    mtp_core.MTPLossAutoScaler = _AutoScaler
+    mtp_core.MTPLossLoggingHelper = _LoggingHelper
+    mtp_core.process_mtp_loss = lambda **kw: (_ for _ in ()).throw(AssertionError("should not fall back"))
+    gpt_model_mod.process_mtp_loss = mtp_core.process_mtp_loss
+    sys.modules["megatron.core.models.gpt.gpt_model"] = gpt_model_mod
+
+    mtp_mod._install_chunked_mtp_loss(chunk_size=3)
+    return mtp_core.process_mtp_loss, captured, _LoggingHelper.records
+
+
+def test_chunked_process_mtp_loss_rolls_loss_mask_when_labels_is_none():
+    """When labels=None, input_ids and loss_mask roll in lockstep (matching Megatron)."""
+    mtp_mod = _load_qwen3_8_next_mtp_module()
+    process_fn, _, _ = _install_chunked_process_harness(mtp_mod)
+
+    torch.manual_seed(7)
+    seq_len, batch_size, hidden_size, vocab_size = 8, 1, 8, 16
+    packed = types.SimpleNamespace(cu_seqlens_q=torch.tensor([0, 4, 8], dtype=torch.int32))
+    cfg = types.SimpleNamespace(
+        qwen3_8_next_hc_lowrank=64,
+        mtp_num_layers=1,
+        mtp_loss_scaling_factor=0.2,
+        mtp_ce_loss_weight=1.0,
+        mtp_detach_heads=True,
+        calculate_per_token_loss=False,
+    )
+
+    input_ids = torch.randint(1, vocab_size, (batch_size, seq_len))
+    raw_mask = torch.tensor([[0, 1, 1, 1, 0, 0, 1, 1]], dtype=torch.float32)
+    h_base = torch.randn(2 * seq_len, batch_size, hidden_size)
+    w = torch.randn(vocab_size, hidden_size)
+
+    # Path A: labels=None (derived from input_ids -> both labels and loss_mask roll once before depth loop)
+    h_a = h_base.clone().requires_grad_(True)
+    out_a = process_fn(
+        hidden_states=h_a,
+        labels=None,
+        loss_mask=raw_mask,
+        output_layer=None,
+        output_weight=w,
+        is_training=True,
+        compute_language_model_loss=None,
+        config=cfg,
+        cp_group=None,
+        tp_group=None,
+        packed_seq_params=packed,
+        input_ids=input_ids,
+    )
+    out_a.sum().backward()
+
+    # Path B: explicitly pre-rolled labels and pre-rolled loss_mask
+    explicit_labels = mtp_mod._roll_last_dim(input_ids, cp_group=None, packed_seq_params=packed)
+    explicit_mask = mtp_mod._roll_last_dim(raw_mask, cp_group=None, packed_seq_params=packed)
+    h_b = h_base.clone().requires_grad_(True)
+    out_b = process_fn(
+        hidden_states=h_b,
+        labels=explicit_labels,
+        loss_mask=explicit_mask,
+        output_layer=None,
+        output_weight=w,
+        is_training=True,
+        compute_language_model_loss=None,
+        config=cfg,
+        cp_group=None,
+        tp_group=None,
+        packed_seq_params=packed,
+        input_ids=input_ids,
+    )
+    out_b.sum().backward()
+
+    torch.testing.assert_close(h_a.grad, h_b.grad, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("calculate_per_token_loss", [False, True])
+def test_chunked_process_mtp_loss_cp2_matches_cp1_gradients(
+    calculate_per_token_loss: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """CP=2 global token-count reduction produces identical gradients to CP=1 for both loss modes."""
+    mtp_mod = _load_qwen3_8_next_mtp_module()
+    process_fn, _, _ = _install_chunked_process_harness(mtp_mod)
+    mtp_core = sys.modules["megatron.core.transformer.multi_token_prediction"]
+
+    torch.manual_seed(11)
+    seq_len, batch_size, hidden_size, vocab_size = 8, 1, 8, 16
+    labels_full = torch.randint(0, vocab_size, (batch_size, seq_len))
+    # Intentionally uneven token counts between CP rank 0 ([0:4]) and CP rank 1 ([4:8]).
+    mask_full = torch.tensor([[1, 1, 1, 1, 0, 0, 1, 0]], dtype=torch.float32)
+    h_full = torch.randn(2 * seq_len, batch_size, hidden_size)
+    w = torch.randn(vocab_size, hidden_size)
+    cfg = types.SimpleNamespace(
+        qwen3_8_next_hc_lowrank=64,
+        mtp_num_layers=1,
+        mtp_loss_scaling_factor=0.3,
+        mtp_ce_loss_weight=1.0,
+        mtp_detach_heads=True,
+        calculate_per_token_loss=calculate_per_token_loss,
+    )
+
+    # Reference: CP=1
+    h_ref = h_full.clone().requires_grad_(True)
+    out_ref = process_fn(
+        hidden_states=h_ref,
+        labels=labels_full,
+        loss_mask=mask_full,
+        output_layer=None,
+        output_weight=w,
+        is_training=True,
+        compute_language_model_loss=None,
+        config=cfg,
+        cp_group=None,
+        tp_group=None,
+    )
+    (out_ref * 0.0).sum().backward()
+    ref_head_grad = h_ref.grad[seq_len:]
+
+    # Simulated CP=2 with exact global roll and global all_reduce(SUM)
+    rolled_labels_full = mtp_mod._roll_last_dim(labels_full)
+    rolled_mask_full = mtp_mod._roll_last_dim(mask_full)
+    orig_global_sum = mask_full.sum()
+    rolled_global_sum = rolled_mask_full.sum()
+
+    class _FakeCPGroup:
+        def __init__(self, rank: int):
+            self._rank = rank
+
+        def size(self):
+            return 2
+
+        def rank(self):
+            return self._rank
+
+    def _run_cp_rank(rank: int) -> torch.Tensor:
+        sl = slice(0, 4) if rank == 0 else slice(4, 8)
+        calls = {"roll": 0, "allreduce": 0}
+
+        def fake_roll_tensor(tensors, shifts=-1, dims=-1, cp_group=None, packed_seq_params=None):
+            idx = calls["roll"]
+            calls["roll"] += 1
+            return [rolled_labels_full[:, sl] if idx == 0 else rolled_mask_full[:, sl]]
+
+        def fake_all_reduce(tensor, op=None, group=None):
+            idx = calls["allreduce"]
+            calls["allreduce"] += 1
+            if calculate_per_token_loss and idx == 0:
+                tensor.fill_(orig_global_sum.item())
+            else:
+                tensor.fill_(rolled_global_sum.item())
+
+        mtp_core.roll_tensor = fake_roll_tensor
+        monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+        h_local = torch.cat([h_full[:seq_len][sl], h_full[seq_len:][sl]], dim=0).clone().requires_grad_(True)
+        out_local = process_fn(
+            hidden_states=h_local,
+            labels=labels_full[:, sl],
+            loss_mask=mask_full[:, sl],
+            output_layer=None,
+            output_weight=w,
+            is_training=True,
+            compute_language_model_loss=None,
+            config=cfg,
+            cp_group=_FakeCPGroup(rank),
+            tp_group=None,
+        )
+        (out_local * 0.0).sum().backward()
+        return h_local.grad[4:]
+
+    grad_r0 = _run_cp_rank(0)
+    grad_r1 = _run_cp_rank(1)
+    cp_combined = torch.cat([grad_r0, grad_r1], dim=0)
+    # DDP averages across CP ranks (divides by cp_size) when calculate_per_token_loss=False,
+    # whereas calculate_per_token_loss=True sums across CP ranks without dividing by cp_size.
+    if not calculate_per_token_loss:
+        cp_combined = cp_combined / 2.0
+
+    torch.testing.assert_close(cp_combined, ref_head_grad, rtol=1e-5, atol=1e-5)
+
+
+def test_recompute_with_mtp_detach_heads_preserves_mtp_grads_and_skips_in_nograd():
+    """Reentrant checkpoint + mtp_detach_heads still updates MTP weights and skips under no_grad."""
+    mtp_mod = _load_qwen3_8_next_mtp_module()
+    tp_mod = sys.modules["megatron.core.tensor_parallel"]
+
+    ckpt_calls = {"n": 0}
+
+    class _ReentrantCheckpointFn(torch.autograd.Function):
+        """Mimics Megatron's reentrant CheckpointFunction: PyTorch drops grad_fn if no input requires grad."""
+
+        @staticmethod
+        def forward(ctx, run_function, *args):
+            ctx.run_function = run_function
+            ctx.save_for_backward(*args)
+            with torch.no_grad():
+                return run_function(*args)
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            inputs = tuple(t.detach().requires_grad_(t.requires_grad) for t in ctx.saved_tensors)
+            with torch.enable_grad():
+                out = ctx.run_function(*inputs)
+            torch.autograd.backward(out, grad_output)
+            return (None, *(t.grad for t in inputs))
+
+    def _fake_tp_checkpoint(fn, _distribute_saved_activations, *args):
+        ckpt_calls["n"] += 1
+        return _ReentrantCheckpointFn.apply(fn, *args)
+
+    tp_mod.checkpoint = _fake_tp_checkpoint
+
+    class _LinearMTPLayer(torch.nn.Module):
+        def __init__(self, w_h: torch.Tensor, w_d: torch.Tensor):
+            super().__init__()
+            self.w_h = torch.nn.Parameter(w_h.clone())
+            self.w_d = torch.nn.Parameter(w_d.clone())
+
+        def _proj_and_transformer_layer(self, *, hidden_states, decoder_input, **_kw):
+            return F.linear(hidden_states, self.w_h) + F.linear(decoder_input, self.w_d)
+
+        def _postprocess(self, x):
+            return x
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self, layer):
+            super().__init__()
+            self.config = types.SimpleNamespace(
+                hidden_size=8,
+                mtp_num_layers=1,
+                mtp_detach_heads=True,
+                sequence_parallel=False,
+            )
+            self.decoder = None
+            self.mtp = types.SimpleNamespace(layers=torch.nn.ModuleList([layer]), mtp_use_repeated_layer=False)
+
+    torch.manual_seed(19)
+    seq_len, hidden_size = 6, 8
+    w_h0 = torch.randn(hidden_size, hidden_size) * 0.2
+    w_d0 = torch.randn(hidden_size, hidden_size) * 0.2
+    h_base = torch.randn(seq_len, 1, hidden_size)
+    d_base = torch.randn(seq_len, 1, hidden_size)
+    grad_out = torch.randn(seq_len, 1, hidden_size)
+
+    def _run(recompute: bool):
+        layer = _LinearMTPLayer(w_h0, w_d0)
+        model = _FakeModel(layer).train()
+        mtp_mod.install_qwen3_8_next_mtp_hooks(model, chunk_size=0, recompute=recompute)
+        h_in = h_base.clone().requires_grad_(True)
+        d_in = d_base.clone().requires_grad_(True)
+        ckpt_calls["n"] = 0
+        out = model.mtp.forward(
+            input_ids=torch.zeros(1, seq_len, dtype=torch.long),
+            position_ids=torch.zeros(1, seq_len, dtype=torch.long),
+            hidden_states=h_in,
+            embedding=lambda input_ids, position_ids: d_in,
+        )
+        (out[seq_len:] * grad_out).sum().backward()
+        return out[seq_len:].detach(), layer.w_h.grad, layer.w_d.grad, h_in.grad, d_in.grad, ckpt_calls["n"]
+
+    out0, gwh0, gwd0, gh0, gd0, calls0 = _run(recompute=False)
+    out1, gwh1, gwd1, gh1, gd1, calls1 = _run(recompute=True)
+
+    assert calls0 == 0 and calls1 == 1
+    assert gwh1 is not None and gwh1.abs().max().item() > 0.0
+    assert gwd1 is not None and gwd1.abs().max().item() > 0.0
+    # Main decoder inputs must receive zero gradient from MTP under mtp_detach_heads.
+    assert gh0 is None or gh0.abs().max().item() == 0.0
+    assert gh1 is None or gh1.abs().max().item() == 0.0
+    assert gd0 is None and gd1 is None
+    torch.testing.assert_close(out1, out0, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(gwh1, gwh0, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(gwd1, gwd0, rtol=1e-6, atol=1e-6)
+
+    # Under torch.no_grad() with model.training=True, recompute must not enter tensor_parallel.checkpoint.
+    layer_ng = _LinearMTPLayer(w_h0, w_d0)
+    model_ng = _FakeModel(layer_ng).train()
+    mtp_mod.install_qwen3_8_next_mtp_hooks(model_ng, chunk_size=0, recompute=True)
+    ckpt_calls["n"] = 0
+    with torch.no_grad():
+        model_ng.mtp.forward(
+            input_ids=torch.zeros(1, seq_len, dtype=torch.long),
+            position_ids=torch.zeros(1, seq_len, dtype=torch.long),
+            hidden_states=h_base.clone(),
+            embedding=lambda input_ids, position_ids: d_base.clone(),
+        )
+    assert ckpt_calls["n"] == 0
 
 
 @pytest.mark.parametrize("use_checkpoint", [False, True])
