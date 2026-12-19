@@ -71,6 +71,10 @@ class SessionStateV2:
     priority: int | None = None
     # Each turn's prompt and reply must fit it. None = turns are not fitted.
     max_seq_len: int | None = None
+    # Turns whose routing replay forcing was refused or left unforced; /samples yields no sample.
+    forcing_refused_turns: int = 0
+    # Why a turn showed routing replay forcing is not wired; /samples fails with it too.
+    forcing_contract_error: str | None = None
 
     def snapshot(self) -> "SessionStateV2":
         """Capture the committed tree for collection. Caller holds the lock."""

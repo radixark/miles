@@ -1365,9 +1365,9 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
     """The Miles side of routing replay forcing; SGLang refuses at startup the engine settings it cannot honor."""
     if not args.use_rollout_routing_replay_forcing:
         return
-    if not args.use_rollout_routing_replay or args.use_session_server not in (True, "v1"):
+    if not args.use_rollout_routing_replay or args.use_session_server not in (True, "v1", "v2"):
         raise ValueError(
-            "--use-rollout-routing-replay-forcing requires --use-rollout-routing-replay and --use-session-server v1"
+            "--use-rollout-routing-replay-forcing requires --use-rollout-routing-replay and --use-session-server"
         )
     if args.router == RouterKind.MILES or args.sglang_router_policy not in (None, "manual", "consistent_hashing"):
         raise ValueError(

@@ -12,12 +12,20 @@ from miles.rollout.session.core import (
     SessionCore,
     _add_session_priority,
     _chat_client_response,
+    _check_routed_experts_forcing_honored,
     _render_json,
     _samples_response,
     extract_completion,
     proxy_result_to_response,
 )
-from miles.rollout.session.errors import OutputStoreContractError, SessionNotFoundError, TokenizationError
+from miles.rollout.session.errors import (
+    FORCING_REFUSED_TURNS_KEY,
+    OutputStoreContractError,
+    RoutingReplayForcingContractError,
+    RoutingReplayForcingRefusedError,
+    SessionNotFoundError,
+    TokenizationError,
+)
 from miles.rollout.session.request_args import filter_turn_args, parse_chat_request
 from miles.rollout.session.samples.codec import COMPUTED_FIELDS_V2, ROLLOUT_SAMPLING_MASK_FIELDS, encode_samples
 from miles.rollout.session.token_space import adopt_token_space_prompt, prepare_token_space_request
@@ -109,6 +117,8 @@ class SessionCoreV2(SessionCore):
                 raise SessionNotFoundError(f"session not found: session_id={session_id}")
             if session.store_refs.contract_error is not None:
                 raise OutputStoreContractError(session.store_refs.contract_error)
+            if session.forcing_contract_error is not None:
+                raise RoutingReplayForcingContractError(session.forcing_contract_error)
             snapshot = session.snapshot()
         return await asyncio.get_running_loop().run_in_executor(
             self._sample_executor,
@@ -135,6 +145,11 @@ class SessionCoreV2(SessionCore):
             fields += ROLLOUT_SAMPLING_MASK_FIELDS
         if agent_metadata is not None:
             metadata["agent"] = agent_metadata
+        if session.forcing_refused_turns:
+            metadata[FORCING_REFUSED_TURNS_KEY] = session.forcing_refused_turns
+            return _samples_response(
+                encode_samples([], metadata, empty_reason="routing_replay_forcing_refused", fields=fields)
+            )
         if not session.tree.nodes:
             return _samples_response(encode_samples([], metadata, empty_reason="no_records", fields=fields))
 
@@ -207,6 +222,13 @@ class SessionCoreV2(SessionCore):
         async with session.lock:
             if session.closing:
                 raise SessionNotFoundError(f"session not found: session_id={session_id}")
+            if session.forcing_contract_error is not None:
+                raise RoutingReplayForcingContractError(session.forcing_contract_error)
+            if session.forcing_refused_turns:
+                # A refused session cannot yield a sample, so later turns fail fast without reaching the engine.
+                raise RoutingReplayForcingRefusedError(
+                    f"session {session_id} already had a turn refused by routing replay forcing"
+                )
 
             prepared, attach_parent = prepare_token_ids_and_request_args(
                 session,
@@ -229,6 +251,8 @@ class SessionCoreV2(SessionCore):
             self._maybe_request_addition_r3(request_body, checkpoint_token_ids, request_body["input_ids"])
             _add_session_extra_key(request_body, session)
             _add_session_priority(request_body, session)
+            if self.config.use_rollout_routing_replay_forcing and "routed_experts_start_len" in request_body:
+                request_body["routed_experts_session_key"] = session_id
 
             # orjson: the body carries the whole prompt's input_ids on every turn.
             proxy_body = orjson.dumps(request_body)
@@ -251,7 +275,20 @@ class SessionCoreV2(SessionCore):
         if result["status_code"] != 200:
             return proxy_result_to_response(result)
 
-        response, choice, assistant_message, completion_token_ids = extract_completion(result)
+        try:
+            response, choice, assistant_message, completion_token_ids = extract_completion(result)
+            if "routed_experts_session_key" in request_body:
+                _check_routed_experts_forcing_honored(choice["meta_info"])
+        except RoutingReplayForcingRefusedError as exc:
+            logger.error(f"Session {session_id}: {exc}; its sample will be aborted")
+            async with session.lock:
+                session.forcing_refused_turns += 1
+            raise
+        except RoutingReplayForcingContractError as exc:
+            # The agent may swallow this turn's error, so the session's /samples fails with it too.
+            async with session.lock:
+                session.forcing_contract_error = str(exc)
+            raise
         adopt_token_space_prompt(request_body, choice)
         prompt_token_ids = request_body["input_ids"]
         assistant_message = tito_tokenizer.postprocess_completion(
