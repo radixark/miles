@@ -198,6 +198,45 @@ class TestExtractLetterFromResponse:
     def test_extract_letter(self, response, expected):
         assert _extract_letter_from_response(response, "ABCD") == expected
 
+    @pytest.mark.parametrize(
+        "response,expected",
+        [
+            # A keyword followed by several options is a hedge, not a commitment to the first one.
+            ("Answer: B or C", None),
+            ("Answer: A, B, C or D", None),
+            ("The answer is B or C.", None),
+            ("A or B is correct", None),
+            ("A, B is correct", None),
+            ("Either A or B is correct", None),
+            ("Final answer: (A) or (B)", None),
+            ("Option B/C", None),
+            ("Answer: B and C", None),
+            ("Answer: B, or maybe C", None),
+            ("Answer: **B** or **C**", None),
+            ("The answer is B; C", None),
+            ("Final answer: B or C\nAnswer: C", None),
+            # A later final answer still wins over an earlier hedge.
+            ("Answer: A or B\nFinal answer: C", "C"),
+            # Text after a committed letter that names other options only to rule them out.
+            ("Answer: B. Because A or C would violate symmetry.", "B"),
+            ("The answer is B, not A or C.", "B"),
+            ("Final answer: B (option A is wrong)", "B"),
+            ("Answer: B (not A)", "B"),
+            ("Answer: B, C is incorrect", "B"),
+            ("The answer is A and B is wrong", "A"),
+            ("Answer: B, since A fails", "B"),
+            ("Answer: B, A or C fails", "B"),
+            ("Is the answer B? Yes.", "B"),
+            ("Answer: B / 42 eV", "B"),
+            ("C is correct, not A or B", "C"),
+            ("Not A, B is correct", "B"),
+            ("Not A, B.", "B"),
+            ("It is not A or B.", None),
+        ],
+    )
+    def test_keyword_answer_must_name_a_single_option(self, response, expected):
+        assert _extract_letter_from_response(response, "ABCD") == expected
+
 
 class TestComputeGpqaReward:
     @pytest.mark.parametrize(
@@ -222,6 +261,10 @@ class TestComputeGpqaReward:
             ("The answer is Paris", "Paris", {"choices": ["Paris", "London", "Berlin", "Rome"]}, 1.0),
             ("Let me think step by step...</think>The answer is A", "A", None, 1.0),
             ("The answer is definitely A", "A", None, 1.0),
+            ("Answer: B or C", "B", None, 0.0),
+            ("Answer: A, B, C or D", "A", None, 0.0),
+            ("The answer is B or C.", "B", None, 0.0),
+            ("A or B is correct", "B", None, 0.0),
         ],
     )
     def test_compute_gpqa_reward(self, response, label, metadata, expected):
@@ -270,6 +313,36 @@ class TestComputeGpqaReward:
     )
     def test_listing_several_choices_is_a_hedge(self, response, label, metadata, expected):
         assert compute_gpqa_reward(response, label, metadata=metadata) == expected
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            "Answer: A or B",
+            "Answer: A, B, C or D",
+            "The answer is A or B.",
+            "A or B is correct",
+        ],
+    )
+    def test_noncommittal_answer_scores_zero_with_choices(self, response):
+        # With `metadata.choices` populated the scorer also falls back to matching choice text;
+        # a hedged keyword answer must not be credited on either path.
+        metadata = {"choices": ["Paris", "London", "Berlin", "Rome"]}
+        assert compute_gpqa_reward(response, 0, metadata=dict(metadata)) == 0.0
+        assert compute_gpqa_reward(response, "Paris", metadata=dict(metadata)) == 0.0
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            "The product is Paris.",
+            "I believe the answer is Paris",
+            "Paris",
+        ],
+    )
+    def test_unambiguous_text_only_answer_scores_one_with_choices(self, response):
+        metadata = {"choices": ["Paris", "London", "Berlin", "Rome"]}
+        assert compute_gpqa_reward(response, 0, metadata=dict(metadata)) == 1.0
+        assert compute_gpqa_reward(response, "Paris", metadata=dict(metadata)) == 1.0
+        assert compute_gpqa_reward(response, 1, metadata=dict(metadata)) == 0.0
 
     @pytest.mark.parametrize("marker", _ANSWER_MARKERS)
     def test_reasoning_delimiters_ignore_distractor_in_thought(self, marker):
