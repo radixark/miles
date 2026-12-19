@@ -43,7 +43,7 @@ prerequisites; without CUDA the layout and apply tests skip, and any other missi
 From the Miles checkout, run each command in a fresh process:
 
 ```bash
-for test in test_gpu_delta_encoder test_gpu_delta_layout_cuda test_host_cuda test_apply_cuda; do
+for test in test_gap test_gpu_delta_encoder test_gpu_delta_layout_cuda test_host_cuda test_apply_cuda; do
   python -m pytest -q "tests/manual/gpu_delta/$test.py"
 done
 # DE allocation and decoding, once per ambient allocator mode.

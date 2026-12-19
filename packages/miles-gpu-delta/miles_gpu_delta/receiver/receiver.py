@@ -7,6 +7,7 @@ import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 import torch
@@ -23,6 +24,19 @@ from miles_gpu_delta.utils.host import HostArena
 from miles_gpu_delta.utils.host_worker import copy_bytes
 from miles_gpu_delta.utils.publication import CODECS, DTYPE_BYTES, FRAME_BYTES, plan_digest
 from miles_gpu_delta.utils.transfer import PinnedByteBuffer, PinnedInt64Buffer
+
+
+@dataclass(frozen=True)
+class _DirectBatchPlan:
+    """Cached direct-scatter piece geometry for one batch's CUDA-eligible tensors."""
+
+    ordinals: np.ndarray
+    piece_counts: np.ndarray
+    src_offsets: np.ndarray
+    src_spans: np.ndarray
+    desc_offsets: np.ndarray
+    target_ptrs: np.ndarray
+    all_single_piece: bool
 
 
 class _ApplySlab:
@@ -139,6 +153,8 @@ class GpuDeltaBackend:
         self.meta_ready_events = None
         self.decode_host_meta = PinnedInt64Buffer(self.device.index)
         self.gather_host_meta = PinnedInt64Buffer(self.device.index)
+        self.direct_jobs_host_meta = PinnedInt64Buffer(self.device.index)
+        self.direct_descriptors_gpu = None
         self.raw_pinned_buf = PinnedByteBuffer(self.device.index, align_bytes=1 << 20)
 
     def prepare(self, request, cancelled=None):
@@ -167,7 +183,8 @@ class GpuDeltaBackend:
         self.error = self.error_host = None
         self.apply_done_event = None
         self.decoded_ready = self.decoded_free = self.meta_ready_events = None
-        self.decode_host_meta = self.gather_host_meta = None
+        self.decode_host_meta = self.gather_host_meta = self.direct_jobs_host_meta = None
+        self.direct_descriptors_gpu = None
         if self.raw_pinned_buf is not None:
             self.raw_pinned_buf.clear()
             self.raw_pinned_buf = None
@@ -235,6 +252,9 @@ class _BindingTable:
             () if binding.is_raw else apply_geometry((binding,), size, cpu_storages)
             for binding, size in zip(self.bindings, self.nbytes.tolist(), strict=True)
         )
+        from miles_gpu_delta.utils.gap import pack_direct_descriptors
+
+        self.direct_eligible, self.direct_descriptors, self.direct_pieces = pack_direct_descriptors(self.apply_pieces)
 
     def plan_batches(self, groups, previous):
         from miles_gpu_delta.utils.apply import group_apply
@@ -262,6 +282,51 @@ class _BindingTable:
                 plan = np.stack((ordinals, offsets)), int(offsets[-1] + sizes[-1]), group
             plans.append(plan)
         return plans
+
+    def plan_direct_batches(self, groups, previous):
+        """Partition each batch into dense-fallback tensors (first) and direct-scatter CUDA tensors (second)."""
+        self.ensure_geometry()
+        fallback_groups = []
+        direct_plans = []
+        for rows in groups:
+            if not len(rows):
+                fallback_groups.append(rows)
+                direct_plans.append(None)
+                continue
+            eligible = self.direct_eligible[rows]
+            fallback_groups.append(rows[~eligible])
+            direct_rows = rows[eligible]
+            if not len(direct_rows):
+                direct_plans.append(None)
+                continue
+            ordinals = self.ordinals[direct_rows]
+            piece_counts = []
+            src_offsets = []
+            src_spans = []
+            desc_offsets = []
+            target_ptrs = []
+            for row in direct_rows.tolist():
+                entries = self.direct_pieces[row]
+                piece_counts.append(len(entries))
+                for src_off, src_span, desc_off, tgt_ptr in entries:
+                    src_offsets.append(src_off)
+                    src_spans.append(src_span)
+                    desc_offsets.append(desc_off)
+                    target_ptrs.append(tgt_ptr)
+            pc_arr = np.asarray(piece_counts, dtype=np.int64)
+            direct_plans.append(
+                _DirectBatchPlan(
+                    ordinals=ordinals,
+                    piece_counts=pc_arr,
+                    src_offsets=np.asarray(src_offsets, dtype=np.int64),
+                    src_spans=np.asarray(src_spans, dtype=np.int64),
+                    desc_offsets=np.asarray(desc_offsets, dtype=np.int64),
+                    target_ptrs=np.asarray(target_ptrs, dtype=np.int64),
+                    all_single_piece=bool(np.all(pc_arr == 1)),
+                )
+            )
+        fallback_plans = self.plan_batches(fallback_groups, previous)
+        return fallback_plans, direct_plans
 
     def select(self, tensors):
         # Index only the two required fields instead of copying all 56-byte structured records.
@@ -291,9 +356,9 @@ def _build_flat_plan(plans):
 
 
 @profiling.annotate("gpu_delta.prepare.layer_plan")
-def _plan_layers(backend, table, rows):
+def _plan_layers(backend, table, rows, direct=False):
     """Cache membership, canonical offsets and apply geometry, never wire frames."""
-    key = rows.tobytes()
+    key = (rows.tobytes(), bool(direct))
     if backend.batch_plan is None or backend.batch_plan[0] != key:
         active = np.zeros(len(table.bindings), dtype=bool)
         active[rows] = True
@@ -307,8 +372,11 @@ def _plan_layers(backend, table, rows):
             for start in range(0, len(model_layers), layers_per_batch)
         )
         previous = backend.batch_plan[1] if backend.batch_plan is not None else ()
-        plans = table.plan_batches(groups, previous)
-        backend.batch_plan = key, plans, _build_flat_plan(plans)
+        if direct:
+            plans, direct_plans = table.plan_direct_batches(groups, previous)
+        else:
+            plans, direct_plans = table.plan_batches(groups, previous), None
+        backend.batch_plan = key, plans, _build_flat_plan(plans), direct_plans
     return backend.batch_plan[1]
 
 
@@ -343,6 +411,114 @@ def _plan_decode(plans, publication, offsets, flat_plan=None):
     else:
         gaps = [np.empty((0, 2), dtype=np.int64)] * len(plans)
     return table, np.diff(frame_ends).tolist(), gaps
+
+
+@profiling.annotate("gpu_delta.prepare.direct_frame_plan")
+def _plan_direct_decode(plans, direct_plans, publication, offsets, flat_plan=None):
+    """Build combined [fallback, direct] frame table and vectorized per-batch direct scatter jobs."""
+    fb_table, fb_counts, fb_gaps = _plan_decode(plans, publication, offsets, flat_plan=flat_plan)
+    n_batches = len(plans)
+    if not n_batches:
+        empty_jobs = np.empty((4, 0), dtype=np.int64)
+        return fb_table, fb_counts, [], fb_gaps, empty_jobs, []
+
+    direct_counts = [0] * n_batches
+    dir_tables: list[np.ndarray] = []
+    job_chunks: list[np.ndarray] = []
+    job_slices: list[tuple[int, int]] = []
+    job_cursor = 0
+    pub_frames = publication.frames
+    pub_tensors = publication.tensors
+
+    for idx, dp in enumerate(direct_plans):
+        if dp is None or not len(dp.ordinals):
+            job_slices.append((job_cursor, job_cursor))
+            continue
+        tensors = pub_tensors[dp.ordinals]
+        fc = tensors["frame_count"]
+        n_dir = int(fc.sum())
+        direct_counts[idx] = n_dir
+        if not n_dir:
+            job_slices.append((job_cursor, job_cursor))
+            continue
+        starts = tensors["frame_start"] - (np.cumsum(fc) - fc)
+        indices = np.repeat(starts, fc) + np.arange(n_dir, dtype=np.int64)
+        dtable = np.empty((4, n_dir), dtype=np.int64)
+        for row in range(4):
+            np.take(pub_frames[row], indices, out=dtable[row])
+        dtable[0] += np.repeat(offsets[dp.ordinals], fc)
+        dir_tables.append(dtable)
+
+        dec_off = dtable[3]
+        dec_bytes = dtable[2]
+        if dp.all_single_piece:
+            f_ids = np.arange(n_dir, dtype=np.int64)
+            f_off, f_len = dec_off, dec_bytes
+            p_src = np.repeat(dp.src_offsets, fc)
+            p_span = np.repeat(dp.src_spans, fc)
+            p_desc = np.repeat(dp.desc_offsets, fc)
+            p_tgt = np.repeat(dp.target_ptrs, fc)
+        else:
+            # Multi-piece bindings: expand each direct frame across all pieces of its tensor.
+            f_pc = np.repeat(dp.piece_counts, fc)
+            p_starts = np.cumsum(dp.piece_counts) - dp.piece_counts
+            base_p = np.repeat(p_starts, fc)
+            n_pairs = int(f_pc.sum())
+            f_ids = np.repeat(np.arange(n_dir, dtype=np.int64), f_pc)
+            p_ids = np.repeat(base_p, f_pc) + (
+                np.arange(n_pairs, dtype=np.int64) - np.repeat(np.cumsum(f_pc) - f_pc, f_pc)
+            )
+            f_off, f_len = dec_off[f_ids], dec_bytes[f_ids]
+            p_src, p_span = dp.src_offsets[p_ids], dp.src_spans[p_ids]
+            p_desc, p_tgt = dp.desc_offsets[p_ids], dp.target_ptrs[p_ids]
+
+        overlap = (f_off + f_len > p_src) & (f_off < p_src + p_span)
+        n_ov = int(overlap.sum())
+        if n_ov:
+            chunk = np.empty((4, n_ov), dtype=np.int64)
+            chunk[0] = f_ids[overlap]
+            chunk[1] = f_off[overlap] - p_src[overlap]
+            chunk[2] = p_desc[overlap]
+            chunk[3] = p_tgt[overlap]
+            job_chunks.append(chunk)
+            job_slices.append((job_cursor, job_cursor + n_ov))
+            job_cursor += n_ov
+        else:
+            job_slices.append((job_cursor, job_cursor))
+
+    total_counts = [fb + dr for fb, dr in zip(fb_counts, direct_counts, strict=True)]
+    total_frames = sum(total_counts)
+    total_fb = fb_table.shape[1]
+    if total_fb == 0:
+        if len(dir_tables) == 1:
+            frame_table = dir_tables[0]
+        elif dir_tables:
+            frame_table = np.concatenate(dir_tables, axis=1)
+        else:
+            frame_table = np.empty((4, 0), dtype=np.int64)
+    elif not dir_tables:
+        frame_table = fb_table
+    else:
+        frame_table = np.empty((4, total_frames), dtype=np.int64)
+        fb_pos = dst_pos = dt_idx = 0
+        for fb_c, dr_c in zip(fb_counts, direct_counts, strict=True):
+            if fb_c:
+                frame_table[:, dst_pos : dst_pos + fb_c] = fb_table[:, fb_pos : fb_pos + fb_c]
+                fb_pos += fb_c
+                dst_pos += fb_c
+            if dr_c:
+                dt = dir_tables[dt_idx]
+                dt_idx += 1
+                frame_table[:, dst_pos : dst_pos + dr_c] = dt
+                dst_pos += dr_c
+
+    if len(job_chunks) == 1:
+        direct_jobs_np = job_chunks[0]
+    elif job_chunks:
+        direct_jobs_np = np.concatenate(job_chunks, axis=1)
+    else:
+        direct_jobs_np = np.empty((4, 0), dtype=np.int64)
+    return frame_table, total_counts, direct_counts, fb_gaps, direct_jobs_np, job_slices
 
 
 @profiling.annotate("gpu_delta.prepare.canonical_plan")
@@ -424,6 +600,12 @@ class PreparedDelta:
         self.status_checks = []
         self.error = None
         self.error_host = None
+        self._direct_counts = None
+        self._direct_jobs_np = None
+        self._direct_job_slices = []
+        self._direct_jobs_gpu = None
+        self._direct_jobs_host = None
+        self._direct_descriptors_gpu = None
         self.backend, self.device = backend, backend.device
 
     @profiling.annotate("gpu_delta.prepare.layout")
@@ -452,15 +634,36 @@ class PreparedDelta:
 
         tensors_started = time.perf_counter()
         compressed, raw_rows, self.derived, self.computed = table.select(publication.tensors)
+        use_direct = bool(getattr(self.decoder, "supports_direct_apply", False))
         previous_plan = backend.batch_plan
-        self.static_plans = _plan_layers(backend, table, compressed)
+        self.static_plans = _plan_layers(backend, table, compressed, direct=use_direct)
         self.timings["host_batch_plan_reused"] = int(previous_plan is not None and backend.batch_plan is previous_plan)
-        frame_table, frame_counts, self.gaps = _plan_decode(
-            self.static_plans,
-            publication,
-            self.host_snapshot.offsets,
-            flat_plan=backend.batch_plan[2],
-        )
+        direct_plans = backend.batch_plan[3] if len(backend.batch_plan) > 3 else None
+        if use_direct and direct_plans is not None:
+            (
+                frame_table,
+                frame_counts,
+                self._direct_counts,
+                self.gaps,
+                self._direct_jobs_np,
+                self._direct_job_slices,
+            ) = _plan_direct_decode(
+                self.static_plans,
+                direct_plans,
+                publication,
+                self.host_snapshot.offsets,
+                flat_plan=backend.batch_plan[2],
+            )
+        else:
+            self._direct_counts = None
+            self._direct_jobs_np = None
+            self._direct_job_slices = []
+            frame_table, frame_counts, self.gaps = _plan_decode(
+                self.static_plans,
+                publication,
+                self.host_snapshot.offsets,
+                flat_plan=backend.batch_plan[2],
+            )
         self.max_decoded = max((plan[1] for plan in self.static_plans), default=0)
         self.matrix_tensor_count = len(compressed)
         self.raw_tensor_count = len(raw_rows)
@@ -501,6 +704,8 @@ class PreparedDelta:
             layers_per_batch=backend.layers_per_batch,
             compressed_tensors=self.matrix_tensor_count,
             de_host_input_bytes=int(frame_table[1].sum()) if self.hardware else 0,
+            direct_apply_frames=sum(self._direct_counts) if self._direct_counts else 0,
+            direct_apply_jobs=int(self._direct_jobs_np.shape[1]) if self._direct_jobs_np is not None else 0,
             decoded_zero_ranges=sum(map(len, self.gaps)),
             decoded_zero_bytes=sum(int(gaps[:, 1].sum()) for gaps in self.gaps if len(gaps)),
         )
@@ -578,6 +783,7 @@ class PreparedDelta:
                 ),
             )
             slab, slab_uploaded_bytes = self._get_or_build_apply_slab()
+            direct_meta_bytes = self._upload_direct_metadata()
         self._prepare_decode_plan(frame_table, frame_counts)
         # PREPARED includes small input transfers, never output-slot allocation,
         # decoding or synchronization with rollout. The fixed apply kernel
@@ -587,7 +793,7 @@ class PreparedDelta:
         ready[1].record(self.io_stream)
         raw_group = self.raw_slab.groups[0] if self.raw_slab is not None else None
         self.timings.update(
-            apply_metadata_h2d_bytes=slab_uploaded_bytes + self._raw_metadata_h2d_bytes,
+            apply_metadata_h2d_bytes=slab_uploaded_bytes + self._raw_metadata_h2d_bytes + direct_meta_bytes,
             apply_descriptor_h2d_bytes=slab.descriptor_bytes
             + (raw_group.metadata_size * 8 if raw_group is not None else 0),
             apply_groups=sum(group is not None for _, _, group in self.static_plans) + int(raw_group is not None),
@@ -664,6 +870,43 @@ class PreparedDelta:
         self.derived = gpu_derived
         return raw_updates
 
+    def _upload_direct_metadata(self):
+        """Upload cached direct-scatter descriptors (once per backend) and per-update direct job table."""
+        uploaded = 0
+        if self._direct_jobs_np is None or not self._direct_jobs_np.shape[1]:
+            self._direct_jobs_gpu = self._direct_jobs_host = self._direct_descriptors_gpu = None
+            return 0
+        backend = self.backend
+        pin = torch.device(self.device).type == "cuda"
+        desc_gpu = getattr(backend, "direct_descriptors_gpu", None)
+        if desc_gpu is None:
+            desc_np = backend.binding_table.direct_descriptors
+            desc_host = torch.empty(len(desc_np), dtype=torch.int64, pin_memory=pin)
+            desc_host.numpy()[:] = desc_np
+            desc_gpu = desc_host.to(self.device, non_blocking=pin)
+            if isinstance(backend, GpuDeltaBackend):
+                backend.direct_descriptors_gpu = desc_gpu
+            self._staged_direct_desc = desc_host
+            uploaded += desc_gpu.nbytes
+        self._direct_descriptors_gpu = desc_gpu
+
+        jobs_np = self._direct_jobs_np
+        jobs_buf = backend.direct_jobs_host_meta if isinstance(backend, GpuDeltaBackend) else None
+        jobs_host = (
+            jobs_buf.view(jobs_np.shape)
+            if pin and jobs_buf is not None
+            else torch.empty(jobs_np.shape, dtype=torch.int64, pin_memory=pin)
+        )
+        jobs_host.numpy()[:] = jobs_np
+        jobs_gpu = jobs_host.to(self.device, non_blocking=pin)
+        if pin:
+            jobs_gpu.record_stream(self.stream)
+            desc_gpu.record_stream(self.stream)
+        self._direct_jobs_host = jobs_host
+        self._direct_jobs_gpu = jobs_gpu
+        uploaded += jobs_gpu.nbytes
+        return uploaded
+
     def _prepare_decode_plan(self, frame_table, frame_counts):
         """Upload the decoder's frame table and bind each decode batch's status check to the sticky error."""
         self.workspace = self.decode_plan = None
@@ -675,6 +918,7 @@ class PreparedDelta:
                 frame_counts,
                 self.backend.host_arena.tensor,
                 self.io_stream if self.hardware else self.stream,
+                direct_counts=self._direct_counts,
                 alloc_pinned=decode_meta_buf.view if decode_meta_buf is not None else None,
                 alloc_gather_pinned=gather_meta_buf.view if gather_meta_buf is not None else None,
             )
@@ -781,12 +1025,23 @@ class PreparedDelta:
         for index, decode in enumerate(decoders):
             scratch = self.decoded[index % slots]
             batch_gaps = self.gaps[index]
+            direct_apply = None
+            if self._direct_jobs_gpu is not None and index < len(self._direct_job_slices):
+                j_start, j_end = self._direct_job_slices[index]
+                if j_end > j_start:
+                    direct_apply = partial(
+                        decode.direct_apply,
+                        self._direct_jobs_gpu[:, j_start:j_end],
+                        self._direct_descriptors_gpu,
+                        self.error,
+                    )
             self.batches.append(
                 _PreparedBatch(
                     decode,
                     apply_calls[index],
                     [scratch[offset : offset + size] for offset, size in batch_gaps] if len(batch_gaps) else [],
                     self.status_checks[index],
+                    direct_apply=direct_apply,
                 )
             )
         self.timings.update(
@@ -955,6 +1210,10 @@ class PreparedDelta:
         if self.raw_slab is not None:
             self.raw_slab.release_staged_metadata()
         self.raw_apply = self.raw_masks = self.raw_slab = self.apply_slab = None
+        self._staged_direct_desc = None
+        self._direct_jobs_gpu = self._direct_jobs_host = self._direct_descriptors_gpu = None
+        self._direct_jobs_np = self._direct_counts = None
+        self._direct_job_slices = []
         self.cpu_mirrors.clear()
         self.cpu_storages.clear()
         self.cpu_target_groups.clear()

@@ -58,11 +58,14 @@ Enable GPU-delta via Miles's custom weight-transfer protocol mode:
   and parallelism are part of the receiver contract.
 - The dedicated eval fleet loads standard HF snapshots like every other transfer mode.
 
-The codecs are `snappy-zstd`, `lz4-zstd`, `lz4`, `bitcomp-zstd` (default) and `bitcomp`.
-`*-zstd` wraps the inner codec with GPU Zstd on the trainer and CPU Zstd on the receiver;
-`lz4` and `bitcomp` skip both outer stages. Bitcomp always uses the sparse algorithm with
-lossless U8 bytes and no quantization; LZ4 uses byte input with bitshuffle disabled.
-Neither adds a weight-layout transform. Scalars and vectors carry uncompressed XOR masks;
+The codecs are `snappy-zstd`, `lz4-zstd`, `lz4`, `bitcomp-zstd` (default), `bitcomp`,
+`gap-zstd` and `gap`. `*-zstd` wraps the inner codec with GPU Zstd on the trainer and CPU
+Zstd on the receiver; `lz4`, `bitcomp` and `gap` skip both outer stages. Bitcomp always
+uses the sparse algorithm with lossless U8 bytes and no quantization; LZ4 uses byte input
+with bitshuffle disabled. `gap` encodes only the non-zero XOR positions as split 3-byte
+delta-gap and 1-byte value planes and scatters directly into CUDA target layouts with zero
+decoded HBM scratch (`gap-zstd` adds outer Zstd). None adds a weight-layout transform.
+Scalars and vectors carry uncompressed XOR masks;
 the `overwrite` encoding belongs to disk-delta. The trainer reads `GPU_DELTA_CODEC`,
 `GPU_DELTA_INITIAL_SYNC_CODEC` and `GPU_DELTA_FRAME_BYTES` once at launch (see the
 development guide); receivers take the codec and frame size from each authenticated
