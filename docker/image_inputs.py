@@ -33,11 +33,14 @@ COMMON_INPUT_GLOBS = (
     "docker/build.py",
     "docker/image_inputs.py",
     "docker/install-kube-tools.sh",
+    "docker/install_checkpoint_upload.py",
     "requirements.txt",
+    "setup.py",
 )
 
 INPUT_GLOBS_BY_HARDWARE = {
     "cuda": (
+        "docker/install-msc.sh",
         "docker/Dockerfile",
         "docker/Dockerfile.dockerignore",
         "docker/Dockerfile.rubin",
@@ -46,6 +49,7 @@ INPUT_GLOBS_BY_HARDWARE = {
         "docker/patch/*",
     ),
     "rocm": (
+        "docker/install-msc.sh",
         "docker/Dockerfile.rocm",
         "docker/Dockerfile.rocm.dockerignore",
         "docker/amd_patch/*",

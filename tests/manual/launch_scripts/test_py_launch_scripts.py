@@ -57,6 +57,12 @@ def _nemotron_checkpoint(sandbox: Path) -> dict[str, object]:
 _SCRIPTS_WHOSE_DEFAULTS_ARE_UNSUPPORTED: dict[str, Callable[[Path], dict[str, object]]] = {
     "scripts/amd/run_glm5_2_744b_a40b.py": lambda sandbox: _glm_checkpoint(sandbox, "GLM-5.2_5layer", 5),
     "scripts/run_deepseek_v4.py": lambda sandbox: {"model_name": "DeepSeek-V4-Flash-FP8-4layer"},
+    # convert_checkpoint locks a file under model_dir, which must be writable while recording
+    "scripts/run_deepseek_v4_1.py": lambda sandbox: {
+        "model_name": "DeepSeek-V4.1-Flash-1214",
+        "model_dir": str(sandbox / "models"),
+    },
+    "scripts/run_ergo.py": lambda sandbox: {"model_dir": str(sandbox / "models")},
     "scripts/run_glm5_744b_a40b.py": lambda sandbox: _glm_checkpoint(sandbox, "GLM-5", 78),
     "scripts/run_glm5_2_744b_a40b.py": lambda sandbox: _glm_checkpoint(sandbox, "GLM-5.2", 78),
     "scripts/run_inkling.py": lambda sandbox: {"model_name": "Inkling-4layer"},
@@ -69,6 +75,11 @@ _SCRIPTS_WHOSE_DEFAULTS_ARE_UNSUPPORTED: dict[str, Callable[[Path], dict[str, ob
     "scripts/run_nemotron_3_nano_4b_fsdp.py": _nemotron_checkpoint,
     "scripts/run_nemotron_3_ultra_550b_a55b.py": lambda sandbox: {
         "model_name": "NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16-4layer"
+    },
+    "scripts/tpu/run_multislice_tpu_sync.py": lambda _sandbox: {
+        "head_ip": "10.0.0.1",
+        "rollout_hosts": "10.0.1.1",
+        "node_rank": 1,
     },
 }
 
@@ -205,7 +216,9 @@ class TestDiscovery:
     def test_every_environment_knob_a_model_script_reads_is_frozen(self):
         """The snapshots now pin expanded model args, so a developer's exported override would fail them."""
         knobs = set()
-        for script in sorted((REPO_ROOT / "scripts" / "models").iterdir()):
+        # model_args_utils holds the helpers model scripts call, so its knobs reach the args too.
+        helpers = REPO_ROOT / "miles" / "utils" / "external_utils" / "model_args_utils.py"
+        for script in [*sorted((REPO_ROOT / "scripts" / "models").iterdir()), helpers]:
             if not script.is_file():
                 continue
             text = script.read_text()

@@ -1141,7 +1141,7 @@ class TestKeyOf:
         assert controller.key_of(_pod(TRAINER_POOL_ID, 1)) == _key(TRAINER_POOL_ID, 1)
 
     def test_keys_every_sub_node_inference_pod_of_one_node_by_the_same_trainer(self):
-        """The loop hands a pod exactly one key, so a trainer seating several inference pods needs one key."""
+        """`key_of` gives a pod exactly one key, so a trainer seating several inference pods needs one key."""
         controller = _controller(FakeCoreV1(), _sub_node_layout())
 
         assert [controller.key_of(_pod(INFERENCE_POOL_ID, index)) for index in range(4)] == [
@@ -1323,7 +1323,7 @@ class PairingHarness:
         self.loop = ReconcileLoop(
             source=self.source,
             reconcile=self.controller.reconcile,
-            key_map=self.controller.key_of,
+            key_map=lambda pod: frozenset({self.controller.key_of(pod)}),
             clock=self.clock,
             resync_period=60.0,
         )

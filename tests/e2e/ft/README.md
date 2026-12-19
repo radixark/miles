@@ -184,7 +184,9 @@ Type: comparison (baseline=normal DP, target=indep_dp)
 Steps: 2 (NUM_STEPS)
 Compare: dumps rel <= 0.0085; metrics rtol=1e-2, atol=1e-8
 
-1. Baseline: normal DP on debug rollout data (real engines in a real-rollout mode)
+1. Baseline: normal DP on debug rollout data (real engines in a real-rollout mode), plus --enable-witness:
+   the target's witness keeps every row in training under the delayed split, so the baseline must too, or it
+   leaves the zero-advantage rows out and trains a differently packed batch
 2. Target: the same arguments plus get_ft_args(mode), which is --use-fault-tolerance
    --enable-event-analyzer --enable-witness --mooncake-replica-num 2
    --ft-components <the mode's ft_components> --api-server-port 0

@@ -3,7 +3,7 @@ import glob
 import json
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 
 import safetensors
@@ -41,13 +41,19 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             or None  # config-access-exempt: HF models without query LoRA omit q_lora_rank
         )
         self._owned_towers: set[str] | None = None
+        # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
+        self.yields_rank_local_experts = self.args.update_weight_transfer_mode == "ici"
 
     def _iter_hf_param_units(self, weights, *, materialize):
-        # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
-        local_experts = self.args.update_weight_transfer_mode == "ici"
         owned_towers: set[str] | None = set() if self._owned_towers is None else None
+        engine_size = self.args.rollout_num_gpus_per_engine if self.yields_rank_local_experts else None
         for name, tensor in hf_weights(
-            self.model, complete_across_pp=self.placement.gather_pp, local_experts=local_experts
+            self.model,
+            complete_across_pp=self.placement.gather_pp,
+            local_experts=self.yields_rank_local_experts,
+            engine_size=engine_size,
+            engine_dtypes=self._engine_dtypes,
+            gather_fsdp=self.placement.gather_fsdp,
         ):
             if owned_towers is not None and is_tower_key(name):
                 owned_towers.add(name)
@@ -66,8 +72,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
         )
 
     def _to_engine_dtype(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
-        # experts split out of a grouped checkpoint tensor take its dtype
-        target = self._engine_dtypes.get(name) or self._engine_dtypes.get(_grouped_expert_name(name))
+        target = self._engine_dtypes.get(name)
         if target is None or tensor.dtype == target or not tensor.is_floating_point():
             return tensor
         return tensor.to(target)
@@ -86,7 +91,13 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
 
 
 def hf_weights(
-    trainer, *, complete_across_pp: bool = True, local_experts: bool = False
+    trainer,
+    *,
+    complete_across_pp: bool = True,
+    local_experts: bool = False,
+    engine_size: int | None = None,
+    engine_dtypes: Mapping[str, torch.dtype] | None = None,
+    gather_fsdp: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     # FSDP2 CPU offload keeps the shards on the host; gather_full_param moves one tensor at a time
     offloaded = (
@@ -97,7 +108,14 @@ def hf_weights(
         for part in trainer.model_parts:
             part.to(current_platform.current_device())
     try:
-        yield from _hf_weights_on_device(trainer, complete_across_pp=complete_across_pp, local_experts=local_experts)
+        yield from _hf_weights_on_device(
+            trainer,
+            complete_across_pp=complete_across_pp,
+            local_experts=local_experts,
+            engine_size=engine_size,
+            engine_dtypes=engine_dtypes,
+            gather_fsdp=gather_fsdp,
+        )
     finally:
         if offloaded:
             for part in trainer.model_parts:
@@ -131,13 +149,40 @@ def _stage_process_groups(stage_ranks: tuple[tuple[int, ...], ...]) -> tuple:
 _GROUPED_EXPERTS = ".routed_experts."
 
 
+def adapter_splits_experts_per_rank(sd_adapter) -> bool:
+    """Whether ``sd_adapter`` converts grouped routed experts into per-expert HF keys (which differ per rank)."""
+    from_hf_map = (
+        getattr(sd_adapter, "from_hf_map", None) or {}
+    )  # config-access-exempt: StateDictAdapter subclasses expose from_hf_map
+    return any(
+        _GROUPED_EXPERTS in tt_key and hf_key.count("{}") > tt_key.count("{}")
+        for hf_key, tt_key in from_hf_map.items()
+        if isinstance(tt_key, str)
+    )
+
+
 def _hf_weights_on_device(
-    trainer, *, complete_across_pp: bool, local_experts: bool
+    trainer,
+    *,
+    complete_across_pp: bool,
+    local_experts: bool,
+    engine_size: int | None = None,
+    engine_dtypes: Mapping[str, torch.dtype] | None = None,
+    gather_fsdp: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     sd_adapter = _state_dict_adapter(trainer)
     state = {
         k: v for part in trainer.model_parts for k, v in part.state_dict().items() if not lora_names.is_adapter_key(k)
     }
+    if not gather_fsdp:
+        if trainer.parallelism.get_optional_mesh("pp") is not None:
+            raise NotImplementedError("local FSDP weight export does not support PP yet")
+        device = current_platform.current_device()
+        dense = {k: _on_device(v, device) for k, v in state.items() if _GROUPED_EXPERTS not in k}
+        yield from sorted(sd_adapter.to_hf(dense).items())
+        for key in sorted(k for k in state if _GROUPED_EXPERTS in k):
+            yield from sorted(sd_adapter.to_hf({key: _on_device(state[key], device)}).items())
+        return
     layout = _StageLayout.from_trainer(trainer, complete_across_pp=complete_across_pp)
 
     dense = {k: v for k, v in state.items() if _GROUPED_EXPERTS not in k}
@@ -145,7 +190,10 @@ def _hf_weights_on_device(
 
     mine = sorted(k for k in state if _GROUPED_EXPERTS in k)
     if local_experts:
-        yield from _local_experts(sd_adapter, state, mine)
+        assert (
+            engine_size is not None and engine_dtypes is not None
+        ), "local experts go to a rank of an engine; pass the engine's size and checkpoint dtypes"
+        yield from _local_experts(sd_adapter, state, mine, engine_size=engine_size, engine_dtypes=engine_dtypes)
         return
     everyone: list = [None] * layout.world
     dist.all_gather_object(everyone, mine)
@@ -153,16 +201,51 @@ def _hf_weights_on_device(
         yield from layout.stream(sd_adapter.to_hf({key: gather_full_param(state[key])}) if key in state else {})
 
 
-def _local_experts(sd_adapter, state, keys: list[str]) -> Iterator[tuple[str, torch.Tensor]]:
-    """This rank's experts as whole HF tensors on its device, named by their global expert ids."""
-    rank, world = dist.get_rank(), dist.get_world_size()
+def _local_experts(
+    sd_adapter, state, keys: list[str], *, engine_size: int, engine_dtypes: Mapping[str, torch.dtype]
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """This rank's experts as whole HF tensors on its device, grouped for GPT-OSS or named by global expert id.
+
+    Trainer rank i feeds TP rank i % k of an engine of k = ``engine_size`` devices (ICI pairs engine slice rank d with
+    trainer rank (d - trainer ranks) % trainer ranks), which loads only EP shard i % k of k. So rank i must hold
+    exactly that shard: FSDP over one engine's worth of ranks (k = trainer ranks), or HSDP whose shard group is one
+    engine (experts Shard(0) along dp_shard = k, replicated along dp_replicate). Any other split is refused below."""
+    rank, world = dist.get_rank() % engine_size, engine_size
     device = current_platform.current_device()
+    if adapter_splits_experts_per_rank(sd_adapter):
+        yield from _split_local_experts(sd_adapter, state, keys, device=device, rank=rank, world=world)
+        return
+    fused = type(sd_adapter).__name__ == "GptOssStateDictAdapter"
+    expert_name = _FUSED_EXPERT_NAME if fused else _GROUPED_EXPERT_NAME
+    # the adapter's cost is per call, not per tensor, so keys of one torchtitan layout convert together
+    keys_by_layout: dict[tuple[int, int], list[str]] = {}
+    for key in keys:
+        keys_by_layout.setdefault((state[key].shape[1:-1].numel(), state[key].shape[-1]), []).append(key)
+    for rows_by_columns, layout_keys in keys_by_layout.items():
+        # converted where the shards live: under FSDP CPU offload each tensor reaches the device only as it goes out
+        converted = sd_adapter.to_hf({key: state[key].detach() for key in layout_keys})
+        not_grouped = [name for name in converted if not expert_name.search(name)]
+        assert (
+            converted and not not_grouped
+        ), f"the adapter converted {layout_keys} to {list(converted)}, not grouped experts"
+        yield from _grouped_experts(
+            converted,
+            rows_by_columns=rows_by_columns,
+            fused=fused,
+            engine_dtypes=engine_dtypes,
+            device=device,
+            rank=rank,
+            world=world,
+        )
+
+
+def _split_local_experts(
+    sd_adapter, state, keys: list[str], *, device: torch.device, rank: int, world: int
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """An adapter that splits experts itself (DeepSeek-V3, GLM) returns this rank's experts as plain tensors."""
     for key in keys:
         # under FSDP CPU offload the shards live on the host; the bucket goes out from the device
         converted = sd_adapter.to_hf({key: _on_device(state[key], device)})
-        if any(_GROUPED_EXPERT_NAME.search(name) for name in converted):
-            yield from _grouped_experts_by_id(converted, titan_shape=state[key].shape, rank=rank, world=world)
-            continue
         assert not any(isinstance(v, DTensor) for v in converted.values()), f"{key} is sharded within an expert"
         num_experts = state[key].shape[0]
         # the adapter records the split under the names it converts to, which may not be the grouped key's own
@@ -176,28 +259,32 @@ def _local_experts(sd_adapter, state, keys: list[str]) -> Iterator[tuple[str, to
         assert (start, end) == (
             rank * num_experts // world,
             (rank + 1) * num_experts // world,
-        ), f"rank {rank} holds experts [{start}, {end}) of {key}, not the engine's even split over {world} ranks"
+        ), f"EP rank {rank} holds experts [{start}, {end}) of {key}, not the engine's even split over {world} ranks"
         yield from converted.items()
 
 
 # a grouped HF expert tensor's layout -> the per-expert projections stacked along its rows, in order
 _PER_EXPERT_PROJECTIONS = {"gate_up_proj": ("gate_proj", "up_proj"), "down_proj": ("down_proj",)}
-_GROUPED_LAYOUT = {
-    projection: layout for layout, projections in _PER_EXPERT_PROJECTIONS.items() for projection in projections
-}
-_GROUPED_EXPERT_NAME = re.compile(rf"\.experts\.({'|'.join(_PER_EXPERT_PROJECTIONS)})$")
-_PER_EXPERT_NAME = re.compile(rf"\.experts\.\d+\.({'|'.join(_GROUPED_LAYOUT)})\.weight$")
+_EXPERT_PROJECTION = rf"\.experts\.({'|'.join(_PER_EXPERT_PROJECTIONS)})"
+_GROUPED_EXPERT_NAME = re.compile(rf"{_EXPERT_PROJECTION}$")
+_FUSED_EXPERT_NAME = re.compile(rf"{_EXPERT_PROJECTION}(_bias)?$")
 
 
-def _grouped_experts_by_id(
-    converted: dict[str, DTensor], *, titan_shape: torch.Size, rank: int, world: int
+def _grouped_experts(
+    converted: dict[str, DTensor],
+    *,
+    rows_by_columns: tuple[int, int],
+    fused: bool,
+    engine_dtypes: Mapping[str, torch.dtype],
+    device: torch.device,
+    rank: int,
+    world: int,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """An adapter that keeps HF's grouped expert layout (Qwen3.5-MoE: experts.gate_up_proj [E, 2F, D]) returns this
-    rank's Shard(0) slice still as a DTensor. The engine's grouped loader indexes all E experts, so this rank's experts
-    go out under the per-expert names the engine also loads (experts.{id}.gate_proj.weight).
+    """Send whole experts from the shard owned by the paired engine rank.
 
-    Rank r must hold the engine EP rank r's experts, whole: FSDP alone (trainer EP = 1) or trainer EP over every
-    rank both put them there."""
+    GPT-OSS loads the HF tensors directly, including biases and interleaved gate/up rows. Qwen's grouped
+    loader indexes all experts, so send its local slice under per-expert names with global ids instead.
+    """
     for name, grouped in converted.items():
         assert isinstance(grouped, DTensor), f"{name} is not a DTensor sharded over the {world} ranks"
         num_experts = grouped.shape[0]
@@ -209,14 +296,21 @@ def _grouped_experts_by_id(
             local_shape == (num_experts // world, *grouped.shape[1:])
             and global_offset[0] == rank * num_experts // world
             and num_experts % world == 0
-        ), f"rank {rank} holds rows {global_offset[0]}+{local_shape} of {name}, not whole experts of an even split"
-        # the per-expert split takes rows of torchtitan's [E, out, in] layout (w13 [E, 2, F, D] -> [E, 2F, D]);
-        # an adapter that transposes them (gpt-oss: [E, D, 2F]) would send wrong per-expert tensors
-        rows_by_columns = (titan_shape[1:-1].numel(), titan_shape[-1])
+        ), (
+            f"this rank feeds engine EP rank {rank} of {world} but holds rows {global_offset[0]}+{local_shape} of "
+            f"{name} ({grouped.placements} over mesh {tuple(grouped.device_mesh.shape)}), not whole experts of an "
+            "even split"
+        )
+        # One move and cast per local tensor, including when FSDP offloads the shards to CPU.
+        local = grouped.to_local().to(device=device, dtype=engine_dtypes.get(name, grouped.dtype))
+        if fused:
+            yield name, local
+            continue
+        # Splitting rows is only valid for projections stacked in torchtitan's [E, out, in] layout.
         assert (
             tuple(grouped.shape[1:]) == rows_by_columns
-        ), f"{name} {tuple(grouped.shape)} is not torchtitan's {tuple(titan_shape)} with its projections stacked as rows"
-        yield from _per_expert(name, grouped.to_local(), first_expert=rank * num_experts // world)
+        ), f"{name} {tuple(grouped.shape)} is not torchtitan's {rows_by_columns} with its projections stacked as rows"
+        yield from _per_expert(name, local, first_expert=rank * num_experts // world)
 
 
 def _per_expert(name: str, local_experts: torch.Tensor, *, first_expert: int) -> Iterator[tuple[str, torch.Tensor]]:
@@ -225,14 +319,6 @@ def _per_expert(name: str, local_experts: torch.Tensor, *, first_expert: int) ->
     for offset, expert in enumerate(local_experts):
         for projection, weight in zip(projections, expert.chunk(len(projections)), strict=True):
             yield f"{experts_name}.{first_expert + offset}.{projection}.weight", weight
-
-
-def _grouped_expert_name(name: str) -> str:
-    """The grouped checkpoint name a per-expert name was split from: experts.7.up_proj.weight -> experts.gate_up_proj."""
-    match = _PER_EXPERT_NAME.search(name)
-    if match is None:
-        return name
-    return f"{name[: match.start()]}.experts.{_GROUPED_LAYOUT[match.group(1)]}"
 
 
 def _on_device(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:

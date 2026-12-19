@@ -111,8 +111,6 @@ jobs:
       MEGATRON_SOURCE_ROOT: /root/Megatron-LM
       MILES_TEST_DUMPS_ROOT: /data/miles_ci/dumps
       GITHUB_COMMIT_NAME: ${{ inputs.ref || github.sha }}_${{ github.event.pull_request.number || github.event.inputs.pull_number || 'non-pr' }}
-      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
-      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
       MILES_TEST_ENABLE_INFINITE_RUN: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.infinite_run) || 'false' }}
       # Persist shared JIT caches across job containers; see tests/ci/README.md.
       SGLANG_CACHE_DIR: /data/miles_ci/jit
@@ -140,6 +138,7 @@ jobs:
         with:
           ref: ${{ inputs.plan_already_resolved && inputs.ref || needs.plan.outputs.ref }}
           submodules: true
+          persist-credentials: false
 
       # local actions load from the checked-out ref, which may predate them (/rerun-test, release CI)
       - name: Checkout CI actions
@@ -148,10 +147,11 @@ jobs:
           ref: ${{ github.sha }}
           path: .ci-actions
           sparse-checkout: .github/actions
+          persist-credentials: false
 
       - name: Configure source paths
         shell: bash
-        run: echo "PYTHONPATH=$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT" >> "$GITHUB_ENV"
+        run: echo "PYTHONPATH=$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$GITHUB_WORKSPACE/packages/miles-gpu-delta:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT" >> "$GITHUB_ENV"
 
       - name: Keep NVSHMEM on NVLink (RoCE-only runners)
         # NVSHMEM cannot connect over RoCE from this bridge-network container: a NIC
@@ -227,6 +227,13 @@ jobs:
           python tests/ci/reconcile_dependencies.py \
             examples/multi_lora/requirements.txt requirements.txt
 
+      - name: Install workspace plugins
+        shell: bash
+        run: |
+          if [ -d packages/miles-gpu-delta ]; then
+            pip install -e packages/miles-gpu-delta --no-deps --no-build-isolation --break-system-packages
+          fi
+
       - name: Sync dependency sources
         if: ${{ !inputs.skip_dependency_install }}
         shell: bash
@@ -251,4 +258,7 @@ jobs:
 
       - name: Run tests
         shell: bash
+        env:
+          WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
         run: ${{ inputs.execute_command }}

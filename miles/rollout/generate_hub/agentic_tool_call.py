@@ -15,6 +15,7 @@ Agent function contract:
       prompt: ...,
       request_kwargs: dict,
       metadata: dict,       # sample.metadata — env-specific fields
+      api_key: str = ...,   # passed when --session-server-auth is enabled
       **kwargs,
   ) -> dict | None:
       ...
@@ -96,14 +97,19 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     t_start = time.monotonic()
     try:
         logger.debug(f"{log_prefix} Starting agent function call")
+        agent_call_kwargs: dict[str, Any] = {
+            "base_url": tracer.agent_base_url,
+            "prompt": input.sample.prompt,
+            "request_kwargs": build_chat_request_kwargs(input.sampling_params),
+            "metadata": metadata,
+        }
+        if tracer.api_key is not None:
+            agent_call_kwargs["api_key"] = tracer.api_key
         agent_metadata = await call_agent_function(
             custom_agent_function,
             mode=input.args.custom_agent_function_mode,
             on_child_reports=push_sandbox_reports,
-            base_url=tracer.agent_base_url,
-            prompt=input.sample.prompt,
-            request_kwargs=build_chat_request_kwargs(input.sampling_params),
-            metadata=metadata,
+            **agent_call_kwargs,
         )
         logger.debug(f"{log_prefix} Agent function returned in {time.monotonic()-t_start:.1f}s")
     except Exception as e:

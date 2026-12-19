@@ -111,12 +111,13 @@ def _connected_protocol(
     engine_gpu_counts: tuple[int, ...] = (4,),
     engine_gpu_offsets: tuple[int, ...] | None = None,
     sglang_ep_size: int = 1,
+    dp_replicate_size: int = 1,
 ) -> UpdateWeightFromIci:
     protocol = UpdateWeightFromIci(
         Namespace(
             update_weight_engine_request_timeout=10,
             ft_components=(),
-            backend=SimpleNamespace(titan_fp8_recipe=titan_fp8_recipe),
+            backend=SimpleNamespace(titan_fp8_recipe=titan_fp8_recipe, dp_replicate_size=dp_replicate_size),
             sglang=SimpleNamespace(actor_value={"ep_size": sglang_ep_size}.__getitem__),
         )
     )
@@ -285,6 +286,39 @@ def test_a_moe_engine_not_as_large_as_the_trainer_is_refused(membership):
     _connected_protocol(_Engine(), rank=0, shared=shared, engine_gpu_counts=(4, 4), sglang_ep_size=4)
 
 
+@pytest.mark.parametrize(
+    "engine_gpu_counts, engine_gpu_offsets, accepted",
+    [
+        # HSDP 2 x 4 behind two EP4 engines: shard s of replica j feeds EP rank s of engine j
+        ((4, 4), (0, 4), True),
+        # a third engine fans out from replica 0, which holds the same experts in the same order
+        ((4, 4, 4), (0, 4, 8), True),
+        # one engine as large as the trainer would get each EP rank's experts from a 4-way split of 8
+        ((8,), (0,), False),
+        # an engine off the shard-group boundary pairs EP rank s with shard s + 2
+        ((4,), (2,), False),
+    ],
+)
+def test_a_moe_engine_under_hsdp_is_one_shard_group(membership, engine_gpu_counts, engine_gpu_offsets, accepted):
+    """Under HSDP each replica's shard group holds every expert once, so an engine of the shard group's size, starting
+    on a multiple of it, gets shard s's experts at EP rank s; anything else would keep experts stale."""
+    shared = tpu_shared_slice.SharedSlice(0, 20, "localhost", 29600)
+    connect = dict(
+        rank=0,
+        shared=shared,
+        trainer_size=8,
+        engine_gpu_counts=engine_gpu_counts,
+        engine_gpu_offsets=engine_gpu_offsets,
+        sglang_ep_size=4,
+        dp_replicate_size=2,
+    )
+    if accepted:
+        _connected_protocol(_Engine(), **connect)
+        return
+    with pytest.raises(ValueError, match="needs every engine to have 4 devices"):
+        _connected_protocol(_Engine(), **connect)
+
+
 def test_an_errored_engine_leaves_the_live_engines_on_their_slice_ranks(membership, receiver_contract):
     """Four TP1 engines behind a 2-rank trainer lose the one at slice rank 3; the rest keep their senders."""
     shared = tpu_shared_slice.SharedSlice(0, 6, "localhost", 29600)
@@ -327,7 +361,8 @@ def test_an_engine_failure_on_rank_0_stops_every_rank(membership):
     bucket = [("lm_head.weight", torch.zeros(2, 3, dtype=torch.bfloat16))]
 
     def other_rank_failed(flag, **kwargs):
-        flag.zero_()
+        if membership.backend.sends:
+            flag[0] = 0
 
     rank_1 = _connected_protocol(_Engine(), rank=1)
     with (
@@ -343,4 +378,76 @@ def test_an_engine_failure_on_rank_0_stops_every_rank(membership):
     with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced, pytest.raises(RuntimeError):
         rank_0.send_bucket(bucket)
     [(flag,), _] = reduced.call_args
-    assert flag.item() == 0
+    assert flag.tolist() == [0, 1]
+
+
+def test_ici_pipeline_prepares_one_bucket_ahead_and_drains_before_finalize(membership):
+    engine = _Engine()
+    protocol = _connected_protocol(engine, rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        assert protocol.begin_sync(1, iter_buckets=None)
+        protocol.send_bucket(bucket)
+        reduced.assert_called_once()  # first pack, no engine result yet
+        protocol.send_bucket(bucket)
+        assert reduced.call_count == 2
+        protocol.after_base_weights()
+        assert reduced.call_count == 3
+        assert protocol.begin_sync(2, iter_buckets=None)
+        protocol.after_base_weights()
+        assert reduced.call_count == 3
+
+
+@pytest.mark.parametrize("last_bucket", [False, True])
+def test_ici_pipeline_checks_failed_load_before_sending_more_or_finishing(membership, last_bucket):
+    engine = _FailingEngine()
+    protocol = _connected_protocol(engine, rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        protocol.begin_sync(1, iter_buckets=None)
+        protocol.send_bucket(bucket)
+        with pytest.raises(RuntimeError):
+            if last_bucket:
+                protocol.after_base_weights()
+            else:
+                protocol.send_bucket(bucket)
+        assert len(membership.backend.sends) == 1
+        assert reduced.call_count == 2
+
+
+def test_ici_pipeline_drains_the_previous_load_if_packing_fails(membership):
+    protocol = _connected_protocol(_Engine(), rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        protocol.begin_sync(1, iter_buckets=None)
+        protocol.send_bucket(bucket)
+        with pytest.raises(RuntimeError, match="Previous ICI bucket"):
+            protocol.begin_sync(2, iter_buckets=None)
+        with patch.object(tpu_shared_slice, "pack", side_effect=ValueError("bad dtype")):
+            with pytest.raises(ValueError, match="bad dtype"):
+                protocol.send_bucket(bucket)
+        assert len(membership.backend.sends) == 1
+        assert reduced.call_args.args[0].tolist() == [1, 0]
+        assert protocol.begin_sync(2, iter_buckets=None)
+        protocol.after_base_weights()
+
+
+@pytest.mark.parametrize("sent", [0, 1])
+def test_ici_pipeline_stops_before_posting_a_receive_if_a_peer_cannot_pack(membership, sent):
+    engine = _Engine()
+    protocol = _connected_protocol(engine, rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        protocol.begin_sync(1, iter_buckets=None)
+        if sent:
+            protocol.send_bucket(bucket)
+        reduced.side_effect = lambda status, **kwargs: status[1].zero_()
+        with pytest.raises(RuntimeError, match="another trainer rank failed to pack"):
+            protocol.send_bucket(bucket)
+        assert len(membership.backend.sends) == sent
+        assert sum(method == "update_weights_from_distributed" for method, _ in engine.calls) == sent
+        assert protocol.begin_sync(2, iter_buckets=None)
