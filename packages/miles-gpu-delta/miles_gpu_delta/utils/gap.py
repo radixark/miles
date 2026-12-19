@@ -237,10 +237,13 @@ class GapCompressor:
         self._active_meta_buf = (PinnedInt64Buffer(dev_idx), PinnedInt64Buffer(dev_idx))
         self._active_slot = 0
         self._event = torch.cuda.Event()
-        # Prewarm fused XOR+last and active encode kernels for the configured frame size.
-        default_tiles = triton.next_power_of_2(max(1, triton.cdiv(frame_bytes, _TILE)))
+        # Prewarm fused XOR+last and active encode kernels (1-tile and configured max-tile)
+        # so smaller batches never trigger mid-sync Triton JIT recompilation.
+        self._max_tiles_pow2 = triton.next_power_of_2(max(1, triton.cdiv(frame_bytes, _TILE)))
         compiled_xor_count_last(dev_idx)
-        compiled_encode_active(dev_idx, default_tiles)
+        compiled_encode_active(dev_idx, 1)
+        if self._max_tiles_pow2 > 1:
+            compiled_encode_active(dev_idx, self._max_tiles_pow2)
 
     def compress(
         self, frames: list[torch.Tensor], stream: torch.cuda.Stream, compact_outputs: bool = False
@@ -284,7 +287,7 @@ class GapCompressor:
         encoded = host_sizes.numpy().copy()
         aligned = (encoded + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
         starts = np.cumsum(aligned) - aligned
-        output = torch.empty(int(aligned.sum()), dtype=torch.uint8, device=self.device)
+        output = torch.zeros(int(aligned.sum()), dtype=torch.uint8, device=self.device)
         outputs = [output[start : start + size] for start, size in zip(starts.tolist(), encoded.tolist(), strict=True)]
         active = np.flatnonzero(encoded > 0)
         dev_meta = host_meta = None
@@ -300,7 +303,8 @@ class GapCompressor:
             meta_np[3] = active
             dev_meta = host_meta.to(self.device, non_blocking=True)
             active_tiles = triton.cdiv(int(meta_np[1].max()), _TILE)
-            encode_kernel = compiled_encode_active(dev_idx, triton.next_power_of_2(tiles))
+            tiles_pow2 = 1 if tiles == 1 else max(self._max_tiles_pow2, triton.next_power_of_2(tiles))
+            encode_kernel = compiled_encode_active(dev_idx, tiles_pow2)
             encode_kernel[(nactive, active_tiles, 1)](dev_meta, nactive, tile_counts, last_positions, tiles)
         keepalive = (
             frames,
@@ -385,7 +389,8 @@ class GapCompressor:
             tensor_spans[current_owner] = (owner_start, total - owner_start)
 
         nactive = len(active_orig_idx)
-        output = torch.empty(total, dtype=torch.uint8, device=self.device)
+        # Zero-initialize so 1-15 byte inter-frame alignment gaps are deterministic zeros for outer Zstd and SHA-256.
+        output = torch.zeros(total, dtype=torch.uint8, device=self.device)
         out_base = output.data_ptr()
         slot = self._active_slot
         self._active_slot ^= 1
@@ -399,7 +404,8 @@ class GapCompressor:
 
         tiles = tile_counts.shape[1]
         active_tiles = triton.cdiv(max(active_lengths), _TILE)
-        kernel = compiled_encode_active(self.device.index, triton.next_power_of_2(tiles))
+        tiles_pow2 = 1 if tiles == 1 else max(self._max_tiles_pow2, triton.next_power_of_2(tiles))
+        kernel = compiled_encode_active(self.device.index, tiles_pow2)
         kernel[(nactive, active_tiles, 1)](dev_meta, nactive, tile_counts, last_positions, tiles)
 
         arenas = [output[start : start + size] if size else None for start, size in tensor_spans]
@@ -487,6 +493,7 @@ def _decode_frames(
     if tail_start < length:
         tlanes = tl.arange(0, 8)
         tl.store(target + tail_start + tlanes, tl.zeros((8,), dtype=tl.uint8), tail_start + tlanes < length)
+    tl.debug_barrier()
 
     bad_len = ((enc_bytes & 3) != 0) | (enc_bytes < 0)
     changes = tl.where(bad_len, 0, enc_bytes // 4)

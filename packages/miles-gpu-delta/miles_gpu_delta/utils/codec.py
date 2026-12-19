@@ -350,7 +350,13 @@ class GapDecoder(NvcompDecoder):
     supports_direct_apply = True
 
     def __init__(self, device: torch.device):
-        from miles_gpu_delta.utils.gap import ALIGNMENT, compiled_decode, compiled_scatter, compiled_validate
+        from miles_gpu_delta.utils.gap import (
+            ALIGNMENT,
+            CHANGE_BYTES,
+            compiled_decode,
+            compiled_scatter,
+            compiled_validate,
+        )
 
         self.device = torch.device(device)
         if self.device.type != "cuda" or self.device.index is None:
@@ -360,11 +366,25 @@ class GapDecoder(NvcompDecoder):
         self.hardware = False
         self._label = "gap/cuda"
         self._options = None
-        self.maximum_chunk_bytes = _INT64_MAX
+        # Permit up to 100%-dense MAX_FRAME_BYTES gap frames (4 bytes per changed byte) while
+        # keeping the 4 MiB decoded frame cap enforced by _frame_geometry.
+        self.maximum_chunk_bytes = CHANGE_BYTES * MAX_FRAME_BYTES
         self.alignments = _Alignments(input=ALIGNMENT, output=ALIGNMENT, temp=1)
+        self._change_bytes = CHANGE_BYTES
         self._decode_kernel = compiled_decode(self.device.index)
         self._validate_kernel = compiled_validate(self.device.index)
         self._scatter_kernel = compiled_scatter(self.device.index)
+
+    def _frame_geometry(self, table, counts, input_base, input_bytes, direct_counts=None):
+        geometry, bounds, remainders = super()._frame_geometry(
+            table, counts, input_base, input_bytes, direct_counts=direct_counts
+        )
+        if table.shape[1]:
+            encoded = table[1]
+            decoded = table[2]
+            if np.any(encoded % self._change_bytes) or np.any(encoded > self._change_bytes * decoded):
+                raise ValueError("Gap encoded frame size must be a multiple of 4 and at most 4 * decoded_bytes")
+        return geometry, bounds, remainders
 
     def temporary_bytes(self, batch, cuda_stream) -> int:
         del batch, cuda_stream

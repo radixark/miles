@@ -137,12 +137,16 @@ def test_fused_encoder_matches_reference_and_skips_unchanged_tensors():
                 continue
             if codec == "gap":
                 raw_bytes = bytes(wire_view)
+                prev_end = 0
                 for desc in frame_descs:
                     off = desc["decoded_offset"]
                     n = desc["decoded_bytes"]
                     enc_off = desc["encoded_offset"]
                     enc_n = desc["encoded_bytes"]
+                    # Inter-frame 16-byte alignment gaps must be deterministic zeros.
+                    assert raw_bytes[prev_end:enc_off] == bytes(enc_off - prev_end)
                     assert raw_bytes[enc_off : enc_off + enc_n] == _reference(delta[off : off + n])
+                    prev_end = enc_off + enc_n
             else:
                 assert outer is not None and outer["encoded_bytes"] == len(wire_view)
 
@@ -204,12 +208,18 @@ def test_dense_fallback_decode_matches_exact_frames_and_rejects_corruption():
     for frame, off in zip(frames, offsets.tolist(), strict=True):
         assert np.array_equal(out_cpu[off : off + len(frame)], frame)
 
-    # Corrupt cases: OOB position, repeated position, zero value, truncated length (% 4 != 0).
+    # Pre-pause geometry validation rejects truncated (% 4 != 0) or oversized (> 4 * decoded) frames.
+    for bad_len, dec_len in ((3, MIB), (4 * 64 + 4, 64)):
+        bad_host = torch.zeros(max(16, bad_len), dtype=torch.uint8, pin_memory=True)
+        bad_table = np.asarray([[0], [bad_len], [dec_len], [0]], dtype=np.int64)
+        with pytest.raises(ValueError, match="Gap encoded frame size"):
+            decoder.prepare_batches(bad_table, [1], bad_host, stream)
+
+    # Corrupt cases that pass length checks trip the GPU status gate: OOB position, repeated position, zero value.
     for kind, bad_bytes in (
         ("oob", bytes.fromhex("ffffff" "01")),  # gap = 0xFFFFFF >= 1 MiB
         ("duplicate", bytes.fromhex("0500" "0000" "0000" "1122")),  # second gap == 0
         ("zero_val", bytes.fromhex("05" "00" "00" "00")),  # value == 0
-        ("truncated", bytes.fromhex("050000")),  # 3 bytes (% 4 != 0)
     ):
         bad_host = torch.empty(16, dtype=torch.uint8, pin_memory=True)
         bad_host.numpy()[: len(bad_bytes)] = np.frombuffer(bad_bytes, dtype=np.uint8)
