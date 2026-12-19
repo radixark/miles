@@ -65,6 +65,7 @@ def _apply_qwen3_8_next_config(config, text_config) -> None:
     """
     config.enable_hyper_connections = True
     config.num_residual_streams = text_config.hc_count
+    config.mhc_num_residual_streams = text_config.hc_count
     config.qwen3_8_next_hc_lowrank = text_config.hc_lowrank
 
     # the native config keeps ple_layer_ids sorted, unique and 1-based
