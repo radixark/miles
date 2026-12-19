@@ -2,15 +2,18 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 from tests.fast.rollout.inference_rollout.conftest import (
     StampRecordingGenerate,
     make_eval_args,
     make_eval_prompt_dataset_cache,
     make_state,
 )
+from tests.fast.rollout.test_sglang_rollout import _make_generate_args
 from tests.fast.utils.output_store.test_dropped import sample_owning
 
 import miles.rollout.inference_rollout.inference_rollout_common as inference_rollout_common
+from miles.rollout import sglang_rollout
 from miles.rollout.base_types import (
     GenerateFnInput,
     GenerateFnOutput,
@@ -19,6 +22,9 @@ from miles.rollout.base_types import (
     RolloutFnTrainInput,
 )
 from miles.rollout.inference_rollout.inference_rollout_common import InferenceRolloutFn
+from miles.utils.args.component_rollout import InferenceRuntimeMutState
+from miles.utils.args.custom_function import CustomFunctionConfig
+from miles.utils.function_registry import function_registry
 from miles.utils.output_store import dropped
 from miles.utils.output_store.dropped import take_dropped_refs
 from miles.utils.types import Sample
@@ -169,3 +175,45 @@ class TestFailedGenerationHandsOverItsOutputStoreRefs:
             )
 
         assert list(take_dropped_refs()) == ["returned"]
+
+
+class TestGroupRewardSkipsAGroupTheAbortedFilterDrops:
+    @pytest.mark.parametrize("legacy", [False, True])
+    @pytest.mark.parametrize("aborted", [False, True])
+    async def test_the_group_reward_scores_only_a_group_with_no_aborted_sample(
+        self, monkeypatch, legacy: bool, aborted: bool
+    ) -> None:
+        scored: list[list[int]] = []
+
+        async def generate(input: GenerateFnInput) -> GenerateFnOutput:
+            input.sample.response = "answer"
+            input.sample.status = (
+                Sample.Status.ABORTED if aborted and input.sample.index == 1 else Sample.Status.COMPLETED
+            )
+            return GenerateFnOutput(samples=input.sample)
+
+        async def group_rm(args, samples, **kwargs):
+            scored.append([sample.index for sample in samples])
+            for sample in samples:
+                sample.reward = 1.0
+            return [1.0] * len(samples)
+
+        args = _make_generate_args()
+        args.group_rm = True
+        args.sglang = make_sglang_config(enable_deterministic_inference=False, dp_size=1, attn_dp_size=1)
+        args.custom_generate_function_path = CustomFunctionConfig(path="test-generation")
+        args.inference_runtime_mut_state = InferenceRuntimeMutState(engine_count=1, gpu_count=1)
+        monkeypatch.setattr(sglang_rollout.SingletonMeta, "_instances", {})
+        monkeypatch.setattr(sglang_rollout, "load_tokenizer", lambda *args, **kwargs: object())
+        monkeypatch.setattr(sglang_rollout, "load_processor", lambda *args, **kwargs: None)
+        monkeypatch.setattr(sglang_rollout, "batched_async_rm", group_rm)
+        monkeypatch.setattr(inference_rollout_common, "batched_async_rm", group_rm)
+        group = [Sample(index=index, prompt="prompt") for index in range(2)]
+
+        with function_registry.temporary("test-generation", generate):
+            if legacy:
+                await sglang_rollout.generate_and_rm_group(args, group, {}, evaluation=False)
+            else:
+                await inference_rollout_common.generate_and_rm_group(make_state(generate, args=args), group, {})
+
+        assert scored == ([] if aborted else [[0, 1]])

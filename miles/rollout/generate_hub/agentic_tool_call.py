@@ -15,6 +15,8 @@ Agent function contract:
       prompt: ...,
       request_kwargs: dict,
       metadata: dict,       # sample.metadata — env-specific fields
+      models: dict,         # each model with a router, by name: {"name", "url", "request_defaults",
+                            # "request_timeout_secs", "max_concurrent_requests"}, as its --sglang-config entry sets them
       api_key: str = ...,   # passed when --session-server-auth is enabled
       **kwargs,
   ) -> dict | None:
@@ -23,6 +25,9 @@ Agent function contract:
   Returning None means no extra metadata to attach.
   Returning a dict merges it into every sample's metadata, so downstream
   reward models (--custom-rm-path) can read whatever the agent left there.
+  Raising miles.rollout.agentic.errors.InfraAbort discards the sample
+  (ABORTED, with metadata["exit_status"] naming the cause); any other exception
+  keeps whatever the session recorded, scored by the reward model.
 
   Under ``subproc`` (the default) each call runs in a child process of its own:
   its arguments and return value must be picklable, and module-level state lasts
@@ -41,11 +46,13 @@ import httpx
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 
 from miles.rollout.agentic.agent_function import AGENT_FUNCTION_MODES, call_agent_function
+from miles.rollout.agentic.errors import InfraAbort
 from miles.rollout.agentic.sandbox_reporter import push_sandbox_reports
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.generate_utils.openai_endpoint_utils import OpenAIEndpointTracer
 from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
+from miles.rollout.sglang_rollout import agent_models
 from miles.utils.function_registry import load_function
 from miles.utils.output_store.dropped import record_dropped_samples
 from miles.utils.rollout_data_config import lower_limit
@@ -64,6 +71,8 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     collect_spec_metrics = use_v2 and input.args.sglang.common_value("speculative_algorithm") is not None
     # a mixed dataset may name a lower length limit
     max_seq_len = lower_limit(input.args.max_seq_len, input.sample.max_seq_len)
+    # before the session opens, so a failed lookup leaves nothing to clean up
+    models = agent_models(input.args)
     tracer = await OpenAIEndpointTracer.create(
         input.args,
         evaluation=input.evaluation,
@@ -92,6 +101,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     metadata = {**metadata, "session_server_id": tracer.session_server_id}
 
     agent_metadata = None
+    infra_abort: InfraAbort | None = None
     collect_failed = False
     cancelled = False
     t_start = time.monotonic()
@@ -102,6 +112,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             "prompt": input.sample.prompt,
             "request_kwargs": build_chat_request_kwargs(input.sampling_params),
             "metadata": metadata,
+            "models": models,
         }
         if tracer.api_key is not None:
             agent_call_kwargs["api_key"] = tracer.api_key
@@ -112,6 +123,9 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             **agent_call_kwargs,
         )
         logger.debug(f"{log_prefix} Agent function returned in {time.monotonic()-t_start:.1f}s")
+    except InfraAbort as e:
+        infra_abort = e
+        logger.warning(f"{log_prefix} Agent function discarded the sample ({e.exit_status}): {e}")
     except Exception as e:
         logger.warning(f"{log_prefix} Agent function failed: {e}", exc_info=True)
     except BaseException:
@@ -134,10 +148,12 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
                 f"{log_prefix} collect_samples done: {len(result.samples)} samples, "
                 f"total_time={time.monotonic()-t_start:.1f}s"
             )
-            if cancelled:
+            if cancelled or infra_abort is not None:
                 # The session handed these samples' output store objects to us; nobody will train them.
                 record_dropped_samples(result.samples)
 
+    if infra_abort is not None:
+        return _aborted_output(input.sample, infra_abort.exit_status, use_v2)
     if collect_failed:
         sample = deepcopy(input.sample)
         sample.status = Sample.Status.ABORTED
@@ -219,6 +235,15 @@ def _warn_max_seq_len_does_not_stop_the_agent() -> None:
         "Miles does not stop the agent at it, so an agent that does not read it runs on past it. "
         "--session-fit-max-seq-len has the session server refuse the turn that overflows it"
     )
+
+
+def _aborted_output(input_sample: Sample, exit_status: str, use_v2: bool) -> GenerateFnOutput:
+    sample = deepcopy(input_sample)
+    sample.status = Sample.Status.ABORTED
+    sample.metadata = {**sample.metadata, "exit_status": exit_status}
+    if use_v2:
+        sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
+    return GenerateFnOutput(samples=[sample] if use_v2 else sample)
 
 
 def _add_arguments(parser: argparse.ArgumentParser):

@@ -262,7 +262,9 @@
       "pages": [
        "advanced/diffusion-models",
        "advanced/reward-pools",
-       "advanced/reward-scorers"
+       "advanced/reward-scorers",
+       "advanced/video-generation",
+       "advanced/diffusion-tools"
       ]
      },
      {

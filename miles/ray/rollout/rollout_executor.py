@@ -55,6 +55,7 @@ from miles.utils.hf_utils.config import is_complete_hf_export
 from miles.utils.http_utils import init_http_client
 from miles.utils.init_once import InitOnce, InitState, init_once
 from miles.utils.logging_utils import configure_logger
+from miles.utils.media_refs import export_shared_media_dir
 from miles.utils.metric_checker import MetricChecker
 from miles.utils.misc import call_agent_preflight_hook
 from miles.utils.output_store.config import connect_output_store, output_store_backend_config, sweep_output_store
@@ -139,6 +140,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         if args.starts_inference_engines:
             await resolve_router_addrs(args, router_providers=self._router_providers)
             await wait_session_server_ready(args, provider=self._session_server_provider)
+        export_shared_media_dir(args)
         await self._refresh_inference_runtime_mut_state()
         self._raise_if_disposed()
 

@@ -45,7 +45,7 @@ class ModelRole(str, enum.Enum):
 
 
 # A diffusion model's request settings, which its clients read from its model entry.
-REQUEST_SETTINGS = frozenset({"request_defaults", "request_timeout_secs"})
+REQUEST_SETTINGS = frozenset({"request_defaults", "request_timeout_secs", "max_concurrent_requests"})
 
 
 # ---------------------------- raw config -----------------------------
@@ -104,6 +104,11 @@ class _RawModelConfig(FrozenStrictBaseModel):
         request_timeout_secs: Diffusion models only. One image request's
                               timeout, or one clip's whole deadline; ``None``
                               keeps the client's default.
+        max_concurrent_requests: Diffusion models only. Calls in flight from
+                                 the diffusion tools to this model per host
+                                 across a rollout's agent processes; ``None``
+                                 means no cap. Clients a reward function
+                                 builds are not capped by it.
     """
 
     name: str
@@ -117,6 +122,7 @@ class _RawModelConfig(FrozenStrictBaseModel):
     role: ModelRole | None = None
     request_defaults: dict[str, Any] = pydantic.Field(default_factory=dict)
     request_timeout_secs: float | None = pydantic.Field(default=None, gt=0)
+    max_concurrent_requests: int | None = pydantic.Field(default=None, ge=1)
 
     @pydantic.model_validator(mode="after")
     def _request_settings_need_a_diffusion_model(self) -> "_RawModelConfig":
@@ -288,6 +294,7 @@ class ModelConfig(FrozenStrictBaseModel):
     role: ModelRole = ModelRole.POLICY
     request_defaults: dict[str, Any] = pydantic.Field(default_factory=dict)
     request_timeout_secs: float | None = None
+    max_concurrent_requests: int | None = None
 
     @classmethod
     def resolve(
@@ -357,6 +364,7 @@ class ModelConfig(FrozenStrictBaseModel):
             role=raw.role or _default_role(raw.name, server_groups),
             request_defaults=raw.request_defaults,
             request_timeout_secs=raw.request_timeout_secs,
+            max_concurrent_requests=raw.max_concurrent_requests,
         )
         return config, [scaling for _, scaling in resolved]
 
@@ -450,10 +458,10 @@ class SglangConfig(FrozenStrictBaseModel):
                 "Each model has a role (policy, eval, reward or diffusion; by default eval for the model named eval, "
                 "diffusion for a diffusion model, policy otherwise), and only policy engines count toward the "
                 "policy's request cap; set 'role: reward' on a frozen model a reward function calls, such as a judge. "
-                "A group with 'engine_kind: diffusion' serves a frozen sglang.multimodal_gen image generator, "
-                "which must be a later, update_weights: false model whose engines each fit on one "
-                "node and fill its groups' GPUs, with --router miles; its model entry may set request_defaults and "
-                "request_timeout_secs for the clients that call it. "
+                "A group with 'engine_kind: diffusion' serves a frozen sglang.multimodal_gen image or video "
+                "generator, which must be a later, update_weights: false model whose engines each fit on one "
+                "node and fill its groups' GPUs, with --router miles; its model entry may set request_defaults, request_timeout_secs and "
+                "max_concurrent_requests for the clients that call it. "
                 "A 'name: eval' model is filled in from the --eval-* args (model_path, "
                 "num_gpus_per_engine, --eval-sglang-* overrides) wherever the YAML leaves them unset. "
                 "Mutually exclusive with --prefill-num-servers."

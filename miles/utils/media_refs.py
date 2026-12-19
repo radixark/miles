@@ -44,6 +44,21 @@ _PART_TYPES = {
 _TO_SGLANG_MEDIA_FIELDS = {"images": "image_data", "audios": "audio_data", "videos": "video_data"}
 # Any other field, such as a processing option (max_pixels), would be dropped from the reference, so it is refused.
 _SOURCE_OBJECT_FIELDS = frozenset({"url", "detail", "bytes", "path"})  # SGLang stores image detail and never reads it
+# The rollout executor sets it for the agent processes it starts: the run's --shared-media-dir, when it has one.
+SHARED_MEDIA_DIR_ENV_VAR = "MILES_SHARED_MEDIA_DIR"
+
+
+def export_shared_media_dir(args) -> None:
+    """Put the run's media directory in this process's environment, which the agent processes it starts inherit."""
+    if args.shared_media_dir is None:
+        os.environ.pop(SHARED_MEDIA_DIR_ENV_VAR, None)
+    else:
+        os.environ[SHARED_MEDIA_DIR_ENV_VAR] = args.shared_media_dir
+
+
+def agent_shared_media_dir() -> str | None:
+    """The run's media directory for an agent function, which has no ``args``; None when the run has none."""
+    return os.environ.get(SHARED_MEDIA_DIR_ENV_VAR)
 
 
 def has_media(multimodal_inputs: dict[str, list[str]] | None) -> bool:
