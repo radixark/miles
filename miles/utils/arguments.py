@@ -2348,7 +2348,7 @@ def miles_validate_args(args):
         assert args.context_parallel_size == 1 or (
             args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp
         ), "rollout indexer replay under context parallelism needs Megatron zigzag CP (no --allgather-cp) on THD"
-        if args.train_backend == "megatron" and args.spec and args.spec[0] == DSV4_SPEC_MODULE:
+        if args.train_backend == "megatron" and any(t.spec and t.spec[0] == DSV4_SPEC_MODULE for t in trainer_args):
             # THD rebases rollout picks by token count, but V4 picks index compressed keys.
             assert args.qkv_format != "thd" or (not args.use_dynamic_batch_size and args.micro_batch_size == 1), (
                 "DeepSeek-V4 rollout indexer replay needs --micro-batch-size 1 without --use-dynamic-batch-size "

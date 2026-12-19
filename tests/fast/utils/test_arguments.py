@@ -4934,6 +4934,14 @@ def test_v4_rollout_indexer_replay_uses_final_batch_size(tmp_path):
     parse_megatron_test_config(*argv, "--qkv-format", "thd", "--micro-batch-size", "2")
 
 
+def test_v4_rollout_indexer_replay_checks_trainer_spec(tmp_path):
+    trainer = {"model_id": "solo", "overrides": {"spec": [DSV4_SPEC_MODULE, "get_dsv4_spec"]}}
+    config = write_megatron_config_trainers(tmp_path, [trainer])
+    argv = ["--megatron-config", config, "--dsv4-impl", "miles", "--qkv-format", "thd"]
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, "--micro-batch-size", "2", "--use-rollout-indexer-replay")
+
+
 def _dsv41_thd_args(**overrides) -> SimpleNamespace:
     args = dict(
         model_name="deepseekv41",
