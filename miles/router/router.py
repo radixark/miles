@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
 from miles.router.config import MilesRouterConfig
+from miles.router.video import VideoJobRoutes
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.workers.argv_utils import parse_config_argv
 
@@ -54,6 +55,7 @@ class MilesRouter:
             limits=httpx.Limits(max_connections=config.max_connections),
             timeout=httpx.Timeout(config.timeout),
         )
+        self.video_jobs = VideoJobRoutes(self)
 
         self._setup_routes()
 
@@ -67,6 +69,7 @@ class MilesRouter:
         self.app.post("/add_worker")(self.add_worker)
         self.app.post("/remove_worker")(self.remove_worker)
         self.app.get("/list_workers")(self.list_workers)
+        self.video_jobs.register(self.app)
         # Catch-all route for proxying to SGLang - must be registered LAST
         self.app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])(self.proxy)
 
@@ -242,6 +245,7 @@ class MilesRouter:
         self.worker_request_counts.pop(worker_url, None)
         self.worker_failure_counts.pop(worker_url, None)
         self.dead_workers.discard(worker_url)
+        self.video_jobs.drop_worker(worker_url)
         logger.info(f"[miles-router] Removed worker: {worker_url}")
 
     async def _parse_worker_url(self, request: Request) -> str | None:
