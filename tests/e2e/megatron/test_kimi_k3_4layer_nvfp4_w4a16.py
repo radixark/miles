@@ -11,7 +11,7 @@ from tests.utils.gpu_delta import check_gpu_delta_performance
 from miles.utils.external_utils import command_utils
 
 register_cuda_ci(
-    est_time=1600, suite="stage-c-8-gpu-b200", labels=["megatron", "model-scripts"], hardware=["blackwell"], num_gpus=8
+    est_time=1600, suite="stage-c-4-gpu-b200", labels=["megatron", "model-scripts"], hardware=["blackwell"], num_gpus=4
 )
 
 MODEL_ORG = "Pinaster"
@@ -23,9 +23,8 @@ DSPARK_ORG = "RadixArk"
 DSPARK_MODEL_NAME = "Kimi-K3-DSpark"
 DSPARK_4LAYER_MODEL_NAME = f"{DSPARK_MODEL_NAME}-4layer"
 DSPARK_TARGET_LAYER_IDS = [0, 1, 2, 3]
-NUM_GPUS = 8
+NUM_GPUS = 4
 ACTOR_NUM_GPUS = 4
-ROLLOUT_NUM_GPUS = 4
 ROLLOUT_GPUS_PER_ENGINE = 2
 RUN_ID = command_utils.create_run_id()
 
@@ -299,7 +298,6 @@ def execute():
         "--sglang-enable-fp32-lm-head "
         "--sglang-bf16-gemm-backend cutedsl "
         "--sglang-disable-flashinfer-autotune "
-        "--sglang-cuda-graph-backend-prefill breakable "
         "--sglang-max-running-requests 16 "
         f"--sglang-chunked-prefill-size {2048 * ROLLOUT_GPUS_PER_ENGINE} "
         # Prefetch checkpoint shards once into shared OS page cache across ranks.
@@ -345,7 +343,7 @@ def execute():
         "--actor-num-nodes 1 "
         f"--actor-num-gpus-per-node {ACTOR_NUM_GPUS} "
         f"--num-gpus-per-node {NUM_GPUS} "
-        f"--rollout-num-gpus {ROLLOUT_NUM_GPUS} "
+        "--colocate "
         "--moe-enable-deepep "
         "--moe-token-dispatcher-type flex "
         "--no-check-for-nan-in-loss-and-grad "

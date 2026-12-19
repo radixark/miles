@@ -4423,6 +4423,13 @@ class TestWeightTransferModeSelection:
             with pytest.raises(AssertionError, match="needs a partial-target weight update"):
                 miles_validate_args(self._parse_custom(["--use-fault-tolerance"]))
 
+        class ColocatedPartialTargetProtocol(PartialTargetProtocol):
+            supports_colocate = True
+
+        with function_registry.temporary("test:protocol", ColocatedPartialTargetProtocol):
+            with pytest.raises(AssertionError, match="no --colocate"):
+                miles_validate_args(self._parse_custom(["--colocate", "--use-fault-tolerance"]))
+
     @pytest.mark.parametrize(
         "extra",
         [

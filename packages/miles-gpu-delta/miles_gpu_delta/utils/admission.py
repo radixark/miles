@@ -21,8 +21,6 @@ def _validate_load_formats(load_format, draft_load_format=None):
 def validate_gpu_delta_args(args):
     """Validate the effective launch configuration after custom overrides."""
     assert args.update_weight_delta_encoding == "xor", "GPU delta supports only --update-weight-delta-encoding xor"
-    assert not args.colocate, "GPU delta requires separate training and rollout GPUs"
-    assert not args.offload_rollout, "GPU delta requires resident original rollout weight storage"
     assert "train" not in args.ft_components, "GPU delta requires job/checkpoint restart after sender baseline loss"
     assert (
         args.train_backend == "megatron" and args.megatron_to_hf_mode != "bridge"
