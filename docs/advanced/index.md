@@ -94,4 +94,11 @@ speculative decoding, sampling-support replay, and LoRA training and serving.
 
   </Card>
 
+  <Card title="Prompt Enhancement" icon="wand-magic-sparkles" href="/advanced/prompt-enhancement">
+
+    Train an LLM to rewrite image prompts, with a frozen SGLang Diffusion
+    engine rendering each rewrite and a reward scorer rating the image.
+
+  </Card>
+
 </CardGroup>
