@@ -67,6 +67,12 @@ class LRSchedulerState(Stateful):
 
     def load_state_dict(self, state_dict):
         self.lr_scheduler.load_state_dict(state_dict["lr_scheduler"])
+        # LRScheduler.load_state_dict restores the step count but not the optimizer's lr. Without the optimizer
+        # state (--no-load-optim) that is still the step-0 lr, and optimizer.step() runs before lr_scheduler.step().
+        for param_group, lr in zip(
+            self.lr_scheduler.optimizer.param_groups, self.lr_scheduler.get_last_lr(), strict=True
+        ):
+            param_group["lr"] = lr
 
 
 def _read_checkpoint_metadata(path: Path) -> dict[str, Any]:
