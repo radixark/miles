@@ -425,8 +425,8 @@ class Sample:
         self.tokens = self.tokens[:-n]
         self.response_length -= n
         if self.rollout_topk_token_ids is not None:
-            self.rollout_topk_token_ids = self.rollout_topk_token_ids[:-n]
-            self.rollout_topk_log_probs = self.rollout_topk_log_probs[:-n]
+            self.rollout_topk_token_ids = self.rollout_topk_token_ids[: self.response_length]
+            self.rollout_topk_log_probs = self.rollout_topk_log_probs[: self.response_length]
         if self.rollout_log_probs is not None:
             self.rollout_log_probs = self.rollout_log_probs[:-n]
         if self.rollout_sampling_mask is not None:
@@ -441,9 +441,9 @@ class Sample:
             self.loss_mask = self.loss_mask[:-n]
         self.response = tokenizer.decode(self.tokens[-self.response_length :]) if self.response_length > 0 else ""
         if self.rollout_routed_experts is not None:
-            self.rollout_routed_experts = self.rollout_routed_experts[:-n]
+            self.rollout_routed_experts = self.rollout_routed_experts[: max(0, len(self.tokens) - 1)]
         if self.rollout_indexer_topk is not None:
-            self.rollout_indexer_topk = self.rollout_indexer_topk[:-n]
+            self.rollout_indexer_topk = self.rollout_indexer_topk[: max(0, len(self.tokens) - 1)]
         if self.rollout_store_plan is not None:
             self.rollout_store_plan = self.rollout_store_plan.strip_tail(n)
         self.weight_versions = [
