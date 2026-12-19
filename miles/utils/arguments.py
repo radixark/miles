@@ -1104,9 +1104,9 @@ def _validate_fused_lm_head_args(args) -> None:
         raise ValueError(
             "--log-probs-backend fused_lm_head needs --train-backend megatron (GPTModel's output_processor)"
         )
-    if args.loss_type not in ("policy_loss", "sft_loss"):
+    if args.loss_type not in ("policy_loss", "sft_loss", "score_centering"):
         raise ValueError(
-            f"--log-probs-backend fused_lm_head supports --loss-type policy_loss and sft_loss, got {args.loss_type}"
+            f"--log-probs-backend fused_lm_head supports --loss-type policy_loss, sft_loss, and score_centering, got {args.loss_type}"
         )
     # the raw flag: args.multi_lora is derived from it later, in validate_lora_args
     if args.multi_lora_n_adapters > 0:
