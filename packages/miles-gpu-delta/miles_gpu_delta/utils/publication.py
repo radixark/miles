@@ -139,9 +139,11 @@ class _CheckpointReader:
         self.close()
 
 
-def make_checkpoint_reader(checkpoint):
+def make_checkpoint_reader(checkpoint, locations=None):
     """Read bytes from the same indexed prior used by the canonical contract."""
-    return _CheckpointReader(read_safetensors_headers(_checkpoint_files(checkpoint)))
+    if locations is None:
+        locations = read_safetensors_headers(_checkpoint_files(checkpoint))
+    return _CheckpointReader(locations)
 
 
 STATIC_DRAFT = "static bundled draft"

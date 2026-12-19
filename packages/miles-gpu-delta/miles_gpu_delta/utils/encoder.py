@@ -700,16 +700,17 @@ class RecoveryPayload:
     @classmethod
     def encode(cls, encoder, batches, raw_names, base, target):
         names, encoded = [], []
+        device_index = getattr(getattr(encoder, "device", None), "index", None)
         for batch in batches:
             names.extend(batch)
-            # Re-pin pageable _hf_snapshot entries one bounded batch at a time when needed.
-            pairs = [
-                (
-                    base[name].pin_memory() if base[name].numel() and not base[name].is_pinned() else base[name],
-                    target[name],
-                )
-                for name in batch
-            ]
+            # Re-pin pageable base entries once per tensor, one bounded batch at a time.
+            pairs = []
+            with preferred_device_numa(device_index):
+                for name in batch:
+                    source = base[name]
+                    if source.numel() and not source.is_pinned():
+                        source = source.pin_memory()
+                    pairs.append((source, target[name]))
             encoded.extend(encoder.encode_device(pairs))
         finalized = encoder.finish_device(encoded)
         return cls(
