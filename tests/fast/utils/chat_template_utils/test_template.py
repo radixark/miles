@@ -73,6 +73,7 @@ def _make_serving(tokenizer) -> OpenAIServingChat:
     serving.is_gpt_oss = False
     serving.is_gemma4 = False
     serving.is_minimax_m3 = False
+    serving.is_qwen4_tokenizer = any(cls.__name__.startswith("Qwen4Tokenizer") for cls in type(tokenizer).__mro__)
     # sglang v0.5.23 routes only adapter-backed specs (dsv4, dsv41, inkling)
     # through ``_encoding_adapter``; the Jinja and dsv32 paths tested here have none.
     serving._encoding_adapter = None
