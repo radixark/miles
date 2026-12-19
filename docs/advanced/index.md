@@ -73,4 +73,11 @@ speculative decoding, sampling-support replay, and LoRA training and serving.
 
   </Card>
 
+  <Card title="A Frozen Diffusion Model" icon="image" href="/advanced/diffusion-models">
+
+    Serve a frozen SGLang Diffusion image generator beside the policy, for
+    reward functions and tools to call.
+
+  </Card>
+
 </CardGroup>
