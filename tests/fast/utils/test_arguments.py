@@ -4911,30 +4911,34 @@ def test_native_backends_own_the_mtp_detach_heads_argument(
     assert "mtp_detach_heads" not in args.model_fields
 
 
-def _dsv41_thd_args(**overrides) -> SimpleNamespace:
-    args = dict(
-        model_name="deepseekv41",
+@pytest.mark.parametrize(
+    "model_type,flag",
+    [
+        ("deepseek_v4", "use_rollout_indexer_replay"),
+        ("deepseek_v41", "use_indexer_replay"),
+        ("deepseek_v41", "use_rollout_indexer_replay"),
+    ],
+)
+@pytest.mark.parametrize("use_dynamic_batch_size,micro_batch_size", [(True, 1), (False, 2)])
+def test_hf_validate_args_rejects_indexer_replay_on_packed_thd_for_deepseek_v4(
+    model_type, flag, use_dynamic_batch_size, micro_batch_size
+) -> None:
+    hf_config = SimpleNamespace(model_type=model_type)
+    args = SimpleNamespace(
+        model_name=model_type,
         context_parallel_size=1,
         allgather_cp=True,
         qkv_format="thd",
-        use_dynamic_batch_size=False,
-        micro_batch_size=1,
+        use_dynamic_batch_size=use_dynamic_batch_size,
+        micro_batch_size=micro_batch_size,
         use_indexer_replay=False,
         use_rollout_indexer_replay=False,
     )
-    return SimpleNamespace(**(args | overrides))
-
-
-@pytest.mark.parametrize("flag", ["use_indexer_replay", "use_rollout_indexer_replay"])
-@pytest.mark.parametrize("use_dynamic_batch_size,micro_batch_size", [(True, 1), (False, 2)])
-def test_hf_validate_args_rejects_indexer_replay_on_packed_thd_for_deepseek_v41(
-    flag, use_dynamic_batch_size, micro_batch_size
-) -> None:
-    # One replay entry covers a micro-batch's rows, while the DeepSeek-V4.1 attention selects each packed sample on
-    # its own.
-    hf_config = SimpleNamespace(model_type="deepseek_v41")
-    args = _dsv41_thd_args(use_dynamic_batch_size=use_dynamic_batch_size, micro_batch_size=micro_batch_size)
     hf_validate_args(args, hf_config)
+    if model_type == "deepseek_v4":
+        args.use_indexer_replay = True
+        hf_validate_args(args, hf_config)
+        args.use_indexer_replay = False
     setattr(args, flag, True)
     with pytest.raises(AssertionError, match="indexer replay cannot run on packed samples"):
         hf_validate_args(args, hf_config)
