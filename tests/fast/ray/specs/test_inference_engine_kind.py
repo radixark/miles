@@ -10,6 +10,7 @@ from tests.fast.ray.rollout.conftest import make_args
 
 from miles.ray.specs.inference import InferenceEngineSpec
 from miles.utils.args.configs.scaling import ScalingConfig
+from miles.utils.external_utils.command_utils.helm_backend.launcher.values.placeholders import real_or_sentinel_gpu_ids
 from miles.utils.workers.launch_gate import GATE_PORT_NAME
 from miles.utils.workers.worker_spec import HostAndPort, LaunchCommandContext
 
@@ -50,7 +51,7 @@ _PORTS = {
 }
 
 
-def _launch_ctx(args, spec: InferenceEngineSpec) -> LaunchCommandContext:
+def _launch_ctx(args, spec: InferenceEngineSpec, *, local_gpu_ids: list[int] = (1,)) -> LaunchCommandContext:
     """Addresses for exactly the ports the spec declares, as the launcher hands them out."""
     ports = {info.name: _PORTS[info.name] for info in spec.port_infos}
     return LaunchCommandContext(
@@ -60,8 +61,8 @@ def _launch_ctx(args, spec: InferenceEngineSpec) -> LaunchCommandContext:
         cell_index_in_command="0",
         worker_in_cell_index=0,
         num_workers_per_cell=1,
-        gpu_ids=[1],
-        local_gpu_ids=[1],
+        gpu_ids=list(local_gpu_ids),
+        local_gpu_ids=list(local_gpu_ids),
         self_addrs={name: HostAndPort(host="10.0.0.5", port=port) for name, port in ports.items()},
         reachable_host="10.0.0.5",
         pool_addrs={},
@@ -107,6 +108,51 @@ class TestTextPathUnchanged:
         """Snapshot captured on main 9779b14803; it pins the full launch command, so an SGLang bump regenerates it."""
         assert _capture_text_path(tmp_path) == json.loads(_TEXT_PATH_SNAPSHOT.read_text())
 
+    @pytest.mark.parametrize("local_gpu_ids", [[1, 2], [4, 5]])
+    def test_a_text_engine_on_consecutive_local_gpus_starts_at_the_first(self, tmp_path, local_gpu_ids):
+        args = _make_case_args(tmp_path, rollout_num_gpus=2, rollout_num_gpus_per_engine=2)
+        (spec,) = _specs(args)
+        ctx = _launch_ctx(args, spec, local_gpu_ids=local_gpu_ids)
+        spec.check_placed_gpus(ctx)
+        argv = shlex.split(spec.launch_command(ctx))
+        assert argv[argv.index("--base-gpu-id") + 1] == str(local_gpu_ids[0])
+
+    def test_a_text_engine_placed_on_gpus_it_would_not_address_is_refused(self, tmp_path):
+        """sglang.launch_server counts up from its base GPU, so it would take GPU 1, which the engine does not hold."""
+        args = _make_case_args(tmp_path, rollout_num_gpus=2, rollout_num_gpus_per_engine=2)
+        (spec,) = _specs(args)
+        with pytest.raises(ValueError, match=r"holds GPUs \[0, 2\] in its process, but SGLang would use \[0, 1\]"):
+            spec.check_placed_gpus(_launch_ctx(args, spec, local_gpu_ids=[0, 2]))
+
+    def test_a_text_engine_rendered_with_helm_placeholders_launches(self, tmp_path):
+        """Helm renders a sub-node pod's GPUs as one repeated placeholder, which the pod replaces with its base GPU."""
+        args = _make_case_args(tmp_path, rollout_num_gpus=8, rollout_num_gpus_per_engine=4)
+        (spec,) = _specs(args)
+        scaling = ScalingConfig(sglang_scaling=args.sglang_scaling)
+        gpu_ids = real_or_sentinel_gpu_ids(spec, is_sub_node=True, scaling=scaling)
+        argv = shlex.split(spec.launch_command(_launch_ctx(args, spec, local_gpu_ids=gpu_ids)))
+        assert len(gpu_ids) == 4 and argv[argv.index("--base-gpu-id") + 1] == str(gpu_ids[0])
+
+    @pytest.mark.parametrize("overrides", ["{gpu_id_step: 2}", "{base_gpu_id: 0}"])
+    def test_a_text_group_that_sets_its_own_base_or_stride_is_left_to_it(self, tmp_path, overrides):
+        """With pipeline stages SGLang adds an unstrided stage offset, which this check does not model."""
+        yaml = (
+            "sglang:\n  - name: default\n    server_groups:\n"
+            f"      - {{worker_type: regular, num_gpus: 2, num_gpus_per_engine: 2, overrides: {overrides}}}\n"
+        )
+        args = _make_case_args(tmp_path, yaml=yaml, rollout_num_gpus=2)
+        (spec,) = _specs(args)
+        for local_gpu_ids in ([0, 2], [0, 1], [1, 0]):
+            spec.check_placed_gpus(_launch_ctx(args, spec, local_gpu_ids=local_gpu_ids))
+
+    def test_a_pipelined_text_engine_is_checked_by_the_set_it_holds(self, tmp_path):
+        """At stride 1 SGLang's stages and TP ranks together take base..base+n-1, in whatever order the mask lists."""
+        args = _make_case_args(tmp_path, rollout_num_gpus=4, rollout_num_gpus_per_engine=4, sglang_pp_size=2)
+        (spec,) = _specs(args)
+        spec.check_placed_gpus(_launch_ctx(args, spec, local_gpu_ids=[0, 1, 3, 2]))
+        with pytest.raises(ValueError, match=r"SGLang would use \[1, 2, 3, 4\] from its base GPU 1"):
+            spec.check_placed_gpus(_launch_ctx(args, spec, local_gpu_ids=[1, 0, 2, 3]))
+
 
 _DIFFUSION_YAML = (
     "sglang:\n"
@@ -130,7 +176,7 @@ class TestDiffusionEngineSpec:
             "python3",
             "-m",
             "miles.backends.sglang_utils.sglang_engine",
-            "--base-gpu-id",
+            "--gpu-ids",
             "1",
             "--server-args",
         ]
@@ -158,6 +204,27 @@ class TestDiffusionEngineSpec:
         _, generator = _specs(diffusion_args)
         (primary,) = [info for info in generator.port_infos if info.name == "primary"]
         assert primary.num_consecutive == 2
+
+    def test_a_two_gpu_engine_launches_on_both_gpus_of_its_cell(self, tmp_path):
+        yaml = _DIFFUSION_YAML.replace("num_gpus: 2, overrides", "num_gpus: 4, num_gpus_per_engine: 2, overrides")
+        args = _make_case_args(tmp_path, yaml=yaml, rollout_num_gpus=5, router="miles")
+        _, generator = _specs(args)
+
+        scheduling = generator.scheduling(ScalingConfig(sglang_scaling=args.sglang_scaling))
+        argv = shlex.split(generator.launch_command(_launch_ctx(args, generator, local_gpu_ids=[3, 4])))
+
+        assert scheduling.num_cells == 2 and scheduling.num_workers_per_cell == 1
+        assert scheduling.num_gpu_slots_per_worker == 2
+        assert argv[3:5] == ["--gpu-ids", "3,4"]
+        assert json.loads(argv[6])["num_gpus"] == 2
+
+    def test_a_two_gpu_engine_keeps_a_gap_between_its_gpus(self, tmp_path):
+        yaml = _DIFFUSION_YAML.replace("num_gpus: 2, overrides", "num_gpus: 2, num_gpus_per_engine: 2, overrides")
+        args = _make_case_args(tmp_path, yaml=yaml, rollout_num_gpus=3, router="miles")
+        _, generator = _specs(args)
+        ctx = _launch_ctx(args, generator, local_gpu_ids=[1, 3])
+        generator.check_placed_gpus(ctx)
+        assert shlex.split(generator.launch_command(ctx))[3:5] == ["--gpu-ids", "1,3"]
 
     def test_generator_cells_are_frozen_after_the_policy_gpus(self, diffusion_args):
         scaling = ScalingConfig(sglang_scaling=diffusion_args.sglang_scaling)

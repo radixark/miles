@@ -347,6 +347,22 @@ class InferenceEngineSpec(BaseCommandSpec):
             )
         return envs
 
+    def check_placed_gpus(self, ctx: LaunchCommandContext) -> None:
+        """sglang.launch_server takes GPUs base..base+n-1 at stride 1, whatever its TP and PP split."""
+        overrides = self.server_group_config.overrides or {}
+        # A group that sets its own base or stride addresses its GPUs itself, as before this check.
+        if {"base_gpu_id", "gpu_id_step"} & overrides.keys():
+            return
+        if self.server_group_config.engine_kind == EngineKind.DIFFUSION or not ctx.local_gpu_ids:
+            return
+        base = ctx.local_gpu_ids[0]
+        addressed = list(range(base, base + len(ctx.local_gpu_ids)))
+        if sorted(ctx.local_gpu_ids) != addressed:
+            raise ValueError(
+                f"text engine {self.name} cell {ctx.cell_index} holds GPUs {ctx.local_gpu_ids} in its process, but "
+                f"SGLang would use {addressed} from its base GPU {base}"
+            )
+
     def launch_command(self, ctx: LaunchCommandContext) -> str:
         args = ctx.args
         server_group_config = self.server_group_config
@@ -357,7 +373,7 @@ class InferenceEngineSpec(BaseCommandSpec):
         if server_group_config.engine_kind == EngineKind.DIFFUSION:
             return compute_diffusion_engine_launch_cmd(
                 interpreter_prefix=interpreter_prefix,
-                base_gpu_id=ctx.local_gpu_ids[0],
+                gpu_ids=ctx.local_gpu_ids,
                 sglang_overrides=server_group_config.overrides,
                 host=ctx.self_addrs["primary"].host,
                 port=ctx.self_addrs["primary"].port,

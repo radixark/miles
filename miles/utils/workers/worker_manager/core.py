@@ -488,6 +488,7 @@ class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
             pool_addrs=self.manager.get_addrs(),
             local_gpu_ids=self.local_gpu_ids,
         )
+        self.spec.check_placed_gpus(ctx)
         launch_cmd = self.spec.launch_command(ctx)
         # exec lets the command replace /bin/sh, so parent death and the runtime's child cleanup kill the
         # command itself rather than a shell that would leave it orphaned with its ports.

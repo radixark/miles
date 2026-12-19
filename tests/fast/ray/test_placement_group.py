@@ -372,6 +372,7 @@ class TestCreatePlacementGroups:
                 pg="pg-sentinel",
                 pg_reordered_bundle_indices=[(index * 3 + 1) % num_gpus for index in range(num_gpus)],
                 pg_reordered_gpu_ids=[100 + index for index in range(num_gpus)],
+                pg_reordered_node_ips=[f"node-{index}" for index in range(num_gpus)],
             )
 
         monkeypatch.setattr(placement_group_module, "_create_placement_group", _fake_create)
@@ -391,6 +392,7 @@ class TestCreatePlacementGroups:
         assert pgs["critic"] == pgs["actor"]
         assert pgs["rollout"].pg_reordered_gpu_ids == [102, 103, 104]
         assert pgs["rollout"].pg_reordered_bundle_indices == pgs["actor"].pg_reordered_bundle_indices[2:]
+        assert pgs["rollout"].pg_reordered_node_ips == ["node-2", "node-3", "node-4"]
 
     def test_a_disabled_critic_gets_no_entry_at_all(self, monkeypatch):
         """Without a critic the role map simply omits it, so consumers never see a None placement group."""

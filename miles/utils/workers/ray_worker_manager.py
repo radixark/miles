@@ -104,8 +104,14 @@ class RayWorkerRuntime(WorkerRuntime):
         pass
 
     def physical_gpu_ids(self, slots: GpuSlotRef) -> list[int]:
-        base_gpu_id = int(self._pgs[slots.layout_name].pg_reordered_gpu_ids[slots.first_slot_index])
-        return list(range(base_gpu_id, base_gpu_id + slots.num_slots))
+        pg = self._pgs[slots.layout_name]
+        indices = list(range(slots.first_slot_index, slots.first_slot_index + slots.num_slots))
+        gpu_ids = [int(pg.pg_reordered_gpu_ids[index]) for index in indices]
+        nodes = sorted({pg.pg_reordered_node_ips[index] for index in indices}) if pg.pg_reordered_node_ips else []
+        # The worker runs on its first slot's node, so a GPU on another node would name one of that node's GPUs.
+        if len(nodes) > 1:
+            raise ValueError(f"{slots.layout_name} placement slots {indices} hold GPUs {gpu_ids} on nodes {nodes}")
+        return gpu_ids
 
     def worker_capability_factory(self) -> Callable[[], BackendCapability]:
         return _create_ray_backend_capability

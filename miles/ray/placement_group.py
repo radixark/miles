@@ -120,12 +120,14 @@ class PlacementGroupInfo(NamedTuple):
     pg_reordered_bundle_indices: list[int]
     pg_reordered_gpu_ids: list[int]
     resource: str = "GPU"
+    # the node of each reordered slot; None where the builder did not record it
+    pg_reordered_node_ips: list[str] | None = None
 
 
 def _create_placement_group(num_gpus) -> PlacementGroupInfo:
     """Create a placement group with the specified number of GPUs."""
     if num_gpus == 0:
-        return PlacementGroupInfo(None, [], [])
+        return PlacementGroupInfo(None, [], [], pg_reordered_node_ips=[])
 
     bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
     pg = placement_group(bundles, strategy="PACK")
@@ -155,6 +157,7 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
     # Map from logical index -> physical GPU ID
     pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
+    pg_reordered_node_ips = [gpu_ids[info[0]][0] for info in sorted_bundle_infos]
 
     for i in range(num_bundles):
         actual_bundle_index = pg_reordered_bundle_indices[i]
@@ -163,7 +166,9 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
             f"node: {gpu_ids[actual_bundle_index][0]}, gpu: {gpu_ids[actual_bundle_index][1]}"
         )
 
-    return PlacementGroupInfo(pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids)
+    return PlacementGroupInfo(
+        pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids, pg_reordered_node_ips=pg_reordered_node_ips
+    )
 
 
 def _resolve_accelerator_resource() -> tuple[str, list[dict]]:
@@ -273,6 +278,7 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
         logger.info(f"Creating placement group with {num_gpus} GPUs...")
         pg_info = _create_placement_group(num_gpus)
 
+    node_ips = pg_info.pg_reordered_node_ips
     ans = {
         "actor": pg_info,
         "rollout": PlacementGroupInfo(
@@ -280,6 +286,7 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
             pg_info.pg_reordered_bundle_indices[rollout_offset:],
             pg_info.pg_reordered_gpu_ids[rollout_offset:],
             pg_info.resource,
+            pg_reordered_node_ips=node_ips[rollout_offset:] if node_ips is not None else None,
         ),
     }
     if args.use_critic:
