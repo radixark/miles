@@ -7,11 +7,13 @@ from tests.fast.utils.workers.serving.registered_serve import serve_config_argv
 from tests.fast.utils.workers.serving.serve_smoke_worker import SmokeServeSpec, SmokeWorkerConfig
 
 from miles.ray.specs.entrypoint import SERVE_SPEC_CLASSES
+from miles.utils.http_utils import GeneralHttpClientProvider
 from miles.utils.workers.connection_config import WorkerPodMetadata
 from miles.utils.workers.env_vars import WORKER_METADATA_ENV_VAR
 from miles.utils.workers.serving import serve_inner
 from miles.utils.workers.serving import utils as serving_utils
 from miles.utils.workers.serving.serve_inner import _rpc_port_of, parse_own_args
+from miles.utils.workers.serving.utils import RPC_SERVER_TIMEOUT_KEEP_ALIVE_SECONDS
 from miles.utils.workers.worker_spec import PortInfo, StaticMeta
 
 CONFIG_PAYLOAD = '{"worker_type": "demo"}'
@@ -95,7 +97,11 @@ def _served(monkeypatch: pytest.MonkeyPatch, *, has_dualstack_ipv6: bool) -> dic
         return SimpleNamespace(run=lambda *, sockets: served.update(sockets=sockets))
 
     monkeypatch.setattr(serving_utils.socket, "create_server", create_server)
-    monkeypatch.setattr(serve_inner.uvicorn, "Config", lambda app: served.update(app=app) or "config")
+    monkeypatch.setattr(
+        serve_inner.uvicorn,
+        "Config",
+        lambda app, **kwargs: served.update(app=app, config_kwargs=kwargs) or "config",
+    )
     monkeypatch.setattr(serve_inner.uvicorn, "Server", create_uvicorn_server)
 
     serve_inner.main()
@@ -134,6 +140,14 @@ class TestTheAddressAWorkerIsServedOn:
         assert ipv4["port"] == 8123
         assert ipv4["sockets"][0].address == (serving_utils.IPV4_WILDCARD_HOST, 8123)
         assert ipv4["socket_closed"] is True
+
+    def test_the_server_keep_alive_exceeds_the_shared_http_client_expiry(self, monkeypatch):
+        """A server closing idle sockets at the client's 5s expiry races pooled RPC submits into ReadError."""
+        served = _served(monkeypatch, has_dualstack_ipv6=False)
+
+        timeout_keep_alive = served["config_kwargs"]["timeout_keep_alive"]
+        assert timeout_keep_alive == RPC_SERVER_TIMEOUT_KEEP_ALIVE_SECONDS
+        assert timeout_keep_alive > GeneralHttpClientProvider._LIMITS.keepalive_expiry
 
 
 class TestRpcPortOf:
