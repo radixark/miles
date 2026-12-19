@@ -96,11 +96,23 @@ jobs:
       SCRATCH_DIR: .ci-scratch
     steps:
       - name: Checkout repository
+        id: checkout
+        continue-on-error: true
         uses: actions/checkout@v4
-        with:
+        with: &miles-checkout
           ref: ${{ inputs.plan_already_resolved && inputs.ref || needs.plan.outputs.ref }}
           submodules: true
           persist-credentials: false
+
+      # A GitHub outage can outlast checkout's short fetch retries on the Kubernetes runner.
+      - name: Wait before retrying checkout
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 60
+
+      - name: Retry checkout of the same revision
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with: *miles-checkout
 
       # local actions load from the checked-out ref, which may predate them (/rerun-test, release CI)
       - name: Checkout CI actions
