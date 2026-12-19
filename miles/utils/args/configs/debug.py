@@ -65,6 +65,17 @@ class DebugConfig(BaseConfig):
             )
         ),
     ] = None
+    no_save_debug_event_data: A[
+        bool,
+        Arg(
+            help=(
+                "Disable audit event logging even when --save or --ci-test would otherwise default an event "
+                "directory. Useful when --save points to a FUSE / object-store mount (e.g. gcsfuse, s3fs, "
+                "mountpoint-s3) where per-event open/append/close adds high synchronous latency. Incompatible "
+                "with --save-debug-event-data, --dump-details, and event-dependent checks."
+            )
+        ),
+    ] = False
     dump_details: A[
         str | None,
         Arg(help="Dump all details of training for post-hoc analysis and visualization."),
