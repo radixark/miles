@@ -89,8 +89,8 @@ speculative decoding, sampling-support replay, and LoRA training and serving.
 
   <Card title="Reward Scorers" icon="gauge" href="/advanced/reward-scorers">
 
-    Score images on scorer workers, each scorer a reward function argument,
-    with one failure rule.
+    Score images and clips on scorer workers or a frozen VLM judge, each
+    scorer a reward function argument, with one failure rule for both.
 
   </Card>
 
