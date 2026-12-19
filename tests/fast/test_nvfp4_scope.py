@@ -3,7 +3,6 @@
 import importlib.util
 import json
 from pathlib import Path
-
 from types import SimpleNamespace
 
 import pytest
@@ -175,6 +174,42 @@ def test_nested_text_config_controls_layer_bounds_and_bf16_edges(tmp_path, fake_
             _assert_unchanged(actual, name, original, ignore)
     assert {f"{root}.0.", f"{root}.2."}.issubset(ignore)
     assert not any(rule.startswith("model.layers.") for rule in ignore)
+
+
+def test_fused_3d_routed_experts_unfold_to_per_expert_nvfp4_and_skip_mtp(tmp_path, fake_quantizers):
+    config = {"model_type": "qwen4_moe", "text_config": {"num_hidden_layers": 2}}
+    gate_up = torch.ones((2, 8, 16), dtype=torch.bfloat16)
+    down = torch.ones((2, 16, 16), dtype=torch.bfloat16)
+    mtp_gate_up = torch.full((2, 8, 16), 3.0, dtype=torch.bfloat16)
+    shared = torch.full((4, 16), 2.0, dtype=torch.bfloat16)
+    tensors = {
+        "model.language_model.layers.0.mlp.experts.gate_up_proj": gate_up,
+        "model.language_model.layers.0.mlp.experts.down_proj": down,
+        "model.language_model.layers.1.mlp.experts.gate_up_proj": gate_up.clone(),
+        "model.language_model.layers.1.mlp.experts.down_proj": down.clone(),
+        "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight": shared,
+        "mtp.layers.0.mlp.experts.gate_up_proj": mtp_gate_up,
+    }
+    actual, ignore, _cfg = _convert(tmp_path, config, {"model.safetensors": tensors}, num_layers_at_end_in_bf16=1)
+    assert fake_quantizers.count("pair") == 2
+    assert fake_quantizers.count("single") == 2
+    assert "model.language_model.layers.0.mlp.experts.gate_up_proj" not in actual
+    assert "model.language_model.layers.0.mlp.experts.down_proj" not in actual
+    for expert_idx in range(2):
+        for proj, expected_shape in (("gate_proj", (4, 8)), ("up_proj", (4, 8)), ("down_proj", (16, 8))):
+            stem = f"model.language_model.layers.0.mlp.experts.{expert_idx}.{proj}"
+            assert actual[f"{stem}.weight"].dtype == torch.uint8
+            assert actual[f"{stem}.weight"].shape == expected_shape
+            assert all(f"{stem}.{suffix}" in actual for suffix in ("weight_scale", "weight_scale_2", "input_scale"))
+    assert "model.language_model.layers.0.mlp.experts" not in ignore
+    assert {
+        "model.language_model.layers.1.",
+        "model.language_model.layers.1.mlp.experts",
+        "model.language_model.layers.0.mlp.shared_expert.gate_proj",
+        "mtp.layers.0.mlp.experts",
+    }.issubset(ignore)
+    assert torch.equal(actual["model.language_model.layers.1.mlp.experts.gate_up_proj"], gate_up)
+    assert torch.equal(actual["mtp.layers.0.mlp.experts.gate_up_proj"], mtp_gate_up)
 
 
 @pytest.mark.parametrize(

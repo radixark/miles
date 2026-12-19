@@ -275,7 +275,8 @@ implies GPU-idle time or an RL throughput improvement.
 ## Limits
 
 - Receiver admission, including its routed-expert-only quantization contract and
-  primary recipe, the admitted model mappings (DeepSeek-V4.1 and Kimi-K3.1) and parallel
+  primary recipe, the admitted model mappings (DeepSeek/GLM, DeepSeek-V4.1, Kimi-K3/K3.1,
+  and Qwen4-MoE/Qwen4-Exp) and parallel
   layouts, and the excluded serving features (pipeline parallelism, CP
   decode-attention-TP caches, EPLB, redundant experts and elastic joins, among others)
   are listed in the

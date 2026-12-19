@@ -524,6 +524,7 @@ def test_runner_and_dispatcher_admission(monkeypatch):
         ("flashinfer_mxfp4", "none"),
         ("flashinfer_cutedsl", "none"),
         ("flashinfer_megamoe", "flashinfer_megamoe"),
+        ("triton", "none"),
     }
     for runner in MoeRunnerBackend:
         for dispatcher in MoeA2ABackend:

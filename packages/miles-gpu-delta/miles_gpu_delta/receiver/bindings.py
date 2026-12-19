@@ -550,6 +550,50 @@ def merged_column_target(param, module, shard, canonical_shape):
     return _loader_view(param, dim, sum(sizes[:shard]) // size, width, slices), slices
 
 
+def qkv_target(param, module, shard, canonical_shape):
+    """Mirror ``QKVParallelLinear.weight_loader`` for ``'q'``, ``'k'`` or ``'v'``; returns ``(live view, slices)``."""
+    from sglang.srt.distributed.utils import get_group_rank_size
+    from sglang.srt.layers.linear import QKVParallelLinear
+
+    if type(module) is not QKVParallelLinear or module.use_presharded_weights:
+        raise ValueError(f"unclassified QKV projection: {type(module).__name__}")
+    dim = _output_dim(param)
+    tp_rank, _ = get_group_rank_size(module.tp_group)
+    kv_tp_rank, _ = get_group_rank_size(module.kv_tp_group)
+    if shard == "q":
+        shard_offset = 0
+        shard_size = module.num_heads * module.head_size
+        expected_full = module.total_num_heads * module.head_size
+        rank_idx = tp_rank
+    elif shard == "k":
+        shard_offset = module.num_heads * module.head_size
+        shard_size = module.num_kv_heads * module.head_size
+        expected_full = module.total_num_kv_heads * module.head_size
+        rank_idx = kv_tp_rank // module.num_kv_head_replicas
+    elif shard == "v":
+        shard_offset = (module.num_heads + module.num_kv_heads) * module.head_size
+        shard_size = module.num_kv_heads * module.v_head_size
+        expected_full = module.total_num_kv_heads * module.v_head_size
+        rank_idx = kv_tp_rank // module.num_kv_head_replicas
+    else:
+        raise ValueError(f"unsupported QKV shard: {shard!r}")
+    expected_local = (
+        module.num_heads * module.head_size
+        + module.num_kv_heads * module.head_size
+        + module.num_kv_heads * module.v_head_size
+    )
+    if (
+        len(canonical_shape) != param.ndim
+        or param.shape[dim] != expected_local
+        or canonical_shape[dim] != expected_full
+    ):
+        raise ValueError("QKV projection geometry differs from its loader")
+    start_idx = rank_idx * shard_size
+    slices = _full_slices(canonical_shape)
+    slices[dim] = [start_idx, start_idx + shard_size]
+    return _loader_view(param, dim, shard_offset, shard_size, slices), slices
+
+
 def _byte_extent(tensor):
     # Half-open byte range of its storage that a strided view can address.
     start = tensor.storage_offset() * tensor.element_size()
