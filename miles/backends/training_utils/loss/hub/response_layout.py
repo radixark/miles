@@ -49,7 +49,6 @@ from miles.backends.training_utils.loss.hub.math_utils import (
 )
 from miles.backends.training_utils.loss.hub.row_log_prob import RowLogProb
 from miles.backends.training_utils.parallel import get_parallel_state
-from miles.utils.data import padded_token_count
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.types import RolloutBatch
 
@@ -228,6 +227,9 @@ def refuse_one_padded_length_on_every_rank(
     """Refuse on every DP rank, before any forward, the microbatches `check_one_padded_length` would refuse.
     `microbatches[step]` holds the sample lengths of each microbatch this rank scheduled for the step;
     `all_reduce_max` reduces one flag per step over the DP ranks, so every rank must call this function."""
+    # miles.utils.data imports ray, which the loss hub must import without
+    from miles.utils.data import padded_token_count
+
     pad = args.data_pad_size_multiplier
     local = [
         (step, lengths)
