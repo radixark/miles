@@ -3053,6 +3053,12 @@ class TestTitoFixedTemplateConfiguration:
         with pytest.raises(ValueError, match="--tito-model=qwen3 requires --use-session-server"):
             miles_validate_args(args)
 
+    def test_a_train_only_run_takes_a_named_family_for_its_sft_renderer(self):
+        args = self._parse(["--debug-train-only", "--tito-model", "qwen35"])
+        miles_validate_args(args)
+        assert args.chat_template_path.endswith("/qwen3.5_fixed.jinja")
+        assert args.apply_chat_template_kwargs == {"preserve_thinking": True}
+
     def test_named_family_resolves_registered_template_and_kwargs(self):
         args = self._parse(["--use-session-server", "--tito-model", "qwen3"])
         miles_validate_args(args)

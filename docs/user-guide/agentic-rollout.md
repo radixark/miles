@@ -398,6 +398,33 @@ The matcher only decides whether the message a client replays and the message st
 
 Miles does not reconcile tool-call IDs across that boundary: deployments choosing `role_content_only` must themselves keep a stored call ID `A` followed by a replayed tool result referencing `B` protocol-compatible.
 
+## Train on recorded episodes (SFT)
+
+`miles.rollout.multimodal_sft_rollout.MultimodalSftRollout` trains on episodes in the tokens the session server builds for them, so an RL run on the same `--tito-model` and media settings can start from the SFT checkpoint. Images and clips are expanded by the engines' own token-space processor, built on the rollout host's CPU from the run's `--sglang-mm-process-config` at the first episode with media: an SFT run has no engine to expand them, where in RL the session server expands no clip itself. The trainer rebuilds the inputs in both.
+
+Each `--prompt-data` row holds an episode's `messages`, media as shared paths that exist when the run loads the row or as data URLs, and its `tools`. `sft_row_from_session` makes a row from the `records` of `GET /sessions/{id}`, which serve the session's latest path: each turn's new messages and its reply, with the session's own copy of every earlier message and the session's media references, the paths under `--shared-media-dir` it wrote them to or, under `--inline-media`, their data URLs. An assistant message may carry three keys the template never sees:
+
+- `completion_token_ids`: the tokens the policy sampled for it, which `sft_row_from_session` fills in from each record. Without them the message is trained as the template writes it, which differs from a reply the policy wrote in another form (a trailing newline, a second `</think>`).
+- `template_args`: the template arguments (`chat_template_kwargs` and tools) its turn was rendered with, which `sft_row_from_session` takes from each record's resolved request, so a turn that changed them, such as `enable_thinking`, renders as it was served. Without them the turn renders with the launch's `--apply-chat-template-kwargs` and the row's `tools`.
+- `step_loss_mask`: `0` leaves the message untrained, such as a failed action. Without `completion_token_ids` as well, the message is prompt, rendered inside the next turn's prompt as the session renders an assistant message the client wrote; `sft_row_from_session` marks those messages so.
+
+Rows may be JSONL or Parquet. A Parquet file gives every message, content part and nested map of the file every field any of them has, as null, so the loader reads a Parquet row's nulls as absent fields, except in a tool call's `arguments`, which it passes as Arrow gives them. A row that needs a null itself, such as a tool schema's `"default": null` or a `template_args` value of `null`, belongs in JSONL, which keeps it.
+
+Every other token, and every message after the last assistant one, is left out of the loss. A row is one path: when a v2 session kept several leaves, RL trains a reply the leaves share in one leaf's sample only, while the row of the latest path trains every reply on it. Launch a train-only run with the RL run's `--tito-model` and media flags:
+
+```bash
+--debug-train-only --loss-type sft_loss
+--rollout-function-path miles.rollout.multimodal_sft_rollout.MultimodalSftRollout
+--prompt-data /shared/episodes.jsonl --input-key messages --tool-key tools
+--tito-model qwen35
+--multimodal-token-space-processing --sglang-enable-token-space-processor
+--sglang-mm-process-config '<the RL run's caps>'
+```
+
+`sft_row_from_session` refuses a session in which a later turn continued a turn the length limit cut, since the session closed that turn with tokens no message holds; a cut last turn is trained as sampled.
+
+An episode longer than `--max-seq-len` (or its dataset's lower `max_seq_len`) is cut as RL truncates the session's sample: inside the trained reply the limit falls in, or else at the end of the last trained reply before it, so later turns and their images and clips are dropped. An episode whose first trained reply starts past the limit is refused.
+
 ## Example
 
 [`examples/swe-agent-harbor-docker`](https://github.com/radixark/miles/tree/main/examples/swe-agent-harbor-docker)
