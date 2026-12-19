@@ -132,6 +132,7 @@ def verify_samples(actual: Sample | list[Sample], expected: list[ExpectedSampleI
         # Strip these before comparing structure.
         for key in (
             "session_id",
+            "session_rollout_metrics",
             "tito_session_mismatch",
             "accumulated_token_ids",
             "max_trim_tokens",

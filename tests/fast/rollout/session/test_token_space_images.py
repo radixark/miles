@@ -296,6 +296,29 @@ def test_images_flow_through_the_session_server_in_token_space(
     assert train_inputs["image_grid_thw"].shape[0] == 2
 
 
+@pytest.mark.parametrize("room", [0, 1], ids=["fits_exactly", "overflows_by_one"])
+def test_session_fit_refuses_a_turn_its_expanded_image_overflows(room, tokenizer, processor_core, tmp_path):
+    engine = TokenSpaceEngine(processor_core, tokenizer)
+    core, registry = _make_core("v2", tokenizer, engine, tmp_path)
+    turn = [_user("look", _data_url(256, 256, (200, 10, 10)))]
+    assert asyncio.run(_chat(core, registry.create_session(), turn)).status_code == 200
+    placeholder_len, expanded_len = len(engine.bodies[0]["input_ids"]), len(engine.prompts[0])
+    reply_len = len(engine.output_ids)
+    assert expanded_len > placeholder_len
+
+    session_id = registry.create_session(max_seq_len=expanded_len + reply_len - room)
+    if not room:
+        assert asyncio.run(_chat(core, session_id, turn)).status_code == 200
+        (sample,) = _samples(core, session_id, "v2")
+        assert len(sample.tokens) == expanded_len + reply_len
+        return
+    with pytest.raises(MessageValidationError, match="maximum context length"):
+        asyncio.run(_chat(core, session_id, turn))
+    # The session counted the image as its placeholder, so it let the engine write this reply.
+    assert engine.bodies[-1]["max_tokens"] >= reply_len
+    assert not registry.sessions[session_id].tree.nodes
+
+
 @pytest.mark.parametrize("version", ["v1", "v2"])
 def test_a_retry_resends_the_checkpoint_it_continues(version, tokenizer, processor_core, tmp_path):
     """The agent retries turn 2 with another screenshot: v1 rolls back to turn 1, v2 branches under it.

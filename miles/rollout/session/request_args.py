@@ -165,6 +165,17 @@ def assert_room_for_reply(*, prompt_len: int, max_seq_len: int) -> None:
         )
 
 
+def assert_turn_fits_max_seq_len(*, prompt_len: int, completion_len: int, max_seq_len: int) -> None:
+    """Refuse a generated turn whose prompt, as the engine ran it, and reply overflow ``max_seq_len``."""
+    if prompt_len + completion_len > max_seq_len:
+        # OpenAI's wording for a completion that overflows the context.
+        raise MessageValidationError(
+            f"This model's maximum context length is {max_seq_len} tokens. However, you requested "
+            f"{prompt_len + completion_len} tokens ({prompt_len} in the messages, {completion_len} in the "
+            "completion). Please reduce the length of the messages or completion."
+        )
+
+
 def apply_session_sampling_defaults(
     request_args: dict[str, Any], sampling_defaults: dict[str, Any], *, evaluation: bool = False
 ) -> None:

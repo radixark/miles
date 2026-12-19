@@ -347,6 +347,68 @@ class TestComputeSpecMetrics:
         }
 
 
+class TestBranchesDroppedByMaxSeqLenMetrics:
+    @staticmethod
+    def _member(session_id, count):
+        sample = make_sample(index=0)
+        sample.metadata[SESSION_ROLLOUT_METRICS_KEY] = {
+            "session_id": session_id,
+            "metrics": {"num_branches_dropped_by_max_seq_len": count},
+        }
+        return sample
+
+    def test_counts_each_session_once_and_warns(self, caplog):
+        samples = [self._member("sid-1", 2), self._member("sid-1", 2), self._member("sid-2", 1)]
+        samples += [self._member("sid-3", 0), make_sample(index=1)]
+
+        out = _compute_metrics_from_samples(make_args(advantage_estimator="ppo"), samples)
+
+        assert out["num_branches_dropped_by_max_seq_len"] == 3
+        assert caplog.text.count("max_seq_len dropped 3 session branches in 2/3 sessions") == 1
+
+    def test_reports_zero_without_a_warning(self, caplog):
+        out = _compute_metrics_from_samples(make_args(advantage_estimator="ppo"), [self._member("sid-1", 0)])
+
+        assert out["num_branches_dropped_by_max_seq_len"] == 0
+        assert "max_seq_len dropped" not in caplog.text
+
+    @pytest.mark.parametrize("count", [0, 2])
+    def test_restored_samples_without_the_count_keep_their_spec_metrics(self, count):
+        saved = make_sample(index=1)
+        spec_info = Sample.SpecInfo(
+            spec_num_correct_drafts=2, spec_num_proposed_drafts=4, spec_verify_ct=2, completion_tokens=6
+        )
+        saved.metadata[SESSION_ROLLOUT_METRICS_KEY] = {
+            "session_id": "saved",
+            "metrics": {"spec_info": spec_info.to_dict()},
+        }
+        restored = Sample.from_dict(saved.to_dict())
+        fresh = self._member("sid-1", count)
+        fresh.metadata[SESSION_ROLLOUT_METRICS_KEY]["metrics"]["spec_info"] = Sample.SpecInfo().to_dict()
+        args = make_args(advantage_estimator="ppo", sglang_speculative_algorithm="EAGLE")
+
+        mixed = _compute_metrics_from_samples(args, [restored, fresh])
+        only_restored = _compute_metrics_from_samples(args, [restored])
+
+        assert mixed["num_branches_dropped_by_max_seq_len"] == count
+        assert "num_branches_dropped_by_max_seq_len" not in only_restored
+        assert mixed["spec_accept_rate"] == only_restored["spec_accept_rate"] == pytest.approx(2 / 4)
+
+    def test_restored_samples_without_spec_info_do_not_break_spec_metrics(self):
+        restored = Sample.from_dict(self._member("saved", 1).to_dict())
+        args = make_args(advantage_estimator="ppo", sglang_speculative_algorithm="EAGLE")
+
+        out = _compute_metrics_from_samples(args, [restored])
+
+        assert out["num_branches_dropped_by_max_seq_len"] == 1
+        assert out["spec_accept_rate"] == 0.0
+
+    def test_is_absent_without_v2_sessions(self):
+        out = _compute_metrics_from_samples(make_args(advantage_estimator="ppo"), [make_sample(index=0)])
+
+        assert "num_branches_dropped_by_max_seq_len" not in out
+
+
 class TestTitoMismatchMetrics:
     def test_no_tito_metadata_emits_no_tito_keys(self):
         args = make_args(advantage_estimator="ppo", ci_test=False, log_passrate=False)

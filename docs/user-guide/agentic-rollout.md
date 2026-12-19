@@ -241,15 +241,22 @@ runs is the harness's decision. A request the session cannot serve, such as one 
 dataset's lower `max_seq_len`) to your agent as `metadata["max_seq_len"]` and truncates each
 collected trajectory to it after the episode, so samples fit training memory. It does not stop
 the agent: a harness that reads the value can end the episode there, and one that does not runs
-on past it. The agentic generator logs a warning once when the limit is set.
+on past it. The agentic generator logs a warning once when the limit is set. Under v2, a branch whose first prompt already
+reaches the limit gives no sample, while the session's other branches still train.
+`rollout/num_branches_dropped_by_max_seq_len` counts these branches, before the sample picker
+runs, over the sessions with a sample in the logged batch (the samples `truncated_ratio`
+covers, after batch trimming). The rollout logs a warning when there are any.
 
 `--session-fit-max-seq-len` (v2 only) is the exception. The agentic generator creates each
 session with `max_seq_len` set to the sample's limit, and the session server lowers each turn's
 `max_tokens` and `max_completion_tokens` to the room the rendered prompt leaves, or sets
 `max_tokens` to it when the request carries no cap. A larger `min_tokens` is lowered to the same
 room. A turn whose prompt leaves no room gets HTTP 400 with OpenAI's context-length message
-before it reaches SGLang, and the session is unchanged. A harness that stops on that error ends
-its episode at the limit instead of looping on replies SGLang auto-truncated.
+before it reaches SGLang, and the session is unchanged. The room counts each image or clip as
+its placeholder, so a turn whose prompt, once SGLang expands its media, and reply overflow the
+limit gets the same 400 after generation, and the session is unchanged too. A harness that
+stops on that error ends its episode at the limit instead of looping on replies SGLang
+auto-truncated.
 
 ### Pick your `--tito-model`
 
