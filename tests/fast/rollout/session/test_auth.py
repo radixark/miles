@@ -348,9 +348,11 @@ def test_agentic_tool_call_wires_control_token_and_per_session_api_key_end_to_en
     token_file.write_text(f"{_CONTROL_TOKEN}\n")
     env = _start_session_server(version="v2", auth=True, token_file=str(token_file))
     received_keys: list[str | None] = []
+    received_models: list[dict] = []
 
-    async def fake_agent(base_url, prompt, request_kwargs, metadata, api_key=None, **kwargs):
+    async def fake_agent(base_url, prompt, request_kwargs, metadata, models, api_key=None, **kwargs):
         received_keys.append(api_key)
+        received_models.append(models)
         assert "api_key" not in metadata
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
@@ -392,6 +394,7 @@ def test_agentic_tool_call_wires_control_token_and_per_session_api_key_end_to_en
                 GenerateFnInput(state=SimpleNamespace(args=args), sample=sample, sampling_params={}, evaluation=False)
             )
         )
+        assert received_models == [{}]
         assert len(received_keys) == 1 and received_keys[0]
         assert len(output.samples) == 1
         assert "api_key" not in output.samples[0].metadata

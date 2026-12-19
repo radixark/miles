@@ -18,6 +18,7 @@ from miles.rollout.base_types import (
     RolloutFnTrainOutput,
     compute_kv_cache_namespace,
 )
+from miles.rollout.filter_hub.common_filters import apply_aborted_filter
 from miles.rollout.generate_hub.single_turn import generate
 from miles.rollout.generate_utils.generate_endpoint_utils import apply_sample_max_response_len, router_routes_by_key
 from miles.rollout.inference_rollout.compatibility import load_generate_function
@@ -203,7 +204,8 @@ async def generate_and_rm_group(
         if state.aborted:
             return group
 
-        if args.group_rm:
+        # A group the aborted filter drops is never trained, so its reward is not computed.
+        if args.group_rm and apply_aborted_filter(args, group).keep:
             await batched_async_rm(args, group, inplace_set_reward_field=True, **state.reward_kwargs)
     except BaseException:
         # cancel siblings and let them settle: the group returns only after every

@@ -316,6 +316,7 @@ class TestTextOnlyConfigs:
 _SETTINGS = (
     "    request_defaults: {width: 768, height: 768, num_inference_steps: 8}\n"
     "    request_timeout_secs: 120\n"
+    "    max_concurrent_requests: 4\n"
 )
 
 
@@ -329,8 +330,9 @@ class TestRequestSettings:
         assert request_settings(cfg, "generator") == {
             "request_defaults": {"width": 768, "height": 768, "num_inference_steps": 8},
             "request_timeout_secs": 120.0,
+            "max_concurrent_requests": 4,
         }
-        unset = {"request_defaults": {}, "request_timeout_secs": None}
+        unset = {"request_defaults": {}, "request_timeout_secs": None, "max_concurrent_requests": None}
         assert request_settings(cfg, "policy") == request_settings(cfg, "undeclared") == unset
         assert request_settings(None, "generator") == unset
 
@@ -344,7 +346,7 @@ class TestRequestSettings:
             _resolve(tmp_path, "sglang:\n" + policy + _generator())
 
     @pytest.mark.parametrize(
-        "setting", ["    request_timeout_secs: 0\n", "    request_defaults: 4\n"]
+        "setting", ["    request_timeout_secs: 0\n", "    max_concurrent_requests: 0\n", "    request_defaults: 4\n"]
     )
     def test_an_impossible_value_is_refused(self, tmp_path, setting):
         generator = _generator().replace("    server_groups:\n", setting + "    server_groups:\n")
