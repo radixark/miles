@@ -91,6 +91,11 @@ class InklingSelfAttention(SelfAttention):
         )
         self.q_norm = te.RMSNorm(self.hd, eps=t.rms_norm_eps, params_dtype=config.params_dtype)
         self.k_norm = te.RMSNorm(self.hd, eps=t.rms_norm_eps, params_dtype=config.params_dtype)
+        # Replicated on every TP rank, but each rank normalises only its own nh // tp (nkv // tp) heads, so the
+        # per-rank grads are partial sums over heads: SUM (not average) them across TP. Megatron's name-based
+        # qk_layernorm rule only matches q_layernorm/k_layernorm.
+        for parameter in (*self.q_norm.parameters(), *self.k_norm.parameters()):
+            parameter.sum_gradients_across_tp_domain = True
         self.rel_proj = nn.Parameter(
             torch.zeros(self.d_rel, self.rel_extent, dtype=config.params_dtype), requires_grad=False
         )
@@ -398,6 +403,9 @@ class InklingRouter(TopKRouter):
         self.shared_gate = nn.Parameter(torch.zeros(ns, H, dtype=self.config.params_dtype))
         self.global_scale = nn.Parameter(torch.ones(1, dtype=torch.float32))
         mark_keep_in_fp32(self.global_scale)
+        # Like TopKRouter.weight: under sequence parallelism each TP rank sees only its token shard.
+        for parameter in (self.shared_gate, self.global_scale):
+            parameter.sequence_parallel = self.config.sequence_parallel
         self._cache_key = None
         self._cache = None
 

@@ -204,6 +204,9 @@ class InklingGPTModel(GPTModel):
             emb.embed_norm = te.RMSNorm(
                 self.config.hidden_size, eps=self.config.inkling.rms_norm_eps, params_dtype=self.config.params_dtype
             )
+            # Normalises the sequence-parallel embedding shard: sum its grads across TP under SP, like the layernorms.
+            for parameter in emb.embed_norm.parameters():
+                parameter.sequence_parallel = self.config.sequence_parallel
             _orig_emb_forward = emb.forward
 
             _fp32res = bool(
