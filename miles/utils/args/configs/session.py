@@ -55,6 +55,27 @@ class SessionConfig(BaseConfig):
             )
         ),
     ] = None
+    session_server_auth: A[
+        bool,
+        Arg(
+            help=(
+                "Require authentication on session servers. Control routes (session lifecycle, "
+                "samples, health, raw proxy) require a control token read on each node from "
+                "--session-server-auth-token-file, MILES_SESSION_SERVER_AUTH_TOKEN, or "
+                "MILES_SESSION_SERVER_AUTH_TOKEN_FILE; inference routes require the per-session "
+                "API key returned by POST /sessions."
+            )
+        ),
+    ] = False
+    session_server_auth_token_file: A[
+        str | None,
+        Arg(
+            help=(
+                "Path to a file readable on every node containing the session server control token. "
+                "Setting this implies --session-server-auth."
+            )
+        ),
+    ] = None
     tito_model: A[
         str,
         Arg(
@@ -92,6 +113,16 @@ class SessionConfig(BaseConfig):
             ),
         ),
     ] = None
+    session_fit_max_seq_len: A[
+        bool,
+        Arg(
+            help=(
+                "v2 only. Have the session server lower each turn's max_tokens so prompt and reply fit the "
+                "sample's limit (--max-seq-len, or its dataset's lower max_seq_len), and refuse with HTTP 400 "
+                "a turn whose prompt leaves no room for a reply."
+            ),
+        ),
+    ] = False
     session_message_matcher: A[
         str,
         Arg(

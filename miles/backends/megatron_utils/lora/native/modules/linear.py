@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import math
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn as nn
@@ -36,26 +37,98 @@ _LORA_A_INITS = {
 }
 
 
-def new_lora_parameter(
-    reference: torch.Tensor,
-    shape,
+@dataclass(frozen=True)
+class LoRADraw:
+    """Where an A parameter sits in its logical ``[r, K]`` matrices, which are drawn whole and cut to this rank.
+
+    ``key`` is the canonical HF projection name; a stack's matrices add their index, starting at ``first_index`` on
+    this rank. ``shard`` of ``shards`` is this rank's block of K. With ``column_blocks`` a stack is instead one
+    matrix whose consecutive column blocks are its entries, each sharded alike (shared sub-experts).
+    """
+
+    key: str
+    first_index: int = 0
+    shard: int = 0
+    shards: int = 1
+    column_blocks: bool = False
+
+
+def derive_lora_seed(*parts: object) -> int:
+    digest = hashlib.sha256("/".join(map(str, parts)).encode()).digest()
+    return int.from_bytes(digest[:8], "little") >> 1
+
+
+@torch.no_grad()
+def draw_lora_a(parameter: nn.Parameter, *, init: str, seed: int) -> None:
+    """Draw each logical matrix of ``parameter`` from a generator keyed by ``seed``, its key and its index,
+    so its start does not depend on how TP and EP split it."""
+    draw: LoRADraw = parameter.lora_draw
+    rows, cols = parameter.shape[-2:]
+    stack = parameter.view(-1, rows, cols)
+    block = cols * draw.shards
+
+    def whole(index: int, width: int) -> torch.Tensor:
+        generator = torch.Generator(device=parameter.device).manual_seed(derive_lora_seed(seed, draw.key, index))
+        matrix = torch.empty(rows, width, dtype=torch.float32, device=parameter.device)
+        _LORA_A_INITS[init](matrix, generator=generator)
+        return matrix
+
+    if draw.column_blocks:
+        matrix = whole(draw.first_index, block * len(stack))
+        for offset, local in enumerate(stack):
+            start = offset * block + draw.shard * cols
+            local.copy_(matrix[:, start : start + cols])
+        return
+    for offset, local in enumerate(stack):
+        local.copy_(whole(draw.first_index + offset, block)[:, draw.shard * cols : (draw.shard + 1) * cols])
+
+
+def _make_lora_parameter(
+    tensor: torch.Tensor,
     *,
-    init: str,
     grad_sum_group: str | None = None,
     partition_dim: int | None = None,
 ) -> nn.Parameter:
-    """Create an adapter parameter matching the base weight's dtype and device."""
-    tensor = torch.empty(*shape, dtype=reference.dtype, device=reference.device)
-    if init == "zero":
-        tensor.zero_()
-    else:
-        _LORA_A_INITS[init](tensor)
     parameter = nn.Parameter(tensor)
     parameter.tensor_model_parallel = partition_dim is not None
     parameter.partition_dim = partition_dim if partition_dim is not None else -1
     parameter.partition_stride = 1
     if grad_sum_group is not None:
         parameter._lora_grad_sum_group = grad_sum_group
+    return parameter
+
+
+def new_lora_b_parameter(
+    reference: torch.Tensor,
+    shape,
+    *,
+    grad_sum_group: str | None = None,
+    partition_dim: int | None = None,
+) -> nn.Parameter:
+    return _make_lora_parameter(
+        torch.zeros(*shape, dtype=reference.dtype, device=reference.device),
+        grad_sum_group=grad_sum_group,
+        partition_dim=partition_dim,
+    )
+
+
+def new_lora_a_parameter(
+    reference: torch.Tensor,
+    shape,
+    *,
+    init: str,
+    draw: LoRADraw,
+    seed: int,
+    grad_sum_group: str | None = None,
+    partition_dim: int | None = None,
+) -> nn.Parameter:
+    parameter = _make_lora_parameter(
+        torch.empty(*shape, dtype=reference.dtype, device=reference.device),
+        grad_sum_group=grad_sum_group,
+        partition_dim=partition_dim,
+    )
+    parameter.lora_draw = draw
+    draw_lora_a(parameter, init=init, seed=seed)
     return parameter
 
 
@@ -207,22 +280,28 @@ class LoRALinear(PhasedLoRAAdapter):
         )
         if self.layout == ShardLayout.REPLICATED and context.sequence_parallel:
             a_grad_group = "tp"
+        draw_key = f"{hf_prefix}{projection.hf_leaf}"
         self.register_parameter(
             f"{self.param_prefix}_A",
-            new_lora_parameter(
+            new_lora_a_parameter(
                 reference,
                 (context.lora.rank, in_features),
                 init=context.lora.a_init_method,
+                draw=(
+                    LoRADraw(draw_key, shard=context.tp_rank, shards=context.tp_size)
+                    if self.layout == ShardLayout.ROW
+                    else LoRADraw(draw_key)
+                ),
+                seed=context.lora.seed,
                 grad_sum_group=a_grad_group,
                 partition_dim=1 if self.layout == ShardLayout.ROW else None,
             ),
         )
         self.register_parameter(
             f"{self.param_prefix}_B",
-            new_lora_parameter(
+            new_lora_b_parameter(
                 reference,
                 (out_features, context.lora.rank),
-                init="zero",
                 grad_sum_group=b_grad_group,
                 partition_dim=0 if self.layout == ShardLayout.COLUMN else None,
             ),
@@ -336,6 +415,8 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
     optional output packing.
     """
 
+    layout = ShardLayout.COLUMN
+
     def __init__(
         self,
         *,
@@ -353,8 +434,13 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
             rows_by_param_prefix
         ), f"{cls} requires projections among {sorted(rows_by_param_prefix)}"
         assert all(
-            projection.layout == ShardLayout.COLUMN for projection in projections
-        ), f"{cls} projections must be column parallel"
+            projection.layout == self.layout for projection in projections
+        ), f"{cls} projections must be {self.layout.value}"
+        # a replicated host sees the same full input on every TP rank, so its adapter grads are already whole
+        assert self.layout == ShardLayout.COLUMN or (
+            self.layout == ShardLayout.REPLICATED and not context.sequence_parallel
+        ), f"{cls} supports column-parallel hosts or replicated hosts on a full-sequence input"
+        column = self.layout == ShardLayout.COLUMN
         projections_by_param_prefix = {projection.param_prefix: projection for projection in projections}
         ordered = tuple(
             projections_by_param_prefix[prefix]
@@ -365,23 +451,25 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
         self.context = context
         self._rows_by_param_prefix = rows_by_param_prefix
         self._active = tuple(projection.param_prefix for projection in ordered)
-        for name in self._active:
+        for projection in ordered:
+            name = projection.param_prefix
             self.register_parameter(
                 f"{name}_A",
-                new_lora_parameter(
+                new_lora_a_parameter(
                     reference,
                     (context.lora.rank, context.transformer_config.hidden_size),
                     init=context.lora.a_init_method,
-                    grad_sum_group="tp",
+                    draw=LoRADraw(f"{hf_prefix}{projection.hf_leaf}"),
+                    seed=context.lora.seed,
+                    grad_sum_group="tp" if column else None,
                 ),
             )
             self.register_parameter(
                 f"{name}_B",
-                new_lora_parameter(
+                new_lora_b_parameter(
                     reference,
                     (rows_by_param_prefix[name], context.lora.rank),
-                    init="zero",
-                    partition_dim=0,
+                    partition_dim=0 if column else None,
                 ),
             )
         self._validate_projection_parameters()
@@ -413,6 +501,8 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
         yield host.weight, lambda: self._packed_weight_delta(host.weight)
 
     def _branch_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
+        if self.layout == ShardLayout.REPLICATED:
+            return apply_lora_dropout(x, self.context, base_module.training)
         return branch_input(x, base_module, self.context)
 
     def prepare_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
@@ -545,12 +635,16 @@ def attach_adapter_forward(module: nn.Module, adapter: NativeLoRAAdapter | Nativ
 
 
 def build_adapter(
-    build: Callable[[], PhasedLoRAAdapter], context: AttachContext
+    build: Callable[[AttachContext], PhasedLoRAAdapter], context: AttachContext
 ) -> PhasedLoRAAdapter | NativeMultiLoRAAdapter:
     """One adapter for single LoRA; for multi-LoRA, ``context.lora.num_slots`` of them behind token routing."""
     if context.lora.num_slots is None:
-        return build()
-    return NativeMultiLoRAAdapter([build() for _ in range(context.lora.num_slots)], context)
+        return build(context)
+    adapters = [
+        build(replace(context, lora=replace(context.lora, seed=context.lora.seed + slot)))
+        for slot in range(context.lora.num_slots)
+    ]
+    return NativeMultiLoRAAdapter(adapters, context)
 
 
 class NativeMultiLoRAAdapter(nn.Module):
@@ -648,19 +742,19 @@ class NativeMultiLoRAAdapter(nn.Module):
         self.lora_ranks_by_slot[slot], self.lora_alphas_by_slot[slot] = lora_rank, float(lora_alpha)
 
     @torch.no_grad()
-    def redraw_slot(self, slot: int) -> None:
-        """A drawn at the max rank like a newly built adapter, B zero; the caller holds the RNG stream."""
+    def redraw_slot(self, slot: int, *, seed: int) -> None:
+        """A drawn from ``seed`` at the max rank like a newly built adapter, B zero."""
         self.assert_slot(slot)
         for name, param in self.adapters[slot].named_parameters():
             if name.endswith("_A"):
-                _LORA_A_INITS[self.context.lora.a_init_method](param)
+                draw_lora_a(param, init=self.context.lora.a_init_method, seed=seed)
             else:
                 assert name.endswith("_B"), f"{name} is neither a LoRA A nor a LoRA B"
                 param.zero_()
 
-    def clear_slot(self, slot: int) -> None:
+    def clear_slot(self, slot: int, *, seed: int) -> None:
         """Free ``slot``; the redraw makes it a newly built adapter for the next claim."""
-        self.redraw_slot(slot)
+        self.redraw_slot(slot, seed=seed)
         self.lora_ranks_by_slot[slot], self.lora_alphas_by_slot[slot] = self.max_lora_rank, 0.0
 
     def assert_slot(self, slot: int) -> None:

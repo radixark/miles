@@ -348,8 +348,8 @@ def ci_display_name(run: dict) -> str:
         return run["name"]
     scheduled_at = parse_time(run["created_at"])
     assert scheduled_at is not None
-    # PR Test runs weekly on Saturday UTC and nightly Sunday through Friday.
-    return "Weekly Test" if scheduled_at.weekday() == 5 else "Nightly Test"
+    # PR Test runs weekly on Saturday and Sunday UTC and nightly Monday through Friday.
+    return "Weekly Test" if scheduled_at.weekday() in (5, 6) else "Nightly Test"
 
 
 def plural(n: int, word: str) -> str:
@@ -622,7 +622,7 @@ def run_header(run: dict) -> list:
     ]
 
 
-def render_build_failure(run: dict, failed: list) -> dict:
+def render_build_failure(run: dict, failed: list, title: str | None = None) -> dict:
     rows = []
     for job in failed[:MAX_LISTED_JOBS]:
         steps = ", ".join(f"`{name}`" for name in failed_steps(job))
@@ -630,22 +630,27 @@ def render_build_failure(run: dict, failed: list) -> dict:
     if len(failed) > MAX_LISTED_JOBS:
         rows.append(f"- ... and {len(failed) - MAX_LISTED_JOBS} more")
     elements = run_header(run) + [md(f"**Failed jobs ({len(failed)})**\n" + "\n".join(rows))]
-    return build_card(f"{run['name']}: FAILED", "red", elements, [("View run on GitHub", run["html_url"])])
+    return build_card(title or f"{run['name']}: FAILED", "red", elements, [("View run on GitHub", run["html_url"])])
 
 
-def cmd_build_failure(args: argparse.Namespace, gh: GitHub, conclusions: set[str] = FAILED_CONCLUSIONS) -> None:
+def cmd_build_failure(
+    args: argparse.Namespace, gh: GitHub, conclusions: set[str] = FAILED_CONCLUSIONS, title: str | None = None
+) -> None:
     # Runs as a job of the build's own workflow run, so the run is still in progress.
     run = gh.run(args.run_id)
     failed = [job for job in gh.run_jobs(run["id"]) if is_reportable_job(job) and job.get("conclusion") in conclusions]
     if not failed:
         print(f"run {args.run_id} has no failed job; skipping")
         return
-    post_card(render_build_failure(run, failed), args.webhook, args.dry_run)
+    post_card(render_build_failure(run, failed, title), args.webhook, args.dry_run)
+
+
+TPU_NIGHTLY_TITLE = "miles (TPU) Nightly Test"
 
 
 def cmd_tpu_nightly_failure(args: argparse.Namespace, gh: GitHub) -> None:
     # a row that outruns its job's timeout-minutes ends cancelled, not failed
-    cmd_build_failure(args, gh, FAILED_CONCLUSIONS | {"cancelled"})
+    cmd_build_failure(args, gh, FAILED_CONCLUSIONS | {"cancelled"}, f"{TPU_NIGHTLY_TITLE}: FAIL")
 
 
 def cmd_tpu_nightly_success(args: argparse.Namespace, gh: GitHub) -> None:
@@ -658,7 +663,7 @@ def cmd_tpu_nightly_success(args: argparse.Namespace, gh: GitHub) -> None:
         if job["name"].startswith("smoke (") and job.get("conclusion") == "success"
     ]
     elements = run_header(run) + [md(f"**Passed rows ({len(rows)})**\n" + "\n".join(rows))]
-    card = build_card(f"{run['name']}: PASSED", "green", elements, [("View run on GitHub", run["html_url"])])
+    card = build_card(f"{TPU_NIGHTLY_TITLE}: PASS", "green", elements, [("View run on GitHub", run["html_url"])])
     post_card(card, args.webhook, args.dry_run)
 
 

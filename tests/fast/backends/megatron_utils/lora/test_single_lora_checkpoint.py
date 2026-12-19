@@ -26,7 +26,7 @@ from miles.backends.megatron_utils.lora.checkpoint import (
     restore_single_lora,
 )
 from miles.backends.megatron_utils.lora.native.modules.linear import NativeLoRAAdapter
-from miles.backends.megatron_utils.lora.utils import _adapter_shard_params
+from miles.backends.megatron_utils.lora.utils import _adapter_shard_params, _init_zero_hdo_state
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import AdapterState
 from miles.backends.training_utils.checkpoint.adapter.parametrization import AdapterParametrization
 from miles.backends.training_utils.checkpoint.adapter.parametrization_conversion import (
@@ -35,13 +35,14 @@ from miles.backends.training_utils.checkpoint.adapter.parametrization_conversion
 from miles.backends.training_utils.checkpoint.adapter.readers import AdapterSourceKind
 from miles.backends.training_utils.checkpoint.adapter.source_error import AdapterSourceError
 from miles.backends.training_utils.model_companion import ModelCompanion, ModelCompanionWeightVersionUtils
+from miles.utils.bf16_stochastic_rounding import BF16_STOCHASTIC_ROUNDING_FLAG, _optimizer_step, matches_master
 
 register_cpu_ci(est_time=50, suite="stage-b-cpu", labels=["lora", "ckpt"])
 
 _MODULE = "miles.backends.megatron_utils.lora.checkpoint"
 
 
-def _restore(path, *, convert_save=None, model=()):
+def _restore(path, *, convert_save=None, model=(), adapter_no_load_optim=True):
     """``restore_single_lora`` with the model-facing pieces mocked; returns (its result, scheduler, mocks)."""
     args = SimpleNamespace(
         hf_checkpoint="/hf",
@@ -69,29 +70,47 @@ def _restore(path, *, convert_save=None, model=()):
     ) as mocks:
         mocks["load_adapter_source"].return_value = SimpleNamespace(lora_alpha=16.0)
         restored = restore_single_lora(
-            model, args, adapter_slots=slots, optimizer=MagicMock(), opt_param_scheduler=scheduler
+            model,
+            args,
+            adapter_slots=slots,
+            optimizer=MagicMock(),
+            opt_param_scheduler=scheduler,
+            adapter_no_load_optim=adapter_no_load_optim,
         )
     return restored, scheduler, mocks
 
 
 def test_an_old_format_save_resumes_its_iteration_whichever_reader_loads_the_weights(tmp_path):
-    # --no-load-optim reads an old-format save's PEFT pair, not its rank shards
+    # --no-load-optim reads an old-format save's PEFT pair, not its rank shards, and skips the saved scheduler
     torch.save(
         {"iteration": 7, "optimizer": None, "parameter_state": None, "opt_param_scheduler": {"num_steps": 56}},
         tmp_path / "training_state_rank0.pt",
     )
     restored, scheduler, mocks = _restore(tmp_path, convert_save=str(tmp_path / "converted"))
     # it predates first_rollout: its schedule is taken to count from rollout 0, and a convert-save records that
-    assert restored == (7, True, 0)
+    assert restored == (7, False, 0)
     assert mocks["save_and_commit_adapter_dir"].call_args.kwargs["training_state"]["first_rollout"] == 0
-    scheduler.load_state_dict.assert_called_once_with({"num_steps": 56})
+    scheduler.load_state_dict.assert_not_called()
+
+
+@pytest.mark.parametrize("adapter_no_load_optim", [False, True])
+def test_adapter_no_load_optim_controls_optimizer_and_scheduler_restore(tmp_path, adapter_no_load_optim):
+    training_state = {"iteration": 7, "first_rollout": 0, "opt_param_scheduler": {"num_steps": 56}}
+    with patch(f"{_MODULE}.read_training_state", return_value=training_state):
+        restored, scheduler, mocks = _restore(tmp_path, adapter_no_load_optim=adapter_no_load_optim)
+    assert mocks["load_adapter_source"].call_args.kwargs["load_optimizer"] is (not adapter_no_load_optim)
+    assert restored == (7, not adapter_no_load_optim, 0)
+    if adapter_no_load_optim:
+        scheduler.load_state_dict.assert_not_called()
+    else:
+        scheduler.load_state_dict.assert_called_once_with({"num_steps": 56})
 
 
 def test_a_torchtitan_dir_reports_the_rollout_its_schedule_started_at(tmp_path):
     """Saved by a run from --start-rollout-id 5: Megatron's scheduler catch-up counts only rollouts 5..6."""
     training_state = {"iteration": 6, "step": 8, "first_rollout": 5, "lr_scheduler": {"last_epoch": 8}}
     with patch(f"{_MODULE}.read_training_state", return_value=training_state):
-        restored, scheduler, _ = _restore(tmp_path)
+        restored, scheduler, _ = _restore(tmp_path, adapter_no_load_optim=False)
     assert restored == (6, False, 5)
     scheduler.load_state_dict.assert_not_called()
 
@@ -606,6 +625,82 @@ def test_distributed_optimizers_skips_dense_stub():
     assert lora_utils._distributed_optimizers(SimpleNamespace(chained_optimizers=[dense_stub, expert])) == [expert]
 
 
+def test_under_stochastic_rounding_an_export_accepts_either_rounding_of_a_master(monkeypatch):
+    spacing = 2.0**-7
+    master = torch.tensor([[1 + spacing / 8, -1 - spacing / 8]])
+    param = torch.nn.Parameter(torch.tensor([[1 + spacing, -1 - spacing]], dtype=torch.bfloat16))
+    monkeypatch.setattr(
+        lora_checkpoint,
+        "get_parallel_state",
+        lambda: SimpleNamespace(intra_dp_cp=SimpleNamespace(rank=0), edp=SimpleNamespace(rank=0)),
+    )
+    dense = _DpZeroOptimizer(param, master, SimpleNamespace(rank=lambda: 0))
+    slots = SimpleNamespace(
+        bf16_adapter_key_style="peft",
+        slot_parameters=lambda slot: [param],
+        local_shard_specs=lambda slot, holds: [SimpleNamespace(local_shape=param.shape)],
+        piece_parameter=lambda slot, holds: [(0, torch.arange(2))],
+    )
+    members = lora_checkpoint.DistributedOptimizerMembers(
+        slots, SimpleNamespace(chained_optimizers=[dense]), [], precision_aware=False
+    )
+
+    monkeypatch.delenv(BF16_STOCHASTIC_ROUNDING_FLAG, raising=False)
+    with pytest.raises(AssertionError, match="not its master"):
+        members.export_adapter_state(0)
+    monkeypatch.setenv(BF16_STOCHASTIC_ROUNDING_FLAG, "1")
+    assert torch.equal(members.export_adapter_state(0).weights[0], master)
+    param.data = torch.tensor([[1 + 2 * spacing, -1 - 2 * spacing]], dtype=torch.bfloat16)
+    with pytest.raises(AssertionError, match="not its master"):
+        members.export_adapter_state(0)
+
+
+def test_under_stochastic_rounding_an_exact_bf16_master_rejects_a_carry(monkeypatch):
+    monkeypatch.setenv(BF16_STOCHASTIC_ROUNDING_FLAG, "1")
+    for value in (0.0, -0.0, 1.0, -1.0, float("inf"), float("-inf")):
+        master = torch.tensor([value], dtype=torch.float32)
+        exact = master.to(torch.bfloat16)
+        carried = (exact.view(torch.int16) + 1).view(torch.bfloat16)
+        assert matches_master(param=exact, master=master)
+        assert not matches_master(param=carried, master=master)
+    nan = torch.tensor([float("nan")], dtype=torch.float32)
+    assert matches_master(param=nan.to(torch.bfloat16), master=nan)
+    assert not matches_master(param=torch.tensor([0.0], dtype=torch.bfloat16), master=nan)
+
+
+def test_partial_offload_hdo_resume_advances_gpu_sub_optimizer_step_for_stochastic_rounding():
+    hdo, host, device = _offloaded_optimizer(offloaded=True)
+    hdo.param_groups = [{"params": [host, device]}]
+    hdo.param_to_inner_param = {host: host, device: device}
+    hdo.state = {}
+    # CPU test: skip moving device-resident tensors to CUDA inside _sync_hdo_state_to_sub_optimizers
+    hdo._move_new_state_to_right_device = lambda: None
+
+    _init_zero_hdo_state(hdo)
+    assert "step" not in hdo.state[device]
+
+    sub = SimpleNamespace(optimizer=hdo)
+    _set_distributed_optimizer_step(sub, 5)
+    assert "step" not in hdo.gpu_optimizer.state[device]
+    assert _optimizer_step(hdo.cpu_optimizers[0], host, 0) == 5
+    assert _optimizer_step(hdo.gpu_optimizer, device, 0) == 5
+    assert _optimizer_step(hdo, host, 0) == 5
+    assert _optimizer_step(hdo, device, 0) == 5
+
+    # Subsequent steps advance per-param step on CPU AdamW and param-group step on GPU FusedAdam
+    hdo.cpu_optimizers[0].state[host]["step"] += 1
+    hdo.gpu_optimizer.param_groups[0]["step"] += 1
+    assert _optimizer_step(hdo.cpu_optimizers[0], host, 0) == 6
+    assert _optimizer_step(hdo.gpu_optimizer, device, 0) == 6
+    assert _optimizer_step(hdo, host, 0) == 6
+    assert _optimizer_step(hdo, device, 0) == 6
+
+    # Even if a caller (e.g. Megatron load_state_dict) leaves a stale step in GPU state, param_groups wins
+    hdo.gpu_optimizer.state[device]["step"] = torch.tensor(0.0)
+    assert _optimizer_step(hdo.gpu_optimizer, device, 0) == 6
+    assert _optimizer_step(hdo, device, 0) == 6
+
+
 def test_without_an_optimizer_an_adapter_path_loads_the_weights_and_starts_over(tmp_path, monkeypatch):
     param = torch.nn.Parameter(torch.zeros(2, 2, dtype=torch.bfloat16))
     slots = SimpleNamespace(
@@ -643,7 +738,9 @@ def test_without_an_optimizer_an_adapter_path_loads_the_weights_and_starts_over(
         megatron_to_hf_mode="bridge",
         backend=SimpleNamespace(no_load_optim=False, no_save_optim=True, use_precision_aware_optimizer=False),
     )
-    restored = restore_single_lora([], args, adapter_slots=slots, optimizer=None, opt_param_scheduler=None)
+    restored = restore_single_lora(
+        [], args, adapter_slots=slots, optimizer=None, opt_param_scheduler=None, adapter_no_load_optim=False
+    )
     assert restored == (None, False, 0)
     assert loaded_with["load_optimizer"] is False
     assert torch.equal(param, torch.tensor([[7.0, 0.0], [0.0, 5.0]], dtype=torch.bfloat16))

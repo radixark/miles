@@ -7,7 +7,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from miles.backends.megatron_utils.lora.native.distributed import apply_lora_dropout, branch_input, reduce_row_parallel
-from miles.backends.megatron_utils.lora.native.modules.linear import NativeLoRAAdapter, new_lora_parameter
+from miles.backends.megatron_utils.lora.native.modules.linear import (
+    LoRADraw,
+    NativeLoRAAdapter,
+    new_lora_a_parameter,
+    new_lora_b_parameter,
+)
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
 
 
@@ -62,27 +67,41 @@ class LoRAGroupedFC1(NativeLoRAAdapter):
         self.register_parameter(
             "w1_A",
             _mark_expert_param(
-                new_lora_parameter(reference, (rank, width), init=context.lora.a_init_method, grad_sum_group=ep_group),
+                new_lora_a_parameter(
+                    reference,
+                    (rank, width),
+                    init=context.lora.a_init_method,
+                    draw=LoRADraw(f"{hf_prefix}{hf_leaves[0]}"),
+                    seed=context.lora.seed,
+                    grad_sum_group=ep_group,
+                ),
                 reference,
             ),
         )
         self.register_parameter(
             "w3_A",
             _mark_expert_param(
-                new_lora_parameter(reference, (rank, width), init=context.lora.a_init_method, grad_sum_group=ep_group),
+                new_lora_a_parameter(
+                    reference,
+                    (rank, width),
+                    init=context.lora.a_init_method,
+                    draw=LoRADraw(f"{hf_prefix}{hf_leaves[1]}"),
+                    seed=context.lora.seed,
+                    grad_sum_group=ep_group,
+                ),
                 reference,
             ),
         )
         self.register_parameter(
             "w1_B",
             _mark_expert_param(
-                new_lora_parameter(reference, (num_local_experts, moe_intermediate, rank), init="zero"), reference
+                new_lora_b_parameter(reference, (num_local_experts, moe_intermediate, rank)), reference
             ),
         )
         self.register_parameter(
             "w3_B",
             _mark_expert_param(
-                new_lora_parameter(reference, (num_local_experts, moe_intermediate, rank), init="zero"), reference
+                new_lora_b_parameter(reference, (num_local_experts, moe_intermediate, rank)), reference
             ),
         )
 
@@ -149,17 +168,19 @@ class LoRAGroupedFC2(NativeLoRAAdapter):
         self.register_parameter(
             "w2_A",
             _mark_expert_param(
-                new_lora_parameter(
-                    reference, (num_local_experts, rank, moe_intermediate), init=context.lora.a_init_method
+                new_lora_a_parameter(
+                    reference,
+                    (num_local_experts, rank, moe_intermediate),
+                    init=context.lora.a_init_method,
+                    draw=LoRADraw(f"{hf_prefix}{hf_leaf}", first_index=_ep_rank() * num_local_experts if is_ep else 0),
+                    seed=context.lora.seed,
                 ),
                 reference,
             ),
         )
         self.register_parameter(
             "w2_B",
-            _mark_expert_param(
-                new_lora_parameter(reference, (width, rank), init="zero", grad_sum_group=ep_group), reference
-            ),
+            _mark_expert_param(new_lora_b_parameter(reference, (width, rank), grad_sum_group=ep_group), reference),
         )
 
     def forward(self, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
@@ -196,6 +217,78 @@ class LoRAGroupedFC2(NativeLoRAAdapter):
         ]
 
 
+class LoRAPerExpertLinear(NativeLoRAAdapter):
+    """A routed-expert projection with per-expert A and B over the token buffer (Ergo's ungated FC1, and its FC2),
+    exported stacked over all experts."""
+
+    def __init__(
+        self,
+        *,
+        hf_prefix: str,
+        hf_leaf: str,
+        reference: torch.Tensor,
+        context: AttachContext,
+        num_local_experts: int,
+        in_features: int,
+        out_features: int,
+        is_ep: bool,
+    ):
+        super().__init__(hf_prefix, (), context.tp_rank)
+        self.context = context
+        self.hf_leaf = hf_leaf
+        rank = context.lora.rank
+        self.register_parameter(
+            "lora_A",
+            _mark_expert_param(
+                new_lora_a_parameter(
+                    reference,
+                    (num_local_experts, rank, in_features),
+                    init=context.lora.a_init_method,
+                    draw=LoRADraw(f"{hf_prefix}{hf_leaf}", first_index=_ep_rank() * num_local_experts if is_ep else 0),
+                    seed=context.lora.seed,
+                ),
+                reference,
+            ),
+        )
+        self.register_parameter(
+            "lora_B",
+            _mark_expert_param(new_lora_b_parameter(reference, (num_local_experts, out_features, rank)), reference),
+        )
+
+    def forward(self, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
+        tokens_per_expert = host_args[0]
+        inner = _grouped_linear(
+            apply_lora_dropout(x, self.context, base_module.training), self.lora_A, tokens_per_expert
+        )
+        return _grouped_linear(inner, self.lora_B, tokens_per_expert)
+
+    def weight_deltas(self):
+        (host,) = self._hosts
+        for index in range(self.lora_A.shape[0]):
+            yield getattr(
+                host, f"weight{index}"
+            ), lambda index=index: self.context.lora.scale * (  # config-access-exempt: grouped expert hosts register indexed weight parameters
+                self.lora_B[index].float() @ self.lora_A[index].float()
+            )
+
+    def export_plan(self, gather) -> list:
+        name = f"{self.hf_prefix}{self.hf_leaf}"
+        return [
+            (f"{name}.lora_A.weight", gather.request(self.lora_A, 0, group="ep")),
+            (f"{name}.lora_B.weight", gather.request(self.lora_B, 0, group="ep")),
+        ]
+
+    def load_plan(self, take) -> list:
+        name = f"{self.hf_prefix}{self.hf_leaf}"
+        num_local = self.lora_A.shape[0]
+        lo = _ep_rank() * num_local
+        hi = lo + num_local
+        return [
+            (self.lora_A, take(f"{name}.lora_A.weight")[lo:hi]),
+            (self.lora_B, take(f"{name}.lora_B.weight")[lo:hi]),
+        ]
+
+
 class LoRASharedExpertsAdapter(NativeLoRAAdapter):
     """Always-on shared sub-experts: one A per branch, per-sub-expert TP-sharded B.
 
@@ -219,36 +312,43 @@ class LoRASharedExpertsAdapter(NativeLoRAAdapter):
         sp_group = "tp" if context.sequence_parallel else None
         self.register_parameter(
             "w1_A",
-            new_lora_parameter(
+            new_lora_a_parameter(
                 fc1_reference,
                 (rank, context.transformer_config.hidden_size),
                 init=context.lora.a_init_method,
+                draw=LoRADraw(f"{hf_prefix}w1"),
+                seed=context.lora.seed,
                 grad_sum_group="tp",
             ),
         )
         self.register_parameter(
             "w3_A",
-            new_lora_parameter(
+            new_lora_a_parameter(
                 fc1_reference,
                 (rank, context.transformer_config.hidden_size),
                 init=context.lora.a_init_method,
+                draw=LoRADraw(f"{hf_prefix}w3"),
+                seed=context.lora.seed,
                 grad_sum_group="tp",
             ),
         )
-        self.register_parameter(
-            "w1_B", new_lora_parameter(fc1_reference, (num_shared, local_intermediate, rank), init="zero")
-        )
-        self.register_parameter(
-            "w3_B", new_lora_parameter(fc1_reference, (num_shared, local_intermediate, rank), init="zero")
-        )
+        self.register_parameter("w1_B", new_lora_b_parameter(fc1_reference, (num_shared, local_intermediate, rank)))
+        self.register_parameter("w3_B", new_lora_b_parameter(fc1_reference, (num_shared, local_intermediate, rank)))
         self.register_parameter(
             "w2_A",
-            new_lora_parameter(fc2_reference, (num_shared, rank, local_intermediate), init=context.lora.a_init_method),
+            new_lora_a_parameter(
+                fc2_reference,
+                (num_shared, rank, local_intermediate),
+                init=context.lora.a_init_method,
+                # served as one [r, num_shared * I] matrix; each sub-expert's block is TP-sharded
+                draw=LoRADraw(f"{hf_prefix}w2", shard=context.tp_rank, shards=context.tp_size, column_blocks=True),
+                seed=context.lora.seed,
+            ),
         )
         self.register_parameter(
             "w2_B",
-            new_lora_parameter(
-                fc2_reference, (context.transformer_config.hidden_size, rank), init="zero", grad_sum_group=sp_group
+            new_lora_b_parameter(
+                fc2_reference, (context.transformer_config.hidden_size, rank), grad_sum_group=sp_group
             ),
         )
 
@@ -312,5 +412,6 @@ class LoRASharedExpertsAdapter(NativeLoRAAdapter):
 __all__ = [
     "LoRAGroupedFC1",
     "LoRAGroupedFC2",
+    "LoRAPerExpertLinear",
     "LoRASharedExpertsAdapter",
 ]

@@ -1,6 +1,6 @@
 # Layout: 8 rollout GPUs total
-#   - 1 prefill engine: 4 GPUs (DP=4, EP=4)
-#   - 1 decode engine: 4 GPUs (DP=4, EP=4)
+#   - 1 prefill engine: 4 GPUs (attention DP=4, EP=4)
+#   - 1 decode engine: 4 GPUs (attention DP=4, EP=4)
 sglang:
   - name: default
     server_groups:
@@ -9,11 +9,12 @@ sglang:
         num_gpus_per_engine: 4
         overrides:
           deepep_mode: normal
-          dp_size: 4
+          attn_dp_size: 4
           ep_size: 4
           skip_tokenizer_init: true
           mem_fraction_static: 0.85
-          disable_cuda_graph: true
+          disable_decode_cuda_graph: true
+          disable_prefill_cuda_graph: true
           load_balance_method: follow_bootstrap_room
           chunked_prefill_size: 65536
           max_running_requests: 512
@@ -28,7 +29,7 @@ sglang:
         num_gpus_per_engine: 4
         overrides:
           deepep_mode: low_latency
-          dp_size: 4
+          attn_dp_size: 4
           ep_size: 4
           skip_tokenizer_init: true
           mem_fraction_static: 0.85

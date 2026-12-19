@@ -14,6 +14,7 @@ from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
     LocalShardSpec,
     raise_if_any_rank_failed,
 )
+from miles.utils.bf16_stochastic_rounding import BF16_STOCHASTIC_ROUNDING_FLAG
 from miles.utils.distributed_utils import init_gloo_group
 
 register_cpu_ci(est_time=30, suite="stage-b-cpu", labels=["lora", "ckpt"])
@@ -39,6 +40,17 @@ def test_a_slot_whose_master_holds_nan_still_exports():
     master = torch.tensor([[1.0, float("nan")]])
     state = _members(master.to(torch.bfloat16), master).export_adapter_state(0)
     assert torch.equal(state.weights[0].isnan(), master.isnan())
+
+
+def test_a_slot_export_accepts_either_bf16_rounding_under_stochastic_rounding(monkeypatch):
+    spacing = 2.0**-7
+    master = torch.tensor([[1 + spacing / 8, -1 - spacing / 8]])
+    param = torch.tensor([[1 + spacing, -1 - spacing]], dtype=torch.bfloat16)
+    monkeypatch.delenv(BF16_STOCHASTIC_ROUNDING_FLAG, raising=False)
+    with pytest.raises(AssertionError, match="not its master"):
+        _members(param, master).export_adapter_state(0)
+    monkeypatch.setenv(BF16_STOCHASTIC_ROUNDING_FLAG, "1")
+    assert torch.equal(_members(param, master).export_adapter_state(0).weights[0], master)
 
 
 class _NotHeld(torch.Tensor):
@@ -150,6 +162,7 @@ def test_a_distributed_optimizer_import_scatters_only_in_finish(monkeypatch):
         "_build_cast_main_to_params_fn",
         lambda optimizer, precision_aware: lambda: calls.append("cast"),
     )
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: calls.append("clear"))
     model = [SimpleNamespace(start_param_sync=lambda force_sync: calls.append("sync"))]
     members = DistributedOptimizerMembers(slots, None, model, precision_aware=False)
 
@@ -158,7 +171,8 @@ def test_a_distributed_optimizer_import_scatters_only_in_finish(monkeypatch):
     )
     assert calls == [], "the import assembles this rank's pieces without any collective"
     members.finish_import_adapter_state(0)
-    assert calls == ["gather", "scatter", ("step", 5), "cast", "sync"]
+    # the cache is returned before the parameter all-gather, whose NCCL buffers need free memory on first use
+    assert calls == ["gather", "scatter", ("step", 5), "cast", "clear", "sync"]
     assert torch.equal(world["param"], torch.tensor([1.0, 2.0]))
     assert torch.equal(world["exp_avg_sq"], torch.tensor([5.0, 6.0]))
 

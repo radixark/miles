@@ -1,7 +1,5 @@
 """Native LoRA's adapter slots: the same probe-built HF layout as Bridge, over native's own export."""
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import replace
 
 import torch
@@ -10,6 +8,7 @@ from miles.backends.megatron_utils.lora.bridge_adapter_slots import SlotComputeM
 from miles.backends.megatron_utils.lora.native.hf_adapter import export_lora_hf_named
 from miles.backends.megatron_utils.lora.native.modules.linear import (
     adapters_hidden_context,
+    derive_lora_seed,
     iter_adapters,
     iter_multi_lora_adapters,
     iter_slot_adapters,
@@ -35,6 +34,12 @@ class NativeAdapterSlots(SlotComputeMembers, ProbedAdapterSlots):
         """Collective: probes the row mapping now, while nothing else touches the parameters."""
         # _vocab_padding_pieces, slot_parameters, _map_name and _export_probe read these before super().__init__
         self._model, self._iterator, self.targets, self._multi_lora = model, iterator, targets, multi_lora
+        self._clear_nonce = 0
+        self._seed = (
+            next((adapter.context.lora.seed for adapter in iter_multi_lora_adapters(model)), None)
+            if multi_lora
+            else None
+        )
         padding = self._vocab_padding_pieces()
         row_mapping = probe_bridge_row_mapping(
             model,
@@ -74,19 +79,18 @@ class NativeAdapterSlots(SlotComputeMembers, ProbedAdapterSlots):
         return next((len(multi_adapter.adapters) for multi_adapter in iter_multi_lora_adapters(self._model)), 0)
 
     def _init_slot(self, slot: int, lora_rank: int, lora_alpha: float, seed: int | None) -> None:
-        if seed is not None:
-            with _reseeded_data_parallel_stream(seed):
-                for multi_adapter in iter_multi_lora_adapters(self._model):
-                    multi_adapter.redraw_slot(slot)
         for multi_adapter in iter_multi_lora_adapters(self._model):
+            if seed is not None:
+                multi_adapter.redraw_slot(slot, seed=seed)
             multi_adapter.init_slot(slot, lora_rank, lora_alpha)
 
     def _clear_slot(self, slot: int) -> None:
-        from megatron.core.tensor_parallel.random import get_cuda_rng_tracker, get_data_parallel_rng_tracker_name
-
-        with get_cuda_rng_tracker().fork(get_data_parallel_rng_tracker_name()):
-            for multi_adapter in iter_multi_lora_adapters(self._model):
-                multi_adapter.clear_slot(slot)
+        self._clear_nonce += 1
+        if self._seed is None:
+            return
+        seed = derive_lora_seed("clear", self._seed, slot, self._clear_nonce)
+        for multi_adapter in iter_multi_lora_adapters(self._model):
+            multi_adapter.clear_slot(slot, seed=seed)
 
     def _install_routing(self, counts: tuple[int, ...]) -> None:
         for multi_adapter in iter_multi_lora_adapters(self._model):
@@ -131,28 +135,3 @@ class NativeAdapterSlots(SlotComputeMembers, ProbedAdapterSlots):
         # one adapter at a time: a float64 export gathers every expert factor over EP onto every rank
         for adapter in self._slot_adapters(0):
             yield from export_lora_hf_named([adapter], dtype=torch.float64)
-
-
-@contextmanager
-def _reseeded_data_parallel_stream(seed: int) -> Iterator[None]:
-    """The RNG tracker's data-parallel stream reseeded from ``seed``, every stream restored after.
-
-    That stream is equal on every rank, so DP replicas and the TP ranks of an A that TP replicates draw alike,
-    as the model's own construction does.
-    """
-    from megatron.core.tensor_parallel.random import (
-        get_cuda_rng_tracker,
-        get_data_parallel_rng_tracker_name,
-        model_parallel_cuda_manual_seed,
-    )
-
-    tracker = get_cuda_rng_tracker()
-    saved_tracker_states, saved_cuda_rng_state = tracker.get_states(), torch.cuda.get_rng_state()
-    # the tracker snapshot / restore of Bridge's init_adapter_slot
-    try:
-        model_parallel_cuda_manual_seed(seed)
-        with tracker.fork(get_data_parallel_rng_tracker_name()):
-            yield
-    finally:
-        tracker.set_states(saved_tracker_states)
-        torch.cuda.set_rng_state(saved_cuda_rng_state)

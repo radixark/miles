@@ -16,6 +16,7 @@ class MegatronCkptLoadConfig(FrozenStrictBaseModel):
     no_load_rng: bool | None
     finetune: bool | None
     ckpt_step: int | None
+    adapter_no_load_optim: bool
 
     @classmethod
     def for_peer_recovery(cls) -> Self:
@@ -26,6 +27,7 @@ class MegatronCkptLoadConfig(FrozenStrictBaseModel):
             no_load_rng=False,
             finetune=False,
             ckpt_step=None,
+            adapter_no_load_optim=False,
         )
 
     @contextmanager
