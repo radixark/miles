@@ -127,12 +127,14 @@ RUN pip install -v --no-deps --no-build-isolation "git+https://github.com/QwenLM
 # lspci, which a build host does not have, hence pciutils and the explicit target. Its setup.py
 # also stamps the wall clock into the version, so metadata and wheel builds that straddle a
 # second boundary disagree and pip rejects the wheel; pin the stamp for a deterministic version.
-RUN apt-get update && apt-get install -y --no-install-recommends pciutils && rm -rf /var/lib/apt/lists/* && \
+# Retry the two network reads once without repeating the build or changing either revision.
+RUN retry_once() { "$@" || { sleep 10 && "$@"; }; } && \
+    apt-get update && apt-get install -y --no-install-recommends pciutils && rm -rf /var/lib/apt/lists/* && \
     git init -q /tmp/DeepSelect && cd /tmp/DeepSelect && \
     git remote add origin https://github.com/deepseek-ai/DeepSelect.git && \
-    git fetch --depth 1 origin 0f03b68748b304863fdf0181a11458d04ae533a9 && \
+    retry_once git fetch --depth 1 origin 0f03b68748b304863fdf0181a11458d04ae533a9 && \
     git checkout -q 0f03b68748b304863fdf0181a11458d04ae533a9 && \
-    git submodule update --init --depth 1 csrc/3rdparty/cutlass && \
+    retry_once git submodule update --init --depth 1 csrc/3rdparty/cutlass && \
     sed -i 's/^datetime_rev = .*/datetime_rev = "0"/' setup.py && \
     DEEP_SELECT_BUILD_TARGET_PLATFORM=CUDA MAX_JOBS=${MAX_JOBS:-32} pip install --no-build-isolation . && \
     rm -rf /tmp/DeepSelect
