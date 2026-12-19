@@ -258,6 +258,12 @@
       ]
      },
      {
+      "group": "Image and Video Generation",
+      "pages": [
+       "advanced/diffusion-models"
+      ]
+     },
+     {
       "group": "Cluster & Deployment",
       "pages": [
        "advanced/cluster-backend"

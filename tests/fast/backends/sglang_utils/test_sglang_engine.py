@@ -186,7 +186,7 @@ class _SglangWithoutTheGate:
 class TestTheLaunchGateSglangMustServe:
     @staticmethod
     def _pretend_sglang_is(monkeypatch, server_args: type) -> None:
-        monkeypatch.setattr(sglang_engine, "ServerArgs", server_args)
+        monkeypatch.setattr("sglang.srt.server_args.ServerArgs", server_args)
         _assert_launch_gate_served.cache_clear()
 
     def test_an_sglang_that_serves_the_gate_is_accepted(self, monkeypatch) -> None:
