@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from miles.platforms import current_platform
 from miles.utils.memory_utils import print_memory
 
 if TYPE_CHECKING:
@@ -112,30 +113,44 @@ class _BaseMemoryProfiler:
 
 
 class _TorchMemoryProfiler(_BaseMemoryProfiler):
+    def __init__(self, args: "TrainerConfig") -> None:
+        super().__init__(args)
+        self._memory = torch.get_device_module(current_platform.device_type).memory
+        self._snapshot_num_steps = args.memory_snapshot_num_steps
+
     def start(self):
         logger.info("Attach OOM dump memory history.")
-
-        torch.cuda.memory._record_memory_history(
-            max_entries=1000000,
-            # record stack information for the trace events
-            # trace_alloc_record_context=True,
-            stacks="all",
-        )
 
         def oom_observer(device, alloc, device_alloc, device_free):
             logger.info(
                 f"Observe OOM, will dump snapshot to {self._path_dump}. ({device=} {alloc=} {device_alloc=} {device_free=}; stacktrace is as follows)"
             )
             traceback.print_stack()
-            torch.cuda.memory._dump_snapshot(self._path_dump)
+            self._memory._dump_snapshot(self._path_dump)
             print_memory("when oom")
 
-        torch._C._cuda_attach_out_of_memory_observer(oom_observer)
+        if not current_platform.attach_out_of_memory_observer(oom_observer):
+            if self._snapshot_num_steps is None or self._snapshot_num_steps < 1:
+                raise ValueError(
+                    f"{current_platform.device_type} has no OOM observer; "
+                    "--memory-snapshot-num-steps must be a positive integer"
+                )
+            logger.warning(
+                f"{current_platform.device_type} has no OOM observer; the memory snapshot is dumped only at "
+                "--memory-snapshot-num-steps"
+            )
+
+        self._memory._record_memory_history(
+            max_entries=1000000,
+            # record stack information for the trace events
+            # trace_alloc_record_context=True,
+            stacks="all",
+        )
 
     def stop(self):
         logger.info(f"Dump memory snapshot to: {self._path_dump}")
-        torch.cuda.memory._dump_snapshot(self._path_dump)
-        torch.cuda.memory._record_memory_history(enabled=None)
+        self._memory._dump_snapshot(self._path_dump)
+        self._memory._record_memory_history(enabled=None)
 
 
 class _MemrayMemoryProfiler(_BaseMemoryProfiler):

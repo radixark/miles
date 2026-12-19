@@ -5,6 +5,8 @@ from unittest.mock import Mock, call
 import pytest
 import torch
 
+from miles.platforms import Platform
+from miles.platforms.xpu import XpuPlatform
 from miles.utils import profile_utils
 from miles.utils.profile_utils import TrainProfiler
 
@@ -97,6 +99,7 @@ class TestBackendProfilerOwnership:
         monkeypatch.setattr(profile_utils.torch.cuda.memory, "_record_memory_history", sdk.record)
         monkeypatch.setattr(profile_utils.torch.cuda.memory, "_dump_snapshot", sdk.dump)
         monkeypatch.setattr(profile_utils.torch._C, "_cuda_attach_out_of_memory_observer", sdk.attach, raising=False)
+        monkeypatch.setattr(profile_utils, "current_platform", Platform())
         args = SimpleNamespace(
             profile_target=["train_overall"],
             memory_recorder="torch",
@@ -117,6 +120,69 @@ class TestBackendProfilerOwnership:
             call(max_entries=1000000, stacks="all"),
             call(enabled=None),
         ]
+        sdk.attach.assert_called_once()
+
+    def test_memory_history_follows_the_current_platform(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """On a platform without an OOM observer, the memory history is recorded and dumped through its device module."""
+        cuda, xpu = Mock(), Mock()
+        monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", lambda: 0)
+        monkeypatch.setattr(profile_utils.torch.cuda.memory, "_record_memory_history", cuda.record)
+        monkeypatch.setattr(profile_utils.torch.cuda.memory, "_dump_snapshot", cuda.dump)
+        monkeypatch.setattr(profile_utils.torch.xpu.memory, "_record_memory_history", xpu.record)
+        monkeypatch.setattr(profile_utils.torch.xpu.memory, "_dump_snapshot", xpu.dump)
+        monkeypatch.setattr(
+            profile_utils,
+            "current_platform",
+            XpuPlatform(),
+        )
+        args = SimpleNamespace(
+            profile_target=["train_overall"],
+            memory_recorder="torch",
+            memory_snapshot_dir=tmp_path,
+            memory_snapshot_num_steps=1,
+            backend=SimpleNamespace(
+                use_pytorch_profiler=False, record_memory_history=True, memory_snapshot_path="backend.pickle"
+            ),
+        )
+
+        with caplog.at_level("WARNING"):
+            profiler = profile_utils.TrainProfiler(args)
+        profiler.step(rollout_id=0)
+
+        assert xpu.record.call_args_list == [call(max_entries=1000000, stacks="all"), call(enabled=None)]
+        xpu.dump.assert_called_once()
+        cuda.record.assert_not_called()
+        cuda.dump.assert_not_called()
+        assert "xpu has no OOM observer" in caplog.text
+
+    @pytest.mark.parametrize("num_steps", [None, 0, -1])
+    def test_memory_history_without_an_oom_observer_needs_a_snapshot_step(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, num_steps: int | None
+    ) -> None:
+        """Without an OOM observer, --memory-snapshot-num-steps is the only dump point, so a run without it is refused."""
+        monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", lambda: 0)
+        record = Mock()
+        monkeypatch.setattr(profile_utils.torch.xpu.memory, "_record_memory_history", record)
+        monkeypatch.setattr(
+            profile_utils,
+            "current_platform",
+            XpuPlatform(),
+        )
+        args = SimpleNamespace(
+            profile_target=["train_overall"],
+            memory_recorder="torch",
+            memory_snapshot_dir=tmp_path,
+            memory_snapshot_num_steps=num_steps,
+            backend=SimpleNamespace(
+                use_pytorch_profiler=False, record_memory_history=True, memory_snapshot_path="backend.pickle"
+            ),
+        )
+
+        with pytest.raises(ValueError, match="--memory-snapshot-num-steps"):
+            profile_utils.TrainProfiler(args)
+        record.assert_not_called()
 
 
 @pytest.fixture
