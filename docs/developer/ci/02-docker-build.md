@@ -12,6 +12,7 @@ GPU CI runs inside `radixark/miles`. This doc maps which Dockerfiles exist, the 
 | `docker/Dockerfile`      | `radixark/miles` (CUDA)  | `docker-build.yml`, `release-docker.yml` |
 | `docker/Dockerfile.rubin` | Vera Rubin (aarch64/SM107) | `docker-build.yml` (`rubin` manual variant) |
 | `docker/Dockerfile.tpu` | TPU v7x through torch_tpu (x86_64) | `docker-build.yml` (`tpu` variant, rolling `dev-tpu`) |
+| `docker/Dockerfile.sail` | SAIL platform (Zhenwu M890, x86_64) | Manual builds only (`--variant sail`) |
 | `docker/Dockerfile.rocm` | AMD ROCm (MI35x, MI30x) | `docker-build.yml` (`rocm*-mi35x`, `rocm10-mi30x` variants) |
 | `docker/Dockerfile.cu12` | Deprecated CUDA 12.9 (x86_64), unmaintained | Manual builds only |
 
@@ -46,7 +47,7 @@ The CUDA 13 defaults use `lmsysorg/sglang:v0.5.22` and the stable branch `sglang
 
 ## Build script
 
-`docker/build.py` builds and pushes the images. Select a build with `--variant` and a tag mode with `--image-tag {dev,latest,custom}`. The `VARIANTS` table is the source of truth for each variant's target platforms, Dockerfile, and default build-args, and for the image of the variants that pin one: `tpu` and `rocm10-mi35x-pr` pin `radixark/miles` and the rolling ROCm variants `rocm/sgl-dev`. Every other variant (`cu13*`, `rubin`) pushes to `--image-repo` (default `radixark/miles`); CI passes `--image-repo "$GITHUB_REPOSITORY"`, so a copy of this repository builds, promotes, prunes and cleans up its own `<owner>/<repo>` images and never touches `radixark/miles`. Repeatable `--build-arg KEY=VALUE` options are appended after those defaults, so an explicit caller override wins.
+`docker/build.py` builds and pushes the images. Select a build with `--variant` and a tag mode with `--image-tag {dev,latest,custom}`. The `VARIANTS` table is the source of truth for each variant's target platforms, Dockerfile, and default build-args, and for the image of the variants that pin one: `tpu` and `rocm10-mi35x-pr` pin `radixark/miles` and the rolling ROCm variants `rocm/sgl-dev`. Every other variant (`cu13*`, `rubin`, `sail`) pushes to `--image-repo` (default `radixark/miles`); CI passes `--image-repo "$GITHUB_REPOSITORY"`, so a copy of this repository builds, promotes, prunes and cleans up its own `<owner>/<repo>` images and never touches `radixark/miles`. Repeatable `--build-arg KEY=VALUE` options are appended after those defaults, so an explicit caller override wins.
 
 
 | `--variant`    | Tag (`--image-tag dev`)            | Platforms                     | Notes                                          |
@@ -56,6 +57,7 @@ The CUDA 13 defaults use `lmsysorg/sglang:v0.5.22` and the stable branch `sglang
 | `cu13-aarch64` | `radixark/miles:dev`               | `linux/arm64`                 | arm64-only build of the same image             |
 | `rubin` | `radixark/miles:dev-rubin` | `linux/arm64` | Vera Rubin — `docker/Dockerfile.rubin` |
 | `tpu` | `radixark/miles:dev-tpu` | `linux/amd64` | TPU v7x (torch_tpu) — `docker/Dockerfile.tpu` |
+| `sail` | `radixark/miles:dev-sail` | `linux/amd64` | SAIL platform (Zhenwu M890) — `docker/Dockerfile.sail` |
 | `rocm724-mi35x` | `rocm/sgl-dev:miles-rocm724-mi35x` | native                       | AMD MI35x (`gfx950`, ROCm 7.2.4) — `docker/Dockerfile.rocm` |
 | `rocm10-mi35x`  | `rocm/sgl-dev:miles-rocm10-mi35x`  | native                       | AMD MI35x (`gfx950`, ROCm 10, ROCm SDK as pip wheels) — `docker/Dockerfile.rocm` |
 | `rocm10-mi35x-pr` | PR CI custom tag: `radixark/miles:pr-<number>-rocm10-mi35x` | `linux/amd64` | Same ROCm recipe; PR CI passes the full tag from `image_inputs.pr_image` as `--custom-tag` |
@@ -121,8 +123,9 @@ So a rerun, or a push that touches only source files, reuses the image the PR al
 | CUDA | `docker/Dockerfile`, `docker/Dockerfile.rubin`, their `.dockerignore` files, `docker/verify_transformer_engine.py`, `docker/patch/*` | `cu13`, `cu13-x86`, `cu13-aarch64`, `rubin` |
 | ROCm | `docker/Dockerfile.rocm`, its `.dockerignore` file, `docker/amd_patch/*`, `docker/amd/*` | `rocm724-mi35x`, `rocm10-mi35x`, `rocm10-mi30x`, `rocm10-mi35x-pr` |
 | TPU | `docker/Dockerfile.tpu`, its `.dockerignore` file, `docker/tpu_patch/*` | `tpu` |
+| SAIL | `docker/Dockerfile.sail`, `docker/sail_patch/*`, `docker/patch/fla_kda_hoist_next_power_of_2.patch`, `miles/kernels/quant/int4_fake/*`, `examples/experimental/verifiers/requirements.txt` | `sail` |
 
-Paths and contents both enter the hash, so additions, deletions, renames, and content edits count. The `fnmatch` patterns above match nested paths too. Hardware-specific changes affect only their group; common files affect all groups. `docker/build.py` is hashed as a whole file, including every variant's pins. CUDA and Rubin share the CUDA group. Ordinary training code, test files, and docs are excluded; upstream repository and wheel changes remain separate polling inputs for rolling builds.
+Paths and contents both enter the hash, so additions, deletions, renames, and content edits count. The `fnmatch` patterns above match nested paths too. Hardware-specific changes affect only their group; common files affect all groups. `docker/build.py` is hashed as a whole file, including every variant's pins. CUDA and Rubin share the CUDA group. Ordinary training code, test files, and docs are excluded, except the in-tree sources the SAIL image builds from (the INT4 kernel, the verifiers requirements, and the KDA patch); upstream repository and wheel changes remain separate polling inputs for rolling builds.
 
 To inspect a variant's hash, run `python docker/image_inputs.py --variant rocm10-mi35x-pr --rev HEAD`; compare with `--rev HEAD^1` for a PR merge's actual base. `--variant` defaults to `cu13`. A hardware's hash changing does not enable its test jobs or add it to a workflow's supported build variants.
 
@@ -185,13 +188,14 @@ For release-image preflight, see [Release a Version](/developer/ci/04-release).
 
 ### Tags & where it pushes
 
-All images push to **Docker Hub**. CUDA and Rubin use `--image-repo` (`$GITHUB_REPOSITORY` in CI, `radixark/miles` here); TPU and the ROCm PR variant pin `radixark/miles` and are built only there; rolling ROCm variants use `rocm/sgl-dev`. The tag a build writes depends only on `--image-tag` and the variant's postfix:
+All images push to **Docker Hub**. CUDA, Rubin, and SAIL use `--image-repo` (`$GITHUB_REPOSITORY` in CI, `radixark/miles` here); TPU and the ROCm PR variant pin `radixark/miles` and are built only there; rolling ROCm variants use `rocm/sgl-dev`. The tag a build writes depends only on `--image-tag` and the variant's postfix:
 
 | variant(s) | `--image-tag dev` writes | `latest` mode writes |
 | --- | --- | --- |
 | `cu13` / `cu13-x86` / `cu13-aarch64` | `radixark/miles:dev` + `radixark/miles:dev-<YYYYMMDDHHMM>` | `radixark/miles:latest` |
 | `rubin` | `radixark/miles:dev-rubin` (+ timestamped sibling) | `radixark/miles:latest-rubin` |
 | `tpu` | `radixark/miles:dev-tpu` + `radixark/miles:dev-tpu-<YYYYMMDDHHMM>` | `radixark/miles:latest-tpu` |
+| `sail` | `radixark/miles:dev-sail` (+ timestamped sibling) | `radixark/miles:latest-sail` |
 | `rocm724-mi35x` / `rocm10-mi35x` | `rocm/sgl-dev:miles-rocm*-mi35x` (+ timestamped sibling) | `rocm/sgl-dev:latest-rocm*-mi35x` |
 | `rocm10-mi30x` | `rocm/sgl-dev:miles-rocm10-mi30x` (+ timestamped sibling) | `rocm/sgl-dev:latest-rocm10-mi30x` |
 

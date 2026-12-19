@@ -1,0 +1,70 @@
+# Backport the activation guards and JIT flag from sgl-project/sglang#47588
+# (806ce2cfa9df57a47d6ac5f82efcbc449606e7df). SAIL needs the SDK math
+# functions because its linker cannot resolve NVIDIA libdevice symbols.
+
+--- a/python/sglang/kernels/jit/include/sgl_kernel/activation.cuh
++++ b/python/sglang/kernels/jit/include/sgl_kernel/activation.cuh
+@@ -20,7 +20,7 @@
+
+ #include <cmath>
+
+-#ifndef USE_ROCM
++#if !defined(USE_ROCM) && !defined(USE_SAIL)
+ extern "C" __device__ float __nv_expf(float);
+ extern "C" __device__ float __nv_log1pf(float);
+ extern "C" __device__ float __nv_tanhf(float);
+@@ -82,7 +82,7 @@
+ namespace libdevice {
+
+ SGL_DEVICE float exp(float x) {
+-#ifndef USE_ROCM
++#if !defined(USE_ROCM) && !defined(USE_SAIL)
+   return __nv_expf(x);
+ #else
+   return expf(x);
+@@ -90,7 +90,7 @@
+ }
+
+ SGL_DEVICE float log1p(float x) {
+-#ifndef USE_ROCM
++#if !defined(USE_ROCM) && !defined(USE_SAIL)
+   return __nv_log1pf(x);
+ #else
+   return log1pf(x);
+@@ -98,7 +98,7 @@
+ }
+
+ SGL_DEVICE float tanh(float x) {
+-#ifndef USE_ROCM
++#if !defined(USE_ROCM) && !defined(USE_SAIL)
+   return __nv_tanhf(x);
+ #else
+   return tanhf(x);
+@@ -106,7 +106,7 @@
+ }
+
+ SGL_DEVICE float erf(float x) {
+-#ifndef USE_ROCM
++#if !defined(USE_ROCM) && !defined(USE_SAIL)
+   return __nv_erff(x);
+ #else
+   return erff(x);
+--- a/python/sglang/kernels/jit/utils/arch.py
++++ b/python/sglang/kernels/jit/utils/arch.py
+@@ -155,12 +155,15 @@
+     else:
+         if arch is None:
+             arch = get_compile_arch()
+-        return [
++        flags = [
+             arch.jit_flag,
+             "-std=c++20",
+             "-O3",
+             "--expt-relaxed-constexpr",
+         ]
++        if is_sail_runtime():
++            flags.append("-DUSE_SAIL=1")
++        return flags
+
+
+ @cache_once
