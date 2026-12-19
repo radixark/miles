@@ -16,7 +16,9 @@ from torchtitan.training_engine import TrainingEngine
 from miles import platforms
 from miles.backends.torchtitan_utils import routing_replay
 from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher, valid_token_mask
+from miles.backends.torchtitan_utils.frozen_vision_tower import attach_frozen_vision_tower
 from miles.backends.torchtitan_utils.host_adamw import install_host_adamw
+from miles.backends.training_utils.torch_native.multimodal import MEDIA_MODALITIES, build_vision_bank_indices
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 
 _FLEX_BLOCK = 128
@@ -73,6 +75,8 @@ class TitanTrainer(Configurable):
         compile_backend: str | None = None
         # --true-on-policy-mode: the forward runs the rollout engine's batch-invariant ops (true_on_policy.py)
         true_on_policy: bool = False
+        # --multimodal-token-space-processing: media rows come from the frozen vision tower (frozen_vision_tower.py)
+        frozen_vision_tower: bool = False
         # --titan-params-on-device: fp32 params and grads stay on the device; the AdamW update runs on the host
         # (host_adamw.py)
         params_on_device: bool = False
@@ -103,6 +107,15 @@ class TitanTrainer(Configurable):
         self.engine.initialize(hf_assets_path=config.hf_assets_path)
         self.parallelism = self.engine.parallelism_context
         self.model_parts = self.engine.model_parts
+        self.frozen_vision_towers: list[torch.nn.Module] = []
+        if config.frozen_vision_tower:
+            for model in self.model_parts:
+                if model.tok_embeddings is not None:
+                    self.frozen_vision_towers.append(
+                        attach_frozen_vision_tower(
+                            model, hf_checkpoint=config.hf_assets_path, device=self.engine.device
+                        )
+                    )
         if not platforms.current_platform.premul_sum_reduce:
             _force_sum_reduction(self.model_parts)
         if config.true_on_policy:
@@ -182,6 +195,7 @@ class TitanTrainer(Configurable):
                 "input": tokens.to(self.device),
                 "labels": torch.full_like(tokens, index, dtype=torch.long, device=self.device),
                 "positions": positions.to(self.device),
+                **self._multimodal_inputs(batch, num_tokens=tokens.shape[0]),
             }
             with self.parallelism.activate_spmd():
                 prepared.append(
@@ -198,6 +212,34 @@ class TitanTrainer(Configurable):
     def _bypass_schedule_probe(self, *, has_backward: bool) -> None:
         if self._pipeline_will_infer_metadata(has_backward=has_backward):
             routing_replay.bypass_schedule_initialization(self.model_parts)
+
+    def _multimodal_inputs(self, batch: dict, *, num_tokens: int) -> dict[str, torch.Tensor]:
+        """The token-space media tensors and mRoPE positions as Qwen3.5's model inputs, padded to `num_tokens`."""
+        inputs = {}
+        if (mrope_positions := batch.get("mrope_position_ids")) is not None:
+            mrope_positions = mrope_positions.squeeze(1).T  # [3, 1, T] -> [T, 3]
+            pad = num_tokens - mrope_positions.shape[0]
+            # padding is its own document, as in the 1D positions
+            pad_positions = torch.arange(pad, device=mrope_positions.device, dtype=mrope_positions.dtype)
+            inputs["mrope_positions"] = torch.cat([mrope_positions, pad_positions[:, None].expand(pad, 3)]).to(
+                self.device
+            )
+        media = batch.get("multimodal_train_inputs") or {}
+        for modality in MEDIA_MODALITIES:
+            if modality.patches_key not in media:
+                continue
+            if (rows := media.get(modality.rows_key)) is None:
+                raise ValueError(
+                    f"torchtitan received {modality.patches_key} without {modality.rows_key}. "
+                    "Enable --multimodal-token-space-processing and --sglang-enable-token-space-processor "
+                    "to place the media features at their prompt tokens."
+                )
+            # the tower's i-th row replaces the token at rows[i]; -1 keeps the text embedding
+            bank_indices = build_vision_bank_indices(rows, num_tokens=num_tokens)
+            inputs[modality.patches_key] = media[modality.patches_key].to(self.device)
+            inputs[modality.model_grid_key] = media[modality.grid_key].to(self.device)
+            inputs[modality.bank_indices_key] = bank_indices.to(self.device)
+        return inputs
 
     def _pipeline_will_infer_metadata(self, *, has_backward: bool) -> bool:
         schedule = self.engine.pp_schedule
