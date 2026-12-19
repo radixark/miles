@@ -139,9 +139,11 @@ class _CheckpointReader:
         self.close()
 
 
-def make_checkpoint_reader(checkpoint):
+def make_checkpoint_reader(checkpoint, locations=None):
     """Read bytes from the same indexed prior used by the canonical contract."""
-    return _CheckpointReader(read_safetensors_headers(_checkpoint_files(checkpoint)))
+    if locations is None:
+        locations = read_safetensors_headers(_checkpoint_files(checkpoint))
+    return _CheckpointReader(locations)
 
 
 STATIC_DRAFT = "static bundled draft"
@@ -369,6 +371,16 @@ def configured_skip_payload_hash() -> bool:
         return True
     else:
         raise ValueError("GPU_DELTA_SKIP_PAYLOAD_HASH must be 0 or 1")
+
+
+def configured_keep_hf_base() -> bool:
+    value = os.environ.get("GPU_DELTA_KEEP_HF_BASE", "1")
+    if value == "0":
+        return False
+    elif value == "1":
+        return True
+    else:
+        raise ValueError("GPU_DELTA_KEEP_HF_BASE must be 0 or 1")
 
 
 def validate_frame_bytes(frame_bytes) -> None:
