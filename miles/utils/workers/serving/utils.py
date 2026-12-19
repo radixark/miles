@@ -14,6 +14,8 @@ from miles.utils.workers.serving.worker_config import OrchestratorWorkerConfig, 
 
 IPV4_WILDCARD_HOST = "0.0.0.0"
 IPV6_WILDCARD_HOST = "::"
+# Keep server idle closure well past GeneralHttpClientProvider's default 5s keepalive_expiry.
+RPC_SERVER_TIMEOUT_KEEP_ALIVE_SECONDS = 60
 
 
 def create_server_socket(*, port: int) -> socket.socket:
