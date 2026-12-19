@@ -35,6 +35,10 @@ class EngineKind(str, enum.Enum):
     DIFFUSION = "diffusion"
 
 
+# A diffusion model's request settings, which its clients read from its model entry.
+REQUEST_SETTINGS = frozenset({"request_defaults", "request_timeout_secs"})
+
+
 # ---------------------------- raw config -----------------------------
 
 
@@ -76,6 +80,13 @@ class _RawModelConfig(FrozenStrictBaseModel):
                         automatically inferred in ``resolve()``: ``True`` if
                         model_path matches ``args.hf_checkpoint``, ``False``
                         otherwise.
+        request_defaults: Diffusion models only. Request fields every call to
+                          this model sends unless the call sets the field
+                          itself; empty leaves SGLang Diffusion's per-model
+                          defaults.
+        request_timeout_secs: Diffusion models only. One image request's
+                              timeout, or one clip's whole deadline; ``None``
+                              keeps the client's default.
     """
 
     name: str
@@ -86,6 +97,15 @@ class _RawModelConfig(FrozenStrictBaseModel):
         validation_alias=pydantic.AliasChoices("server_groups", "engine_groups"),
     )
     update_weights: bool | None = None
+    request_defaults: dict[str, Any] = pydantic.Field(default_factory=dict)
+    request_timeout_secs: float | None = pydantic.Field(default=None, gt=0)
+
+    @pydantic.model_validator(mode="after")
+    def _request_settings_need_a_diffusion_model(self) -> "_RawModelConfig":
+        set_fields = sorted(REQUEST_SETTINGS & self.model_fields_set)
+        if set_fields and not any(g.engine_kind == EngineKind.DIFFUSION for g in self.server_groups):
+            raise ValueError(f"model '{self.name}' sets {set_fields}, which only a diffusion model takes")
+        return self
 
     @property
     def total_num_gpus(self) -> int:
@@ -245,6 +265,8 @@ class ModelConfig(FrozenStrictBaseModel):
     model_path: str | None
     server_groups: list[ServerGroupConfig]
     update_weights: bool
+    request_defaults: dict[str, Any] = pydantic.Field(default_factory=dict)
+    request_timeout_secs: float | None = None
 
     @classmethod
     def resolve(
@@ -311,6 +333,8 @@ class ModelConfig(FrozenStrictBaseModel):
             model_path=raw.model_path,
             server_groups=server_groups,
             update_weights=update_weights,
+            request_defaults=raw.request_defaults,
+            request_timeout_secs=raw.request_timeout_secs,
         )
         return config, [scaling for _, scaling in resolved]
 
@@ -397,7 +421,9 @@ class SglangConfig(FrozenStrictBaseModel):
                 "ServerArgs field names that override the base --sglang-* CLI args. "
                 "Placeholder groups reserve GPU slots without creating engines. "
                 "A group with 'engine_kind: diffusion' serves a frozen sglang.multimodal_gen image generator, "
-                "which must be a later, update_weights: false model on one GPU per engine with --router miles. "
+                "which must be a later, update_weights: false model on one GPU per engine with --router miles; "
+                "its model entry may set request_defaults and request_timeout_secs for "
+                "the clients that call it. "
                 "A 'name: eval' model is filled in from the --eval-* args (model_path, "
                 "num_gpus_per_engine, --eval-sglang-* overrides) wherever the YAML leaves them unset. "
                 "Mutually exclusive with --prefill-num-servers."
@@ -423,6 +449,16 @@ class SglangConfig(FrozenStrictBaseModel):
     @property
     def has_pd_disaggregation(self) -> bool:
         return any(m.has_pd_disaggregation for m in self.models)
+
+
+def request_settings(sglang: "SglangConfig | None", model_name: str) -> dict[str, Any]:
+    """``model_name``'s request settings as plain JSON; the defaults for a model ``sglang`` does not declare."""
+    model = next((m for m in sglang.models if m.name == model_name), None) if sglang is not None else None
+    if model is None:
+        return {
+            name: ModelConfig.model_fields[name].get_default(call_default_factory=True) for name in REQUEST_SETTINGS
+        }
+    return model.model_dump(mode="json", include=set(REQUEST_SETTINGS))
 
 
 def _validate_pp_layer_partition(partition: str, models: list[ModelConfig]) -> None:

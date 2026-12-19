@@ -7,7 +7,12 @@ import pytest
 from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
 from tests.fast.fixtures.sglang_config_fixtures import resolve_sglang_config
 
-from miles.backends.sglang_utils.sglang_config import EngineKind, SglangConfig, _compute_raw_sglang_config
+from miles.backends.sglang_utils.sglang_config import (
+    EngineKind,
+    SglangConfig,
+    _compute_raw_sglang_config,
+    request_settings,
+)
 
 _POLICY = """\
   - name: policy
@@ -283,3 +288,43 @@ class TestTextOnlyConfigs:
         )
         cfg = _resolve(tmp_path, "sglang:\n" + _POLICY + eval_model, rollout_num_gpus=1, eval_num_gpus=1)
         assert [g.num_gpus_per_engine for g in cfg.models[1].server_groups] == [1]
+
+
+_SETTINGS = (
+    "    request_defaults: {width: 768, height: 768, num_inference_steps: 8}\n"
+    "    request_timeout_secs: 120\n"
+)
+
+
+class TestRequestSettings:
+    def test_a_diffusion_models_settings_reach_its_resolved_entry(self, tmp_path):
+        cfg = _resolve(
+            tmp_path,
+            "sglang:\n" + _POLICY + _generator().replace("    server_groups:\n", _SETTINGS + "    server_groups:\n"),
+        )
+
+        assert request_settings(cfg, "generator") == {
+            "request_defaults": {"width": 768, "height": 768, "num_inference_steps": 8},
+            "request_timeout_secs": 120.0,
+        }
+        unset = {"request_defaults": {}, "request_timeout_secs": None}
+        assert request_settings(cfg, "policy") == request_settings(cfg, "undeclared") == unset
+        assert request_settings(None, "generator") == unset
+
+    @pytest.mark.parametrize("setting", _SETTINGS.splitlines(keepends=True))
+    def test_a_text_model_setting_one_is_refused(self, tmp_path, setting):
+        policy = _POLICY.replace("    server_groups:\n", setting + "    server_groups:\n")
+
+        with pytest.raises(
+            pydantic.ValidationError, match="model 'policy' sets .* which only a diffusion model takes"
+        ):
+            _resolve(tmp_path, "sglang:\n" + policy + _generator())
+
+    @pytest.mark.parametrize(
+        "setting", ["    request_timeout_secs: 0\n", "    request_defaults: 4\n"]
+    )
+    def test_an_impossible_value_is_refused(self, tmp_path, setting):
+        generator = _generator().replace("    server_groups:\n", setting + "    server_groups:\n")
+
+        with pytest.raises(pydantic.ValidationError):
+            _resolve(tmp_path, "sglang:\n" + _POLICY + generator)

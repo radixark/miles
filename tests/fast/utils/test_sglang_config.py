@@ -140,6 +140,27 @@ class TestGetModelUrl:
         )
         assert get_model_url(args, "anything") == "http://10.0.0.1:3000/generate"
 
+    @pytest.mark.parametrize("routers", [{"actor": ("10.0.0.1", 3000)}, None])
+    def test_strict_get_model_url_refuses_an_unknown_model(self, routers):
+        from argparse import Namespace
+
+        from miles.rollout.sglang_rollout import get_model_url
+        from miles.utils.retry_utils import NonRetryableError
+
+        args = Namespace(sglang_router_ip="10.0.0.1", sglang_router_port=3000, sglang_model_routers=routers)
+        with pytest.raises(NonRetryableError, match=r"no router for model 'ref'; the run's models are \[.*\]"):
+            get_model_url(args, "ref", strict=True)
+
+    def test_strict_get_model_url_brackets_an_ipv6_router(self):
+        from argparse import Namespace
+
+        from miles.rollout.sglang_rollout import get_model_url
+
+        args = Namespace(
+            sglang_router_ip="10.0.0.1", sglang_router_port=3000, sglang_model_routers={"ref": ("::1", 1)}
+        )
+        assert get_model_url(args, "ref", "", strict=True) == "http://[::1]:1"
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
