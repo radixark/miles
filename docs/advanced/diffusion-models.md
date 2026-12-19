@@ -24,16 +24,17 @@ sglang:
       - {worker_type: regular, engine_kind: diffusion, num_gpus: 5}
 ```
 
-Each GPU of the group runs one engine. A group's `overrides` reach
-`sglang.multimodal_gen` as its own server options (for example
-`batching_max_size`); Miles sets the engine's GPU and ports itself.
+Each engine takes the group's `num_gpus_per_engine` GPUs (one by default) on
+one node. A group's `overrides` reach `sglang.multimodal_gen` as its own server
+options (for example `batching_max_size`, or `ulysses_degree` to split an engine
+over its GPUs); Miles sets the engine's GPUs and ports itself.
 
 Argument parsing rejects a diffusion model that breaks any of these rules:
 
 - `update_weights: false`; weight updates skip the generator.
 - It is not the first model, and not named `eval`.
 - Every server group sets `engine_kind: diffusion` and `worker_type: regular`.
-- One GPU per engine, and no `--colocate`.
+- An engine's GPUs fit on one node, each group's `num_gpus` is a whole number of engines, and no `--colocate`.
 - `--router miles`, the router with an image route.
 - `overrides` do not set `num_gpus`, `master_port` or `scheduler_port`.
 
@@ -41,6 +42,13 @@ The engine has no pause, abort or cache-flush routes, so the rollout server
 leaves a diffusion model's engines out of pause, continue, flush and abort, and
 images in flight during a policy weight update finish. The policy's request cap
 counts text engines only.
+
+## Engines on several GPUs
+
+A diffusion group's `num_gpus_per_engine` may be anything up to one node's
+GPUs; Miles gives the engine all of them and sets its `num_gpus`. How the
+engine splits its work over them is SGLang's choice unless the group's
+`overrides` set it, such as `ulysses_degree` for Ulysses sequence parallelism.
 
 ## Asking for an image
 

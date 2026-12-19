@@ -21,11 +21,16 @@ def _no_ctor_kwargs(_ctx: WorkerCtorContext) -> dict[str, Any]:
     return {}
 
 
+def _no_gpu_check(_ctx: LaunchCommandContext) -> None:
+    return None
+
+
 class FakeCommandSpec(BaseCommandSpec):
     args: Any = None
     fixed_scheduling: SchedulingSpec
     env_vars: Callable[[WorkerLaunchContext], dict[str, str]] = _no_env_vars
     command: Callable[[LaunchCommandContext], str]
+    gpu_check: Callable[[LaunchCommandContext], None] = _no_gpu_check
 
     @classmethod
     def create(cls, config: Any) -> Self:
@@ -39,6 +44,9 @@ class FakeCommandSpec(BaseCommandSpec):
 
     def launch_command(self, ctx: LaunchCommandContext) -> str:
         return self.command(ctx)
+
+    def check_placed_gpus(self, ctx: LaunchCommandContext) -> None:
+        self.gpu_check(ctx)
 
 
 class FakeServeSpec(BaseServeSpec):

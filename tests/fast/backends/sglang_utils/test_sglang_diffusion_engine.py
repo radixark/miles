@@ -15,7 +15,7 @@ from miles.backends.sglang_utils.sglang_engine import compute_diffusion_engine_l
 def _launch_argv(**overrides) -> list[str]:
     kwargs = dict(
         interpreter_prefix=["/usr/bin/python3"],
-        base_gpu_id=2,
+        gpu_ids=[2],
         sglang_overrides={"model_path": "/models/Z-Image-Turbo"},
         host="10.0.0.5",
         port=30000,
@@ -31,7 +31,7 @@ class TestLaunchCommand:
             "/usr/bin/python3",
             "-m",
             "miles.backends.sglang_utils.sglang_engine",
-            "--base-gpu-id",
+            "--gpu-ids",
             "2",
             "--server-args",
         ]
@@ -46,6 +46,12 @@ class TestLaunchCommand:
             "performance_mode": "manual",
         }
 
+    def test_a_multi_gpu_engine_gets_all_its_gpus(self):
+        argv = _launch_argv(gpu_ids=[4, 5], sglang_overrides={"model_path": "/m", "ulysses_degree": 2})
+        assert argv[3:5] == ["--gpu-ids", "4,5"]
+        server_args = json.loads(argv[6])
+        assert server_args["num_gpus"] == 2 and server_args["ulysses_degree"] == 2
+
     def test_the_group_overrides_win_over_miles_defaults(self):
         overrides = {"model_path": "/m", "performance_mode": "speed", "batching_max_size": 4}
         server_args = json.loads(_launch_argv(sglang_overrides=overrides)[6])
@@ -58,14 +64,24 @@ class TestLaunchCommand:
 
 class TestEntryPoint:
     @pytest.mark.parametrize(
-        ("visible", "base_gpu_id", "expected"), [(None, 3, "3"), ("4,5,6", 1, "5"), ("GPU-a,GPU-b", 0, "GPU-a")]
+        ("visible", "gpu_ids", "expected"),
+        [
+            (None, [3], "3"),
+            ("4,5,6", [1], "5"),
+            ("GPU-a,GPU-b", [0], "GPU-a"),
+            (None, [2, 3], "2,3"),
+            ("0,1,2,3,4,5,6,7", [6, 7], "6,7"),
+            ("GPU-a,GPU-b,GPU-c", [1, 2], "GPU-b,GPU-c"),
+            ("0,1,2,3,4,5,6,7", [1, 3], "1,3"),
+            ("0,2,4,6", [0, 1], "0,2"),
+        ],
     )
-    def test_the_engine_sees_only_its_own_gpu(self, monkeypatch, visible, base_gpu_id, expected):
+    def test_the_engine_sees_only_its_own_gpus(self, monkeypatch, visible, gpu_ids, expected):
         # Set before deleting, so monkeypatch's undo also removes the value pin_gpu writes.
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible or "")
         if visible is None:
             monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
-        sglang_engine.pin_gpu(base_gpu_id)
+        sglang_engine.pin_gpus(gpu_ids)
         assert sglang_engine.os.environ["CUDA_VISIBLE_DEVICES"] == expected
 
     def test_the_entry_point_module_loads_no_sglang_srt_before_the_pin(self):
@@ -111,7 +127,7 @@ class TestAllocatedArgs:
 def _run_entry_point(server_args: dict) -> subprocess.CompletedProcess:
     # A fresh interpreter: torchtitan's compat shim, loaded by this test session, breaks sglang.multimodal_gen imports.
     return subprocess.run(
-        [sys.executable, "-m", "miles.backends.sglang_utils.sglang_engine", "--base-gpu-id", "0"]
+        [sys.executable, "-m", "miles.backends.sglang_utils.sglang_engine", "--gpu-ids", "0"]
         + ["--server-args", json.dumps(server_args)],
         capture_output=True,
         text=True,

@@ -203,6 +203,9 @@ class BaseCommandSpec(BaseSpec):
     @abstractmethod
     def launch_command(self, ctx: LaunchCommandContext) -> str: ...
 
+    def check_placed_gpus(self, ctx: LaunchCommandContext) -> None:
+        """Raise if the command cannot address the GPUs the worker holds; Helm renders placeholders and skips this."""
+
 
 class BaseServeSpec(BaseSpec):
     worker_type: ClassVar[str]
