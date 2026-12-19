@@ -14,6 +14,7 @@ from miles.utils.async_utils import Disposer
 from miles.utils.audit_utils.event_logger import checkpoint as event_logger_checkpoint
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.debug_utils.periodic_py_spy import maybe_start_periodic_pyspy_dump
+from miles.utils.function_registry import load_function
 from miles.utils.logging_utils import configure_logger
 from miles.utils.test_utils.fault_injector.actions.base import FaultHookResources
 from miles.utils.test_utils.fault_injector.controller import fault_hook_controller
@@ -54,7 +55,19 @@ class PayloadOrchestratorStartupInfo:
             f"{cluster_backend.value} run launches its own workers from the full command line; start it without the "
             f"flag"
         )
-        return cls(args=args, static_connections=payload.static_connections)
+        return cls(args=_resolve_load_again(args), static_connections=payload.static_connections)
+
+
+def _resolve_load_again(args: OrchestratorConfig) -> OrchestratorConfig:
+    """The payload froze --load as the launcher resolved it; the run may have saved newer checkpoints since, so the
+    installed checkpointer resolves the request again."""
+    if args.load_request is None:
+        return args
+    resolved = load_function(args.custom_checkpointer_path).resolve_load(args.load_request)
+    # only the Megatron actor's base load reaches trainers from here; prepare_checkpointer_args refuses the rest
+    checkpoint = {"load": resolved.load, "ckpt_step": resolved.ckpt_step}
+    raw_megatron = args.raw_megatron.model_copy(update={"base_args": args.raw_megatron.base_args | checkpoint})
+    return args.model_copy(update={**checkpoint, "requested_load": resolved.load, "raw_megatron": raw_megatron})
 
 
 OrchestratorStartupInfo = ArgvOrchestratorStartupInfo | PayloadOrchestratorStartupInfo
@@ -74,10 +87,10 @@ def init_orchestration_script(startup_info: OrchestratorStartupInfo, *, disposer
     disposer.add(finish_tracking)
     init_tracking(args)
     worker_env = observers.start_run(run_uuid=args.run_uuid, args=args)
-    if worker_env and ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
+    if worker_env and not ClusterBackend(args.cluster_backend).launches_workers_from_driver():
         logger.warning(
-            f"run observers set {sorted(worker_env)} for the workers, but the launcher starts a Kubernetes "
-            "run's workers, so they will not see these variables"
+            f"run observers set {sorted(worker_env)} for the workers, but under --cluster-backend "
+            f"{args.cluster_backend} the launcher starts the workers, so they will not see these variables"
         )
     observers.start_process("driver")
     # registered before the worker manager, so it runs after the workers are gone

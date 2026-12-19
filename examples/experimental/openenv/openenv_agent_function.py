@@ -415,6 +415,8 @@ async def run_for_training(
     request_kwargs: dict[str, Any] | None,
     metadata: dict[str, Any] | None,
     run_episode_fn: Callable[..., Any],
+    *,
+    api_key: str | None = None,
 ) -> dict[str, Any] | None:
     """miles-side wrapper around one episode: session-server policy wiring plus
     training failure semantics (timeout -> reward 0, no verdict -> drop sample).
@@ -427,7 +429,7 @@ async def run_for_training(
     session_url = openai_session_url(base_url)
     model_name = os.getenv("AGENT_MODEL_NAME", os.getenv("SWE_AGENT_MODEL_NAME", "model"))
 
-    policy = AsyncOpenAI(base_url=session_url, api_key="EMPTY")
+    policy = AsyncOpenAI(base_url=session_url, api_key=api_key or "EMPTY")
     messages = _extract_messages(prompt)
 
     try:
@@ -481,7 +483,8 @@ async def run(
     prompt: Any,
     request_kwargs: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    api_key: str | None = None,
     **kwargs,
 ) -> dict[str, Any] | None:
     """Run one OpenEnv tbench2 episode via the trained policy (shared env server)."""
-    return await run_for_training(base_url, prompt, request_kwargs, metadata, run_episode)
+    return await run_for_training(base_url, prompt, request_kwargs, metadata, run_episode, api_key=api_key)

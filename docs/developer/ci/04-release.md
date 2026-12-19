@@ -9,7 +9,7 @@ This runbook is for maintainers publishing an official Miles version from `radix
 
 - Authenticate `gh` to `radixark/miles` with permission to run workflows, push release refs, and open pull requests.
 - Choose a base version `X.Y.Z` and an exact release version. The exact version may be `X.Y.Z`, `X.Y.ZrcN`, or `X.Y.Z.postN`; the release branch and `setup.py` always use the base version.
-- Keep the release branch unchanged from the start of release CI until the tag workflow successfully pushes the tag. The called suite jobs currently check out the branch name independently, so a moving branch can invalidate which SHA the final status represents; the tag workflow also does not prove that a supplied SHA is still the branch tip.
+- Keep the release branch unchanged from the start of release CI until the tag workflow successfully pushes the tag. The tag workflow does not check that the tested commit is still the branch tip.
 - Treat `force=true` on the tag workflow as an audited emergency bypass, never as the normal path.
 
 The commands below use deliberately invalid placeholders. Replace them before dispatching anything:
@@ -50,11 +50,11 @@ Dispatch the branch-cut workflow:
 gh workflow run release-branch-cut.yml -f branch_name="${RELEASE_BRANCH}"
 ```
 
-Add `-f commit_sha=FULL_MAIN_SHA` to cut from a specific commit already on `main`; otherwise the workflow uses the checked-out `main` tip. On the first dispatch, it creates `release/vX.Y.Z`, records the SGLang and Megatron-LM commits in `release-lock.json`, retags the preflighted development image as `release-vX.Y.Z-ci`, and commits the lockfile on the release branch. Re-dispatching an existing branch preserves its lockfile and tests its current tip.
+Add `-f commit_sha=FULL_MAIN_SHA` to cut from a full 40-character commit SHA already on `main`; otherwise the workflow uses the checked-out `main` tip. On the first dispatch, it creates `release/vX.Y.Z`, records the SGLang and Megatron-LM commits in `release-lock.json`, retags the preflighted development image as `release-vX.Y.Z-ci`, and commits the lockfile on the release branch. Re-dispatching an existing branch preserves its lockfile and tests its current tip.
 
 Release CUDA CI uses the CUDA 13 image and the locked `sglang_commit` and `megatron_commit`.
 
-While this run is active, do not push or cherry-pick anything onto the release branch. The workflow runs full-scope CUDA and CPU jobs with `cadence=release`, then records a `release-ci` commit status. [Labels](/developer/ci/01-label#cadence-eligibility) owns the cadence details, and [CUDA and CPU](/developer/ci/platforms/cuda#cadence-coverage) documents the release gate. ROCm runs independently and is not part of the release gate.
+While this run is active, do not push or cherry-pick anything onto the release branch. The workflow pins full-scope CUDA and CPU jobs (`cadence=release`) to the commit captured at the cut and records the `release-ci` status on that same SHA. [Labels](/developer/ci/01-label#cadence-eligibility) owns the cadence details, and [CUDA and CPU](/developer/ci/platforms/cuda#cadence-coverage) documents the release gate. ROCm runs independently and is not part of the release gate.
 
 After the run is green, resolve the branch tip and copy the first column as `RELEASE_SHA`:
 
@@ -115,7 +115,9 @@ If the automatic Docker dispatch must be retried, keep its two manual inputs pai
 gh workflow run release-docker.yml -f version="${EXACT_VERSION}" -f ref="v${EXACT_VERSION}"
 ```
 
-The current manual interface does not cross-check `version` against `ref`; a mismatch could publish one ref's source under another official version tag.
+The workflow accepts only `v${EXACT_VERSION}` as an explicit `ref` and checks out `refs/tags/v${EXACT_VERSION}` even when a branch has the same name.
+
+The release jobs (`release-tag`, `release-branch-cut`, `release-wheel` publish, `release-docker`, `bot-cherry-pick`) run in the `release` deployment environment. Once admins restrict it to `main`, `release/*` and tag `v*` and add required reviewers, each of these runs waits for a maintainer's approval in the Actions UI. A tagged release asks three times: for the tag, the Docker build and the wheel publish.
 
 ## 6. Verify the published wheel
 

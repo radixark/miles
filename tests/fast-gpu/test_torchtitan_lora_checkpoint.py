@@ -59,7 +59,6 @@ from miles.backends.training_utils.checkpoint.adapter.key_mapping import (
 )
 from miles.utils.distributed_utils import init_gloo_group
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
-from miles.utils.timer import Timer
 
 _TARGETS = get_hf_lora_targets({"model_type": "qwen3", "num_hidden_layers": 28})
 _QKV, _WO, _W13 = "layers.3.attention.qkv_linear.wqkv", "layers.3.attention.wo", "layers.3.feed_forward.w13"
@@ -471,7 +470,7 @@ def test_a_dir_saved_by_a_run_from_start_rollout_id_resumes(tmp_path):
         patch.object(lora_checkpoint, "_torchtitan_adapter_slots", return_value=MagicMock()),
         patch.object(lora_checkpoint, "save_and_commit_adapter_dir") as save,
     ):
-        TorchtitanLoraCheckpoint(trainer, args, _STEPS_PER_ROLLOUT).save(6, weight_version=11)
+        TorchtitanLoraCheckpoint(trainer, args, _STEPS_PER_ROLLOUT).save(6, save_root=str(tmp_path), weight_version=11)
     training_state = save.call_args.kwargs["training_state"]
     assert training_state["weight_version"] == 11
     restored = _restore(tmp_path, training_state=training_state)
@@ -570,12 +569,14 @@ def test_lora_resumes_only_through_the_adapter_path(tmp_path):
     """A step dir under --load or --save would resume the adapters through torchtitan's checkpointer."""
 
     def config(load=None, save=None, lora_adapter_path=None):
-        args = SimpleNamespace(backend=SimpleNamespace(load=load, save=save), lora_adapter_path=lora_adapter_path)
+        backend = SimpleNamespace(load=load, save=save, async_save=False)
+        args = SimpleNamespace(backend=backend, lora_adapter_path=lora_adapter_path)
         return _checkpointer_config(args, dump_subdir="actor", with_lora=True)
 
     old = tmp_path / "old"
     step = old / "torchtitan" / "actor" / "checkpoint" / "step-4"
     step.mkdir(parents=True)
+    (step / ".metadata").touch()  # a step counts once DCP wrote its metadata
     for flag in ("load", "save"):
         with pytest.raises(ValueError, match=f"--{flag} holds the torchtitan checkpoint {step}"):
             config(**{flag: str(old)})
@@ -610,8 +611,6 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
 ):
     """``init`` builds the LoRA checkpoint only for --save or --lora-adapter-path, starts after the rollout the
     restore returns, and LoRA saves go to iter_N/adapter instead of torchtitan's checkpointer."""
-    # init starts the process-wide train_wait timer
-    monkeypatch.setattr(Timer(), "start_time", {})
     built = []
 
     class _LoraCheckpoint:
@@ -622,7 +621,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         def restore(self):
             return restored
 
-        def save(self, rollout_id, *, weight_version):
+        def save(self, rollout_id, *, save_root, weight_version):
             self.saved.append(rollout_id)
 
     trainer = SimpleNamespace(
@@ -630,7 +629,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         model_parts=[],
         optimizers=SimpleNamespace(optimizers=[]),
         align_token_side_channel=None,
-        configure_loss_reduction=lambda: None,
+        configure_loss_reduction=lambda *, gather_cp_logits: None,
         configure_fixed_shape_compile=lambda *, num_passes: None,
         has_last_stage=lambda: True,
         parallelism=SimpleNamespace(get_optional_mesh=lambda name: None),
@@ -663,6 +662,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         global_batch_size=8,
         use_dynamic_global_batch_size=False,
         debug_rollout_only=False,
+        skip_actor_forward_only=False,
         true_on_policy_mode=False,
         lora_rank=8,
         lora_adapter_path=lora_adapter_path,
@@ -680,7 +680,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
     assert start == expected
     assert built == ([4] if save or lora_adapter_path else [])
     if built:
-        actor._save_checkpoint(7)
+        actor._save_checkpoint(7, save_root=save)
         assert actor._lora_checkpoint.saved == [7]
         trainer.engine.save_checkpoint.assert_not_called()
 

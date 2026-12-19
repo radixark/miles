@@ -69,7 +69,9 @@ class ConverterNaming:
     def _global_shape(self, weight: nn.Parameter) -> list[int]:
         shape = list(weight.shape)
         # MCore marks only expert params allreduce=False; they shard over expert TP, pinned to 1 here
-        if weight.tensor_model_parallel and getattr(
+        if getattr(
+            weight, "tensor_model_parallel", False
+        ) and getattr(  # config-access-exempt: plain torch linears (an HF-shim GDN) carry no MCore TP marker
             weight, "allreduce", True
         ):  # config-access-exempt: distributed parameters may carry an optional allreduce marker
             shape[weight.partition_dim] *= self.tp_size

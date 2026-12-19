@@ -130,7 +130,7 @@ def test_bridge_canonicalizes_adapter_names_before_postprocessing(monkeypatch):
     monkeypatch.setattr(bridge_iterator, "postprocess_hf_param", postprocess)
     monkeypatch.setattr(bridge_iterator.megatron_bridge_utils, "patch_megatron_model", lambda model: nullcontext())
 
-    assert iterator._export_current_adapter() == [(hf_name, weight)]
+    assert list(iterator.iter_current_adapter()) == [(hf_name, weight)]
     iterator._remap_hf_name.assert_called_once_with(source_name)
     postprocess.assert_called_once_with(
         args=iterator.args, megatron_param_name=None, hf_param_name=hf_name, param=weight

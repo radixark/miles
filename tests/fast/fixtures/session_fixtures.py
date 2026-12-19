@@ -33,6 +33,8 @@ def make_session_server_config(**overrides: Any) -> SessionServerConfig:
         lora_adapter_path=None,
         lora_train_only=False,
         use_session_server=None,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         session_message_matcher="strict",
         pause_generation_mode=None,
         session_sample_picker_path=None,
@@ -43,6 +45,7 @@ def make_session_server_config(**overrides: Any) -> SessionServerConfig:
         output_store_backend_config=None,
         multimodal_token_space_processing=False,
         shared_media_dir=None,
+        inline_media=False,
     )
     defaults.update(overrides)
     return SessionServerConfig(**defaults)

@@ -14,7 +14,7 @@ from miles.backends.training_utils.weight_update.hf_weight_iterator import Weigh
 def expert_owner_iterator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Callable[[int], direct_module.HfWeightIteratorDirect]:
-    def build(edp_rank: int) -> direct_module.HfWeightIteratorDirect:
+    def build(edp_rank: int, *, gather_ep: bool = True) -> direct_module.HfWeightIteratorDirect:
         trivial = SimpleNamespace(size=1, rank=0, group=None)
         combined = SimpleNamespace(size=2, rank=edp_rank, group=object())
         parallel = SimpleNamespace(tp=trivial, etp=trivial, ep=trivial, pp=trivial, edp=combined, tp_dp_cp=combined)
@@ -34,7 +34,7 @@ def expert_owner_iterator(
         return direct_module.HfWeightIteratorDirect(
             args=args,
             model=[model],
-            placement=WeightUpdatePlacement(gather_pp=False),
+            placement=WeightUpdatePlacement(gather_pp=False, gather_ep=gather_ep),
             model_name="qwen3_moe",
             quantization_config=None,
         )
