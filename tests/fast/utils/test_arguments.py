@@ -573,7 +573,11 @@ class TestEventDirectoryDefaults:
             ),
             (
                 ["--save", "/ckpt", "--enable-sample-ownership-checker", "--no-save-debug-event-data"],
-                "--enable-sample-ownership-checker needs an event directory",
+                "--no-save-debug-event-data is incompatible with --enable-sample-ownership-checker",
+            ),
+            (
+                ["--ci-test", "--run-uuid", "0123456789abcdef", "--no-save-debug-event-data"],
+                "--no-save-debug-event-data is incompatible with --enable-sample-ownership-checker \\(implied by --ci-test",
             ),
         ],
     )

@@ -1156,6 +1156,11 @@ def _resolve_event_logging(args: argparse.Namespace) -> None:
                 (args.save_local_weight_checksum, "--save-local-weight-checksum"),
                 (args.enable_witness, "--enable-witness"),
                 (args.log_inference_engine_weight_checksums is True, "--log-inference-engine-weight-checksums"),
+                (args.enable_sample_ownership_checker is True, "--enable-sample-ownership-checker"),
+                (
+                    args.enable_sample_ownership_checker is None and args.ci_test,
+                    "--enable-sample-ownership-checker (implied by --ci-test; pass --no-enable-sample-ownership-checker to disable)",
+                ),
             )
             if enabled
         ]
