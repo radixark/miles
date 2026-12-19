@@ -42,6 +42,7 @@ from miles.backends.torchtitan_utils import float8, lora
 from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
+from miles.backends.torchtitan_utils.frozen_vision_tower import validate_frozen_vision_model
 from miles.backends.torchtitan_utils.hf_weight_iterator import adapter_splits_experts_per_rank
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
@@ -637,11 +638,8 @@ def build_trainer_config(
 
     # Rollout-only actors need the parallelism config but never build a trainer.
     frozen_vision_tower = args.multimodal_token_space_processing and not args.debug_rollout_only
-    if frozen_vision_tower and not issubclass(type(model)._owner, MultimodalModel):
-        raise ValueError(
-            f"--multimodal-token-space-processing needs a torchtitan multimodal model; {type(model)._owner.__name__} "
-            "never reads media and would train on the placeholder tokens alone"
-        )
+    if frozen_vision_tower:
+        validate_frozen_vision_model(type(model)._owner)
 
     # the checkpoint keeps the encoders' layout, so its adapter is built from the full config
     trained_model = (

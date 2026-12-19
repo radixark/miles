@@ -987,20 +987,27 @@ def test_rollout_only_token_space_does_not_require_a_vision_trainer(tmp_path, si
     assert not config.frozen_vision_tower
 
 
-def test_the_frozen_tower_refuses_a_model_that_never_reads_media(tmp_path, single_gpu_dims):
-    """A text-only model never calls _prepare_multimodal_embeds, so the tower's rows would be dropped silently."""
-    pytest.importorskip("torchtitan")
+@pytest.mark.parametrize(("model_name", "flavor"), [("qwen3", "0.6B"), ("kimi_k2_7", "debugmodel")])
+def test_frozen_tower_rejects_incompatible_models(tmp_path, single_gpu_dims, model_name, flavor):
+    """Qwen3 ignores media. Kimi takes media but its embedding hook lacks Qwen3.5's bank indices."""
     from miles.backends.torchtitan_utils.config import build_trainer_config
-    from miles.backends.torchtitan_utils.frozen_vision_tower import attach_frozen_vision_tower
 
-    with pytest.raises(ValueError, match="needs a torchtitan multimodal model"):
+    with pytest.raises(ValueError, match="--titan-model-name qwen3_5"):
         build_trainer_config(
-            _config_args(titan_model_name="qwen3", multimodal_token_space_processing=True),
+            _config_args(
+                titan_model_name=model_name, titan_model_flavor=flavor, multimodal_token_space_processing=True
+            ),
             hf_assets_path=_checkpoint_dir(tmp_path, tie_word_embeddings=False),
             lr_total_steps=1,
             dump_subdir="x",
         )
-    with pytest.raises(ValueError, match="needs a torchtitan multimodal model"):
+
+
+def test_frozen_tower_rejects_incompatible_model_before_loading_weights():
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.frozen_vision_tower import attach_frozen_vision_tower
+
+    with pytest.raises(ValueError, match="--titan-model-name qwen3_5"):
         attach_frozen_vision_tower(torch.nn.Linear(1, 1), hf_checkpoint="unused", device=torch.device("cpu"))
 
 
