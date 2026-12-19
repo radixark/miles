@@ -47,6 +47,17 @@ class RewardModelRolloutOnlyConfig(BaseConfig):
             )
         ),
     ] = None
+    scorer_config: A[
+        str | None,
+        Arg(
+            help=(
+                "YAML list of scorers, each of which a reward function gets as the keyword argument its `name` "
+                "gives and calls as `await scorer.score(media, texts)`: each sets a `name`, a `backend` and its `target`: "
+                "`worker` scores on the scorer workers of the --reward-pool-config pool `target` names; and "
+                "`zero_on_failure` and `timeout_secs`."
+            )
+        ),
+    ] = None
     rm_url: A[
         str | None,
         Arg(help="URL for the reward model service for --rm-type remote_rm, e.g. http://localhost:8000"),

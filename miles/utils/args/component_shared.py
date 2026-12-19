@@ -2,6 +2,7 @@ import argparse
 
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.utils.args.configs.reward_pool import RewardPoolConfig
+from miles.utils.args.configs.scorer import RewardScorerConfig
 from miles.utils.args.configs.sglang_client import SglangClientConfig
 from miles.utils.args.schema import BaseConfig
 
@@ -19,3 +20,4 @@ class SglangFieldsConfig(SglangClientConfig):
 
 class RewardPoolFieldsConfig(BaseConfig):
     reward_pools: list[RewardPoolConfig] = []
+    scorers: list[RewardScorerConfig] = []
