@@ -345,13 +345,19 @@ def _checkpoint_before_observation(sample: Sample) -> _ObservationCheckpoint:
     return _ObservationCheckpoint(len(sample.tokens), media, media_counts)
 
 
-def _roll_back_observation(sample: Sample, checkpoint: _ObservationCheckpoint, tokenizer) -> None:
-    """Drop an observation and the response after it: its media expanded into all the room --max-seq-len had left."""
+def _roll_back_observation(
+    sample: Sample,
+    checkpoint: _ObservationCheckpoint,
+    tokenizer,
+    *,
+    status: Sample.Status = Sample.Status.TRUNCATED,
+) -> None:
+    """Drop an observation (and any response after it) back to ``checkpoint``."""
     sample.strip_last_output_tokens(len(sample.tokens) - checkpoint.num_tokens, tokenizer)
     sample.multimodal_inputs = checkpoint.multimodal_inputs
     for key, count in checkpoint.media_counts.items():
         del sample.multimodal_inputs[key][count:]
-    sample.status = Sample.Status.TRUNCATED
+    sample.status = status
 
 
 def _should_stop_on_finish(sample: Sample, finish_type: str) -> bool:
@@ -402,6 +408,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
 
         cur_sampling_params = sampling_params
         checkpoint = None
+        pending_obs_checkpoint = None
         for turn_idx in range(config["max_turns"]):
             if budget is not None:
                 cur_sampling_params["max_new_tokens"] = budget
@@ -410,6 +417,14 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             response_text, new_response_tokens, new_response_log_probs, finish_type = await _run_inference_step(
                 url, sample, cur_sampling_params, current_image_data, mm_token_expansion_start_len, args=args
             )
+            if finish_type == "abort" and pending_obs_checkpoint is not None:
+                # A request aborted before SGLang expanded the trailing observation's media placeholders
+                # would leave unexpanded placeholders/media refs in sample and crash downstream locate_media().
+                _roll_back_observation(sample, pending_obs_checkpoint, state.tokenizer, status=Sample.Status.ABORTED)
+                pending_obs_checkpoint = None
+                response_tokens[:] = sample.tokens[len(sample.tokens) - sample.response_length :]
+                break
+            pending_obs_checkpoint = None
             if num_expanded_tokens := len(sample.tokens) - tokens_before_expansion:
                 # SGLang expanded the prompt, or on a later turn the latest observation inside the response.
                 response_tokens[:] = sample.tokens[len(sample.tokens) - sample.response_length :]
@@ -465,6 +480,8 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
                 obs_multimodal_train_inputs,
                 multimodal_train_inputs_buffer,
             )
+            if args.multimodal_token_space_processing:
+                pending_obs_checkpoint = checkpoint
 
             if budget is not None and budget <= 0:
                 sample.status = Sample.Status.TRUNCATED
