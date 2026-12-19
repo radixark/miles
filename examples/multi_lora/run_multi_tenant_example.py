@@ -97,7 +97,8 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=["single", "multi"], default="single")
     parser.add_argument("--clients", type=int, default=4)
     parser.add_argument("--lora-rank", type=int, default=32)
-    parser.add_argument("--steps", type=int, default=12)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    # Smaller updates give the adapters time to learn the digits at the end of each marker.
+    parser.add_argument("--steps", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--max-tokens", type=int, default=24)
     asyncio.run(main(parser.parse_args()))
