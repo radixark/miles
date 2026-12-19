@@ -260,7 +260,8 @@
      {
       "group": "Image and Video Generation",
       "pages": [
-       "advanced/diffusion-models"
+       "advanced/diffusion-models",
+       "advanced/reward-pools"
       ]
      },
      {

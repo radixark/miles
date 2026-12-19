@@ -80,4 +80,11 @@ speculative decoding, sampling-support replay, and LoRA training and serving.
 
   </Card>
 
+  <Card title="Reward Pools" icon="scale-balanced" href="/advanced/reward-pools">
+
+    Run a GPU scorer such as HPSv3 on Ray workers in the job, which a reward
+    function calls as a keyword argument.
+
+  </Card>
+
 </CardGroup>
