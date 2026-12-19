@@ -16,6 +16,7 @@ from miles_gpu_delta.receiver.bindings import (
     _direct_binding,
     dense_target,
     merged_column_target,
+    qkv_target,
 )
 from miles_gpu_delta.receiver.byte_views import DestinationSegment, _DtypeMismatch
 from sglang.srt.layers import linear as sglang_linear
@@ -110,6 +111,37 @@ def test_loader_shard_helpers_reject_other_classes_shards_and_geometry():
     weight = merged.weight.detach()
     with pytest.raises(ValueError, match="no output_dim"):
         merged_column_target(weight, merged, 0, [8, 6])
+
+
+@pytest.mark.parametrize("tp_size,tp_rank", [(1, 0), (2, 1), (4, 0), (4, 2), (4, 3)])
+def test_qkv_target_matches_the_sglang_loader_shard(tp_size, tp_rank):
+    # Output-gated GQA (total_num_heads=8*2=16, total_num_kv_heads=2) exercises KV replication at tp_size=4.
+    head_size, total_q_heads, total_kv_heads, hidden = 4, 16, 2, 6
+    module = _sglang_linear(
+        QKVParallelLinear,
+        tp_size,
+        tp_rank,
+        hidden,
+        head_size,
+        total_q_heads,
+        total_kv_heads,
+        bias=False,
+        params_dtype=torch.bfloat16,
+    )
+    for shard, rows in (
+        ("q", total_q_heads * head_size),
+        ("k", total_kv_heads * head_size),
+        ("v", total_kv_heads * head_size),
+    ):
+        canonical = torch.randn(rows, hidden).bfloat16()
+        expected = _loader_image(module.weight, module.weight_loader, canonical, shard)
+        view, slices = qkv_target(module.weight, module, shard, list(canonical.shape))
+        actual = _helper_image(module.weight, canonical, [(slices, view)])
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    with pytest.raises(ValueError, match="unsupported QKV shard"):
+        qkv_target(module.weight, module, "x", [total_q_heads * head_size, hidden])
+    with pytest.raises(ValueError, match="geometry differs from its loader"):
+        qkv_target(module.weight, module, "q", [total_q_heads * head_size + 4, hidden])
 
 
 def test_gate_up_shards_reject_a_quantized_merged_projection():

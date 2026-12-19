@@ -312,6 +312,82 @@ def test_static_policy_and_tensor_rules():
             publication.static_policy(config)
 
 
+def test_qwen4_static_policy_and_fused_expert_unfolding(tmp_path):
+    config = {
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {"num_hidden_layers": 2},
+    }
+    policy = publication.static_policy(config)
+    for name, reason in (
+        ("model.language_model.embed_tokens.weight", None),
+        ("model.language_model.layers.1.ple.key_proj.weight", None),
+        ("model.language_model.layers.1.ple.conv1d.weight", None),
+        ("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", publication.FROZEN_MODULE),
+        ("model.language_model.layers.1.ple.ple_embedding.layer_multipliers", publication.FROZEN_MODULE),
+        ("model.visual.blocks.0.attn.qkv.weight", publication.FROZEN_MODULE),
+        ("mtp.layers.0.mlp.experts.0.gate_proj.weight", publication.STATIC_DRAFT),
+    ):
+        assert publication.static_tensor_reason(name, policy) == reason
+
+    gate_up = torch.arange(2 * 8 * 4, dtype=torch.bfloat16).reshape(2, 8, 4)
+    down = torch.arange(2 * 4 * 4, dtype=torch.bfloat16).reshape(2, 4, 4)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    save_file(
+        {
+            "model.language_model.layers.0.mlp.experts.gate_up_proj": gate_up,
+            "model.language_model.layers.0.mlp.experts.down_proj": down,
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": torch.zeros(
+                4, 4, dtype=torch.bfloat16
+            ),
+            "model.visual.pos_embed.weight": torch.zeros(4, 4, dtype=torch.bfloat16),
+            "mtp.layers.0.mlp.experts.gate_up_proj": gate_up.clone(),
+            "lm_head.weight": torch.zeros(4, 4, dtype=torch.bfloat16),
+        },
+        tmp_path / "model.safetensors",
+    )
+    plan = publication.read_checkpoint_plan(tmp_path)
+    by_name = {spec["name"]: spec for spec in plan}
+    expected_names = {
+        "lm_head.weight",
+        *{
+            f"model.language_model.layers.0.mlp.experts.{e}.{p}.weight"
+            for e in range(2)
+            for p in ("gate_proj", "up_proj", "down_proj")
+        },
+    }
+    assert set(by_name) == expected_names
+    reader = publication.make_checkpoint_reader(tmp_path)
+    try:
+        for e in range(2):
+            g_name = f"model.language_model.layers.0.mlp.experts.{e}.gate_proj.weight"
+            u_name = f"model.language_model.layers.0.mlp.experts.{e}.up_proj.weight"
+            d_name = f"model.language_model.layers.0.mlp.experts.{e}.down_proj.weight"
+            np.testing.assert_array_equal(
+                publication.read_canonical_tensor(reader, g_name, by_name[g_name]),
+                gate_up[e, :4].contiguous().view(torch.uint8).reshape(-1).numpy(),
+            )
+            np.testing.assert_array_equal(
+                publication.read_canonical_tensor(reader, u_name, by_name[u_name]),
+                gate_up[e, 4:].contiguous().view(torch.uint8).reshape(-1).numpy(),
+            )
+            np.testing.assert_array_equal(
+                publication.read_canonical_tensor(reader, d_name, by_name[d_name]),
+                down[e].contiguous().view(torch.uint8).reshape(-1).numpy(),
+            )
+    finally:
+        reader.close()
+
+    with pytest.raises(ValueError, match="row count must be even"):
+        publication.expand_fused_expert_locations(
+            {"model.layers.0.mlp.experts.gate_up_proj": ("f", 0, 2 * 3 * 4 * 2, "BF16", [2, 3, 4])}
+        )
+    with pytest.raises(ValueError, match="Expected 3D fused expert"):
+        publication.expand_fused_expert_locations(
+            {"model.layers.0.mlp.experts.down_proj": ("f", 0, 4 * 4 * 2, "BF16", [4, 4])}
+        )
+
+
 @pytest.mark.parametrize("dtype", ["F8_E8M0", "F4"])
 def test_published_tensors_never_carry_f8_e8m0_or_sub_byte_f4(dtype):
     # Only static tensors (DeepSeek-V4.1's drafter and Engram tables) keep F8_E8M0 scales; neither dtype has a row.

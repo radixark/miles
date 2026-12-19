@@ -16,6 +16,7 @@ from miles_gpu_delta.utils.checkpoint_digest import checkpoint_content_digest
 from miles_gpu_delta.utils.publication import (
     ADMITTED_LOAD_FORMATS,
     StaticPolicy,
+    expand_fused_expert_locations,
     read_safetensors_headers,
     static_policy,
 )
@@ -101,7 +102,7 @@ def read_canonical_checkpoint(model_runner):
     # A separately bundled, unindexed MTP draft never participates in weight updates.
     base_files = files
     files = maybe_add_mtp_safetensors(base_files, str(folder), "model.safetensors.index.json", model_config.hf_config)
-    locations = read_safetensors_headers(files)
+    locations = expand_fused_expert_locations(read_safetensors_headers(files))
     inventory = {name: {"shape": shape, "dtype": dtype} for name, (_, _, _, dtype, shape) in locations.items()}
     if not inventory:
         raise ValueError("canonical checkpoint metadata is empty")

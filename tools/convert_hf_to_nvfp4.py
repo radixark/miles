@@ -42,6 +42,11 @@ EXPERT_WEIGHT_SUFFIXES = (
     ".gate_up_proj.weight",
 )
 
+FUSED_EXPERT_WEIGHT_SUFFIXES = (
+    ".experts.gate_up_proj",
+    ".experts.down_proj",
+)
+
 ROUTED_EXPERT_NAME_MARKERS = (
     ".experts.",
     "block_sparse_moe.experts.",
@@ -73,7 +78,15 @@ GATED_PAIR_SUFFIXES = {
 }
 
 
+def _is_fused_routed_expert_weight_name(name: str) -> bool:
+    if any(marker in name for marker in SHARED_EXPERT_NAME_MARKERS):
+        return False
+    return any(name.endswith(suffix) for suffix in FUSED_EXPERT_WEIGHT_SUFFIXES)
+
+
 def _is_routed_expert_weight_name(name: str) -> bool:
+    if _is_fused_routed_expert_weight_name(name):
+        return True
     if not name.endswith(".weight"):
         return False
     if any(marker in name for marker in SHARED_EXPERT_NAME_MARKERS):
@@ -120,7 +133,12 @@ def should_quantize(
         return False
     if weight.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return False
-    if weight.dim() < 2:
+    if _is_fused_routed_expert_weight_name(name):
+        if weight.dim() != 3:
+            raise ValueError(f"Expected 3D fused routed expert tensor for {name}, got rank {weight.dim()}.")
+        if name.endswith(".experts.gate_up_proj") and weight.shape[1] % 2 != 0:
+            raise ValueError(f"Fused gate_up_proj row count must be even for {name}, got {weight.shape[1]}.")
+    elif weight.dim() < 2:
         return False
     if weight.shape[-1] % NVFP4_GROUP_SIZE != 0:
         raise ValueError(
@@ -274,13 +292,13 @@ def _collect_gated_pair_locations(
     for filename in safetensors_files:
         with safetensors.safe_open(os.path.join(input_path, filename), framework="pt", device=device) as f:
             for key in f.keys():
+                base, role = _split_gated_pair_name(key)
+                if base is None or role is None:
+                    continue
                 tensor = f.get_tensor(key)
                 if not should_quantize(
                     key, tensor, skip_weight_substrings=skip_weight_substrings, num_hidden_layers=num_hidden_layers
                 ):
-                    continue
-                base, role = _split_gated_pair_name(key)
-                if base is None or role is None:
                     continue
                 roles = gated_pairs.setdefault(base, {})
                 if role in roles:
@@ -352,6 +370,32 @@ def process_file(
             if should_quantize(
                 key, tensor, skip_weight_substrings=dynamic_skip_substrings, num_hidden_layers=num_hidden_layers
             ):
+                if _is_fused_routed_expert_weight_name(key):
+                    if key.endswith(".experts.gate_up_proj"):
+                        experts_prefix = key[: -len(".gate_up_proj")]
+                        for expert_idx in range(tensor.shape[0]):
+                            gate_weight, up_weight = tensor[expert_idx].chunk(2, dim=0)
+                            gate_output, up_output = nvfp4_quantize_1d_pair(gate_weight, up_weight)
+                            q_weights.update(
+                                _nvfp4_quantized_entries(f"{experts_prefix}.{expert_idx}.gate_proj.weight", *gate_output)
+                            )
+                            q_weights.update(
+                                _nvfp4_quantized_entries(f"{experts_prefix}.{expert_idx}.up_proj.weight", *up_output)
+                            )
+                    else:
+                        experts_prefix = key[: -len(".down_proj")]
+                        for expert_idx in range(tensor.shape[0]):
+                            qweight, block_scale, weight_scale_2 = quantize_nvfp4(tensor[expert_idx])
+                            q_weights.update(
+                                _nvfp4_quantized_entries(
+                                    f"{experts_prefix}.{expert_idx}.down_proj.weight",
+                                    qweight,
+                                    block_scale,
+                                    weight_scale_2,
+                                )
+                            )
+                    continue
+
                 base, _role = _split_gated_pair_name(key)
                 if base in gated_pair_locations:
                     if base in processed_gated_pairs:
@@ -398,6 +442,13 @@ def process_file(
                         modules_to_not_convert.append(expert_prefix)
                     else:
                         modules_to_not_convert.append(module_name)
+                elif _is_fused_routed_expert_weight_name(key):
+                    matched_layer_prefixes = [
+                        prefix for prefix in dynamic_skip_layer_prefixes if key.startswith(prefix)
+                    ]
+                    modules_to_not_convert.extend(matched_layer_prefixes)
+                    expert_prefix = key.split(".experts.", 1)[0] + ".experts"
+                    modules_to_not_convert.append(expert_prefix)
                 q_weights[key] = tensor
 
     safetensors.torch.save_file(q_weights, os.path.join(output_path, filename), metadata={"format": "pt"})

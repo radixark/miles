@@ -943,7 +943,7 @@ class TestFlashInferDeltaLayout(unittest.TestCase):
             ("init_expert_location", "custom.json"),
             ("ep_num_redundant_experts", 2),
             ("moe_a2a_backend", "deepep"),
-            ("moe_runner_backend", "triton"),
+            ("moe_runner_backend", "deep_gemm"),
         ):
             with (
                 self.subTest(key=key),

@@ -64,6 +64,7 @@ ADMITTED_LOAD_FORMATS = frozenset({"auto", "safetensors", "fastsafetensors"})
 
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _BLOCK_FP8_PROJ_RE = re.compile(r"\.(?:experts\.\d+|shared_experts)\.(?:gate|up|down)_proj\.weight$")
+_FUSED_EXPERT_RE = re.compile(r"^(.+\.mlp\.experts)\.(gate_up_proj|down_proj)$")
 _ZERO_PAD = tuple(bytes(i) for i in range(16))
 
 
@@ -89,6 +90,56 @@ def read_safetensors_headers(files):
             start, end = metadata["data_offsets"]
             locations[name] = (path, base + start, end - start, metadata["dtype"], metadata["shape"])
     return locations
+
+
+def expand_fused_expert_locations(locations):
+    """Unfold 3D fused checkpoint experts into contiguous per-expert 2D locations.
+
+    Checkpoints such as Qwen4-35B-A3B store routed experts as 3D tensors
+    (``...mlp.experts.gate_up_proj`` ``[E, 2*I, H]`` and ``...mlp.experts.down_proj``
+    ``[E, H, I]``), while the direct Megatron exporter emits per-expert 2D tensors
+    (``...mlp.experts.<e>.{gate,up,down}_proj.weight``). Each unfolded entry points
+    directly at its contiguous byte slice in the original safetensors file so baseline
+    reads and canonical plans stay zero-copy.
+    """
+    expanded = {}
+    for name, location in locations.items():
+        match = _FUSED_EXPERT_RE.fullmatch(name)
+        if match is None:
+            if name in expanded:
+                raise ValueError(f"Ambiguous canonical checkpoint tensor: {name}")
+            expanded[name] = location
+            continue
+        path, offset, nbytes, dtype, shape = location
+        if len(shape) != 3:
+            raise ValueError(f"Expected 3D fused expert tensor for {name}, got shape {shape}")
+        if dtype not in DTYPE_BYTES:
+            raise ValueError(f"Unsupported fused expert dtype {dtype} for {name}")
+        prefix, kind = match.groups()
+        num_experts, rows, cols = shape
+        elem_bytes = DTYPE_BYTES[dtype]
+        expert_bytes = rows * cols * elem_bytes
+        if num_experts * expert_bytes != nbytes:
+            raise ValueError(f"Fused expert byte size mismatch for {name}")
+        if kind == "gate_up_proj":
+            if rows % 2:
+                raise ValueError(f"Fused gate_up_proj row count must be even for {name}, got {rows}")
+            half_rows = rows // 2
+            half_bytes = half_rows * cols * elem_bytes
+            for expert in range(num_experts):
+                base = offset + expert * expert_bytes
+                for proj, shift in (("gate_proj", 0), ("up_proj", half_bytes)):
+                    entry_name = f"{prefix}.{expert}.{proj}.weight"
+                    if entry_name in expanded:
+                        raise ValueError(f"Ambiguous canonical checkpoint tensor: {entry_name}")
+                    expanded[entry_name] = (path, base + shift, half_bytes, dtype, [half_rows, cols])
+        else:
+            for expert in range(num_experts):
+                entry_name = f"{prefix}.{expert}.down_proj.weight"
+                if entry_name in expanded:
+                    raise ValueError(f"Ambiguous canonical checkpoint tensor: {entry_name}")
+                expanded[entry_name] = (path, offset + expert * expert_bytes, expert_bytes, dtype, [rows, cols])
+    return expanded
 
 
 def _checkpoint_files(checkpoint):
@@ -141,7 +192,7 @@ class _CheckpointReader:
 
 def make_checkpoint_reader(checkpoint):
     """Read bytes from the same indexed prior used by the canonical contract."""
-    return _CheckpointReader(read_safetensors_headers(_checkpoint_files(checkpoint)))
+    return _CheckpointReader(expand_fused_expert_locations(read_safetensors_headers(_checkpoint_files(checkpoint))))
 
 
 STATIC_DRAFT = "static bundled draft"
@@ -172,6 +223,8 @@ _KIMI_K3_FROZEN = re.compile(r"^(?:vision_tower|mm_projector)\.")
 _DEEPSEEK_V41_FROZEN = re.compile(
     r"^(?:vision|aligner)\.|^image_(?:start|end|newline)$|\.ffn\.gate\.bias_vl$|\.engram\.embed\."
 )
+# Vision tower and frozen PLE n-gram embedding table/buffers.
+_QWEN4_FROZEN = re.compile(r"^model\.visual\.|\.ple\.ple_embedding\.")
 
 
 def _deepseek_v2_family_policy(config):
@@ -191,6 +244,15 @@ def _deepseek_v41_policy(config):
     )
 
 
+def _qwen4_policy(config):
+    text_config = config["text_config"] if "text_config" in config else config
+    return StaticPolicy(
+        num_hidden_layers=text_config["num_hidden_layers"],
+        draft=_MTP_DRAFT,
+        frozen=_QWEN4_FROZEN,
+    )
+
+
 # The only list of admitted checkpoint architectures: each exact config.json ``architectures[0]``
 # and the builder of its static-tensor policy.
 _STATIC_POLICIES = MappingProxyType(
@@ -202,6 +264,8 @@ _STATIC_POLICIES = MappingProxyType(
         "KimiK3ForConditionalGeneration": _kimi_k3_policy,
         "KimiK31ForConditionalGeneration": _kimi_k3_policy,
         "DeepseekV41ForCausalLM": _deepseek_v41_policy,
+        "Qwen4MoeForConditionalGeneration": _qwen4_policy,
+        "Qwen4ExpForConditionalGeneration": _qwen4_policy,
     }
 )
 
@@ -272,7 +336,7 @@ def read_checkpoint_plan(checkpoint):
     policy = static_policy(config)
     quantization = config.get("quantization_config") or {}
     block_fp8 = quantization.get("quant_method") == "fp8" and quantization.get("weight_block_size") == [128, 128]
-    locations = read_safetensors_headers(_checkpoint_files(checkpoint))
+    locations = expand_fused_expert_locations(read_safetensors_headers(_checkpoint_files(checkpoint)))
     plan = []
     for name, (_, _, _, dtype, shape) in sorted(locations.items()):
         # Activation calibration is static too; receivers classify input scales by expert layout, not by name.

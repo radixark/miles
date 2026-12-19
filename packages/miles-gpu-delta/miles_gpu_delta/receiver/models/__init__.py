@@ -17,6 +17,7 @@ from miles_gpu_delta.receiver.models.base import ModelMapping
 from miles_gpu_delta.receiver.models.deepseek_v2 import DeepseekV2Mapping
 from miles_gpu_delta.receiver.models.deepseek_v4 import DeepseekV4Mapping
 from miles_gpu_delta.receiver.models.kimi_k3 import KimiK3Mapping
+from miles_gpu_delta.receiver.models.qwen4_exp import Qwen4ExpMapping
 
 _MODEL_MAPPINGS = {
     "DeepseekV2ForCausalLM": DeepseekV2Mapping,
@@ -28,12 +29,17 @@ _MODEL_MAPPINGS = {
     # SGLang serves DeepSeek-V4.1 checkpoints (DeepseekV41ForCausalLM) under this name; the mapping
     # admits model type deepseek_v41 only.
     "DeepseekV4ForCausalLM": DeepseekV4Mapping,
+    # SGLang normalizes Qwen4MoeForConditionalGeneration (qwen4_moe) to Qwen4ExpForConditionalGeneration.
+    "Qwen4ExpForConditionalGeneration": Qwen4ExpMapping,
 }
 
 
 def model_mapping(model, shadows) -> ModelMapping:
     """The listed mapping of ``model``'s exact architecture, given the session's ``CanonicalShadows``."""
-    architecture = model.config.architectures[0]
+    # VL wrappers such as Qwen4ExpForConditionalGeneration bind ``model.config`` to their nested
+    # text_config, whose ``architectures`` is None; fall back to the exact runtime class name.
+    architectures = model.config.architectures
+    architecture = architectures[0] if architectures else type(model).__name__
     if architecture not in _MODEL_MAPPINGS:
         raise ValueError(f"unsupported GPU delta model mapping: {architecture}; supported: {sorted(_MODEL_MAPPINGS)}")
     return _MODEL_MAPPINGS[architecture](model, shadows)
