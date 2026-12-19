@@ -138,6 +138,36 @@ def test_per_part_resize_options_are_rejected(tmp_path):
         collect_media_refs(messages, media_dir=None)
 
 
+@pytest.mark.parametrize("option", [{"max_frames": 8}, {"fps": 4.0}])
+def test_sampling_options_inside_a_video_url_are_rejected(tmp_path, option):
+    """SGLang samples a clip with its video_url's options, and the trainer would sample it with the run's."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"mp4")
+    part = {"type": "video_url", "video_url": {"url": str(video), **option}}
+
+    with pytest.raises(ValueError, match=next(iter(option))):
+        materialize_message_media([{"role": "tool", "content": [part]}], None)
+
+
+def test_a_video_url_with_only_its_url_is_a_reference(tmp_path):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"mp4")
+    part = {"type": "video_url", "video_url": {"url": str(video), "max_frames": None}}
+
+    assert collect_media_refs([{"role": "tool", "content": [part]}], media_dir=None) == {"videos": [str(video)]}
+
+
+def test_a_dataset_video_feature_is_a_reference(tmp_path):
+    """A parquet HF Video feature arrives as {"bytes", "path"}, which are its source, not a video_url's options."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"mp4")
+    part = {"type": "video", "video": {"bytes": None, "path": str(video)}}
+
+    assert collect_media_refs([{"role": "user", "content": [part]}], media_dir=None) == {"videos": [str(video)]}
+    (message,) = materialize_message_media([{"role": "user", "content": [part]}], None)
+    assert message["content"] == [{"type": "video", "video": str(video)}]
+
+
 def test_video_refs_reach_the_engine_payload(tmp_path):
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"mp4")

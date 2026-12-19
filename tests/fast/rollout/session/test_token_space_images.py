@@ -33,6 +33,7 @@ from miles.rollout.session.types import SessionRecord
 from miles.rollout.session.v2.core import SessionCoreV2
 from miles.rollout.session.v2.session_state import SessionRegistryV2
 from miles.utils.chat_template_utils import get_tito_tokenizer
+from miles.utils.media_refs import stored_media_refs
 from miles.utils.types import Sample
 
 MODEL = "Qwen/Qwen3.8-27B"
@@ -90,14 +91,18 @@ def engine_args(model_path):
     return _engine_args(model_path)
 
 
-@pytest.fixture(scope="module")
-def trainer_processor(engine_args):
+def _trainer_processor(engine_args):
     """The trainer's copy of the engines' token-space processor, built the way the training actor builds it."""
     from miles.backends.training_utils.data.token_space_media_process import build_trainer_processor
 
     return build_trainer_processor(
         engine_args, mm_processor_worker_num=1, mm_io_worker_num=1, device=torch.device("cpu")
     )
+
+
+@pytest.fixture(scope="module")
+def trainer_processor(engine_args):
+    return _trainer_processor(engine_args)
 
 
 @pytest.fixture(scope="module")
@@ -137,9 +142,17 @@ class TokenSpaceEngine:
     ``mm_token_expansion_start_len`` on, and the expanded prompt is returned when asked for."""
 
     def __init__(
-        self, core, tokenizer, *, reply: str = "ok", return_prompt: bool = True, end_token: str = "<|im_end|>"
+        self,
+        core,
+        tokenizer,
+        *,
+        reply: str = "ok",
+        return_prompt: bool = True,
+        end_token: str = "<|im_end|>",
+        compute_mrope_positions: bool = False,
     ):
         self.core = core
+        self.compute_mrope_positions = compute_mrope_positions
         self.reply = reply
         self.output_ids = tokenizer.encode(reply, add_special_tokens=False) + [
             tokenizer.convert_tokens_to_ids(end_token)
@@ -153,12 +166,14 @@ class TokenSpaceEngine:
         payload = json.loads(body)
         self.bodies.append(payload)
         prompt_ids = payload["input_ids"]
-        paths = _image_urls(payload["messages"])
-        if paths:
+        refs = stored_media_refs(payload["messages"]) or {}
+        if refs:
             output = await self.core.process(
-                image_data=paths,
+                image_data=refs.get("images"),
+                video_data=refs.get("videos"),
                 input_ids=prompt_ids,
                 mm_token_expansion_start_len=payload.get("mm_token_expansion_start_len", 0),
+                compute_mrope_positions=self.compute_mrope_positions,
             )
             prompt_ids = output["input_ids"][0].tolist()
             self.outputs.append(output)

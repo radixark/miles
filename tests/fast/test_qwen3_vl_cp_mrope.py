@@ -7,11 +7,13 @@ test checks that reconstruction is the exact inverse of `slice_with_cp` (the fun
 uses to shard the tokens), and that re-slicing with `_natural_to_zigzag_slice` round-trips.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 
-from miles_plugins.models.qwen3_vl import _natural_to_zigzag_slice, _reassemble_full_row
+from miles_plugins.models.qwen3_vl import _natural_to_zigzag_slice, _reassemble_full_row, _segment_positions
 
 
 def _slice_with_cp(tokens, cp_size, cp_rank, pad_value=0):
@@ -78,3 +80,47 @@ def test_reassemble_bails_on_indivisible_segment():
     cu = [0, 6]  # 6 not divisible by 2*cp=4
     gathered = [torch.zeros(3, dtype=torch.long), torch.zeros(3, dtype=torch.long)]
     assert _reassemble_full_row(gathered, cu, cp_size=2) is None
+
+
+IMAGE, VIDEO, VISION_START, VISION_END, STAMP = 11, 12, 13, 14, 15
+
+
+def _clip_tokens(grid_t: int, frame_tokens: int) -> list[int]:
+    # SGLang's token-space expansion: every frame has its own timestamp and vision start.
+    frames = sum(([STAMP, VISION_START] + [VIDEO] * frame_tokens + [VISION_END] for _ in range(grid_t)), [])
+    return [VISION_START] + frames + [VISION_END]
+
+
+def _bridge_get_rope_index(merge, image_id, video_id, vision_start, input_ids, *, image_grid_thw, video_grid_thw, **_):
+    """Megatron-Bridge's contract: each video row is split into one row per frame, then every vision start followed
+    by a video token takes the next row, which must cover that frame's tokens."""
+    frames = torch.repeat_interleave(video_grid_thw, video_grid_thw[:, 0], dim=0)
+    ids = input_ids[0].tolist()
+    starts = [i for i in range(len(ids) - 1) if ids[i] == vision_start and ids[i + 1] == video_id]
+    assert len(starts) == frames.shape[0], f"{len(starts)} frames in the segment, {frames.shape[0]} grid rows"
+    for start, (_, h, w) in zip(starts, frames.tolist(), strict=True):
+        run = next(i for i in range(start + 1, len(ids)) if ids[i] != video_id) - start - 1
+        assert run == h * w // merge**2
+    return torch.zeros(3, 1, len(ids), dtype=torch.long), None
+
+
+def test_packed_clip_segments_each_get_their_own_frames_grid_rows():
+    model = SimpleNamespace(
+        config=SimpleNamespace(spatial_merge_size=2),
+        image_token_id=IMAGE,
+        video_token_id=VIDEO,
+        vision_start_token_id=VISION_START,
+    )
+    first = [1, 2] + _clip_tokens(grid_t=2, frame_tokens=4) + [3]
+    second = [4] + _clip_tokens(grid_t=3, frame_tokens=8) + [5, 6]
+    flat = torch.tensor(first + second)
+    cu = [0, len(first), len(first) + len(second)]
+    segments = _segment_positions(
+        model,
+        flat,
+        cu,
+        torch.tensor(cu),
+        {"video_grid_thw": torch.tensor([[2, 4, 4], [3, 4, 8]])},
+        _bridge_get_rope_index,
+    )
+    assert [segment.shape[-1] for segment in segments] == [len(first), len(second)]

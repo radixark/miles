@@ -59,6 +59,7 @@ from copy import deepcopy
 from unittest.mock import MagicMock
 
 import pytest
+from tests.fast.utils.chat_template_utils.tito_families import load_family_tito
 from transformers import AutoTokenizer
 
 from miles.rollout.session.errors import MessageValidationError
@@ -1443,3 +1444,35 @@ class TestParserBinding:
             "glm45",
             "glm47",
         )
+
+
+# ---------------------------------------------------------------------------
+# Clips in Qwen prompts
+# ---------------------------------------------------------------------------
+
+_VIDEO = "<|vision_start|><|video_pad|><|vision_end|>"
+
+
+@pytest.mark.parametrize(
+    "family",
+    [TITOTokenizerType.QWEN35, TITOTokenizerType.QWEN36, TITOTokenizerType.QWEN38_SMALL],
+)
+def test_qwen_renders_video_url_parts_in_user_and_tool_turns(family):
+    """SGLang's chat route takes a clip only as a video_url part and renders it as a video part."""
+    tito = load_family_tito(family)
+    clip = {"type": "video_url", "video_url": {"url": "/media/clip.mp4"}}
+    old = [
+        {"role": "user", "content": [{"type": "text", "text": "make a clip"}, clip]},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call-1", "type": "function", "function": {"name": "generate", "arguments": {"prompt": "a"}}}
+            ],
+        },
+    ]
+    new = old + [{"role": "tool", "tool_call_id": "call-1", "content": [clip, {"type": "text", "text": "clip 1"}]}]
+
+    assert tito.apply_chat_template(new, add_generation_prompt=True).count(_VIDEO) == 2
+    appended = tito.tokenize_additional_messages(old, new)
+    assert tito.tokenizer.decode(appended).count(_VIDEO) == 1

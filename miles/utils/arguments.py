@@ -1365,6 +1365,32 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
         )
     # Actor engine groups that disagree on a processor setting fail here, not after the first rollout.
     RolloutEngineProcessorArgs.from_sglang_config(sglang, hf_checkpoint=args.hf_checkpoint)
+    if args.use_session_server:
+        _check_image_device_is_the_same_in_every_request(sglang)
+
+
+def _check_image_device_is_the_same_in_every_request(sglang: SglangConfig) -> None:
+    """SGLang resizes a request's images on the video preprocessing device when the request holds a clip, and on the
+    fast image processor's device otherwise; the trainer rebuilds a whole sample, clips included, in one request.
+    Only the session server sends a sample's media over several requests, so only it can split them."""
+    video_device = (sglang.actor_value("mm_process_config") or {}).get("video_preprocessing_device")
+    fast_image_processor = sglang.actor_value("image_processor_backend") != "pil"
+    device_type = _fast_image_processor_device_type()
+    if video_device is None or not fast_image_processor or str(video_device).split(":")[0] == device_type:
+        return
+    raise ValueError(
+        "--multimodal-token-space-processing: --sglang-mm-process-config's video_preprocessing_device "
+        f"({video_device!r}) is not the fast image processor's device ({device_type!r}), so an image shown before an "
+        "episode's first clip is resized on another device in the engine than in the trainer, which rebuilds the "
+        "whole sample with its clips (one 8-bit level apart). Set --sglang-image-processor-backend pil, which resizes "
+        f"images on the CPU in every request, or video_preprocessing_device {device_type!r}."
+    )
+
+
+def _fast_image_processor_device_type() -> str:
+    # As SGLang's fast_image_processor_device: a CPU engine resizes on the CPU, and its on-policy settings, which would
+    # too, are refused above.
+    return "cpu" if os.environ.get("SGLANG_USE_CPU_ENGINE", "0") == "1" else current_platform.device_type
 
 
 def _validate_rollout_routing_replay_forcing(args) -> None:
