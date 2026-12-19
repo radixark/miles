@@ -10,13 +10,15 @@ import socket
 import subprocess
 import time
 import urllib.parse
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from functools import partial
 from typing import Any
 
 import aiohttp
 import httpx
 import numpy as np
+from aiohttp.helpers import get_env_proxy_for_url
+from yarl import URL
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,14 @@ NO_RETRY_HEADER = "x-should-retry"
 _CONNECT_ATTEMPT_TIMEOUT_SECONDS = 1.0
 _CONNECT_RETRY_INTERVAL_SECONDS = 0.5
 _ROLLOUT_JSON_SERIALIZE = partial(json.dumps, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+# Raise aiohttp's 8,190-byte per-line/per-field parser limits to 100 KiB (httpcore's
+# AsyncHTTP11Connection.MAX_INCOMPLETE_EVENT_SIZE caps the whole header block at 100 KiB, so this
+# is no stricter than httpx) so responses with large headers still parse and expose x-should-retry.
+# Pure parser validation cap; does not pre-allocate per connection.
+_ROLLOUT_MAX_HEADER_BYTES = 102400
+# Match httpx's default 5 s keepalive_expiry and miles/rollout/session/server.py's client TCPConnector
+# keepalive_timeout=5 (aligned with SGLang's default 5 s uvicorn timeout_keep_alive).
+_ROLLOUT_KEEPALIVE_TIMEOUT_SECONDS = 5.0
 
 
 class ResponseDecodeError(ValueError):
@@ -41,17 +51,21 @@ def _rebuild_http_status_error(
     method: str,
     url: str,
     status_code: int,
-    headers: list[tuple[str, str]],
+    headers: list[tuple[bytes, bytes]] | list[tuple[str, str]],
     content: bytes,
 ) -> httpx.HTTPStatusError:
     request = httpx.Request(method, url)
-    safe_headers = [(k, v) for k, v in headers if k.lower() != "content-encoding"]
+    safe_headers = [
+        (k, v)
+        for k, v in headers
+        if (k.lower() != b"content-encoding" if isinstance(k, bytes) else k.lower() != "content-encoding")
+    ]
     response = httpx.Response(status_code, headers=safe_headers, content=content, request=request)
     return cls(message, request=request, response=response)
 
 
 class _PicklableHTTPStatusError(httpx.HTTPStatusError):
-    """HTTPStatusError whose Ray pickle roundtrip preserves status and headers (httpx's lacks __reduce__)."""
+    """HTTPStatusError whose Ray pickle roundtrip preserves status and raw header bytes (httpx's lacks __reduce__)."""
 
     def __reduce__(self):
         return (
@@ -62,7 +76,7 @@ class _PicklableHTTPStatusError(httpx.HTTPStatusError):
                 self.request.method,
                 str(self.request.url),
                 self.response.status_code,
-                list(self.response.headers.multi_items()),
+                list(self.response.headers.raw),
                 self.response.content,
             ),
         )
@@ -243,15 +257,34 @@ class GeneralHttpClientProvider:
         return client
 
 
+@contextmanager
+def _map_aiohttp_transport_errors(method: str, url: str):
+    """Map aiohttp transport exceptions to the httpx TransportError hierarchy expected by rollout callers."""
+    try:
+        yield
+    except aiohttp.ConnectionTimeoutError as exc:
+        raise httpx.ConnectTimeout(str(exc), request=httpx.Request(method, url)) from exc
+    except aiohttp.ClientConnectorError as exc:
+        raise httpx.ConnectError(str(exc), request=httpx.Request(method, url)) from exc
+    except aiohttp.ServerDisconnectedError as exc:
+        raise httpx.RemoteProtocolError(str(exc), request=httpx.Request(method, url)) from exc
+    except aiohttp.ServerTimeoutError as exc:
+        raise httpx.ReadTimeout(str(exc), request=httpx.Request(method, url)) from exc
+    except aiohttp.ClientHttpProxyError as exc:
+        raise httpx.ProxyError(str(exc), request=httpx.Request(method, url)) from exc
+    except aiohttp.ClientError as exc:
+        raise httpx.ReadError(str(exc), request=httpx.Request(method, url)) from exc
+
+
 def _build_httpx_status_error(
     method: str,
     url: str,
     status_code: int,
-    headers,
+    raw_headers: list[tuple[bytes, bytes]] | tuple[tuple[bytes, bytes], ...],
     content: bytes,
 ) -> httpx.HTTPStatusError:
     request = httpx.Request(method, url)
-    safe_headers = [(k, v) for k, v in headers.items() if k.lower() != "content-encoding"]
+    safe_headers = [(k, v) for k, v in raw_headers if k.lower() != b"content-encoding"]
     response = httpx.Response(status_code, headers=safe_headers, content=content, request=request)
     try:
         response.raise_for_status()
@@ -263,11 +296,21 @@ def _build_httpx_status_error(
 class _AiohttpResponse:
     """Lightweight response wrapper exposing the httpx.Response surface used by _post() and get()."""
 
-    __slots__ = ("_method", "_url", "status_code", "headers", "content")
+    __slots__ = ("_method", "_url", "_raw_headers", "status_code", "headers", "content")
 
-    def __init__(self, *, method: str, url: str, status_code: int, headers, content: bytes) -> None:
+    def __init__(
+        self,
+        *,
+        method: str,
+        url: str,
+        status_code: int,
+        headers,
+        raw_headers: tuple[tuple[bytes, bytes], ...] | list[tuple[bytes, bytes]],
+        content: bytes,
+    ) -> None:
         self._method = method
         self._url = url
+        self._raw_headers = raw_headers
         self.status_code = status_code
         self.headers = headers
         self.content = content
@@ -285,7 +328,7 @@ class _AiohttpResponse:
 
     def raise_for_status(self) -> None:
         if not self.is_success:
-            raise _build_httpx_status_error(self._method, self._url, self.status_code, self.headers, self.content)
+            raise _build_httpx_status_error(self._method, self._url, self.status_code, self._raw_headers, self.content)
 
 
 class _AiohttpStreamResponse:
@@ -321,27 +364,19 @@ class _AiohttpStreamResponse:
         return json.loads(self._content)
 
     async def aread(self) -> bytes:
-        try:
+        with _map_aiohttp_transport_errors(self._method, self._url):
             self._content = await self._resp.read()
-        except aiohttp.ServerTimeoutError as exc:
-            raise httpx.ReadTimeout(str(exc)) from exc
-        except aiohttp.ClientError as exc:
-            raise httpx.ReadError(str(exc)) from exc
         return self._content
 
     async def aiter_bytes(self):
-        try:
+        with _map_aiohttp_transport_errors(self._method, self._url):
             async for chunk in self._resp.content.iter_any():
                 yield chunk
-        except aiohttp.ServerTimeoutError as exc:
-            raise httpx.ReadTimeout(str(exc)) from exc
-        except aiohttp.ClientError as exc:
-            raise httpx.ReadError(str(exc)) from exc
 
     def raise_for_status(self) -> None:
         if not self.is_success:
             raise _build_httpx_status_error(
-                self._method, self._url, self.status_code, self.headers, self._content or b""
+                self._method, self._url, self.status_code, self._resp.raw_headers, self._content or b""
             )
 
 
@@ -352,7 +387,7 @@ class _AiohttpRolloutClient:
     transition (worst-case O(N^3) / empirically ~N^2 per wave of N concurrent requests), which
     stalls RolloutExecutor's single-threaded event loop for tens of seconds at thousands of
     concurrent rollout requests. aiohttp's TCPConnector pools connections in O(1) deques while
-    preserving Miles's httpx error, JSON serialization, and streaming contracts.
+    preserving Miles's httpx error, proxy, JSON serialization, and streaming contracts.
     """
 
     def __init__(self, *, max_connections: int) -> None:
@@ -361,6 +396,9 @@ class _AiohttpRolloutClient:
         self._max_connections = max_connections
         self._session: aiohttp.ClientSession | None = None
         self._closed = False
+        # Cache environment proxy resolution per (scheme, netloc), matching httpx's per-client
+        # proxy snapshot and avoiding aiohttp trust_env's per-request thread-pool / ~/.netrc reads.
+        self._proxy_cache: dict[tuple[str, str], tuple[URL | None, aiohttp.BasicAuth | None]] = {}
 
     @property
     def max_connections(self) -> int:
@@ -370,16 +408,38 @@ class _AiohttpRolloutClient:
     def is_closed(self) -> bool:
         return self._closed or (self._session is not None and self._session.closed)
 
+    def _resolve_proxy(self, url: str) -> tuple[URL | None, aiohttp.BasicAuth | None]:
+        split = urllib.parse.urlsplit(url)
+        key = (split.scheme, split.netloc.lower())
+        cached = self._proxy_cache.get(key)
+        if cached is not None:
+            return cached
+        if not split.scheme or not split.netloc:
+            resolved: tuple[URL | None, aiohttp.BasicAuth | None] = (None, None)
+        else:
+            try:
+                resolved = get_env_proxy_for_url(URL(f"{split.scheme}://{split.netloc}"))
+            except LookupError:
+                resolved = (None, None)
+        self._proxy_cache[key] = resolved
+        return resolved
+
     def _ensure_session(self) -> aiohttp.ClientSession:
         if self._closed:
             raise RuntimeError("Cannot send a request, as the client has been closed.")
         if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(limit=self._max_connections, limit_per_host=0)
+            connector = aiohttp.TCPConnector(
+                limit=self._max_connections,
+                limit_per_host=0,
+                keepalive_timeout=_ROLLOUT_KEEPALIVE_TIMEOUT_SECONDS,
+            )
             self._session = aiohttp.ClientSession(
                 connector=connector,
                 timeout=aiohttp.ClientTimeout(total=None),
                 cookie_jar=aiohttp.DummyCookieJar(),
                 json_serialize=_ROLLOUT_JSON_SERIALIZE,
+                max_line_size=_ROLLOUT_MAX_HEADER_BYTES,
+                max_field_size=_ROLLOUT_MAX_HEADER_BYTES,
             )
         return self._session
 
@@ -387,22 +447,29 @@ class _AiohttpRolloutClient:
         self, method: str, url: str, *, json: Any = None, headers: dict[str, str] | None = None
     ) -> _AiohttpResponse:
         session = self._ensure_session()
-        try:
-            async with session.request(method, url, json=json, headers=headers, allow_redirects=False) as resp:
+        proxy, proxy_auth = self._resolve_proxy(url)
+        with _map_aiohttp_transport_errors(method, url):
+            # Pass proxy_auth despite aiohttp 3.14's DeprecationWarning (same as session/server.py):
+            # in aiohttp 3.x, proxy_headers only applies to HTTPS CONNECT tunnels and drops
+            # Proxy-Authorization on plain HTTP proxies.
+            async with session.request(
+                method,
+                url,
+                json=json,
+                headers=headers,
+                allow_redirects=False,
+                proxy=proxy,
+                proxy_auth=proxy_auth,
+            ) as resp:
                 content = await resp.read()
                 return _AiohttpResponse(
                     method=method,
                     url=url,
                     status_code=resp.status,
                     headers=resp.headers,
+                    raw_headers=resp.raw_headers,
                     content=content,
                 )
-        except aiohttp.ClientConnectorError as exc:
-            raise httpx.ConnectError(str(exc)) from exc
-        except aiohttp.ServerTimeoutError as exc:
-            raise httpx.ReadTimeout(str(exc)) from exc
-        except aiohttp.ClientError as exc:
-            raise httpx.ReadError(str(exc)) from exc
 
     async def post(self, url: str, *, json: Any = None, headers: dict[str, str] | None = None) -> _AiohttpResponse:
         return await self._request("POST", url, json=json, headers=headers)
@@ -422,18 +489,25 @@ class _AiohttpRolloutClient:
     @asynccontextmanager
     async def stream(self, method: str, url: str, *, json: Any = None, headers: dict[str, str] | None = None):
         session = self._ensure_session()
-        try:
-            async with session.request(method, url, json=json, headers=headers, allow_redirects=False) as resp:
+        proxy, proxy_auth = self._resolve_proxy(url)
+        with _map_aiohttp_transport_errors(method, url):
+            # Pass proxy_auth despite aiohttp 3.14's DeprecationWarning (same as session/server.py):
+            # in aiohttp 3.x, proxy_headers only applies to HTTPS CONNECT tunnels and drops
+            # Proxy-Authorization on plain HTTP proxies.
+            async with session.request(
+                method,
+                url,
+                json=json,
+                headers=headers,
+                allow_redirects=False,
+                proxy=proxy,
+                proxy_auth=proxy_auth,
+            ) as resp:
                 yield _AiohttpStreamResponse(method=method, url=url, resp=resp)
-        except aiohttp.ClientConnectorError as exc:
-            raise httpx.ConnectError(str(exc)) from exc
-        except aiohttp.ServerTimeoutError as exc:
-            raise httpx.ReadTimeout(str(exc)) from exc
-        except aiohttp.ClientError as exc:
-            raise httpx.ReadError(str(exc)) from exc
 
     async def aclose(self) -> None:
         self._closed = True
+        self._proxy_cache.clear()
         if self._session is not None and not self._session.closed:
             await self._session.close()
 
@@ -716,6 +790,34 @@ def _rollout_client() -> _AiohttpRolloutClient | httpx.AsyncClient:
         client = _create_rollout_http_client(max_connections=_client_concurrency)
         _http_clients[loop] = client
     return client
+
+
+async def close_rollout_clients() -> None:
+    """Close every cached rollout HTTP client on the event loop that owns it.
+
+    Rollout traffic may run on ``AsyncLoopThread`` while ``RolloutExecutor.dispose()`` runs on the
+    actor's own RPC loop, so each entry is closed on its owning loop: awaited directly when it
+    belongs to the current loop, scheduled via ``run_coroutine_threadsafe`` when its loop is still
+    running on another thread, and dropped if the loop is already closed or no longer running.
+    """
+    current_loop = asyncio.get_running_loop()
+    entries = list(_http_clients.items())
+    _http_clients.clear()
+    for loop, client in entries:
+        if loop is current_loop:
+            await client.aclose()
+        elif loop.is_running():
+            coro = client.aclose()
+            try:
+                future = asyncio.run_coroutine_threadsafe(coro, loop)
+            except RuntimeError:
+                coro.close()
+                continue
+            try:
+                await asyncio.wait_for(asyncio.wrap_future(future), timeout=5.0)
+            except (RuntimeError, TimeoutError):
+                logger.warning("Failed to close rollout HTTP client on foreign event loop", exc_info=True)
+        # Loops that are closed or no longer running cannot schedule aclose(); drop the reference.
 
 
 # TODO may generalize the name since it now contains http DELETE/GET etc (with retries and remote-execution)
