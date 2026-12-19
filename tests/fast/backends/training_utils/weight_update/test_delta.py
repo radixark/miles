@@ -186,10 +186,13 @@ class TestDeltaPublicationLifecycle:
         protocol._checkpoint_index = CheckpointIndex(str(checkpoint))
         protocol._snapshot = {name: t.reshape(-1).view(torch.uint8).numpy().copy() for name, t in baseline.items()}
 
+        # Reuse the trainer's CPU storage across syncs, including the no-op update.
+        weight = baseline["weight"].clone()
         with _single_rank():
             for weight_version in [8, 8, 15, 2]:
+                weight[0] = weight_version
                 weights = [
-                    ("weight", torch.tensor([weight_version, 1, 2, 3], dtype=torch.uint8)),
+                    ("weight", weight),
                     ("scale", torch.tensor(float(weight_version), dtype=torch.float32)),
                 ]
                 assert protocol.begin_sync(

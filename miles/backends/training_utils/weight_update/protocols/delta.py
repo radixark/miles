@@ -180,7 +180,9 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                 torch.accelerator.current_stream().synchronize()
                 payload, pinned = buf, True
             else:
-                payload, pinned = flat.cpu().numpy(), False
+                # The worker retains these bytes as the next baseline, even for unchanged weights.
+                # A CPU source may be updated in place as soon as the bucket is sent.
+                payload, pinned = flat.to(device="cpu", copy=True).numpy(), False
             self.total_bytes += nbytes
             self._inflight.append(self._pool.submit(self._diff_and_compress, name, payload, nbytes, pinned))
             if len(self._inflight) >= 2 * NUM_WORKERS:
@@ -311,7 +313,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                 for _ in range(self._pool_size):
                     self._free_q.put(torch.empty(max_bytes, dtype=torch.uint8, pin_memory=True))
             except RuntimeError as e:  # low memlock limit
-                logger.warning("pinned host buffers unavailable (%s); using pageable .cpu()", e)
+                logger.warning("pinned host buffers unavailable (%s); using a pageable CPU copy", e)
                 self._use_pinned = False
                 self._pool_size = 0
 
