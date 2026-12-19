@@ -26,6 +26,26 @@ length it keeps, and SGLang expands the placeholders after it. The collected sam
 media is refused with a 400. Needs an SGLang whose chat endpoint keeps the message media of an `input_ids`
 request at `mm_token_expansion_start_len` 0.
 
+**Clips.** A clip is a `video_url` part, which the Qwen TITO tokenizers render as SGLang's chat route does. The
+session server decodes no clip: a turn carrying one is checked only for keeping the expanded prefix it was sent. What
+proves engine and trainer agree on a clip is the trainer's rebuild, which samples it again under the run's caps and
+refuses a sample whose placeholder count differs (`placeholder tokens in input_ids`). Such an error therefore stops
+the run at the training step, not at the turn, and a clip expanded with the right count but other timestamp tokens is
+not caught. A direct rollout renders a dataset prompt with the chat template itself, which matches only `video`
+parts: write a clip there as `{"type": "video", "video": <path>}`, as an image is `{"type": "image", ...}`.
+
+**Runs that mix images and clips.** SGLang resizes a request's images on `--sglang-mm-process-config`'s
+`video_preprocessing_device` when the request holds a clip, and on the fast image processor's device otherwise. Each
+session-server request carries all of the conversation's media so far, and SGLang expands only the placeholders after
+`mm_token_expansion_start_len`, so an image shown before an episode's first clip is resized in a request with no clip,
+while the trainer rebuilds each sample, clips included, in one request. That image would reach the trainer with pixels
+one 8-bit level off the engine's, so with `--use-session-server` Miles refuses that combination: launch with
+`--sglang-image-processor-backend pil`, which resizes images on the CPU in every request, or with
+`video_preprocessing_device` on the engines' own device. Set `min_pixels` under `max_pixels` for images and for video:
+the processor upscales anything smaller than its minimum (65,536 pixels for Qwen3-VL's and Qwen3.5's images, 131,072
+for their video frames) and rounds each side up, so a cap at that minimum is not a ceiling (a 320×192 image becomes
+352×224, 78,848 pixels, under a 65,536-pixel cap).
+
 </Warning>
 
 ## Configure the wrapper

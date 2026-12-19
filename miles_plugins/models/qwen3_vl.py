@@ -287,7 +287,7 @@ def _segment_positions(model, flat, cu, cu_t, kwargs, orig_get_rope_index):
     a linear 0..L range, media segments call get_rope_index with the matching grid slice.
     """
     image_grid_thw = kwargs.get("image_grid_thw")
-    video_grid_thw = kwargs.get("video_grid_thw")
+    video_grid_thw = _per_frame_grid(kwargs.get("video_grid_thw"))
     merge = model.config.spatial_merge_size
     img_id, vid_id, vstart = model.image_token_id, model.video_token_id, model.vision_start_token_id
 
@@ -370,3 +370,13 @@ def _build_packed_positions(model, parsed, kwargs, orig_get_rope_index):
 
 def _slice(grid, offset, count):
     return None if grid is None or count == 0 else grid[offset : offset + count]
+
+
+def _per_frame_grid(video_grid_thw):
+    """One ``[1, h, w]`` row per frame, the unit the per-segment count finds: each frame of a video has its own
+    vision start, and get_rope_index splits a video's row into such rows itself."""
+    if video_grid_thw is None:
+        return None
+    frames = torch.repeat_interleave(video_grid_thw, video_grid_thw[:, 0], dim=0)
+    frames[:, 0] = 1
+    return frames

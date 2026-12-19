@@ -54,6 +54,23 @@ class Qwen3TITOTokenizer(TITOTokenizer):
         self._im_end_id: int = tokenizer.convert_tokens_to_ids("<|im_end|>")
         self.trailing_token_ids = frozenset({self._newline_id})
 
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        add_generation_prompt: bool,
+        tokenize: bool = False,
+        template_args: dict[str, Any] | None = None,
+    ) -> str | list[int]:
+        """Each ``video_url`` part is rendered as ``{"type": "video"}``, as SGLang's chat route rewrites it before
+        rendering (``process_content_for_template_format``): the Qwen templates match only ``video``."""
+        return super().apply_chat_template(
+            [_video_url_parts_as_video(message) for message in messages],
+            add_generation_prompt=add_generation_prompt,
+            tokenize=tokenize,
+            template_args=template_args,
+        )
+
     def merge_tokens(
         self,
         old_messages: list[dict[str, Any]],
@@ -70,6 +87,17 @@ class Qwen3TITOTokenizer(TITOTokenizer):
         if prefix and prefix[-1] == self._im_end_id:
             prefix.append(self._newline_id)
         return prefix + incremental
+
+
+def _video_url_parts_as_video(message: dict[str, Any]) -> dict[str, Any]:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return message
+    return {**message, "content": [_video_part(part) for part in content]}
+
+
+def _video_part(part: Any) -> Any:
+    return {"type": "video"} if isinstance(part, dict) and part.get("type") == "video_url" else part
 
 
 # Qwen3.5/3.6 and Qwen3-Next-Thinking share the ``<|im_end|>`` boundary

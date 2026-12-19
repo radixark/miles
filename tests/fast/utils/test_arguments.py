@@ -5253,11 +5253,103 @@ class TestMultimodalTokenSpaceProcessingArgs:
             trainer_mm_io_worker_num=0,
             hf_checkpoint="/ckpt",
             train_backend="megatron",
+            use_session_server=False,
         )
         sglang = make_sglang_config(**{**self._SUPPORTED, **engine_overrides})
 
         with pytest.raises(ValueError, match=match):
             _check_multimodal_token_space_processing_args(args, sglang=sglang)
+
+    @staticmethod
+    def _args(**overrides):
+        return SimpleNamespace(
+            **{
+                "multimodal_token_space_processing": True,
+                "inline_media": False,
+                "rollout_external_engine_addrs": None,
+                "trainer_mm_processor_worker_num": 1,
+                "trainer_mm_io_worker_num": 0,
+                "hf_checkpoint": "/ckpt",
+                "train_backend": "megatron",
+                "use_session_server": False,
+                "router": RouterKind.SGLANG,
+                **overrides,
+            }
+        )
+
+    _CPU_CLIPS = {"video": {"max_frames": 12}, "video_preprocessing_device": "cpu"}
+
+    @classmethod
+    def _session_args(cls):
+        return cls._args(use_session_server=True, router=RouterKind.MILES)
+
+    def test_a_fast_image_processor_on_another_device_than_the_clips_is_rejected(self, monkeypatch):
+        """A clip request's images go to the video device, others to the fast processor's: pixels one level apart."""
+        monkeypatch.delenv("SGLANG_USE_CPU_ENGINE", raising=False)
+        sglang = make_sglang_config(**{**self._SUPPORTED, "mm_process_config": self._CPU_CLIPS})
+
+        with pytest.raises(ValueError, match="video_preprocessing_device.*--sglang-image-processor-backend pil"):
+            _check_multimodal_token_space_processing_args(self._session_args(), sglang=sglang)
+
+    def test_a_direct_rollout_with_the_fast_image_processor_and_cpu_clips_passes(self, monkeypatch):
+        """A direct rollout sends a sample's images and clips in one request, as the trainer rebuilds it."""
+        monkeypatch.delenv("SGLANG_USE_CPU_ENGINE", raising=False)
+        sglang = make_sglang_config(**{**self._SUPPORTED, "mm_process_config": self._CPU_CLIPS})
+
+        _check_multimodal_token_space_processing_args(self._args(), sglang=sglang)
+
+    @pytest.mark.parametrize(("video_device", "refused"), [("cpu", False), ("cuda", True)])
+    def test_a_cpu_engine_resizes_images_on_the_cpu(self, monkeypatch, video_device, refused):
+        """SGLANG_USE_CPU_ENGINE=1 makes SGLang's fast image processor run on the CPU, as the session server's clip
+        count needs on a host without a CUDA driver."""
+        monkeypatch.setenv("SGLANG_USE_CPU_ENGINE", "1")
+        clips = {"video_preprocessing_device": video_device}
+        sglang = make_sglang_config(**{**self._SUPPORTED, "mm_process_config": clips})
+
+        if refused:
+            with pytest.raises(ValueError, match=r"video_preprocessing_device \('cuda'\).*device \('cpu'\)"):
+                _check_multimodal_token_space_processing_args(self._session_args(), sglang=sglang)
+        else:
+            _check_multimodal_token_space_processing_args(self._session_args(), sglang=sglang)
+
+    @pytest.mark.parametrize(
+        ("engine_overrides", "match"),
+        [
+            (
+                {"rl_on_policy_target": "fsdp", "mm_process_config": {"video_preprocessing_device": "cuda"}},
+                "--sglang-rl-on-policy-target",
+            ),
+            (
+                {
+                    "true_on_policy_contract": "qwen3_dense_v1",
+                    "mm_process_config": {"video_preprocessing_device": "cpu"},
+                },
+                "--sglang-true-on-policy-contract",
+            ),
+        ],
+    )
+    def test_on_policy_settings_that_move_the_fast_image_processor_to_the_cpu_are_refused_first(
+        self, engine_overrides, match
+    ):
+        sglang = make_sglang_config(**{**self._SUPPORTED, **engine_overrides})
+
+        with pytest.raises(ValueError, match=match):
+            _check_multimodal_token_space_processing_args(self._args(), sglang=sglang)
+
+    @pytest.mark.parametrize(
+        "engine_overrides",
+        [
+            {"image_processor_backend": "pil"},
+            {"mm_process_config": {"video_preprocessing_device": "cuda"}},
+            {"mm_process_config": {"video": {"max_frames": 12}}},
+        ],
+    )
+    def test_an_image_device_no_request_changes_passes(self, monkeypatch, engine_overrides):
+        monkeypatch.delenv("SGLANG_USE_CPU_ENGINE", raising=False)
+        overrides = {"mm_process_config": self._CPU_CLIPS} | engine_overrides
+        sglang = make_sglang_config(**{**self._SUPPORTED, **overrides})
+
+        _check_multimodal_token_space_processing_args(self._session_args(), sglang=sglang)
 
     @pytest.mark.parametrize("train_backend", ["fsdp", "torchtitan"])
     def test_a_trainer_that_never_consumes_the_rebuilt_features_is_rejected(self, train_backend):
@@ -5268,6 +5360,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
             rollout_external_engine_addrs=None,
             hf_checkpoint="/ckpt",
             train_backend=train_backend,
+            use_session_server=False,
         )
 
         with pytest.raises(ValueError, match="Megatron backend only"):
@@ -5282,6 +5375,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
             trainer_mm_io_worker_num=0,
             hf_checkpoint="/ckpt",
             train_backend="megatron",
+            use_session_server=False,
         )
 
         _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
@@ -5300,6 +5394,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
             trainer_mm_io_worker_num=0,
             hf_checkpoint="/ckpt",
             train_backend="megatron",
+            use_session_server=False,
         )
 
         with pytest.raises(ValueError, match=match):
@@ -5315,6 +5410,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
             trainer_mm_io_worker_num=0,
             hf_checkpoint="/ckpt",
             train_backend="megatron",
+            use_session_server=False,
         )
 
         _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
@@ -5330,6 +5426,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
             trainer_mm_io_worker_num=0,
             hf_checkpoint="/ckpt",
             train_backend="megatron",
+            use_session_server=False,
         )
         actor_group = ServerGroupConfig(
             worker_type=WorkerType.REGULAR,
@@ -5374,6 +5471,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
             trainer_mm_io_worker_num=0,
             hf_checkpoint="/ckpt",
             train_backend="megatron",
+            use_session_server=False,
         )
         groups = [
             ServerGroupConfig(
