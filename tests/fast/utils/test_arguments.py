@@ -78,6 +78,7 @@ from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.object_store_config import compute_mooncake_init_kwargs_vanilla
 from miles.utils.run_uuid import RUN_UUID_LENGTH, validate_run_uuid
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH
+from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
 register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
 
@@ -4911,34 +4912,52 @@ def test_native_backends_own_the_mtp_detach_heads_argument(
     assert "mtp_detach_heads" not in args.model_fields
 
 
-@pytest.mark.parametrize(
-    "model_type,flag",
-    [
-        ("deepseek_v4", "use_rollout_indexer_replay"),
-        ("deepseek_v41", "use_indexer_replay"),
-        ("deepseek_v41", "use_rollout_indexer_replay"),
-    ],
-)
-@pytest.mark.parametrize("use_dynamic_batch_size,micro_batch_size", [(True, 1), (False, 2)])
-def test_hf_validate_args_rejects_indexer_replay_on_packed_thd_for_deepseek_v4(
-    model_type, flag, use_dynamic_batch_size, micro_batch_size
-) -> None:
-    hf_config = SimpleNamespace(model_type=model_type)
-    args = SimpleNamespace(
-        model_name=model_type,
+_V4_MILES_ARGS = ["--spec", DSV4_SPEC_MODULE, "get_dsv4_spec", "--dsv4-impl", "miles"]
+
+
+@pytest.mark.parametrize("packing", [["--micro-batch-size", "2"], DYNAMIC_BATCH_ARGS])
+def test_v4_rollout_indexer_replay_rejects_packed_thd(packing):
+    argv = [*_V4_MILES_ARGS, "--qkv-format", "thd"]
+    parse_megatron_test_config(*argv, *packing, "--use-indexer-replay")
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, *packing, "--use-rollout-indexer-replay")
+
+
+def test_v4_rollout_indexer_replay_uses_final_batch_size(tmp_path):
+    config = tmp_path / "override.yaml"
+    argv = [*_V4_MILES_ARGS, "--use-rollout-indexer-replay", "--custom-config-path", str(config)]
+    config.write_text("micro_batch_size: 2\n")
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, "--qkv-format", "thd")
+    parse_megatron_test_config(*argv, "--qkv-format", "bshd")
+    config.write_text("micro_batch_size: 1\n")
+    parse_megatron_test_config(*argv, "--qkv-format", "thd", "--micro-batch-size", "2")
+
+
+def _dsv41_thd_args(**overrides) -> SimpleNamespace:
+    args = dict(
+        model_name="deepseekv41",
         context_parallel_size=1,
         allgather_cp=True,
         qkv_format="thd",
-        use_dynamic_batch_size=use_dynamic_batch_size,
-        micro_batch_size=micro_batch_size,
+        use_dynamic_batch_size=False,
+        micro_batch_size=1,
         use_indexer_replay=False,
         use_rollout_indexer_replay=False,
     )
+    return SimpleNamespace(**(args | overrides))
+
+
+@pytest.mark.parametrize("flag", ["use_indexer_replay", "use_rollout_indexer_replay"])
+@pytest.mark.parametrize("use_dynamic_batch_size,micro_batch_size", [(True, 1), (False, 2)])
+def test_hf_validate_args_rejects_indexer_replay_on_packed_thd_for_deepseek_v41(
+    flag, use_dynamic_batch_size, micro_batch_size
+) -> None:
+    # One replay entry covers a micro-batch's rows, while the DeepSeek-V4.1 attention selects each packed sample on
+    # its own.
+    hf_config = SimpleNamespace(model_type="deepseek_v41")
+    args = _dsv41_thd_args(use_dynamic_batch_size=use_dynamic_batch_size, micro_batch_size=micro_batch_size)
     hf_validate_args(args, hf_config)
-    if model_type == "deepseek_v4":
-        args.use_indexer_replay = True
-        hf_validate_args(args, hf_config)
-        args.use_indexer_replay = False
     setattr(args, flag, True)
     with pytest.raises(AssertionError, match="indexer replay cannot run on packed samples"):
         hf_validate_args(args, hf_config)

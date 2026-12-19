@@ -81,6 +81,7 @@ from miles.utils.workers.argv_utils import with_relax_parser_required_args, with
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH, DNS_LABEL_PATTERN
 from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend, resolve_worker_comm_backend
 from miles.utils.workers.worker_provider.static import parse_host_and_port
+from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
 logger = logging.getLogger(__name__)
 
@@ -2347,6 +2348,12 @@ def miles_validate_args(args):
         assert args.context_parallel_size == 1 or (
             args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp
         ), "rollout indexer replay under context parallelism needs Megatron zigzag CP (no --allgather-cp) on THD"
+        if args.train_backend == "megatron" and args.spec and args.spec[0] == DSV4_SPEC_MODULE:
+            # THD rebases rollout picks by token count, but V4 picks index compressed keys.
+            assert args.qkv_format != "thd" or (not args.use_dynamic_batch_size and args.micro_batch_size == 1), (
+                "DeepSeek-V4 rollout indexer replay needs --micro-batch-size 1 without --use-dynamic-batch-size "
+                "under --qkv-format thd, or use --qkv-format bshd."
+            )
 
     if args.max_seq_len is not None:
         if args.rollout_max_prompt_len is None:
@@ -2739,15 +2746,12 @@ def hf_validate_args(args, hf_config):
     model_name = (args.model_name or "").lower().replace("-", "").replace("_", "")
     if (hf_config.model_type == "deepseek_v4" or "deepseekv4" in model_name) and args.context_parallel_size > 1:
         assert args.allgather_cp, "zigzag CP is not supported for DeepSeek V4."
-    is_v41 = "deepseek_v41" in hf_config.model_type or "deepseekv41" in model_name
-    if (hf_config.model_type == "deepseek_v4" or is_v41) and args.qkv_format == "thd":
-        # THD rebases rollout picks by token count, but V4 picks index compressed keys.
-        # V4.1 also selects each sample separately while replay stores one entry per micro-batch.
+    if ("deepseek_v41" in hf_config.model_type or "deepseekv41" in model_name) and args.qkv_format == "thd":
+        # One indexer replay entry covers a micro-batch's rows, while the attention selects each sample packed into
+        # a THD micro-batch on its own.
         packs = args.use_dynamic_batch_size or args.micro_batch_size > 1
-        replay = args.use_rollout_indexer_replay or (is_v41 and args.use_indexer_replay)
-        assert not (packs and replay), (
-            f"{'DeepSeek-V4.1' if is_v41 else 'DeepSeek-V4'} indexer replay cannot run on packed samples "
-            "under --qkv-format thd: use "
+        assert not (packs and (args.use_indexer_replay or args.use_rollout_indexer_replay)), (
+            "DeepSeek-V4.1 indexer replay cannot run on packed samples under --qkv-format thd: use "
             "--micro-batch-size 1 without --use-dynamic-batch-size, or --qkv-format bshd."
         )
 
