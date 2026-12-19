@@ -11,7 +11,6 @@ from megatron.core.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.tensor_parallel.random import is_checkpointing
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -19,6 +18,7 @@ from torch import Tensor
 
 from miles.kernels.hyper_connection.hc import hc_combine, hc_mix_inject
 from miles_plugins.models.qwen3_8_next.ops.ple import Qwen38NextPLE, current_ple_batch
+from miles_plugins.models.qwen3_8_next.ops.sp_full_seq import apply_full_sequence
 
 
 class Qwen38NextHyperConnection(MegatronModule):
@@ -224,15 +224,14 @@ class Qwen38NextPLEHyperConnection(Qwen38NextHyperConnection):
         ):  # config-access-exempt: model configs may omit sequence_parallel
             sp_size = get_tensor_model_parallel_world_size()
         if sp_size > 1:
-            sp_rank = get_tensor_model_parallel_rank()
-            local_seq = hidden_states.shape[0]
-            full = gather_from_sequence_parallel_region(
+            # the PLE conv mixes tokens across the SP shard boundary: the backward must reduce-scatter the
+            # full-sequence grad (ops/sp_full_seq.py has why, and why not the scatter-on-output shape)
+            hidden_states = apply_full_sequence(
                 hidden_states,
-                tensor_parallel_output_grad=False,
+                lambda full: self._apply_ple(full, ngram_ids, cu_seqlens),
+                rank=get_tensor_model_parallel_rank(),
                 group=get_tensor_model_parallel_group(),
             )
-            updated = self._apply_ple(full, ngram_ids, cu_seqlens)
-            hidden_states = updated[sp_rank * local_seq : (sp_rank + 1) * local_seq]
         else:
             hidden_states = self._apply_ple(hidden_states, ngram_ids, cu_seqlens)
         return super().forward(
