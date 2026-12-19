@@ -298,6 +298,19 @@ class TrainRayActor(NodeProbeMixin):
 
         self._heartbeat.bump()
 
+    def _check_reference_survives_resume(self, start_rollout_id: int) -> None:
+        """Refuse a resume past a --ref-update-interval refresh: that reference lives only in memory, and startup
+        rebuilds it from --ref-load, so the KL anchor would silently differ from an uninterrupted run."""
+        if not self.with_ref:
+            return
+        interval = self.args.ref_update_interval
+        if interval is not None and start_rollout_id >= interval:
+            raise ValueError(
+                f"Cannot resume at rollout {start_rollout_id} with --ref-update-interval {interval}: the reference "
+                "was refreshed from the actor before this rollout, no checkpoint holds it, and it would be rebuilt "
+                "from --ref-load"
+            )
+
     def is_initialized(self) -> bool:
         return self._init_once.is_initialized()
 
