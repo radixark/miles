@@ -131,6 +131,14 @@ class DataBuffer(ABC):
         """
         return True
 
+    def on_group_submit(self, task_id: int, weight_version: int | None) -> None:
+        """Notify the buffer that an in-flight group started generating at ``weight_version``."""
+        return None
+
+    async def on_group_complete(self, task_id: int) -> None:
+        """Notify the buffer that an in-flight group finished (called after ``put``)."""
+        return None
+
     def drop_saved_state(self, state: Any, *, reason: str) -> None:
         """Instead of ``load_state_dict``: record the saved groups as dropped, e.g. after a data source reset."""
         raise NotImplementedError(f"{type(self).__name__} must implement drop_saved_state() for a data reset")
@@ -179,14 +187,24 @@ class DefaultDataBuffer(DataBuffer):
 
         self._unused_handler_fn = input.unused_handler_fn
         self._dynamic_filter = load_function(args.dynamic_sampling_filter_path)
+        self._staleness_strategy = args.max_weight_staleness_strategy
+        assert self._staleness_strategy in (
+            "drop",
+            "wait",
+        ), f"Unsupported max_weight_staleness_strategy: {self._staleness_strategy!r}"
         self._cond = asyncio.Condition()
         self._rng = random.Random(args.rollout_seed)
         self._current_version: int | None = None
         self._get_pending = False
+        self._inflight_versions: dict[int, int] = {}
+        self._waiting_for_inflight_drain = False
 
         self._metric_gatherer = MetricGatherer()
         self._metric_aborted_groups = 0
         self._metric_stale_groups = 0
+        self._metric_stale_groups_kept = 0
+        self._metric_backpressure_wait_s = 0.0
+        self._metric_backpressure_events = 0
         self._metric_consumed_staleness: list[int] = []
         self._metric_selected_newest_lag: list[int] = []
         self._metric_selected_version_span: list[int] = []
@@ -195,12 +213,31 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_samples = 0
         self._metric_selected_versioned_samples = 0
 
+    def on_group_submit(self, task_id: int, weight_version: int | None) -> None:
+        if weight_version is not None:
+            self._inflight_versions[task_id] = weight_version
+
+    async def on_group_complete(self, task_id: int) -> None:
+        if self._inflight_versions.pop(task_id, None) is not None:
+            async with self._cond:
+                self._cond.notify_all()
+
+    def _oldest_inflight_version(self) -> int | None:
+        return min(self._inflight_versions.values()) if self._inflight_versions else None
+
+    def _has_stale_inflight(self, current_version: int | None) -> bool:
+        limit = self._args.max_weight_staleness
+        if self._staleness_strategy != "wait" or limit is None or current_version is None:
+            return False
+        oldest = self._oldest_inflight_version()
+        return oldest is not None and (current_version - oldest) >= limit
+
     async def put(self, input: DataBufferInput) -> None:
         if not self._preput_filter(input):
             return
 
         async with self._cond:
-            while len(self._buffer) >= self._capacity:
+            while len(self._buffer) >= self._capacity and not self._waiting_for_inflight_drain:
                 await self._cond.wait()
             self._buffer.append(input)
             self._cond.notify_all()
@@ -247,36 +284,93 @@ class DefaultDataBuffer(DataBuffer):
             self._current_version = current_version
         async with self._cond:
             deadline = time.monotonic() + NO_PROGRESS_WARN_SECS
-            while True:
-                # filters at retrieving sample: staleness filter
-                self._drop_stale(current_version)
-                if len(self._buffer) >= num_groups:
-                    break
-                if (remaining := deadline - time.monotonic()) <= 0:
-                    logger.warning(f"No completed rollout groups for {NO_PROGRESS_WARN_SECS}s")
-                    deadline = time.monotonic() + NO_PROGRESS_WARN_SECS
-                    remaining = NO_PROGRESS_WARN_SECS
-                try:
-                    await asyncio.wait_for(self._cond.wait(), timeout=remaining)
-                except asyncio.TimeoutError:
-                    pass
+            bp_wait_start: float | None = None
+            try:
+                while True:
+                    # filters at retrieving sample: staleness filter (no-op under strategy="wait")
+                    self._drop_stale(current_version)
+                    waiting_for_stale = self._has_stale_inflight(current_version)
+                    if waiting_for_stale:
+                        if not self._waiting_for_inflight_drain:
+                            self._waiting_for_inflight_drain = True
+                            self._metric_backpressure_events += 1
+                            bp_wait_start = time.monotonic()
+                            # Wake any put() parked on buffer capacity so in-flight groups can finish without deadlock.
+                            self._cond.notify_all()
+                    else:
+                        if self._waiting_for_inflight_drain:
+                            self._waiting_for_inflight_drain = False
+                            if bp_wait_start is not None:
+                                self._metric_backpressure_wait_s += time.monotonic() - bp_wait_start
+                                bp_wait_start = None
+                        if len(self._buffer) >= num_groups:
+                            break
+                    if (remaining := deadline - time.monotonic()) <= 0:
+                        logger.warning(f"No completed rollout groups for {NO_PROGRESS_WARN_SECS}s")
+                        deadline = time.monotonic() + NO_PROGRESS_WARN_SECS
+                        remaining = NO_PROGRESS_WARN_SECS
+                    try:
+                        await asyncio.wait_for(self._cond.wait(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        pass
+            finally:
+                if self._waiting_for_inflight_drain:
+                    self._waiting_for_inflight_drain = False
+                    if bp_wait_start is not None:
+                        self._metric_backpressure_wait_s += time.monotonic() - bp_wait_start
+                    self._cond.notify_all()
 
-            if self._args.async_data_buffer_selection == "random":
-                taken = set(self._rng.sample(range(len(self._buffer)), num_groups))
-                entries = [entry for i, entry in enumerate(self._buffer) if i in taken]
-                self._buffer = [entry for i, entry in enumerate(self._buffer) if i not in taken]
-            else:
-                entries = self._buffer[:num_groups]
-                del self._buffer[:num_groups]
+            entries = self._select_entries(num_groups=num_groups, current_version=current_version)
             self._cond.notify_all()  # wake producers blocked on a full buffer
+            limit = self._args.max_weight_staleness
             for entry in entries:
                 version_stats = group_weight_version_stats(entry.group)
                 if (staleness := version_stats.oldest_lag(current_version)) is not None:
                     self._metric_consumed_staleness.append(staleness)
+                    if self._staleness_strategy == "wait" and limit is not None and staleness > limit:
+                        self._metric_stale_groups_kept += 1
                 self._record_selected_version_stats(version_stats, current_version)
             return entries
 
+    def _select_entries(self, *, num_groups: int, current_version: int | None) -> list[DataBufferInput]:
+        if (
+            self._staleness_strategy == "wait"
+            and (limit := self._args.max_weight_staleness) is not None
+            and current_version is not None
+        ):
+            # Prioritize completed groups at or beyond the staleness limit (oldest version first, preserving
+            # completion order on ties) so long-tail trajectories are consumed before weights advance further.
+            due = [
+                (i, staleness)
+                for i, entry in enumerate(self._buffer)
+                if (staleness := group_staleness(entry.group, current_version)) is not None and staleness >= limit
+            ]
+            if due:
+                due.sort(key=lambda item: -item[1])
+                chosen = {i for i, _ in due[:num_groups]}
+                remaining_needed = num_groups - len(chosen)
+                if remaining_needed > 0:
+                    rest = [i for i in range(len(self._buffer)) if i not in chosen]
+                    if self._args.async_data_buffer_selection == "random":
+                        chosen.update(self._rng.sample(rest, remaining_needed))
+                    else:
+                        chosen.update(rest[:remaining_needed])
+                entries = [entry for i, entry in enumerate(self._buffer) if i in chosen]
+                self._buffer = [entry for i, entry in enumerate(self._buffer) if i not in chosen]
+                return entries
+
+        if self._args.async_data_buffer_selection == "random":
+            taken = set(self._rng.sample(range(len(self._buffer)), num_groups))
+            entries = [entry for i, entry in enumerate(self._buffer) if i in taken]
+            self._buffer = [entry for i, entry in enumerate(self._buffer) if i not in taken]
+            return entries
+        entries = self._buffer[:num_groups]
+        del self._buffer[:num_groups]
+        return entries
+
     def _drop_stale(self, current_version: int | None) -> None:
+        if self._staleness_strategy == "wait":
+            return
         limit = self._args.max_weight_staleness
         kept: list[DataBufferInput] = []
         for entry in self._buffer:
@@ -326,6 +420,19 @@ class DefaultDataBuffer(DataBuffer):
                 self._buffer.append(entry)
 
     def admits(self, *, in_flight: int) -> bool:
+        if self._staleness_strategy == "wait" and (limit := self._args.max_weight_staleness) is not None:
+            oldest = self._oldest_inflight_version()
+            if oldest is not None and self._current_version is not None:
+                oldest_lag = self._current_version - oldest
+                if oldest_lag > limit or (
+                    oldest_lag >= limit and len(self._buffer) + in_flight >= self._args.rollout_batch_size
+                ):
+                    return False
+            # Keep total buffered + in-flight groups within the staleness window so draining stragglers
+            # cannot accumulate an unbounded buffer backlog behind newer admissions.
+            window = limit + int(self._get_pending)
+            if len(self._buffer) + in_flight >= window * self._args.rollout_batch_size:
+                return False
         if not self._args.async_submit_within_staleness:
             return True
         # With fifo selection get() hands out groups in completion order, one weight version per call, so a group
@@ -347,6 +454,15 @@ class DefaultDataBuffer(DataBuffer):
             f"{prefix}stale_groups_filtered": self._metric_stale_groups,
             **self._metric_gatherer.collect(),
         }
+        if (
+            self._staleness_strategy == "wait"
+            or self._metric_stale_groups_kept
+            or self._metric_backpressure_events
+            or self._metric_backpressure_wait_s > 0.0
+        ):
+            metrics[f"{prefix}stale_groups_kept"] = self._metric_stale_groups_kept
+            metrics[f"{prefix}backpressure_wait_s"] = self._metric_backpressure_wait_s
+            metrics[f"{prefix}backpressure_events"] = self._metric_backpressure_events
         if consumed := self._metric_consumed_staleness:
             metrics[f"{prefix}avg_staleness"] = sum(consumed) / len(consumed)
             metrics[f"{prefix}max_staleness"] = max(consumed)
@@ -380,6 +496,8 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_samples = 0
         self._metric_selected_versioned_samples = 0
         self._metric_aborted_groups = self._metric_stale_groups = 0
+        self._metric_stale_groups_kept = self._metric_backpressure_events = 0
+        self._metric_backpressure_wait_s = 0.0
         return metrics
 
 
@@ -414,6 +532,14 @@ class DefaultMultiDataBuffer(DataBuffer):
 
     def get_metrics(self, trainer_model_id: str | None = None) -> dict[str, float]:
         return self._inner_of(trainer_model_id).get_metrics(trainer_model_id=trainer_model_id)
+
+    def on_group_submit(self, task_id: int, weight_version: int | None) -> None:
+        for inner in self._inners.values():
+            inner.on_group_submit(task_id, weight_version)
+
+    async def on_group_complete(self, task_id: int) -> None:
+        for inner in self._inners.values():
+            await inner.on_group_complete(task_id)
 
     def state_dict(self) -> Any:
         logger.warning(MULTI_POLICY_CHECKPOINT_UNSUPPORTED)

@@ -89,6 +89,8 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         self._worker_error_cancel_targets: set[asyncio.Task] = set()
         self._eval_prompt_dataset_cache: dict = {}
         self._curr_kv_cache_namespace: str | None = None
+        self._curr_weight_version: int | None = None
+        self._next_task_id = 0
         self._producer_resumed = asyncio.Event()
         self._producer_resumed.set()
         self._admission_changed = asyncio.Event()
@@ -107,6 +109,8 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         if input.evaluation:
             return await self._call_eval(input)
         self._curr_kv_cache_namespace = compute_kv_cache_namespace(self.args, input)
+        if input.weight_version is not None:
+            self._curr_weight_version = input.weight_version
         if self._worker is None:
             assert (
                 input.weight_version is not None or self.args.debug_rollout_only or self.args.debug_skip_weight_update
@@ -159,8 +163,11 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         stamp_kv_cache_namespace(samples, namespace=self._curr_kv_cache_namespace)
         self._scheduler.on_submit(samples)
         [prompt_group] = samples
+        task_id = self._next_task_id
+        self._next_task_id += 1
+        self._output.on_group_submit(task_id, self._curr_weight_version)
         task = asyncio.create_task(self._generate_group(prompt_group))
-        self._running_tasks.append(_RunningTask(prompt_group=prompt_group, task=task))
+        self._running_tasks.append(_RunningTask(prompt_group=prompt_group, task=task, task_id=task_id))
         return task
 
     async def _generate_group(self, prompt_group: list[Sample]) -> DataBufferInput:
@@ -187,10 +194,14 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             else:
                 done, active = await self._wait_for_admission(active)
             for task in done:
-                prompt_group = next(x.prompt_group for x in self._running_tasks if x.task is task)
-                entry = self._collect_group_result(task, prompt_group)
-                await self._output.put(entry)
-                self._running_tasks = [x for x in self._running_tasks if x.task is not task]
+                running = next(x for x in self._running_tasks if x.task is task)
+                try:
+                    entry = self._collect_group_result(task, running.prompt_group)
+                    await self._output.put(entry)
+                finally:
+                    self._running_tasks = [x for x in self._running_tasks if x.task is not task]
+                    await self._output.on_group_complete(running.task_id)
+                    self._admission_changed.set()
 
     async def _wait_for_admission(self, pendings: set[asyncio.Task]) -> tuple[set[asyncio.Task], set[asyncio.Task]]:
         """Wait for a drain to start, an unused group to leave, or a group to finish (its put may reject it)."""
@@ -235,6 +246,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             trainer_model_id=input.trainer_model_id,
         )
         self._worker_error_cancel_targets.discard(asyncio.current_task())
+        self._admission_changed.set()
 
         data: list[Group] = []
         do_print = True
@@ -315,6 +327,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
 class _RunningTask:
     prompt_group: list[Sample]
     task: asyncio.Task
+    task_id: int = 0
 
 
 @dataclass(frozen=True)
