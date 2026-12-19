@@ -7,6 +7,7 @@ Nothing else restarts a reward cell: the worker manager's liveness scan only tea
 import asyncio
 import itertools
 import logging
+import numbers
 
 from miles.ray.specs.reward import reward_cell_id, reward_pool_id, reward_worker_name
 from miles.utils.args.configs.reward_pool import RewardPoolConfig
@@ -95,8 +96,13 @@ class RewardPoolClient:
 
     async def _score_chunk(self, outputs: list, prompts: list[str]) -> list[float | None]:
         scores = await self._call(self._take_next_worker(), "score_batch", outputs, prompts)
+        # Checked before float(), which would turn the string "12" or a dict's keys into scores.
+        if not isinstance(scores, list | tuple):
+            raise ValueError(f"reward pool {self.name} returned a {type(scores).__name__}, not a list of scores")
         if len(scores) != len(outputs):
             raise ValueError(f"reward pool {self.name} returned {len(scores)} scores for {len(outputs)} outputs")
+        if bad := [s for s in scores if s is not None and (isinstance(s, bool) or not isinstance(s, numbers.Real))]:
+            raise ValueError(f"reward pool {self.name} returned scores that aren't numbers or None: {bad!r:.500}")
         return [None if score is None else float(score) for score in scores]
 
     def _take_next_worker(self) -> int:
