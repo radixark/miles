@@ -475,7 +475,7 @@ def parse_args_and_get_parser(
         "sglang_model_routers": None,
         "reward_pools": reward_pools,
         "reward_scaling": reward_scaling,
-        "scorers": compute_scorers(args, pools=reward_pools),
+        "scorers": compute_scorers(args, sglang=sglang, pools=reward_pools),
         "init_expected_num_cells": _compute_init_expected_num_cells(
             args, sglang=sglang, sglang_scaling=sglang_scaling
         ),

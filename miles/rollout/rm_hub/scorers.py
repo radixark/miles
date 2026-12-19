@@ -1,9 +1,10 @@
-"""A run's reward scorers, named in ``--scorer-config``: small models such as HPSv3 on scorer workers (reward pools).
-A reward function gets each scorer as the keyword argument its config names, and calls
-``await scorer.score(media, texts)``.
+"""A run's reward scorers, named in ``--scorer-config``: small models such as HPSv3 on scorer workers (reward
+pools), and frozen VLM judges this run serves through SGLang. A reward function gets each scorer as the keyword argument
+its config names, and calls ``await scorer.score(media, texts)``.
 
-Every scorer has the same failure rule for an item: one its attempt failed on, or one the scorer cannot score (an image
-HPSv3 cannot decode), gets 0.0 or None as the scorer's ``zero_on_failure`` says. None drops the sample's group. A
+Every scorer has the same failure rule for an item: one every attempt failed on, or one the scorer cannot score (an
+image HPSv3 cannot decode, media a judge refuses), gets 0.0 or None as the scorer's ``zero_on_failure`` says. None
+drops the sample's group. A judge's attempt that times out, gets a server error or a malformed answer is retried; a
 worker scorer makes one attempt, since its pool already restarts a dead worker and a batch that timed out keeps running.
 """
 
@@ -12,9 +13,12 @@ import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
-from miles.utils.args.configs.scorer import RewardScorerConfig
-from miles.utils.retry_utils import NonRetryableError
+from miles.rollout.rm_hub.vlm_judge import JudgeAttemptFailed, JudgeRefused, JudgeRubric, vlm_judge_client
+from miles.utils.args.configs.scorer import RewardBackend, RewardScorerConfig
+from miles.utils.function_registry import load_function
+from miles.utils.retry_utils import NonRetryableError, retry
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +30,14 @@ class ImageMedia:
     data: bytes
 
 
-Media = ImageMedia
+@dataclass(frozen=True)
+class ClipMedia:
+    """A video clip at a path every judge engine's node mounts."""
+
+    path: str | Path
+
+
+Media = ImageMedia | ClipMedia
 
 
 class _AttemptFailed(Exception):
@@ -34,14 +45,16 @@ class _AttemptFailed(Exception):
 
 
 class Scorer:
-    """One configured scorer. ``score`` checks the call, splits it into attempts and applies the failure rule; a
-    subclass makes one ``_attempt`` with the client ``_connect`` builds on first use.
+    """One configured scorer. ``score`` checks the call, splits it into attempts, retries and applies the failure rule;
+    a subclass makes one ``_attempt`` with the client ``_connect`` builds on first use.
 
-    A subclass sets the ``media`` it takes, and whether one attempt ``batches`` the whole list or scores one item.
+    A subclass sets the ``media`` it takes, whether one attempt ``batches`` the whole list or scores one item, and
+    whether a failed attempt ``retries``.
     """
 
     media: tuple[type, ...]
     batches: bool
+    retries: bool
 
     def __init__(self, config: RewardScorerConfig) -> None:
         self.config = config
@@ -85,13 +98,24 @@ class Scorer:
                 raise NonRetryableError(
                     f"image {index} for scorer {self.name!r} is not encoded bytes: {item.data!r:.100}"
                 )
+            if isinstance(item, ClipMedia) and not (
+                isinstance(item.path, str | Path) and Path(item.path).is_absolute()
+            ):
+                raise NonRetryableError(
+                    f"clip {index} for scorer {self.name!r} is not an absolute path: {item.path!r}"
+                )
 
     async def _score_group(self, media: list[Media], texts: list[str]) -> list[float | None]:
         failed = 0.0 if self.config.zero_on_failure else None
+        max_attempts = self.config.max_retries + 1 if self.retries else 1
         try:
-            rewards = await self._checked_attempt(media, texts)
+            rewards = await retry(
+                lambda _attempt: self._checked_attempt(media, texts),
+                initial_delay=self.config.retry_initial_delay_secs,
+                max_attempts=max_attempts,
+            )
         except _AttemptFailed as e:
-            logger.warning(f"scorer {self.name!r}: 1 attempt failed, last: {e}")
+            logger.warning(f"scorer {self.name!r}: {max_attempts} attempt{'s' * (max_attempts > 1)} failed, last: {e}")
             return [failed] * len(media)
         if unscored := rewards.count(None):
             logger.warning(f"scorer {self.name!r} could not score {unscored} of {len(media)} items")
@@ -115,6 +139,7 @@ class WorkerScorer(Scorer):
 
     media = (ImageMedia,)
     batches = True
+    retries = False
 
     def __init__(self, config: RewardScorerConfig, *, pool) -> None:
         super().__init__(config)
@@ -134,6 +159,61 @@ class WorkerScorer(Scorer):
             raise _AttemptFailed(repr(e)) from e
 
 
+class SGLangScorer(Scorer):
+    """A frozen VLM judge the run serves through SGLang: one attempt is one chat request for one item, with the rubric
+    for its medium."""
+
+    batches = False
+    retries = True
+
+    def __init__(self, config: RewardScorerConfig, *, args) -> None:
+        super().__init__(config)
+        kinds = {"image": ImageMedia, "clip": ClipMedia}
+        self._rubrics: Mapping[type, JudgeRubric] = {
+            kinds[medium]: load_function(path) for medium, path in config.rubric_paths.items()
+        }
+        self.media = tuple(self._rubrics)
+        self._args = args
+
+    def _connect(self):
+        return vlm_judge_client(
+            self._args,
+            self.config.target,
+            timeout_secs=self.config.timeout_secs,
+            max_concurrency=self.config.max_concurrency,
+        )
+
+    async def _attempt(self, client, media: list[Media], texts: list[str]) -> list[float | None]:
+        (item,), (text,) = media, texts
+        model = self.config.target
+        try:
+            # By medium, as _check_call validates it, so a subclass of ImageMedia or ClipMedia gets its rubric.
+            if isinstance(item, ImageMedia):
+                rubric = self._rubrics[ImageMedia]
+                verdict = await client.score_image(image=item.data, text=text, rubric=rubric)
+            else:
+                rubric = self._rubrics[ClipMedia]
+                verdict = await client.score_clip(video_path=item.path, text=text, rubric=rubric)
+        except JudgeAttemptFailed as e:
+            raise _AttemptFailed(str(e)) from e
+        except JudgeRefused as e:
+            logger.warning(f"judge {model!r} refused an item: {e}")
+            return [None]
+        except NonRetryableError:
+            raise
+        except Exception as e:
+            # The client types every failure of the judge itself, so this is bad input or a bug: a retry can't fix it.
+            raise NonRetryableError(f"could not call judge {model!r}: {e!r}") from e
+        return [verdict.reward]
+
+
 def build_scorers(args, *, pools: Mapping[str, object]) -> dict[str, Scorer]:
-    """Each scorer in ``--scorer-config``, by name, on the run's reward pools."""
-    return {config.name: WorkerScorer(config, pool=pools[config.target]) for config in args.scorers}
+    """Each scorer in ``--scorer-config``, by name, on the run's reward pools and routers."""
+    return {
+        config.name: (
+            WorkerScorer(config, pool=pools[config.target])
+            if config.backend == RewardBackend.WORKER
+            else SGLangScorer(config, args=args)
+        )
+        for config in args.scorers
+    }
