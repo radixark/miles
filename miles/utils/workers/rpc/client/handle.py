@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from typing import Any
 
 import httpx
 
 from miles.utils.retry_utils import retry_until_deadline
-from miles.utils.workers.rpc.client.call import RpcCall
+from miles.utils.workers.rpc.client.call import EncodedRpcQuery, RpcCall, encode_rpc_query
 from miles.utils.workers.rpc.client.misc import (
     RETRY_INITIAL_DELAY_SECONDS,
     RETRYABLE_ERRORS,
@@ -105,7 +105,11 @@ class RpcWorkerHandle(BaseWorkerHandle):
             if allow_server_uuid_change:
                 self._boot_uuid_pin.unpin()
             await self._transport.request(
-                "GET", HEALTH_PATH, seconds=min(_HEALTH_TIMEOUT_SECONDS, remaining), response_model=HealthResponse
+                "GET",
+                HEALTH_PATH,
+                seconds=min(_HEALTH_TIMEOUT_SECONDS, remaining),
+                response_model=HealthResponse,
+                cache_url=True,
             )
 
         try:
@@ -138,6 +142,7 @@ class RpcWorkerHandle(BaseWorkerHandle):
                 IN_FLIGHT_PATH,
                 seconds=min(_HEALTH_TIMEOUT_SECONDS, remaining),
                 response_model=InFlightResponse,
+                cache_url=True,
             )
             if response.call_ids:
                 raise WorkerStillBusyError(f"{self._worker_cls_name} is still running the calls {response.call_ids}")
@@ -152,7 +157,7 @@ class RpcWorkerHandle(BaseWorkerHandle):
         )
 
     async def read_health(self) -> ServerHealth:
-        response = await self._transport.send("GET", HEALTH_PATH, seconds=_HEALTH_TIMEOUT_SECONDS)
+        response = await self._transport.send("GET", HEALTH_PATH, seconds=_HEALTH_TIMEOUT_SECONDS, cache_url=True)
         return ServerHealth(
             boot_uuid=response.headers.get(BOOT_UUID_HEADER), pod_uid=response.headers.get(POD_UID_HEADER)
         )
@@ -160,7 +165,7 @@ class RpcWorkerHandle(BaseWorkerHandle):
     async def probe_is_dead(self) -> bool:
         try:
             await self._transport.request(
-                "GET", HEALTH_PATH, seconds=_HEALTH_TIMEOUT_SECONDS, response_model=HealthResponse
+                "GET", HEALTH_PATH, seconds=_HEALTH_TIMEOUT_SECONDS, response_model=HealthResponse, cache_url=True
             )
         except ServerRestartedError:
             return True
@@ -175,9 +180,16 @@ class RpcWorkerHandle(BaseWorkerHandle):
         return await call.run()
 
     async def _prepare_call(self, *, spec: RpcMethodSpec, kwargs: dict[str, Any]) -> RpcCall:
+        return await self._prepare_encoded_call(encoded_query=encode_rpc_query(spec, kwargs))
+
+    async def _perform_encoded_call(self, *, encoded_query: EncodedRpcQuery) -> Any:
+        call = await self._prepare_encoded_call(encoded_query=encoded_query)
+        return await call.run()
+
+    async def _prepare_encoded_call(self, *, encoded_query: EncodedRpcQuery) -> RpcCall:
         call = RpcCall(
-            spec=spec,
-            kwargs=kwargs,
+            spec=encoded_query.spec,
+            encoded_query=encoded_query,
             worker_cls_name=self._worker_cls_name,
             transport=self._transport,
             call_timeout_seconds=self._call_timeout_seconds,
@@ -187,6 +199,29 @@ class RpcWorkerHandle(BaseWorkerHandle):
             await self.wait_ready(timeout=self._ready_timeout_seconds)
 
         return call
+
+
+def try_build_shared_rpc_calls(
+    handles: Sequence[BaseWorkerHandle],
+    method_name: str,
+    kwargs: dict[str, Any],
+) -> list[Awaitable[Any]] | None:
+    """If every handle is an unpatched RpcWorkerHandle sharing one method spec, encode the query once."""
+    if not handles:
+        return None
+    first = handles[0]
+    if type(first) is not RpcWorkerHandle or method_name in vars(first):
+        return None
+    spec = first._specs.get(method_name)
+    if spec is None:
+        return None
+    if not all(
+        type(h) is RpcWorkerHandle and method_name not in vars(h) and h._specs.get(method_name) is spec
+        for h in handles[1:]
+    ):
+        return None
+    encoded = encode_rpc_query(spec, canonicalize_method_arguments(spec=spec, args=(), kwargs=kwargs))
+    return [h._perform_encoded_call(encoded_query=encoded) for h in handles]
 
 
 def _traverse_error_chain(error: BaseException) -> Iterator[BaseException]:
