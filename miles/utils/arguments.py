@@ -1286,8 +1286,8 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
         return
     if args.train_backend not in ("megatron", "torchtitan"):
         raise ValueError(
-            f"--multimodal-token-space-processing supports the Megatron and torchtitan backends only, not "
-            f"{args.train_backend}: the other trainers never consume the rebuilt media features."
+            f"--multimodal-token-space-processing supports the Megatron and torchtitan backends only, "
+            f"got {args.train_backend}"
         )
     if not sglang.actor_value("enable_token_space_processor"):
         raise ValueError(
