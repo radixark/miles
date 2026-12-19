@@ -1119,6 +1119,43 @@ def test_media_rows_and_mrope_positions_become_model_inputs_padded_to_the_microb
     assert TitanTrainer._multimodal_inputs(trainer, {"multimodal_train_inputs": None}, num_tokens=7) == {}
 
 
+def test_qwen35_frozen_tower_places_image_and_video_rows(monkeypatch):
+    pytest.importorskip("torchtitan")
+    from torchtitan.models.qwen3_5 import Qwen35Model
+
+    from miles.backends.torchtitan_utils import frozen_vision_tower
+
+    class Tower(torch.nn.Module):
+        def forward(self, patches, grid):
+            assert not torch.is_grad_enabled()
+            return patches * grid[:, :1]
+
+    # Only the embedding hook is needed, so skip allocating the decoder blocks.
+    model = Qwen35Model.__new__(Qwen35Model)
+    torch.nn.Module.__init__(model)
+    model.tok_embeddings = torch.nn.Embedding(4, 2)
+    tower = Tower()
+    monkeypatch.setattr(frozen_vision_tower, "load_frozen_vision_tower", lambda *args, **kwargs: tower)
+    attached = frozen_vision_tower.attach_frozen_vision_tower(
+        model, hf_checkpoint="unused", device=torch.device("cpu")
+    )
+    assert attached is tower and tower not in model.modules()
+
+    out = model._prepare_multimodal_embeds(
+        torch.arange(4),
+        pixel_values=torch.tensor([[3.0, 4.0]]),
+        grid_thw=torch.tensor([[1, 2, 2]]),
+        image_vision_bank_indices_T=torch.tensor([-1, -1, 0, -1]),
+        pixel_values_videos=torch.tensor([[5.0, 6.0]]),
+        grid_thw_videos=torch.tensor([[2, 2, 2]]),
+        video_vision_bank_indices_T=torch.tensor([-1, 0, -1, -1]),
+    )
+    assert torch.equal(out[1:3], torch.tensor([[10.0, 12.0], [3.0, 4.0]]))
+    assert torch.equal(out[[0, 3]], model.tok_embeddings.weight[[0, 3]])
+    out.sum().backward()
+    assert model.tok_embeddings.weight.grad[:, 0].tolist() == [1.0, 0.0, 0.0, 1.0]
+
+
 def test_torch_native_embed_with_frozen_tower_replaces_placeholders_without_tower_grad():
     """The shared torch_native helper gathers tower rows into placeholder tokens under no_grad."""
     from miles.backends.training_utils.torch_native.multimodal import (
