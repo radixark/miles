@@ -4,6 +4,7 @@ import functools
 import inspect
 import logging
 import os
+import re
 import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -22,6 +23,81 @@ logger = logging.getLogger(__name__)
 _event_adapter: TypeAdapter[Event] = TypeAdapter(Event)
 
 EVENTS_DIRNAME: str = "events"
+
+_BARE_FUSE_FS_TYPES: frozenset[str] = frozenset(
+    {
+        "fuse",
+        "gcsfuse",
+        "s3fs",
+        "mountpoint-s3",
+        "blobfuse",
+        "blobfuse2",
+        "ossfs",
+        "cosfs",
+        "goofys",
+        "geesefs",
+        "juicefs",
+    }
+)
+_PROC_MOUNTS_OCTAL_RE = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape_proc_mount_field(raw: str) -> str:
+    return _PROC_MOUNTS_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def _resolve_with_existing_ancestor(path: Path) -> Path:
+    """Resolve symlinks through the deepest existing ancestor even when the leaf directory does not exist yet."""
+    abs_path = Path(os.path.abspath(os.path.expanduser(str(path))))
+    tail: list[str] = []
+    cur = abs_path
+    while not cur.exists() and cur != cur.parent:
+        tail.append(cur.name)
+        cur = cur.parent
+    resolved = cur.resolve()
+    for part in reversed(tail):
+        resolved = resolved / part
+    return resolved
+
+
+def _is_fuse_fs(fs_type: str) -> bool:
+    fs_lower = fs_type.lower()
+    return fs_lower in _BARE_FUSE_FS_TYPES or fs_lower.startswith("fuse.")
+
+
+def detect_fuse_mount(path: Path | str, *, mounts_path: Path = Path("/proc/mounts")) -> tuple[str, str] | None:
+    """Return ``(fs_type, mount_point)`` if ``path`` lies on a FUSE / object-store mount, else ``None``.
+
+    Matches both ``fuse.*`` subtypes (e.g. ``fuse.gcsfuse``, ``fuse.s3fs``, ``fuse.mountpoint-s3``) and
+    bare ``fuse`` (which GKE's ``gcs-fuse-csi-driver`` uses when mounting buckets via ``mount.fuse3``).
+    """
+    try:
+        mount_lines = mounts_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    resolved_str = str(_resolve_with_existing_ancestor(Path(path)))
+    best_match: tuple[int, str, str] | None = None
+    for line in mount_lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount_point = _unescape_proc_mount_field(parts[1])
+        fs_type = parts[2]
+        if mount_point == "/":
+            matched = resolved_str.startswith("/")
+        else:
+            norm_mp = mount_point.rstrip("/")
+            matched = resolved_str == norm_mp or resolved_str.startswith(norm_mp + "/")
+        if matched and (best_match is None or len(mount_point) >= best_match[0]):
+            best_match = (len(mount_point), fs_type, mount_point)
+
+    if best_match is None:
+        return None
+    _, fs_type, mount_point = best_match
+    if _is_fuse_fs(fs_type):
+        return fs_type, mount_point
+    return None
 
 
 class EventLogger:

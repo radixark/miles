@@ -52,7 +52,7 @@ from miles.utils.args.runtime import AllConfig
 from miles.utils.args.schema import reset_arg
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.config_snapshot.generated_value_registry import generated_value_registry
-from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
+from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME, detect_fuse_mount
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
@@ -1144,13 +1144,34 @@ def _validate_fused_lm_head_lora_targets(args) -> None:
 
 
 def _resolve_event_logging(args: argparse.Namespace) -> None:
-    if args.dump_details is not None:
-        args.save_debug_event_data = f"{args.dump_details}/{EVENTS_DIRNAME}"
-    if args.save_debug_event_data is None and args.save is not None:
-        args.save_debug_event_data = f"{args.save}/{EVENTS_DIRNAME}"
-    if args.save_debug_event_data is None and args.ci_test:
-        root = Path(args.ci_event_root) if args.ci_event_root is not None else Path(tempfile.gettempdir())
-        args.save_debug_event_data = str(root / "miles-ci" / args.run_uuid / EVENTS_DIRNAME)
+    if args.no_save_debug_event_data:
+        if args.save_debug_event_data is not None:
+            raise ValueError("Cannot pass both --save-debug-event-data and --no-save-debug-event-data")
+        if args.dump_details is not None:
+            raise ValueError("Cannot pass both --dump-details and --no-save-debug-event-data")
+        incompatible = [
+            flag
+            for enabled, flag in (
+                (args.enable_event_analyzer, "--enable-event-analyzer"),
+                (args.save_local_weight_checksum, "--save-local-weight-checksum"),
+                (args.enable_witness, "--enable-witness"),
+                (args.log_inference_engine_weight_checksums is True, "--log-inference-engine-weight-checksums"),
+            )
+            if enabled
+        ]
+        if incompatible:
+            raise ValueError(
+                f"--no-save-debug-event-data is incompatible with {', '.join(incompatible)} "
+                "(these features require audit event logging)"
+            )
+    else:
+        if args.dump_details is not None:
+            args.save_debug_event_data = f"{args.dump_details}/{EVENTS_DIRNAME}"
+        if args.save_debug_event_data is None and args.save is not None:
+            args.save_debug_event_data = f"{args.save}/{EVENTS_DIRNAME}"
+        if args.save_debug_event_data is None and args.ci_test:
+            root = Path(args.ci_event_root) if args.ci_event_root is not None else Path(tempfile.gettempdir())
+            args.save_debug_event_data = str(root / "miles-ci" / args.run_uuid / EVENTS_DIRNAME)
 
     if args.log_inference_engine_weight_checksums is None:
         args.log_inference_engine_weight_checksums = args.enable_event_analyzer
@@ -1160,6 +1181,20 @@ def _resolve_event_logging(args: argparse.Namespace) -> None:
             "version to carry engine weight checksums, so it cannot run with "
             "--no-log-inference-engine-weight-checksums"
         )
+
+    if args.save_debug_event_data is not None:
+        if mount_info := detect_fuse_mount(args.save_debug_event_data):
+            fs_type, mount_point = mount_info
+            logger.warning(
+                "Audit event directory %s is on FUSE mount %s (%s). "
+                "EventLogger opens, appends, and closes the file on every event, which can add significant "
+                "synchronous latency per step on FUSE / object-store mounts (e.g. gcsfuse, s3fs, mountpoint-s3). "
+                "Pass --no-save-debug-event-data to disable event logging, or point --save-debug-event-data to "
+                "local storage.",
+                args.save_debug_event_data,
+                mount_point,
+                fs_type,
+            )
 
 
 def _resolve_sample_ownership_check(args: argparse.Namespace) -> None:

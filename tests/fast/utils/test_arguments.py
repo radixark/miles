@@ -537,6 +537,77 @@ class TestEventDirectoryDefaults:
 
         assert args.save_debug_event_data == "/debug/run/events"
 
+    def test_no_save_debug_event_data_disables_default_event_directory(self) -> None:
+        """--no-save-debug-event-data suppresses auto-derived event directories from --save and --ci-test."""
+        from_save = self._parse(["--save", "/gcs/run/ckpt", "--no-save-debug-event-data"])
+        from_ci = self._parse(
+            [
+                "--ci-test",
+                "--run-uuid",
+                "0123456789abcdef",
+                "--no-enable-sample-ownership-checker",
+                "--no-save-debug-event-data",
+            ]
+        )
+
+        miles_validate_args(from_save)
+        miles_validate_args(from_ci)
+
+        assert from_save.save_debug_event_data is None
+        assert from_ci.save_debug_event_data is None
+
+    @pytest.mark.parametrize(
+        ("extra", "match"),
+        [
+            (["--save-debug-event-data", "/tmp/events", "--no-save-debug-event-data"], "Cannot pass both"),
+            (["--dump-details", "/gcs/run/details", "--no-save-debug-event-data"], "--dump-details"),
+            (["--save", "/ckpt", "--enable-event-analyzer", "--no-save-debug-event-data"], "--enable-event-analyzer"),
+            (
+                ["--save", "/ckpt", "--save-local-weight-checksum", "--no-save-debug-event-data"],
+                "--save-local-weight-checksum",
+            ),
+            (["--save", "/ckpt", "--enable-witness", "--no-save-debug-event-data"], "--enable-witness"),
+            (
+                ["--save", "/ckpt", "--log-inference-engine-weight-checksums", "--no-save-debug-event-data"],
+                "--log-inference-engine-weight-checksums",
+            ),
+            (
+                ["--save", "/ckpt", "--enable-sample-ownership-checker", "--no-save-debug-event-data"],
+                "--enable-sample-ownership-checker needs an event directory",
+            ),
+        ],
+    )
+    def test_no_save_debug_event_data_rejects_incompatible_flags(self, extra: list[str], match: str) -> None:
+        args = self._parse(extra)
+        with pytest.raises(ValueError, match=match):
+            miles_validate_args(args)
+
+    def test_no_save_debug_event_data_rejects_train_fault_tolerance(self) -> None:
+        args = _parse_megatron_args(
+            ["--use-fault-tolerance", "--ft-components", "train", "--no-save-debug-event-data", *DYNAMIC_BATCH_ARGS]
+        )
+        with pytest.raises(ValueError, match="--enable-event-analyzer"):
+            miles_validate_args(args)
+
+    def test_warns_when_event_directory_is_on_fuse_mount(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(
+            "miles.utils.arguments.detect_fuse_mount",
+            lambda path: ("fuse", "/gcs") if str(path).startswith("/gcs/") else None,
+        )
+        args = self._parse(["--save", "/gcs/run/ckpt"])
+        with caplog.at_level("WARNING", logger="miles.utils.arguments"):
+            miles_validate_args(args)
+        assert "FUSE mount /gcs (fuse)" in caplog.text
+        assert "--no-save-debug-event-data" in caplog.text
+
+        caplog.clear()
+        disabled = self._parse(["--save", "/gcs/run/ckpt", "--no-save-debug-event-data"])
+        with caplog.at_level("WARNING", logger="miles.utils.arguments"):
+            miles_validate_args(disabled)
+        assert "FUSE mount" not in caplog.text
+
 
 class TestSampleOwnershipCheckArguments:
     def test_enabled_checker_rejects_custom_converter(self) -> None:
