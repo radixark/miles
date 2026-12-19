@@ -10,10 +10,10 @@ from miles.utils.external_utils import command_utils
 register_cuda_ci(
     # Conservative TP2/DCP2 bound; registered-runner timing is pending.
     est_time=2400,
-    suite="stage-c-8-gpu-b200",
+    suite="stage-c-4-gpu-b200",
     labels=["megatron", "model-scripts"],
     hardware=["blackwell"],
-    num_gpus=8,
+    num_gpus=4,
 )
 
 MODEL_ORG = "Pinaster"
@@ -22,9 +22,8 @@ MODEL_TYPE = "glm5.2-744B-A40B_5layer"
 MEGATRON_MODEL_NAME = f"{MODEL_NAME}-megatron-dsa"
 NVFP4_MODEL_NAME = f"{MODEL_NAME}-NVFP4-w4a16"
 DSA_ARGS = "--megatron-to-hf-mode raw --dsa-impl megatron --dsa-kernel-backend cudnn "
-NUM_GPUS = 8
+NUM_GPUS = 4
 ACTOR_NUM_GPUS = 4
-ROLLOUT_NUM_GPUS = 4
 ROLLOUT_GPUS_PER_ENGINE = 2
 RUN_ID = command_utils.create_run_id()
 
@@ -281,7 +280,7 @@ def execute():
         "--actor-num-nodes 1 "
         f"--actor-num-gpus-per-node {ACTOR_NUM_GPUS} "
         f"--num-gpus-per-node {NUM_GPUS} "
-        f"--rollout-num-gpus {ROLLOUT_NUM_GPUS} "
+        "--colocate "
         "--moe-enable-deepep "
         "--moe-token-dispatcher-type flex "
         # Event logging requests weight checksums that SGLang does not support for NVFP4.

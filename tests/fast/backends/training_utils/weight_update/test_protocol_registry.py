@@ -21,6 +21,10 @@ class _PluginProtocol(WeightTransferProtocol):
         raise NotImplementedError
 
 
+class _ColocatedPluginProtocol(_PluginProtocol):
+    supports_colocate = True
+
+
 def _args(mode, *, colocate=False, http_lora_ship="path", plugin=None):
     return ImmutableNamespace(
         train_backend="megatron",
@@ -88,11 +92,23 @@ def test_custom_mode_and_the_protocol_path_are_rejected_without_each_other(mode,
         get_weight_transfer_protocol_class(_args(mode, plugin=plugin))
 
 
-def test_a_custom_protocol_is_rejected_where_colocate_would_ignore_it():
+def test_a_custom_protocol_without_colocate_support_is_rejected():
     args = _args("custom", colocate=True, plugin=CustomFunctionConfig(path=_PLUGIN_PATH))
 
-    with pytest.raises(ValueError, match="would not run"):
+    with function_registry.temporary(_PLUGIN_PATH, _PluginProtocol), pytest.raises(
+        ValueError, match="does not support --colocate"
+    ):
         get_weight_transfer_protocol_class(args)
+
+
+def test_a_custom_protocol_declaring_colocate_support_runs_under_colocate():
+    args = _args("custom", colocate=True, plugin=CustomFunctionConfig(path=_PLUGIN_PATH))
+
+    with function_registry.temporary(_PLUGIN_PATH, _ColocatedPluginProtocol):
+        protocol = get_weight_transfer_protocol(args)
+
+    assert type(protocol) is _ColocatedPluginProtocol
+    assert protocol.args.colocate is True
 
 
 def test_a_path_that_is_not_a_protocol_class_is_rejected():

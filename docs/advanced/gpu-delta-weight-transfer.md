@@ -4,7 +4,7 @@ description: Lossless XOR weight updates compressed on trainer GPUs and applied 
 ---
 
 `miles-gpu-delta` (`packages/miles-gpu-delta`) is a custom weight transfer plugin for
-non-colocated Megatron training with SGLang rollout. Each update publishes a lossless XOR
+Megatron training (disaggregated or `--colocate`) with SGLang rollout. Each update publishes a lossless XOR
 delta from the previous version. Trainer owners compress the changed bytes on their GPUs
 and write them to shared storage; every SGLang engine prepares the publication while it
 keeps serving, then XORs it into its existing execution-layout buffers during a short
@@ -50,11 +50,16 @@ Enable GPU-delta via Miles's custom weight-transfer protocol mode:
   exports after their `READY.json`). Its `rollout_engines` argument is empty for
   engine weights exports, which no connected rollout engine reads.
 - Launch validation (`UpdateWeightFromGpuDelta.validate_args`, delegating to
-  `miles_gpu_delta.utils.admission.validate_gpu_delta_args`) requires separate training
-  and rollout GPUs, the direct Megatron exporter, `--pause-generation-mode retract`
+  `miles_gpu_delta.utils.admission.validate_gpu_delta_args`) supports both disaggregated
+  and `--colocate` runs, requires the direct Megatron exporter, `--pause-generation-mode retract`
   (default) or `in_place` and a static MTP draft, and rejects LoRA, PD,
   `--check-weight-update-equal` and trainer fault tolerance.
-  Rollout weights must stay resident (no `--offload-rollout`). Supported serving layouts
+  Under `--colocate` / `--offload-rollout`, Miles preserves rollout weights across pauses:
+  startup releases only KV cache and CUDA graphs (leaving loaded HF weights intact), and
+  when `"weight"` is in `--offload-rollout-level` Miles enables SGLang's
+  `enable_weights_cpu_backup=True` so weights survive offload/onload bit-identically
+  (omitting `"weight"` via `--offload-rollout-level kv_cache` keeps weights resident on GPU
+  without a host backup). Supported serving layouts
   and parallelism are part of the receiver contract.
 - The dedicated eval fleet loads standard HF snapshots like every other transfer mode.
 

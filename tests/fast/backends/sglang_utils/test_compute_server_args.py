@@ -314,3 +314,49 @@ class TestPipelineLayerPartition:
         args = make_args(sglang_pp_size=2, sglang_pp_layer_partition="1,1", rollout_num_gpus=0)
 
         assert args.sglang.models == []
+
+
+class TestWeightPreservingProtocolCpuBackup:
+    def test_offloaded_weight_preserving_protocol_enables_weights_cpu_backup(self):
+        from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
+        from miles.utils.args.custom_function import CustomFunctionConfig
+        from miles.utils.function_registry import function_registry
+
+        class _DeltaProtocol(WeightTransferProtocol):
+            supports_colocate = True
+            preserves_rollout_weights = True
+
+            def connect(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def send_bucket(self, bucket):
+                raise NotImplementedError
+
+        plugin = CustomFunctionConfig(path="test_plugins.DeltaProtocol")
+        with function_registry.temporary("test_plugins.DeltaProtocol", _DeltaProtocol):
+            args = make_args(
+                colocate=True,
+                offload_rollout=True,
+                offload_rollout_level=["kv_cache", "weight"],
+                update_weight_transfer_mode="custom",
+                custom_weight_transfer_protocol_path=plugin,
+            )
+            assert compute(args)["enable_weights_cpu_backup"] is True
+
+            # Non-offloaded groups disable memory saver and must not turn on CPU backup.
+            non_offloaded = compute(args, sglang_overrides={"enable_memory_saver": False})
+            assert not non_offloaded.get("enable_weights_cpu_backup")
+
+            # Explicit disable on an offloaded weight-preserving group fails loudly.
+            with pytest.raises(ValueError, match="enable_weights_cpu_backup=True"):
+                compute(args, sglang_overrides={"enable_weights_cpu_backup": False})
+
+            # Omitting 'weight' from offload_rollout_level keeps weights resident without CPU backup.
+            kv_only_args = make_args(
+                colocate=True,
+                offload_rollout=True,
+                offload_rollout_level=["kv_cache"],
+                update_weight_transfer_mode="custom",
+                custom_weight_transfer_protocol_path=plugin,
+            )
+            assert not compute(kv_only_args).get("enable_weights_cpu_backup")

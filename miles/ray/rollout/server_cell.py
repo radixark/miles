@@ -12,6 +12,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType, probe_server_healthy
 from miles.backends.sglang_utils.sglang_engine import build_server_url
+from miles.backends.training_utils.weight_update.protocol import protocol_preserves_rollout_weights
 from miles.ray.rollout.cell_state import (
     CellAddrInfo,
     CellState,
@@ -229,9 +230,10 @@ class ServerCell:
 
         if self.meta.needs_offload:
             api_client = self._build_api_client(addr_info.server_url)
-            if lora_base_cpu_backup_enabled(self.args):
-                # Pausing the weights would copy the whole base into the engine's host backup while
-                # the sleeping trainer holds its own; they are resumed right after anyway.
+            if lora_base_cpu_backup_enabled(self.args) or protocol_preserves_rollout_weights(self.args):
+                # Pausing the weights would copy the whole base into the engine's host backup (or
+                # discard it when weights stay resident) while the sleeping trainer holds its own;
+                # they are resumed right after anyway.
                 await api_client.release_memory_occupation(tags=[GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_CUDA_GRAPH])
             else:
                 await api_client.release_memory_occupation()

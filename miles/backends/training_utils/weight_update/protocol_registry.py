@@ -37,18 +37,16 @@ def validate_weight_transfer_mode(args: Namespace) -> None:
             f"--update-weight-transfer-mode {CUSTOM_MODE} and --custom-weight-transfer-protocol-path "
             "must be set together"
         )
-    if mode == CUSTOM_MODE and args.colocate:
-        raise ValueError("--colocate transfers weights over CUDA IPC; a custom weight transfer protocol would not run")
 
 
 def get_weight_transfer_protocol_path(args: Namespace) -> str | CustomFunctionConfig:
     validate_weight_transfer_mode(args)
     mode = args.update_weight_transfer_mode
-    if args.colocate:
-        return _COLOCATED_PROTOCOL_PATH
     if mode == CUSTOM_MODE:
         # still the raw path string while arguments are being validated
         return args.custom_weight_transfer_protocol_path
+    if args.colocate:
+        return _COLOCATED_PROTOCOL_PATH
     if mode == "http-lora" and args.http_lora_ship == "tensors":
         return _HTTP_LORA_TENSORS_PROTOCOL_PATH
     return _PROTOCOL_PATH_OF_MODE[mode]

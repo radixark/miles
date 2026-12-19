@@ -373,6 +373,38 @@ class TestTick:
 
         assert cell_env["memory_calls"] == [("release", dict(tags=None)), ("resume", dict(tags=["weights"]))]
 
+    async def test_a_weight_preserving_protocol_keeps_startup_weights_resident(self, cell_env):
+        """In-place delta protocols need the freshly loaded HF weights untouched at startup."""
+        from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
+        from miles.utils.args.custom_function import CustomFunctionConfig
+        from miles.utils.function_registry import function_registry
+
+        class _DeltaProtocol(WeightTransferProtocol):
+            supports_colocate = True
+            preserves_rollout_weights = True
+
+            def connect(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def send_bucket(self, bucket):
+                raise NotImplementedError
+
+        plugin = CustomFunctionConfig(path="test_plugins.DeltaProtocol")
+        with function_registry.temporary("test_plugins.DeltaProtocol", _DeltaProtocol):
+            cell = _make_cell(
+                needs_offload=True,
+                args_overrides=dict(
+                    colocate=True,
+                    offload_rollout=True,
+                    update_weight_transfer_mode="custom",
+                    custom_weight_transfer_protocol_path=plugin,
+                ),
+            )
+            await cell.init()
+            await cell.tick()
+
+        assert cell_env["memory_calls"] == [("release", dict(tags=["kv_cache", "cuda_graph"]))]
+
     async def test_the_weight_checker_snapshots_before_the_memory_is_handed_back(self, cell_env):
         """Releasing the occupation discards the loaded weights, so a later snapshot records garbage."""
         cell = _make_cell(needs_offload=True, args_overrides=dict(check_weight_update_equal=True))

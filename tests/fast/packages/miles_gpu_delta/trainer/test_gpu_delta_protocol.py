@@ -74,6 +74,8 @@ def _setup(tmp_path, fail=False, eval_models=()):
             update_weight_engine_request_timeout=1,
             ft_components=[],
             pause_generation_mode="retract",
+            colocate=False,
+            offload_train=False,
         )
     )
     protocol.get_export_plan()  # Read locally before any engine exists.
@@ -240,6 +242,8 @@ def test_kimi_k3_narrowed_a_log_preserves_hf_tail(tmp_path, single_rank, monkeyp
                 update_weight_engine_request_timeout=1,
                 ft_components=[],
                 pause_generation_mode="retract",
+                colocate=False,
+                offload_train=False,
             )
         )
         protocol.is_sender = True
@@ -415,6 +419,8 @@ def _gpu_pending(monkeypatch, fail_batch=None):
             custom_update_weight_post_write_path=None,
             ft_components=[],
             update_weight_engine_request_timeout=1,
+            colocate=False,
+            offload_train=False,
         )
     )
     # Baseline callback order intentionally differs from lexical order.

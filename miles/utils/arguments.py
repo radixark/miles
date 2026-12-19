@@ -1399,13 +1399,15 @@ def miles_validate_args(args):
         raise ValueError(f"--train-gc-freeze supports --train-backend megatron only, not {args.train_backend}")
 
     args.ft_components = _resolve_ft_components(args)
-    assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (
+    assert "rollout" not in args.ft_components or (
+        not args.colocate and supports_partial_target_weight_update(args)
+    ), (
         "rollout fault tolerance needs a partial-target weight update (--update-weight-transfer-mode p2p or a "
         "custom protocol that declares supports_partial_target, no --colocate): a rollout cell may be stopped "
         "during a weight update"
     )
     assert "weight_update" not in args.ft_components or (
-        args.train_backend == "megatron" and supports_partial_target_weight_update(args)
+        args.train_backend == "megatron" and not args.colocate and supports_partial_target_weight_update(args)
     ), "weight_update FT requires Megatron, a partial-target weight update (see rollout FT), and no --colocate"
     assert not ("rollout" in args.ft_components and args.eval_num_gpus > 0), (
         "rollout fault tolerance does not support a dedicated eval fleet (--eval-num-gpus > 0): "

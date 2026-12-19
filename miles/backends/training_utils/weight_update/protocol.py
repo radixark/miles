@@ -45,6 +45,11 @@ class WeightTransferProtocol(ABC):
     # A sync that failed on one trainer cell can be sent again from another, whose protocol instance is new.
     # False for a protocol whose receivers cannot be brought back to a point a new sender knows.
     supports_sender_failover: ClassVar[bool] = True
+    # Whether this protocol can run under --colocate (trainer and rollout engines sharing GPUs).
+    supports_colocate: ClassVar[bool] = False
+    # Whether this protocol patches rollout weights in place across syncs and therefore requires
+    # rollout weight storage to survive memory-saver offload/onload intact (never discarded).
+    preserves_rollout_weights: ClassVar[bool] = False
     # --save-engine-weights-format values this protocol writes itself; "hf" (the update's own buckets) needs none.
     engine_weights_formats: ClassVar[tuple[str, ...]] = ()
     needs_base_resync_for_lora: bool = False
@@ -111,7 +116,18 @@ def get_weight_transfer_protocol_class(args: Namespace) -> type[WeightTransferPr
     assert isinstance(protocol_class, type) and issubclass(
         protocol_class, WeightTransferProtocol
     ), f"{protocol_class!r} is not a WeightTransferProtocol subclass"
+    if args.colocate and not protocol_class.supports_colocate:
+        raise ValueError(
+            f"{protocol_class.__name__} does not support --colocate; drop --colocate or use a colocated protocol"
+        )
     return protocol_class
+
+
+def protocol_preserves_rollout_weights(args: Namespace) -> bool:
+    """Whether the active weight-transfer protocol requires rollout weights to survive memory-saver pauses."""
+    if args.update_weight_transfer_mode != CUSTOM_MODE:
+        return False
+    return get_weight_transfer_protocol_class(args).preserves_rollout_weights
 
 
 def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:

@@ -295,9 +295,10 @@ class RolloutRelatedConfig(BaseConfig):
         CustomFunctionConfig | None,
         Arg(
             help=(
-                "Import path of a WeightTransferProtocol subclass that moves weights to non-colocated "
-                "rollout engines, for --update-weight-transfer-mode custom. The class may declare its own "
-                "CLI arguments with ``config_class`` and reject unsupported combinations in ``validate_args``."
+                "Import path of a WeightTransferProtocol subclass that moves weights to rollout "
+                "engines, for --update-weight-transfer-mode custom. The class may declare its own "
+                "CLI arguments with ``config_class``, opt into ``--colocate`` via ``supports_colocate = True``, "
+                "and reject unsupported combinations in ``validate_args``."
             ),
         ),
     ] = None

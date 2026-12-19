@@ -9,6 +9,7 @@ from sglang.srt.server_args import ServerArgs
 from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.server_args_utils import server_args_to_argv
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.backends.training_utils.weight_update.protocol import protocol_preserves_rollout_weights
 from miles.platforms import current_platform
 from miles.utils.lora.utils import (
     LORA_ADAPTER_NAME,
@@ -221,9 +222,31 @@ def _compute_server_args(
                 "the trainer will skip per-step base weight sync."
             )
 
+    needs_protocol_weights_cpu_backup = (
+        args.offload_rollout
+        and "weight" in args.offload_rollout_level
+        and (sglang_overrides or {}).get("enable_memory_saver", True)
+        and protocol_preserves_rollout_weights(args)
+    )
+    if needs_protocol_weights_cpu_backup:
+        # Host-RAM mirror of live rollout weights so in-place delta protocols
+        # survive torch_memory_saver.pause(weights) across rollout/training swaps.
+        kwargs["enable_weights_cpu_backup"] = True
+        logger.info(
+            "Rollout weight offload with a weight-preserving transfer protocol: "
+            "enabling SGLang enable_weights_cpu_backup=True."
+        )
+
     # Last, so a per-group override wins over every args-derived default above.
     if sglang_overrides:
         kwargs.update(sglang_overrides)
+
+    if needs_protocol_weights_cpu_backup and not kwargs.get("enable_weights_cpu_backup"):
+        raise ValueError(
+            "Rollout weight offload with a weight-preserving transfer protocol requires "
+            "SGLang enable_weights_cpu_backup=True; drop the enable_weights_cpu_backup=False override "
+            "or omit 'weight' from --offload-rollout-level."
+        )
 
     unused_keys = set(kwargs.keys())
     for name in _record_field_names(ServerArgs):
