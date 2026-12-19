@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 from tests.fast.fixtures.capability_fixtures import FakeBackendCapability
 from tests.fast.ray.rollout.conftest import make_args, make_inference_controller_config, make_sglang_config_yaml
+from tests.fast.ray.rollout.test_router_manager import _EVAL_FIRST_CONFIG
 from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.utils import SCALING
 
 from miles.backends.sglang_utils.router_args_utils import parse_router_args_argv
@@ -640,6 +641,30 @@ class TestSessionServerRouterPoolLookup:
         config = parse_config_argv(SessionServerConfig, shlex.split(spec_session_server(args).launch_command(ctx))[3:])
 
         assert config.backend_url == "http://10.0.0.2:3210"
+
+
+    def test_after_an_eval_model_the_session_server_targets_the_policys_router(self, tmp_path: Path):
+        (tmp_path / "sglang_config.yaml").write_text(_EVAL_FIRST_CONFIG)
+        args = _make_session_server_args(
+            sglang_router_ip=None,
+            sglang_router_port=None,
+            sglang_config=str(tmp_path / "sglang_config.yaml"),
+            rollout_num_gpus=8,
+            num_gpus_per_node=8,
+            eval_num_gpus=4,
+        )
+        ctx = self._make_ctx(
+            args,
+            {
+                compute_router_pool_id(0): [dict(primary=HostAndPort(host="10.0.0.2", port=3210))],
+                compute_router_pool_id(1): [dict(primary=HostAndPort(host="10.0.0.3", port=3211))],
+            },
+        )
+
+        config = parse_config_argv(SessionServerConfig, shlex.split(spec_session_server(args).launch_command(ctx))[3:])
+
+        assert [model.role for model in args.sglang.models] == ["eval", "policy"]
+        assert config.backend_url == "http://10.0.0.3:3211"
 
 
 class TestInferenceEngineEnvVars:
