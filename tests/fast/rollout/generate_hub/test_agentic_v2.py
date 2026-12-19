@@ -1,18 +1,27 @@
+import asyncio
 import functools
 import logging
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import httpx
 import pytest
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
+from tests.fast.ray.rollout.conftest import make_args
+from tests.session_parity_utils import _serve_session
 
 import miles.rollout.generate_hub.agentic_tool_call as agentic_tool_call
+from miles.ray.rollout.metrics import _compute_metrics_from_samples
 from miles.ray.rollout.rollout_data_conversion import validate_compact_rollout_ids
 from miles.rollout.base_types import GenerateFnInput
 from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.rollout.session.samples.codec import SamplesReply
 from miles.rollout.session.types import SessionServerInstance
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
+from miles.utils import http_utils
+from miles.utils.function_registry import function_registry
 from miles.utils.output_store.plan import StorePlanError
+from miles.utils.test_utils.mock_sglang_server import ProcessResult, with_mock_server
 from miles.utils.types import Sample
 
 
@@ -71,7 +80,10 @@ def _session_metadata(spec_info=None):
     return {
         SESSION_ROLLOUT_METRICS_KEY: {
             "session_id": "sid-1",
-            "metrics": {"spec_info": spec_info or Sample.SpecInfo().to_dict()},
+            "metrics": {
+                "num_branches_dropped_by_max_seq_len": 0,
+                "spec_info": spec_info or Sample.SpecInfo().to_dict(),
+            },
         }
     }
 
@@ -253,7 +265,7 @@ async def test_v2_replaces_stale_metrics_with_shared_authoritative_carrier(monke
 
     output = await agentic_tool_call.generate(_generate_input(speculative_algorithm="EAGLE"))
 
-    expected = {"session_id": "sid-1", "metrics": {"spec_info": spec_info}}
+    expected = _session_metadata(spec_info)[SESSION_ROLLOUT_METRICS_KEY]
     assert [sample.metadata[SESSION_ROLLOUT_METRICS_KEY] for sample in output.samples] == [expected, expected]
 
 
@@ -286,6 +298,57 @@ async def test_v2_rejects_unavailable_metrics_from_successful_collect(monkeypatc
 
     with pytest.raises(ValueError, match="successful session collect must carry metrics"):
         await agentic_tool_call.generate(_generate_input(speculative_algorithm="EAGLE"))
+
+
+async def _three_conversations_agent(*, base_url, **kwargs):
+    async with httpx.AsyncClient(timeout=30) as client:
+        for content in ("first", "long " * 400, "last"):
+            response = await client.post(
+                f"{base_url}/v1/chat/completions", json={"messages": [{"role": "user", "content": content}]}
+            )
+            response.raise_for_status()
+    return {"reward": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_a_branch_dropped_by_max_seq_len_is_reported_once_and_the_others_still_train(caplog):
+    """Real session server, tracer and generate: of three conversations, only the long one exceeds max_seq_len."""
+    model = "Qwen/Qwen3-0.6B"
+    with (
+        function_registry.temporary("test_agents.three_conversations", _three_conversations_agent),
+        with_mock_server(model_name=model, process_fn=lambda _: ProcessResult("ok")) as backend,
+        _serve_session(backend_url=backend.url, hf_checkpoint=model, version="v2") as args,
+    ):
+        args.custom_agent_function_path = "test_agents.three_conversations"
+        args.max_seq_len = 200
+        args.session_fit_max_seq_len = False
+        generate_input = GenerateFnInput(
+            state=SimpleNamespace(args=args, aborted=False),
+            sample=Sample(group_index=3, index=7, prompt="unused"),
+            sampling_params={},
+            evaluation=False,
+        )
+        async with httpx.AsyncClient(timeout=None) as client:
+            with (
+                patch.dict(http_utils._http_clients, {asyncio.get_running_loop(): client}),
+                patch.object(http_utils, "_client_concurrency", 1),
+            ):
+                output = await agentic_tool_call.generate(generate_input)
+
+    prompts = [backend.tokenizer.decode(sample.tokens[: -sample.response_length]) for sample in output.samples]
+    assert len(prompts) == 2
+    assert "last" in prompts[0] and "first" in prompts[1]
+    for sample in output.samples:
+        assert sample.status == Sample.Status.COMPLETED
+        assert sample.reward == 1.0
+        assert sample.effective_response_length == sample.response_length > 0
+
+    metrics = _compute_metrics_from_samples(
+        make_args(advantage_estimator="ppo", use_session_server="v2"), output.samples
+    )
+    assert metrics["num_branches_dropped_by_max_seq_len"] == 1
+    assert metrics["truncated_ratio"] == 0
+    assert "max_seq_len dropped 1 session branches in 1/1 sessions" in caplog.text
 
 
 def _empty_tracer() -> _Tracer:

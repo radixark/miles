@@ -262,7 +262,7 @@ async def test_spec_info_crosses_samples_wire(spec_core):
     }
 
 
-async def test_session_rollout_metrics_are_absent_when_spec_is_disabled(core):
+async def test_session_rollout_metrics_carry_no_spec_info_when_spec_is_disabled(core):
     record = _single_turn_record(
         [1, 2, 3],
         [10, 11],
@@ -275,7 +275,10 @@ async def test_session_rollout_metrics_are_absent_when_spec_is_disabled(core):
     (sample,), reply = _new_pipeline(payload, _input_sample())
 
     assert sample.spec_info == Sample.SpecInfo()
-    assert SESSION_ROLLOUT_METRICS_KEY not in reply.session_metadata
+    assert reply.session_metadata[SESSION_ROLLOUT_METRICS_KEY] == {
+        "session_id": sid,
+        "metrics": {"num_branches_dropped_by_max_seq_len": 0},
+    }
 
 
 async def test_assembled_sample_carries_prefill_spans_per_turn(core):
@@ -333,13 +336,15 @@ async def test_truncation_golden(core):
 
 async def test_session_metadata_matches_get_session(core):
     """The samples reply and the records GET must expose the same metadata dict
-    (both are built by the extracted _session_metadata helper)."""
+    (both are built by the extracted _session_metadata helper); only the reply
+    adds the rollout metrics."""
     sid = await _make_session(core, _two_turn_records(), _ACCUMULATED)
     _, payload = await _collect_via_op(core, sid)
     reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
 
     response = await core.get_session(sid)
     assert response.status_code == 200
+    assert reply.session_metadata.pop(SESSION_ROLLOUT_METRICS_KEY)["session_id"] == sid
     assert reply.session_metadata == json.loads(response.body)["metadata"]
     assert reply.session_metadata["accumulated_token_ids"] == _ACCUMULATED
 
@@ -726,6 +731,7 @@ async def test_session_rollout_metrics_count_every_tree_node_once(spec_core):
     assert reply.session_metadata[SESSION_ROLLOUT_METRICS_KEY] == {
         "session_id": sid,
         "metrics": {
+            "num_branches_dropped_by_max_seq_len": 0,
             "spec_info": {
                 "spec_num_correct_drafts": 109,
                 "spec_num_proposed_drafts": 130,
@@ -1074,7 +1080,10 @@ async def test_custom_postprocessor_cannot_replace_session_rollout_metrics():
         reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
         assert reply.session_metadata[SESSION_ROLLOUT_METRICS_KEY] == {
             "session_id": sid,
-            "metrics": {"spec_info": Sample.SpecInfo().to_dict()},
+            "metrics": {
+                "num_branches_dropped_by_max_seq_len": 0,
+                "spec_info": Sample.SpecInfo().to_dict(),
+            },
         }
 
 
@@ -1261,6 +1270,7 @@ async def test_metadata_omits_payloads_without_changing_stored_turn_args(core):
     status, payload = await _collect_via_op(core, sid)
     assert status == 200
     reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
+    assert reply.session_metadata.pop(SESSION_ROLLOUT_METRICS_KEY)["session_id"] == sid
     assert reply.session_metadata == metadata
     assert reply.samples
     for sample in reply.samples:

@@ -119,6 +119,7 @@ def _compute_metrics_from_samples(args, samples):
     log_dict |= _compute_reward_cat_metrics(args, samples)
     log_dict["repetition_frac"] = np.mean([int(has_repetition(s.response)) for s in samples]).item()
     log_dict["truncated_ratio"] = np.mean([int(s.status == Sample.Status.TRUNCATED) for s in samples]).item()
+    log_dict |= _compute_branches_dropped_by_max_seq_len_metrics(samples)
 
     log_dict |= _compute_weight_version_span_metrics(
         samples,
@@ -365,7 +366,8 @@ def _compute_spec_metrics(args, all_samples: list[Sample]):
     spec_infos = []
     for sample in all_samples:
         carrier = sample.metadata.get(SESSION_ROLLOUT_METRICS_KEY)
-        if carrier is None:
+        # A checkpoint saved without speculative decoding restores carriers that lack spec_info.
+        if carrier is None or "spec_info" not in carrier["metrics"]:
             spec_infos.append(sample.spec_info)
         else:
             carriers[carrier["session_id"]] = carrier
@@ -378,6 +380,30 @@ def _compute_spec_metrics(args, all_samples: list[Sample]):
         "spec_accept_rate": num_correct_drafts / num_proposed_drafts if num_proposed_drafts > 0 else 0.0,
         "spec_accept_length": completion_tokens / spec_verify_ct if spec_verify_ct > 0 else 0.0,
     }
+
+
+def _compute_branches_dropped_by_max_seq_len_metrics(all_samples: list[Sample]) -> dict[str, int]:
+    """Count the session branches that gave no sample because max_seq_len truncation dropped every turn.
+
+    Every sample of a session carries that session's count, so each session is counted once.
+    Samples saved before the count existed have carriers without it and are left out.
+    """
+    counts = {
+        carrier["session_id"]: carrier["metrics"]["num_branches_dropped_by_max_seq_len"]
+        for sample in all_samples
+        if (carrier := sample.metadata.get(SESSION_ROLLOUT_METRICS_KEY)) is not None
+        and "num_branches_dropped_by_max_seq_len" in carrier["metrics"]
+    }
+    if not counts:
+        return {}
+    total = sum(counts.values())
+    if total:
+        num_sessions = sum(1 for count in counts.values() if count)
+        logger.warning(
+            f"max_seq_len dropped {total} session branches in {num_sessions}/{len(counts)} sessions: "
+            "their first prompt leaves no room for a response, so they give no sample and are not in truncated_ratio"
+        )
+    return {"num_branches_dropped_by_max_seq_len": total}
 
 
 def _compute_prefix_cache_metrics(args, all_samples: list[Sample]):

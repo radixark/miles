@@ -52,10 +52,11 @@ def build_leaf_material(
     max_seq_len: int | None,
     use_addition_r3: bool = False,
     computed_mismatch: dict[int, list[dict] | None] | None = None,
-) -> list[Sample]:
+) -> tuple[list[Sample], int]:
     """Merge each leaf's root-to-leaf node records into one raw sample, in commit order.
 
-    Leaves whose turns all truncate away are dropped. Each sample's metadata
+    Leaves whose turns all truncate away are dropped, and the second return
+    value counts them. Each sample's metadata
     carries the ``leaf`` descriptor plus the flat TITO bookkeeping keys for
     the downstream pick/post-process hooks (the per-leaf counterpart of the
     session metadata a v1 sample receives whole).
@@ -68,6 +69,7 @@ def build_leaf_material(
     already computed for its path, so that path is not re-rendered and re-tokenized.
     """
     material: list[Sample] = []
+    num_branches_dropped_by_max_seq_len = 0
     for leaf in state.tree.leaves():
         path = leaf.path_nodes()
         records = [node.record for node in path]
@@ -83,6 +85,7 @@ def build_leaf_material(
         if max_seq_len is not None:
             turns = truncate_samples_by_total_tokens(turns, max_seq_len, registry.tokenizer)
         if not turns:
+            num_branches_dropped_by_max_seq_len += 1
             continue
         if use_addition_r3:
             sample = merge_samples_with_addition_r3(args, turns, records, registry.tokenizer)
@@ -111,4 +114,4 @@ def build_leaf_material(
             flat["tito_session_mismatch"] = mismatch
         sample.metadata = {**(sample.metadata or {}), **flat}
         material.append(sample)
-    return material
+    return material, num_branches_dropped_by_max_seq_len
