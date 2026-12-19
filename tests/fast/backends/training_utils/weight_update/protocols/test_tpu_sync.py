@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
@@ -199,11 +200,13 @@ def test_fsdp_shard_block(rank_1_of_4_mesh) -> None:
     assert _fsdp_shard_block(_dtensor((8, 4), (8, 1), [Shard(1)])) == _ShardBlock(dim=1, count=4, index=1)
     assert _fsdp_shard_block(_dtensor((4, 8, 16), (4, 8, 4), [Shard(2)])) == _ShardBlock(dim=2, count=4, index=1)
 
-    # Uneven splits, replicated, and Partial placements fall back to None.
+    # Uneven splits, replicated, Partial, and _StridedShard placements fall back to None.
     assert _fsdp_shard_block(_dtensor((6, 16), (2, 16), [Shard(0)])) is None
     assert _fsdp_shard_block(_dtensor((8, 6), (8, 2), [Shard(1)])) is None
     assert _fsdp_shard_block(_dtensor((8, 16), (8, 16), [Replicate()])) is None
     assert _fsdp_shard_block(_dtensor((8, 16), (8, 16), [Partial()])) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (2, 16), [_StridedShard(0, split_factor=2)])) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (8, 4), [_StridedShard(1, split_factor=2)])) is None
 
     # 2D mesh (edp_shard=2, ep=2) on rank 1 -> mesh coordinate (0, 1).
     mesh_2d = init_device_mesh("cpu", (2, 2), mesh_dim_names=("edp_shard", "ep"))
@@ -217,8 +220,9 @@ def test_fsdp_shard_block(rank_1_of_4_mesh) -> None:
     assert _fsdp_shard_block(_dtensor((8, 16), (4, 16), [Shard(0), Replicate()], mesh_2d)) == _ShardBlock(0, 2, 0)
     assert _fsdp_shard_block(_dtensor((8, 16), (8, 8), [Replicate(), Shard(1)], mesh_2d)) == _ShardBlock(1, 2, 1)
     assert _fsdp_shard_block(_dtensor((8, 16), (8, 8), [Shard(1), Replicate()], mesh_2d)) == _ShardBlock(1, 2, 0)
-    # Multi-axis sharding is not a single-axis block -> None.
+    # Multi-axis sharding and FSDP2+TP strided sharding are not contiguous single-axis blocks -> None.
     assert _fsdp_shard_block(_dtensor((8, 16), (4, 8), [Shard(0), Shard(1)], mesh_2d)) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (2, 16), [_StridedShard(0, split_factor=2), Shard(0)], mesh_2d)) is None
 
 
 def test_full_shape_and_manifest_preserve_mixed_dtypes() -> None:
