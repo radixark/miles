@@ -664,6 +664,7 @@ def _config_args(
     *,
     update_weight_transfer_mode: str = "broadcast",
     multimodal_token_space_processing: bool = False,
+    debug_rollout_only: bool = False,
     **overrides: object,
 ) -> Namespace:
     base = dict(
@@ -705,6 +706,7 @@ def _config_args(
         true_on_policy_mode=False,
         update_weight_transfer_mode=update_weight_transfer_mode,
         multimodal_token_space_processing=multimodal_token_space_processing,
+        debug_rollout_only=debug_rollout_only,
     )
 
 
@@ -970,6 +972,19 @@ def test_rollout_only_accepts_media_without_token_space(monkeypatch):
     validate_torchtitan_args(
         _args(titan_model_name="qwen3_5", multimodal_keys={"image": "images"}, debug_rollout_only=True)
     )
+
+
+def test_rollout_only_token_space_does_not_require_a_vision_trainer(tmp_path, single_gpu_dims):
+    """The actor still builds a config for parallelism before it skips trainer construction."""
+    from miles.backends.torchtitan_utils.config import build_trainer_config
+
+    config = build_trainer_config(
+        _config_args(debug_rollout_only=True, multimodal_token_space_processing=True),
+        hf_assets_path=_checkpoint_dir(tmp_path, tie_word_embeddings=False),
+        lr_total_steps=1,
+        dump_subdir="x",
+    )
+    assert not config.frozen_vision_tower
 
 
 def test_the_frozen_tower_refuses_a_model_that_never_reads_media(tmp_path, single_gpu_dims):
