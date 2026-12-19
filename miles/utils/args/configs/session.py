@@ -82,7 +82,8 @@ class SessionConfig(BaseConfig):
             choices=[t.value for t in TITOTokenizerType],
             help="TITO tokenizer type for pretokenized prefix reuse. "
             "Controls how token IDs are computed for messages appended after "
-            "the pretokenized prefix in multi-turn agentic sessions.",
+            "the pretokenized prefix in multi-turn agentic sessions. "
+            "With --debug-train-only, miles.rollout.multimodal_sft_rollout renders SFT episodes with it.",
         ),
     ] = "default"
     allow_stop_token_replace: A[

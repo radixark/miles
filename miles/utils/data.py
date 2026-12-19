@@ -83,6 +83,38 @@ def read_file(path):
     yield from reader
 
 
+def without_arrow_nulls(message: dict[str, Any]) -> dict[str, Any]:
+    """A Parquet row's ``message`` as its JSON row: Arrow gives every message, content part and nested map of a file
+    every field any of them has, as null, where a template reads a null as a value (``'image_url' in part``, a null
+    ``reasoning_content`` or ``reasoning_effort``). Parquet cannot carry a JSON null apart from an absent field, so
+    only a Parquet row's messages pass through this."""
+    return {
+        key: (
+            [_call_without_nulls(call) for call in value]
+            if key == "tool_calls" and isinstance(value, list)
+            else _without_nulls(value)
+        )
+        for key, value in message.items()
+        if value is not None or key == "content"
+    }
+
+
+def _call_without_nulls(call: Any) -> Any:
+    # A call's arguments, flat or under ``function``, are its tool's own values, where a null is one: they pass as is.
+    if not isinstance(call, dict):
+        return _without_nulls(call)
+    clean = {"arguments": lambda value: value, "function": _call_without_nulls}
+    return {key: clean.get(key, _without_nulls)(value) for key, value in call.items() if value is not None}
+
+
+def _without_nulls(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _without_nulls(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [_without_nulls(item) for item in value]
+    return value
+
+
 def _parse_generalized_path(s: str):
     if (m := re.match(r"^(?P<real_path>.*)@\[(?P<start>-?\d*):(?P<end>-?\d*)\]$", s)) is not None:
         path = m.group("real_path")
@@ -216,14 +248,18 @@ class Dataset:
         token_space_processing=False,
     ):
         origin_samples = []
+        parquet = _parse_generalized_path(path)[0].endswith(".parquet")
         for data in read_file(path):
             # Both chat templates and multimodal inputs require conversation format (list of message dicts)
             as_conversation = apply_chat_template or (multimodal_keys is not None)
             prompt = _build_messages(data, prompt_key, as_conversation, multimodal_keys)
+            if parquet and isinstance(prompt, list):
+                prompt = [without_arrow_nulls(message) for message in prompt]
 
             metadata = data.get(metadata_key) or {}
             tools = None
-            if tool_key is not None and tool_key in data:
+            # A Parquet row without the column's tools holds a null.
+            if tool_key is not None and data.get(tool_key) is not None:
                 tools = data[tool_key]
                 if isinstance(tools, str):
                     tools = json.loads(tools)

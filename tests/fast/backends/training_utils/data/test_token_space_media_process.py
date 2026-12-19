@@ -228,16 +228,25 @@ class _ImageProcessor(BaseImageProcessor):
 
 
 @pytest.mark.parametrize(
-    ("backend", "image_processor", "expected"),
+    ("backend", "image_processor", "device", "expected"),
     [
-        ("auto", _ImageProcessor(), "cuda:3"),
-        ("pil", _ImageProcessor(), None),
-        ("auto", object(), None),
-        ("auto", None, None),
+        ("auto", _ImageProcessor(), torch.device("cuda", 3), "cuda:3"),
+        ("auto", _ImageProcessor(), torch.device("cpu"), "cpu"),
+        ("pil", _ImageProcessor(), torch.device("cuda", 3), None),
+        ("pil", _ImageProcessor(), torch.device("cpu"), None),
+        ("auto", object(), torch.device("cuda", 3), None),
+        ("auto", None, torch.device("cuda", 3), None),
     ],
-    ids=["image-processor", "pil-backend", "not-an-image-processor", "tokenizer-only"],
+    ids=[
+        "image-processor",
+        "image-processor-on-cpu",
+        "pil-backend",
+        "pil-on-cpu",
+        "not-an-image-processor",
+        "tokenizer-only",
+    ],
 )
-def test_image_device_follows_the_engine_wrapper(monkeypatch, backend, image_processor, expected):
+def test_image_device_follows_the_engine_wrapper(monkeypatch, backend, image_processor, device, expected):
     """A trainer that preprocesses images on another device than the engines computes other pixels."""
     from sglang.srt.multimodal import serving_preprocessing
 
@@ -253,11 +262,11 @@ def test_image_device_follows_the_engine_wrapper(monkeypatch, backend, image_pro
     hf_processor = type("Processor", (), attributes)()
 
     image_device = token_space_media_process._image_device(
-        hf_processor, image_processor_backend=backend, device=torch.device("cuda", 3)
+        hf_processor, image_processor_backend=backend, device=device
     )
 
     assert image_device == expected
-    assert calls == ([3] if expected else [])
+    assert calls == ([3] if expected == "cuda:3" else [])
 
 
 def test_placement_and_mrope_come_from_sglang(monkeypatch):

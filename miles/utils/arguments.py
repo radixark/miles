@@ -1548,10 +1548,11 @@ def miles_validate_args(args):
 
     validate_log_probs_backend_args(args)
 
-    if not args.use_session_server and args.tito_model != TITOTokenizerType.DEFAULT.value:
+    # A train-only run reads it too: multimodal_sft_rollout renders episodes as the RL run's session server does.
+    if not (args.use_session_server or args.debug_train_only) and args.tito_model != TITOTokenizerType.DEFAULT.value:
         raise ValueError(
-            f"--tito-model={args.tito_model} requires --use-session-server; "
-            "this flag only configures the session-server TITO middleware."
+            f"--tito-model={args.tito_model} requires --use-session-server or --debug-train-only; "
+            "it configures the session-server TITO middleware, or the renderer of a train-only SFT run."
         )
 
     # DEFAULT uses the checkpoint's native or caller-provided template. Its

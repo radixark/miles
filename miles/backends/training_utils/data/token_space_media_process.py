@@ -264,6 +264,9 @@ def _image_device(hf_processor, *, image_processor_backend: str, device: torch.d
     image_processor = getattr(hf_processor, "image_processor", None)  # config-access-exempt: tokenizer-only processors
     if image_processor_backend == "pil" or not isinstance(image_processor, BaseImageProcessor):
         return None
+    # SGLang's helper names the engine's GPU by index, and a CPU device has none (it would give "cuda:None").
+    if device.type == "cpu":
+        return "cpu"
     image_device = fast_image_processor_device(
         hf_processor, base_gpu_id=device.index, rl_on_policy_target=None, true_on_policy_enabled=False
     )

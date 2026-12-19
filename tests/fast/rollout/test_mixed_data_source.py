@@ -373,3 +373,16 @@ class TestSha256:
         _write_jsonl(Path(datasets["code"]["path"]), ["edited"])
         with pytest.raises(ValueError, match="'code' changed since the checkpoint"):
             _make_source(tmp_path, datasets).load(tmp_path / "ckpt")
+
+
+def test_a_parquet_dataset_in_the_mix_reads_each_row_as_its_json_row(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    rows = [
+        {"input": [{"role": "user", "content": "Hi."}], "label": "a", "tools": [{"type": "function"}]},
+        {"input": [{"role": "user", "content": "Bye.", "name": "x"}], "label": "b"},
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), tmp_path / "chat.parquet")
+    source = _make_source(tmp_path, {"chat": {"path": str(tmp_path / "chat.parquet"), "samples_per_step": 2}})
+
+    assert [sample.prompt for sample in source.datasets["chat"].origin_samples] == [row["input"] for row in rows]

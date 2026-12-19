@@ -80,6 +80,67 @@ def test_mixed_dataset_uses_processor_only_for_structured_prompts(tmp_path) -> N
     assert processor.prompts == [multimodal_prompt]
 
 
+_PARQUET_ROWS = [
+    {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Look."}, {"type": "image", "image": "a.png"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Seen."}], "reasoning_content": "Easy."},
+        ],
+        "tools": [{"type": "function", "function": {"name": "look", "parameters": {"type": "object"}}}],
+    },
+    {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Hi."}]},
+            {"role": "assistant", "content": None},
+        ]
+    },
+]
+
+
+def test_a_parquet_dataset_reads_each_row_as_its_json_row(tmp_path) -> None:
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path / "rows.parquet"
+    pq.write_table(pytest.importorskip("pyarrow").Table.from_pylist(_PARQUET_ROWS), path)
+
+    dataset = Dataset(
+        f"{path}@[0:2]", tokenizer=None, processor=None, max_length=None, prompt_key="messages", tool_key="tools"
+    )
+
+    assert [sample.prompt for sample in dataset.samples] == [row["messages"] for row in _PARQUET_ROWS]
+    assert [sample.metadata.get("tools") for sample in dataset.samples] == [_PARQUET_ROWS[0]["tools"], None]
+
+
+def test_a_parquet_datasets_tool_calls_keep_their_null_arguments_in_either_shape(tmp_path) -> None:
+    pa, pq = pytest.importorskip("pyarrow"), pytest.importorskip("pyarrow.parquet")
+    function = {"name": "search", "arguments": {"query": "cats", "limit": None}}
+    wrapped = {"id": "c0", "type": "function", "function": function}
+    flat = {"id": "c1", "name": "search", "arguments": {"query": "dogs", "limit": None}}
+    messages = [
+        {"role": "user", "content": "Find cats and dogs."},
+        {"role": "assistant", "content": "", "tool_calls": [wrapped, flat]},
+        {"role": "tool", "content": "3 cats", "tool_call_id": "c0"},
+        {"role": "tool", "content": "2 dogs", "tool_call_id": "c1"},
+    ]
+    path = tmp_path / "rows.parquet"
+    pq.write_table(pa.Table.from_pylist([{"messages": messages}]), path)
+
+    (sample,) = Dataset(str(path), tokenizer=None, processor=None, max_length=None, prompt_key="messages").samples
+
+    assert sample.prompt == messages
+
+
+def test_a_json_dataset_keeps_its_rows_nulls(tmp_path) -> None:
+    messages = [{"role": "user", "content": "Hi.", "name": None}, {"role": "assistant", "content": None}]
+    path = tmp_path / "rows.jsonl"
+    path.write_text(json.dumps({"messages": messages, "tools": None}) + "\n")
+
+    (sample,) = Dataset(
+        str(path), tokenizer=None, processor=None, max_length=None, prompt_key="messages", tool_key="tools"
+    ).samples
+
+    assert sample.prompt == messages and "tools" not in sample.metadata
+
+
 def test_token_space_dataset_keeps_ordered_media_refs_without_a_processor(tmp_path, monkeypatch) -> None:
     first, second = tmp_path / "first.png", tmp_path / "second.png"
     first.write_bytes(b"first")
