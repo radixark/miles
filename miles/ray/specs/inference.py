@@ -252,7 +252,7 @@ class SessionServerSpec(BaseCommandSpec):
     def launch_command(self, ctx: LaunchCommandContext) -> str:
         args = ctx.args
         interpreter_prefix = self.interpreter_prefix
-        (router_addrs,) = ctx.pool_addrs[compute_router_pool_id(0)]
+        (router_addrs,) = ctx.pool_addrs[compute_router_pool_id(args.sglang.primary_model_index)]
         session_config = compute_session_server_config(
             args,
             host=args.session_server_ip or ctx.self_addrs["primary"].host,

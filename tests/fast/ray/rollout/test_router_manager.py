@@ -31,6 +31,23 @@ sglang:
 """
 
 
+_EVAL_FIRST_CONFIG = """\
+sglang:
+  - name: eval
+    model_path: /fake/eval-model
+    update_weights: false
+    server_groups:
+      - worker_type: regular
+        num_gpus: 4
+        num_gpus_per_engine: 4
+  - name: actor
+    server_groups:
+      - worker_type: regular
+        num_gpus: 8
+        num_gpus_per_engine: 2
+"""
+
+
 def _make_two_model_args(tmp_path: Path) -> Namespace:
     config_path = tmp_path / "sglang_config.yaml"
     config_path.write_text(_TWO_MODEL_CONFIG)
@@ -138,6 +155,29 @@ class TestResolveRouterAddrs:
         }
         assert args.sglang_model_routers == {"actor": ("10.0.0.9", 30000), "ref": ("10.0.0.9", 30001)}
         assert (args.sglang_router_ip, args.sglang_router_port) == ("10.0.0.9", 30000)
+
+    async def test_the_policy_is_the_primary_even_after_an_eval_model(self, monkeypatch, tmp_path: Path):
+        config_path = tmp_path / "sglang_config.yaml"
+        config_path.write_text(_EVAL_FIRST_CONFIG)
+        args = make_args(
+            sglang_config=str(config_path),
+            rollout_num_gpus=8,
+            num_gpus_per_node=8,
+            eval_num_gpus=4,
+            sglang_router_ip=None,
+            sglang_router_port=None,
+            sglang_model_routers=None,
+        )
+
+        async def _fake_wait_router_ready(*, model_idx: int, provider) -> HostAndPort:
+            return HostAndPort(host="10.0.0.9", port=30000 + model_idx)
+
+        monkeypatch.setattr("miles.ray.rollout.router_manager.wait_router_ready", _fake_wait_router_ready)
+
+        await resolve_router_addrs(args, router_providers=[object(), object()])
+
+        assert [model.role for model in args.sglang.models] == ["eval", "policy"]
+        assert (args.sglang_router_ip, args.sglang_router_port) == ("10.0.0.9", 30001)
 
     async def test_an_externally_configured_router_is_rejected(self):
         """External router mode was removed, so a pre-set router address means a misconfigured run."""

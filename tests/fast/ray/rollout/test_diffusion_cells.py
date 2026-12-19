@@ -20,6 +20,8 @@ _YAML = (
     "      - {worker_type: regular, num_gpus: 1}\n"
     "  - name: generator\n    model_path: /models/Z-Image-Turbo\n    update_weights: false\n    server_groups:\n"
     "      - {worker_type: regular, engine_kind: diffusion, num_gpus: 2}\n"
+    "  - name: judge\n    model_path: /models/judge\n    update_weights: false\n    role: reward\n"
+    "    server_groups:\n      - {worker_type: regular, num_gpus: 2}\n"
 )
 
 
@@ -85,7 +87,7 @@ class _Provider:
         return None
 
 
-def _cell_info(*, cell_id: str, model_id: str, gpu_offset: int) -> CellInfo:
+def _cell_info(*, cell_id: str, model_id: str, gpu_offset: int, gpus: int = 1) -> CellInfo:
     return CellInfo(
         cell_id=cell_id,
         pool_id=f"pool-{model_id}",
@@ -95,7 +97,7 @@ def _cell_info(*, cell_id: str, model_id: str, gpu_offset: int) -> CellInfo:
         meta=dict(
             model_id=model_id,
             worker_type="regular",
-            num_gpus_per_engine=1,
+            num_gpus_per_engine=gpus,
             gpu_offset=gpu_offset,
             sglang_api_key=None,
             needs_offload=False,
@@ -105,13 +107,16 @@ def _cell_info(*, cell_id: str, model_id: str, gpu_offset: int) -> CellInfo:
     )
 
 
-async def _make_servers(tmp_path, cells: list[CellInfo]):
+async def _make_servers(tmp_path, cells: list[CellInfo], *, gpus: int):
+    """``gpus`` is how many GPUs each generator and judge engine has."""
     path = tmp_path / "sglang.yaml"
-    path.write_text(_YAML)
-    args = make_args(sglang_config=str(path), rollout_num_gpus=4, router="miles", hf_checkpoint="/models/policy")
+    path.write_text(_YAML.replace("num_gpus: 2}", f"num_gpus: {2 * gpus}, num_gpus_per_engine: {gpus}}}"))
+    args = make_args(
+        sglang_config=str(path), rollout_num_gpus=2 + 4 * gpus, router="miles", hf_checkpoint="/models/policy"
+    )
     lock = ContextLock("InferenceController")
     provider = _Provider()
-    router_addrs = {name: HostAndPort(host="127.0.0.1", port=1) for name in ("policy", "ref", "generator")}
+    router_addrs = {name: HostAndPort(host="127.0.0.1", port=1) for name in ("policy", "ref", "generator", "judge")}
     servers = await create_rollout_servers(args, lock, engine_provider=provider, router_addrs=router_addrs)
     async with lock:
         for info in cells:
@@ -136,45 +141,58 @@ async def _dispose(servers, lock, provider) -> None:
         engine.close()
 
 
-@pytest.fixture
-async def generator_and_policy(tmp_path):
+@pytest.fixture(params=[1, 2])
+async def one_cell_per_model(tmp_path, request):
+    gpus = request.param
     servers, lock, provider = await _make_servers(
         tmp_path,
         [
-            _cell_info(cell_id="gen-0", model_id="generator", gpu_offset=2),
+            _cell_info(cell_id="gen-0", model_id="generator", gpu_offset=2, gpus=gpus),
+            _cell_info(cell_id="judge-0", model_id="judge", gpu_offset=2 + 2 * gpus, gpus=gpus),
             _cell_info(cell_id="policy-0", model_id="policy", gpu_offset=0),
+            _cell_info(cell_id="ref-0", model_id="ref", gpu_offset=1),
         ],
+        gpus=gpus,
     )
     yield servers, lock, provider
     await _dispose(servers, lock, provider)
 
 
-class TestDiffusionCellControl:
+class TestGenerationControl:
     @pytest.mark.parametrize(
         ("op", "kwargs"),
         [("pause_generation", {"mode": "abort"}), ("continue_generation", {}), ("flush_cache", {}), ("abort_all", {})],
     )
-    async def test_generation_control_never_reaches_a_diffusion_engine(self, generator_and_policy, op, kwargs):
-        """The engine has none of these routes; the controller sends them to every model on a hot restart."""
-        servers, lock, provider = generator_and_policy
-        async with lock:
-            await getattr(servers["generator"], op)(**kwargs)
-            await getattr(servers["policy"], op)(**kwargs)
-        assert provider.engines["gen-0"].paths == []
-        assert len(provider.engines["policy-0"].paths) == 1
+    async def test_the_controller_reaches_every_engine_but_a_diffusion_engine(self, one_cell_per_model, op, kwargs):
+        """A diffusion engine has none of these routes; a reward judge takes them like any other text model."""
+        servers, lock, provider = one_cell_per_model
+        controller = InferenceController.__new__(InferenceController)
+        controller.servers = servers
+        controller.context_lock = lock
+        await getattr(controller, op)(**kwargs)
+        assert {name: len(engine.paths) for name, engine in provider.engines.items()} == {
+            "gen-0": 0,
+            "judge-0": 1,
+            "policy-0": 1,
+            "ref-0": 1,
+        }
 
 
 class TestPolicyEngineCount:
-    async def test_generator_engines_are_left_out_of_the_policy_count(self, tmp_path):
-        """With them counted, one policy engine beside two generator engines is sent 3x its request cap."""
+    @pytest.mark.parametrize("gpus", [1, 2])
+    async def test_only_policy_engines_are_in_the_policy_count(self, tmp_path, gpus):
+        """With them counted, one policy engine beside two generators and two judges is sent 5x its request cap."""
         servers, lock, provider = await _make_servers(
             tmp_path,
             [
                 _cell_info(cell_id="policy-0", model_id="policy", gpu_offset=0),
                 _cell_info(cell_id="ref-0", model_id="ref", gpu_offset=1),
-                _cell_info(cell_id="gen-0", model_id="generator", gpu_offset=2),
-                _cell_info(cell_id="gen-1", model_id="generator", gpu_offset=3),
+                _cell_info(cell_id="gen-0", model_id="generator", gpu_offset=2, gpus=gpus),
+                _cell_info(cell_id="gen-1", model_id="generator", gpu_offset=2 + gpus, gpus=gpus),
+                _cell_info(cell_id="judge-0", model_id="judge", gpu_offset=2 + 2 * gpus, gpus=gpus),
+                _cell_info(cell_id="judge-1", model_id="judge", gpu_offset=2 + 3 * gpus, gpus=gpus),
             ],
+            gpus=gpus,
         )
         controller = InferenceController.__new__(InferenceController)
         controller.servers = servers
@@ -185,5 +203,5 @@ class TestPolicyEngineCount:
         finally:
             await _dispose(servers, lock, provider)
 
-        # The frozen text ref still counts, as it did before diffusion engines existed.
+        # The frozen text ref has the policy role by default, so it still counts as it always has.
         assert (state.engine_count, state.gpu_count, state.eval_engine_count) == (2, 2, 0)

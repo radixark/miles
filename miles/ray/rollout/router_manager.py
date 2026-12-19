@@ -53,7 +53,7 @@ async def resolve_router_addrs(args, *, router_providers: Sequence[BaseWorkerPro
 
     if SNAPSHOT_TESTING_ENABLED:
         dynamic_port = args.sglang_router_port is None
-    primary = router_addrs[config.models[0].name]
+    primary = router_addrs[config.models[config.primary_model_index].name]
     args.sglang_router_ip = primary.host
     args.sglang_router_port = primary.port
     args.sglang_model_routers = {name: (addr.host, addr.port) for name, addr in router_addrs.items()}
