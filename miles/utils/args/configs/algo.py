@@ -313,7 +313,7 @@ class AlgoConfig(BaseConfig):
         bool,
         Arg(
             help=(
-                "Requires --use-rollout-routing-replay and --use-session-server v1. SGLang reuses the MoE "
+                "Requires --use-rollout-routing-replay and --use-session-server (v1 or v2). SGLang reuses the MoE "
                 "routes it first computed for a session's tokens whenever it re-prefills them, and refuses a turn "
                 "whose routes it no longer holds, which aborts that sample. See docs/advanced/miles-router.md."
             )
