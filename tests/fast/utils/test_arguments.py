@@ -447,7 +447,7 @@ class TestExternalRolloutValidation:
 
     def test_the_external_pd_router_flag_is_accepted_with_external_engines(self):
         """This is the only channel external PD has, so the guard must not close it."""
-        args = self._parse(EXTERNAL_ARGS + ["--rollout-external-router-pd"])
+        args = self._parse(EXTERNAL_ARGS + ["--rollout-external-router-pd", "--pause-generation-mode", "in_place"])
 
         miles_validate_args(args)
 
@@ -455,7 +455,7 @@ class TestExternalRolloutValidation:
 
     def test_the_same_args_stay_legal_on_an_internal_run(self):
         """The guards are about the combination, so each half alone must keep working."""
-        args = self._parse(["--prefill-num-servers", "1", "--num-rollout", "1"])
+        args = self._parse(["--prefill-num-servers", "1", "--num-rollout", "1", "--pause-generation-mode", "in_place"])
 
         miles_validate_args(args)
 
@@ -5646,9 +5646,11 @@ class TestPdWeightUpdateValidation:
         base = dict(
             prefill_num_servers=None,
             rollout_external_router_pd=False,
+            pause_generation_mode="in_place",
             debug_train_only=False,
             deploy_component="all",
             debug_rollout_only=False,
+            debug_skip_weight_update=False,
             rollout_routed_expert_format=None,
             update_weight_transfer_mode="broadcast_packed",
             hf_checkpoint=None,
@@ -5668,6 +5670,24 @@ class TestPdWeightUpdateValidation:
 
         args = self._ns(debug_rollout_only=True, update_weight_transfer_mode="disk-delta")
         _check_pd_weight_update_args(args, sglang=self._make_pd_sglang())
+
+    @pytest.mark.parametrize(
+        "topology", [["--prefill-num-servers", "1"], [*EXTERNAL_ARGS, "--rollout-external-router-pd"]]
+    )
+    def test_pd_requires_in_place_even_when_the_pause_mode_is_omitted(self, topology):
+        args = _parse_megatron_args(topology)
+        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize("mode", ["retract", "abort"])
+    def test_pd_rejects_other_pause_modes_only_for_weight_updates(self, mode):
+        args = self._ns(pause_generation_mode=mode)
+        arguments_module._check_pd_weight_update_args(args)
+        config = self._make_pd_sglang()
+        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+            arguments_module._check_pd_weight_update_args(args, sglang=config)
+        args.debug_skip_weight_update = True
+        arguments_module._check_pd_weight_update_args(args, sglang=config)
 
     def test_full_parse_checks_pd_after_loading_the_server_groups(self, tmp_path: Path) -> None:
         config = tmp_path / "pd.yaml"
@@ -5755,7 +5775,7 @@ class TestPdWeightUpdateValidation:
             ],
             base_args={"moe_runner_backend": "auto", "moe_a2a_backend": "none", "quantization": None},
         )
-        args = self._ns(update_weight_transfer_mode="disk-delta")
+        args = self._ns(update_weight_transfer_mode="disk-delta", pause_generation_mode="retract")
         assert is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
         assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang, weight_updates_only=True)
         _check_pd_weight_update_args(args, sglang=frozen_pd_sglang)
