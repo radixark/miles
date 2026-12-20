@@ -9,7 +9,6 @@ from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 from miles.backends.megatron_utils.megatron_config import CRITIC_ROLE
-from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
@@ -577,10 +576,6 @@ class TrainerController:
         alive_cells = [c for c in self._cells if c.is_alive]
         if not alive_cells:
             raise NonRetryableError("No alive cells, therefore cannot update weights")
-        # A trainer can order only its own session. Keep both halves of a PD fleet in the same session.
-        roles = info.engine_worker_types or ()
-        if WorkerType.PREFILL in roles and WorkerType.DECODE in roles:
-            alive_cells = alive_cells[:1]
         splitted_infos = [info[sli] for sli in split_evenly(len(info.engine_cell_ids), len(alive_cells))]
         cells_and_splitted_infos = [
             (c, s) for c, s in zip(alive_cells, splitted_infos, strict=True) if s.engine_cell_ids

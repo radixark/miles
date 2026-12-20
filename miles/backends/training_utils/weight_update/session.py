@@ -7,11 +7,9 @@ resume. Callers gate driver-only calls (typically global rank 0) themselves.
 import asyncio
 import logging
 from argparse import Namespace
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future
-from typing import Any
+from collections.abc import Mapping, Sequence
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
 from miles.utils import async_utils
 from miles.utils.arguments import driver_owns_generation_pause
@@ -19,35 +17,8 @@ from miles.utils.arguments import driver_owns_generation_pause
 logger = logging.getLogger(__name__)
 
 
-def _partition_pd_updaters(
-    cell_updaters: Sequence[_RolloutCellUpdater],
-) -> tuple[list[_RolloutCellUpdater], list[_RolloutCellUpdater]]:
-    """Split updaters into (prefill/regular, decode) so PD pause/resume runs Prefill before Decode."""
-    prefill_and_other = [u for u in cell_updaters if u.worker_type != WorkerType.DECODE]
-    decode = [u for u in cell_updaters if u.worker_type == WorkerType.DECODE]
-    return prefill_and_other, decode
-
-
-def _run_pd_ordered(
-    cell_updaters: Sequence[_RolloutCellUpdater],
-    submit_fn: Callable[[_RolloutCellUpdater], Future[Any]],
-) -> None:
-    """Run Prefill/regular updaters to completion before Decode; still issue Decode if the first phase fails."""
-    first_error: Exception | None = None
-    for phase_updaters in _partition_pd_updaters(cell_updaters):
-        if not phase_updaters:
-            continue
-        try:
-            async_utils.wait_futures([submit_fn(updater) for updater in phase_updaters])
-        except Exception as error:
-            if first_error is None:
-                first_error = error
-    if first_error is not None:
-        raise first_error
-
-
 def maybe_pause_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUpdater]) -> None:
-    """Quiesce the engines for a weight write (Prefill before Decode in PD mode).
+    """Quiesce the engines for a weight write.
 
     in_place pausing freezes requests and resumes them against their existing
     KV cache, so flushing would discard exactly what that mode preserves.
@@ -55,9 +26,9 @@ def maybe_pause_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUpd
     if driver_owns_generation_pause(args):
         return
     mode = args.pause_generation_mode
-    _run_pd_ordered(cell_updaters, lambda updater: updater.submit_client_call("pause_generation", mode=mode))
+    async_utils.wait_futures([updater.submit_client_call("pause_generation", mode=mode) for updater in cell_updaters])
     if mode != "in_place":
-        _run_pd_ordered(cell_updaters, lambda updater: updater.submit_client_call("flush_cache"))
+        async_utils.wait_futures([updater.submit_client_call("flush_cache") for updater in cell_updaters])
 
 
 def pause_pipeline_parallel_engines(args: Namespace, engines: Sequence[SGLangApiClient]) -> list[SGLangApiClient]:
@@ -110,10 +81,9 @@ def resume_engines(engines: Sequence[SGLangApiClient], *, raise_errors: bool = T
 
 
 def maybe_resume_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUpdater]) -> None:
-    """Resume generation after a weight write (Prefill before Decode so decode rebootstrap sees a live prefill)."""
     if driver_owns_generation_pause(args):
         return
-    _run_pd_ordered(cell_updaters, lambda updater: updater.submit_client_call("continue_generation"))
+    async_utils.wait_futures([updater.submit_client_call("continue_generation") for updater in cell_updaters])
 
 
 def weight_update_selector(*, speculative_algorithm: str | None, enable_mtp_training: bool) -> str:
