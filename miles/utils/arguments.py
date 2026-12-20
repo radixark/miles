@@ -143,7 +143,8 @@ def _resolve_rollout_functions(args) -> None:
             )
             assert args.pause_generation_mode != "in_place", (
                 "--fully-async --colocate releases the KV cache to make room for training, so the "
-                "in_place promise to keep it cannot hold: use --pause-generation-mode retract"
+                "in_place promise to keep it cannot hold. Use separate GPUs for PD weight updates or "
+                "--pause-generation-mode retract for non-PD engines."
             )
             assert not (
                 args.offload_rollout and "weight" in args.offload_rollout_level and args.update_weights_interval > 1
@@ -1342,12 +1343,16 @@ def _check_pd_transfer_mode(args, *, sglang: SglangConfig | None = None) -> None
         return
     if not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
         return
-    validate_pd_transfer_mode(args.update_weight_transfer_mode)
+    validate_pd_weight_update_modes(args)
 
 
-def validate_pd_transfer_mode(mode: str) -> None:
-    if (message := _UNSUPPORTED_PD_TRANSFER_MODES.get(mode)) is not None:
+def validate_pd_weight_update_modes(args) -> None:
+    if (message := _UNSUPPORTED_PD_TRANSFER_MODES.get(args.update_weight_transfer_mode)) is not None:
         raise AssertionError(message)
+    if not args.debug_skip_weight_update and args.pause_generation_mode != "in_place":
+        raise AssertionError(
+            "PD weight updates require --pause-generation-mode in_place. Paused KV transfers can block cache flush."
+        )
 
 
 def _check_pd_weight_update_args(
@@ -2044,6 +2049,23 @@ def miles_validate_args(args, *, defer_sglang_checks: bool = False):
     assert (
         args.tpu_sync_registration_timeout > 0
     ), f"--tpu-sync-registration-timeout must be positive, got {args.tpu_sync_registration_timeout!r}"
+    args.rollout_external = _compute_rollout_external(args)
+    assert not (
+        args.prefill_num_servers is not None and args.rollout_external
+    ), "prefill_num_servers cannot be set with external rollout engines; use --rollout-external-router-pd."
+
+    assert not (
+        args.sglang_config is not None and args.rollout_external
+    ), "sglang_config cannot be set with external rollout engines; the topology comes from discovery."
+
+    assert not (
+        args.rollout_external_router_pd and not args.rollout_external
+    ), "--rollout-external-router-pd only applies to external rollout engines; internally launched engines infer PD from the sglang config."
+
+    assert not (
+        args.sglang_config is not None and args.prefill_num_servers is not None
+    ), "sglang_config and prefill_num_servers are mutually exclusive. Use server_groups in the YAML config instead."
+
     _check_pd_transfer_mode(args)
     if args.update_weight_transfer_mode == "p2p":
         assert not args.colocate, (
@@ -2429,7 +2451,6 @@ def miles_validate_args(args, *, defer_sglang_checks: bool = False):
         args.use_routing_replay = True
     _validate_rollout_routing_replay_forcing(args)
 
-    args.rollout_external = _compute_rollout_external(args)
     args.custom_inference_engine_provider_path = _compute_custom_inference_engine_provider_path(args)
 
     args.worker_comm_backend = resolve_worker_comm_backend(
@@ -2467,22 +2488,6 @@ def miles_validate_args(args, *, defer_sglang_checks: bool = False):
         ), f"args.rollout_max_prompt_len ({args.rollout_max_prompt_len}) must be smaller than args.max_seq_len ({args.max_seq_len}) so that there is at least one generated token to compute loss."
 
     _validate_rollout_data_yaml_config(args)
-
-    assert not (
-        args.prefill_num_servers is not None and args.rollout_external
-    ), "prefill_num_servers cannot be set with external rollout engines; use --rollout-external-router-pd."
-
-    assert not (
-        args.sglang_config is not None and args.rollout_external
-    ), "sglang_config cannot be set with external rollout engines; the topology comes from discovery."
-
-    assert not (
-        args.rollout_external_router_pd and not args.rollout_external
-    ), "--rollout-external-router-pd only applies to external rollout engines; internally launched engines infer PD from the sglang config."
-
-    assert not (
-        args.sglang_config is not None and args.prefill_num_servers is not None
-    ), "sglang_config and prefill_num_servers are mutually exclusive. Use server_groups in the YAML config instead."
 
     if args.qkv_format == "bshd":
         assert args.train_backend == "megatron", "bshd format is only supported for megatron backend."
