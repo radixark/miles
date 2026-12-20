@@ -73,10 +73,9 @@ def detect_fuse_mount(path: Path | str, *, mounts_path: Path = Path("/proc/mount
     """
     try:
         mount_lines = mounts_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+        resolved_str = str(_resolve_with_existing_ancestor(Path(path)))
+    except (OSError, RuntimeError):
         return None
-
-    resolved_str = str(_resolve_with_existing_ancestor(Path(path)))
     best_match: tuple[int, str, str] | None = None
     for line in mount_lines:
         parts = line.split()

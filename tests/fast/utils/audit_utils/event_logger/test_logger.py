@@ -109,3 +109,16 @@ class TestDetectFuseMount:
             str(real_dir),
         )
         assert detect_fuse_mount(real_dir / "events", mounts_path=tmp_path / "does_not_exist") is None
+
+    def test_returns_none_on_permission_error_or_symlink_loop(self, tmp_path: Path, monkeypatch) -> None:
+        mounts = self._write_mounts(tmp_path, ["/dev/sda1 / ext4 rw 0 0", "ubench-logs /gcs fuse rw 0 0"])
+        monkeypatch.setattr(
+            "miles.utils.audit_utils.event_logger.logger._resolve_with_existing_ancestor",
+            lambda _p: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+        assert detect_fuse_mount(tmp_path / "events", mounts_path=mounts) is None
+        monkeypatch.setattr(
+            "miles.utils.audit_utils.event_logger.logger._resolve_with_existing_ancestor",
+            lambda _p: (_ for _ in ()).throw(RuntimeError("Symlink loop")),
+        )
+        assert detect_fuse_mount(tmp_path / "events", mounts_path=mounts) is None
