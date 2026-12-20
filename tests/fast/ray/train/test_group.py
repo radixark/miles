@@ -1657,6 +1657,7 @@ def _make_partial_target_controller(cells: list[_FakeTrainerCell], *, timeout: f
     controller = TrainerController.__new__(TrainerController)
     controller.args = SimpleNamespace(
         indep_dp=False,
+        pause_generation_mode="in_place",
         debug_skip_weight_update=False,
         debug_train_only=False,
         debug_rollout_only=False,
@@ -1734,19 +1735,21 @@ class TestUpdateWeightsFromEveryAliveCell:
         cell = _FakeTrainerCell(cell_index=0)
         controller = _make_partial_target_controller([cell])
         controller.args.indep_dp = True
+        controller.args.pause_generation_mode = "retract"
         setattr(controller.args, option, True)
         info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
         await controller.update_weights(info=info)
         assert _targets_of(cell) == [["rollout-0", "rollout-1"]]
 
-    async def test_independent_trainer_rejects_pd_first_discovered_at_dispatch(self):
-        cell = _FakeTrainerCell(cell_index=0)
-        controller = _make_partial_target_controller([cell])
-        controller.args.indep_dp = True
+    @pytest.mark.parametrize("indep_dp, num_cells", [(True, 1), (False, 2)])
+    async def test_cannot_split_pd_first_discovered_at_dispatch(self, indep_dp, num_cells):
+        cells = [_FakeTrainerCell(cell_index=i) for i in range(num_cells)]
+        controller = _make_partial_target_controller(cells)
+        controller.args.indep_dp = indep_dp
         info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
         with pytest.raises(NonRetryableError, match="--indep-dp"):
             await controller.update_weights(info=info)
-        assert _targets_of(cell) == []
+        assert all(not _targets_of(cell) for cell in cells)
 
     async def test_the_targets_are_split_disjointly_across_the_alive_trainer_cells(self):
         """Sending every engine from one cell wastes the other senders' links and their bandwidth."""
@@ -1800,17 +1803,14 @@ class TestUpdateWeightsFromEveryAliveCell:
             await controller.update_weights(info=info)
         assert _targets_of(cell) == []
 
-    async def test_prefill_and_decode_share_one_session_even_with_multiple_live_trainers(self):
-        cells = [_FakeTrainerCell(cell_index=i) for i in range(2)]
-        controller = _make_partial_target_controller(cells)
+    async def test_separate_trainer_rejects_pd_retract_before_dispatch(self):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.pause_generation_mode = "retract"
         info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
-
-        await controller._update_weights_on_every_alive_cell(
-            info, debug_weight_update_id="pd", rollout_id=None, export_dir=None
-        )
-
-        assert _targets_of(cells[0]) == [["rollout-0", "rollout-1"]]
-        assert _targets_of(cells[1]) == []
+        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+            await controller.update_weights(info=info)
+        assert _targets_of(cell) == []
 
     async def test_the_targets_are_shared_only_among_the_cells_that_are_alive(self):
         """A share handed to a dead cell would leave its engines on the previous weights."""

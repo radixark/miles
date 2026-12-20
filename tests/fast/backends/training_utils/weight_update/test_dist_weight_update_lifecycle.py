@@ -350,6 +350,7 @@ class TestFinalizationFailure:
         calls = []
         updater = _make_updater(
             _make_engines(calls, failing_method="end_weight_update", failing_engine_index=lost),
+            pause_generation_mode="in_place",
             weight_update_ft=True,
         )
         updater.args = updater.args.model_copy(update={"colocate": False, "update_weight_transfer_mode": "p2p"})
@@ -367,7 +368,7 @@ class TestFinalizationFailure:
         engines = _make_engines(calls, failing_method="update_weight_version", failing_engine_index=0)
         if backup_prefill:
             engines.append(_RecordingApiClient(calls, 2))
-        updater = _make_updater(engines, weight_update_ft=True)
+        updater = _make_updater(engines, weight_update_ft=True, pause_generation_mode="in_place")
         updater.args = updater.args.model_copy(update={"colocate": False, "update_weight_transfer_mode": "p2p"})
         cells = list(updater.protocol.cell_updaters_of_cell_id.values())
         cells[0].worker_type = WorkerType.PREFILL

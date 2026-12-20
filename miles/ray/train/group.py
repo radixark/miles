@@ -22,7 +22,7 @@ from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils import object_store
 from miles.utils.args.runtime import TrainerConfig
-from miles.utils.arguments import supports_partial_target_weight_update, validate_pd_transfer_mode
+from miles.utils.arguments import supports_partial_target_weight_update, validate_pd_weight_update_modes
 from miles.utils.async_utils import AsyncioGatherUtils, gather_and_raise_first
 from miles.utils.audit_utils.event_analyzer import analyzer as event_analyzer
 from miles.utils.audit_utils.event_logger.logger import get_event_logger, is_event_logger_initialized
@@ -508,7 +508,7 @@ class TrainerController:
             and info.engine_worker_types
             and any(role in (WorkerType.PREFILL, WorkerType.DECODE) for role in info.engine_worker_types)
         ):
-            validate_pd_transfer_mode(self.args.update_weight_transfer_mode)
+            validate_pd_weight_update_modes(self.args)
 
         if supports_partial_target_weight_update(self.args):
             output = await self._update_weights_on_every_alive_cell(
@@ -588,12 +588,17 @@ class TrainerController:
         alive_cells = [c for c in self._cells if c.is_alive]
         if not alive_cells:
             raise NonRetryableError("No alive cells, therefore cannot update weights")
-        # A trainer can order only its own session. Keep both halves of a PD fleet in the same session.
         roles = info.engine_worker_types or ()
-        if WorkerType.PREFILL in roles and WorkerType.DECODE in roles:
-            if self.args.indep_dp and not self.args.debug_rollout_only and not self.args.debug_skip_weight_update:
-                raise NonRetryableError("--indep-dp cannot split a PD weight update across independent trainer cells")
-            alive_cells = alive_cells[:1]
+        if (
+            WorkerType.PREFILL in roles
+            and WorkerType.DECODE in roles
+            and (self.args.indep_dp or len(alive_cells) > 1)
+            and not self.args.debug_rollout_only
+            and not self.args.debug_skip_weight_update
+        ):
+            raise NonRetryableError(
+                "PD weight updates require one trainer cell to check both roles before publication. Disable --indep-dp."
+            )
         splitted_infos = [info[sli] for sli in split_evenly(len(info.engine_cell_ids), len(alive_cells))]
         cells_and_splitted_infos = [
             (c, s) for c, s in zip(alive_cells, splitted_infos, strict=True) if s.engine_cell_ids

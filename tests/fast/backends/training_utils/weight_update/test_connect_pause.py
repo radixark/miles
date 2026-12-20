@@ -5,17 +5,21 @@ init blocks in that collective while the next stage blocks receiving an in-fligh
 hangs unless no micro-batch is in flight. SGLang's pause is a flag, not a count, so one sender resuming after
 its own join would unpause the engines while another sender is still joining."""
 
+import asyncio
 from argparse import Namespace
 from types import SimpleNamespace
 
 import pytest
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.training_utils.weight_update import updater as updater_module
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocols.broadcast import UpdateWeightFromDistributed
 from miles.backends.training_utils.weight_update.protocols.cuda_ipc import UpdateWeightFromTensor
 from miles.backends.training_utils.weight_update.receiver_pool import ReceiverPools
+from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
+from miles.backends.training_utils.weight_update.session import maybe_pause_engines, maybe_resume_engines
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 
 
@@ -74,6 +78,38 @@ def _info(engines) -> SimpleNamespace:
         engine_cell_ids=[f"cell-{i}" for i in range(n)],
         snapshot_cell_id_to_hashes={},
     )
+
+
+def test_pd_reconnect_preserves_roles_without_serializing_in_place_updates(monkeypatch):
+    updater, _ = _updater(
+        monkeypatch,
+        [],
+        joins=False,
+        fully_async=True,
+        pause_generation_mode="in_place",
+        ft_components=[],
+        update_weight_engine_request_timeout=2.0,
+    )
+    pause = asyncio.Barrier(2)
+    resume = asyncio.Barrier(2)
+
+    class Engine:
+        async def pause_generation(self, mode):
+            assert mode == "in_place"
+            await pause.wait()
+
+        async def continue_generation(self):
+            await resume.wait()
+
+    info = _info([Engine(), Engine()])
+    info.engine_worker_types = [WorkerType.DECODE, WorkerType.PREFILL]
+    cells = create_rollout_cell_updaters(updater.args, info.rollout_engines, info.engine_cell_ids)
+    updater.protocol.cell_updaters_of_cell_id = cells
+    updater.reconnect(info)
+
+    assert [cell.worker_type for cell in cells.values()] == info.engine_worker_types
+    maybe_pause_engines(updater.args, list(cells.values()))
+    maybe_resume_engines(updater.args, list(cells.values()))
 
 
 class TestRankZeroPausesOnceAroundEverySendersJoin:
