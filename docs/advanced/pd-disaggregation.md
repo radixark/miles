@@ -20,7 +20,7 @@ PD disaggregation splits them into two pools, each sized for its own workload.
 ## Enable
 
 ```bash
---prefill-num-servers 2
+--prefill-num-servers 2 --pause-generation-mode in_place
 ```
 
 `--prefill-num-servers` is a Miles-native flag added by
@@ -67,22 +67,18 @@ sglang:
 
 ## Weight Updates in PD Mode
 
-Check the Miles revision on both the driver and trainer before using this table.
-The table assumes [#5489](https://github.com/radixark/miles/pull/5489)
-and its parent changes. In particular, [#5482](https://github.com/radixark/miles/pull/5482)
-orders control operations for all transports and [#5486](https://github.com/radixark/miles/pull/5486)
-compares FP8 scale formats across groups. Worker authentication and startup verification have
-separate prerequisites below.
+PD weight updates require `--pause-generation-mode in_place` on the trainer. The default `retract` and explicit `abort` are rejected because a paused KV transfer can prevent the cache flush from completing. A frozen PD model or an inference-only deployment does not require this flag.
+
+Use [Miles #5489](https://github.com/radixark/miles/pull/5489) and its parent changes on the driver and trainer. Miles pauses both pools concurrently and keeps their KV caches. After the update, at least one receiver in each pool must publish the new version before generation resumes.
 
 | Setting | Supported with PD | Conditions |
 |---|---|---|
 | `broadcast` or `broadcast_packed` | Yes | Use separate GPUs for packed transfers. The trainer must pack mixed-dtype buckets and every prefill and decode receiver must support unpacking them. MXFP4 routed experts on separate GPUs require `broadcast_packed`. Both modes require [fault tolerance](/advanced/fault-tolerance) to be disabled for `rollout` and `weight_update`. |
 | `--update-weight-transfer-mode p2p` | Yes | Use Mooncake or NIXL on separate GPUs with rollout `pp_size: 1`. This mode excludes [LoRA](/advanced/lora). See [P2P Weight Transfer](/advanced/p2p-weight-transfer). |
-| `--pause-generation-mode in_place` | Yes | Prefill pauses before decode and resumes first so decode can reconnect. The ongoing requests retain their KV cache. |
-| `--sglang-api-key` | With matching builds | [Miles #5491](https://github.com/radixark/miles/pull/5491) sends the worker key during registration. [Router #38](https://github.com/radixark/sgl-router-for-miles/pull/38) and [SGLang #59196](https://github.com/sgl-project/sglang/pull/59196) are also required for authenticated forwarding and rebootstrap. Prefill must accept the key that decode sends during rebootstrap. |
+| `--sglang-api-key` | With matching builds | [Miles #5491](https://github.com/radixark/miles/pull/5491) sends the worker key during registration. [Router #38](https://github.com/radixark/sgl-router-for-miles/pull/38) is required for authenticated forwarding. |
 | `--sglang-enable-prefill-weight-versions` | Limited | The router merges spans in top-level metadata on non-streaming responses. Chat sessions read choice-level metadata and can miss those spans. Disable HiCache and decode KV offload. When decode reuses transferred KV across updates, the recorded version may reflect the receiver's version and understate `prefill_lag`. |
-| `--fully-async --colocate` with `in_place` or rollout fault tolerance | No | Colocation has additional backend and offload constraints. Choose separate GPUs for the example above. |
-| `--indep-dp` (including training fault tolerance) with PD P2P | No | Independent trainers cannot coordinate prefill and decode during partial updates. |
+| `--fully-async --colocate` | No | Colocated fully asynchronous training releases the KV cache. Use separate GPUs for PD weight updates in this mode. |
+| `--indep-dp` (including training fault tolerance) with PD P2P | No | Independent trainers cannot verify that both pools published the version before resuming. |
 | `disk-delta`, `http-lora`, `tpu-sync`, `ici` | No | The restrictions apply to updatable PD models. A frozen PD reward model alone does not restrict the actor's transfer mode. |
 | Different FP8 MoE scale formats | No | When UE8M0 requantization applies to blockwise FP8 experts, both pools must accept the same scale format. Different backends can still select the same format. |
 

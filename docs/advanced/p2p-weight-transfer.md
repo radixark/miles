@@ -24,7 +24,7 @@ The rollout engines publish their weight addresses for the writes with `--sglang
 ### Heterogeneous Disaggregated PD
 
 Use a Miles build that includes [#5489](https://github.com/radixark/miles/pull/5489)
-and its parent changes. The [PD guide](/advanced/pd-disaggregation) shows a
+and its parent changes. Set `--pause-generation-mode in_place`. The [PD guide](/advanced/pd-disaggregation) shows a
 TP4 prefill and TP8 decode configuration. Both engines have a rank zero, but
 one needs a quarter of a TP-sharded tensor and the other needs an eighth.
 
