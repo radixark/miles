@@ -162,6 +162,7 @@ def test_a_distributed_optimizer_import_scatters_only_in_finish(monkeypatch):
         "_build_cast_main_to_params_fn",
         lambda optimizer, precision_aware: lambda: calls.append("cast"),
     )
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: calls.append("clear"))
     model = [SimpleNamespace(start_param_sync=lambda force_sync: calls.append("sync"))]
     members = DistributedOptimizerMembers(slots, None, model, precision_aware=False)
