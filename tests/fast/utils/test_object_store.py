@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from pydantic import TypeAdapter, ValidationError
@@ -233,6 +234,23 @@ class TestRayObjectStore:
             pass
         store.remove(ref)
         _assert_roundtrip_equal(store.get(ref).value, data)
+
+    def test_roundtrip_preserves_narrow_routed_experts_dtypes(self):
+        """Narrow uint8/int16 rollout_routed_experts survive store.put/get without widening."""
+        args = Namespace(object_store_backend="ray", worker_comm_backend="ray")
+        store = object_store.init_instance(args)
+
+        data = _make_rollout_data()
+        u8_rows = np.array([[[1, 2], [3, 255]], [[4, 5], [6, 7]]], dtype=np.uint8)
+        i16_rows = np.array([[[1, 300], [-1, -1]]], dtype=np.int16)
+        data["rollout_routed_experts"] = [u8_rows, i16_rows]
+
+        ref = store.put(value=data, value_spec=ROLLOUT_DATA_VALUE_SPEC)
+        with store.get(ref) as fetched:
+            _assert_roundtrip_equal(fetched, data)
+            assert [arr.dtype for arr in fetched["rollout_routed_experts"]] == [np.uint8, np.int16]
+            np.testing.assert_array_equal(fetched["rollout_routed_experts"][0], u8_rows)
+            np.testing.assert_array_equal(fetched["rollout_routed_experts"][1], i16_rows)
 
     def test_get_instance_requires_init(self):
         """get_instance asserts when init_instance was never called."""

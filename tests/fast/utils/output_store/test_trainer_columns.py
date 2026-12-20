@@ -103,7 +103,11 @@ def assert_same_column(store, inline, name, objects):
         if isinstance(i, torch.Tensor):
             assert s.dtype == i.dtype and torch.equal(s, i), name
         elif isinstance(i, np.ndarray):
-            assert s.dtype == i.dtype, name
+            if name == "rollout_routed_experts":
+                # Inline raw-int32 payloads narrow to uint8 (or int16 after -1 tool padding) on decode.
+                assert s.dtype == np.int32 and i.dtype in (np.uint8, np.int16), name
+            else:
+                assert s.dtype == i.dtype, name
             np.testing.assert_array_equal(s, i, err_msg=name)
         else:
             assert s == i, name

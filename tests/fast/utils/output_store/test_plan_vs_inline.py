@@ -236,7 +236,10 @@ def test_store_sample_equals_inline_sample(seed):
     if R3 in plan.fields:
         # The column is the segments; replay reads their rows.
         rows = read_rows(columns["rollout_routed_experts"], objects)
-        assert rows.dtype == inline.rollout_routed_experts.dtype == np.int32
+        assert rows.dtype == np.int32
+        # Inline raw-int32 payloads with values in [1, 63] narrow to uint8 on decode
+        # (promoted to int16 if tool-observation -1 padding was appended).
+        assert inline.rollout_routed_experts.dtype in (np.uint8, np.int16)
         np.testing.assert_array_equal(rows, inline.rollout_routed_experts)
     if INDEXER in plan.fields:
         rows = read_rows(columns["rollout_indexer_topk"], objects)

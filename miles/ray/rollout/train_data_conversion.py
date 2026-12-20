@@ -38,6 +38,8 @@ ROLLOUT_DATA_TENSOR_DTYPES = {
     "rollout_sampling_mask_offsets": "int64",
     "teacher_log_probs": "float32",
     "opd_reverse_kl": "float32",
+    # Trainer-side dtype; wire arrays may be any of ROUTED_EXPERTS_DTYPES (uint8/int16/int32)
+    # because ROLLOUT_DATA_VALUE_SPEC uses codec="typed_ragged" without casting.
     "rollout_routed_experts": "int32",
     "rollout_indexer_topk": "int32",
 }
