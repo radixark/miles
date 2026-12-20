@@ -12,17 +12,11 @@ logger = logging.getLogger(__name__)
 
 
 class _RolloutCellUpdater:
-    def __init__(
-        self,
-        args: Namespace,
-        cell_id: str,
-        api_client: SGLangApiClient,
-        worker_type: WorkerType = WorkerType.REGULAR,
-    ) -> None:
+    def __init__(self, args: Namespace, cell_id: str, api_client: SGLangApiClient) -> None:
         self._args = args
         self.cell_id = cell_id
         self._api_client = api_client
-        self.worker_type = worker_type
+        self.worker_type = WorkerType.REGULAR
         self._error: BaseException | None = None
 
     @property
@@ -57,9 +51,7 @@ class _RolloutCellUpdater:
 
 
 def create_rollout_cell_updaters(
-    args: Namespace,
-    rollout_engines: Sequence[SGLangApiClient],
-    engine_cell_ids: Sequence[str],
+    args: Namespace, rollout_engines: Sequence[SGLangApiClient], engine_cell_ids: Sequence[str]
 ) -> dict[str, _RolloutCellUpdater]:
     return {
         cell_id: _RolloutCellUpdater(args=args, cell_id=cell_id, api_client=api_client)
