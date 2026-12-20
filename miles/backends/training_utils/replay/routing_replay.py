@@ -32,6 +32,7 @@ def attach(args, data_iterators, num_microbatches, rollout_data, output_store=No
         rollout_data=rollout_data,
         output_store=output_store,
         align=align,
+        trie_packing=args.trie_packing,
     )
 
 
