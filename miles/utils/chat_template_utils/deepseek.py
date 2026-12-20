@@ -194,11 +194,22 @@ def stripped_content_whitespace(completion_text: str, content: str) -> str:
     return tail[: len(tail) - len(body)] if content and body.startswith(content) else ""
 
 
+def _wire_part(part: dict[str, Any]) -> dict[str, Any]:
+    # recipe's wire format knows image_url, not the internal image part the dataset pipeline builds,
+    # and it validates the URL's mime string. Rendering only emits the image placeholder token and the
+    # engine receives the real media as request refs, so the rendered URL is a canonical stand-in.
+    if part.get("type") == "image":
+        return {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}
+    return part
+
+
 def _wire_message(message: dict[str, Any]) -> dict[str, Any]:
     if CONTENT_LEADING_WHITESPACE_KEY in message:
         whitespace = message[CONTENT_LEADING_WHITESPACE_KEY]
         message = {k: v for k, v in message.items() if k != CONTENT_LEADING_WHITESPACE_KEY}
         message["content"] = whitespace + message["content"]
+    if isinstance(message.get("content"), list):
+        message = {**message, "content": [_wire_part(part) for part in message["content"]]}
     # sglang's chat endpoint renders a null content as "".
     return message if message.get("content") is not None else {**message, "content": ""}
 

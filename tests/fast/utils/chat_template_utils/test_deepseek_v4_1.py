@@ -49,3 +49,15 @@ def test_tito_binding(tmp_path):
     tok = _tok_with_model_type(tmp_path, "deepseek_v41")
     tito = DeepSeekV41TITOTokenizer(tok, chat_template_kwargs={"enable_thinking": False})
     assert tito.chat_template_kwargs["thinking"] is False
+
+
+def test_wire_message_renders_image_parts_as_image_url():
+    """recipe's wire schema rejects the internal image part; the URL is a stand-in, the placeholder matters."""
+    message = {
+        "role": "user",
+        "content": [{"type": "image", "image": "data:image/None;base64,AAA="}, {"type": "text", "text": "hi"}],
+    }
+    wired = deepseek._wire_message(message)
+    assert wired["content"][0] == {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}
+    assert wired["content"][1] == {"type": "text", "text": "hi"}
+    assert message["content"][0]["type"] == "image"  # the caller's message is untouched
