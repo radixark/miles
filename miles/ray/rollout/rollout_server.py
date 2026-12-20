@@ -180,43 +180,25 @@ class RolloutServer:
         )
 
     @requires_lock
-    async def _run_pd_ordered(self, call_cell: Callable[[ServerCell], Awaitable[Any]]) -> list[Any]:
-        """Run Prefill/regular cells before Decode; still issue Decode calls if the first phase fails."""
-        cells = self._addressable_cells()
-        prefill_and_other = [cell for cell in cells if cell.meta.worker_type != WorkerType.DECODE]
-        decode = [cell for cell in cells if cell.meta.worker_type == WorkerType.DECODE]
-        results: list[Any] = []
-        first_error: Exception | None = None
-        for phase_cells in (prefill_and_other, decode):
-            if not phase_cells:
-                continue
-            try:
-                results.extend(
-                    await async_utils.gather_and_raise_first(
-                        [
-                            asyncio.wait_for(call_cell(cell), timeout=self.args.update_weight_engine_request_timeout)
-                            for cell in phase_cells
-                        ]
-                    )
-                )
-            except Exception as error:
-                if first_error is None:
-                    first_error = error
-        if first_error is not None:
-            raise first_error
-        return results
+    async def _run_generation_control(self, call_cell: Callable[[ServerCell], Awaitable[Any]]) -> list[Any]:
+        return await async_utils.gather_and_raise_first(
+            [
+                asyncio.wait_for(call_cell(cell), timeout=self.args.update_weight_engine_request_timeout)
+                for cell in self._addressable_cells()
+            ]
+        )
 
     @requires_lock
     async def pause_generation(self, mode: str):
-        return await self._run_pd_ordered(lambda cell: cell.pause_generation(mode=mode))
+        return await self._run_generation_control(lambda cell: cell.pause_generation(mode=mode))
 
     @requires_lock
     async def continue_generation(self):
-        return await self._run_pd_ordered(lambda cell: cell.continue_generation())
+        return await self._run_generation_control(lambda cell: cell.continue_generation())
 
     @requires_lock
     async def flush_cache(self):
-        return await self._run_pd_ordered(lambda cell: cell.flush_cache())
+        return await self._run_generation_control(lambda cell: cell.flush_cache())
 
     @requires_lock
     def engine_keys(self) -> list[str]:
