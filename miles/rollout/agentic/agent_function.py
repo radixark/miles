@@ -44,13 +44,13 @@ _CHILD_BOOTSTRAP = (
 
 _PR_SET_PDEATHSIG = 1
 
-# frames on the child's result pipe: a report sent while the call runs, or the call's outcome
+# frames on the child's stdout: a report sent while the call runs, or the call's outcome
 _REPORT_FRAME, _OUTCOME_FRAME = b"r", b"o"
 _FRAME_HEADER_BYTES = 9  # frame kind + 8-byte payload length
 
 
 class _ResultPipe:
-    """The child's end of the pipe to the caller; agent threads may report concurrently."""
+    """The child's stdout, a socket to the caller; agent threads may report concurrently."""
 
     def __init__(self, file: BinaryIO):
         self._file = file
@@ -145,7 +145,9 @@ class _AgentProcess:
         return await asyncio.shield(self._exited)
 
     def send_signal(self, sig: signal.Signals) -> None:
-        # Popen signals only a process it has not reaped yet, checked under the lock its wait reaps with
+        # Popen skips a process it has already reaped. While the exit thread is still inside its wait, Popen cannot
+        # check and signals anyway: a pid reused in the moment between the exit and the reap would get it, as with
+        # asyncio's ThreadedChildWatcher.
         self._popen.send_signal(sig)
 
 
@@ -158,8 +160,8 @@ class _ClosingOnEof(asyncio.StreamReaderProtocol):
 async def _start_agent_process(env: dict[str, str]) -> _AgentProcess:
     """Start the agent process with ``Popen`` rather than the loop's subprocess support.
 
-    The rollout loop runs on uvloop wherever uvloop is installed: Ray's worker process sets uvloop's event loop policy
-    at startup unless ``RAY_USE_UVLOOP=0``. uvloop starts a subprocess by forking the whole rollout process, on the
+    Under Ray, the rollout loop runs on uvloop wherever uvloop is installed: Ray's worker process sets uvloop's event
+    loop policy at startup unless ``RAY_USE_UVLOOP=0``. uvloop starts a subprocess by forking the whole rollout process, on the
     loop itself: each start takes time that grows with the rollout process's memory (about 20 ms per GB on a cloud
     VM), and a step starts its processes one after another before any of them has its call. ``Popen`` starts one
     with vfork, in milliseconds whatever the memory."""

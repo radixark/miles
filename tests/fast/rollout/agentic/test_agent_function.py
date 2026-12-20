@@ -1,11 +1,14 @@
 """A ``subproc`` agent call runs in a child process yet behaves like the awaited coroutine."""
 
 import asyncio
+import contextlib
+import itertools
 import os
 import subprocess
 import sys
 import textwrap
 import time
+import warnings
 from pathlib import Path
 
 import pytest
@@ -17,6 +20,21 @@ from miles.rollout.agentic.rollout_limits import current_scope
 from miles.utils.test_utils import agent_function_stubs as stubs
 
 register_cpu_ci(est_time=30, suite="stage-b-cpu", labels=["rollout"])
+
+
+@pytest.fixture(autouse=True, params=["asyncio", "uvloop"])
+def event_loop_kind(request):
+    """Each test runs on asyncio's loop and, where uvloop is installed, on uvloop's, which the rollout loop runs on
+    under Ray and which starts subprocesses and closes transports differently."""
+    if request.param == "uvloop":
+        uvloop = pytest.importorskip("uvloop")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # event loop policies, deprecated in Python 3.14
+            asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+    yield request.param
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        asyncio.set_event_loop_policy(None)
 
 
 def _wait_for(path: Path, timeout_s: float = 60.0) -> bool:
@@ -71,6 +89,54 @@ def test_subproc_does_not_start_its_process_through_the_event_loop():
     finally:
         loop.close()
     assert reported["ppid"] == os.getpid()
+
+
+def _open_fds() -> set[int]:
+    return {int(fd) for fd in os.listdir("/dev/fd")}
+
+
+# a socket left for the garbage collector to close warns from its finalizer
+@pytest.mark.filterwarnings("error::ResourceWarning", "error::pytest.PytestUnraisableExceptionWarning")
+def test_a_call_cancelled_while_its_process_starts_leaves_nothing_behind(monkeypatch):
+    started: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args, **kwargs):
+        started.append(real_popen(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(agent_function.subprocess, "Popen", recording_popen)
+
+    async def cancel_after(loop_iterations: int) -> None:
+        call = asyncio.ensure_future(call_agent_function(stubs.report_pid, mode="subproc"))
+        for _ in range(loop_iterations):
+            await asyncio.sleep(0)
+        call.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await call
+        # take the fd numbers the cancel freed: a transport closing its fd a second time would close one of these
+        pipes = [os.pipe() for _ in range(4)]
+        await asyncio.sleep(0.05)
+        closed_twice = []
+        for fd in itertools.chain.from_iterable(pipes):
+            try:
+                os.fstat(fd)
+                os.close(fd)
+            except OSError:
+                closed_twice.append(fd)
+        assert not closed_twice, f"cancelled after {loop_iterations} loop iterations"
+
+    async def main() -> None:
+        await call_agent_function(stubs.report_pid, mode="subproc")  # the loop makes its own fds on first use
+        before = _open_fds()
+        # cancelled before the call starts, while each of its streams connects, and once it is running
+        for loop_iterations in range(8):
+            await cancel_after(loop_iterations)
+        assert _open_fds() == before
+
+    asyncio.run(main())
+    for process in started:
+        assert process.wait(timeout=60) is not None
 
 
 def test_what_the_agent_prints_does_not_reach_the_result():
