@@ -91,6 +91,27 @@ class AlgoConfig(BaseConfig):
             )
         ),
     ] = 3600.0
+    save_engine_weights_interval: A[
+        int | None,
+        Arg(
+            help=(
+                "Every N rollouts, and on the last one, the weight update also writes the weights it sends to the "
+                "rollout engines next to that step's checkpoint, in --save-engine-weights-format, so an engine can "
+                "start from the step. Must be a multiple of --save-interval and --update-weights-interval. Off when "
+                "unset."
+            )
+        ),
+    ] = None
+    save_engine_weights_format: A[
+        str,
+        Arg(
+            help=(
+                "'hf': the tensors the engines receive, as an HF checkpoint in the engines' format (quantized ones "
+                "included) that any engine loads; needs a weight transfer that gives every rank every bucket. "
+                "Any other value is an encoding the weight transfer protocol writes itself."
+            )
+        ),
+    ] = "hf"
     num_critic_only_steps: A[
         int,
         Arg(
@@ -243,14 +264,8 @@ class AlgoConfig(BaseConfig):
         Arg(
             action=argparse.BooleanOptionalAction,
             help=(
-                "Skip the standalone Megatron actor forward-only pass. With --use-rollout-logprobs, those log-"
-                "probs remain the old-policy baseline; otherwise detached training log-probs are reused and the"
-                " actor importance log-ratio is exactly 0. This requires a single optimizer step. The skipped "
-                "pass's rollout/log_probs metric is not emitted. Custom model providers and the before-train-"
-                "step hook must not make the training forward differ from the skipped forward. Left unset, the "
-                "pass is skipped exactly when the arguments show it is redundant (one optimizer step per rollout "
-                "and no option that reads the pass or makes the two forwards differ); "
-                "--no-skip-actor-forward-only always runs it."
+                "Skip separate actor scoring for one optimizer step per rollout. Megatron and TorchTitan "
+                "on TPU skip automatically when safe. Use --no-skip-actor-forward-only to keep scoring."
             ),
         ),
     ] = None
@@ -320,7 +335,7 @@ class AlgoConfig(BaseConfig):
                 "policy-gradient loss) are left out of training. With this flag the trainer still scores them, "
                 "forward only, so the rollout/* log-prob metrics and rollout/train_rollout_logprob_abs_diff keep "
                 "covering every sample but at most dp_size - 1, which cannot give every rank the same count. "
-                "Megatron backend without --indep-dp only."
+                "Requires a single pipeline stage without --indep-dp and, on torch-native, dynamic shapes."
             )
         ),
     ] = False

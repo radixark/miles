@@ -23,6 +23,7 @@ from miles.backends.torchtitan_utils import parallel as tp
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement, checkpoint_towers
+from miles.platforms.xpu import XpuPlatform
 from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora import arguments as lora_arguments
@@ -130,7 +131,7 @@ def test_an_async_save_of_lora_adapters_is_refused(monkeypatch):
     validate_torchtitan_args(_args(async_save=True))
 
 
-_TPU_FACTS = (
+_PLATFORM_FACTS = (
     "dynamic_shapes",
     "compile_backend",
     "triton_kernels",
@@ -141,6 +142,7 @@ _TPU_FACTS = (
     "weight_transfer_modes",
     "titan_fp8_rowwise",
     "titan_params_on_device",
+    "titan_auto_skip_actor_forward_only",
 )
 
 
@@ -151,7 +153,7 @@ def on_tpu(monkeypatch):
     spec = importlib.util.spec_from_file_location("_test_tpu_platform", Path(platforms.__file__).with_name("tpu.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    for fact in _TPU_FACTS:
+    for fact in _PLATFORM_FACTS:
         monkeypatch.setattr(platforms.current_platform, fact, getattr(module.TpuPlatform, fact))
     # the inner-attention swap still picks the TPU kernels by IS_TPU
     monkeypatch.setattr(platforms, "IS_TPU", True)
@@ -278,6 +280,54 @@ def test_tpu_weights_reach_disaggregated_engines_over_supported_modes(monkeypatc
     monkeypatch.delenv("MILES_TPU_SHARED_SLICE", raising=False)
     validate_torchtitan_args(_args(update_weight_transfer_mode="tpu-sync"))
     validate_torchtitan_args(_args(update_weight_transfer_mode="disk-delta"))
+
+
+@pytest.fixture
+def on_xpu(monkeypatch):
+    """The process platform takes XpuPlatform's facts."""
+    for fact in _PLATFORM_FACTS:
+        monkeypatch.setattr(platforms.current_platform, fact, getattr(XpuPlatform, fact))
+
+
+def test_the_triton_log_prob_kernel_is_refused_on_xpu(monkeypatch, on_xpu):
+    """miles.kernels' Triton kernels are CUDA Triton; XPU fails at startup, not at the first loss."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="Triton"):
+        validate_torchtitan_args(_args(log_probs_backend="fused"))
+    validate_torchtitan_args(_args(log_probs_backend="torch"))
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        dict(update_weight_transfer_mode="p2p"),
+        dict(update_weight_transfer_mode="disk-delta"),
+        dict(update_weight_transfer_mode="ici"),
+        dict(colocate=True),
+    ],
+)
+def test_xpu_weights_reach_disaggregated_engines_by_broadcast_or_http_lora_only(monkeypatch, on_xpu, unsupported):
+    """Every other mode has a CUDA call on its path: a CUDA replica, a CUDA stream, CUDA IPC."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or http-lora"):
+        validate_torchtitan_args(_args(**unsupported))
+    validate_torchtitan_args(_args(update_weight_transfer_mode="broadcast"))
+    validate_torchtitan_args(_args(update_weight_transfer_mode="http-lora"))
+
+
+def test_xpu_validation_ignores_the_static_shape_limits(monkeypatch, on_xpu):
+    """XPU compiles dynamic shapes as CUDA does, so no microbatch pads to --seq-length."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    validate_torchtitan_args(
+        _args(
+            use_dynamic_batch_size=True,
+            max_tokens_per_gpu=16384,
+            seq_length=3000,
+            max_seq_len=None,
+            rollout_max_response_len=2048,
+            expert_model_parallel_size=2,
+        )
+    )
 
 
 def test_gpu_validation_ignores_the_tpu_limits(monkeypatch):
@@ -525,7 +575,19 @@ def test_ici_sends_moe_experts_only_to_engines_of_one_expert_shard_group(
         parse_args_and_get_parser()
 
 
-def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("flags", "skip"),
+    [
+        ([], True),
+        (["--fully-async", "--use-tis", "--max-weight-staleness", "4"], True),
+        (["--no-skip-actor-forward-only"], False),
+        (["--global-batch-size", "4"], False),
+        (["--use-opd", "--opd-type", "sglang"], False),
+        (["--ci-test", "--no-enable-sample-ownership-checker"], False),
+        (["--use-pytorch-profiler", "--profile-target", "train_log_probs"], False),
+    ],
+)
+def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch, on_tpu, flags, skip):
     from transformers import Qwen3Config
 
     Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
@@ -548,16 +610,20 @@ def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch):
             "--rollout-num-gpus-per-engine",
             "4",
             "--rollout-batch-size",
-            "2",
+            "8",
             "--num-rollout",
             "1",
             "--micro-batch-size",
             "1",
             "--rollout-max-response-len",
             "1024",
+            "--global-batch-size",
+            "8",
+            *flags,
         ],
     )
     args, _ = parse_args_and_get_parser()
+    assert args.skip_actor_forward_only is skip
     assert args.tpu_sync_parallelism == 8
     assert args.tpu_sync_group_size == 16
     assert args.tpu_sync_registration_timeout == 120.0
@@ -648,6 +714,7 @@ def test_lora_targets_bypass_megatrons_native_spec(monkeypatch):
         lora_alpha=None,
         lora_adapter_path=None,
         lora_adapter_convert_save=None,
+        debug_rollout_only=False,
         lora_type="lora",
         target_modules="q_proj",
         exclude_modules=None,
@@ -860,6 +927,90 @@ def test_gated_delta_layers_get_the_tpu_gated_delta_and_attention_layers_tpu_fla
     assert set(inner) == {TpuGatedDeltaInnerAttention.Config, TpuFlashInnerAttention.Config}
 
 
+@pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
+def test_gpt_oss_grouped_linears_use_static_bias_only_on_tpu(request, tpu):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
+
+    from miles.backends.torchtitan_utils.config import build_model_config
+    from miles.backends.torchtitan_utils.models.gpt_oss.gpt_oss_moe import TpuGptOssGroupedLinear
+
+    if tpu:
+        request.getfixturevalue("on_tpu")
+    model = build_model_config(
+        _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"), parallelism=ParallelismConfig()
+    )
+    expected = TpuGptOssGroupedLinear if tpu else GptOssGroupedLinear
+    with torch.device("meta"):
+        for layer in model.layers:
+            experts = layer.feed_forward.routed_experts
+            for config in (experts.w13, experts.w2):
+                linear = config.build()
+                assert type(linear) is expected
+                assert linear.bias.shape == linear.weight.shape[:-1]
+
+
+@pytest.mark.parametrize("offsets, rows", [([2, 2, 5], 7), ([0, 0, 0], 4), ([1, 3, 5], 5)])
+def test_gpt_oss_static_bias_matches_torchtitan_forward_and_backward(offsets, rows):
+    pytest.importorskip("torchtitan")
+    from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
+
+    from miles.backends.torchtitan_utils.models.gpt_oss.gpt_oss_moe import TpuGptOssGroupedLinear
+
+    bias = torch.arange(12.0).reshape(3, 4).requires_grad_()
+    ends = torch.tensor(offsets, dtype=torch.int32)
+    expected = GptOssGroupedLinear._expand_grouped_bias(bias, ends, rows)
+    actual = TpuGptOssGroupedLinear._expand_grouped_bias(bias, ends, rows)
+    torch.testing.assert_close(actual, expected)
+    grad = torch.arange(actual.numel()).reshape_as(actual).float()
+    torch.testing.assert_close(torch.autograd.grad(actual, bias, grad), torch.autograd.grad(expected, bias, grad))
+
+
+def test_gpt_oss_tpu_sinks_follow_the_local_query_heads(rank_1_of_4_mesh):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.gpt_oss import build_model_config
+
+    from miles.backends.torchtitan_utils.config import _local_attention_sinks
+
+    attention = build_model_config("debugmodel", parallelism=ParallelismConfig()).layers[0].attention.build()
+    heads = attention.sinks.numel()
+    assert _local_attention_sinks(None, heads) is None
+    assert _local_attention_sinks(attention._apply_sinks, heads) is attention.sinks
+
+    local = torch.arange(heads // 4, dtype=torch.float32)
+    attention.sinks = torch.nn.Parameter(DTensor.from_local(local, rank_1_of_4_mesh, [Shard(0)]))
+    torch.testing.assert_close(_local_attention_sinks(attention._apply_sinks, heads // 4), local)
+    with pytest.raises(AssertionError, match="one sink per local head"):
+        _local_attention_sinks(attention._apply_sinks, heads)
+
+
+def test_tpu_flash_rejects_a_different_transform_with_the_same_name():
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import _local_attention_sinks
+
+    class GptOssAttention:
+        def _apply_sinks(self, out, lse):
+            return out
+
+    with pytest.raises(NotImplementedError, match="out_transform"):
+        _local_attention_sinks(GptOssAttention()._apply_sinks, 4)
+
+
+def test_gpt_oss_refuses_ulysses_on_tpu(on_tpu):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from miles.backends.torchtitan_utils.config import build_model_config
+
+    with pytest.raises(NotImplementedError, match="sinks are not sharded over CP"):
+        build_model_config(
+            _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"),
+            parallelism=ParallelismConfig(context_parallel_degree=2),
+        )
+
+
 def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
@@ -1068,6 +1219,23 @@ def test_the_loss_adapter_undoes_the_summed_dp_and_cp_gradients():
     loss, _ = adapter(torch.full((2,), 4.0), torch.zeros(2, dtype=torch.long))
     assert loss.item() == pytest.approx(1.0)
     assert adapter.collect() == [{"seen": True}]
+
+
+def test_under_cp_a_layout_that_scores_row_shards_gets_this_ranks_logits_and_the_cp_group():
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.loss import RLLossAdapter
+
+    adapter = RLLossAdapter(RLLossAdapter.Config())
+    adapter.set_context_parallel(SimpleNamespace(get_group=lambda: "cp-group"), gather_cp_logits=False)
+    seen = {}
+
+    def closure(pred, batch):
+        seen.update(shape=tuple(pred.shape), group=batch["logit_row_group"])
+        return pred.sum(), {}
+
+    adapter.arm([{"tokens": torch.zeros(1)}], closure, is_training=True)
+    adapter(torch.ones(3, 5), torch.zeros(3, dtype=torch.long))
+    assert seen == {"shape": (1, 3, 5), "group": "cp-group"}
 
 
 def test_resume_reads_from_load_and_writes_to_save(tmp_path, single_gpu_dims):
@@ -1377,6 +1545,41 @@ def rank_1_of_4_mesh():
         yield init_device_mesh("cpu", (4,))
     finally:
         dist.destroy_process_group()
+
+
+def test_gpt_oss_exports_fused_local_expert_weights_and_biases(monkeypatch, rank_1_of_4_mesh):
+    """The paired engine rank needs both projections and their biases in GPT-OSS checkpoint order."""
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.gpt_oss import build_model_config
+    from torchtitan.models.gpt_oss.state_dict_adapter import GptOssStateDictAdapter
+
+    monkeypatch.setattr(
+        titan_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    adapter = GptOssStateDictAdapter(build_model_config("20b", parallelism=ParallelismConfig()), None)
+    prefix = "layers.1.feed_forward.routed_experts"
+    gate_up = torch.arange(24.0).reshape(2, 2, 2, 3)
+    down = torch.arange(12.0).reshape(2, 3, 2)
+    local = {
+        f"{prefix}.w13.weight": gate_up,
+        f"{prefix}.w13.bias": gate_up[..., 0].contiguous(),
+        f"{prefix}.w2.weight": down,
+        f"{prefix}.w2.bias": down[..., 0].contiguous(),
+    }
+    state = {key: DTensor.from_local(tensor, rank_1_of_4_mesh, [Shard(0)]) for key, tensor in local.items()}
+    hf = "model.layers.1.mlp.experts"
+    expected = {
+        f"{hf}.gate_up_proj": gate_up.permute(0, 3, 2, 1).flatten(2),
+        f"{hf}.gate_up_proj_bias": gate_up[..., 0].transpose(1, 2).flatten(1),
+        f"{hf}.down_proj": down.transpose(1, 2),
+        f"{hf}.down_proj_bias": down[..., 0],
+    }
+    dtypes = {key: torch.bfloat16 for key in expected}
+    exported = dict(
+        titan_weight_iterator._local_experts(adapter, state, list(state), engine_size=4, engine_dtypes=dtypes)
+    )
+    torch.testing.assert_close(exported, {key: tensor.bfloat16() for key, tensor in expected.items()})
 
 
 def test_grouped_experts_go_out_only_under_an_even_split_in_torchtitans_layout(monkeypatch, rank_1_of_4_mesh):

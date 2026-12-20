@@ -473,6 +473,7 @@ def _engine(*, url: str, num_gpus: int) -> _ExternalEngineInfo:
         num_gpus=num_gpus,
         pp_size=1,
         disaggregation_bootstrap_port=None,
+        fp32_lm_head=False,
     )
 
 
@@ -526,9 +527,43 @@ class TestAPdFleetRoles:
                 num_gpus=1,
                 pp_size=1,
                 disaggregation_bootstrap_port=12090 if worker_type == WorkerType.PREFILL else None,
+                fp32_lm_head=False,
             )
             for index, worker_type in enumerate(worker_types)
         ]
 
         with pytest.raises(AssertionError, match="needs prefill and decode engines"):
             _assert_engines_match_args(args, engines=engines)
+
+
+class TestScoreCenteringFp32LmHeadWarning:
+    async def test_warns_once_for_engines_with_a_missing_or_false_flag(self, monkeypatch, caplog):
+        args = _make_args(["host1:8000", "host2:8000", "host3:8000"], loss_type="score_centering")
+        _install_payloads(
+            monkeypatch,
+            {
+                "http://host1:8000": {**_regular_payload(), "enable_fp32_lm_head": True},
+                "http://host2:8000": _regular_payload(),
+                "http://host3:8000": {**_regular_payload(), "enable_fp32_lm_head": False},
+            },
+        )
+
+        provider = StaticInferenceEngineWorkerProvider(args=args)
+        with caplog.at_level(logging.WARNING):
+            await provider.init()
+
+        assert len(provider.cell_infos) == 3
+        [warning] = [record.message for record in caplog.records if record.levelno == logging.WARNING]
+        assert "--enable-fp32-lm-head" in warning
+        assert "host2:8000" in warning and "host3:8000" in warning
+        assert "host1:8000" not in warning
+
+    @pytest.mark.parametrize("loss_type, enabled", [("score_centering", True), ("policy_loss", False)])
+    async def test_no_warning_when_enabled_or_not_needed(self, monkeypatch, caplog, loss_type, enabled):
+        args = _make_args(["host1:8000"], loss_type=loss_type)
+        _install_payloads(monkeypatch, {"http://host1:8000": {**_regular_payload(), "enable_fp32_lm_head": enabled}})
+
+        with caplog.at_level(logging.WARNING):
+            await StaticInferenceEngineWorkerProvider(args=args).init()
+
+        assert "--enable-fp32-lm-head" not in caplog.text

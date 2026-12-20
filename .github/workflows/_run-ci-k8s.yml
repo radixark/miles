@@ -96,11 +96,23 @@ jobs:
       SCRATCH_DIR: .ci-scratch
     steps:
       - name: Checkout repository
+        id: checkout
+        continue-on-error: true
         uses: actions/checkout@v4
-        with:
+        with: &miles-checkout
           ref: ${{ inputs.plan_already_resolved && inputs.ref || needs.plan.outputs.ref }}
           submodules: true
           persist-credentials: false
+
+      # A GitHub outage can outlast checkout's short fetch retries on the Kubernetes runner.
+      - name: Wait before retrying checkout
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 60
+
+      - name: Retry checkout of the same revision
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with: *miles-checkout
 
       # local actions load from the checked-out ref, which may predate them (/rerun-test, release CI)
       - name: Checkout CI actions
@@ -295,9 +307,10 @@ jobs:
               MILES_SCRIPT_CI_RUN true \
               MILES_TEST_ENABLE_INFINITE_RUN "$MILES_TEST_ENABLE_INFINITE_RUN"
             printf '%s\n' \
-              'export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT"' \
+              'export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$GITHUB_WORKSPACE/packages/miles-gpu-delta:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT"' \
               'mkdir -p "$TMPDIR"' \
               'cd "$GITHUB_WORKSPACE"' \
+              'if [ -d packages/miles-gpu-delta ]; then pip install -e packages/miles-gpu-delta --no-deps --no-build-isolation --break-system-packages; fi' \
               'python tests/ci/verify_source_resolution.py' \
               "$EXECUTE_COMMAND"
           } | kubectl exec --stdin --namespace "$K8S_NAMESPACE" "statefulset/$DRIVER_RELEASE" -- bash -euo pipefail -s \

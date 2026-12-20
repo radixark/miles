@@ -13,7 +13,7 @@ from miles.utils.misc import NodeProbeMixin
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand, fault_hook_controller
 from miles.utils.test_utils.fault_injector.models import FaultHookRecord
 from miles.utils.workers.rpc.server.app import create_rpc_app
-from miles.utils.workers.serving.utils import create_server_socket
+from miles.utils.workers.serving.utils import RPC_SERVER_TIMEOUT_KEEP_ALIVE_SECONDS, create_server_socket
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,9 @@ def serve_until_stopped(*, app: Any, port: int) -> None:
     try:
         with create_server_socket(port=port) as server_socket:
             logger.info(f"The rpc server listens on {server_socket.getsockname()}")
-            uvicorn.Server(uvicorn.Config(app)).run(sockets=[server_socket])
+            uvicorn.Server(uvicorn.Config(app, timeout_keep_alive=RPC_SERVER_TIMEOUT_KEEP_ALIVE_SECONDS)).run(
+                sockets=[server_socket]
+            )
         logger.error(f"The rpc server on port {port} stopped serving, so the process it lives in exits with it")
     except BaseException:
         logger.error(f"The rpc server on port {port} crashed, so the process it lives in exits with it", exc_info=True)

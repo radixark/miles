@@ -11,11 +11,12 @@ from miles.utils.output_store.plan import StorePlanError
 
 
 class TestAbort:
+    @pytest.mark.parametrize("dynamo_config", [None, object()], ids=["sglang", "dynamo"])
     @pytest.mark.parametrize("controller_fails", [False, True])
-    async def test_dynamo_aborts_managed_engines_and_still_runs_cleanup(self, monkeypatch, controller_fails):
+    async def test_aborts_managed_engines_and_still_runs_cleanup(self, monkeypatch, dynamo_config, controller_fails):
         args = Namespace(
             partial_rollout=True,
-            dynamo_config=object(),
+            dynamo_config=dynamo_config,
             sglang_router_ip="train-a",
             sglang_router_port=8000,
             sglang_model_routers={
@@ -29,7 +30,7 @@ class TestAbort:
             controller.abort_model.side_effect = ConnectionError("controller unavailable")
         provider = SimpleNamespace(get_handle=Mock(return_value=controller))
         state = SimpleNamespace(args=args, aborted=False, inference_controller_provider=provider)
-        discover = AsyncMock(side_effect=AssertionError("Dynamo has no SGLang /workers endpoint"))
+        discover = AsyncMock(side_effect=AssertionError("Managed abort must not discover workers through the router"))
         hook = AsyncMock()
         monkeypatch.setattr(inference_rollout_train, "get_worker_urls", discover)
         monkeypatch.setattr(inference_rollout_train, "call_agent_abort_hook", hook)
@@ -59,12 +60,13 @@ class TestAbort:
             await inference_rollout_train.abort(state, set(), rollout_id=0)
         discover.assert_not_awaited()
 
+    @pytest.mark.parametrize("dynamo_config", [None, object()], ids=["sglang", "dynamo"])
     @pytest.mark.parametrize("routers", [None, {}, {"a": ("router", 8000), "b": ("router", 8000)}])
-    async def test_dynamo_refuses_unknown_or_ambiguous_router_scope(self, monkeypatch, routers):
+    async def test_refuses_unknown_or_ambiguous_router_scope(self, dynamo_config, routers):
         controller = SimpleNamespace(abort_model=AsyncMock(), abort_all=AsyncMock())
         state = SimpleNamespace(
             args=Namespace(
-                dynamo_config=object(),
+                dynamo_config=dynamo_config,
                 sglang_router_ip="router",
                 sglang_router_port=8000,
                 sglang_model_routers=routers,
@@ -72,7 +74,7 @@ class TestAbort:
             aborted=False,
             inference_controller_provider=SimpleNamespace(get_handle=Mock(return_value=controller)),
         )
-        with pytest.raises(ValueError, match="Dynamo abort requires"):
+        with pytest.raises(ValueError, match="abort requires"):
             await inference_rollout_train.abort(state, set(), rollout_id=0)
         controller.abort_model.assert_not_awaited()
         controller.abort_all.assert_not_awaited()

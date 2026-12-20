@@ -1,0 +1,13 @@
+### 0
+ray stop
+  --grace-period 60 || true
+
+### 1
+python3 -c 'import socket, sys; socket.create_connection((sys.argv[1], 6379), timeout=2).close()' 10.0.0.1 2>/dev/null; echo $?
+
+### 2
+unset TPU_VISIBLE_CHIPS TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS && export PYTHONUNBUFFERED=1 MILES_RAY_NODE_RANK=1 && ray start
+  --address=10.0.0.1:6379
+  --num-gpus=8
+  --disable-usage-stats
+  --block
