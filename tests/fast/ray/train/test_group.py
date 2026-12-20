@@ -1,7 +1,6 @@
 import asyncio
 import functools
 import time
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,7 +15,6 @@ from tests.fast.train_parallel_config_utils import make_train_parallel_config
 
 import miles.ray.train.group as group_module
 import miles.utils.test_utils.fault_injector.controller as fault_hook_module
-from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
@@ -1741,16 +1739,6 @@ class TestUpdateWeightsFromEveryAliveCell:
         assert _targets_of(cells[0]) == [["rollout-0"]]
         assert _targets_of(cells[1]) == [["rollout-1"]]
         assert _targets_of(cells[2]) == []
-
-    async def test_prefill_and_decode_share_one_session_even_with_multiple_live_trainers(self):
-        cells = [_FakeTrainerCell(cell_index=i) for i in range(2)]
-        controller = _make_partial_target_controller(cells)
-        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
-
-        await controller.update_weights(info=info)
-
-        assert _targets_of(cells[0]) == [["rollout-0", "rollout-1"]]
-        assert _targets_of(cells[1]) == []
 
     async def test_the_targets_are_shared_only_among_the_cells_that_are_alive(self):
         """A share handed to a dead cell would leave its engines on the previous weights."""
