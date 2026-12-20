@@ -43,7 +43,12 @@ class RewardModelRolloutOnlyConfig(BaseConfig):
     custom_reward_post_process_path: A[
         CustomFunctionConfig | None,
         Arg(
-            help="Path to the custom function that will post process reward, by default it will be the normalization for grpo. ",
+            help=(
+                "Path to the custom function that will post process reward, by default it will be the normalization for grpo. "
+                "Numeric `np.ndarray` fields on `Sample` are marked read-only and shared with checkpoint snapshots; "
+                "replace them with a copy (`sample.x = sample.x.copy()`) instead of mutating in place, and do not "
+                "bypass the flag via `setflags(write=True)` or `torch.from_numpy()`."
+            ),
         ),
     ] = None
     custom_convert_samples_to_train_data_path: A[
@@ -52,7 +57,10 @@ class RewardModelRolloutOnlyConfig(BaseConfig):
             help=(
                 "Path to a custom function that converts samples to training data. "
                 "If set, this function will replace the default _convert_samples_to_train_data. "
-                "The function should have the signature `def convert_samples_to_train_data(args, samples) -> dict`."
+                "The function should have the signature `def convert_samples_to_train_data(args, samples) -> dict`. "
+                "Numeric `np.ndarray` fields on `Sample` are marked read-only and shared with checkpoint snapshots; "
+                "replace them with a copy (`sample.x = sample.x.copy()`) instead of mutating in place, and do not "
+                "bypass the flag via `setflags(write=True)` or `torch.from_numpy()`."
             ),
         ),
     ] = None

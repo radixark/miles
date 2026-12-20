@@ -37,7 +37,7 @@ def _has_immutable_base(array: np.ndarray) -> bool:
 
 
 def _freeze_ndarray(array: np.ndarray) -> np.ndarray:
-    """Return a read-only numeric array that cannot be mutated through the caller or its base buffer."""
+    """Return a read-only numeric array, sharing standalone owned or immutable-base buffers without copying."""
     if not array.flags.writeable and _has_immutable_base(array):
         return array
     if array.base is None and array.flags.owndata:
@@ -86,6 +86,18 @@ class _RolloutExecutorOutputSnapshotter:
     def capture(
         self, *, trainer_model_id: str | None, rollout_id: int, data: list[Sample], metadata: dict[str, Any]
     ) -> None:
+        """Store an isolated snapshot of a newly generated rollout batch for checkpoint replay.
+
+        Standalone owned numeric ``np.ndarray`` fields on exact ``Sample`` instances (e.g.
+        ``rollout_routed_experts``) are marked read-only in place via ``setflags(write=False)`` and shared
+        zero-copy with the snapshot; views backed by writable buffers are copied and marked read-only. Callers
+        that need to edit such an array must replace the attribute with a copy (e.g.
+        ``sample.x = sample.x.copy()``) rather than mutating it in place.
+
+        Note: NumPy's read-only flag is a convention, not a hard barrier; calling ``setflags(write=True)`` or
+        writing in place through ``torch.from_numpy()`` / ``torch.as_tensor()`` (which only emits a warning)
+        bypasses it and will corrupt the retained snapshot.
+        """
         key = _OutputSnapshotKey(trainer_model_id=trainer_model_id, rollout_id=rollout_id)
         assert key not in self._snapshots, (
             f"rollout {rollout_id} of trainer model {trainer_model_id} was captured before; "
@@ -100,6 +112,11 @@ class _RolloutExecutorOutputSnapshotter:
             del self._snapshots[stale]
 
     def get(self, *, trainer_model_id: str | None, rollout_id: int) -> "_OutputSnapshotEntry | None":
+        """Return an isolated clone of a restored batch for single-use replay, or ``None`` if absent.
+
+        Numeric ``np.ndarray`` fields on exact ``Sample`` instances are likewise read-only and shared with the
+        retained ``REPLAYED`` snapshot under the same replace-on-write convention as :meth:`capture`.
+        """
         if self._args.ci_inject_missing_prefetched_batch_bug:
             assert self._args.ci_test
             logger.info(
