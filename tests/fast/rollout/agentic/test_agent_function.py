@@ -58,6 +58,21 @@ def test_subproc_runs_in_a_child_process():
     assert reported["ppid"] == os.getpid()
 
 
+class _LoopWithoutSubprocesses(asyncio.SelectorEventLoop):
+    async def subprocess_exec(self, *args, **kwargs):
+        raise AssertionError("the agent process was started through the event loop")
+
+
+def test_subproc_does_not_start_its_process_through_the_event_loop():
+    # uvloop's subprocess support forks the whole rollout process, in time that grows with its memory
+    loop = _LoopWithoutSubprocesses()
+    try:
+        reported = loop.run_until_complete(call_agent_function(stubs.report_pid, mode="subproc"))
+    finally:
+        loop.close()
+    assert reported["ppid"] == os.getpid()
+
+
 def test_what_the_agent_prints_does_not_reach_the_result():
     assert asyncio.run(call_agent_function(stubs.print_and_return, mode="subproc")) == "returned by the agent"
 
