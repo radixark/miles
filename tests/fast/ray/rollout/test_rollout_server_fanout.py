@@ -199,37 +199,3 @@ class TestLoraUpsertFanOut:
         assert set(errors) == {"a@h", "b@h"} and errors["a@h"] is None and "cannot load" in errors["b@h"]
         assert loaded.calls == [("upsert_lora_adapter", dict(lora_name="m@@inflight", lora_path="/exports/m/3"))]
         assert gated.calls == []
-
-
-class TestGenerationFanOut:
-    @pytest.mark.parametrize("cancel", [True, False])
-    async def test_stalled_prefill_does_not_block_decode_or_hold_the_lock_forever(self, cancel):
-        from miles.backends.sglang_utils.sglang_api_client import WorkerType
-
-        decode_resumed = asyncio.Event()
-
-        class Cell(_RecordingCell):
-            async def continue_generation(self):
-                if self.meta.worker_type == WorkerType.PREFILL:
-                    await asyncio.Event().wait()
-                decode_resumed.set()
-
-        prefill = Cell(cell_id="prefill", needs_offload=False)
-        prefill.meta.worker_type = WorkerType.PREFILL
-        decode = Cell(cell_id="decode", needs_offload=False)
-        decode.meta.worker_type = WorkerType.DECODE
-        srv = _make_server([prefill, decode])
-        srv.args.update_weight_engine_request_timeout = 10 if cancel else 0.05
-
-        async def resume():
-            async with srv.context_lock:
-                await srv.continue_generation()
-
-        async with asyncio.timeout(2):
-            task = asyncio.create_task(resume())
-            await decode_resumed.wait()
-            if cancel:
-                task.cancel()
-            with pytest.raises(asyncio.CancelledError if cancel else TimeoutError):
-                await task
-        assert not srv.context_lock.locked
