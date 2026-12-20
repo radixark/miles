@@ -1,7 +1,6 @@
 import asyncio
 import dataclasses
 import logging
-from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -180,25 +179,16 @@ class RolloutServer:
         )
 
     @requires_lock
-    async def _run_generation_control(self, call_cell: Callable[[ServerCell], Awaitable[Any]]) -> list[Any]:
-        return await async_utils.gather_and_raise_first(
-            [
-                asyncio.wait_for(call_cell(cell), timeout=self.args.update_weight_engine_request_timeout)
-                for cell in self._addressable_cells()
-            ]
-        )
-
-    @requires_lock
     async def pause_generation(self, mode: str):
-        return await self._run_generation_control(lambda cell: cell.pause_generation(mode=mode))
+        return await asyncio.gather(*[cell.pause_generation(mode=mode) for cell in self._addressable_cells()])
 
     @requires_lock
     async def continue_generation(self):
-        return await self._run_generation_control(lambda cell: cell.continue_generation())
+        return await asyncio.gather(*[cell.continue_generation() for cell in self._addressable_cells()])
 
     @requires_lock
     async def flush_cache(self):
-        return await self._run_generation_control(lambda cell: cell.flush_cache())
+        return await asyncio.gather(*[cell.flush_cache() for cell in self._addressable_cells()])
 
     @requires_lock
     def engine_keys(self) -> list[str]:

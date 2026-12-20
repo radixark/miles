@@ -151,89 +151,6 @@ class TestCheckWeightsFanOut:
 
         assert gated.calls == []
 
-
-class _NeverAnsweringCell(_RecordingCell):
-    async def abort_all(self):
-        self.calls.append(("abort_all", {}))
-        await asyncio.sleep(3600)
-
-
-class TestAbortFanOut:
-    async def test_every_addressable_cell_is_asked_to_abort(self):
-        """A take-over aborts what the previous script left generating, on every engine it can still reach."""
-        cells = [_RecordingCell(cell_id="a", needs_offload=False), _RecordingCell(cell_id="b", needs_offload=False)]
-        srv = _make_server(cells)
-
-        async with srv.context_lock:
-            await srv.abort_all()
-
-        assert all(cell.calls == [("abort_all", {})] for cell in cells)
-
-    async def test_a_cell_that_never_answers_is_given_up_on(self, monkeypatch):
-        """The abort runs under the controller's lock, so an engine that never answers would wedge every caller."""
-        monkeypatch.setattr(rollout_server_module, "ABORT_ALL_TIMEOUT_SECONDS", 0.01)
-        cells = [
-            _RecordingCell(cell_id="a", needs_offload=False),
-            _NeverAnsweringCell(cell_id="b", needs_offload=False),
-        ]
-        srv = _make_server(cells)
-
-        async with srv.context_lock:
-            with pytest.raises(TimeoutError):
-                await srv.abort_all()
-
-
-class TestLoraUpsertFanOut:
-    async def test_one_engines_refusal_is_its_value_and_every_other_addressable_engine_still_loads(self):
-        """The gateway records which engines hold the adapter; a raise would hide the ones that loaded it."""
-        loaded = _RecordingCell(cell_id="a", needs_offload=False)
-        refusing = _RefusingCell(cell_id="b", needs_offload=False)
-        gated = _RecordingCell(cell_id="c", needs_offload=False, addressable=False)
-        srv = _make_server([loaded, refusing, gated])
-
-        async with srv.context_lock:
-            errors = await srv.upsert_lora_adapter("m@@inflight", "/exports/m/3")
-            keys = srv.engine_keys()
-
-        assert keys == ["a@h", "b@h"]
-        assert set(errors) == {"a@h", "b@h"} and errors["a@h"] is None and "cannot load" in errors["b@h"]
-        assert loaded.calls == [("upsert_lora_adapter", dict(lora_name="m@@inflight", lora_path="/exports/m/3"))]
-        assert gated.calls == []
-
-
-class TestGenerationFanOut:
-    @pytest.mark.parametrize("cancel", [True, False])
-    async def test_stalled_prefill_does_not_block_decode_or_hold_the_lock_forever(self, cancel):
-        from miles.backends.sglang_utils.sglang_api_client import WorkerType
-
-        decode_resumed = asyncio.Event()
-
-        class Cell(_RecordingCell):
-            async def continue_generation(self):
-                if self.meta.worker_type == WorkerType.PREFILL:
-                    await asyncio.Event().wait()
-                decode_resumed.set()
-
-        prefill = Cell(cell_id="prefill", needs_offload=False)
-        prefill.meta.worker_type = WorkerType.PREFILL
-        decode = Cell(cell_id="decode", needs_offload=False)
-        decode.meta.worker_type = WorkerType.DECODE
-        srv = _make_server([prefill, decode])
-        srv.args.update_weight_engine_request_timeout = 10 if cancel else 0.05
-
-        async def resume():
-            async with srv.context_lock:
-                await srv.continue_generation()
-
-        async with asyncio.timeout(2):
-            task = asyncio.create_task(resume())
-            await decode_resumed.wait()
-            if cancel:
-                task.cancel()
-            with pytest.raises(asyncio.CancelledError if cancel else TimeoutError):
-                await task
-        assert not srv.context_lock.locked
-
     async def test_check_weights_cancels_hanging_peer_when_another_cell_errors(self):
         cancelled = False
 
@@ -306,3 +223,52 @@ class TestGenerationFanOut:
         assert cleanup_done_before_unlock is True
         assert double_cancelled is False
         assert not srv.context_lock.locked
+
+
+class _NeverAnsweringCell(_RecordingCell):
+    async def abort_all(self):
+        self.calls.append(("abort_all", {}))
+        await asyncio.sleep(3600)
+
+
+class TestAbortFanOut:
+    async def test_every_addressable_cell_is_asked_to_abort(self):
+        """A take-over aborts what the previous script left generating, on every engine it can still reach."""
+        cells = [_RecordingCell(cell_id="a", needs_offload=False), _RecordingCell(cell_id="b", needs_offload=False)]
+        srv = _make_server(cells)
+
+        async with srv.context_lock:
+            await srv.abort_all()
+
+        assert all(cell.calls == [("abort_all", {})] for cell in cells)
+
+    async def test_a_cell_that_never_answers_is_given_up_on(self, monkeypatch):
+        """The abort runs under the controller's lock, so an engine that never answers would wedge every caller."""
+        monkeypatch.setattr(rollout_server_module, "ABORT_ALL_TIMEOUT_SECONDS", 0.01)
+        cells = [
+            _RecordingCell(cell_id="a", needs_offload=False),
+            _NeverAnsweringCell(cell_id="b", needs_offload=False),
+        ]
+        srv = _make_server(cells)
+
+        async with srv.context_lock:
+            with pytest.raises(TimeoutError):
+                await srv.abort_all()
+
+
+class TestLoraUpsertFanOut:
+    async def test_one_engines_refusal_is_its_value_and_every_other_addressable_engine_still_loads(self):
+        """The gateway records which engines hold the adapter; a raise would hide the ones that loaded it."""
+        loaded = _RecordingCell(cell_id="a", needs_offload=False)
+        refusing = _RefusingCell(cell_id="b", needs_offload=False)
+        gated = _RecordingCell(cell_id="c", needs_offload=False, addressable=False)
+        srv = _make_server([loaded, refusing, gated])
+
+        async with srv.context_lock:
+            errors = await srv.upsert_lora_adapter("m@@inflight", "/exports/m/3")
+            keys = srv.engine_keys()
+
+        assert keys == ["a@h", "b@h"]
+        assert set(errors) == {"a@h", "b@h"} and errors["a@h"] is None and "cannot load" in errors["b@h"]
+        assert loaded.calls == [("upsert_lora_adapter", dict(lora_name="m@@inflight", lora_path="/exports/m/3"))]
+        assert gated.calls == []
