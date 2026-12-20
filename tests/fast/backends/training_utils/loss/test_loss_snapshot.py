@@ -13,6 +13,7 @@ Usage:
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 
 import pytest
@@ -172,10 +173,13 @@ def run_compute_advantages_and_returns(args, parallel_state, inputs):
 def run_mismatch_helpers(args, inputs):
     total_response = sum(inputs["response_lens"])
     pg_loss = torch.randn(total_response, generator=torch.Generator().manual_seed(SEED + 1))
+    # the helpers reweight pg_loss only under --use-tis; the snapshots record the reweighted loss
+    tis_args = copy.copy(args)
+    tis_args.use_tis = True
 
     def _call(fn):
         return fn(
-            args=args,
+            args=tis_args,
             pg_loss=pg_loss.clone(),
             train_log_probs=deep_clone(inputs["log_probs"]),
             rollout_log_probs=deep_clone(inputs["rollout_log_probs"]),
