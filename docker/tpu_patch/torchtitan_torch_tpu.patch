@@ -5,6 +5,8 @@ torchtitan on torch_tpu, applied by docker/Dockerfile.tpu at TORCHTITAN_COMMIT; 
   time (its dim / world elements misalign that unit's per-rank buffer; a Qwen3-4B trainer cold-compiled ~33 min before,
   ~6 min after). Upstream to torchtitan. With the norm out of that unit, the EP-only forward prefetch after the last
   block names lm_head alone (FSDP refuses a module that is not an FSDP unit).
+- distributed/utils.py clip_grad_norm_ batches the foreach multiply to limit TPU scratch HBM.
+  All batches use the global norm. Drop when torch_tpu scales gradient lists without a full-list temporary.
 - tools/utils.py `_TpuDeviceModule`: generic torch_tpu support (torch.tpu refuses device calls from outside torch and
   lacks the memory-stats APIs torchtitan calls). Upstream to torchtitan as a torch.accelerator device module.
 - distributed/utils.py `dtensor_rng_off_for_cpu_shards` around training_engine.py's init_weights: CPU-offloaded init
@@ -60,7 +62,7 @@ index 0f6dd9e..bff9777 100644
      # set up explicit prefetching when EP is enabled for backward
      # pyrefly: ignore [no-matching-overload]
 diff --git a/torchtitan/distributed/utils.py b/torchtitan/distributed/utils.py
-index 9de899f..5c85764 100644
+index 9de899f..dcf7850 100644
 --- a/torchtitan/distributed/utils.py
 +++ b/torchtitan/distributed/utils.py
 @@ -6,11 +6,12 @@
@@ -124,6 +126,40 @@ index 9de899f..5c85764 100644
  def init_fake_mode(
      world_size: int,
      *,
+@@ -530,6 +571,11 @@
+         torch.distributed.set_timeout(timeout, group)
+
+
++# torch_tpu can materialize the entire foreach multiply in scratch HBM.
++# DTensor.nbytes is global, so 8 GiB is ~1 GiB per rank with eight-way FSDP.
++_CLIP_FOREACH_BYTES = 8 << 30
++
++
+ @torch.no_grad()
+ def clip_grad_norm_(
+     parameters: torch.Tensor | Iterable[torch.Tensor],
+@@ -626,6 +672,20 @@
+             dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=pp_mesh.get_group())
+             total_norm **= 1.0 / norm_type
+
++    # Split only the scaling pass. Every batch uses the same reduced norm.
+     for params in params_by_mesh.values():
+-        torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach)
++        if not foreach:
++            torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach)
++            continue
++        start = batch_bytes = 0
++        for i, param in enumerate(params):
++            grad_bytes = param.grad.nbytes
++            # Keep an oversized gradient in a batch of its own.
++            if i > start and batch_bytes + grad_bytes > _CLIP_FOREACH_BYTES:
++                torch.nn.utils.clip_grads_with_norm_(
++                    params[start:i], max_norm, total_norm, foreach
++                )
++                start, batch_bytes = i, 0
++            batch_bytes += grad_bytes
++        torch.nn.utils.clip_grads_with_norm_(params[start:], max_norm, total_norm, foreach)
+     return total_norm
 diff --git a/torchtitan/tools/utils.py b/torchtitan/tools/utils.py
 index 5e1810e..f15d1eb 100644
 --- a/torchtitan/tools/utils.py
