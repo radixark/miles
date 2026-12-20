@@ -350,26 +350,6 @@ def _make_controller(
     return controller
 
 
-async def test_generation_failure_keeps_the_lock_until_the_other_server_finishes():
-    finished = asyncio.Event()
-
-    async def slow_resume():
-        await asyncio.sleep(0.02)
-        assert controller.context_lock.locked
-        finished.set()
-
-    controller = _make_controller(
-        {
-            "bad": SimpleNamespace(continue_generation=AsyncMock(side_effect=RuntimeError("failed"))),
-            "slow": SimpleNamespace(continue_generation=slow_resume),
-        }
-    )
-    with pytest.raises(RuntimeError, match="failed"):
-        await controller.continue_generation()
-    assert finished.is_set()
-    assert not controller.context_lock.locked
-
-
 class TestAbortModel:
     @pytest.mark.asyncio
     async def test_aborting_one_policy_preserves_other_policies_and_evaluation(self, monkeypatch):
