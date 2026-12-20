@@ -25,7 +25,7 @@ Miles implements it as a native Megatron model (`miles_plugins/models/ergo/`). T
 |---|---|---|
 | `Ergo` | 64 (1 dense + 63 MoE) | [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16) |
 
-Training needs the BF16 checkpoint, `Amazon-FMR/Ergo-bf16`: the trainer loads its base from it, and the rollout engine quantizes the routed experts to MXFP8 online at load and after every sync. Use it rather than the default `Amazon-FMR/Ergo` (MXFP4 experts), which is a serving checkpoint.
+This Blackwell recipe trains from the BF16 checkpoint, `Amazon-FMR/Ergo-bf16`: the trainer loads its base from it, and the rollout engine quantizes the routed experts to MXFP8 online at load and after every sync. On H200 (`--hardware H200`), `scripts/run_ergo.py` defaults to MXFP4 Marlin rollout with FA3 attention and host-side colocated handoff (`--colocate-memory-peak-device cpu`), and `ErgoBridge` also decodes MXFP4 expert slabs directly from `Amazon-FMR/Ergo` (full-parameter or attention/shared-expert LoRA; served routed-expert LoRA is unsupported on H200 MXFP4 Marlin rollout—use `--no-lora-routed-experts`, `--rollout-bf16` with a BF16 checkpoint, or Blackwell).
 
 Architecture, from `scripts/models/ergo.py`: hidden 8192, 64 attention heads with 8 query groups, `kv_channels=128`, dense FFN 32768, 256 experts at `moe_ffn_hidden_size=4096`, shared expert 8192, vocab 262144, untied embedding and output.
 

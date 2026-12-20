@@ -23,6 +23,7 @@ from miles.utils import object_store
 from miles.utils.async_utils import with_disposer
 from miles.utils.data import RolloutDataPack
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
+from miles.utils.workers import ray_worker_manager
 
 
 def _make_args(**overrides: Any) -> SimpleNamespace:
@@ -43,6 +44,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         eval_max_in_flight=2,
         eval_overflow_policy="skip",
         eval_uses_snapshots=True,
+        check_weight_update_replay_dir=None,
         fully_async=False,
         ft_components=[],
         hf_checkpoint=None,
@@ -51,9 +53,11 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         num_rollout=0,
         offload_train=False,
         save_hf=None,
+        save=None,
         save_interval=None,
         keep_recent_checkpoints=None,
         save_trigger_sentinel=None,
+        custom_checkpointer_path=None,
         skip_eval_before_train=False,
         start_rollout_id=0,
         update_weights_interval=1,
@@ -106,9 +110,15 @@ def _install_driver_fakes(
         return rollout, components.actor_model, components.critic_model
 
     async def update_weights(
-        _args: Any, _model: Any, _executor: Any, _inference_controller: Any, *, rollout_id: int | None = None
+        _args: Any,
+        _model: Any,
+        _executor: Any,
+        _inference_controller: Any,
+        *,
+        rollout_id: int | None = None,
+        export_dir: str | None = None,
     ) -> None:
-        events.append(f"update_weights:{rollout_id}")
+        events.append(f"update_weights:{rollout_id}" + ("+export" if export_dir is not None else ""))
 
     monkeypatch.setattr(train_async_driver, "init_orchestration_script", lambda _startup_info, *, disposer: capability)
     monkeypatch.setattr(train_async_driver, "create_trainer_handles", create_trainer_handles)
@@ -226,11 +236,29 @@ class TestPipelinedGeneration:
 
 
 class TestCheckpointPublication:
+    async def test_the_actor_is_saved_during_critic_only_steps(self, monkeypatch: pytest.MonkeyPatch, tmp_path):
+        args = _make_args(
+            save=str(tmp_path),
+            num_rollout=2,
+            save_interval=1,
+            use_critic=True,
+            keep_old_actor=True,
+            num_critic_only_steps=1,
+            critic_save=str(tmp_path / "critic"),
+        )
+        components = _install_driver_fakes(monkeypatch, args, [])
+        monkeypatch.setattr(train_async_driver, "remove_train_output_refs", lambda _values: None)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert components.actor_model.saved == [0, 1]
+        assert components.critic_model.saved == [0, 1]
+
     async def test_rollout_save_failure_does_not_publish_a_model_checkpoint(self, monkeypatch: pytest.MonkeyPatch):
         args = _make_args(num_rollout=1, save_interval=20)
         components = _install_driver_fakes(monkeypatch, args, [])
 
-        async def fail_rollout_save(rollout_id):
+        async def fail_rollout_save(rollout_id, *, save_subdir):
             raise OSError("rollout state write failed")
 
         components.rollout_executor.save = fail_rollout_save
@@ -429,10 +457,10 @@ class TestTerminalLifecycle:
         _install_driver_fakes(monkeypatch, args, events)
 
         def init_orchestration_script(_startup_info: ArgvOrchestratorStartupInfo, *, disposer: Any) -> None:
-            disposer.add(partial(wiring.shutdown_worker_manager, manager))
+            disposer.add(partial(wiring.shutdown_worker_manager, manager.launched))
 
         monkeypatch.setattr(train_async_driver, "init_orchestration_script", init_orchestration_script)
-        monkeypatch.setattr(wiring.ray, "kill", manager.kill)
+        monkeypatch.setattr(ray_worker_manager.ray, "kill", manager.kill)
 
         await with_disposer(train_async_driver.train, _startup_info(args))
 
@@ -460,3 +488,69 @@ class TestOutputStoreRelease:
         await with_disposer(train_async_driver.train, _startup_info(args))
 
         assert trained_at_release == [(0, [0]), (1, [0, 1]), (2, [0, 1, 2])]
+
+    async def test_the_release_overlaps_the_weight_update_and_lands_before_the_next_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Deleting a trained rollout's objects is bookkeeping the weight update need not wait for, but the
+        executor must never hold two outstanding releases, and a save sees the trained rollout released."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3, save_interval=2, save="/ckpt")
+        components = _install_driver_fakes(monkeypatch, args, events)
+        release_gates = {rollout_id: asyncio.Event() for rollout_id in range(3)}
+
+        async def release(rollout_id: int) -> None:
+            events.append(f"release_start:{rollout_id}")
+            await release_gates[rollout_id].wait()
+            events.append(f"release_done:{rollout_id}")
+
+        components.rollout_executor.release = FakeRemoteMethod(release)
+
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.wait_for(components.actor_model.train_started[1].wait(), timeout=10)
+
+        # step 0's release is still pending while its weight update and step 1's training went ahead
+        assert events.index("release_start:0") < events.index("update_weights:0") < events.index("actor_train:1")
+        assert "release_done:0" not in events and "release_start:1" not in events
+
+        for gate in release_gates.values():
+            gate.set()
+        await asyncio.wait_for(driver, timeout=10)
+
+        assert events.index("release_done:0") < events.index("release_start:1")
+        # the save at rollout 1 waited for rollout 1's release; the last release landed before disposal
+        assert events.index("release_done:1") < events.index("executor_save:1")
+        assert events.index("release_done:2") < events.index("executor_dispose")
+
+    async def test_driver_cancellation_during_settle_still_waits_for_release_before_disposal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """If the driver is cancelled while waiting on a release, the disposer still waits for it to land."""
+        events: list[str] = []
+        args = _make_args(num_rollout=1)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        release_started = asyncio.Event()
+        release_gate = asyncio.Event()
+
+        async def release(rollout_id: int) -> None:
+            events.append(f"release_start:{rollout_id}")
+            release_started.set()
+            await release_gate.wait()
+            events.append(f"release_done:{rollout_id}")
+
+        components.rollout_executor.release = FakeRemoteMethod(release)
+
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.wait_for(release_started.wait(), timeout=10)
+        # Let eager_create_task return and the driver suspend inside settle_release().
+        await asyncio.sleep(0)
+
+        driver.cancel()
+        await asyncio.sleep(0)
+        assert "executor_dispose" not in events
+
+        release_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(driver, timeout=10)
+
+        assert events.index("release_done:0") < events.index("executor_dispose")

@@ -13,7 +13,7 @@ import pytest
 import tomllib
 
 from miles.utils import observers
-from miles.utils.timer import Timer, timer
+from miles.utils.timer import timer
 from miles.utils.tracking_utils.tracking import log as tracking_log
 from miles_dashboard.dump_reader import DumpReader
 from miles_dashboard.observer import DashboardObserver
@@ -35,27 +35,23 @@ def test_the_dashboard_observer_end_to_end_on_local_ray(tmp_path, ray_local_mode
         EntryPoint("miles_dashboard", "miles_dashboard.observer:DashboardObserver", observers.ENTRY_POINT_GROUP)
     ]
     monkeypatch.setattr(observers, "entry_points", lambda group: installed)
-    saved_sinks = list(Timer().event_sinks)
     args = _args(tmp_path)
-    try:
-        # driver: MILES_DASHBOARD turns the observer on, and it hands the switch to the workers
-        assert observers.start_run(run_uuid="0123456789abcdef", args=args) == {"MILES_DASHBOARD": "1"}
+    # driver: MILES_DASHBOARD turns the observer on, and it hands the switch to the workers
+    assert observers.start_run(run_uuid="0123456789abcdef", args=args) == {"MILES_DASHBOARD": "1"}
 
-        # metric fan-out through the real tracking API
-        tracking_log(args, {"rollout/rewards_mean": 0.5, "rollout/step": 3}, step_key="rollout/step")
+    # metric fan-out through the real tracking API
+    tracking_log(args, {"rollout/rewards_mean": 0.5, "rollout/step": 3}, step_key="rollout/step")
 
-        # per-rank phase lane path (driver doubles as a "rank" here)
-        observers.start_process("train", rank=0)
-        with timer("actor_train"):
-            time.sleep(0.05)
-        with timer("update_weights"):
-            time.sleep(0.01)
+    # per-rank phase lane path (driver doubles as a "rank" here)
+    observers.start_process("train", rank=0)
+    with timer("actor_train"):
+        time.sleep(0.05)
+    with timer("update_weights"):
+        time.sleep(0.01)
 
-        # as the driver ends: its process sends the batched phases, then the collector shuts down
-        observers.Observers().end_process()
-        observers.Observers().end_run(succeeded=True)
-    finally:
-        Timer().event_sinks[:] = saved_sinks
+    # as the driver ends: its process sends the batched phases, then the collector shuts down
+    observers.Observers().end_process()
+    observers.Observers().end_run(succeeded=True)
 
     store = MetricStore.load(tmp_path / "dashboard")
     assert store.meta.run_name == "wiring-e2e"

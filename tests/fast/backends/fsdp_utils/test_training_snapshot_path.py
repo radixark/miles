@@ -39,12 +39,11 @@ class TestFsdpTrainingCapturePath:
         monkeypatch.setattr(
             native_actor,
             "get_parallel_state",
-            lambda: SimpleNamespace(train_parallel_config=lambda **kwargs: parallel_config),
+            lambda: SimpleNamespace(
+                pp=SimpleNamespace(size=1), train_parallel_config=lambda **kwargs: parallel_config
+            ),
         )
         monkeypatch.setattr(native_actor, "get_rollout_data", _empty_rollout_data)
-        monkeypatch.setattr(Timer(), "start_time", {})
-        monkeypatch.setattr(Timer(), "timers", {})
-        monkeypatch.setattr(Timer(), "event_sinks", [])
         Timer().start("train_wait")
 
         worker.train(rollout_id=0, rollout_data_ref=object())

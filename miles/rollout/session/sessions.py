@@ -7,7 +7,7 @@ Thin layer: converts each HTTP request to primitive inputs, calls
 import json
 import logging
 
-from fastapi import Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionResponse
@@ -40,6 +40,7 @@ from miles.rollout.session.anthropic_adapter import (
     _validate_anthropic_content_block as _validate_anthropic_content_block,
 )
 from miles.rollout.session.anthropic_adapter import _validate_anthropic_features, anthropic_adapter_available
+from miles.rollout.session.auth import extract_request_token, resolve_control_token, strip_auth_headers, tokens_match
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.core import JSON_MEDIA_TYPE, SessionCore, _render_json
 from miles.rollout.session.errors import SessionError
@@ -56,10 +57,43 @@ from miles.utils.processing_utils import load_tokenizer
 logger = logging.getLogger(__name__)
 
 
-def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addition_r3: bool = False):
+class _UnauthorizedError(Exception):
+    pass
+
+
+def _unauthorized_response() -> JSONResponse:
+    return JSONResponse(status_code=401, content={"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
+
+
+def _anthropic_unauthorized_response() -> Response:
+    if anthropic_utils is not None:
+        return _anthropic_error_response(401, _render_json({"error": "unauthorized"}), {"www-authenticate": "Bearer"})
+    return JSONResponse(
+        status_code=401,
+        content={"type": "error", "error": {"type": "authentication_error", "message": "unauthorized"}},
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _forward_headers(request: Request, *, strip_auth: bool) -> dict[str, str]:
+    headers = dict(request.headers)
+    return strip_auth_headers(headers) if strip_auth else headers
+
+
+def setup_session_routes(
+    app,
+    backend,
+    config: SessionServerConfig,
+    *,
+    use_addition_r3: bool = False,
+    control_token: str | None = None,
+):
     if not config.hf_checkpoint:
         logger.info("[session] Skipping session routes (hf_checkpoint not set).")
         return
+
+    if control_token is None and config.session_server_auth:
+        control_token = resolve_control_token(config.session_server_auth_token_file)
 
     message_matcher_selector = config.session_message_matcher
     message_matcher = resolve_session_message_matcher(message_matcher_selector)
@@ -112,6 +146,10 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
             output_store=output_store,
         )
 
+    @app.exception_handler(_UnauthorizedError)
+    async def unauthorized_error_handler(request: Request, exc: _UnauthorizedError):
+        return _unauthorized_response()
+
     @app.exception_handler(SessionError)
     async def session_error_handler(request: Request, exc: SessionError):
         return JSONResponse(status_code=exc.status_code, content={"error": str(exc)})
@@ -120,14 +158,23 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
     async def session_message_matcher_error_handler(request: Request, exc: SessionMessageMatcherError):
         return JSONResponse(status_code=500, content={"error": str(exc)})
 
-    @app.get("/health")
+    async def require_control_auth(request: Request) -> None:
+        if control_token is not None and not tokens_match(extract_request_token(request.headers), control_token):
+            raise _UnauthorizedError()
+
+    control_dependencies = [Depends(require_control_auth)]
+    control_router = APIRouter(dependencies=control_dependencies)
+    inference_router = APIRouter()
+    proxy_router = APIRouter(dependencies=control_dependencies)
+
+    @control_router.get("/health")
     async def health():
         response = await core.health()
         body = json.loads(response.body)
         body["anthropic_intermediate_system_supported"] = not merge_inline_system
         return Response(content=_render_json(body), status_code=response.status_code, media_type=JSON_MEDIA_TYPE)
 
-    @app.post("/sessions")
+    @control_router.post("/sessions")
     async def create_session(request: Request):
         try:
             params = CreateSessionRequest.model_validate_json(await request.body() or b"{}")
@@ -135,34 +182,55 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
             return JSONResponse(status_code=400, content={"error": str(exc)})
         return await core.create_session(
             evaluation=params.evaluation,
-            sampling_defaults=params.model_dump(exclude={"evaluation", "extra_key", "priority"}, exclude_none=True),
+            sampling_defaults=params.model_dump(
+                exclude={"evaluation", "extra_key", "priority", "max_seq_len"}, exclude_none=True
+            ),
             extra_key=params.extra_key,
             priority=params.priority,
+            max_seq_len=params.max_seq_len,
         )
 
-    @app.get("/sessions/{session_id}")
+    @control_router.get("/sessions/{session_id}")
     async def get_session(session_id: str):
         return await core.get_session(session_id)
 
-    @app.delete("/sessions/{session_id}")
+    @control_router.delete("/sessions/{session_id}")
     async def delete_session(session_id: str, samples_received: bool = True):
         return await core.delete_session(session_id, samples_received=samples_received)
 
-    @app.post("/sessions/{session_id}/v1/chat/completions")
+    @control_router.post("/sessions/{session_id}/samples")
+    async def collect_samples(request: Request, session_id: str):
+        # Parse here so malformed input is not reported as an assembly error (422).
+        body = await request.body()
+        params = json.loads(body) if body else {}
+        if use_v2:
+            return await core.collect_samples(
+                session_id, max_seq_len=params.get("max_seq_len"), agent_metadata=params.get("metadata")
+            )
+        return await core.collect_samples(session_id, max_seq_len=params.get("max_seq_len"))
+
+    @inference_router.post("/sessions/{session_id}/v1/chat/completions")
     async def chat_completions(request: Request, session_id: str):
+        if control_token is not None and not registry.verify_api_key(
+            session_id, extract_request_token(request.headers)
+        ):
+            return _unauthorized_response()
         body = await request.body()
         return await core.chat_completions(
             session_id,
             method=request.method,
             query=request.url.query,
-            headers=dict(request.headers),
+            headers=_forward_headers(request, strip_auth=control_token is not None),
             body=body,
         )
 
-    # Keep before session_proxy: Starlette's first match must not bypass session/TITO.
-    @app.post("/sessions/{session_id}/v1/messages")
+    @inference_router.post("/sessions/{session_id}/v1/messages")
     async def anthropic_messages(request: Request, session_id: str):
         """Serve Anthropic Messages through the OpenAI session path."""
+        if control_token is not None and not registry.verify_api_key(
+            session_id, extract_request_token(request.headers)
+        ):
+            return _anthropic_unauthorized_response()
         if (
             anthropic_utils is None
             or convert_response is None
@@ -214,7 +282,7 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
                 session_id,
                 method=request.method,
                 query=request.url.query,
-                headers=dict(request.headers),
+                headers=_forward_headers(request, strip_auth=control_token is not None),
                 body=openai_body,
             )
         except SessionError as exc:
@@ -250,19 +318,7 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
             logger.exception("Anthropic response conversion failed for session %s", session_id)
             return _anthropic_error_response(500, b"")
 
-    @app.post("/sessions/{session_id}/samples")
-    async def collect_samples(request: Request, session_id: str):
-        # Starlette matches routes in registration order; keep this before session_proxy.
-        # Parse here so malformed input is not reported as an assembly error (422).
-        body = await request.body()
-        params = json.loads(body) if body else {}
-        if use_v2:
-            return await core.collect_samples(
-                session_id, max_seq_len=params.get("max_seq_len"), agent_metadata=params.get("metadata")
-            )
-        return await core.collect_samples(session_id, max_seq_len=params.get("max_seq_len"))
-
-    @app.api_route("/sessions/{session_id}/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    @proxy_router.api_route("/sessions/{session_id}/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def session_proxy(request: Request, session_id: str, path: str):
         body = await request.body()
         return await core.proxy(
@@ -270,8 +326,14 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
             path,
             method=request.method,
             query=request.url.query,
-            headers=dict(request.headers),
+            headers=_forward_headers(request, strip_auth=control_token is not None),
             body=body,
         )
+
+    # Starlette matches routes in registration order: include proxy_router last so the catch-all
+    # cannot shadow /samples, /v1/chat/completions, or /v1/messages.
+    app.include_router(control_router)
+    app.include_router(inference_router)
+    app.include_router(proxy_router)
 
     return core

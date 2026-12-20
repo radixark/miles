@@ -29,7 +29,7 @@ except ImportError:
     pq = None
 
 from miles.utils import chat_template_utils
-from miles.utils.media_refs import collect_media_refs
+from miles.utils.media_refs import materialize_message_media, stored_media_refs
 from miles.utils.types import MultimodalTypes, Sample
 
 __all__ = ["Dataset"]
@@ -212,6 +212,7 @@ class Dataset:
         apply_chat_template=False,
         apply_chat_template_kwargs=None,
         media_dir=None,
+        inline_media=False,
         token_space_processing=False,
     ):
         origin_samples = []
@@ -231,7 +232,12 @@ class Dataset:
                 assert isinstance(tools, list), f"tools must be a list, got {type(tools)} instead"
                 metadata["tools"] = tools
 
+            token_space_messages = None
+            if token_space_processing and isinstance(prompt, list):
+                token_space_messages = materialize_message_media(prompt, media_dir, inline=inline_media)
+
             if apply_chat_template:
+                # A custom template may read a source's own shape (image.path), so it renders the messages as given.
                 output_prompt = chat_template_utils.apply_chat_template(
                     prompt,
                     tokenizer=tokenizer,
@@ -241,12 +247,10 @@ class Dataset:
                     **(apply_chat_template_kwargs or {}),
                 )
             else:
-                output_prompt = prompt
+                output_prompt = prompt if token_space_messages is None else token_space_messages
 
-            if token_space_processing and isinstance(prompt, list):
-                # Collected before the chat template turns the messages into text. SGLang expands the media
-                # placeholders and the trainer rebuilds the processor tensors from these references.
-                multimodal_inputs = collect_media_refs(prompt, media_dir)
+            if token_space_messages is not None:
+                multimodal_inputs = stored_media_refs(token_space_messages)
             elif processor and isinstance(prompt, list):
                 from miles.utils.processing_utils import process_vision_info
 

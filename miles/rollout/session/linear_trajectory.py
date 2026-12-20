@@ -4,6 +4,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from miles.rollout.session.auth import tokens_match
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.errors import (
     MessageValidationError,
@@ -13,6 +14,7 @@ from miles.rollout.session.errors import (
 )
 from miles.rollout.session.request_args import PreparedChatRequest, prepare_chat_request
 from miles.rollout.session.store_refs import SessionStoreRefs
+from miles.rollout.session.token_space import rebuild_placeholder_token_ids
 from miles.rollout.session.types import SessionRecord
 from miles.utils.chat_template_utils.message_matcher_hub import (
     SessionMessageMatcher,
@@ -157,6 +159,7 @@ class LinearTrajectory:
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     closing: bool = field(default=False, repr=False, compare=False)
+    api_key: str | None = field(default=None, repr=False, compare=False)
     store_refs: SessionStoreRefs = field(default_factory=SessionStoreRefs, repr=False, compare=False)
     messages: list[dict[str, Any]] = field(default_factory=list)
     records: list[SessionRecord] = field(default_factory=list)
@@ -508,19 +511,29 @@ class SessionRegistry:
         sampling_support_replay: bool = False,
         extra_key: str | None = None,
         priority: int | None = None,
+        max_seq_len: int | None = None,
+        api_key: str | None = None,
     ) -> str:
         assert extra_key is None, (
             f"session server v1 does not support the KV cache namespace {extra_key!r}; "
             f"run with --use-session-server v2"
         )
+        assert (
+            max_seq_len is None
+        ), f"session server v1 does not fit turns to max_seq_len={max_seq_len}. Run with --use-session-server v2"
         session_id = uuid.uuid4().hex
         self.sessions[session_id] = LinearTrajectory(
+            api_key=api_key,
             evaluation=evaluation,
             sampling_defaults=dict(sampling_defaults or {}),
             sampling_support_replay=sampling_support_replay,
             priority=priority,
         )
         return session_id
+
+    def verify_api_key(self, session_id: str, presented_key: str | None) -> bool:
+        session = self.sessions.get(session_id)
+        return session is not None and session.api_key is not None and tokens_match(presented_key, session.api_key)
 
     def get_session(self, session_id: str) -> LinearTrajectory:
         session = self.sessions.get(session_id)
@@ -547,10 +560,12 @@ class SessionRegistry:
                 tokenize=True,
                 template_args=extract_template_args(session.turn_args),
             )
+            token_ids = rebuild_placeholder_token_ids(session.token_ids, session.records)
+            completion_len = len(session.token_ids) - session.completion_starts[-1]
             token_ids = self._comparable_token_ids(
-                session.token_ids,
+                token_ids,
                 truncated=session.finish_reasons[-1] == "length",
-                completion_start=session.completion_starts[-1],
+                completion_start=len(token_ids) - completion_len,
             )
             mismatches = self.comparator.compare_sequences(expected_ids, token_ids)
             return [m.to_dict() for m in mismatches]
