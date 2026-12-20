@@ -5,9 +5,19 @@ from typing import Any
 import torch
 
 
+def flat_tensor_bytes(tensor: torch.Tensor) -> torch.Tensor:
+    """Expose the logical tensor bytes on the input device, including scalar weights."""
+    flat = tensor.detach().contiguous().reshape(-1)
+    # Empty and singleton slices can be contiguous with a non-unit stride.
+    # A dtype view still requires unit stride on its last dimension.
+    if flat.stride(0) != 1:
+        flat = flat.clone(memory_format=torch.contiguous_format)
+    return flat.view(torch.uint8)
+
+
 def hash_tensor_sha256(tensor: torch.Tensor) -> str:
     """Real (cryptographic) hash: a mismatch here has to mean a bug."""
-    return hashlib.sha256(tensor.detach().cpu().contiguous().flatten().view(torch.uint8).numpy().tobytes()).hexdigest()
+    return hashlib.sha256(flat_tensor_bytes(tensor.detach().cpu()).numpy().tobytes()).hexdigest()
 
 
 def compute_send_checksums(parameters: Mapping[str, torch.Tensor], names: Sequence[str]) -> dict[str, str]:

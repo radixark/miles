@@ -19,6 +19,13 @@ class TestHashTensorSha256:
 
         assert hash_tensor_sha256(storage[::2]) == hashlib.sha256(bytes([1, 2, 3])).hexdigest()
 
+    @pytest.mark.parametrize("length", [0, 1])
+    def test_strided_small_views_hash_only_the_logical_bytes(self, length: int) -> None:
+        storage = torch.tensor([99.0, 1.0, 98.0])
+        view = storage[1::2][:length]
+
+        assert hash_tensor_sha256(view) == hashlib.sha256(view.numpy().tobytes()).hexdigest()
+
     @pytest.mark.parametrize("shape", [(), (1,), (1, 1)])
     def test_scalars_and_reshapes_with_the_same_bytes_have_the_same_hash(self, shape: tuple[int, ...]) -> None:
         """Tensor shape does not change the wire-byte checksum."""
