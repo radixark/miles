@@ -92,6 +92,7 @@ class TestFSDPModelInputs:
     def test_packing_kwargs_follow_the_batch_boundaries_so_padding_stays_one_segment(self) -> None:
         """Pad tokens carry position 0; boundaries derived from `position_ids` would make each one a document."""
         actor = object.__new__(actor_module.FSDPTrainRayActor)
+        actor.args = SimpleNamespace(trie_packing=False)
         actor.arch_adapter = resolve_arch_adapter(SimpleNamespace(model_type="qwen3_5_text"))
         cu_seqlens_host = (0, 3, 5, 8)  # two documents, then the 3-token pad segment get_batch appends
         batch = {
@@ -112,6 +113,7 @@ class TestFSDPModelInputs:
     def test_stock_hf_attention_gets_every_pad_token_as_its_own_segment(self) -> None:
         """A 4-token pad tail kept as one segment would exceed max_length 3, leaving its rows unwritten."""
         actor = object.__new__(actor_module.FSDPTrainRayActor)
+        actor.args = SimpleNamespace(trie_packing=False)
         actor.arch_adapter = resolve_arch_adapter(SimpleNamespace(model_type="qwen3"))
         cu_seqlens_host = (0, 3, 5, 9)
         batch = {

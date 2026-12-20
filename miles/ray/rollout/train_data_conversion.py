@@ -418,6 +418,8 @@ def split_train_data_by_dp(
     if can_precompute_dp_schedule(args, data, train_parallel_config):
         shards = split_train_data_by_dp_scheduled_raw(args, data, train_parallel_config=train_parallel_config)
     else:
+        if args.trie_packing:
+            raise ValueError("--trie-packing requires a precomputed DP schedule with a full batch of text rollouts")
         rollout_ids = data.get("rollout_ids", [])
         if "dynamic_global_batch_size" in data and (
             len(set(rollout_ids)) < len(rollout_ids)
@@ -467,6 +469,7 @@ def split_train_data_by_dp_scheduled_raw(
         total_lengths,
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
+        tokens=data["tokens"],
         rows_without_gradient=rows_without_gradient,
         score_rows_without_gradient=args.score_untrained_samples,
     )
