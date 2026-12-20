@@ -733,8 +733,8 @@ def get_dsv41_spec(args, config, vp_stage):
         layer_spec.submodules.mlp_hyper_connection = V41HyperConnection
         if config.v41_image_token_id is not None:
             submodules = get_submodules(layer_spec.submodules.mlp)
-            assert isinstance(submodules, MoESubmodules), (
-                "DeepSeek-V4.1 carries an image routing bias on every layer, so none of them may be dense"
-            )
+            assert isinstance(
+                submodules, MoESubmodules
+            ), "DeepSeek-V4.1 carries an image routing bias on every layer, so none of them may be dense"
             submodules.router = DeepSeekV41Router
     return block_spec
