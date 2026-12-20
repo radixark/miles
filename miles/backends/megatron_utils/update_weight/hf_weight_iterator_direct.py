@@ -137,7 +137,7 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
                 for batches in itertools.zip_longest(*owner_batches, fillvalue=())
             ]
 
-    def _iter_hf_param_units(self, weights, *, materialize):
+    def _iter_hf_param_units(self, weights, *, materialize, include_checkpoint_towers: bool = True):
         rank = dist.get_rank()
 
         pbar = tqdm(
@@ -191,11 +191,12 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
         pbar.close()
         # a piece left over means its tensor was never built, and so never sent
         assert not (pending := pending_conversion_pieces()), f"converted pieces of {pending} without their tensor"
-        # the checkpoint towers are the same on every rank: one replica yields them
-        yield from _iter_mm_tower_units(
-            self.args,
-            materialize=materialize and (not self.placement.spread_across_replicas or self._replica_rank == 0),
-        )
+        if include_checkpoint_towers:
+            # the checkpoint towers are the same on every rank: one replica yields them
+            yield from _iter_mm_tower_units(
+                self.args,
+                materialize=materialize and (not self.placement.spread_across_replicas or self._replica_rank == 0),
+            )
 
     def _convert_and_gather_expert_batch(self, batch: _ExpertBatch, weights):
         """Convert once per expert across EP/EDP, then gather HF weights and scales."""

@@ -48,6 +48,9 @@ class WeightTransferProtocol(ABC):
     # --save-engine-weights-format values this protocol writes itself; "hf" (the update's own buckets) needs none.
     engine_weights_formats: ClassVar[tuple[str, ...]] = ()
     needs_base_resync_for_lora: bool = False
+    # Frozen checkpoint-only towers (e.g. an untrained vision encoder) never change after initialization.
+    # Protocols whose connected engines retain those weights across syncs may set this False once synced.
+    include_checkpoint_towers: bool = True
 
     def __init__(self, args: Namespace) -> None:
         self.args = args

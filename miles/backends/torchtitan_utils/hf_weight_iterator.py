@@ -44,7 +44,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
         # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
         self.yields_rank_local_experts = self.args.update_weight_transfer_mode == "ici"
 
-    def _iter_hf_param_units(self, weights, *, materialize):
+    def _iter_hf_param_units(self, weights, *, materialize, include_checkpoint_towers: bool = True):
         owned_towers: set[str] | None = set() if self._owned_towers is None else None
         engine_size = self.args.rollout_num_gpus_per_engine if self.yields_rank_local_experts else None
         for name, tensor in hf_weights(
@@ -59,7 +59,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
                 owned_towers.add(name)
             if materialize:
                 yield [(name, self._to_engine_dtype(name, tensor))]
-        if not has_checkpoint_towers(self.args.hf_checkpoint):
+        if not include_checkpoint_towers or not has_checkpoint_towers(self.args.hf_checkpoint):
             return
         if self._owned_towers is None:
             if not self.placement.gather_pp and dist.is_initialized() and dist.get_world_size() > 1:
