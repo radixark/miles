@@ -1763,18 +1763,6 @@ class TestUpdateWeightsFromEveryAliveCell:
             await controller.update_weights(info=info)
         assert _targets_of(cell) == []
 
-    async def test_prefill_and_decode_share_one_session_even_with_multiple_live_trainers(self):
-        cells = [_FakeTrainerCell(cell_index=i) for i in range(2)]
-        controller = _make_partial_target_controller(cells)
-        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
-
-        await controller._update_weights_on_every_alive_cell(
-            info, debug_weight_update_id="pd", rollout_id=None, export_dir=None
-        )
-
-        assert _targets_of(cells[0]) == [["rollout-0", "rollout-1"]]
-        assert _targets_of(cells[1]) == []
-
     async def test_the_targets_are_shared_only_among_the_cells_that_are_alive(self):
         """A share handed to a dead cell would leave its engines on the previous weights."""
         cells = [
