@@ -1312,24 +1312,13 @@ _UNSUPPORTED_PD_TRANSFER_MODES: dict[str, str] = {
 }
 
 
-def is_pd_disaggregation_enabled(
-    args, *, sglang: SglangConfig | None = None, weight_updates_only: bool = False
-) -> bool:
-    """Single source of truth for whether Prefill-Decode disaggregation is active."""
-    resolved_sglang = (
-        sglang
-        if sglang is not None
-        else getattr(args, "sglang", None)  # config-access-exempt: args.sglang is absent before resolve_sglang_config
+def is_pd_disaggregation_enabled(args, *, sglang: SglangConfig | None = None) -> bool:
+    """Single source of truth for whether engines that receive weight updates run Prefill-Decode disaggregation."""
+    return bool(
+        args.prefill_num_servers is not None
+        or args.rollout_external_router_pd
+        or (sglang is not None and sglang.has_updatable_pd_disaggregation)
     )
-    if resolved_sglang is not None:
-        sglang_pd = (
-            resolved_sglang.has_updatable_pd_disaggregation
-            if weight_updates_only
-            else resolved_sglang.has_pd_disaggregation
-        )
-    else:
-        sglang_pd = False
-    return bool(args.prefill_num_servers is not None or args.rollout_external_router_pd or sglang_pd)
 
 
 def _check_pd_transfer_mode(args, *, sglang: SglangConfig | None = None) -> None:
@@ -1339,7 +1328,7 @@ def _check_pd_transfer_mode(args, *, sglang: SglangConfig | None = None) -> None
         or DeployComponent(args.deploy_component) is DeployComponent.INFERENCE
     ):
         return
-    if not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
+    if not is_pd_disaggregation_enabled(args, sglang=sglang):
         return
     validate_pd_weight_update_modes(args)
 
