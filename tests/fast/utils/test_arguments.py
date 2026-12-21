@@ -4023,6 +4023,30 @@ class TestResolveSkipActorForwardOnly:
         args = self._args(use_rollout_logprobs=True, **overrides)
         assert _resolve_actor_forward_only_mode(args) is ActorForwardOnlyMode.SCORE
 
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"ci_test": True},
+            {"use_pytorch_profiler": True, "profile_target": ("train_log_probs",)},
+            {"rollout_data_postprocess_path": "pkg.hook"},
+        ],
+    )
+    def test_explicit_rollout_skip_does_not_require_single_step_reuse(self, overrides):
+        args = self._args(
+            skip_actor_forward_only=True,
+            use_rollout_logprobs=True,
+            train_backend="fsdp",
+            num_steps_per_rollout=2,
+            **overrides,
+        )
+        assert _resolve_actor_forward_only_mode(args) is ActorForwardOnlyMode.SKIP_WITH_ROLLOUT_LOGPROBS
+
+    def test_rollout_only_does_not_validate_trainer_reuse(self):
+        args = self._args(
+            debug_rollout_only=True, skip_actor_forward_only=True, use_rollout_logprobs=True, train_backend="fsdp"
+        )
+        assert _resolve_actor_forward_only_mode(args) is ActorForwardOnlyMode.SCORE
+
     def test_explicit_skip_with_use_rollout_logprobs_and_mismatch_metrics_reuses_train_forward(self):
         args = self._args(skip_actor_forward_only=True, use_rollout_logprobs=True, get_mismatch_metrics=True)
         assert _resolve_actor_forward_only_mode(args) is ActorForwardOnlyMode.REUSE_TRAIN_FORWARD

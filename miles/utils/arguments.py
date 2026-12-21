@@ -2435,9 +2435,9 @@ def validate_skip_actor_forward_only(args) -> None:
     assert not blockers, blockers[0]
 
 
-def _actor_forward_only_readers(args, *, include_auto_only: bool) -> list[str]:
+def _actor_forward_only_readers(args) -> list[str]:
     """Flags that read the standalone actor forward-only pass's outputs or side effects."""
-    always = (
+    checks = (
         ("--use-rollout-entropy", args.use_rollout_entropy),
         # only the forward-only pass scores the rows left out of training
         ("--score-untrained-samples", args.score_untrained_samples),
@@ -2461,55 +2461,38 @@ def _actor_forward_only_readers(args, *, include_auto_only: bool) -> list[str]:
             args.use_indexer_replay and not args.use_rollout_indexer_replay,
         ),
     )
-    checks = always
-    if include_auto_only:
-        checks = (
-            *always,
-            # A custom loss receives the whole batch and can read both sets of log-probs.
-            ("--loss-type custom_loss", args.loss_type == "custom_loss"),
-            ("--get-mismatch-metrics", args.get_mismatch_metrics),
-            # The CI log-prob checker compares the pass's rollout/log_probs metric and is silent without it.
-            ("--ci-test", args.ci_test and not args.ci_disable_logprobs_checker),
-            (
-                "--profile-target train_log_probs",
-                args.use_pytorch_profiler and "train_log_probs" in args.profile_target,
-            ),
-            # megatron hands the hook the batch after the pass, log_probs included
-            ("--rollout-data-postprocess-path", args.rollout_data_postprocess_path is not None),
-        )
     return [name for name, enabled in checks if enabled]
 
 
 def _resolve_actor_forward_only_mode(args) -> ActorForwardOnlyMode:
-    """Resolve whether the trainer runs the actor's forward-only pass, skips it under --use-rollout-logprobs,
-    or reuses the single training forward's log-probs."""
-    if args.skip_actor_forward_only is False:
-        return ActorForwardOnlyMode.SCORE
-    if args.debug_rollout_only:
-        if args.skip_actor_forward_only is True:
-            validate_skip_actor_forward_only(args)
+    """Choose the source of actor scores before constructing the trainer."""
+    # A rollout-only run has no trainer arguments or scoring pass to validate.
+    if args.skip_actor_forward_only is False or args.debug_rollout_only:
         return ActorForwardOnlyMode.SCORE
 
+    if args.skip_actor_forward_only is None:
+        blockers = _compute_unrequested_skip_blockers(args)
+        if blockers:
+            logger.info("--skip-actor-forward-only unset: keeping actor scoring because %s", blockers[0])
+            return ActorForwardOnlyMode.SCORE
+
     if args.use_rollout_logprobs:
-        readers = _actor_forward_only_readers(args, include_auto_only=True)
-        if not readers:
+        readers = _actor_forward_only_readers(args)
+        # A custom loss can read both sets of scores. Mismatch metrics need trainer scores even on explicit skips.
+        if not readers and args.loss_type != "custom_loss" and not args.get_mismatch_metrics:
             logger.info(
                 "Actor forward-only log-prob pass skipped under --use-rollout-logprobs; "
                 "rollout/log_probs and rollout/entropy are not emitted."
             )
             return ActorForwardOnlyMode.SKIP_WITH_ROLLOUT_LOGPROBS
         if args.skip_actor_forward_only is None:
-            logger.info(
-                f"--skip-actor-forward-only unset: the actor's forward-only pass runs under "
-                f"--use-rollout-logprobs because of: {', '.join(readers)}"
-            )
             return ActorForwardOnlyMode.SCORE
 
     if args.skip_actor_forward_only is True:
         validate_skip_actor_forward_only(args)
         return ActorForwardOnlyMode.REUSE_TRAIN_FORWARD
 
-    blockers = _compute_unrequested_skip_blockers(args) or _compute_skip_actor_forward_only_blockers(args)
+    blockers = _compute_skip_actor_forward_only_blockers(args)
     logger.info(
         "--skip-actor-forward-only unset: "
         + (f"the actor's forward-only pass runs: {blockers[0]}" if blockers else "the redundant pass is skipped")
@@ -2524,13 +2507,18 @@ def _resolve_skip_actor_forward_only(args) -> bool:
 def _compute_unrequested_skip_blockers(args) -> list[str]:
     """What keeps the pass in a run that did not ask to skip it, beyond what rejects an explicit request."""
     blockers = []
-    if args.train_backend == "torchtitan":
-        if not current_platform.titan_auto_skip_actor_forward_only:
-            blockers.append("TorchTitan requires an explicit --skip-actor-forward-only on this platform")
-        if args.use_pytorch_profiler and "train_log_probs" in args.profile_target:
-            blockers.append("--profile-target train_log_probs needs the scoring pass")
-    if args.debug_rollout_only:
-        blockers.append("a rollout-only run has no trainer, so no pass to skip")
+    # The CI log-prob checker compares the pass's rollout/log_probs metric and is silent without it.
+    if args.ci_test and not args.ci_disable_logprobs_checker:
+        blockers.append("the CI log-prob checker reads the pass's metric")
+    if args.use_pytorch_profiler and "train_log_probs" in args.profile_target:
+        blockers.append("--profile-target train_log_probs needs the scoring pass")
+    if args.rollout_data_postprocess_path is not None:
+        blockers.append("the rollout data postprocess hook may read the pass's log-probs")
+    # These constraints only matter when the training forward supplies the old policy.
+    if args.use_rollout_logprobs:
+        return blockers
+    if args.train_backend == "torchtitan" and not current_platform.titan_auto_skip_actor_forward_only:
+        blockers.append("TorchTitan requires an explicit --skip-actor-forward-only on this platform")
     # An explicit request trusts the rollout to fill one step and asserts it in the trainer; nobody asked here.
     if (
         args.use_dynamic_global_batch_size
@@ -2540,15 +2528,9 @@ def _compute_unrequested_skip_blockers(args) -> list[str]:
         or args.disable_rollout_trim_samples
     ):
         blockers.append("the arguments do not fix one optimizer step per rollout")
-    # The CI log-prob checker compares the pass's rollout/log_probs metric and is silent without it.
-    if args.ci_test and not args.ci_disable_logprobs_checker:
-        blockers.append("the CI log-prob checker reads the pass's metric")
     # An explicit request vouches that this code runs the training forward like the skipped one; nobody did here.
     if args.custom_model_provider_path is not None or args.custom_megatron_before_train_step_hook_path is not None:
         blockers.append("a custom model provider or before-train-step hook may make the two forwards differ")
-    # megatron hands the hook the batch after the pass, log_probs included
-    if args.rollout_data_postprocess_path is not None:
-        blockers.append("the rollout data postprocess hook may read the pass's log-probs")
     return blockers
 
 
@@ -2577,19 +2559,17 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
             ),
         )
     incompatible_options = [
-        *[
-            name
-            for name, enabled in (
-                ("--keep-old-actor", args.keep_old_actor),
-                ("--kl-coef", args.kl_coef != 0),
-                ("--use-opd", args.use_opd),
-                *megatron_checks,
-                ("--lora-dropout", args.lora_dropout != 0),
-            )
-            if enabled
-        ],
-        *_actor_forward_only_readers(args, include_auto_only=False),
+        name
+        for name, enabled in (
+            ("--keep-old-actor", args.keep_old_actor),
+            ("--kl-coef", args.kl_coef != 0),
+            ("--use-opd", args.use_opd),
+            *megatron_checks,
+            ("--lora-dropout", args.lora_dropout != 0),
+        )
+        if enabled
     ]
+    incompatible_options.extend(_actor_forward_only_readers(args))
     if incompatible_options:
         blockers.append(f"{option} is incompatible with: {', '.join(incompatible_options)}")
 
