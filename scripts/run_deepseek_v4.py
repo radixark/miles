@@ -821,6 +821,9 @@ def _train(args: ScriptArgs):
         misc_args += "--transformer-impl transformer_engine " "--bf16 " "--fp8-format e4m3 " "--fp8-recipe mxfp8 "
     elif args.train_precision == "blockwise-fp8":
         misc_args += "--transformer-impl transformer_engine " "--bf16 " "--fp8-format e4m3 " "--fp8-recipe blockwise "
+        # The checkpoint's block scales and SGLang's V4 activation scales are powers of two; the FP32 scales
+        # Hopper defaults to would put the trainer's FP8 GEMMs on another grid.
+        misc_args += """--train-env-vars '{"NVTE_FP8_BLOCK_SCALING_FP32_SCALES":"0"}' """
     else:
         misc_args += "--bf16 "
 

@@ -140,7 +140,10 @@ training and rollout.
 
 The training option selects the GEMM recipe, not the optimizer master-weight dtype.
 Model parameters remain BF16, except parameters explicitly kept in FP32, and the
-FP8 recipes leave the DSA indexer's weights projection in BF16.
+FP8 recipes leave the DSA indexer's weights projection in BF16. `blockwise-fp8`
+training uses power-of-two block scales on every GPU
+(`NVTE_FP8_BLOCK_SCALING_FP32_SCALES=0` in the trainer env), the scale format of
+the checkpoint and of SGLang's V4 activation quantization.
 
 `mxfp8-mxfp4-routed-expert` follows the routed-expert setting of the official
 release and the [DeepSeek-V4 technical report](https://arxiv.org/abs/2606.19348):

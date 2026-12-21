@@ -257,6 +257,10 @@ def test_precision_selections_reach_training_recipe_and_rollout_checkpoint(
         recipe = "blockwise" if train_precision == "blockwise-fp8" else "mxfp8"
         assert f"--fp8-recipe {recipe}" in command
         assert "--te-precision-config-file" in command
+    # block-wise training takes the engine's power-of-two scales instead of the hardware default
+    assert ("""--train-env-vars '{"NVTE_FP8_BLOCK_SCALING_FP32_SCALES":"0"}'""" in command) == (
+        train_precision == "blockwise-fp8"
+    )
     assert "--sglang-fp8-gemm-backend auto" in command
     assert "--sglang-moe-runner-backend auto" in command
     assert "--rollout-routed-expert-format" not in command
