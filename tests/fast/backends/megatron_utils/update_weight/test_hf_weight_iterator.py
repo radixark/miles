@@ -9,7 +9,7 @@ from miles.utils.args.custom_function import CustomFunctionConfig
 _ = inkling_tower_env
 
 
-class TestInklingMultimodalTowers:
+class TestMultimodalTowers:
     @pytest.mark.parametrize(
         ("provider", "materialize", "expected_names"),
         [
@@ -24,9 +24,21 @@ class TestInklingMultimodalTowers:
                 [],
             ),
             (CustomFunctionConfig(path="miles_plugins.models.inkling.model.inkling_model_provider"), True, []),
+            (
+                CustomFunctionConfig(path="miles_plugins.models.qwen3_8_next.model_provider.qwen4_mm_model_provider"),
+                True,
+                ["audio.weight", "visual.weight"],
+            ),
+            (
+                CustomFunctionConfig(
+                    path="miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_model_provider"
+                ),
+                True,
+                [],
+            ),
             (None, True, []),
         ],
-        ids=["multimodal", "non-materializing-rank", "text", "no-provider"],
+        ids=["multimodal", "non-materializing-rank", "text", "qwen4-mm", "qwen4-text", "no-provider"],
     )
     def test_only_materializing_multimodal_provider_emits_frozen_tower_weights(
         self,

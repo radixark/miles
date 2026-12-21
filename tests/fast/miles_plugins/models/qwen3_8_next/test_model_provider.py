@@ -1,4 +1,7 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from tests.fast.fixtures.qwen_provider_fixtures import qwen_provider_sdk
 
@@ -25,3 +28,18 @@ class TestQwenProviderConfig:
         assert constructed["vp_stage"] == 3
         assert constructed["vocab_size"] == 8
         assert any(isinstance(module, ModelCompanion) for module in model.modules())
+
+
+def test_qwen4_multimodal_uses_next_decoder_and_installs_ple(monkeypatch: pytest.MonkeyPatch) -> None:
+    from miles_plugins.models.qwen3_5 import model as qwen
+    from miles_plugins.models.qwen3_8_next import model_provider, qwen3_8_next
+
+    build = Mock()
+    install = Mock()
+    monkeypatch.setattr(qwen, "build_qwen_mm_model", build)
+    monkeypatch.setattr(model_provider, "_install_ple_context_hooks", install)
+    args = SimpleNamespace()
+    model = model_provider.qwen4_mm_model_provider(pre_process=True, post_process=False, vp_stage=2, args=args)
+
+    build.assert_called_once_with(args, qwen3_8_next.get_qwen3_8_next_spec, True, False, 2)
+    install.assert_called_once_with(model)

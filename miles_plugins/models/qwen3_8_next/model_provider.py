@@ -67,3 +67,15 @@ def get_qwen3_8_next_model_provider(
     model = base_provider(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
     _install_ple_context_hooks(model)
     return model
+
+
+def qwen4_mm_model_provider(
+    pre_process: bool = True, post_process: bool = True, vp_stage: int | None = None, *, args: "TrainerConfig"
+) -> GPTModel:
+    """Qwen4 uses the Next decoder and PLE with the Qwen multimodal embedding path."""
+    from miles_plugins.models.qwen3_5.model import build_qwen_mm_model
+    from miles_plugins.models.qwen3_8_next.qwen3_8_next import get_qwen3_8_next_spec
+
+    model = build_qwen_mm_model(args, get_qwen3_8_next_spec, pre_process, post_process, vp_stage)
+    _install_ple_context_hooks(model)
+    return model
