@@ -1742,10 +1742,11 @@ class TestUpdateWeightsFromEveryAliveCell:
         assert _targets_of(cells[1]) == [["rollout-1"]]
         assert _targets_of(cells[2]) == []
 
-    async def test_rollout_only_skips_validation_of_an_unused_pd_transfer_mode(self):
+    @pytest.mark.parametrize("debug_flag", ["debug_rollout_only", "debug_train_only"])
+    async def test_debug_runs_that_transfer_nothing_skip_pd_transfer_validation(self, debug_flag):
         cell = _FakeTrainerCell(cell_index=0, output=_output(None))
         controller = _make_partial_target_controller([cell])
-        controller.args.debug_rollout_only = True
+        setattr(controller.args, debug_flag, True)
         controller.args.update_weight_transfer_mode = "disk-delta"
         info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
 
