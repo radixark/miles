@@ -38,7 +38,12 @@ def _make_args(*, tmp_path: Path, worker_types: list[str], num_gpus: int, num_gp
         )
     )
     return parse_megatron_test_config(
-        "--sglang-config", str(config_path), "--rollout-num-gpus", str(num_gpus * len(worker_types))
+        "--sglang-config",
+        str(config_path),
+        "--rollout-num-gpus",
+        str(num_gpus * len(worker_types)),
+        "--pause-generation-mode",
+        "in_place",
     )
 
 

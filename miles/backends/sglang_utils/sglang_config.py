@@ -2,7 +2,6 @@
 
 import argparse
 import logging
-import os
 from argparse import Namespace
 from dataclasses import dataclass
 from typing import Any
@@ -318,46 +317,16 @@ class SglangConfig(FrozenStrictBaseModel):
     def get_value(self, name: str, group: ServerGroupConfig) -> Any:
         return group.overrides.get(name, self.base_args[name])
 
-    def launch_load_format(self, overrides: dict) -> str | None:
-        """Explicit group settings take precedence over the dummy-load environment switch."""
-        if "load_format" in overrides:
-            return overrides["load_format"]
-        if os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
-            return "dummy"
-        return self.base_args.get("load_format")
-
-    def actor_load_formats(self) -> list[str | None]:
-        formats = [
-            self.launch_load_format(group.overrides)
-            for model in self.models
-            if model.update_weights
-            for group in model.server_groups
-            if group.worker_type != WorkerType.PLACEHOLDER
-        ]
-        return formats or [self.launch_load_format({})]
-
-    def requires_prefill_weight_versions(self, model_id: str | None) -> bool:
-        """A sample identifies its model, but not which of its prompt workers served it."""
-        actor_names = {model.name for model in self.models if model.update_weights}
-        if model_id is not None and actor_names and model_id not in actor_names:
-            raise ValueError(f"Unknown trainer_model_id {model_id!r}, expected one of {sorted(actor_names)}")
+    def requires_prefill_weight_versions(self) -> bool:
+        """A sample does not identify which prompt worker served it, so the actors' prompt workers must agree."""
         prompt_groups = [
             self.base_args | group.overrides
             for model in self.models
-            if model.update_weights and (model_id is None or model.name == model_id)
+            if model.update_weights
             for group in model.server_groups
             if group.worker_type in (WorkerType.PREFILL, WorkerType.REGULAR)
         ]
         return _list_of_dicts_get(prompt_groups or [self.base_args], "enable_prefill_weight_versions")
-
-    def _all_group_args(self) -> list[dict[str, Any]]:
-        groups = [
-            self.base_args | group.overrides
-            for model in self.models
-            for group in model.server_groups
-            if group.worker_type != WorkerType.PLACEHOLDER
-        ]
-        return groups or [self.base_args]
 
     def _actor_group_args(self, model_id: str | None = None) -> list[dict[str, Any]]:
         groups = [
@@ -369,13 +338,6 @@ class SglangConfig(FrozenStrictBaseModel):
         ]
         return groups or [self.base_args]
 
-    def values(self, name: str) -> list[Any]:
-        """Effective values of ``name`` across all non-placeholder server groups (or base_args if none)."""
-        dicts = self._all_group_args()
-        if any(name not in g for g in dicts):
-            raise AttributeError(f"No common field {name!r}")
-        return [g[name] for g in dicts]
-
     def actor_values(self, name: str, *, model_id: str | None = None) -> list[Any]:
         """Effective values of ``name`` across all updatable actor server groups (or base_args if none)."""
         dicts = self._actor_group_args(model_id)
@@ -384,7 +346,13 @@ class SglangConfig(FrozenStrictBaseModel):
         return [g[name] for g in dicts]
 
     def common_value(self, name: str) -> Any:
-        return _list_of_dicts_get(self._all_group_args(), name)
+        values = [
+            self.base_args | group.overrides
+            for model in self.models
+            for group in model.server_groups
+            if group.worker_type != WorkerType.PLACEHOLDER
+        ]
+        return _list_of_dicts_get(values or [self.base_args], name)
 
     def actor_value(self, name: str) -> Any:
         """The actor engines' value of ``name``; raises when their groups disagree.
@@ -395,16 +363,15 @@ class SglangConfig(FrozenStrictBaseModel):
         """
         return _list_of_dicts_get(self._actor_group_args(), name)
 
-    def model_speculative_algorithm(self, name: str | None = None) -> str | None:
-        """Sessions use the primary router (model 0). Dedicated eval updates select the eval model."""
+    def model_speculative_algorithm(self) -> str | None:
+        """Sessions use the primary router (model 0)."""
         if not self.models:
             return self.base_args["speculative_algorithm"]
-        model = self.models[0] if name is None else next(model for model in self.models if model.name == name)
-        for group in model.server_groups:
+        for group in self.models[0].server_groups:
             if group.worker_type == WorkerType.PLACEHOLDER:
                 continue
-            # Sessions only count generated tokens. An explicit sync reaches prefill runners too.
-            if name is not None or group.worker_type != WorkerType.PREFILL:
+            # Sessions only count generated tokens.
+            if group.worker_type != WorkerType.PREFILL:
                 if algorithm := self.get_value("speculative_algorithm", group):
                     return algorithm
         return None
