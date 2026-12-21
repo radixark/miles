@@ -223,7 +223,7 @@ class UpdateWeightP2P(WeightTransferProtocol):
                     engine_cell_ids,
                     layout_assignments,
                     selector,
-                    server_args_by_engine_ind=server_args_by_engine_ind or None,
+                    server_args_by_engine_ind=server_args_by_engine_ind,
                 )
                 runner_roles_by_layout_key[layout_key] = runner_roles
                 for runner_role in runner_roles:
@@ -232,7 +232,7 @@ class UpdateWeightP2P(WeightTransferProtocol):
                         engine_cell_ids,
                         layout_assignments,
                         runner_role,
-                        server_args_by_engine_ind=server_args_by_engine_ind or None,
+                        server_args_by_engine_ind=server_args_by_engine_ind,
                     )
 
             if not any(configs_by_layout_and_role.values()):

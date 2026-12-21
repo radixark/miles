@@ -171,7 +171,7 @@ def query_rollout_engine_rank_configs(
     assignments: Sequence[RolloutEngineRankAssignment],
     runner_role: str,
     *,
-    server_args_by_engine_ind: Mapping[int, ServerArgs | None] | None = None,
+    server_args_by_engine_ind: Mapping[int, ServerArgs | None],
 ) -> dict[int, RolloutEngineRankConfig]:
     """Query `runner_role` configs by rollout rank, requiring matching layouts across engines.
 
@@ -181,18 +181,11 @@ def query_rollout_engine_rank_configs(
     for assignment in assignments:
         configs = []
         for rollout_engine_ind in assignment.rollout_engine_indices:
-            cached_server_args = (
-                server_args_by_engine_ind.get(rollout_engine_ind) if server_args_by_engine_ind is not None else None
-            )
-            has_cached_server_args = (
-                server_args_by_engine_ind is not None and rollout_engine_ind in server_args_by_engine_ind
-            )
             config = _query_config(
                 cell_updaters_of_cell_id[engine_cell_ids[rollout_engine_ind]],
                 assignment.rollout_engine_rank,
                 runner_role,
-                server_args=cached_server_args,
-                has_cached_server_args=has_cached_server_args,
+                server_args_by_engine_ind[rollout_engine_ind],
             )
             if config is not None:
                 _assert_expert_placement_reproducible(config.server_args, rollout_engine_ind)
@@ -214,31 +207,18 @@ def query_rollout_engine_rank_configs(
 
 
 def _query_config(
-    cell_updater: _RolloutCellUpdater,
-    rollout_engine_rank: int,
-    runner_role: str,
-    *,
-    server_args: ServerArgs | None = None,
-    has_cached_server_args: bool = False,
+    cell_updater: _RolloutCellUpdater, rollout_engine_rank: int, runner_role: str, server_args: ServerArgs | None
 ) -> RolloutEngineRankConfig | None:
     parallelism_info = cell_updater.submit_client_call(
         "get_parallelism_info", rank=rollout_engine_rank, role=runner_role
     ).result()
-    if parallelism_info is None:
-        return None
-    resolved_server_args = server_args if has_cached_server_args else _query_server_args(cell_updater)
-    if resolved_server_args is None:
+    if parallelism_info is None or server_args is None:
         return None
     return RolloutEngineRankConfig(
         runner_role=runner_role,
         parallelism=RankParallelismConfig.from_dict(parallelism_info),
-        server_args=resolved_server_args,
+        server_args=server_args,
     )
-
-
-def _query_server_args(cell_updater: _RolloutCellUpdater) -> ServerArgs | None:
-    data = cell_updater.submit_client_call("get_server_info").result()
-    return None if data is None else create_server_args_from_dict(data)
 
 
 def _replica_server_args(data: dict) -> dict:
@@ -286,18 +266,15 @@ def query_runner_roles(
     assignments: Sequence[RolloutEngineRankAssignment],
     selector: str,
     *,
-    server_args_by_engine_ind: Mapping[int, ServerArgs | None] | None = None,
+    server_args_by_engine_ind: Mapping[int, ServerArgs | None],
 ) -> tuple[str, ...]:
     """Return target-first update roles, requiring the same roles on every assigned engine."""
-    distinct_runner_roles = set()
-    for assignment in assignments:
-        for rollout_engine_ind in assignment.rollout_engine_indices:
-            if server_args_by_engine_ind is not None and rollout_engine_ind in server_args_by_engine_ind:
-                server_args = server_args_by_engine_ind[rollout_engine_ind]
-            else:
-                server_args = _query_server_args(cell_updaters_of_cell_id[engine_cell_ids[rollout_engine_ind]])
-            if server_args is not None:
-                distinct_runner_roles.add(_select_runner_roles(server_args, selector))
+    distinct_runner_roles = {
+        _select_runner_roles(server_args, selector)
+        for assignment in assignments
+        for rollout_engine_ind in assignment.rollout_engine_indices
+        if (server_args := server_args_by_engine_ind[rollout_engine_ind]) is not None
+    }
     if not distinct_runner_roles:
         return ()
     assert len(distinct_runner_roles) == 1, (
