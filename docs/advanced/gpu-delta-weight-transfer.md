@@ -98,7 +98,11 @@ lazy and cached before publication or export; receivers cache decoders by the ma
 codec (and gap byte width for `gap` / `gap-zstd`) during preparation. The canonical plan
 and version-stream identity do not depend on the codec. The startup delta may be large: it
 reuses the ordinary transport and publication directory and is not a full-checkpoint
-bootstrap.
+bootstrap. For workloads with dense cumulative diffs against `--hf-checkpoint` (~30–100%
+changed bytes, such as resumed runs far from the base checkpoint, late-stage replacement
+recovery, or `--save-engine-weights-format gpu-delta` exports), `gap` expands inner bytes
+up to `gap_bytes + 1`× (up to 4× at 1 MiB frames) before outer Zstd, so overriding
+`GPU_DELTA_INITIAL_SYNC_CODEC=bitcomp-zstd` can be smaller and faster.
 
 ## Trainer pipeline
 

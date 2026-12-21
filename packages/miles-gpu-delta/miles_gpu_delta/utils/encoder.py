@@ -496,9 +496,7 @@ class GpuBatchEncoder:
                 )
                 # Skip the fused shortcut if a test monkeypatched ``compressor.compress`` on the instance.
                 use_precounted = (
-                    isinstance(self.compressor, GapCompressor)
-                    and "compress" not in self.compressor.__dict__
-                    and "encode_precounted_arrays" not in self.compressor.__dict__
+                    isinstance(self.compressor, GapCompressor) and "compress" not in self.compressor.__dict__
                 )
                 if use_precounted:
                     owners, src_ptrs_np, lengths_np, counts, tile_counts, last_positions = _xor_frames_arrays(
