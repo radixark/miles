@@ -116,6 +116,8 @@ SCENARIO_ARGV = [
     "9216",
     "--sglang-config",
     str(SGLANG_CONFIG),
+    "--pause-generation-mode",
+    "in_place",
     "--rollout-num-gpus",
     str(PREFILL_GPUS + DECODE_GPUS),
     "--sglang-chunked-prefill-size",

@@ -147,30 +147,6 @@ class TestAssertSamplesWeightVersionSane:
         with pytest.raises(AssertionError, match="reported no prompt KV versions"):
             assert_samples_weight_version_sane(args, samples=[_make_unstamped_prompt_sample(num_prompt_tokens=3)])
 
-    def test_prefill_reporting_is_scoped_to_the_policy_that_generated_the_sample(self):
-        args = _make_args()
-        model = args.sglang.models[0]
-        reporting = model.server_groups[0].model_copy(update={"overrides": {"enable_prefill_weight_versions": True}})
-        args.sglang = args.sglang.model_copy(
-            update={
-                "models": [
-                    model.model_copy(update={"name": "solver", "server_groups": [reporting]}),
-                    model.model_copy(update={"name": "verifier"}),
-                ]
-            }
-        )
-        sample = _make_unstamped_prompt_sample(num_prompt_tokens=3)
-        sample.trainer_model_id = "typo"
-        with pytest.raises(ValueError, match="Unknown trainer_model_id 'typo'"):
-            assert_samples_weight_version_sane(args, samples=[sample])
-
-        sample.trainer_model_id = "verifier"
-        assert_samples_weight_version_sane(args, samples=[sample])
-
-        sample.trainer_model_id = "solver"
-        with pytest.raises(AssertionError, match="reported no prompt KV versions"):
-            assert_samples_weight_version_sane(args, samples=[sample])
-
     def test_the_opt_in_flag_is_satisfied_once_prompt_versions_arrive(self):
         """An engine that stamps its prompt tokens is exactly what the flag asks for."""
         args = _make_args(sglang_enable_prefill_weight_versions=True)

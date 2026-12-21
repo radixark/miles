@@ -73,7 +73,14 @@ def _args(**overrides: object) -> Namespace:
     backend = MegatronArgsNamespace(
         **{name: values.pop(name) for name in ("vocab_size", "calculate_per_token_loss", "global_batch_size")}
     )
-    sglang = SglangConfig(models=[], base_args={"speculative_algorithm": values["sglang_speculative_algorithm"]})
+    sglang = SglangConfig(
+        models=[],
+        base_args={
+            "speculative_algorithm": values["sglang_speculative_algorithm"],
+            "speculative_accept_threshold_single": values["sglang_speculative_accept_threshold_single"],
+            "speculative_accept_threshold_acc": values["sglang_speculative_accept_threshold_acc"],
+        },
+    )
     return Namespace(**values, train_backend="megatron", backend=backend, sglang=sglang)
 
 

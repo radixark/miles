@@ -878,7 +878,7 @@ class TestActorValue:
         ]
         actor = ModelConfig(name="actor", model_path=None, server_groups=groups, update_weights=True)
         cfg = SglangConfig(models=[actor], base_args={"enable_prefill_weight_versions": False})
-        assert cfg.requires_prefill_weight_versions(None) is enabled
+        assert cfg.requires_prefill_weight_versions() is enabled
 
     def test_prompt_workers_for_one_model_must_agree_on_prefill_reporting(self):
         actor = ModelConfig(
@@ -889,7 +889,7 @@ class TestActorValue:
         )
         cfg = SglangConfig(models=[actor], base_args={"enable_prefill_weight_versions": False})
         with pytest.raises(AssertionError, match="enable_prefill_weight_versions"):
-            cfg.requires_prefill_weight_versions("actor")
+            cfg.requires_prefill_weight_versions()
 
     def test_disagreeing_actor_groups_are_still_rejected(self):
         actor = ModelConfig(

@@ -144,8 +144,8 @@ def _compute_server_args(
         "enable_metrics": True,
     }
 
-    if (load_format := args.sglang.launch_load_format(sglang_overrides or {})) is not None:
-        kwargs["load_format"] = load_format
+    if os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
+        kwargs["load_format"] = "dummy"
 
     if worker_type == WorkerType.PREFILL:
         kwargs["disaggregation_mode"] = WorkerType.PREFILL.value
