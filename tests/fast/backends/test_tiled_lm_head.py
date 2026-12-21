@@ -10,6 +10,12 @@ from miles.backends.training_utils.loss.hub.response_layout import PaddedRows
 from miles.backends.training_utils.loss.hub.row_log_prob import RowLogProb
 
 
+@pytest.mark.parametrize("tokens, columns", [(8192, 32768), (8193, 16384), (16384, 16384), (65536, 4096)])
+def test_backward_tile_budget(tokens, columns):
+    assert tiled_lm_head._vocab_tile(tokens) == columns
+    assert tokens * columns * 4 <= 2**30
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("temperature, with_entropy", [(0.0, False), (0.75, True), (1.0, True)])
 def test_tiled_head_matches_whole_vocabulary(monkeypatch, dtype, temperature, with_entropy):
