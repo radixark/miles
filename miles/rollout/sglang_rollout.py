@@ -11,6 +11,7 @@ import numpy as np
 from tqdm import tqdm
 
 from miles.backends.sglang_utils.arguments import sglang_num_dp_ranks
+from miles.backends.sglang_utils.sglang_config import request_settings
 from miles.rollout.base_types import GenerateFnInput, RolloutFnEvalOutput, RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer
 from miles.rollout.filter_hub.common_filters import apply_preput_filters
@@ -26,7 +27,7 @@ from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRec
 from miles.utils.data import Dataset
 from miles.utils.eval_config import EvalDatasetConfig
 from miles.utils.function_registry import load_function
-from miles.utils.http_utils import get, post, router_worker_base_urls
+from miles.utils.http_utils import get, post, router_worker_base_urls, wrap_ipv6
 from miles.utils.lifecycle import TrajectoryLifecycle
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, lora_rollout_enabled
 from miles.utils.media_refs import has_media, rollout_media_payload
@@ -39,6 +40,7 @@ from miles.utils.processing_utils import (
     load_tokenizer,
 )
 from miles.utils.routed_experts import decode_routed_experts
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
 
 from .generate_utils.generate_endpoint_utils import (
@@ -64,7 +66,7 @@ __all__ = ["generate_rollout", "get_model_url"]
 logger = logging.getLogger(__name__)
 
 
-def get_model_url(args: Namespace, model_name: str, endpoint: str = "/generate") -> str:
+def get_model_url(args: Namespace, model_name: str, endpoint: str = "/generate", *, strict: bool = False) -> str:
     """Return the router URL for a named model.
 
     Use this in custom rollout functions to route requests to a specific
@@ -74,13 +76,24 @@ def get_model_url(args: Namespace, model_name: str, endpoint: str = "/generate")
         resp = await post(url, json=payload)
 
     Falls back to the default router if *model_name* is not found or
-    ``sglang_model_routers`` is not set.
+    ``sglang_model_routers`` is not set; with ``strict``, such a name raises
+    ``NonRetryableError`` instead.
     """
-    routers = args.sglang_model_routers
-    if routers and model_name in routers:
+    routers = args.sglang_model_routers or {}
+    if model_name in routers:
         ip, port = routers[model_name]
-        return f"http://{ip}:{port}{endpoint}"
+        return f"http://{wrap_ipv6(ip)}:{port}{endpoint}"
+    if strict:
+        # NonRetryableError, so a reward function that builds its client cannot swallow a misnamed model.
+        raise NonRetryableError(f"no router for model {model_name!r}; the run's models are {sorted(routers)}")
     return f"http://{args.sglang_router_ip}:{args.sglang_router_port}{endpoint}"
+
+
+def model_entry(args: Namespace, model_name: str) -> dict[str, Any]:
+    """``model_name``'s name, router URL and ``--sglang-config`` request settings, as plain JSON; an unknown name raises."""
+    url = get_model_url(args, model_name, "", strict=True)
+    # A reward function's own args, as in its tests, may carry no parsed --sglang-config.
+    return {"name": model_name, "url": url, **request_settings(getattr(args, "sglang", None), model_name)}
 
 
 class GenerateState(metaclass=SingletonMeta):
