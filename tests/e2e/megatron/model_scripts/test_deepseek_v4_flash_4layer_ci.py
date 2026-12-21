@@ -19,7 +19,7 @@ from tests.ci.ci_register import register_cuda_ci
 from tests.ci.metric_history import register_ci_gate
 
 register_cuda_ci(
-    est_time=2000,
+    est_time=1300,
     suite="stage-c-8-gpu-h200",
     labels=["megatron", "model-scripts", "replay"],
     hardware=["hopper", "blackwell"],
