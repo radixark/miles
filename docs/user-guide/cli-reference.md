@@ -193,7 +193,7 @@ Sections mirror the launch-script argument groups.
 | `--n-samples-per-prompt` | int | `1` | Responses per prompt. |
 | `--global-batch-size` | int | derived | Samples per optimizer step. |
 | `--num-steps-per-rollout` | int | – | Optimizer steps per rollout. Alternative to `--global-batch-size`; setting one derives the other. |
-| `--dynamic-global-batch-steps` | int | `1` | Optimizer steps per rollout with `--use-dynamic-global-batch-size`. Each step takes the rollout's sample count divided by this value, rounded down to a multiple of the DP size; batches past this many steps are dropped, so at most `steps × DP size − 1` samples are dropped. A rollout with fewer than `steps × DP size` samples trains fewer steps, of one sample per DP rank. Above 1 it is refused with multi-LoRA, `--async-submit-within-staleness`, `--skip-actor-forward-only`, Tinker, and compact rollouts (samples with a `rollout_id`). |
+| `--dynamic-global-batch-steps` | int | `1` | Optimizer steps per rollout with `--use-dynamic-global-batch-size`. Each step takes the rollout's sample count divided by this value, rounded down to a multiple of the DP size; batches past this many steps are dropped, so at most `steps × DP size − 1` samples are dropped. A rollout with fewer than `steps × DP size` samples trains fewer steps, of one sample per DP rank. Above 1 it is refused with multi-LoRA, `--async-submit-within-staleness`, Tinker, and compact rollouts (samples with a `rollout_id`). Multiple steps rule out reusing the training forward but still allow skipping actor scoring with rollout log-probs. |
 | `--over-sampling-batch-size` | int | – | Oversample size for dynamic sampling (DAPO). |
 | `--balance-data` | flag | off | Balance per-rank token count. |
 
@@ -262,6 +262,8 @@ Sections mirror the launch-script argument groups.
 | `--observe-training-entropy` | flag | off | Log detached training entropy when entropy bonus weight is zero. |
 | `--eps-clip` | float | `0.2` | PPO/GRPO low clip. |
 | `--eps-clip-high` | float | – | Asymmetric high clip. |
+| `--use-rollout-logprobs` | flag | off | Use rollout log-probs as the old policy. Cannot be combined with `--use-tis`. |
+| `--skip-actor-forward-only` | flag | auto | Skip separate actor scoring. With rollout log-probs, all three backends skip automatically unless a consumer needs scores. Otherwise Megatron and TorchTitan on TPU can reuse one training forward when safe. Use `--no-skip-actor-forward-only` to keep scoring. |
 | `--use-tis` | flag | off | Truncated Importance Sampling. |
 | `--use-routing-replay` | flag | off | Forward/backward routing consistency. |
 | `--use-rollout-routing-replay` | flag | off | R3 — capture inference-side expert routing and replay it during training. |
