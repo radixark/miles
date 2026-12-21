@@ -146,7 +146,11 @@ preloaded module starts a Python thread at import, the calls for that set fall
 back to `subproc`,
 with a warning naming the module. Every fork also shares whatever else the
 imports left open, such as a connection or a file, so a preloaded module should
-open those on first use rather than at import. A server that dies is replaced on
+open those on first use rather than at import. Forks inherit the environment the
+server started with, at the first call for its modules, rather than the rollout
+process's at the time of the call. Only Python's threads are checked: a native
+pool that is not safe to fork, such as an OpenMP pool, started at import can hang
+a fork that uses it. A server that dies is replaced on
 the next call; a module that fails to import fails every call that preloads it
 for the rest of the run.
 

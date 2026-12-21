@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import errno
+import itertools
 import os
 import resource
 import signal
@@ -139,30 +140,56 @@ def test_forkserver_calls_leave_no_fd_open():
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="counts the process's fds in /proc")
-def test_a_call_cancelled_while_its_process_starts_closes_what_it_opened(monkeypatch):
+# from cancelled before its streams open to cancelled once they are, through each connection in between
+@pytest.mark.parametrize("loop_iterations", range(6))
+# a socket left for the garbage collector to close warns from its finalizer
+@pytest.mark.filterwarnings("error::ResourceWarning", "error::pytest.PytestUnraisableExceptionWarning")
+def test_a_call_cancelled_while_its_streams_open_closes_what_it_opened(monkeypatch, loop_iterations):
     open_streams = forked_agent_function._open_streams
 
-    async def cancel_while_starting() -> tuple[int, int]:
+    async def cancelled_while_opening(*args):
+        loop, call = asyncio.get_running_loop(), asyncio.current_task()
+
+        def cancel_after(remaining: int) -> None:
+            if remaining:
+                loop.call_soon(cancel_after, remaining - 1)
+            else:
+                call.cancel()
+
+        loop.call_soon(cancel_after, loop_iterations)
+        return await open_streams(*args)
+
+    async def cancel_while_opening() -> tuple[list[int], int, int]:
         await call_agent_function(stubs.report_pid, mode="forkserver")  # starts the forkserver
-        starting, release = asyncio.Event(), asyncio.Event()
-
-        async def held_open_streams(*args):
-            starting.set()
-            await release.wait()
-            return await open_streams(*args)
-
-        monkeypatch.setattr(forked_agent_function, "_open_streams", held_open_streams)
+        monkeypatch.setattr(forked_agent_function, "_open_streams", cancelled_while_opening)
         before = await _settled_fds()
-        call = asyncio.ensure_future(call_agent_function(stubs.report_pid, mode="forkserver"))
-        await starting.wait()
-        call.cancel()
-        release.set()
         with pytest.raises(asyncio.CancelledError):
-            await call
-        return before, await _wait_for_fds(before)
+            await call_agent_function(stubs.report_pid, mode="forkserver")
+        # take the fd numbers the cancel freed: a transport closing its fd a second time would close one of these
+        pipes = list(itertools.chain.from_iterable(os.pipe() for _ in range(4)))
+        await asyncio.sleep(0.05)
+        closed_twice = []
+        for fd in pipes:
+            try:
+                os.fstat(fd)
+                os.close(fd)
+            except OSError:
+                closed_twice.append(fd)
+        return closed_twice, before, await _wait_for_fds(before)
 
-    before, after = asyncio.run(cancel_while_starting())
+    closed_twice, before, after = asyncio.run(cancel_while_opening())
+    assert not closed_twice, "a socket the cancelled call opened was closed a second time"
     assert after == before, "the cancelled call's sockets should close once its forked process exits"
+
+
+def test_each_fork_draws_its_own_numpy_random_numbers():
+    pytest.importorskip("numpy")
+    from miles.utils.test_utils import forked_agent_function_numpy_draw as numpy_draw
+
+    async def draws() -> list[float]:
+        return [await call_agent_function(numpy_draw.draw, mode="forkserver") for _ in range(3)]
+
+    assert len(set(asyncio.run(draws()))) == 3, "forks of one server should not repeat numpy's random numbers"
 
 
 def test_forkserver_preloads_what_the_agent_function_names_for_the_call():

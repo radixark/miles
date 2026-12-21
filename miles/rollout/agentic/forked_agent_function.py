@@ -192,14 +192,11 @@ class _ForkServer:
             # process's stdin at EOF.
             for sock in (call_child, result_child, connection_child):
                 sock.close()
-        # Shielded: uvloop closes the fd of a transport cancelled while it starts, before it detaches the
-        # socket, which then closes the number a second time.
-        streams = asyncio.ensure_future(_open_streams(call, result))
         try:
-            stdin, stdout = await asyncio.shield(streams)
-        except asyncio.CancelledError:
+            stdin, stdout = await _open_streams(call, result)
+        except BaseException:
+            # the call's stdin, closed with it, ends the forked process at EOF
             connection.close()
-            streams.add_done_callback(_close_streams)
             raise
         return _ForkedProcess(pid, connection, stdin, stdout)
 
@@ -223,11 +220,19 @@ async def _open_streams(
 ) -> tuple[asyncio.StreamWriter, asyncio.StreamReader]:
     loop = asyncio.get_running_loop()
     stdout = asyncio.StreamReader()
-    await loop.create_connection(lambda: _ClosedAtEof(stdout), sock=result)
-    transport, protocol = await loop.create_connection(
-        lambda: asyncio.StreamReaderProtocol(asyncio.StreamReader()), sock=call
-    )
-    return asyncio.StreamWriter(transport, protocol, None, loop), stdout
+    reading: asyncio.BaseTransport | None = None
+    writing: asyncio.BaseTransport | None = None
+    try:
+        reading, _ = await loop.create_connection(lambda: _ClosedAtEof(stdout), sock=result)
+        writing, protocol = await loop.create_connection(
+            lambda: asyncio.StreamReaderProtocol(asyncio.StreamReader()), sock=call
+        )
+    except BaseException:
+        # a transport, once made, owns its socket
+        (reading if reading is not None else result).close()
+        (writing if writing is not None else call).close()
+        raise
+    return asyncio.StreamWriter(writing, protocol, None, loop), stdout
 
 
 class _ClosedAtEof(asyncio.StreamReaderProtocol):
@@ -235,13 +240,6 @@ class _ClosedAtEof(asyncio.StreamReaderProtocol):
     def eof_received(self) -> bool:
         super().eof_received()
         return False
-
-
-def _close_streams(streams: "asyncio.Future[tuple[asyncio.StreamWriter, asyncio.StreamReader]]") -> None:
-    # the call was cancelled before it could send: EOF on its stdin ends the forked process
-    if streams.exception() is None:
-        stdin, _ = streams.result()
-        stdin.close()
 
 
 async def _send_fds(control: socket.socket, fds: list[int]) -> None:
@@ -419,6 +417,10 @@ def _forked_main(server_pid: int, fds: list[int], inherited: list[socket.socket]
         os.dup2(result_w, 1)
         os.close(call_r)
         os.close(result_w)
+        # numpy's global generator, unlike Python's random, does not reseed itself in a forked process, so every
+        # fork of this server would draw the same numbers from it
+        if (numpy_random := sys.modules.get("numpy.random")) is not None:
+            numpy_random.seed()
         # the caller sends its import path for a fresh interpreter; the forkserver has it already
         pickle.load(sys.stdin.buffer)
         _child_main(server_pid)
