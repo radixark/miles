@@ -351,6 +351,46 @@ def test_the_expert_norm_keeps_the_bf16_rows_for_backward_not_their_fp32_copy(sp
     assert not keeps_fp32_rows
 
 
+class _LargestUpcast(TorchDispatchMode):
+    """The most rows any fp32 [rows, HIDDEN] result of an aten op under it holds."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        if isinstance(out, torch.Tensor) and out.dtype == torch.float32 and out.dim() == 2 and out.shape[1] == HIDDEN:
+            self.rows = max(self.rows, out.shape[0])
+        return out
+
+
+@NORM_SPLITS
+@pytest.mark.parametrize("chunk", [64, 100, 333])
+def test_the_expert_norm_in_chunks_keeps_the_whole_norms_rows_and_sums_the_weight_grad(
+    monkeypatch, split, chunk
+) -> None:
+    """Every row's output and gradient is the whole-tensor norm's; a trained weight sums one chunk's rows at a time."""
+    expected, _ = _run_norm(split, _norm_reference)
+    monkeypatch.setattr(ops, "EXPERT_NORM_CHUNK_ROWS", chunk)
+    actual, _ = _run_norm(split, _norm)
+    _assert_bitwise(("output", "rows grad"), actual[:2], expected[:2])
+    torch.testing.assert_close(actual[2], expected[2].view_as(actual[2]))
+
+
+@pytest.mark.parametrize("chunk", [64, 100])
+def test_a_frozen_expert_norm_upcasts_one_chunk_of_a_popular_experts_rows_at_a_time(monkeypatch, chunk) -> None:
+    """One expert takes most rows; with the norm frozen, as in LoRA runs, neither pass builds their fp32 copy."""
+    monkeypatch.setattr(ops, "EXPERT_NORM_CHUNK_ROWS", chunk)
+    split = [ROWS - EXPERTS + 1] + [1] * (EXPERTS - 1)
+    norm = ErgoExpertOutputNorm(CONFIG).requires_grad_(False)
+    rows = torch.randn(ROWS, HIDDEN, dtype=torch.bfloat16, requires_grad=True)
+    with _LargestUpcast() as upcast:
+        norm(rows, split, list(range(EXPERTS))).backward(torch.ones(ROWS, HIDDEN, dtype=torch.bfloat16))
+    assert upcast.rows == max(end - start for start, end in ops._row_chunks(split[0], chunk))
+    assert rows.grad is not None and norm.weight.grad is None
+
+
 class _Send(torch.autograd.Function):
     """An all-to-all that copies and saves nothing, as Megatron's _AllToAll does across ranks."""
 
