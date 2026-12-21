@@ -73,6 +73,18 @@ def first_sample(group: Group) -> Sample:
     return group[0][0] if isinstance(group[0], list) else group[0]
 
 
+def _group_length_stats(group: Group) -> tuple[int, int, int]:
+    """Return ``(sample_count, effective_response_length_sum, truncated_count)`` matching rollout metrics."""
+    sample_count = 0
+    length_sum = 0
+    truncated_count = 0
+    for sample in iter_samples(group):
+        sample_count += 1
+        length_sum += sample.effective_response_length
+        truncated_count += sample.status == Sample.Status.TRUNCATED
+    return sample_count, length_sum, truncated_count
+
+
 @dataclass(frozen=True)
 # ================================== contract ==================================
 
@@ -187,6 +199,12 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_gatherer = MetricGatherer()
         self._metric_aborted_groups = 0
         self._metric_stale_groups = 0
+        self._metric_stale_samples = 0
+        self._metric_stale_response_length_sum = 0
+        self._metric_stale_truncated_samples = 0
+        self._metric_stale_token_lag_sum = 0.0
+        self._metric_stale_versioned_tokens = 0
+        self._metric_stale_groups_within_token_weighted_limit = 0
         self._metric_consumed_staleness: list[int] = []
         self._metric_selected_newest_lag: list[int] = []
         self._metric_selected_version_span: list[int] = []
@@ -280,12 +298,34 @@ class DefaultDataBuffer(DataBuffer):
         limit = self._args.max_weight_staleness
         kept: list[DataBufferInput] = []
         for entry in self._buffer:
-            staleness = group_staleness(entry.group, current_version)
+            version_stats = group_weight_version_stats(entry.group)
+            staleness = version_stats.oldest_lag(current_version)
             if limit is None or staleness is None or staleness <= limit:
                 kept.append(entry)
             else:
-                logger.info(f"Filtered stale group ({staleness=} > max={limit})")
+                sample_count, length_sum, truncated_count = _group_length_stats(entry.group)
+                token_weighted_lag = version_stats.token_weighted_lag(current_version)
+                details = [f"{staleness=} > max={limit}"]
+                if token_weighted_lag is not None:
+                    details.append(f"token_weighted_lag={token_weighted_lag:.2f}")
+                if sample_count:
+                    details.extend(
+                        [
+                            f"{sample_count=}",
+                            f"response_len_mean={length_sum / sample_count:.1f}",
+                            f"truncated={truncated_count}",
+                        ]
+                    )
+                logger.info(f"Filtered stale group ({', '.join(details)})")
                 self._metric_stale_groups += 1
+                self._metric_stale_samples += sample_count
+                self._metric_stale_response_length_sum += length_sum
+                self._metric_stale_truncated_samples += truncated_count
+                if token_weighted_lag is not None:
+                    self._metric_stale_token_lag_sum += token_weighted_lag * version_stats.versioned_token_count
+                    self._metric_stale_versioned_tokens += version_stats.versioned_token_count
+                    if token_weighted_lag <= limit:
+                        self._metric_stale_groups_within_token_weighted_limit += 1
                 record_dropped_samples([entry.prompt_group, entry.group])
                 self._unused_handler_fn(entry.prompt_group, UnusedReason.STALE)
 
@@ -345,8 +385,23 @@ class DefaultDataBuffer(DataBuffer):
             f"{prefix}queue_size": len(self._buffer),
             f"{prefix}aborted_groups_filtered": self._metric_aborted_groups,
             f"{prefix}stale_groups_filtered": self._metric_stale_groups,
+            f"{prefix}stale_filtered_samples": self._metric_stale_samples,
+            f"{prefix}stale_filtered_groups_within_token_weighted_limit": (
+                self._metric_stale_groups_within_token_weighted_limit
+            ),
             **self._metric_gatherer.collect(),
         }
+        if self._metric_stale_samples:
+            metrics[f"{prefix}stale_filtered_response_len_mean"] = (
+                self._metric_stale_response_length_sum / self._metric_stale_samples
+            )
+            metrics[f"{prefix}stale_filtered_truncated_ratio"] = (
+                self._metric_stale_truncated_samples / self._metric_stale_samples
+            )
+        if self._metric_stale_versioned_tokens:
+            metrics[f"{prefix}stale_filtered_token_weighted_staleness"] = (
+                self._metric_stale_token_lag_sum / self._metric_stale_versioned_tokens
+            )
         if consumed := self._metric_consumed_staleness:
             metrics[f"{prefix}avg_staleness"] = sum(consumed) / len(consumed)
             metrics[f"{prefix}max_staleness"] = max(consumed)
@@ -380,6 +435,9 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_samples = 0
         self._metric_selected_versioned_samples = 0
         self._metric_aborted_groups = self._metric_stale_groups = 0
+        self._metric_stale_samples = self._metric_stale_response_length_sum = self._metric_stale_truncated_samples = 0
+        self._metric_stale_token_lag_sum = 0.0
+        self._metric_stale_versioned_tokens = self._metric_stale_groups_within_token_weighted_limit = 0
         return metrics
 
 
