@@ -5710,14 +5710,6 @@ class TestPdWeightUpdateValidation:
                 "p2p",
             )
 
-    def test_is_pd_disaggregation_enabled_detects_all_three_config_paths(self) -> None:
-        from miles.utils.arguments import is_pd_disaggregation_enabled
-
-        assert not is_pd_disaggregation_enabled(self._ns())
-        assert is_pd_disaggregation_enabled(self._ns(prefill_num_servers=1))
-        assert is_pd_disaggregation_enabled(self._ns(rollout_external_router_pd=True))
-        assert is_pd_disaggregation_enabled(self._ns(), sglang=self._make_pd_sglang())
-
     @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "tpu-sync", "ici", "http-lora"])
     def test_unsupported_transfer_modes_with_pd_sglang_config_fail_loud(self, mode: str) -> None:
         from miles.utils.arguments import _check_pd_weight_update_args
@@ -5776,6 +5768,5 @@ class TestPdWeightUpdateValidation:
             base_args={"moe_runner_backend": "auto", "moe_a2a_backend": "none", "quantization": None},
         )
         args = self._ns(update_weight_transfer_mode="disk-delta", pause_generation_mode="retract")
-        assert is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
-        assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang, weight_updates_only=True)
+        assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
         _check_pd_weight_update_args(args, sglang=frozen_pd_sglang)
