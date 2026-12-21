@@ -373,7 +373,7 @@ def parse_args_and_get_parser(
     args.entry = entry
     if preprocess_args is not None:
         preprocess_args(args)
-    miles_validate_args(args, defer_sglang_checks=True)
+    miles_validate_args(args)
 
     if backend == "megatron":
         previous_arg_names = set(vars(args))
@@ -1448,7 +1448,7 @@ def _resolve_speculative_weight_update_args(args, *, speculative_algorithm: str 
         )
 
 
-def miles_validate_args(args, *, defer_sglang_checks: bool = False):
+def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
 
     if args.custom_config_path:
@@ -1945,9 +1945,6 @@ def miles_validate_args(args, *, defer_sglang_checks: bool = False):
     if args.check_weight_transfer_checksum is None:
         args.check_weight_transfer_checksum = args.ci_test
 
-    if not defer_sglang_checks:
-        _resolve_speculative_weight_update_args(args, speculative_algorithm=args.sglang_speculative_algorithm)
-
     if args.check_weight_update_replay_dir is not None:
         assert args.train_backend == "megatron", (
             "--check-weight-update-replay-dir needs the trainer to export an HF checkpoint, which only the "
@@ -2437,9 +2434,6 @@ def miles_validate_args(args, *, defer_sglang_checks: bool = False):
 
     if args.compile_warmup:
         validate_compile_warmup(args)
-
-    if not defer_sglang_checks:
-        validate_score_centering_args(args)
 
     _maybe_apply_dumper_overrides(args)
     _validate_store_survives_a_lost_trainer(args)

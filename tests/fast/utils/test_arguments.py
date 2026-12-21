@@ -54,6 +54,7 @@ from miles.utils.arguments import (
     _resolve_run_uuid,
     _resolve_sample_ownership_check,
     _resolve_skip_actor_forward_only,
+    _resolve_speculative_weight_update_args,
     _validate_deploy_component,
     _validate_fused_lm_head_lora_targets,
     _validate_rematerialize_param_from_master_weight,
@@ -77,6 +78,7 @@ from miles.utils.function_registry import function_registry
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.object_store_config import compute_mooncake_init_kwargs_vanilla
 from miles.utils.run_uuid import RUN_UUID_LENGTH, validate_run_uuid
+from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH
 
 register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
@@ -2194,8 +2196,9 @@ class TestCustomConfigAppliedBeforeDerivedArgs:
 
     def test_score_centering_config_is_validated_at_startup(self, tmp_path: Path) -> None:
         args = self._parse(tmp_path, [], "loss_type: score_centering\nrollout_top_logprobs_num: 0\n")
+        miles_validate_args(args)
         with pytest.raises(ValueError, match="--rollout-top-logprobs-num"):
-            miles_validate_args(args)
+            validate_score_centering_args(args, sglang=make_sglang_config())
 
     def test_filtered_score_centering_enables_replay_at_startup(self, tmp_path: Path) -> None:
         args = self._parse(
@@ -4487,6 +4490,7 @@ class TestCheckWeightUpdateSelectorDefault:
         args = parser.parse_args(extra + ["--num-rollout", "1"] + REQUIRED_ARGS)
         _set_megatron_parallel_sizes(args)
         miles_validate_args(args)
+        _resolve_speculative_weight_update_args(args, speculative_algorithm=args.sglang_speculative_algorithm)
         return args
 
     @pytest.mark.parametrize(
