@@ -46,6 +46,20 @@ def decode(codec, encoded, decoded_bytes):
         return snappy.decompress(encoded)
     if codec == "zstd":
         return zstandard.ZstdDecompressor().decompress(encoded)
+    if codec == "gap":
+        raw = np.zeros(decoded_bytes, dtype=np.uint8)
+        n = len(encoded) // 4
+        assert len(encoded) == 4 * n
+        if n:
+            buf = np.frombuffer(encoded, dtype=np.uint8)
+            gaps = (
+                buf[:n].astype(np.int64)
+                | (buf[n : 2 * n].astype(np.int64) << 8)
+                | (buf[2 * n : 3 * n].astype(np.int64) << 16)
+            )
+            positions = np.cumsum(gaps)
+            raw[positions] = buf[3 * n :]
+        return raw.tobytes()
     assert codec == "bitcomp"
     library = _bitcomp_host_decoder()
     source, target = ctypes.create_string_buffer(encoded), ctypes.create_string_buffer(decoded_bytes)

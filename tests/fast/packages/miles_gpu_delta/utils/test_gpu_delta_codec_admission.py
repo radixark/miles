@@ -577,7 +577,7 @@ def test_cuda_input_packing_preserves_frame_bytes_and_alignment():
 class TestOuterZstd(unittest.TestCase):
     def test_manifest_codec_and_frame_geometry_admission(self):
         admitted = dict(codec="snappy-zstd", frame_bytes=1 << 20)
-        for codec_name in ("snappy-zstd", "lz4-zstd", "lz4", "bitcomp", "bitcomp-zstd"):
+        for codec_name in ("snappy-zstd", "lz4-zstd", "lz4", "bitcomp", "bitcomp-zstd", "gap", "gap-zstd"):
             for size in (1 << 16, 192 << 10, 1 << 19, 1 << 20, 2 << 20, 4 << 20):
                 with self.subTest(codec=codec_name, size=size):
                     validate_codec(admitted | {"codec": codec_name, "frame_bytes": size})
