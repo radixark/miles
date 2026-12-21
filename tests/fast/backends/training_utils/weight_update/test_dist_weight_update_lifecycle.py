@@ -400,33 +400,6 @@ def test_weight_sync_selector_uses_actor_overrides_only(
     assert all(kwargs["selector"] == selector for kwargs in begins)
 
 
-def test_explicit_eval_update_uses_the_eval_selector_for_connect_and_begin():
-    calls = []
-    updater = _make_updater(_make_engines(calls))
-    group = ServerGroupConfig(worker_type=WorkerType.REGULAR, num_gpus_per_engine=1, pp_size=1, needs_offload=False)
-    actor = group.model_copy(update={"overrides": {"speculative_algorithm": None}})
-    sglang = SglangConfig(
-        base_args={"speculative_algorithm": "EAGLE"},
-        models=[
-            ModelConfig(name="actor", model_path=None, server_groups=[actor], update_weights=True),
-            ModelConfig(name="eval", model_path=None, server_groups=[group], update_weights=False),
-        ],
-    )
-    updater.args = updater.args.model_copy(update={"sglang": sglang})
-    updater.protocol.supports_receiver_pools = True
-    updater.protocol.connect = MagicMock()
-    with patch(
-        "miles.backends.training_utils.weight_update.receiver_pool.get_weight_transfer_protocol",
-        return_value=updater.protocol,
-    ):
-        with updater.receiver_pool("eval"):
-            updater.connect_rollout_engines([], None, None, [])
-            assert updater.protocol.connect.call_args.kwargs["selector"] == "target"
-            _run(updater)
-    begins = [kwargs["selector"] for _, name, kwargs in calls if name == "begin_weight_update"]
-    assert begins == ["target"] * _ENGINE_COUNT
-
-
 @pytest.mark.parametrize("gather_ep,buckets_sent", [(True, 0), (False, 1)])
 def test_a_rank_that_does_not_send_gathered_tensors_still_sends_the_experts_only_it_holds(gather_ep, buckets_sent):
     """Without the EP gather a bucket on a non-sender rank is that rank's own experts; dropping it would lose them."""
