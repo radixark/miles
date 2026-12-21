@@ -44,7 +44,7 @@ class _Replay(torch.autograd.Function):
         # On-policy modules select their training path based on grad mode.
         with stage.resident(masters, x.device), torch.enable_grad():
             output = stage.run(x.detach().requires_grad_(x.is_floating_point())).detach()
-        # The next stage saves this same activation as its input. One reference suffices.
+        # next stage saves x as its input
         ctx.save_for_backward(x, output, *masters)
         return output
 

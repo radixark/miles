@@ -1,19 +1,6 @@
 """Run a pinned, full-width decoder subset through TPU rollout, GRPO and ICI weight transfer.
 
-Use the Miles TPU image with access to the pinned Hugging Face repositories. Set the same
-SGLANG_ADMIN_API_KEY in both shells. Run prepare once, then keep sglang running while train runs
-in the other shell.
-
-Args:
-    --model-name: Policy to prepare, serve and train. Defaults to Qwen3.5-35B-A3B.
-    --recipe: Use two_step for PR validation or smoke for the three-rollout nightly check.
-    --model-dir: Local directory shared by all three commands for model weights.
-    --data-dir: Local directory for the math datasets.
-
-Example:
-    python -m scripts.tpu.run_pruned_torchtitan prepare --model-name Qwen3.5-35B-A3B
-    python -m scripts.tpu.run_pruned_torchtitan sglang --model-name Qwen3.5-35B-A3B --recipe two_step
-    python -m scripts.tpu.run_pruned_torchtitan train --model-name Qwen3.5-35B-A3B --recipe two_step
+Set the same `SGLANG_ADMIN_API_KEY` in both shells; run `prepare`, keep `sglang` running, then run `train`.
 """
 
 from dataclasses import dataclass
@@ -52,11 +39,11 @@ class PrunedArgs(ScriptArgs):
             titan_model_flavor=self.model_name.removeprefix("Qwen3.5-") if qwen else "671B",
             sglang_args="--ep-size 4 " + (QWEN35_ENGINE_ARGS if qwen else "--attention-backend pallas_tpu_mla "),
             sglang_env=QWEN35_ENGINE_ENV if qwen else "",
-            # The direct tracer binds MLA's derived KV weights across ICI updates.
+            # direct tracer binds MLA's derived KV weights across ICI updates
             compile_tracer="direct" if qwen else "dynamo",
-            # A pruned policy rarely solves math. A stable reward bit per output gives GRPO varying advantages.
+            # stable hash bit gives GRPO signal on pruned outputs
             rollout_args="--rm-type deterministic_random ",
-            # Shard large expert banks to bound reshapes and FP32 reductions (96.45 GiB for V3/R1 without EP).
+            # EP=4: avoid 96.45 GiB FP32 reduce OOM on V3/R1
             train_args="--optimizer-cpu-offload --sglang-ep-size 4 "
             + ("" if self.model_name == "Qwen3.5-35B-A3B" else "--expert-model-parallel-size 4 "),
         )

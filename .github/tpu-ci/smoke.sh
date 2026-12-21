@@ -28,8 +28,7 @@ if [ -n "${MODEL_NAME:-}" ]; then
   args+=(--model-name "$MODEL_NAME")
 fi
 if [ "$LAUNCHER" = pruned ]; then
-  # Keep the version check. Ownership needs Megatron, the weight checker counts rotary buffers,
-  # and recomputing actor log-probs would change the training path these runs cover.
+  # keep version check; ownership needs Megatron, weight checker counts rotary buffers, logprobs recompute alters path
   args+=(--extra-args "--ci-test --no-enable-sample-ownership-checker --ci-disable-weight-update-checker --ci-disable-logprobs-checker")
   MILES_CI_GATE_RECORD_DIR=$(mktemp -d) || exit 1
   export MILES_CI_GATE_RECORD_DIR

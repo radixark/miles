@@ -1,7 +1,8 @@
+"""Pruned TPU launcher commands, layer selection and CPU FP8 dequantization."""
+
 import json
 from types import SimpleNamespace
 from typing import get_args
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -12,19 +13,34 @@ from scripts.tpu.torchtitan_launch import execute_train, serve_sglang
 from tools.fp8_cast_bf16 import cast_fp8_to_bf16_cpu
 
 
+class _FakeBackend:
+    def __init__(self) -> None:
+        self.commands: list[str] = []
+        self.train_args = ""
+
+    def exec_command_cpu(self, cmd: str) -> None:
+        self.commands.append(cmd)
+
+    def hf_download_dataset(self, *args, **kwargs) -> None:
+        pass
+
+    def execute_train(self, *, train_args: str, **kwargs) -> None:
+        self.train_args = train_args
+
+
 @pytest.mark.parametrize("name", get_args(Policy))
 def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypatch):
-    backend = MagicMock()
+    backend = _FakeBackend()
     monkeypatch.setattr(PrunedArgs, "create_backend", lambda self: backend)
     args = PrunedArgs(model_name=name, recipe="two_step")
     _prepare(args)
     serve_sglang(args, args.model)
     execute_train(args, args.model, launcher_file=__file__)
-    commands = [call.args[0] for call in backend.exec_command_cpu.call_args_list]
+    commands = backend.commands
     assert any(f"hf download pb09204048/{name}-2layer-TPU --revision {checkpoint(name)[1]}" in cmd for cmd in commands)
     path = f"{args.model_dir}/{args.model.name}"
     assert f"--model-path {path} " in commands[-1]
-    train = backend.execute_train.call_args.kwargs["train_args"]
+    train = backend.train_args
     assert f"--hf-checkpoint {path} " in train
     assert "--num-rollout 2 " in train
     assert "--advantage-estimator grpo " in train
