@@ -89,6 +89,25 @@ _PLAIN_FLOAT_DTYPE_BY_SAFETENSORS_DTYPE = {
 }
 
 
+class _CheckpointBase:
+    """Each canonical tensor's HF base, read pageably from the checkpoint as a batch asks for it."""
+
+    def __init__(self, checkpoint, plan, locations=None):
+        self._read = gpu_delta_publication.make_checkpoint_reader(checkpoint, locations=locations)
+        self._plan = plan
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._read.close()
+        return False
+
+    def __getitem__(self, name):
+        original = gpu_delta_publication.read_canonical_tensor(self._read, name, self._plan[name])
+        return torch.from_numpy(original)
+
+
 class UpdateWeightFromGpuDelta(WeightTransferProtocol):
     """Publish owner-local GPU deltas and commit baselines after activation."""
 
@@ -115,6 +134,19 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._frame_bytes = gpu_delta_publication.configured_frame_bytes()
         # Trainer-only (--train-env-vars) values never reach driver admission; reject them before baseline capture.
         gpu_delta_publication.configured_skip_payload_hash()
+        self._keep_hf_base = gpu_delta_publication.configured_keep_hf_base()
+        self._checkpoint_locations = None
+        if (
+            not self._keep_hf_base
+            and getattr(args, "save_engine_weights_format", None) == GPU_DELTA_FORMAT
+            and getattr(args, "save_engine_weights_interval", None)
+            and (not dist.is_initialized() or dist.get_rank() == 0)
+        ):
+            logger.warning(
+                "[gpu delta] GPU_DELTA_KEEP_HF_BASE=0 with --save-engine-weights-format %s re-reads --hf-checkpoint "
+                "on every export; keep GPU_DELTA_KEEP_HF_BASE=1 if host RAM permits",
+                GPU_DELTA_FORMAT,
+            )
         self.codec = self._initial_sync_codec
         self._snapshot = {}
         self._next_snapshot = {}
@@ -330,6 +362,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             with ExitStack() as cleanup:
                 try:
                     self._read_baseline = gpu_delta_publication.make_checkpoint_reader(self.args.hf_checkpoint)
+                    self._checkpoint_locations = getattr(self._read_baseline, "_locations", None)
                     cleanup.callback(self._read_baseline.close)
                 except Exception as error:
                     # Finish the export collectives even if this owner's local setup failed.
@@ -360,7 +393,8 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._stream_dir = Path(self.args.update_weight_disk_dir) / self._stream_id
         # Rolling and immutable snapshots share the startup allocation until
         # the first commit, which must not recycle this storage for a new target.
-        self._hf_snapshot = self._snapshot
+        # Without GPU_DELTA_KEEP_HF_BASE it does, and HF-relative payloads read the base from the checkpoint.
+        self._hf_snapshot = self._snapshot if self._keep_hf_base else None
         self._baseline_captured = True
         if dist.get_rank() == 0:
             logger.info(
@@ -471,7 +505,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                             # _match_layout permits a shorter export only for Kimi K3 A_log.
                             # This raw vector's unused HF tail can stay entirely on the host.
                             end = flat.numel()
-                            baseline = self._hf_snapshot.get(name, self._snapshot[name])
+                            baseline = (self._hf_snapshot or {}).get(name, self._snapshot[name])
                             destination[end:].copy_(baseline[end:])
                             self._host_tail_bytes += destination.numel() - end
                             destination = destination[:end]
@@ -712,13 +746,21 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         # retain the prior cache identity. FT activation instead drains HTTP first.
         with _collective_phase("snapshot compression") if collective else nullcontext():
             started = time.monotonic()
-            payload = gpu_delta_encoder.RecoveryPayload.encode(
-                self._gpu_encoders[self._initial_sync_codec],
-                self._gpu_batch_names,
-                self._raw_names,
-                self._hf_snapshot,
-                target,
-            )
+            if self._keep_hf_base:
+                base_ctx = nullcontext(self._hf_snapshot)
+            elif self._snapshot_step is None:
+                # Before the first commit, _snapshot still holds the pinned startup HF base.
+                base_ctx = nullcontext(self._snapshot)
+            else:
+                base_ctx = _CheckpointBase(self.args.hf_checkpoint, self._plan, locations=self._checkpoint_locations)
+            with base_ctx as base:
+                payload = gpu_delta_encoder.RecoveryPayload.encode(
+                    self._gpu_encoders[self._initial_sync_codec],
+                    self._gpu_batch_names,
+                    self._raw_names,
+                    base,
+                    target,
+                )
             elapsed = time.monotonic() - started
         self._recovery_payload = payload
         self._recovery_step = source_step

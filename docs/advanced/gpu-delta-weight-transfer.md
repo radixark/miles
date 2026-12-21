@@ -58,11 +58,14 @@ Enable GPU-delta via Miles's custom weight-transfer protocol mode:
   and parallelism are part of the receiver contract.
 - The dedicated eval fleet loads standard HF snapshots like every other transfer mode.
 
-The codecs are `snappy-zstd`, `lz4-zstd`, `lz4`, `bitcomp-zstd` (default) and `bitcomp`.
-`*-zstd` wraps the inner codec with GPU Zstd on the trainer and CPU Zstd on the receiver;
-`lz4` and `bitcomp` skip both outer stages. Bitcomp always uses the sparse algorithm with
-lossless U8 bytes and no quantization; LZ4 uses byte input with bitshuffle disabled.
-Neither adds a weight-layout transform. Scalars and vectors carry uncompressed XOR masks;
+The codecs are `snappy-zstd`, `lz4-zstd`, `lz4`, `bitcomp-zstd` (default), `bitcomp`,
+`gap-zstd` and `gap`. `*-zstd` wraps the inner codec with GPU Zstd on the trainer and CPU
+Zstd on the receiver; `lz4`, `bitcomp` and `gap` skip both outer stages. Bitcomp always
+uses the sparse algorithm with lossless U8 bytes and no quantization; LZ4 uses byte input
+with bitshuffle disabled. `gap` encodes only the non-zero XOR positions as split 3-byte
+delta-gap and 1-byte value planes and scatters directly into CUDA target layouts with zero
+decoded HBM scratch (`gap-zstd` adds outer Zstd). None adds a weight-layout transform.
+Scalars and vectors carry uncompressed XOR masks;
 the `overwrite` encoding belongs to disk-delta. The trainer reads `GPU_DELTA_CODEC`,
 `GPU_DELTA_INITIAL_SYNC_CODEC` and `GPU_DELTA_FRAME_BYTES` once at launch (see the
 development guide); receivers take the codec and frame size from each authenticated
@@ -123,6 +126,11 @@ fallback.
 `--update-weight-buffer-size` bounds each canonical input batch; a larger single tensor
 stands alone. An owner's complete compact inner-codec payload must fit in HBM through
 finalization, and host snapshots must fit in RAM; there is no out-of-memory fallback.
+Each owner pins its committed target, the next target and the HF base;
+`GPU_DELTA_KEEP_HF_BASE=0` (development guide) drops the HF base after the first commit,
+and HF-relative publications (engine recovery and `--save-engine-weights-format gpu-delta`
+exports) then read it from `--hf-checkpoint` (keep the default `1` when exporting frequently
+if host RAM permits).
 Inner frames default to 1 MiB (configurable via `GPU_DELTA_FRAME_BYTES` up to 4 MiB); the
 receiver checks actual encoded and decoded lengths against its device limit.
 
