@@ -44,6 +44,7 @@ from miles.utils.args.configs.data import DataConfig
 from miles.utils.args.configs.fault_tolerance import _DEFAULT_FT_API_SERVER_PORT
 from miles.utils.args.configs.reward_pool import compute_reward_pools
 from miles.utils.args.configs.router import RouterConfig
+from miles.utils.args.configs.scorer import compute_scorers
 from miles.utils.args.custom_function import (
     _compute_config_class,
     add_user_provided_function_arguments,
@@ -476,6 +477,7 @@ def parse_args_and_get_parser(
         "sglang_model_routers": None,
         "reward_pools": reward_pools,
         "reward_scaling": reward_scaling,
+        "scorers": compute_scorers(args, pools=reward_pools),
         "init_expected_num_cells": _compute_init_expected_num_cells(
             args, sglang=sglang, sglang_scaling=sglang_scaling
         ),

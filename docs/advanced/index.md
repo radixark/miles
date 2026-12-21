@@ -87,4 +87,11 @@ speculative decoding, sampling-support replay, and LoRA training and serving.
 
   </Card>
 
+  <Card title="Reward Scorers" icon="gauge" href="/advanced/reward-scorers">
+
+    Score images on scorer workers, each scorer a reward function argument,
+    with one failure rule.
+
+  </Card>
+
 </CardGroup>

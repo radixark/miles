@@ -22,6 +22,7 @@ from miles.rollout.generate_hub.single_turn import generate
 from miles.rollout.generate_utils.generate_endpoint_utils import apply_sample_max_response_len, router_routes_by_key
 from miles.rollout.inference_rollout.compatibility import load_generate_function
 from miles.rollout.rm_hub import async_rm, batched_async_rm
+from miles.rollout.rm_hub.scorers import build_scorers
 from miles.utils.async_utils import DynamicLimitSemaphore
 from miles.utils.lifecycle import TrajectoryLifecycle
 from miles.utils.output_store.dropped import record_dropped_samples
@@ -36,8 +37,7 @@ class GenerateState:
         # persistent state for the generation process
         self.args = args
         self.inference_controller_provider = None
-        # rm_hub hands each pool to a custom reward function as its `<name>_pool` kwarg.
-        self.reward_kwargs = {f"{name}_pool": pool for name, pool in (reward_pools or {}).items()}
+        self.reward_kwargs = compute_reward_kwargs(args, reward_pools=reward_pools or {})
         self.tokenizer = load_tokenizer(
             args.hf_checkpoint, chat_template_path=args.chat_template_path, trust_remote_code=True
         )
@@ -69,6 +69,13 @@ class GenerateState:
 
     def reset(self) -> None:
         self.aborted = False
+
+
+def compute_reward_kwargs(args: Namespace, *, reward_pools: Mapping[str, Any]) -> dict[str, Any]:
+    """What rm_hub hands a custom reward function: each pool as `<name>_pool`, and each scorer under its own name."""
+    kwargs: dict[str, Any] = {f"{name}_pool": pool for name, pool in reward_pools.items()}
+    # Startup refuses a scorer name that would replace a pool's or the reward function's own arguments.
+    return kwargs | build_scorers(args, pools=reward_pools)
 
 
 async def generate_and_rm(

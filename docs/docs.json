@@ -261,7 +261,8 @@
       "group": "Image and Video Generation",
       "pages": [
        "advanced/diffusion-models",
-       "advanced/reward-pools"
+       "advanced/reward-pools",
+       "advanced/reward-scorers"
       ]
      },
      {
