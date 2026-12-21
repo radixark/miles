@@ -154,6 +154,22 @@ def validate_torchtitan_args(args) -> None:
     if is_lora_enabled(args):
         _validate_lora_args(args)
     validate_response_layout_args(args)
+    if args.log_probs_backend == "fused_lm_head":
+        _validate_tiled_lm_head(args)
+
+
+def _validate_tiled_lm_head(args) -> None:
+    option = "--log-probs-backend fused_lm_head"
+    if current_platform.device_type != "tpu" or not padded_rows_enabled(args) or args.loss_type != "policy_loss":
+        raise ValueError(f"{option} on torchtitan needs TPU padded rows and --loss-type policy_loss")
+    if args.titan_model_name not in ("qwen3_5", "qwen3_6", "qwen3_8"):
+        raise ValueError(f"{option} does not cover the {args.titan_model_name} output layer")
+    if args.tensor_model_parallel_size != 1 or args.context_parallel_size != 1:
+        raise ValueError(f"{option} needs the whole vocabulary and all token rows on one rank (TP=CP=1)")
+    if args.entropy_coef != 0:
+        raise ValueError(f"{option} only reports entropy and needs --entropy-coef 0")
+    if is_lora_enabled(args) or args.titan_fp8_recipe is not None:
+        raise ValueError(f"{option} needs a plain output projection without LoRA or FP8")
 
 
 def _validate_params_on_device(args) -> None:

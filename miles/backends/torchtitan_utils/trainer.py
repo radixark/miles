@@ -17,6 +17,7 @@ from miles import platforms
 from miles.backends.torchtitan_utils import routing_replay
 from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher, valid_token_mask
 from miles.backends.torchtitan_utils.host_adamw import install_host_adamw
+from miles.backends.torchtitan_utils.tiled_lm_head import install_tiled_lm_head
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 
 _FLEX_BLOCK = 128
@@ -73,6 +74,7 @@ class TitanTrainer(Configurable):
         compile_backend: str | None = None
         # --true-on-policy-mode: the forward runs the rollout engine's batch-invariant ops (true_on_policy.py)
         true_on_policy: bool = False
+        tiled_lm_head: bool = False
         # --titan-params-on-device: fp32 params and grads stay on the device; the AdamW update runs on the host
         # (host_adamw.py)
         params_on_device: bool = False
@@ -121,6 +123,9 @@ class TitanTrainer(Configurable):
             install_host_adamw(self.engine.optim)
         self.device = self.engine.device
         self.loss_fn = self.engine.loss_fn
+        if config.tiled_lm_head:
+            (model,) = self.model_parts
+            self.loss_fn.lm_head = install_tiled_lm_head(model)
 
     @property
     def step(self) -> int:
