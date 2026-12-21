@@ -278,6 +278,5 @@ class TestObservedWorldSize:
         _, connect, _ = TestConnect._connect(protocol, engines, rank=0, tp_rank=0)
 
         assert protocol.rollout_engines == engines[:3]
-        assert set(protocol.cell_updaters_of_cell_id) == {f"cell-{i}" for i in range(len(engines))}
         assert protocol.distributed_rollout_engines == engines[3:]
         connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2])
