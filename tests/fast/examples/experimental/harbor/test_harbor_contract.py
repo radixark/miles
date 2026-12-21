@@ -89,4 +89,4 @@ def test_the_result_fields_the_mapping_reads_still_exist():
         "verifier_result",
         "agent_result",
     } <= fields
-    assert {"exception_type", "exception_message"} <= set(ExceptionInfo.model_fields)
+    assert "exception_type" in ExceptionInfo.model_fields

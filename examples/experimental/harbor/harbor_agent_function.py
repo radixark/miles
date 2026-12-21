@@ -83,8 +83,6 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_AGENT_TRIAL_TIMEOUT_S = 7200
 _SAFE_INSTANCE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-# estimated cap: keeps multi-line build logs compact in sandboxes.json
-_MAX_REPORT_ERROR_CHARS = 500
 
 # Harbor exception class names -> the exit_status vocabulary the reward path reads.
 _TIMEOUT_EXCEPTIONS = {"AgentTimeoutError", "VerifierTimeoutError", "EnvironmentStartTimeoutError"}
@@ -520,7 +518,8 @@ def _load_report_sandbox() -> Callable[..., None] | None:
     """Lazy import: launchers (``launch_common``) and standalone Harbor runs have no trainer deps."""
     try:
         from miles.rollout.agentic.sandbox_reporter import report_sandbox
-    except ImportError:
+    except Exception:
+        logger.debug("sandbox telemetry unavailable", exc_info=True)
         return None
     return report_sandbox
 
@@ -557,18 +556,6 @@ def _environment_sandbox_id(env: Any) -> str | None:
     return None
 
 
-def _format_error_message(exc_type: str, message: str) -> str:
-    msg = message.strip()
-    text = f"{exc_type}: {msg}" if msg else exc_type
-    if len(text) > _MAX_REPORT_ERROR_CHARS:
-        return text[: _MAX_REPORT_ERROR_CHARS - 3].rstrip() + "..."
-    return text
-
-
-def _format_exception(exc: BaseException) -> str:
-    return _format_error_message(type(exc).__name__, str(exc))
-
-
 def _trial_result_error(result: Any) -> str | None:
     """Error summary for a finished Harbor ``TrialResult``, or None when the sandbox ran cleanly."""
     exc = getattr(
@@ -584,13 +571,8 @@ def _trial_result_error(result: Any) -> str | None:
         # policy truncation, not a sandbox failure
         if exc_type in _OUTPUT_LIMIT_EXCEPTIONS:
             return None
-        exc_msg = (
-            getattr(
-                exc, "exception_message", None
-            )  # config-access-exempt: partial Harbor exception records may lack the exception message
-            or ""
-        )
-        return _format_error_message(str(exc_type), str(exc_msg))
+        # Harbor includes raw provider stdout and stderr in exception messages.
+        return exc_type
     if (
         getattr(result, "verifier_result", None) is None
     ):  # config-access-exempt: failed Harbor trials may not produce verifier results
@@ -676,7 +658,7 @@ class _TrialSandboxReporter:
             try:
                 outcome = await orig(*args, **kwargs)
             except Exception as e:
-                self.error(_format_exception(e), env=env)
+                self.error(type(e).__name__, env=env)
                 raise
             else:
                 self.heartbeat(env=env)
@@ -775,7 +757,7 @@ async def run(
         logger.error(f"Harbor trial for {instance_id} exceeded {trial_timeout_s}s; scoring 0")
         return _failed("TimeLimitExceeded")
     except Exception as e:
-        reporter.error(_format_exception(e))
+        reporter.error(type(e).__name__)
         logger.error(f"Harbor trial for {instance_id} failed: {e}", exc_info=True)
         return _failed("AgentError")
     else:

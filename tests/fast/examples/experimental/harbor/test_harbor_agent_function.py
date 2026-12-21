@@ -711,27 +711,19 @@ def test_environment_sandbox_id_handles_each_provider_shape(env, expected):
 
 
 @pytest.mark.parametrize(
-    ("exc_type", "exc_message", "expected_error"),
+    "exc_type",
     [
-        (
-            "EnvironmentStartTimeoutError",
-            "Environment start timed out after 600 seconds",
-            "EnvironmentStartTimeoutError: Environment start timed out after 600 seconds",
-        ),
-        (
-            "AgentTimeoutError",
-            "Agent execution timed out after 1800 seconds",
-            "AgentTimeoutError: Agent execution timed out after 1800 seconds",
-        ),
-        ("NonZeroAgentExitCodeError", "exit code 1", "NonZeroAgentExitCodeError: exit code 1"),
-        ("BuildException", "", "BuildException"),
+        "EnvironmentStartTimeoutError",
+        "AgentTimeoutError",
+        "NonZeroAgentExitCodeError",
+        "BuildException",
     ],
 )
-def test_run_reports_error_then_finished_for_failed_trial_results(
-    tasks_dir, fake_harbor, sandbox_reports, exc_type, exc_message, expected_error
-):
+def test_failed_trial_reports_only_exception_type(tasks_dir, fake_harbor, sandbox_reports, exc_type):
     fake_harbor.result = SimpleNamespace(
-        exception_info=SimpleNamespace(exception_type=exc_type, exception_message=exc_message),
+        exception_info=SimpleNamespace(
+            exception_type=exc_type, exception_message="provider output: private-task-data"
+        ),
         verifier_result=None,
         agent_result=None,
     )
@@ -740,7 +732,7 @@ def test_run_reports_error_then_finished_for_failed_trial_results(
 
     assert [(r["status"], r["error"]) for r in sandbox_reports] == [
         ("healthy", None),
-        ("error", expected_error),
+        ("error", exc_type),
         ("finished", None),
     ]
     assert len({r["sandbox_key"] for r in sandbox_reports}) == 1
@@ -794,7 +786,7 @@ def test_run_reports_env_start_failure_once_even_when_trial_records_it(tasks_dir
 
     assert [(r["status"], r["error"]) for r in sandbox_reports] == [
         ("healthy", None),
-        ("error", "RuntimeError: 503 overloaded"),
+        ("error", "RuntimeError"),
         ("finished", None),
     ]
 
@@ -817,7 +809,7 @@ def test_run_recovers_to_healthy_after_transient_exec_error(tasks_dir, fake_harb
     assert [(r["status"], r["error"]) for r in sandbox_reports] == [
         ("healthy", None),
         ("healthy", None),
-        ("error", "OSError: stream reset"),
+        ("error", "OSError"),
         ("healthy", None),
         ("finished", None),
     ]
@@ -846,9 +838,9 @@ def test_run_reasserts_trial_error_if_cleanup_exec_ran_after_failure(tasks_dir, 
     assert [(r["status"], r["error"]) for r in sandbox_reports] == [
         ("healthy", None),
         ("healthy", None),
-        ("error", "OSError: agent died"),
+        ("error", "OSError"),
         ("healthy", None),
-        ("error", "OSError: agent died"),
+        ("error", "OSError"),
         ("finished", None),
     ]
 
@@ -876,7 +868,7 @@ def test_run_reports_trial_create_failure_as_error_then_finished(tasks_dir, fake
     assert out["exit_status"] == "AgentError"
     assert [(r["status"], r["error"]) for r in sandbox_reports] == [
         ("healthy", None),
-        ("error", "RuntimeError: task load failed"),
+        ("error", "RuntimeError"),
         ("finished", None),
     ]
 
@@ -945,10 +937,18 @@ def test_sandbox_telemetry_is_nonfatal_when_missing_broken_or_unwrappable(tasks_
     assert out["reward"] == 1.0 and out["exit_status"] == "Submitted"
 
 
-def test_long_error_messages_are_truncated_to_the_cap():
-    msg = haf._format_error_message("BuildException", "x" * 2000)
-    assert len(msg) <= haf._MAX_REPORT_ERROR_CHARS
-    assert msg.startswith("BuildException: ") and msg.endswith("...")
+def test_unavailable_native_dependency_does_not_abort_trial(tasks_dir, fake_harbor, monkeypatch):
+    def fail_import(name):
+        raise OSError("optional shared library unavailable")
+
+    module = types.ModuleType("miles.rollout.agentic.sandbox_reporter")
+    module.__getattr__ = fail_import
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    fake_harbor.result = _verdict(reward=1.0)
+
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert out["reward"] == 1.0 and out["exit_status"] == "Submitted"
 
 
 def test_run_reports_flow_through_real_sandbox_reporter_and_sandbox_health(
@@ -1016,7 +1016,7 @@ def test_run_reports_flow_through_real_sandbox_reporter_and_sandbox_health(
         assert (err_row.status, err_row.finished, err_row.last_error) == (
             "error",
             True,
-            "EnvironmentStartTimeoutError: timed out",
+            "EnvironmentStartTimeoutError",
         )
     finally:
         SingletonMeta._instances.pop(Observers, None)
