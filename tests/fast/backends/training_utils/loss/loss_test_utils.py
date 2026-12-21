@@ -34,6 +34,7 @@ import torch.distributed as dist
 from tests.fast.fixtures.args_fixtures import ConfigNamespace
 
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState, set_parallel_state
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 
 ARTIFACTS_REPO = "https://github.com/radixark/miles-wheels.git"
 # The miles-wheels commit whose miles-artifacts/loss_snapshots this test expects; regenerated snapshots land
@@ -87,6 +88,7 @@ _ARGS_DEFAULTS = dict(
     use_rollout_logprobs=False,
     use_sampling_support_replay=False,
     skip_actor_forward_only=False,
+    actor_forward_only_mode=ActorForwardOnlyMode.SCORE,
     kl_coef=0.1,
     kl_loss_type="k1",
     gamma=1.0,

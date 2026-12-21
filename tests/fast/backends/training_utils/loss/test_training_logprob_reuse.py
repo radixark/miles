@@ -13,6 +13,7 @@ from miles.backends.training_utils.loss.hub import losses as losses_module
 from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy
 from miles.backends.training_utils.loss.hub.losses import policy_loss_function
 from miles.backends.training_utils.loss.objective import compute_advantages_and_returns
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.ft_utils.process_group_utils import GroupInfo
 
@@ -37,6 +38,9 @@ def process_group(tmp_path_factory):
 
 def _run_policy_loss(args, batch, inputs, *, skip_actor_forward_only):
     args.skip_actor_forward_only = skip_actor_forward_only
+    args.actor_forward_only_mode = (
+        ActorForwardOnlyMode.REUSE_TRAIN_FORWARD if skip_actor_forward_only else ActorForwardOnlyMode.SCORE
+    )
     logits = deep_clone(inputs["policy_logits"])
     logits.requires_grad_(True)
     reducer = get_sum_of_sample_mean(
@@ -225,6 +229,9 @@ def test_policy_loss_rejects_missing_old_policy_log_probs(
         entropy_coef=0.0,
         observe_training_entropy=False,
         skip_actor_forward_only=skip_actor_forward_only,
+        actor_forward_only_mode=(
+            ActorForwardOnlyMode.REUSE_TRAIN_FORWARD if skip_actor_forward_only else ActorForwardOnlyMode.SCORE
+        ),
         true_on_policy_mode=False,
         use_rollout_logprobs=use_rollout_logprobs,
     )
@@ -256,7 +263,12 @@ def test_policy_loss_rejects_missing_old_policy_log_probs(
 def test_skip_actor_forward_only_synthesizes_zero_kl_only_on_the_last_pipeline_stage(is_pp_last_stage):
     parallel_state = make_parallel_state()
     parallel_state.is_pp_last_stage = is_pp_last_stage
-    args = make_args(kl_coef=0.0, skip_actor_forward_only=True, true_on_policy_mode=False)
+    args = make_args(
+        kl_coef=0.0,
+        skip_actor_forward_only=True,
+        actor_forward_only_mode=ActorForwardOnlyMode.REUSE_TRAIN_FORWARD,
+        true_on_policy_mode=False,
+    )
     inputs = make_inputs(seed=11, batch_size=2, prompt_lens=[4, 6], response_lens=[3, 5], vocab_size=16, args=args)
     reused = make_rollout_data(inputs)
     for key in ("log_probs", "ref_log_probs", "values"):
@@ -272,6 +284,7 @@ def test_skip_actor_forward_only_synthesizes_zero_kl_only_on_the_last_pipeline_s
     baseline = make_rollout_data(inputs)
     del baseline["values"]
     args.skip_actor_forward_only = False
+    args.actor_forward_only_mode = ActorForwardOnlyMode.SCORE
     compute_advantages_and_returns(args, baseline)
     for key in ("advantages", "returns"):
         for actual, expected in zip(reused[key], baseline[key], strict=True):
@@ -281,7 +294,12 @@ def test_skip_actor_forward_only_synthesizes_zero_kl_only_on_the_last_pipeline_s
 def test_skip_actor_forward_only_detaches_fixed_scores_without_precomputed_log_probs():
     parallel_state = make_parallel_state()
     parallel_state.is_pp_last_stage = True
-    args = make_args(kl_coef=0.0, skip_actor_forward_only=True, true_on_policy_mode=False)
+    args = make_args(
+        kl_coef=0.0,
+        skip_actor_forward_only=True,
+        actor_forward_only_mode=ActorForwardOnlyMode.REUSE_TRAIN_FORWARD,
+        true_on_policy_mode=False,
+    )
     inputs = make_inputs(seed=17, batch_size=1, prompt_lens=[4], response_lens=[3], vocab_size=16, args=args)
     rollout_data = make_rollout_data(inputs)
     reference_source = torch.tensor([0.2, 0.4, 0.6], requires_grad=True)
@@ -296,6 +314,38 @@ def test_skip_actor_forward_only_detaches_fixed_scores_without_precomputed_log_p
     for key in ("ref_log_probs", "teacher_log_probs"):
         assert rollout_data[key][0].grad_fn is None
         assert rollout_data[key][0].requires_grad is False
+
+
+def test_skip_with_rollout_logprobs_leaves_trainer_scored_log_probs_unset(process_group, monkeypatch):
+    parallel_state = make_parallel_state()
+    parallel_state.tp = GroupInfo(rank=0, size=1, group=dist.group.WORLD)
+    args = make_args(
+        entropy_coef=0.0,
+        observe_training_entropy=False,
+        skip_actor_forward_only=True,
+        actor_forward_only_mode=ActorForwardOnlyMode.SKIP_WITH_ROLLOUT_LOGPROBS,
+        true_on_policy_mode=False,
+        use_rollout_logprobs=True,
+        custom_tis_function_path=CustomFunctionConfig(path="tests.fake_tis"),
+        get_mismatch_metrics=True,
+    )
+    inputs = make_inputs(seed=31, batch_size=1, prompt_lens=[3], response_lens=[2], vocab_size=8, args=args)
+    batch = make_batch(inputs, "policy_loss")
+    del batch["log_probs"]
+
+    def fake_tis_function(**kwargs):
+        assert kwargs["train_log_probs"] is None
+        return kwargs["pg_loss"], kwargs["loss_masks"], {}
+
+    monkeypatch.setattr(losses_module, "load_function", lambda _path: fake_tis_function)
+    reducer = get_sum_of_sample_mean(
+        batch["total_lengths"],
+        batch["response_lengths"],
+        batch["loss_masks"],
+        args.backend.calculate_per_token_loss,
+        args.qkv_format,
+    )
+    policy_loss_function(args, batch, inputs["policy_logits"], reducer)
 
 
 @pytest.mark.parametrize("skip_actor_forward_only", [False, True])
