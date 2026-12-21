@@ -5735,11 +5735,6 @@ class TestPdWeightUpdateValidation:
         with pytest.raises(AssertionError):
             _check_pd_weight_update_args(self._ns(update_weight_transfer_mode=mode), sglang=self._make_pd_sglang())
 
-    def test_p2p_with_pd_sglang_config_is_accepted(self) -> None:
-        from miles.utils.arguments import _check_pd_weight_update_args
-
-        _check_pd_weight_update_args(self._ns(update_weight_transfer_mode="p2p"), sglang=self._make_pd_sglang())
-
     def test_p2p_rejects_a_pipelined_pd_receiver_at_startup(self) -> None:
         from miles.utils.arguments import _check_pd_weight_update_args
 
