@@ -5,7 +5,7 @@ from collections.abc import Coroutine, Sequence
 from concurrent.futures import Future
 from typing import Any
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.utils import async_utils
 
 logger = logging.getLogger(__name__)
@@ -16,7 +16,6 @@ class _RolloutCellUpdater:
         self._args = args
         self.cell_id = cell_id
         self._api_client = api_client
-        self.worker_type = WorkerType.REGULAR
         self._error: BaseException | None = None
 
     @property
