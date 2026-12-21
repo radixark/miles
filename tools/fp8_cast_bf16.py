@@ -1,33 +1,44 @@
 # Adapt from https://github.com/alibaba/Pai-Megatron-Patch/blob/2b201af08336dea0403df7c6b497c964cf5a2e75/toolkits/model_checkpoints_convertor/deepseek/fp8_cast_bf16.py
 import json
 import os
+import shutil
 from argparse import ArgumentParser
 from glob import glob
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
-import triton
-import triton.language as tl
-from param_name_remap import get_param_name_remap
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from tqdm import tqdm
 
-
-@triton.jit
-def weight_dequant_kernel(x_ptr, s_ptr, y_ptr, M, N, BLOCK_SIZE: tl.constexpr):
-    pid_m = tl.program_id(axis=0)
-    pid_n = tl.program_id(axis=1)
-    n = tl.cdiv(N, BLOCK_SIZE)
-    offs_m = pid_m * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    offs_n = pid_n * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    offs = offs_m[:, None] * N + offs_n[None, :]
-    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    s = tl.load(s_ptr + pid_m * n + pid_n)
-    y = x * s
-    tl.store(y_ptr + offs, y, mask=mask)
+FP8_BLOCK = 128
 
 
-def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = 128) -> torch.Tensor:
+def dequant_fp8_block(weight: torch.Tensor, scale_inv: torch.Tensor) -> torch.Tensor:
+    rows, cols = weight.shape
+    scale = scale_inv.float().repeat_interleave(FP8_BLOCK, dim=0)[:rows].repeat_interleave(FP8_BLOCK, dim=1)
+    return (weight.float() * scale[:, :cols]).to(torch.bfloat16)
+
+
+def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = FP8_BLOCK) -> torch.Tensor:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def weight_dequant_kernel(x_ptr, s_ptr, y_ptr, M, N, BLOCK_SIZE: tl.constexpr):
+        pid_m = tl.program_id(axis=0)
+        pid_n = tl.program_id(axis=1)
+        n = tl.cdiv(N, BLOCK_SIZE)
+        offs_m = pid_m * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        offs_n = pid_n * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        offs = offs_m[:, None] * N + offs_n[None, :]
+        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        s = tl.load(s_ptr + pid_m * n + pid_n)
+        y = x * s
+        tl.store(y_ptr + offs, y, mask=mask)
+
     assert x.is_contiguous() and s.is_contiguous()
     assert x.dim() == 2 and s.dim() == 2
     M, N = x.size()
@@ -40,7 +51,59 @@ def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = 128) -> t
     return y
 
 
+def cast_fp8_to_bf16_cpu(
+    fp8_path: str | Path,
+    bf16_path: str | Path,
+    *,
+    strip_quant_config: bool = False,
+    strip_auto_map: bool = False,
+) -> None:
+    """Dequantize a 128x128 block-FP8 checkpoint to BF16 on CPU, exposing `bf16_path` atomically."""
+    src, dst = Path(fp8_path), Path(bf16_path)
+    if dst.is_dir():
+        return
+    config = json.loads((src / "config.json").read_text())
+    quant = config.pop("quantization_config") if strip_quant_config else config["quantization_config"]
+    if quant["quant_method"] != "fp8" or quant["weight_block_size"] != [FP8_BLOCK, FP8_BLOCK]:
+        raise ValueError(f"Expected 128x128 block FP8 quantization_config, got {quant!r}")
+    if strip_auto_map:
+        config.pop("auto_map", None)
+    index_name = "model.safetensors.index.json"
+    source = json.loads((src / index_name).read_text())["weight_map"]
+    weights = {key: name for key, name in source.items() if not key.endswith(".weight_scale_inv")}
+    total = 0
+    with TemporaryDirectory(dir=dst.parent) as tmp:
+        out = Path(tmp)
+        for name in sorted(set(weights.values())):
+            shard = {}
+            with safe_open(src / name, framework="pt") as tensors:
+                for key in tensors.keys():
+                    if key not in weights:
+                        continue
+                    tensor = tensors.get_tensor(key)
+                    if tensor.dtype == torch.float8_e4m3fn:
+                        # Scale blocks and weights need not share a shard after pruning.
+                        scale_key = f"{key}_scale_inv"
+                        with safe_open(src / source[scale_key], framework="pt") as scales:
+                            tensor = dequant_fp8_block(tensor, scales.get_tensor(scale_key))
+                    total += tensor.nbytes
+                    shard[key] = tensor
+            save_file(shard, out / name, metadata={"format": "pt"})
+        for path in src.iterdir():
+            if path.name.startswith(".") or path.suffix == ".safetensors":
+                continue
+            if path.name in ("config.json", index_name):
+                continue
+            if path.is_file():
+                shutil.copyfile(path, out / path.name)
+        (out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+        (out / index_name).write_text(json.dumps({"metadata": {"total_size": total}, "weight_map": weights}, indent=2))
+        out.rename(dst)
+
+
 def main(fp8_path, bf16_path):
+    from param_name_remap import get_param_name_remap
+
     torch.set_default_dtype(torch.bfloat16)
     os.makedirs(bf16_path, exist_ok=True)
     os.system("cp -rf " + fp8_path + "/config.json " + bf16_path)
@@ -129,5 +192,16 @@ if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("--input-fp8-hf-path", type=str, required=True)
     parser.add_argument("--output-bf16-hf-path", type=str, required=True)
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--strip-quant-config", action="store_true")
+    parser.add_argument("--strip-auto-map", action="store_true")
     args = parser.parse_args()
-    main(args.input_fp8_hf_path, args.output_bf16_hf_path)
+    if args.device == "cpu":
+        cast_fp8_to_bf16_cpu(
+            args.input_fp8_hf_path,
+            args.output_bf16_hf_path,
+            strip_quant_config=args.strip_quant_config,
+            strip_auto_map=args.strip_auto_map,
+        )
+    else:
+        main(args.input_fp8_hf_path, args.output_bf16_hf_path)

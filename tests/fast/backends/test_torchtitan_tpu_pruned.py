@@ -6,10 +6,10 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
-from scripts.tpu.prepare_deepseek_bf16 import prepare
 from scripts.tpu.pruned_checkpoints import CHECKPOINTS, checkpoint
 from scripts.tpu.run_pruned_torchtitan import Policy, PrunedArgs, _prepare
 from scripts.tpu.torchtitan_launch import execute_train, serve_sglang
+from tools.fp8_cast_bf16 import cast_fp8_to_bf16_cpu
 
 
 @pytest.mark.parametrize("name", get_args(Policy))
@@ -33,7 +33,7 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypa
 
     qwen = name.startswith("Qwen")
     assert ("--expert-model-parallel-size 4 " in train) == (name != "Qwen3.5-35B-A3B")
-    assert any("prepare_deepseek_bf16" in cmd for cmd in commands) == (not qwen)
+    assert any("tools.fp8_cast_bf16" in cmd for cmd in commands) == (not qwen)
 
 
 @pytest.fixture
@@ -90,8 +90,8 @@ def test_deepseek_block_scales_can_live_in_another_shard(tmp_path):
     save_file({f"{key}_scale_inv": torch.tensor([[2.0], [3.0]])}, src / b)
     index = "model.safetensors.index.json"
     (src / index).write_text(json.dumps({"weight_map": {key: a, f"{key}_scale_inv": b}}))
-    prepare(src, dst)
-    prepare(src, dst)
+    cast_fp8_to_bf16_cpu(src, dst, strip_quant_config=True, strip_auto_map=True)
+    cast_fp8_to_bf16_cpu(src, dst, strip_quant_config=True, strip_auto_map=True)
     result = load_file(dst / a)[key]
     assert result.dtype == torch.bfloat16
     assert torch.all(result[:128] == 2) and torch.all(result[128:] == 3)

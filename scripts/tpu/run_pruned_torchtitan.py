@@ -69,7 +69,10 @@ def _prepare(args: PrunedArgs) -> None:
     src = f"{path}-fp8" if fp8 else path
     commands = [f"hf download {repo} --revision {revision} --local-dir {quote(src)}"]
     if fp8:
-        commands.append(f"python3 -m scripts.tpu.prepare_deepseek_bf16 {quote(src)} {quote(path)}")
+        commands.append(
+            f"python3 -m tools.fp8_cast_bf16 --input-fp8-hf-path {quote(src)} --output-bf16-hf-path {quote(path)} "
+            "--device cpu --strip-quant-config --strip-auto-map"
+        )
     prepare_model_and_data(args, commands)
 
 
