@@ -15,7 +15,6 @@ from miles.backends.training_utils.weight_update import updater as updater_modul
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocols.broadcast import UpdateWeightFromDistributed
 from miles.backends.training_utils.weight_update.protocols.cuda_ipc import UpdateWeightFromTensor
-from miles.backends.training_utils.weight_update.receiver_pool import ReceiverPools
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 
 
@@ -68,7 +67,6 @@ def _info(engines) -> SimpleNamespace:
     n = len(engines)
     return SimpleNamespace(
         rollout_engines=engines,
-        engine_worker_types=None,
         engine_gpu_counts=[1] * n,
         engine_gpu_offsets=list(range(n)),
         engine_cell_ids=[f"cell-{i}" for i in range(n)],
@@ -197,8 +195,6 @@ def _real_protocol_updater(monkeypatch, events, protocol) -> WeightUpdater:
     updater, _ = _updater(monkeypatch, events)
     updater.protocol = protocol
     updater.args.sglang = make_sglang_config(speculative_algorithm=None)
-    updater.args.update_weight_transfer_mode = "broadcast"
-    updater._receiver_pools = ReceiverPools()
     updater.args.enable_mtp_training = False
     updater._registered_adapters = set()
     updater.parallel_state = SimpleNamespace(
