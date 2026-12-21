@@ -129,6 +129,31 @@ def test_framed_publication_preserves_payload_ranges_and_final_file_hash(tmp_pat
     assert unhashed == hashed
 
 
+def test_configured_codec_and_frame_bytes_read_env(monkeypatch):
+    monkeypatch.delenv("GPU_DELTA_CODEC", raising=False)
+    monkeypatch.delenv("GPU_DELTA_INITIAL_SYNC_CODEC", raising=False)
+    monkeypatch.delenv("GPU_DELTA_FRAME_BYTES", raising=False)
+    assert publication.configured_codec() == "bitcomp-zstd"
+    assert publication.configured_codec(initial_sync=True) == "bitcomp-zstd"
+    assert publication.configured_frame_bytes() == publication.FRAME_BYTES
+    monkeypatch.setenv("GPU_DELTA_CODEC", "gap-zstd")
+    monkeypatch.setenv("GPU_DELTA_INITIAL_SYNC_CODEC", "gap")
+    monkeypatch.setenv("GPU_DELTA_FRAME_BYTES", str(1 << 16))
+    assert publication.configured_codec() == "gap-zstd"
+    assert publication.configured_codec(initial_sync=True) == "gap"
+    assert publication.configured_frame_bytes() == 1 << 16
+    for variable, initial_sync in (("GPU_DELTA_CODEC", False), ("GPU_DELTA_INITIAL_SYNC_CODEC", True)):
+        monkeypatch.setenv(variable, "unknown-codec")
+        with pytest.raises(ValueError, match=variable):
+            publication.configured_codec(initial_sync=initial_sync)
+        monkeypatch.delenv(variable)
+    for bad in ("0", "-1", str((4 << 20) + 1), "abc"):
+        monkeypatch.setenv("GPU_DELTA_FRAME_BYTES", bad)
+        with pytest.raises(ValueError, match="frame_bytes|GPU_DELTA_FRAME_BYTES"):
+            publication.configured_frame_bytes()
+    monkeypatch.delenv("GPU_DELTA_FRAME_BYTES")
+
+
 def test_overlapped_write_and_hash_matches_direct_sha256(tmp_path):
     writer = _writer(tmp_path)
     payload = bytes(range(251)) * ((5 << 20) // 251)

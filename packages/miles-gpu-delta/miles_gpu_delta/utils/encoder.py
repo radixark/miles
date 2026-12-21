@@ -45,7 +45,10 @@ _XOR_BLOCK = 4096
 
 def _create_inner_compressor(inner_codec: str, device: torch.device, frame_bytes: int):
     """Instantiate the inner-frame compressor for ``inner_codec``."""
-    del frame_bytes
+    if inner_codec == "gap":
+        from miles_gpu_delta.utils.gap import GapCompressor
+
+        return GapCompressor(device, frame_bytes=frame_bytes)
     return NvcompCompressor(inner_codec, device)
 
 
@@ -179,7 +182,7 @@ def _upload_snapshots(items, device, stream, keepalive_list, alloc_pinned=None):
     return result
 
 
-def _xor_frames(previous_gpu, current_gpu, frame_bytes, keepalive, alloc_pinned=None):
+def _xor_frames(previous_gpu, current_gpu, frame_bytes, keepalive, alloc_pinned=None, *, with_last: bool = False):
     frames, owners, current_ptrs = [], [], []
     for index, (previous, current) in enumerate(zip(previous_gpu, current_gpu, strict=True)):
         if not previous.numel():
@@ -208,12 +211,20 @@ def _xor_frames(previous_gpu, current_gpu, frame_bytes, keepalive, alloc_pinned=
         lengths,
     ]
     keepalive["host"] = parameters
-    keepalive["device"] = parameters.to(previous_gpu[0].device, non_blocking=True)
+    device = previous_gpu[0].device
+    keepalive["device"] = parameters.to(device, non_blocking=True)
     tiles = (max(lengths) + _XOR_TILE_BYTES - 1) // _XOR_TILE_BYTES
-    counts = torch.empty((len(frames), tiles), dtype=torch.int32, device=previous_gpu[0].device)
+    counts = torch.empty((len(frames), tiles), dtype=torch.int32, device=device)
     # Mutate only uploaded old scratch. Parallel 64 KiB tiles reduce counts in
     # registers, avoiding a model-sized count buffer or another host fence.
-    kernel = _compiled_xor_count(previous_gpu[0].device.index)
+    if with_last:
+        from miles_gpu_delta.utils.gap import compiled_xor_count_last
+
+        last_positions = torch.empty_like(counts)
+        kernel = compiled_xor_count_last(device.index)
+        kernel[(len(frames), tiles, 1)](keepalive["device"], counts, last_positions, len(frames))
+        return frames, owners, counts.sum(dim=1, dtype=torch.int64), counts, last_positions
+    kernel = _compiled_xor_count(device.index)
     kernel[(len(frames), tiles, 1)](keepalive["device"], counts, len(frames))
     return frames, owners, counts.sum(dim=1, dtype=torch.int64)
 
@@ -425,19 +436,66 @@ class GpuBatchEncoder:
                     upload_keepalive,
                     alloc_pinned=self._upload_host_meta[1].view,
                 )
-                frames, owners, counts = _xor_frames(
-                    previous_gpu, current_gpu, self.frame_bytes, xor_metadata, self._xor_host_meta.view
+                # Skip the fused shortcut if a test monkeypatched ``compressor.compress`` on the instance.
+                use_precounted = (
+                    getattr(self.compressor, "supports_precounted_xor", False)
+                    and "compress" not in self.compressor.__dict__
                 )
-                # Compact output bounds avoid reserving max-frame HBM for small tensors in mixed batches.
-                batch = self.compressor.compress(frames, self.stream, compact_outputs=True)
-                metadata = torch.stack((counts, batch.sizes, batch.statuses.to(torch.int64)))
-                host_metadata = self._host_meta.view(metadata.shape)
-                host_metadata.copy_(metadata, non_blocking=True)
-                self._event.record(self.stream)
+                if use_precounted:
+                    frames, owners, counts, tile_counts, last_positions = _xor_frames(
+                        previous_gpu,
+                        current_gpu,
+                        self.frame_bytes,
+                        xor_metadata,
+                        self._xor_host_meta.view,
+                        with_last=True,
+                    )
+                    host_counts_tensor = self._host_meta.view(counts.shape)
+                    host_counts_tensor.copy_(counts, non_blocking=True)
+                    self._event.record(self.stream)
+                else:
+                    frames, owners, counts = _xor_frames(
+                        previous_gpu, current_gpu, self.frame_bytes, xor_metadata, self._xor_host_meta.view
+                    )
+                    # Compact output bounds avoid reserving max-frame HBM for small tensors in mixed batches.
+                    batch = self.compressor.compress(frames, self.stream, compact_outputs=True)
+                    metadata = torch.stack((counts, batch.sizes, batch.statuses.to(torch.int64)))
+                    host_metadata = self._host_meta.view(metadata.shape)
+                    host_metadata.copy_(metadata, non_blocking=True)
+                    self._event.record(self.stream)
             wait_started = time.monotonic()
             self._event.synchronize()
             self._pending_keepalive.clear()
             metadata_wait_s = time.monotonic() - wait_started
+            if use_precounted:
+                host_counts_np = host_counts_tensor.numpy().copy()
+                with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
+                    descriptions, arenas, changed, gap_keepalive = self.compressor.encode_precounted(
+                        frames,
+                        owners,
+                        len(tensors),
+                        host_counts_np,
+                        tile_counts,
+                        last_positions,
+                        self.stream,
+                    )
+                item_metrics = _tensor_metrics(
+                    tensors,
+                    {
+                        "encode_wall_s": time.monotonic() - started,
+                        "metadata_wait_s": metadata_wait_s,
+                        "nvcomp_frames": len(frames),
+                        "frame_bytes": self.frame_bytes,
+                    },
+                )
+                results = [
+                    DeviceEncodedTensor(item_frames, arena, count, metric)
+                    for item_frames, arena, count, metric in zip(
+                        descriptions, arenas, changed, item_metrics, strict=True
+                    )
+                ]
+                self._pending_keepalive.append((previous_gpu, gap_keepalive))
+                return results
             host_counts, sizes, statuses = host_metadata.tolist()
             if any(status != 0 for status in statuses):
                 raise RuntimeError(f"nvCOMP {self.compressor.codec} compression failed: statuses={statuses}")
