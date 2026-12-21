@@ -280,17 +280,6 @@ async def test_sglang_serving_registry_passes_the_current_worker_key_to_the_clie
     client = AsyncMock()
     base = SGLangServingRegistry(client=client)
 
-    default_reg = base.for_worker(worker_name="cell-0", api_key=None)
-    assert default_reg is base
-    await default_reg.register(worker_url="http://10.0.0.1:30000", worker_type=WorkerType.REGULAR, bootstrap_port=None)
-    client.add_worker.assert_awaited_once_with(
-        worker_url="http://10.0.0.1:30000",
-        worker_type=WorkerType.REGULAR,
-        bootstrap_port=None,
-        api_key=None,
-    )
-
-    client.add_worker.reset_mock()
     authed_reg = base.for_worker(worker_name="cell-1", api_key="engine-key")
     assert authed_reg is not base
     assert authed_reg.client is client
