@@ -107,14 +107,9 @@ class WeightUpdater:
         self._receiver_pools.mark_trainer_stale(self)
 
     def _weight_update_selector(self) -> str:
-        sglang = self.args.sglang
-        algorithm = (
-            sglang.model_speculative_algorithm("eval")
-            if self._receiver_pools.active == "eval"
-            else sglang.actor_speculative_algorithm()
-        )
         return weight_update_selector(
-            speculative_algorithm=algorithm, enable_mtp_training=self.args.enable_mtp_training
+            speculative_algorithm=self.args.sglang.actor_speculative_algorithm(),
+            enable_mtp_training=self.args.enable_mtp_training,
         )
 
     def connect_rollout_engines(
