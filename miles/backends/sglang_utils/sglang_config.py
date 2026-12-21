@@ -14,13 +14,19 @@ from miles.backends.sglang_utils.arguments import (
     _SKIPPED_SERVER_ARGS,
     _add_prefixed_server_args,
     collect_eval_sglang_overrides,
+    sglang_attention_dp_enabled,
 )
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_scaling_config import ServerGroupScalingConfig, SglangScalingConfig
 from miles.utils.args.configs.sglang_client import SglangClientConfig
 from miles.utils.file_arg_utils import resolve_file_arg
 from miles.utils.hf_utils.config import load_hf_config
-from miles.utils.lora.utils import is_multi_lora_enabled
+from miles.utils.lora.utils import (
+    LORA_ADAPTER_NAME,
+    engine_loads_adapter_from_disk,
+    is_multi_lora_enabled,
+    lora_rollout_enabled,
+)
 from miles.utils.output_store.config import SGLANG_OUTPUT_STORE_FIELDS
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 
@@ -312,7 +318,13 @@ class SglangConfig(FrozenStrictBaseModel):
         base_args = _extract_base_args(args)
         if args.fp16:
             base_args["dtype"] = "float16"
-        return cls.resolve(raw=_compute_raw_sglang_config(args), args=args, base_args=base_args)
+        config, scaling = cls.resolve(raw=_compute_raw_sglang_config(args), args=args, base_args=base_args)
+        if not is_multi_lora_enabled(args) and lora_rollout_enabled(args):
+            for model in config.models:
+                for group in model.server_groups:
+                    if group.worker_type != WorkerType.PLACEHOLDER:
+                        config.lora_server_args(args, model, group.overrides)
+        return config, scaling
 
     def get_value(self, name: str, group: ServerGroupConfig) -> Any:
         return group.overrides.get(name, self.base_args[name])
@@ -379,6 +391,40 @@ class SglangConfig(FrozenStrictBaseModel):
     def actor_speculative_algorithm(self) -> str | None:
         """Effective speculative decoding algorithm for actor engines, or None when none enables it."""
         return next((v for v in self.actor_values("speculative_algorithm") if v is not None), None)
+
+    def actor_has_attention_dp(self, model_id: str | None = None) -> bool:
+        """The trainer submits one pinned flag to every receiver of this policy."""
+        return any(
+            sglang_attention_dp_enabled(attn_dp_size=v) for v in self.actor_values("attn_dp_size", model_id=model_id)
+        )
+
+    def lora_server_args(self, args: Namespace, model: ModelConfig | None, overrides: dict) -> dict:
+        """Size the single-adapter pool after resolving the engine's actual settings."""
+        local = self.base_args | overrides
+        disk = engine_loads_adapter_from_disk(args)
+        pinned = sglang_attention_dp_enabled(attn_dp_size=local["attn_dp_size"])
+        registers = (
+            not args.debug_skip_weight_update
+            and not args.debug_rollout_only
+            and (model is None or model.update_weights)
+        )
+        if registers:
+            pinned |= self.actor_has_attention_dp(model.name if model else None)
+
+        result = {"enable_lora": True}
+        if disk:
+            result["lora_paths"] = (
+                [{"lora_name": LORA_ADAPTER_NAME, "lora_path": args.lora_adapter_path, "pinned": True}]
+                if pinned
+                else [f"{LORA_ADAPTER_NAME}={args.lora_adapter_path}"]
+            )
+        # SGLang keeps the last slot available for an unpinned request.
+        minimum = 2 if pinned and (disk or registers) else 1
+        slots = overrides.get("max_loras_per_batch", minimum)
+        if slots < minimum:
+            raise ValueError(f"LoRA requires max_loras_per_batch >= {minimum} for pinned adapters, got {slots}")
+        result["max_loras_per_batch"] = slots
+        return result
 
     def fp8_moe_scale_formats(self, model_id: str | None = None) -> set[str | None]:
         """Distinct FP8 MoE scale formats (``"ue8m0"`` or ``None`` for FP32) required by actor server groups."""

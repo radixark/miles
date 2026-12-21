@@ -1049,6 +1049,7 @@ class TestInferenceEngineGatedLaunch:
         spec.launch_command(_make_engine_ctx(spec))
 
         assert recorded["gated_launch_port"] == 13007
+        assert recorded["model_cfg"] is spec.model_cfg
 
     def test_each_node_of_a_multi_node_engine_is_numbered_within_its_own_cell(self, tmp_path, monkeypatch):
         """node_rank is what tells sglang which member of its own two-node group a process is.

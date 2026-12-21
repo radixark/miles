@@ -105,6 +105,13 @@ class TestWeightUpdaterLoraConfig:
                 sglang=make_sglang_config(attn_dp_size=8 if attention_dp else 1, dp_size=1),
             ),
         )
+        model = updater.args.sglang.models[0]
+        model.server_groups[0].overrides["attn_dp_size"] = 8 if attention_dp else 1
+        updater.args.sglang.base_args["attn_dp_size"] = 1
+        other = make_sglang_config().models[0]
+        other.server_groups[0].overrides["attn_dp_size"] = 8
+        updater.args.sglang.models.append(other.model_copy(update={"name": "other"}))
+        updater.args.trainer_model_id = model.name
         engines = [MagicMock()]
         with patch(f"{_UPDATER_MODULE}.register_lora_adapter") as register:
             updater._register_new_lora_adapters(engines, [("miles_lora", None)])

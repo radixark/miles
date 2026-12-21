@@ -6,17 +6,11 @@ import shlex
 
 from sglang.srt.server_args import ServerArgs
 
-from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.server_args_utils import server_args_to_argv
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.backends.sglang_utils.sglang_config import ModelConfig
 from miles.platforms import current_platform
-from miles.utils.lora.utils import (
-    LORA_ADAPTER_NAME,
-    engine_loads_adapter_from_disk,
-    is_multi_lora_enabled,
-    lora_base_cpu_backup_enabled,
-    lora_rollout_enabled,
-)
+from miles.utils.lora.utils import is_multi_lora_enabled, lora_base_cpu_backup_enabled, lora_rollout_enabled
 from miles.utils.output_store.config import sglang_output_store_server_args
 from miles.utils.workers.argv_utils import _record_field_names
 
@@ -68,6 +62,7 @@ def compute_engine_launch_cmd(
     engine_info_bootstrap_port: int,
     gated_launch_port: int,
     random_seed: int,
+    model_cfg: ModelConfig | None = None,
 ) -> str:
     _assert_launch_gate_served()
 
@@ -89,6 +84,7 @@ def compute_engine_launch_cmd(
         pp_size=pp_size,
         gated_launch_port=gated_launch_port,
         random_seed=random_seed,
+        model_cfg=model_cfg,
     )
 
     launch_args = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
@@ -114,6 +110,7 @@ def _compute_server_args(
     pp_size: int,
     gated_launch_port: int,
     random_seed: int,
+    model_cfg: ModelConfig | None = None,
 ):
     base_args = args.sglang.base_args
     _gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
@@ -188,26 +185,11 @@ def _compute_server_args(
             ["all"] if args.lora_adapter_targets == "all-linear" else args.lora_adapter_targets
         )
     elif lora_rollout_enabled(args):
-        attention_dp = sglang_attention_dp_enabled(attn_dp_size=base_args["attn_dp_size"])
-        kwargs["enable_lora"] = True
-        # attention DP serves only pinned adapters (sgl-project/sglang#36389), and SGLang never pins the last slot
-        kwargs["max_loras_per_batch"] = 2 if attention_dp else 1
+        kwargs.update(args.sglang.lora_server_args(args, model_cfg, sglang_overrides or {}))
         kwargs["max_lora_rank"] = max(args.lora_rank, 1)
         kwargs["lora_target_modules"] = (
             ["all"] if args.lora_adapter_targets == "all-linear" else args.lora_adapter_targets
         )
-
-        if engine_loads_adapter_from_disk(args):
-            if attention_dp:
-                kwargs["lora_paths"] = [
-                    {"lora_name": LORA_ADAPTER_NAME, "lora_path": args.lora_adapter_path, "pinned": True}
-                ]
-            else:
-                kwargs["lora_paths"] = [f"{LORA_ADAPTER_NAME}={args.lora_adapter_path}"]
-        elif args.lora_adapter_path is not None:
-            logger.info("Skipping startup lora_paths: the trainer pushes the adapter in the first weight sync")
-        else:
-            logger.info("No pre-trained LoRA adapter_path provided, will use random initial weights")
 
         if lora_base_cpu_backup_enabled(args):
             # Host-RAM mirror of the base weights so they survive
