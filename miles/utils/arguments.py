@@ -2465,6 +2465,8 @@ def _actor_forward_only_readers(args, *, include_auto_only: bool) -> list[str]:
     if include_auto_only:
         checks = (
             *always,
+            # A custom loss receives the whole batch and can read both sets of log-probs.
+            ("--loss-type custom_loss", args.loss_type == "custom_loss"),
             ("--get-mismatch-metrics", args.get_mismatch_metrics),
             # The CI log-prob checker compares the pass's rollout/log_probs metric and is silent without it.
             ("--ci-test", args.ci_test and not args.ci_disable_logprobs_checker),

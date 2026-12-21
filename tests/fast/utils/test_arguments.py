@@ -4002,6 +4002,7 @@ class TestResolveSkipActorForwardOnly:
     @pytest.mark.parametrize(
         "overrides",
         [
+            {"train_backend": "fsdp", "loss_type": "custom_loss"},
             {"get_mismatch_metrics": True},
             {"ci_test": True},
             {"log_correct_samples": True},
@@ -4026,9 +4027,10 @@ class TestResolveSkipActorForwardOnly:
         args = self._args(skip_actor_forward_only=True, use_rollout_logprobs=True, get_mismatch_metrics=True)
         assert _resolve_actor_forward_only_mode(args) is ActorForwardOnlyMode.REUSE_TRAIN_FORWARD
 
-    def test_unset_with_use_rollout_logprobs_and_mismatch_metrics_scores(self):
-        args = self._args(use_rollout_logprobs=True, get_mismatch_metrics=True)
-        assert _resolve_actor_forward_only_mode(args) is ActorForwardOnlyMode.SCORE
+    def test_explicit_skip_cannot_remove_custom_loss_inputs(self):
+        args = self._args(skip_actor_forward_only=True, use_rollout_logprobs=True, loss_type="custom_loss")
+        with pytest.raises(AssertionError, match="only supports --loss-type policy_loss"):
+            _resolve_actor_forward_only_mode(args)
 
 
 class TestValidateSkipActorForwardOnly:
