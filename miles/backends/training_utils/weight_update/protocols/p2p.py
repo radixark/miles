@@ -388,21 +388,6 @@ class UpdateWeightP2P(WeightTransferProtocol):
         remote_shards_by_rollout_engine_rank: dict[int, list[RemoteShard]],
         engine_cell_ids: Sequence[str],
     ) -> _RunnerSender | None:
-        if not configs_by_rollout_engine_rank:
-            return None
-        healthy_shards_by_rank = [
-            (rollout_engine_rank, remote_shards)
-            for rollout_engine_rank, all_remote_shards in remote_shards_by_rollout_engine_rank.items()
-            if (
-                remote_shards := [
-                    shard
-                    for shard in all_remote_shards
-                    if not self.cell_updaters_of_cell_id[engine_cell_ids[shard.rollout_engine_ind]].is_errored
-                ]
-            )
-        ]
-        if not healthy_shards_by_rank:
-            return None
         cache_key = (runner_role, layout_key)
         if cache_key not in self._model_replicas_by_runner_key:
             self._model_replicas_by_runner_key[cache_key] = ModelReplicas(
@@ -410,7 +395,14 @@ class UpdateWeightP2P(WeightTransferProtocol):
             )
         model_replicas = self._model_replicas_by_runner_key[cache_key]
         replica_targets = []
-        for rollout_engine_rank, remote_shards in healthy_shards_by_rank:
+        for rollout_engine_rank, all_remote_shards in remote_shards_by_rollout_engine_rank.items():
+            remote_shards = [
+                shard
+                for shard in all_remote_shards
+                if not self.cell_updaters_of_cell_id[engine_cell_ids[shard.rollout_engine_ind]].is_errored
+            ]
+            if not remote_shards:
+                continue
             model_replica = model_replicas.get_or_build(configs_by_rollout_engine_rank[rollout_engine_rank])
             for remote_shard in remote_shards:
                 assert_replica_matches_shard(
@@ -422,7 +414,7 @@ class UpdateWeightP2P(WeightTransferProtocol):
                     ),
                 )
             replica_targets.append(_ReplicaTarget(model_replica, remote_shards))
-        return _RunnerSender(model_replicas, replica_targets)
+        return _RunnerSender(model_replicas, replica_targets) if replica_targets else None
 
     def _log_hf_names_no_runner_loads(self) -> None:
         hf_names_no_runner_loads = sorted(

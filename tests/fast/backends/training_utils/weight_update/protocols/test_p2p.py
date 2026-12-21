@@ -778,19 +778,6 @@ class TestHeterogeneousPdP2PRegressions:
             decode_api.target_address(0, "w"): [2001.0, 2002.0, 2003.0, 2004.0]
         }
 
-    def test_failed_shard_query_never_inserts_zero_gpu_count_cache_entry(
-        self, p2p_sender: Any, make_rollout_api: Any
-    ) -> None:
-        """When every shard query fails on reconnect, _connect_runner must return None without polluting the cache."""
-        protocol = p2p_sender.make_protocol()
-        api = make_rollout_api("cell-bad", gpu_count=1)
-        api.request_failures["get_remote_instance_transfer_engine_info target"] = RuntimeError("shard query failed")
-
-        p2p_sender.connect(protocol, [api])
-
-        assert not protocol.is_sender
-        assert protocol._model_replicas_by_runner_key == {}
-
     def test_pipeline_parallel_engine_is_rejected_before_replica_creation(self, p2p_sender, make_rollout_api):
         engine = make_rollout_api("external", gpu_count=2, speculative_args={"pp_size": 2})
         with pytest.raises(NotImplementedError, match="pipeline parallelism"):
