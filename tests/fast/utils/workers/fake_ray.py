@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from miles.utils.misc import NodeProbeMixin
+
 _ASYNC_METHOD_NODE_IP = "_get_node_ip"
 _ASYNC_METHOD_NODE_EXTERNAL_IP = "_get_node_external_ip"
 _ASYNC_METHOD_FREE_PORT_BLOCK = "_get_free_port_block"
@@ -145,6 +147,8 @@ class FakeRayCluster:
     resolved_refs: list[str] = field(default_factory=list)
     get_timeouts: list[float | None] = field(default_factory=list)
     ctor_kwargs: list[dict[str, Any]] = field(default_factory=list)
+    # True: workers turn GPU ids into local ones as the real probe does under this process's CUDA_VISIBLE_DEVICES.
+    resolves_local_gpu_ids: bool = False
     _used_ports: dict[str, set[int]] = field(default_factory=dict)
     _node_ip_cycle: Any = None
 
@@ -206,6 +210,8 @@ class FakeRayCluster:
             return handle.node_ip
         if method == _ASYNC_METHOD_NODE_EXTERNAL_IP:
             return self.node_external_ips.get(handle.node_ip)
+        if method == _ASYNC_METHOD_TO_LOCAL_GPU_IDS and self.resolves_local_gpu_ids:
+            return NodeProbeMixin._to_local_gpu_ids(gpu_ids=kwargs["gpu_ids"])
         if method == _ASYNC_METHOD_TO_LOCAL_GPU_IDS:
             # a worker whose visibility mask hides the leading gpus sees itself starting at 0
             return list(range(len(kwargs["gpu_ids"])))

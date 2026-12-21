@@ -55,6 +55,7 @@ def _make_spec(
     port_infos: list[PortInfo] | None = None,
     env_var: dict[str, str] | None = None,
     launch_command: Callable[[LaunchCommandContext], str] | None = None,
+    gpu_check: Callable[[LaunchCommandContext], None] | None = None,
     num_gpus_per_worker: float = 0,
     num_gpu_slots_per_worker: int = 0,
     pg_name: str | None = None,
@@ -77,15 +78,20 @@ def _make_spec(
             pin_to_head=pin_to_head,
         ),
         command=launch_command if launch_command is not None else (lambda ctx: "sleep 600"),
+        **({"gpu_check": gpu_check} if gpu_check is not None else {}),
     )
 
 
-def _make_pgs(*, num_slots: int = 8, first_gpu_id: int = 0) -> dict[str, PlacementGroupInfo]:
+def _make_pgs(
+    *, num_slots: int = 8, first_gpu_id: int = 0, gpu_ids: list[int] | None = None, node_ips: list[str] | None = None
+) -> dict[str, PlacementGroupInfo]:
+    gpu_ids = gpu_ids if gpu_ids is not None else [first_gpu_id + slot for slot in range(num_slots)]
     return {
         "rollout": PlacementGroupInfo(
             pg="fake-pg",
-            pg_reordered_bundle_indices=[(slot * 3 + 1) % num_slots for slot in range(num_slots)],
-            pg_reordered_gpu_ids=[first_gpu_id + slot for slot in range(num_slots)],
+            pg_reordered_bundle_indices=[(slot * 3 + 1) % len(gpu_ids) for slot in range(len(gpu_ids))],
+            pg_reordered_gpu_ids=gpu_ids,
+            pg_reordered_node_ips=node_ips,
         )
     }
 
@@ -1186,6 +1192,94 @@ class TestGpuPlacement:
 
         assert recorder.context_of(cell_index=0, worker_in_cell_index=0).gpu_ids == [4, 5]
         assert recorder.context_of(cell_index=0, worker_in_cell_index=1).gpu_ids == [6, 7]
+
+    async def test_a_text_engine_counts_up_onto_the_gpus_it_was_placed_on_when_visible_gpus_have_gaps(
+        self, fake_ray_cluster: FakeRayCluster, monkeypatch
+    ):
+        """Ray names the GPUs of a node started under CUDA_VISIBLE_DEVICES=0,2,4,6 by those ids."""
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,2,4,6")
+        fake_ray_cluster.resolves_local_gpu_ids = True
+        recorder = _LaunchRecorder()
+        spec = _make_spec(
+            "engine",
+            num_gpus_per_worker=0.2,
+            num_gpu_slots_per_worker=2,
+            pg_name="rollout",
+            launch_command=recorder.command,
+        )
+        await _launch([spec], _make_pgs(gpu_ids=[0, 2, 4, 6], node_ips=["a"] * 4))
+
+        local = recorder.context_of(cell_index=0, worker_in_cell_index=0).local_gpu_ids
+        sglang_gpus = [[0, 2, 4, 6][gpu] for gpu in range(local[0], local[0] + 2)]
+        assert sglang_gpus == [0, 2]
+
+    async def test_a_worker_gets_exactly_the_gpus_its_slots_hold_gaps_included(
+        self, fake_ray_cluster: FakeRayCluster, monkeypatch
+    ):
+        """A diffusion engine pins the GPUs it is given, so a gap in its slots must reach it as a gap."""
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        fake_ray_cluster.resolves_local_gpu_ids = True
+        recorder = _LaunchRecorder()
+        spec = _make_spec(
+            "engine",
+            num_cells=2,
+            num_gpus_per_worker=0.2,
+            num_gpu_slots_per_worker=2,
+            pg_name="rollout",
+            launch_command=recorder.command,
+        )
+        await _launch([spec], _make_pgs(gpu_ids=[0, 2, 3, 5], node_ips=["a"] * 4))
+
+        assert [recorder.context_of(cell_index=c, worker_in_cell_index=0).local_gpu_ids for c in range(2)] == [
+            [0, 2],
+            [3, 5],
+        ]
+        assert [call.kwargs["gpu_ids"] for call in fake_ray_cluster.calls_of("run")] == [[0, 2], [3, 5]]
+
+    @pytest.mark.parametrize(
+        ("gpu_ids", "node_ips", "first_slot"),
+        [
+            pytest.param(
+                [*range(8), *range(8)], ["a"] * 8 + ["b"] * 8, 7, id="last_gpu_of_one_node_first_of_the_next"
+            ),
+            pytest.param([*range(4), *range(4, 8)], ["a"] * 4 + ["b"] * 4, 3, id="consecutive_ids_on_two_nodes"),
+        ],
+    )
+    async def test_a_worker_whose_slots_span_two_nodes_is_refused(
+        self, fake_ray_cluster: FakeRayCluster, gpu_ids, node_ips, first_slot
+    ):
+        """A worker runs on its first slot's node, where the other node's GPU ids name GPUs it does not hold."""
+        spec = _make_spec(
+            "engine", num_gpus_per_worker=0.2, num_gpu_slots_per_worker=2, pg_name="rollout", pg_slot_offset=first_slot
+        )
+
+        with pytest.raises(ValueError, match=r"GPUs \[\d+, \d+\] on nodes \['a', 'b'\]"):
+            await _launch([spec], _make_pgs(gpu_ids=gpu_ids, node_ips=node_ips))
+
+    async def test_a_worker_whose_placed_gpus_its_command_cannot_address_is_never_launched(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """Only this launcher knows the GPUs a worker really holds, so it asks the spec before building the command."""
+        recorder = _LaunchRecorder()
+        checked: list[list[int]] = []
+
+        def refuse(ctx: LaunchCommandContext) -> None:
+            checked.append(ctx.local_gpu_ids)
+            raise ValueError("cannot address these GPUs")
+
+        spec = _make_spec(
+            "engine",
+            num_gpus_per_worker=0.2,
+            num_gpu_slots_per_worker=2,
+            pg_name="rollout",
+            launch_command=recorder.command,
+            gpu_check=refuse,
+        )
+        with pytest.raises(ValueError, match="cannot address these GPUs"):
+            await _launch([spec], _make_pgs(num_slots=2))
+
+        assert checked == [[0, 1]] and recorder.contexts == []
+        assert fake_ray_cluster.calls_of("run") == []
 
     async def test_local_gpu_ids_are_resolved_by_the_worker_itself_before_its_command_is_built(
         self, fake_ray_cluster: FakeRayCluster

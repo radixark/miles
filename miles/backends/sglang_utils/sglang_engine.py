@@ -18,7 +18,7 @@ from miles.utils.lora.utils import (
 )
 from miles.utils.workers.argv_utils import _record_field_names
 
-# This module also runs as a diffusion engine's process, which pins its GPU first, so the text-engine functions import
+# This module also runs as a diffusion engine's process, which pins its GPUs first, so the text-engine functions import
 # what initializes CUDA (sglang.srt) when called.
 
 logger = logging.getLogger(__name__)
@@ -271,7 +271,7 @@ def _assert_launch_gate_served() -> None:
 
 
 # Miles sets these for each diffusion engine, or leaves them to SGLang (the scheduler binds a free port when none is
-# set); sglang.multimodal_gen itself rejects any other topology that does not fit on the one GPU they give it.
+# set); sglang.multimodal_gen itself rejects a parallel layout (sp, ulysses, cfg) that does not fit its num_gpus.
 MILES_OWNED_DIFFUSION_ARGS = ("num_gpus", "master_port", "scheduler_port")
 # Ports and GPUs Miles allocated for a diffusion engine; SGLang may move a busy port when it builds its args.
 _ALLOCATED_DIFFUSION_ARGS = ("num_gpus", "port", "master_port")
@@ -281,29 +281,31 @@ _DIFFUSION_ENTRY_MODULE = "miles.backends.sglang_utils.sglang_engine"
 def compute_diffusion_engine_launch_cmd(
     *,
     interpreter_prefix: list[str],
-    base_gpu_id: int,
+    gpu_ids: list[int],
     sglang_overrides: dict,
     host: str,
     port: int,
     master_port: int,
 ) -> str:
     server_args = compute_diffusion_server_args(
-        sglang_overrides=sglang_overrides, host=host, port=port, master_port=master_port
+        sglang_overrides=sglang_overrides, host=host, port=port, master_port=master_port, num_gpus=len(gpu_ids)
     )
     return shlex.join(
         [
             *interpreter_prefix,
             "-m",
             _DIFFUSION_ENTRY_MODULE,
-            "--base-gpu-id",
-            str(base_gpu_id),
+            "--gpu-ids",
+            ",".join(str(gpu_id) for gpu_id in gpu_ids),
             "--server-args",
             json.dumps(server_args),
         ]
     )
 
 
-def compute_diffusion_server_args(*, sglang_overrides: dict, host: str, port: int, master_port: int) -> dict:
+def compute_diffusion_server_args(
+    *, sglang_overrides: dict, host: str, port: int, master_port: int, num_gpus: int
+) -> dict:
     """``sglang.multimodal_gen`` server args, keyed by its CLI option destinations.
 
     The group's overrides, which carry the model's ``model_path``, win over these defaults, as they do for text
@@ -314,7 +316,7 @@ def compute_diffusion_server_args(*, sglang_overrides: dict, host: str, port: in
         "host": host.strip("[]"),
         "port": port,
         "master_port": master_port,
-        "num_gpus": 1,
+        "num_gpus": num_gpus,
         "warmup_mode": "off",
         # Miles places engines on GPUs of their own; the automatic policy would offload by free memory at startup.
         "performance_mode": "manual",
@@ -322,9 +324,11 @@ def compute_diffusion_server_args(*, sglang_overrides: dict, host: str, port: in
     return {**server_args, **sglang_overrides}
 
 
-def pin_gpu(base_gpu_id: int) -> None:
+def pin_gpus(gpu_ids: list[int]) -> None:
+    """Expose only the engine's GPUs, given as indices into what the process sees."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    os.environ["CUDA_VISIBLE_DEVICES"] = visible.split(",")[base_gpu_id] if visible else str(base_gpu_id)
+    devices = visible.split(",") if visible else [str(gpu_id) for gpu_id in range(max(gpu_ids) + 1)]
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(devices[gpu_id] for gpu_id in gpu_ids)
 
 
 def reject_unknown_server_args(server_args: dict, *, option_names: set[str]) -> None:
@@ -379,10 +383,10 @@ def serve_diffusion_engine(server_args: dict) -> None:
 def main(argv: list[str] | None = None) -> None:
     """Entry point of one ``sglang.multimodal_gen`` server process."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base-gpu-id", type=int, required=True)
+    parser.add_argument("--gpu-ids", type=lambda text: [int(gpu_id) for gpu_id in text.split(",")], required=True)
     parser.add_argument("--server-args", type=json.loads, required=True)
     cli = parser.parse_args(argv)
-    pin_gpu(cli.base_gpu_id)
+    pin_gpus(cli.gpu_ids)
     serve_diffusion_engine(cli.server_args)
 
 

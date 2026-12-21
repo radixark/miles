@@ -117,7 +117,8 @@ _RULES = {
     "all_diffusion": "every server group must set engine_kind: diffusion",
     "router": "--router miles is required",
     "regular": "every server group must be worker_type: regular",
-    "one_gpu": "num_gpus_per_engine must be 1",
+    "one_node": "num_gpus_per_engine must be 1 to 8, so an engine fits on one node",
+    "whole_engines": "num_gpus must be a multiple of num_gpus_per_engine",
     "topology": "overrides must not set what Miles sets for the engine",
     "colocate": "--colocate is not supported",
 }
@@ -126,6 +127,15 @@ _RULES = {
 class TestDiffusionModelValidation:
     def test_a_valid_generator_passes(self, tmp_path):
         _resolve(tmp_path, "sglang:\n" + _POLICY + _generator())
+
+    def test_an_engine_on_several_gpus_of_one_node_passes(self, tmp_path):
+        groups = (
+            "      - worker_type: regular\n        engine_kind: diffusion\n        num_gpus: 4\n"
+            "        num_gpus_per_engine: 2\n"
+        )
+        cfg = _resolve(tmp_path, "sglang:\n" + _POLICY + _generator(groups=groups), rollout_num_gpus=5)
+        (group,) = cfg.models[1].server_groups
+        assert group.num_gpus_per_engine == 2
 
     @pytest.mark.parametrize(
         ("rule", "yaml_text", "overrides"),
@@ -153,14 +163,27 @@ class TestDiffusionModelValidation:
                 {},
             ),
             (
-                "one_gpu",
+                "one_node",
                 "sglang:\n"
                 + _POLICY
                 + _generator(
-                    groups="      - worker_type: regular\n        engine_kind: diffusion\n        num_gpus: 2\n"
-                    "        num_gpus_per_engine: 2\n"
+                    groups="      - worker_type: regular\n        engine_kind: diffusion\n        num_gpus: 16\n"
+                    "        num_gpus_per_engine: 16\n"
                 ),
                 {},
+            ),
+            *(
+                (
+                    "whole_engines",
+                    "sglang:\n"
+                    + _POLICY
+                    + _generator(
+                        groups="      - worker_type: regular\n        engine_kind: diffusion\n"
+                        f"        num_gpus: {num_gpus}\n        num_gpus_per_engine: 2\n"
+                    ),
+                    {},
+                )
+                for num_gpus in (1, 3)
             ),
             (
                 "topology",
@@ -185,8 +208,8 @@ class TestDiffusionModelValidation:
 
     def test_every_broken_rule_is_named_in_one_error(self, tmp_path):
         groups = (
-            "      - worker_type: prefill\n        engine_kind: diffusion\n        num_gpus: 2\n"
-            "        num_gpus_per_engine: 2\n        overrides: {num_gpus: 2}\n"
+            "      - worker_type: prefill\n        engine_kind: diffusion\n        num_gpus: 24\n"
+            "        num_gpus_per_engine: 16\n        overrides: {num_gpus: 2}\n"
             "      - worker_type: regular\n        num_gpus: 1\n"
         )
         yaml_text = "sglang:\n" + _generator(update_weights="true", groups=groups, name="eval") + _POLICY
@@ -213,7 +236,7 @@ class TestDiffusionModelValidation:
         assert [name for name, text in _RULES.items() if text in message] == [
             "update_weights",
             "all_diffusion",
-            "one_gpu",
+            "one_node",
             "colocate",
         ]
 
