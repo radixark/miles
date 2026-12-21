@@ -58,6 +58,8 @@ Args:
     when extra HBM headroom is needed (fused AdamW on 0-element FSDP shards is fixed in `dev-tpu` via #5332).
   --tpu-sync-parallelism / --tpu-sync-group-size / --tpu-sync-registration-timeout /
     --tpu-sync-release-staging-hbm: validated tpu-sync transfer flags forwarded to `train.py`.
+  --tpu-sync-pipeline-stages: optional tpu-sync broadcast pipeline stage target, forwarded to `train.py`
+    only when set (unset keeps the tpu-sync library default).
   --discovery-timeout / --weight-update-timeout: forwarded as
     `--rollout-external-engine-discovery-timeout` and `--update-weight-engine-request-timeout`.
   --model-dir / --data-dir / --compile-cache-dir / --extra-args: checkpoint, dataset, compile
@@ -298,6 +300,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     optimizer_cpu_offload: bool = False
     tpu_sync_parallelism: int = 8
     tpu_sync_group_size: int = 16
+    tpu_sync_pipeline_stages: int | None = None
     tpu_sync_registration_timeout: float = 120.0
     tpu_sync_release_staging_hbm: bool = True
     discovery_timeout: float = 1800.0
@@ -336,6 +339,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             raise ValueError(f"--tpu-sync-parallelism must be positive, got {self.tpu_sync_parallelism}")
         if self.tpu_sync_group_size <= 0:
             raise ValueError(f"--tpu-sync-group-size must be positive, got {self.tpu_sync_group_size}")
+        if self.tpu_sync_pipeline_stages is not None and self.tpu_sync_pipeline_stages <= 0:
+            raise ValueError(f"--tpu-sync-pipeline-stages must be positive, got {self.tpu_sync_pipeline_stages}")
         if self.tpu_sync_registration_timeout <= 0:
             raise ValueError(
                 f"--tpu-sync-registration-timeout must be positive, got {self.tpu_sync_registration_timeout}"
@@ -757,6 +762,7 @@ def train(args: ScriptArgs) -> None:
         f"--update-weights-timeout {args.effective_update_weights_timeout} "
         f"--tpu-sync-parallelism {args.tpu_sync_parallelism} "
         f"--tpu-sync-group-size {args.tpu_sync_group_size} "
+        f"{'' if args.tpu_sync_pipeline_stages is None else f'--tpu-sync-pipeline-stages {args.tpu_sync_pipeline_stages} '}"
         f"--tpu-sync-registration-timeout {args.tpu_sync_registration_timeout} "
         f"{release_flag} "
     )

@@ -422,6 +422,16 @@ class RolloutRelatedConfig(BaseConfig):
         int,
         Arg(help="Tree broadcast group size for tpu-sync DCN weight transfer."),
     ] = 16
+    tpu_sync_pipeline_stages: A[
+        int | None,
+        Arg(
+            help=(
+                "Target number of pipelined broadcast stages for tpu-sync DCN weight transfer, passed to the "
+                "tpu-sync controller as broadcast_pipeline_stages. Unset keeps the library default "
+                "(RAIDEN_BROADCAST_PIPELINE_STAGES when exported, otherwise 4)."
+            ),
+        ),
+    ] = None
     tpu_sync_registration_timeout: A[
         float,
         Arg(help="Seconds to wait for trainer and rollout units to register with the tpu-sync controller."),

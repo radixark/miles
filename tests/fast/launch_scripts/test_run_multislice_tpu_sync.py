@@ -67,6 +67,7 @@ def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.M
     assert "--update-weights-timeout 1920.0" in submit
     assert "--tpu-sync-parallelism 8" in submit
     assert "--tpu-sync-group-size 16" in submit
+    assert "--tpu-sync-pipeline-stages" not in submit
     assert "--tpu-sync-release-staging-hbm" in submit
     assert "--actor-num-nodes 4" in submit
     assert "--actor-num-gpus-per-node 8" in submit
@@ -143,6 +144,8 @@ def test_validation_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
         launcher.ScriptArgs(model_name="Qwen3-4B", rollout_fp8=False, train_fp8=True)
     with pytest.raises(ValueError, match="--update-weights-timeout"):
         launcher.ScriptArgs(update_weights_timeout=0.0)
+    with pytest.raises(ValueError, match="--tpu-sync-pipeline-stages"):
+        launcher.ScriptArgs(tpu_sync_pipeline_stages=0)
     with pytest.raises(ValueError, match="Pass --head-ip or --trainer-hosts"):
         launcher.train(model_name="Qwen3-4B", rollout_hosts="10.0.1.1")
     with pytest.raises(ValueError, match="Pass --head-ip or --trainer-hosts"):
@@ -220,8 +223,10 @@ def test_epoch_recipe_and_sglang_overrides(monkeypatch: pytest.MonkeyPatch) -> N
         recipe="epoch",
         head_ip="10.0.0.1",
         rollout_hosts="10.0.1.1",
+        tpu_sync_pipeline_stages=1,
     )
     submit = [c for c in rec.commands if "ray job submit" in c][0]
+    assert "--tpu-sync-pipeline-stages 1 " in submit
     assert "--num-epoch 1" in submit
     assert "--num-rollout" not in submit
     assert "--eval-interval 10" in submit

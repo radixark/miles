@@ -36,6 +36,7 @@ class _FakeTransfer:
 class _FakeController:
     def __init__(self, port: int = 0) -> None:
         self.port = port
+        self.broadcast_pipeline_stages: int | None = None
         self.registered: set[str] = set()
         self.transfers: list[dict] = []
 
@@ -99,6 +100,7 @@ def _tpu_sync_args(**overrides) -> Namespace:
         ft_components=(),
         tpu_sync_parallelism=8,
         tpu_sync_group_size=16,
+        tpu_sync_pipeline_stages=None,
         tpu_sync_registration_timeout=120.0,
         tpu_sync_release_staging_hbm=True,
     )
@@ -133,8 +135,12 @@ def _patch_protocol_runtime(
         created_ws.append(ws)
         return ws
 
+    def _make_controller(port: int = 0, broadcast_pipeline_stages: int | None = None) -> _FakeController:
+        ctrl.broadcast_pipeline_stages = broadcast_pipeline_stages
+        return ctrl
+
     fake_ctrl_module = SimpleNamespace(
-        RaidenController=lambda port=0: ctrl,
+        RaidenController=_make_controller,
         RaidenControllerServer=_FakeControllerServer,
         RaidenControllerClientFacade=_FakeFacade,
         RaidenMemoryType=SimpleNamespace(DRAM="DRAM"),
@@ -350,6 +356,19 @@ def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm() -> None:
             "tpu_sync.install",
         ]
         assert len(ctrl.transfers) == 3
+
+
+@pytest.mark.parametrize("pipeline_stages", [None, 1])
+def test_pipeline_stages_reach_the_controller_constructor(pipeline_stages: int | None) -> None:
+    # None must reach the library as None so its own default (env or 4) applies.
+    ctrl = _FakeController()
+    ctrl.broadcast_pipeline_stages = "unset"
+    protocol = UpdateWeightTpuSync(_tpu_sync_args(tpu_sync_pipeline_stages=pipeline_stages))
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, []):
+            stack.enter_context(ctx)
+        protocol._ensure_controller()
+    assert ctrl.broadcast_pipeline_stages == pipeline_stages
 
 
 def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units() -> None:

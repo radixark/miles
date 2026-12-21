@@ -90,6 +90,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         super().__init__(args)
         self._parallelism = args.tpu_sync_parallelism
         self._group_size = args.tpu_sync_group_size
+        # None keeps the library default (RAIDEN_BROADCAST_PIPELINE_STAGES when exported, otherwise 4).
+        self._pipeline_stages = args.tpu_sync_pipeline_stages
         self._registration_timeout_s = args.tpu_sync_registration_timeout
         self._release_staging_hbm = args.tpu_sync_release_staging_hbm
 
@@ -225,11 +227,15 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         with agree_on_failure_context(context="[tpu-sync] start controller"):
             if dist.get_rank() == 0:
                 module = _controller_module()
-                self._controller = module.RaidenController(port=0)
+                self._controller = module.RaidenController(port=0, broadcast_pipeline_stages=self._pipeline_stages)
                 self._controller_server = module.RaidenControllerServer(self._controller)
                 port = self._controller_server.start()
                 self._controller_address = f"{NodeProbeMixin._get_node_ip()}:{port}"
-                logger.info("[tpu-sync] RaidenController started at %s", self._controller_address)
+                logger.info(
+                    "[tpu-sync] RaidenController started at %s (broadcast_pipeline_stages=%s)",
+                    self._controller_address,
+                    self._controller.broadcast_pipeline_stages,
+                )
         address = [self._controller_address]
         dist.broadcast_object_list(address, src=0, group=get_gloo_group())
         self._controller_address = address[0]

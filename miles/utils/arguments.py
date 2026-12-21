@@ -1926,6 +1926,9 @@ def miles_validate_args(args):
     assert args.tpu_sync_parallelism > 0, f"--tpu-sync-parallelism must be positive, got {args.tpu_sync_parallelism!r}"
     assert args.tpu_sync_group_size > 0, f"--tpu-sync-group-size must be positive, got {args.tpu_sync_group_size!r}"
     assert (
+        args.tpu_sync_pipeline_stages is None or args.tpu_sync_pipeline_stages > 0
+    ), f"--tpu-sync-pipeline-stages must be positive, got {args.tpu_sync_pipeline_stages!r}"
+    assert (
         args.tpu_sync_registration_timeout > 0
     ), f"--tpu-sync-registration-timeout must be positive, got {args.tpu_sync_registration_timeout!r}"
     if args.update_weight_transfer_mode == "p2p":

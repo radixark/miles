@@ -626,6 +626,7 @@ def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch, on_tpu, flags, ski
     assert args.skip_actor_forward_only is skip
     assert args.tpu_sync_parallelism == 8
     assert args.tpu_sync_group_size == 16
+    assert args.tpu_sync_pipeline_stages is None
     assert args.tpu_sync_registration_timeout == 120.0
     assert args.tpu_sync_release_staging_hbm is True
 
@@ -651,6 +652,7 @@ def test_adapter_splits_experts_per_rank():
     [
         ("--tpu-sync-parallelism", "0"),
         ("--tpu-sync-group-size", "-1"),
+        ("--tpu-sync-pipeline-stages", "0"),
         ("--tpu-sync-registration-timeout", "0"),
     ],
 )
