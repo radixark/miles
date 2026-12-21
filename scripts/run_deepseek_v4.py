@@ -736,6 +736,10 @@ def _train(args: ScriptArgs):
         # Colocated multi-engine init can deadlock in the multimem all-gather rendezvous (sgl-project/sglang#36110).
         "SGLANG_DISABLE_MULTIMEM_AG": "1",
     }
+    if args.dsv4_impl == "miles" and args.train_precision != "bf16":
+        # The miles trainer simulates the engine's FP8 KV from its BF16 KV, while the engine's fused store
+        # quantizes the FP32 values before that rounding, which puts some elements in another FP8 bin.
+        extra_env_vars["SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE"] = "1"
     if args.rollout_weight_source == "trainer":
         extra_env_vars["MILES_SGLANG_DUMMY_LOAD"] = "1"
     if args.model_name == "DeepSeek-V4-Pro-FP8":

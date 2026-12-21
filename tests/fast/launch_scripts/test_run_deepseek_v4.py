@@ -269,6 +269,20 @@ def test_precision_selections_reach_training_recipe_and_rollout_checkpoint(
 
 
 @pytest.mark.parametrize(
+    ("dsv4_impl", "train_precision", "quantizes_kv_from_bf16"),
+    [("miles", "blockwise-fp8", True), ("miles", "bf16", False), ("megatron", "blockwise-fp8", False)],
+)
+def test_the_engine_quantizes_kv_from_bf16_where_the_miles_trainer_simulates_it(
+    monkeypatch, tmp_path, dsv4_impl, train_precision, quantizes_kv_from_bf16
+):
+    command = _train_command(
+        monkeypatch, tmp_path, _SINGLE_NODE_4LAYER | {"dsv4_impl": dsv4_impl, "train_precision": train_precision}
+    )
+
+    assert ('"SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE": "1"' in command) == quantizes_kv_from_bf16
+
+
+@pytest.mark.parametrize(
     ("train_precision", "rollout_precision", "expert_format", "moe_backend"),
     [
         ("mxfp8", "blockwise-fp8", None, "auto"),
