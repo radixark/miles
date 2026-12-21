@@ -3,7 +3,8 @@ Convert an official DeepSeek-V4 checkpoint with MXFP4 routed experts to uniform
 blockwise-FP8 (the sgl-project/DeepSeek-V4-*-FP8 layout).
 
 Packed-e2m1fn expert weights (int8, with per-(1,32)-block ue8m0 scales) are cast
-losslessly to e4m3fn with (128,128)-block e8m0 scales; all other tensors are
+losslessly to e4m3fn with blockwise e8m0 scales (block size from
+quantization_config.weight_block_size, defaulting to 128); all other tensors are
 copied unchanged. `expert_dtype` is dropped from config.json.
 
 python tools/convert_mxfp4_to_fp8.py --model-dir <mxfp4-hf> --save-dir <fp8-hf>
@@ -26,10 +27,13 @@ FP4_TABLE = torch.tensor(
 
 
 # copied from deepseek-ai/DeepSeek-V4-Flash-0731 inference/convert.py
-def cast_e2m1fn_to_e4m3fn(x: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def cast_e2m1fn_to_e4m3fn(
+    x: torch.Tensor, scale: torch.Tensor, fp8_block_size: int = 128
+) -> tuple[torch.Tensor, torch.Tensor]:
     assert x.dtype == torch.int8 and x.ndim == 2
     out_dim, in_dim = x.size(0), x.size(1) * 2
-    fp8_block_size, fp4_block_size = 128, 32
+    fp4_block_size = 32
+    assert fp8_block_size % fp4_block_size == 0
     assert out_dim % fp8_block_size == 0 and in_dim % fp8_block_size == 0
     assert scale.shape == (out_dim, in_dim // fp4_block_size), f"{scale.shape=} {x.shape=}"
 
@@ -49,13 +53,39 @@ def cast_e2m1fn_to_e4m3fn(x: torch.Tensor, scale: torch.Tensor) -> tuple[torch.T
     return x.to(torch.float8_e4m3fn), tile_scale.squeeze(-1).float()
 
 
+def _resolve_fp8_block_size(config: dict) -> int:
+    qcfg = config.get("quantization_config")
+    if not isinstance(qcfg, dict) or "weight_block_size" not in qcfg:
+        text_cfg = config.get("text_config")
+        if isinstance(text_cfg, dict) and isinstance(text_cfg.get("quantization_config"), dict):
+            qcfg = text_cfg["quantization_config"]
+    if not isinstance(qcfg, dict) or "weight_block_size" not in qcfg:
+        return 128
+    block_size = qcfg["weight_block_size"]
+    assert (
+        isinstance(block_size, list) and len(block_size) == 2 and block_size[0] == block_size[1]
+    ), f"expected square weight_block_size [b, b], got {block_size!r}"
+    return int(block_size[0])
+
+
+def _strip_expert_dtype(config: dict) -> None:
+    text_cfg = config.get("text_config")
+    for container in (
+        config,
+        config.get("quantization_config"),
+        text_cfg,
+        text_cfg.get("quantization_config") if isinstance(text_cfg, dict) else None,
+    ):
+        if isinstance(container, dict):
+            container.pop("expert_dtype", None)
+
+
 def main(model_dir: str, save_dir: str, device: str):
     os.makedirs(save_dir, exist_ok=True)
 
     config = json.loads((Path(model_dir) / "config.json").read_text())
-    config.pop("expert_dtype", None)
-    if isinstance(config.get("quantization_config"), dict):
-        config["quantization_config"].pop("expert_dtype", None)
+    fp8_block_size = _resolve_fp8_block_size(config)
+    _strip_expert_dtype(config)
     (Path(save_dir) / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     for pattern in ("tokenizer*", "chat_template*", "generation_config.json"):
         os.system(f"cp -rf {model_dir}/{pattern} {save_dir}/ 2>/dev/null")
@@ -82,7 +112,7 @@ def main(model_dir: str, save_dir: str, device: str):
                 scale = state_dict.get(scale_name)
                 if scale is None:
                     scale = load_file(f"{model_dir}/{weight_map[scale_name]}", device=device)[scale_name]
-                weight, tile_scale = cast_e2m1fn_to_e4m3fn(tensor, scale)
+                weight, tile_scale = cast_e2m1fn_to_e4m3fn(tensor, scale, fp8_block_size=fp8_block_size)
                 new_state_dict[name] = weight
                 new_state_dict[scale_name] = tile_scale
                 weight_map[scale_name] = shard_name
