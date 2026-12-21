@@ -47,15 +47,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     maybe_start_mini_ft_controller(args)
 
     # always update weight first so that sglang has the loaded weights from training.
-    await update_weights(args, actor_model, rollout_executor, inference_controller)
-
-    if args.check_weight_update_equal:
-        await inference_controller.check_weights(
-            action="compare",
-            allow_quant_error=args.check_weight_update_allow_quant_error,
-            selector=args.check_weight_update_selector,
-            skip_list=args.check_weight_update_skip_list,
-        )
+    await update_weights(
+        args,
+        actor_model,
+        rollout_executor,
+        inference_controller,
+        check_weights_equal=args.check_weight_update_equal,
+    )
 
     if args.offload_rollout:
         await inference_controller.onload_kv()
