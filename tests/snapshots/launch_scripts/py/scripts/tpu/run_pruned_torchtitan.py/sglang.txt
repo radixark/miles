@@ -1,6 +1,6 @@
 ### 0
 source /sgl-workspace/sglang/benchmark/tpu/common_env.sh && SGLANG_TPU_SHARED_SLICE=4,8,localhost:30108 SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1 SGLANG_TPU_VIT_PRECOMPILE_SIZES='' python3 -m sglang.launch_server
-  --model-path /root/models/Qwen3.5-35B-A3B-4layer-fea8f836bfe7
+  --model-path /root/models/Qwen3.5-35B-A3B-4layer-fea8f836bfe7-single
   --device tpu
   --dtype bfloat16
   --grammar-backend none

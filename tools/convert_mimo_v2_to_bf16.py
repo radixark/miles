@@ -29,8 +29,12 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
-from tools.fp8_cast_bf16 import FP8_BLOCK, dequant_fp8_block
 from tqdm import tqdm
+
+if __spec__ is None:  # Running the file directly puts tools/ on sys.path.
+    from fp8_cast_bf16 import FP8_BLOCK, dequant_fp8_block
+else:
+    from tools.fp8_cast_bf16 import FP8_BLOCK, dequant_fp8_block
 
 FP4_TABLE = torch.tensor(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],

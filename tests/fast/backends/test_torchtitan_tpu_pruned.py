@@ -38,12 +38,17 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypa
     execute_train(args, args.model, launcher_file=__file__)
     commands = backend.commands
     repo, revision = checkpoint(name)
-    assert any(f"hf download {repo} --revision {revision}" in cmd for cmd in commands)
+    download = next(cmd for cmd in commands if cmd.startswith(f"hf download {repo} --revision {revision} "))
+    single_file = name in ("Qwen3.5-35B-A3B", "Qwen3.5-397B-A17B")
+    assert ("--exclude model.safetensors.index.json" in download) == single_file
+    assert args.model.name.endswith("-single") == single_file
     if name == "Qwen3.5-397B-A17B":
         assert repo == "pb09204048/Qwen3.5-397B-A17B-4layer-128experts-TPU"
     else:
         assert repo == f"pb09204048/{name}-4layer-TPU"
     path = f"{args.model_dir}/{args.model.name}"
+    if single_file:
+        assert f"--local-dir {path} " in download
     assert f"--model-path {path} " in commands[-1]
     train = backend.train_args
     assert f"--hf-checkpoint {path} " in train
@@ -62,6 +67,8 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypa
 @pytest.fixture
 def model_sizer():
     # CPU runners without the optional TorchTitan package still exercise downloads, conversion and launch arguments.
+    import miles.backends.torchtitan_utils  # noqa: F401  Install torch 2.14 shims before importing TorchTitan.
+
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.models import deepseek_v3, qwen3_5

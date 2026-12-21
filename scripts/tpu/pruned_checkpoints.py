@@ -1,4 +1,4 @@
-"""The CI launchers and single-device diagnostics share immutable Hugging Face snapshots."""
+"""Pinned Hugging Face snapshots for reduced TPU models."""
 
 import json
 from pathlib import Path
