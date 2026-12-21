@@ -42,7 +42,7 @@ class PrunedArgs(ScriptArgs):
         layout = "-single" if self.single_file else ""
         return TitanTpuModel(
             name=f"{self.model_name}-{suffix}-{revision[:12]}{layout}",
-            titan_model_name="qwen3_5" if qwen else "deepseek_v3",
+            titan_model_name="scripts.tpu.pruned_model",
             titan_model_flavor=self.model_name.removeprefix("Qwen3.5-") if qwen else "671B",
             sglang_args="--ep-size 4 " + (QWEN35_ENGINE_ARGS if qwen else "--attention-backend pallas_tpu_mla "),
             sglang_env=QWEN35_ENGINE_ENV if qwen else "",

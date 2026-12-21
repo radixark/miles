@@ -59,8 +59,7 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypa
     assert "--expert-model-parallel-size 4 " in train
 
     qwen = name.startswith("Qwen")
-    expected_titan_model = "qwen3_5" if qwen else "deepseek_v3"
-    assert f"--titan-model-name {expected_titan_model} " in train
+    assert "--titan-model-name scripts.tpu.pruned_model " in train
     assert any("tools.fp8_cast_bf16" in cmd for cmd in commands) == (not qwen)
 
 
@@ -70,17 +69,15 @@ def model_sizer():
     import miles.backends.torchtitan_utils  # noqa: F401  Install torch 2.14 shims before importing TorchTitan.
 
     pytest.importorskip("torchtitan")
+    from scripts.tpu.pruned_model import build_model_config
     from torchtitan.config.parallelism import ParallelismConfig
-    from torchtitan.models import deepseek_v3, qwen3_5
 
-    from miles.backends.torchtitan_utils.config import _size_model_to_hf_config
-
-    return _size_model_to_hf_config, {"qwen3_5": qwen3_5, "deepseek_v3": deepseek_v3}, ParallelismConfig
+    return build_model_config, ParallelismConfig
 
 
 @pytest.mark.parametrize("name", get_args(Policy))
 def test_pruned_prefix_layers_and_experts(name, model_sizer):
-    size_model, packages, parallelism_cls = model_sizer
+    build_model_config, parallelism_cls = model_sizer
     args = PrunedArgs(model_name=name)
     qwen = name.startswith("Qwen")
     parallelism = parallelism_cls(expert_parallel_degree=4)
@@ -91,13 +88,13 @@ def test_pruned_prefix_layers_and_experts(name, model_sizer):
         model_type="qwen3_5_moe" if qwen else "deepseek_v3",
         get_text_config=lambda: SimpleNamespace(**text_kwargs),
     )
-    model = packages[args.model.titan_model_name].build_model_config(
+    model = build_model_config(
         args.model.titan_model_flavor,
+        hf_config=hf,
         parallelism=parallelism,
         seq_len=8192,
         attn_backend="flex",
     )
-    size_model(model, hf_config=hf, parallelism=parallelism)
     assert len(model.layers) == 4
     if qwen:
         assert len({type(layer.attention) for layer in model.layers[:3]}) == 1
@@ -147,51 +144,39 @@ def test_deepseek_block_scales_can_live_in_another_shard(tmp_path):
 
 @pytest.mark.parametrize("n_layers", [0, -1, 100, True])
 def test_reject_invalid_num_hidden_layers(n_layers, model_sizer):
-    size_model, packages, parallelism_cls = model_sizer
+    build_model_config, parallelism_cls = model_sizer
     parallelism = parallelism_cls(expert_parallel_degree=4)
-    model = packages["deepseek_v3"].build_model_config(
-        "671B", parallelism=parallelism, seq_len=8192, attn_backend="flex"
-    )
     hf = SimpleNamespace(model_type="deepseek_v3", get_text_config=lambda: SimpleNamespace(num_hidden_layers=n_layers))
     with pytest.raises(ValueError, match="Invalid num_hidden_layers"):
-        size_model(model, hf_config=hf, parallelism=parallelism)
+        build_model_config("671B", hf_config=hf, parallelism=parallelism, seq_len=8192, attn_backend="flex")
 
 
 @pytest.mark.parametrize("n_experts", [0, 8, 513, True])
 def test_reject_invalid_expert_count(n_experts, model_sizer):
-    size_model, packages, parallelism_cls = model_sizer
+    build_model_config, parallelism_cls = model_sizer
     parallelism = parallelism_cls(expert_parallel_degree=4)
-    model = packages["qwen3_5"].build_model_config(
-        "397B-A17B", parallelism=parallelism, seq_len=8192, attn_backend="flex"
-    )
     hf = SimpleNamespace(
         model_type="qwen3_5_moe",
         get_text_config=lambda: SimpleNamespace(num_hidden_layers=4, num_experts=n_experts),
     )
     with pytest.raises(ValueError, match="Invalid expert count"):
-        size_model(model, hf_config=hf, parallelism=parallelism)
+        build_model_config("397B-A17B", hf_config=hf, parallelism=parallelism, seq_len=8192, attn_backend="flex")
 
 
 def test_reject_qwen35_prefix_with_cp(model_sizer):
-    size_model, packages, parallelism_cls = model_sizer
+    build_model_config, parallelism_cls = model_sizer
     parallelism = parallelism_cls(context_parallel_degree=2, expert_parallel_degree=4)
-    model = packages["qwen3_5"].build_model_config(
-        "35B-A3B", parallelism=parallelism, seq_len=8192, attn_backend="flex"
-    )
     hf = SimpleNamespace(model_type="qwen3_5_moe", get_text_config=lambda: SimpleNamespace(num_hidden_layers=4))
     with pytest.raises(ValueError, match="context parallel degree 1"):
-        size_model(model, hf_config=hf, parallelism=parallelism)
+        build_model_config("35B-A3B", hf_config=hf, parallelism=parallelism, seq_len=8192, attn_backend="flex")
 
 
 def test_reject_deepseek_group_incompatible_experts(model_sizer):
-    size_model, packages, parallelism_cls = model_sizer
+    build_model_config, parallelism_cls = model_sizer
     parallelism = parallelism_cls(expert_parallel_degree=4)
-    model = packages["deepseek_v3"].build_model_config(
-        "671B", parallelism=parallelism, seq_len=8192, attn_backend="flex"
-    )
     hf = SimpleNamespace(
         model_type="deepseek_v3",
         get_text_config=lambda: SimpleNamespace(num_hidden_layers=4, n_routed_experts=12),
     )
     with pytest.raises(ValueError, match="num_expert_groups"):
-        size_model(model, hf_config=hf, parallelism=parallelism)
+        build_model_config("671B", hf_config=hf, parallelism=parallelism, seq_len=8192, attn_backend="flex")

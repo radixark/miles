@@ -58,6 +58,8 @@ _ATTN_BACKEND = "flex"
 
 
 def _model_package(name: str) -> ModuleType:
+    if "." in name:
+        return importlib.import_module(name)
     for root in _MODEL_PACKAGE_ROOTS:
         module_name = f"{root}.{name}"
         try:
@@ -86,12 +88,6 @@ def build_model_config(
             raise ValueError(f"{module.__name__} sizes its model from the HF config; pass hf_assets_path")
         kwargs["hf_config"] = load_hf_config(hf_assets_path)
     model = builder(args.backend.titan_model_flavor, **kwargs)
-    if hf_assets_path is not None and args.backend.titan_model_name in ("qwen3_5", "deepseek_v3"):
-        _size_model_to_hf_config(
-            model,
-            hf_config=kwargs.get("hf_config") or load_hf_config(hf_assets_path),
-            parallelism=parallelism,
-        )
     _disable_load_balancing(model)
     if not platforms.current_platform.grouped_mm:
         _use_neuron_routed_experts(model, seq_len=args.backend.seq_length)
@@ -511,52 +507,6 @@ def _disable_load_balancing(model: BaseModel.Config) -> None:
     for _, moe, _, _ in model.traverse(MoE.Config):
         moe.router.aux_loss = None
         moe.freeze_expert_bias = True
-
-
-def _size_model_to_hf_config(model: BaseModel.Config, *, hf_config, parallelism: ParallelismConfig) -> None:
-    """Trim decoder layers or routed experts to match a reduced prefix HF checkpoint."""
-    text = hf_config.get_text_config()
-    n_layers = getattr(text, "num_hidden_layers", None)  # config-access-exempt: HF configs vary by model family
-    if n_layers is not None and n_layers != len(model.layers):
-        if type(n_layers) is not int or not 1 <= n_layers <= len(model.layers):
-            raise ValueError(f"Invalid num_hidden_layers {n_layers!r} for model with {len(model.layers)} layers")
-        if (
-            getattr(hf_config, "model_type", None) == "qwen3_5_moe" and parallelism.context_parallel_degree != 1
-        ):  # config-access-exempt: HF configs vary by model family
-            raise ValueError("Qwen3.5 GDN requires context parallel degree 1")
-        model.layers = model.layers[:n_layers]
-
-    n_experts = getattr(text, "num_experts", None)  # config-access-exempt: Qwen3.5 uses num_experts
-    if n_experts is None:
-        n_experts = getattr(text, "n_routed_experts", None)  # config-access-exempt: DeepSeek uses n_routed_experts
-    if n_experts is None:
-        return
-    for _, moe, _, _ in model.traverse(MoE.Config):
-        if n_experts == moe.num_experts:
-            continue
-        if type(n_experts) is not int or not moe.router.top_k < n_experts <= moe.num_experts:
-            raise ValueError(
-                f"Invalid expert count {n_experts!r} for MoE with top_k={moe.router.top_k} and "
-                f"flavor num_experts={moe.num_experts}"
-            )
-        if n_experts % parallelism.expert_parallel_degree != 0:
-            raise ValueError(
-                f"Expert count {n_experts} must be divisible by expert_parallel_degree "
-                f"{parallelism.expert_parallel_degree}"
-            )
-        num_expert_groups = getattr(
-            moe.router, "num_expert_groups", None
-        )  # config-access-exempt: only DeepSeek routers configure expert groups
-        if num_expert_groups is not None and (
-            n_experts % num_expert_groups != 0 or n_experts // num_expert_groups < 2
-        ):
-            raise ValueError(f"Expert count {n_experts} is incompatible with num_expert_groups={num_expert_groups}")
-        moe.num_experts = n_experts
-        moe.router.num_experts = n_experts
-        moe.router.gate.out_features = n_experts
-        moe.routed_experts.w13.group_size = n_experts
-        moe.routed_experts.w2.group_size = n_experts
-        moe.routed_experts.token_dispatcher.num_experts = n_experts
 
 
 def _parallelism_config(args: TrainerConfig) -> ParallelismConfig:
