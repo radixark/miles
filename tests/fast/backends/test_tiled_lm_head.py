@@ -80,3 +80,29 @@ def test_padded_targets_and_module_hooks(training):
         assert hidden.grad[0].any(dim=-1).nonzero().flatten().tolist() == rows
     else:
         assert loss.item() == 0 and not adapter.collect()[0].requires_grad
+
+
+@pytest.mark.parametrize("cap", [None, 30.0])
+def test_tiled_head_preserves_tied_weight_and_softcap(monkeypatch, cap):
+    torch.manual_seed(18)
+    monkeypatch.setattr(tiled_lm_head, "_VOCAB_TILE", 11)
+    embedding = nn.Embedding(31, 8)
+    projection = nn.Linear(8, 31, bias=False)
+    projection.weight = embedding.weight
+    model = SimpleNamespace(lm_head=projection, lm_head_softcap=cap)
+    tokens = torch.arange(16)
+    targets = tokens + 1
+    hidden = embedding(tokens) * 15
+    logits = projection(hidden)
+    if cap:
+        logits = torch.tanh(logits / cap) * cap
+    expected, entropy = RowLogProb.apply(logits, targets, 0.7, True)
+    (reference_grad,) = torch.autograd.grad(expected.sum(), embedding.weight)
+
+    head = tiled_lm_head.install_tiled_lm_head(model)
+    scores, observed = head(embedding(tokens) * 15, targets, 0.7, 6, True)
+    scores.sum().backward()
+    assert head.weight is embedding.weight
+    torch.testing.assert_close(scores, expected, atol=2e-5, rtol=1e-5)
+    torch.testing.assert_close(observed, entropy, atol=2e-5, rtol=1e-5)
+    torch.testing.assert_close(embedding.weight.grad, reference_grad, atol=5e-5, rtol=1e-5)
