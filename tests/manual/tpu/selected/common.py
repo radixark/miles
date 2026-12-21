@@ -38,7 +38,7 @@ name = sys.argv[1]
 path = snapshot(name, local_files_only=True)
 conf = json.loads((path / "config.json").read_text())
 cfg = conf.get("text_config", conf)
-source_ids = conf["miles_source_layer_ids"]
+source_ids = conf.get("miles_source_layer_ids", list(range(cfg["num_hidden_layers"])))
 layer_ids = range(cfg["num_hidden_layers"])
 layout = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
 

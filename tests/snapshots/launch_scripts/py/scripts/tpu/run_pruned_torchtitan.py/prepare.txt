@@ -2,9 +2,9 @@
 mkdir -p /root/models /root/datasets
 
 ### 1
-hf download pb09204048/Qwen3.5-35B-A3B-2layer-TPU
-  --revision bf9b149cb3637defc047b292e8974c17e9cb05fe
-  --local-dir /root/models/Qwen3.5-35B-A3B-2layer-bf9b149cb363
+hf download pb09204048/Qwen3.5-35B-A3B-4layer-TPU
+  --revision fea8f836bfe79330b701b5afc643942138d77051
+  --local-dir /root/models/Qwen3.5-35B-A3B-4layer-fea8f836bfe7
 
 ### 2
 hf download

@@ -31,11 +31,12 @@ class PrunedArgs(ScriptArgs):
 
     @property
     def model(self) -> TitanTpuModel:
-        _, revision = checkpoint(self.model_name)
+        repo, revision = checkpoint(self.model_name)
         qwen = self.model_name.startswith("Qwen3.5-")
+        suffix = repo.rsplit("/", 1)[-1].removeprefix(f"{self.model_name}-").removesuffix("-TPU")
         return TitanTpuModel(
-            name=f"{self.model_name}-2layer-{revision[:12]}",
-            titan_model_name="pruned",
+            name=f"{self.model_name}-{suffix}-{revision[:12]}",
+            titan_model_name="qwen3_5" if qwen else "deepseek_v3",
             titan_model_flavor=self.model_name.removeprefix("Qwen3.5-") if qwen else "671B",
             sglang_args="--ep-size 4 " + (QWEN35_ENGINE_ARGS if qwen else "--attention-backend pallas_tpu_mla "),
             sglang_env=QWEN35_ENGINE_ENV if qwen else "",
@@ -43,9 +44,8 @@ class PrunedArgs(ScriptArgs):
             compile_tracer="direct" if qwen else "dynamo",
             # stable hash bit gives GRPO signal on pruned outputs
             rollout_args="--rm-type deterministic_random ",
-            # EP=4: avoid 96.45 GiB FP32 reduce OOM on V3/R1
-            train_args="--optimizer-cpu-offload --sglang-ep-size 4 "
-            + ("" if self.model_name == "Qwen3.5-35B-A3B" else "--expert-model-parallel-size 4 "),
+            # EP=4 keeps every 4-layer model comfortably inside v7x 2x2x1 HBM
+            train_args="--optimizer-cpu-offload --sglang-ep-size 4 --expert-model-parallel-size 4 ",
         )
 
 
