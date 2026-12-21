@@ -472,7 +472,10 @@ class GpuBatchEncoder:
         return slab
 
     def clear_host_slab(self) -> None:
-        """Release the reusable pinned D2H wire slab back to the OS."""
+        """Drain encoder stream DMA and release the reusable pinned D2H wire slab back to the OS."""
+        self.stream.synchronize()
+        self._last_slab = None
+        self._pending_keepalive.clear()
         self._host_slab.clear()
 
     def encode_device(self, tensors):

@@ -1170,6 +1170,44 @@ def test_keep_hf_base_policy_contiguous_slabs_and_in_place_unpin(
     protocol.close()
 
 
+def test_close_drains_pools_and_streams_before_closing_slabs():
+    protocol = gpu_delta.UpdateWeightFromGpuDelta(Namespace(custom_update_weight_post_write_path=None))
+    events = []
+    enc_pool, raw_pool = Mock(), Mock()
+    enc_pool.shutdown.side_effect = lambda wait=True: events.append(("enc_pool", wait))
+    raw_pool.shutdown.side_effect = lambda wait=True: events.append(("raw_pool", wait))
+    staging_stream = Mock()
+    staging_stream.synchronize.side_effect = lambda: events.append(("staging_sync",))
+    encoder = Mock()
+    encoder.clear_host_slab.side_effect = lambda: events.append(("encoder_clear",))
+    snap_slab, next_slab = Mock(), Mock()
+    snap_slab.close.side_effect = lambda: events.append(("snap_close",))
+    next_slab.close.side_effect = lambda: events.append(("next_close",))
+
+    protocol._encoder_pool = enc_pool
+    protocol._raw_pool = raw_pool
+    protocol._staging_stream = staging_stream
+    protocol._gpu_encoders["gap-zstd"] = encoder
+    protocol._snapshot_slab = snap_slab
+    protocol._next_snapshot_slab = next_slab
+    protocol._snapshot = {"a": torch.zeros(4, dtype=torch.uint8)}
+    protocol._next_snapshot = {"a": torch.zeros(4, dtype=torch.uint8)}
+
+    protocol.close()
+
+    assert events == [
+        ("enc_pool", True),
+        ("raw_pool", True),
+        ("staging_sync",),
+        ("encoder_clear",),
+        ("snap_close",),
+        ("next_close",),
+    ]
+    assert protocol._encoder_pool is None and protocol._raw_pool is None
+    assert protocol._snapshot_slab is None and protocol._next_snapshot_slab is None
+    assert protocol._snapshot == {} and protocol._next_snapshot == {}
+
+
 def test_participant_reply_order_does_not_change_engine_incarnation(tmp_path):
     protocol, _ = _setup(tmp_path)
     cohort_type = gpu_delta.gpu_delta_session.EngineIdentities

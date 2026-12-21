@@ -210,11 +210,20 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             self._post_write_hook = load_function(args.custom_update_weight_post_write_path)
 
     def close(self):
-        """Release worker pools and owned host slabs immediately."""
+        """Drain worker pools and CUDA streams, then release owned host slabs immediately."""
         for pool in (self._encoder_pool, self._raw_pool):
             if pool is not None:
-                pool.shutdown(wait=False)
+                pool.shutdown(wait=True)
         self._encoder_pool = self._raw_pool = None
+        if self._staging_stream is not None:
+            self._staging_stream.synchronize()
+        for encoder in self._gpu_encoders.values():
+            encoder.clear_host_slab()
+        if self._writer is not None:
+            self._writer.close()
+            self._writer = None
+        self._encoding_jobs = []
+        self._direct_gpu.clear()
         self._snapshot = {}
         self._next_snapshot = {}
         self._hf_snapshot = None
@@ -223,8 +232,6 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             if slab is not None:
                 slab.close()
         self._snapshot_slab = self._next_snapshot_slab = self._hf_snapshot_slab = None
-        for encoder in self._gpu_encoders.values():
-            encoder.clear_host_slab()
 
     def __del__(self):
         for pool in (self._encoder_pool, self._raw_pool):
