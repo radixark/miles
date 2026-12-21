@@ -317,8 +317,6 @@ class SglangConfig(FrozenStrictBaseModel):
     @classmethod
     def parse_args(cls, args: Namespace) -> tuple["SglangConfig", SglangScalingConfig]:
         base_args = _extract_base_args(args)
-        if args.sglang_max_loras_per_batch is None and not is_multi_lora_enabled(args) and lora_rollout_enabled(args):
-            base_args.pop("max_loras_per_batch", None)
         if args.fp16:
             base_args["dtype"] = "float16"
         config, scaling = cls.resolve(raw=_compute_raw_sglang_config(args), args=args, base_args=base_args)
@@ -455,7 +453,7 @@ class SglangConfig(FrozenStrictBaseModel):
             )
         # SGLang keeps the last slot available for an unpinned request.
         minimum = 2 if pinned and (disk or registers) else 1
-        slots = local.get("max_loras_per_batch", minimum)
+        slots = overrides.get("max_loras_per_batch", minimum)
         if slots < minimum:
             raise ValueError(f"LoRA requires max_loras_per_batch >= {minimum} for pinned adapters, got {slots}")
         result["max_loras_per_batch"] = slots
@@ -496,8 +494,6 @@ class SglangConfig(FrozenStrictBaseModel):
         SglangClientConfig.add_arguments(parser=parser)
 
         _add_prefixed_primary_server_args(parser)
-        # Preserve an omitted capacity until the single-adapter policy can size its own pool.
-        parser.set_defaults(sglang_max_loras_per_batch=None)
         _add_prefixed_server_args(
             parser,
             flag_prefix="eval-sglang",
@@ -575,9 +571,6 @@ def _extract_base_args(args: Namespace) -> dict[str, Any]:
     parser = argparse.ArgumentParser(add_help=False)
     _add_prefixed_primary_server_args(parser)
     values = vars(args)
-    if values.get("sglang_max_loras_per_batch", argparse.SUPPRESS) is None:
-        # Keep the upstream default when building the serialized server arguments.
-        values = values | {"sglang_max_loras_per_batch": parser.get_default("sglang_max_loras_per_batch")}
     return {
         action.dest.removeprefix("sglang_"): values[action.dest]
         for action in parser._actions

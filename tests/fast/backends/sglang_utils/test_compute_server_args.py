@@ -379,14 +379,22 @@ def test_heterogeneous_pd_lora_reserves_pinned_slot_on_decode_when_prefill_uses_
     assert disk["lora_paths"] == ["miles_lora=/fake/adapter"]
 
 
-def test_lora_capacity_honors_the_cli():
+def test_a_group_override_below_the_lora_capacity_is_refused_at_startup(tmp_path):
+    config_path = tmp_path / "sglang.yaml"
+    config_path.write_text(
+        "sglang:\n"
+        "  - name: default\n"
+        "    server_groups:\n"
+        "      - worker_type: regular\n"
+        "        num_gpus: 8\n"
+        "        overrides:\n"
+        "          max_loras_per_batch: 1\n"
+    )
     with pytest.raises(ValueError, match="max_loras_per_batch >= 2"):
         make_args(
             lora_rank=8,
             sglang_attn_dp_size=8,
             rollout_num_gpus=8,
             rollout_num_gpus_per_engine=8,
-            sglang_max_loras_per_batch=1,
+            sglang_config=str(config_path),
         )
-    args = make_args(lora_rank=8, sglang_max_loras_per_batch=4)
-    assert compute(args)["max_loras_per_batch"] == 4
