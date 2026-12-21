@@ -350,15 +350,6 @@ class SglangConfig(FrozenStrictBaseModel):
         ]
         return _list_of_dicts_get(prompt_groups or [self.base_args], "enable_prefill_weight_versions")
 
-    def _all_group_args(self) -> list[dict[str, Any]]:
-        groups = [
-            self.base_args | group.overrides
-            for model in self.models
-            for group in model.server_groups
-            if group.worker_type != WorkerType.PLACEHOLDER
-        ]
-        return groups or [self.base_args]
-
     def _actor_group_args(self) -> list[dict[str, Any]]:
         groups = [
             self.base_args | group.overrides
@@ -369,13 +360,6 @@ class SglangConfig(FrozenStrictBaseModel):
         ]
         return groups or [self.base_args]
 
-    def values(self, name: str) -> list[Any]:
-        """Effective values of ``name`` across all non-placeholder server groups (or base_args if none)."""
-        dicts = self._all_group_args()
-        if any(name not in g for g in dicts):
-            raise AttributeError(f"No common field {name!r}")
-        return [g[name] for g in dicts]
-
     def actor_values(self, name: str) -> list[Any]:
         """Effective values of ``name`` across all updatable actor server groups (or base_args if none)."""
         dicts = self._actor_group_args()
@@ -384,7 +368,13 @@ class SglangConfig(FrozenStrictBaseModel):
         return [g[name] for g in dicts]
 
     def common_value(self, name: str) -> Any:
-        return _list_of_dicts_get(self._all_group_args(), name)
+        values = [
+            self.base_args | group.overrides
+            for model in self.models
+            for group in model.server_groups
+            if group.worker_type != WorkerType.PLACEHOLDER
+        ]
+        return _list_of_dicts_get(values or [self.base_args], name)
 
     def actor_value(self, name: str) -> Any:
         """The actor engines' value of ``name``; raises when their groups disagree.
