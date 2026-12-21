@@ -115,7 +115,8 @@ class GenerateState(metaclass=SingletonMeta):
             sampling_seed_base = args.rollout_seed
             self.group_sampling_seeds = [sampling_seed_base + i for i in range(args.n_samples_per_prompt)]
 
-        # dp rank balancing (use max across actor groups for heterogeneous PD attn_dp_size)
+        # Legacy bookkeeping, sized for the actor group with the most DP ranks: the lane picked in
+        # dp_rank_context is never sent with a request; the router or the engine chooses the rank.
         num_dp_ranks = max(
             sglang_num_dp_ranks(dp_size=dp_size or 1, attn_dp_size=attn_dp_size or 1)
             for dp_size, attn_dp_size in zip(
