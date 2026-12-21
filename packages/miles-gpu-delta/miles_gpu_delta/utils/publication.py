@@ -1,6 +1,6 @@
 """Immutable, independently framed canonical publications for direct GPU apply.
 
-All mutable tensors carry XOR masks. Matrix masks use GPU Snappy/LZ4/Bitcomp
+All mutable tensors carry XOR masks. Matrix masks use GPU Snappy/LZ4/Bitcomp/gap
 frames with optional GPU Zstd wrapping; scalar and vector masks are uncompressed.
 These publications are not checkpoint patches for the disk-delta loader.
 """
@@ -345,8 +345,9 @@ def sha256(data) -> str:
 
 
 def configured_codec(initial_sync: bool = False) -> str:
+    """Learned updates and HF-relative publications both default to gap-zstd."""
     variable = "GPU_DELTA_INITIAL_SYNC_CODEC" if initial_sync else "GPU_DELTA_CODEC"
-    codec = os.environ.get(variable, "bitcomp-zstd")
+    codec = os.environ.get(variable, "gap-zstd")
     if codec not in CODECS:
         raise ValueError(f"Expected {variable} to be one of {tuple(CODECS)}")
     return codec

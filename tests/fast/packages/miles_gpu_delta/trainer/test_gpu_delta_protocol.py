@@ -314,7 +314,7 @@ def test_initial_delta_publishes_loaded_trainer_then_switches_to_cached_update_c
         monkeypatch.delenv("GPU_DELTA_CODEC", raising=False)
         monkeypatch.delenv("GPU_DELTA_INITIAL_SYNC_CODEC", raising=False)
         monkeypatch.delenv("GPU_DELTA_FRAME_BYTES", raising=False)
-        initial_codec = codec = "bitcomp-zstd"
+        initial_codec = codec = "gap-zstd"
         frame_bytes = gpu_delta_publication.FRAME_BYTES
     else:
         frame_bytes = 1 << 16
@@ -1072,7 +1072,7 @@ def test_replacement_engine_gets_an_anchor_relative_recovery(tmp_path, single_ra
         assert calls[-1] == (("engine-00000", "engine-00001"), 2, 3)
     assert calls[:2] == [(("engine-00000",), 1, 2), (("engine-00001",), 0, 2)]
     assert model_versions[1:3] == [str(model_version), str(model_version)]
-    assert loads == [(0, 2, "bitcomp-zstd")]
+    assert loads == [(0, 2, "gap-zstd")]
     assert protocol._hf_snapshot["w"].tolist() == [1, 2, 3, 4]
 
 

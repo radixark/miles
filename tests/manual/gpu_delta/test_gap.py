@@ -7,16 +7,27 @@ python -m pytest tests/manual/gpu_delta/test_gap.py -q
 Requires CUDA; no model is loaded.
 """
 
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+from miles_gpu_delta.receiver.receiver import PreparedDelta, _PreparedBatch
 from miles_gpu_delta.utils.apply import apply_geometry, prepare_status_check
 from miles_gpu_delta.utils.codec import GapDecoder
 from miles_gpu_delta.utils.encoder import GpuBatchEncoder
-from miles_gpu_delta.utils.gap import MAX_FRAME_BYTES, GapCompressor, pack_direct_descriptors
+from miles_gpu_delta.utils.gap import (
+    DESC_MODE_2D_STRIDED_TO_CONTIG,
+    DESC_MODE_AFFINE,
+    DESC_MODE_CONTIG_TO_2D_INNER,
+    DESC_MODE_CONTIGUOUS,
+    DESC_MODE_CONTIGUOUS_SRC,
+    GapCompressor,
+    gap_bytes_for_frame,
+    pack_direct_descriptors,
+)
 
 MIB = 1 << 20
 TILE, BLOCK = 1 << 16, 1 << 12
@@ -58,15 +69,17 @@ FRAMES = {
 }
 
 
-def _reference(frame):
+def _reference(frame, gap_bytes=3):
     positions = np.flatnonzero(frame)
     gaps = np.diff(positions, prepend=0)
-    planes = [((gaps >> (8 * plane)) & 0xFF).astype(np.uint8) for plane in range(3)]
+    planes = [((gaps >> (8 * plane)) & 0xFF).astype(np.uint8) for plane in range(gap_bytes)]
     return np.concatenate([*planes, frame[positions]]).tobytes()
 
 
-def _compress(frames):
+def _compress(frames, frame_bytes=None):
     device = torch.device("cuda", torch.cuda.current_device())
+    if frame_bytes is None:
+        frame_bytes = max(MIB, max((len(f) for f in frames), default=MIB))
     starts = np.cumsum([0] + [-(-len(frame) // 16) * 16 for frame in frames])
     host = np.full(int(starts[-1]), POISON, dtype=np.uint8)
     for start, frame in zip(starts, frames, strict=False):
@@ -75,7 +88,7 @@ def _compress(frames):
     stream = torch.cuda.Stream(device=device)
     stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
-        batch = GapCompressor(device).compress(
+        batch = GapCompressor(device, frame_bytes=frame_bytes).compress(
             [buffer[start : start + len(frame)] for start, frame in zip(starts, frames, strict=False)], stream
         )
     stream.synchronize()
@@ -151,11 +164,86 @@ def test_fused_encoder_matches_reference_and_skips_unchanged_tensors():
                 assert outer is not None and outer["encoded_bytes"] == len(wire_view)
 
 
+@pytest.mark.parametrize("frame_bytes", [256, 65536, MIB])
+def test_dynamic_gap_width_roundtrips_for_1_2_and_3_byte_planes(frame_bytes):
+    device = torch.device("cuda", torch.cuda.current_device())
+    gap_bytes = gap_bytes_for_frame(frame_bytes)
+    change_bytes = gap_bytes + 1
+    frames = [
+        _changed(frame_bytes, [0, frame_bytes - 1], 31),
+        _scattered(frame_bytes, 0.05, 32),
+        _changed(frame_bytes, np.arange(frame_bytes), 33),  # 100%-dense frame
+        np.zeros(frame_bytes, dtype=np.uint8),
+    ]
+    batch = _compress(frames, frame_bytes=frame_bytes)
+    assert batch.statuses.tolist() == [0] * len(frames)
+    for frame, out, size in zip(frames, batch.outputs, batch.sizes.tolist(), strict=True):
+        ref = _reference(frame, gap_bytes=gap_bytes)
+        assert size == len(ref) == change_bytes * np.count_nonzero(frame)
+        assert out.cpu().numpy().tobytes() == ref
+
+    # Roundtrip through GapDecoder dense fallback and direct scatter.
+    nonempty = [f for f in frames if np.any(f)]
+    host, rows = _arena(frames, batch)
+    offsets = np.cumsum([0] + [-(-len(f) // 16) * 16 for f in nonempty[:-1]])
+    table = np.asarray(
+        [[r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows], offsets.tolist()],
+        dtype=np.int64,
+    )
+    decoder = GapDecoder(device, frame_bytes=frame_bytes)
+    stream = torch.cuda.Stream(device=device)
+    plan = decoder.prepare_batches(table, [len(rows)], host, stream)
+    out_slot = torch.full((plan.output_bounds[0],), POISON, dtype=torch.uint8, device=device)
+    (prepared,) = plan.bind_outputs([out_slot])
+    error = torch.zeros(1, dtype=torch.int32, device=device)
+    check = prepare_status_check(prepared, error)
+    with torch.cuda.stream(stream):
+        prepared.copy_input(stream)
+        prepared.enqueue()
+        check()
+    stream.synchronize()
+    assert error.item() == 0
+    out_cpu = out_slot.cpu().numpy()
+    for frame, off in zip(nonempty, offsets.tolist(), strict=True):
+        assert np.array_equal(out_cpu[off : off + len(frame)], frame)
+
+    # Also verify direct scatter with this gap width.
+    targets = [torch.full((len(f),), 0x5A, dtype=torch.uint8, device=device) for f in nonempty]
+    direct_table = np.asarray(
+        [[r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows], [0] * len(rows)],
+        dtype=np.int64,
+    )
+    dplan = decoder.prepare_batches(direct_table, [len(rows)], host, stream, direct_counts=[len(rows)])
+    assert dplan.output_bounds == [0]
+    (dprep,) = dplan.bind_outputs([torch.empty(0, dtype=torch.uint8, device=device)])
+    desc = torch.tensor(
+        [DESC_MODE_CONTIGUOUS, frame_bytes, frame_bytes, 1, 1, frame_bytes, 1, frame_bytes, 1],
+        dtype=torch.int64,
+        device=device,
+    )
+    jobs = torch.tensor(
+        [list(range(len(rows))), [0] * len(rows), [0] * len(rows), [t.data_ptr() for t in targets]],
+        dtype=torch.int64,
+        device=device,
+    )
+    error.zero_()
+    dcheck = prepare_status_check(dprep, error)
+    with torch.cuda.stream(stream):
+        dprep.copy_input(stream)
+        dprep.enqueue()
+        dcheck()
+        dprep.direct_apply(jobs, desc, error)
+    stream.synchronize()
+    assert error.item() == 0
+    for frame, target in zip(nonempty, targets, strict=True):
+        np.testing.assert_array_equal(target.cpu().numpy(), frame ^ np.uint8(0x5A))
+
+
 def test_the_compressor_refuses_frames_it_cannot_encode():
     device = torch.device("cuda", torch.cuda.current_device())
     compressor, stream = GapCompressor(device), torch.cuda.Stream(device=device)
-    buffer = torch.zeros(MAX_FRAME_BYTES + 32, dtype=torch.uint8, device=device)
-    for frames in ([buffer[1:17]], [buffer[: MAX_FRAME_BYTES + 1]], [buffer[:0]], [buffer.cpu()[:16]]):
+    buffer = torch.zeros(MIB + 32, dtype=torch.uint8, device=device)
+    for frames in ([buffer[1:17]], [buffer[: MIB + 1]], [buffer[:0]], [buffer.cpu()[:16]]):
         with pytest.raises(ValueError, match="16-byte aligned contiguous CUDA uint8"):
             compressor.compress(frames, stream)
     assert compressor.compress([], stream).outputs == []
@@ -212,7 +300,7 @@ def test_dense_fallback_decode_matches_exact_frames_and_rejects_corruption():
     for bad_len, dec_len in ((3, MIB), (4 * 64 + 4, 64)):
         bad_host = torch.zeros(max(16, bad_len), dtype=torch.uint8, pin_memory=True)
         bad_table = np.asarray([[0], [bad_len], [dec_len], [0]], dtype=np.int64)
-        with pytest.raises(ValueError, match="Gap encoded frame size"):
+        with pytest.raises(ValueError, match="4 bytes per change|at most one change per decoded byte"):
             decoder.prepare_batches(bad_table, [1], bad_host, stream)
 
     # Corrupt cases that pass length checks trip the GPU status gate: OOB position, repeated position, zero value.
@@ -342,6 +430,9 @@ def test_direct_scatter_tp_column_sharded_strided_source():
             slices=((0, 1024), (384, 1152)),
             destinations=(live.view(torch.uint8),),
         )
+        pieces = apply_geometry((view,), 1024 * 1536 * 2, {})
+        _, descs, bp = pack_direct_descriptors([pieces])
+        assert int(descs[bp[0][0][2]]) == DESC_MODE_2D_STRIDED_TO_CONTIG
         return [live], [exp], view
 
     _run_direct_scatter_case(device, shape, torch.bfloat16, make_col_shard, density=0.005, seed=2)
@@ -368,6 +459,9 @@ def test_direct_scatter_transposed_and_nvfp4_blocked_2d_scales():
             slices=((0, 2), (0, 4), (0, 32), (0, 16), (0, 4)),
             destinations=(dst_view,),
         )
+        pieces = apply_geometry((view,), 256 * 64, {})
+        _, descs, bp = pack_direct_descriptors([pieces])
+        assert int(descs[bp[0][0][2]]) == DESC_MODE_CONTIGUOUS_SRC
         return [live_phys], [exp_phys], view
 
     _run_direct_scatter_case(device, shape, torch.uint8, make_blocked_2d, density=0.05, seed=3)
@@ -426,3 +520,397 @@ def test_direct_scatter_multi_destination_and_corrupt_gate_leaves_weights_untouc
     stream.synchronize()
     assert error.item() == 1
     assert torch.equal(target, before), "corrupt frame in batch must leave live target untouched"
+
+
+def test_direct_scatter_specialized_2d_inner_and_nested_nd_strided_modes():
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    # 1. DESC_MODE_CONTIG_TO_2D_INNER (e.g. FlashInfer MoE swap-AB interleaved destination).
+    def make_swap_ab(base_b, tgt_b, dev):
+        live_full = torch.zeros((8, 16, 256), dtype=torch.uint8, device=dev)
+        live_full[1::2] = torch.from_numpy(base_b.copy()).reshape(128, 256)[32:96].reshape(4, 16, 256).to(dev)
+        exp_full = live_full.clone()
+        exp_full[1::2] = torch.from_numpy(tgt_b.copy()).reshape(128, 256)[32:96].reshape(4, 16, 256).to(dev)
+        view = SimpleNamespace(
+            shape=(128, 256),
+            torch_dtype=torch.uint8,
+            slices=((32, 96), (0, 256)),
+            destinations=(live_full[1::2],),
+        )
+        pieces = apply_geometry((view,), 128 * 256, {})
+        _, descs, bp = pack_direct_descriptors([pieces])
+        assert int(descs[bp[0][0][2]]) == DESC_MODE_CONTIG_TO_2D_INNER
+        return [live_full], [exp_full], view
+
+    _run_direct_scatter_case(device, (128, 256), torch.uint8, make_swap_ab, density=0.05, seed=11)
+
+    # 2. DESC_MODE_AFFINE with 2D col-strided source -> 4D swizzled NVFP4 scale destination.
+    def make_2d_strided_to_nd(base_b, tgt_b, dev):
+        base_2d = base_b.reshape(128, 32)[:, 16:24]
+        tgt_2d = tgt_b.reshape(128, 32)[:, 16:24]
+        live = torch.zeros((4, 32, 2, 4), dtype=torch.uint8, device=dev)
+        exp = torch.zeros_like(live)
+        for r in range(128):
+            for c in range(8):
+                live[r // 32, r % 32, c // 4, c % 4] = int(base_2d[r, c])
+                exp[r // 32, r % 32, c // 4, c % 4] = int(tgt_2d[r, c])
+        # Permuted destination view in canonical (128, 8) logical order:
+        dst_view = live.permute(0, 1, 2, 3).reshape(128, 8)
+        # Swap axes so physical destination is genuinely non-contiguous ND affine:
+        live_perm = live.permute(2, 1, 0, 3).contiguous()
+        exp_perm = exp.permute(2, 1, 0, 3).contiguous()
+        dst_view = live_perm.permute(2, 1, 0, 3)  # shape (4, 32, 2, 4) -> matches (128, 8)
+        view = SimpleNamespace(
+            shape=(128, 32),
+            torch_dtype=torch.uint8,
+            slices=((0, 128), (16, 24)),
+            destinations=(dst_view,),
+        )
+        pieces = apply_geometry((view,), 128 * 32, {})
+        _, descs, bp = pack_direct_descriptors([pieces])
+        assert int(descs[bp[0][0][2]]) == DESC_MODE_AFFINE
+        return [live_perm], [exp_perm], view
+
+    _run_direct_scatter_case(device, (128, 32), torch.uint8, make_2d_strided_to_nd, density=0.1, seed=12)
+
+    # 3. DESC_MODE_AFFINE with 3D strictly nested strided source -> 1D contiguous destination.
+    def make_3d_nested(base_b, tgt_b, dev):
+        live = torch.from_numpy(base_b.copy()).reshape(4, 16, 32)[:, 4:12, 8:24].contiguous().to(dev)
+        exp = torch.from_numpy(tgt_b.copy()).reshape(4, 16, 32)[:, 4:12, 8:24].contiguous().to(dev)
+        view = SimpleNamespace(
+            shape=(4, 16, 32),
+            torch_dtype=torch.uint8,
+            slices=((0, 4), (4, 12), (8, 24)),
+            destinations=(live,),
+        )
+        pieces = apply_geometry((view,), 4 * 16 * 32, {})
+        _, descs, bp = pack_direct_descriptors([pieces])
+        assert int(descs[bp[0][0][2]]) == DESC_MODE_AFFINE
+        return [live], [exp], view
+
+    _run_direct_scatter_case(device, (4, 16, 32), torch.uint8, make_3d_nested, density=0.1, seed=13)
+
+
+def test_gap_kernels_prewarm_and_zero_recompilation_under_irregular_rl_updates():
+    """Verify all gap sender/receiver Triton kernels prewarm cleanly and never recompile on irregular RL steps."""
+    import zstandard
+
+    from miles_gpu_delta.utils import apply, encoder, gap, transfer
+
+    dev = torch.cuda.current_device()
+    device = torch.device("cuda", dev)
+    frame_bytes = MIB
+    gap_bytes = gap_bytes_for_frame(frame_bytes)
+    assert gap_bytes == 3
+
+    batch_encoder = encoder.GpuBatchEncoder(device, codec="gap-zstd", frame_bytes=frame_bytes)
+    decoder = GapDecoder(device, frame_bytes=frame_bytes)
+    apply._compiled_status(dev)
+
+    # Guard TTIR signatures: runtime counts stay unspecialized i32 and raw address pointers lower as unaligned i64.
+    count_sig = [line for line in gap.compiled_count_changes(dev).asm["ttir"].splitlines() if "tt.func" in line][0]
+    assert "%nframes: i32" in count_sig
+    for tiles_pow2 in (1, 16):
+        enc_sig = [
+            line
+            for line in gap.compiled_encode_active(dev, gap_bytes, tiles_pow2).asm["ttir"].splitlines()
+            if "tt.func" in line
+        ][0]
+        assert "%nactive: i32" in enc_sig and "%tiles: i32" in enc_sig
+    for kernel, expected_i64 in (
+        (gap.compiled_decode(dev, gap_bytes), 6),
+        (gap.compiled_validate(dev, gap_bytes), 5),
+        (gap.compiled_scatter(dev, gap_bytes), 8),
+    ):
+        sig = [line for line in kernel.asm["ttir"].splitlines() if "tt.func" in line][0]
+        assert sig.count(": i64") == expected_i64, sig
+        assert "tt.divisibility" not in sig, sig
+
+    lru_caches = (
+        gap.compiled_count_changes,
+        gap.compiled_encode_active,
+        gap.compiled_decode,
+        gap.compiled_validate,
+        gap.compiled_scatter,
+        encoder._compiled_xor_count,
+        transfer.compiled_gather_h2d,
+        transfer.compiled_pack_gpu,
+        apply._compiled_status,
+    )
+    jit_fns = (
+        gap._count_changes,
+        gap._encode_active_frames,
+        gap._decode_frames,
+        gap._validate_gap_frames,
+        gap._scatter_xor_gap_frames,
+        encoder._xor_count_kernel,
+        transfer._gather_h2d_kernel,
+        transfer._pack_gpu_slices_kernel,
+        apply._check_decode,
+    )
+    misses_before = [fn.cache_info().misses for fn in lru_caches]
+    jit_before = [len(fn.device_caches[dev][0]) for fn in jit_fns]
+
+    compressor = batch_encoder.compressor
+    stream = torch.cuda.Stream(device=device)
+
+    # 1. Standalone GapCompressor.compress across irregular counts, 0-delta batches, single-tile and non-pow2 multi-tile.
+    standalone_batches = [
+        [_changed(17, [0, 16], 201)],
+        [np.zeros(4096, dtype=np.uint8), _scattered(4096, 0.05, 202), _changed(TILE, [0, TILE - 1], 203)],
+        [
+            _scattered(96 * 1024, 0.02, 204),
+            _scattered(192 * 1024, 0.01, 205),
+            _scattered(300 * 1024, 0.01, 206),
+            np.zeros(192 * 1024, dtype=np.uint8),
+            _changed(139, [0, 138], 207),
+        ],
+        [
+            *(
+                (
+                    _scattered(MIB if i == 0 else 4096 + i * 1024, 0.005, 210 + i)
+                    if i % 3
+                    else np.zeros(4096 + i * 512, dtype=np.uint8)
+                )
+                for i in range(17)
+            )
+        ],
+        [np.zeros(4096, dtype=np.uint8), np.zeros(192 * 1024, dtype=np.uint8), np.zeros(17, dtype=np.uint8)],
+    ]
+    for frames in standalone_batches:
+        starts = np.cumsum([0] + [-(-len(f) // 16) * 16 for f in frames])
+        host_buf = np.full(int(starts[-1]), POISON, dtype=np.uint8)
+        for start, frame in zip(starts, frames, strict=False):
+            host_buf[start : start + len(frame)] = frame
+        dev_buf = torch.from_numpy(host_buf).to(device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            views = [dev_buf[start : start + len(f)] for start, f in zip(starts, frames, strict=False)]
+            batch = compressor.compress(views, stream)
+        stream.synchronize()
+        assert batch.statuses.tolist() == [0] * len(frames)
+        for frame, out, size in zip(frames, batch.outputs, batch.sizes.tolist(), strict=True):
+            ref = _reference(frame, gap_bytes=gap_bytes)
+            assert size == len(ref) and out.cpu().numpy().tobytes() == ref
+
+    # 2. Fused GpuBatchEncoder (gap-zstd) across irregular tensor counts crossing H2D gather (>8) and pack (>16).
+    rng = np.random.default_rng(303)
+    decomp = zstandard.ZstdDecompressor()
+    tensor_sizes = [0, 17, 4096, TILE, 96 * 1024, 192 * 1024, MIB + 139]
+    for n_tensors in (1, 2, 3, 5, 17, 24):
+        pairs, expected = [], []
+        for idx in range(n_tensors):
+            nbytes = tensor_sizes[(idx + n_tensors) % len(tensor_sizes)]
+            before = torch.empty(nbytes, dtype=torch.uint8, pin_memory=bool(nbytes))
+            after = torch.empty(nbytes, dtype=torch.uint8, pin_memory=bool(nbytes))
+            b_np = rng.integers(0, 256, size=nbytes, dtype=np.uint8) if nbytes else np.empty(0, dtype=np.uint8)
+            d_np = np.zeros(nbytes, dtype=np.uint8)
+            if nbytes and idx % 3 != 0:
+                n_mut = max(1, min(nbytes, nbytes // 128))
+                pos = rng.choice(nbytes, size=n_mut, replace=False)
+                d_np[pos] = rng.integers(1, 256, size=n_mut, dtype=np.uint8)
+            if nbytes:
+                before.numpy()[:] = b_np
+                after.numpy()[:] = b_np ^ d_np
+            pairs.append((before, after))
+            expected.append(d_np)
+        finalized = batch_encoder.finish_device(batch_encoder.encode_device(pairs))
+        for (frame_descs, payload, outer, count, _), exp_delta in zip(finalized, expected, strict=True):
+            assert count == int(np.count_nonzero(exp_delta))
+            if count == 0:
+                assert frame_descs == [] and outer is None
+                continue
+            raw_inner = b"".join(
+                decomp.decompress(bytes(payload[of["encoded_offset"] : of["encoded_offset"] + of["encoded_bytes"]]))
+                for of in outer["frames"]
+            )
+            reconstructed = np.zeros(len(exp_delta), dtype=np.uint8)
+            for fd in frame_descs:
+                enc = raw_inner[fd["encoded_offset"] : fd["encoded_offset"] + fd["encoded_bytes"]]
+                begin, length = fd["decoded_offset"], fd["decoded_bytes"]
+                assert enc == _reference(exp_delta[begin : begin + length], gap_bytes=gap_bytes)
+                reconstructed[begin : begin + length] = exp_delta[begin : begin + length]
+            np.testing.assert_array_equal(reconstructed, exp_delta)
+
+    # 3. Receiver GapDecoder: mixed fallback + direct across all 5 scatter modes with >4 disjoint unaligned spans.
+    compute, h2d = torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)
+    frame_defs = [
+        _scattered(4096, 0.05, 400),
+        _scattered(128 * 256, 0.04, 401),
+        _scattered(256 * 512, 0.03, 402),
+        _scattered(128 * 32, 0.08, 403),
+        *[_scattered(16384 + i * 2048, 0.03, 410 + i) for i in range(8)],
+    ]
+    comp_batch = _compress(frame_defs, frame_bytes=frame_bytes)
+    parts, encoded_rows, cursor = [], [], 0
+    for idx, (frame, out) in enumerate(zip(frame_defs, comp_batch.outputs, strict=True)):
+        pad = 256 + (3 if idx % 2 else 0)
+        parts.append(np.zeros(pad, dtype=np.uint8))
+        cursor += pad
+        raw_enc = out.cpu().numpy()
+        parts.append(raw_enc)
+        encoded_rows.append((cursor, int(raw_enc.size), len(frame)))
+        cursor += int(raw_enc.size)
+    host_np = np.concatenate(parts)
+    host_arena = torch.empty(host_np.size, dtype=torch.uint8, pin_memory=True)
+    host_arena.numpy()[:] = host_np
+
+    pieces_list = [
+        (((4096, (4096,), (1,), (4096,), (1,)), 0, 1, None),),
+        (((64 * 256, (64 * 256,), (1,), (4, 16 * 256), (32 * 256, 1)), 32 * 256, 1, None),),
+        (((256 * 128, (256, 128), (512, 1), (256 * 128,), (1,)), 128, 1, None),),
+        (((128 * 8, (128, 8), (32, 1), (4, 32, 2, 4), (4, 16, 512, 1)), 16, 1, None),),
+        *[
+            (((len(frame_defs[4 + i]), (len(frame_defs[4 + i]),), (1,), (len(frame_defs[4 + i]),), (1,)), 0, 1, None),)
+            for i in range(4)
+        ],
+    ]
+    eligible, descs_arr, bp = pack_direct_descriptors(pieces_list)
+    assert eligible.all()
+    assert int(descs_arr[bp[0][0][2]]) == DESC_MODE_CONTIGUOUS
+    assert int(descs_arr[bp[1][0][2]]) == DESC_MODE_CONTIG_TO_2D_INNER
+    assert int(descs_arr[bp[2][0][2]]) == DESC_MODE_2D_STRIDED_TO_CONTIG
+    assert int(descs_arr[bp[3][0][2]]) == DESC_MODE_AFFINE
+    desc_offs = [entries[0][2] for entries in bp]
+    src_offs = [entries[0][0] for entries in bp]
+
+    for _step in range(2):
+        t0_orig = rng.integers(0, 256, 4096, dtype=np.uint8)
+        t1_orig = rng.integers(0, 256, (8, 16, 256), dtype=np.uint8)
+        t2_orig = rng.integers(0, 256, (256, 128), dtype=np.uint8)
+        t3_orig = rng.integers(0, 256, 128 * 8, dtype=np.uint8)
+        t_small_origs = [rng.integers(0, 256, len(frame_defs[4 + i]), dtype=np.uint8) for i in range(4)]
+
+        t0 = torch.from_numpy(t0_orig).to(device)
+        t1 = torch.from_numpy(t1_orig).to(device)
+        t2 = torch.from_numpy(t2_orig).to(device)
+        t3a = torch.from_numpy(t3_orig).to(device)
+        t3b = torch.from_numpy(t3_orig.copy()).to(device)
+        t_small = [torch.from_numpy(orig).to(device) for orig in t_small_origs]
+
+        b0 = [(*encoded_rows[8], 0), (*encoded_rows[0], 0), (*encoded_rows[1], 0), (*encoded_rows[2], 0)]
+        fb2_off0 = 0
+        fb2_off1 = -(-len(frame_defs[9]) // 16) * 16
+        fb2_off2 = fb2_off1 + -(-len(frame_defs[10]) // 16) * 16
+        b2 = [
+            (*encoded_rows[9], fb2_off0),
+            (*encoded_rows[10], fb2_off1),
+            (*encoded_rows[11], fb2_off2),
+            (*encoded_rows[3], 0),
+            (*encoded_rows[4], 0),
+            (*encoded_rows[5], 0),
+            (*encoded_rows[6], 0),
+            (*encoded_rows[7], 0),
+        ]
+        step_batches = [b0, [], b2]
+        direct_counts = [3, 0, 5]
+        direct_job_counts = [3, 0, 6]
+        direct_jobs = np.array(
+            [
+                [0, 1, 2, 0, 0, 1, 2, 3, 4],
+                [-src_offs[0], -src_offs[1], -src_offs[2], -src_offs[3], -src_offs[3], 0, 0, 0, 0],
+                [
+                    desc_offs[0],
+                    desc_offs[1],
+                    desc_offs[2],
+                    desc_offs[3],
+                    desc_offs[3],
+                    desc_offs[4],
+                    desc_offs[5],
+                    desc_offs[6],
+                    desc_offs[7],
+                ],
+                [
+                    t0.data_ptr(),
+                    t1.data_ptr() + 16 * 256,
+                    t2.data_ptr(),
+                    t3a.data_ptr(),
+                    t3b.data_ptr(),
+                    t_small[0].data_ptr(),
+                    t_small[1].data_ptr(),
+                    t_small[2].data_ptr(),
+                    t_small[3].data_ptr(),
+                ],
+            ],
+            dtype=np.int64,
+        )
+        table = np.asarray([row for b in step_batches for row in b], dtype=np.int64).reshape(-1, 4).T.copy()
+        plan = decoder.prepare_batches(
+            table, [len(b) for b in step_batches], host_arena, compute, direct_counts=direct_counts
+        )
+        jobs_dev = torch.as_tensor(direct_jobs, dtype=torch.int64, device=device)
+        desc_dev = torch.as_tensor(descs_arr, dtype=torch.int64, device=device)
+        slot_bytes = max(
+            (
+                max((row[3] + row[2] for row in b[: len(b) - dc]), default=0)
+                for b, dc in zip(step_batches, direct_counts, strict=True)
+            ),
+            default=0,
+        )
+        prepared = PreparedDelta(SimpleNamespace(device=device))
+        prepared.stream, prepared.io_stream = compute, h2d
+        prepared.decoded_ready = [torch.cuda.Event() for _ in range(2)]
+        prepared.decoded_free = [torch.cuda.Event() for _ in range(2)]
+        snapshots = {}
+        with torch.cuda.stream(compute):
+            slots = [torch.full((slot_bytes,), POISON, dtype=torch.uint8, device=device)]
+            error = torch.zeros(1, dtype=torch.int32, device=device)
+            plans = plan.bind_outputs(slots)
+            job_off = 0
+            prepared.batches = []
+            for idx, (batch, dc, njobs) in enumerate(zip(plans, direct_counts, direct_job_counts, strict=True)):
+                fb = len(step_batches[idx]) - dc
+
+                def _snap(batch_idx=idx, snaps=snapshots, out_slots=slots):
+                    snaps[batch_idx] = out_slots[0].clone()
+                    out_slots[0].fill_(POISON)
+
+                direct_call = None
+                if njobs:
+                    job_slice = jobs_dev[:, job_off : job_off + njobs]
+                    job_off += njobs
+                    direct_call = partial(batch.direct_apply, job_slice, desc_dev, error)
+                prepared.batches.append(
+                    _PreparedBatch(
+                        decoder=batch,
+                        apply=_snap if fb else None,
+                        zero_ranges=[],
+                        check_status=prepare_status_check(batch, error),
+                        direct_apply=direct_call,
+                    )
+                )
+            h2d.wait_stream(compute)
+            prepared._copy_decoder(prepared.batches[0].decoder, 0)
+            prepared._apply_cuda_batches()
+        compute.synchronize()
+        h2d.synchronize()
+        assert error.item() == 0
+        for batch in plans:
+            assert batch.statuses.tolist() == [0] * batch.statuses.numel()
+        np.testing.assert_array_equal(snapshots[0][: len(frame_defs[8])].cpu().numpy(), frame_defs[8])
+        np.testing.assert_array_equal(
+            snapshots[2][fb2_off0 : fb2_off0 + len(frame_defs[9])].cpu().numpy(), frame_defs[9]
+        )
+        np.testing.assert_array_equal(
+            snapshots[2][fb2_off1 : fb2_off1 + len(frame_defs[10])].cpu().numpy(), frame_defs[10]
+        )
+        np.testing.assert_array_equal(
+            snapshots[2][fb2_off2 : fb2_off2 + len(frame_defs[11])].cpu().numpy(), frame_defs[11]
+        )
+        np.testing.assert_array_equal(t0.cpu().numpy(), t0_orig ^ frame_defs[0])
+        exp1 = t1_orig.copy()
+        exp1[1::2] ^= frame_defs[1].reshape(128, 256)[32:96].reshape(4, 16, 256)
+        np.testing.assert_array_equal(t1.cpu().numpy(), exp1)
+        np.testing.assert_array_equal(t2.cpu().numpy(), t2_orig ^ frame_defs[2].reshape(256, 512)[:, 128:256])
+        exp3 = t3_orig.copy()
+        f3_slice = frame_defs[3].reshape(128, 32)[:, 16:24]
+        for r in range(128):
+            for c in range(8):
+                exp3[(r // 32) * 4 + (r % 32) * 16 + (c // 4) * 512 + (c % 4)] ^= f3_slice[r, c]
+        np.testing.assert_array_equal(t3a.cpu().numpy(), exp3)
+        np.testing.assert_array_equal(t3b.cpu().numpy(), exp3)
+        for i in range(4):
+            np.testing.assert_array_equal(t_small[i].cpu().numpy(), t_small_origs[i] ^ frame_defs[4 + i])
+
+    assert [fn.cache_info().misses for fn in lru_caches] == misses_before
+    assert [len(fn.device_caches[dev][0]) for fn in jit_fns] == jit_before

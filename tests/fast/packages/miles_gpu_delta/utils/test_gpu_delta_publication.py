@@ -133,13 +133,13 @@ def test_configured_codec_and_frame_bytes_read_env(monkeypatch):
     monkeypatch.delenv("GPU_DELTA_CODEC", raising=False)
     monkeypatch.delenv("GPU_DELTA_INITIAL_SYNC_CODEC", raising=False)
     monkeypatch.delenv("GPU_DELTA_FRAME_BYTES", raising=False)
-    assert publication.configured_codec() == "bitcomp-zstd"
-    assert publication.configured_codec(initial_sync=True) == "bitcomp-zstd"
+    assert publication.configured_codec() == "gap-zstd"
+    assert publication.configured_codec(initial_sync=True) == "gap-zstd"
     assert publication.configured_frame_bytes() == publication.FRAME_BYTES
-    monkeypatch.setenv("GPU_DELTA_CODEC", "gap-zstd")
+    monkeypatch.setenv("GPU_DELTA_CODEC", "bitcomp-zstd")
     monkeypatch.setenv("GPU_DELTA_INITIAL_SYNC_CODEC", "gap")
     monkeypatch.setenv("GPU_DELTA_FRAME_BYTES", str(1 << 16))
-    assert publication.configured_codec() == "gap-zstd"
+    assert publication.configured_codec() == "bitcomp-zstd"
     assert publication.configured_codec(initial_sync=True) == "gap"
     assert publication.configured_frame_bytes() == 1 << 16
     for variable, initial_sync in (("GPU_DELTA_CODEC", False), ("GPU_DELTA_INITIAL_SYNC_CODEC", True)):
