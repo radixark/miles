@@ -2342,15 +2342,18 @@ class TestScoreUntrainedSamplesValidation:
     @pytest.mark.parametrize(
         "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
     )
-    def test_torch_native_can_score_untrained_samples(self, backend, build_parser):
+    @pytest.mark.parametrize("extra", [[], ["--use-rollout-logprobs"]])
+    def test_torch_native_can_score_untrained_samples(self, backend, build_parser, extra):
         parser = build_parser(extra_args_provider=get_miles_extra_args_provider())
         args = parser.parse_args(
             ["--train-backend", backend, "--score-untrained-samples", "--num-rollout", "1"]
+            + extra
             + DYNAMIC_BATCH_ARGS
             + REQUIRED_ARGS
         )
         miles_validate_args(args)
         assert args.score_untrained_samples
+        assert args.actor_forward_only_mode is ActorForwardOnlyMode.SCORE
 
     @pytest.mark.parametrize(
         "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
@@ -2381,14 +2384,21 @@ class TestScoreUntrainedSamplesValidation:
         with pytest.raises(AssertionError, match=match):
             miles_validate_args(args)
 
-    def test_one_pipeline_stage_is_accepted(self):
-        assert self._validate(DYNAMIC_BATCH_ARGS).score_untrained_samples
+    @pytest.mark.parametrize("extra", [[], ["--use-rollout-logprobs"]])
+    def test_one_pipeline_stage_scores_untrained_samples(self, extra):
+        args = self._validate(DYNAMIC_BATCH_ARGS + extra)
+        assert args.score_untrained_samples
+        assert args.actor_forward_only_mode is ActorForwardOnlyMode.SCORE
+        assert args.skip_actor_forward_only is False
 
     @pytest.mark.parametrize(
         "extra, match",
         [
             ([], "without --use-dynamic-batch-size"),
-            (DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs"], "forward-only pass is skipped"),
+            (
+                DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs", "--skip-actor-forward-only"],
+                "incompatible with: .*--score-untrained-samples",
+            ),
             (DYNAMIC_BATCH_ARGS + ["--skip-actor-forward-only"], "incompatible with: .*--score-untrained-samples"),
         ],
     )

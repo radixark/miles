@@ -1835,11 +1835,6 @@ def miles_validate_args(args):
         assert (
             args.use_dynamic_batch_size
         ), "--score-untrained-samples does nothing without --use-dynamic-batch-size, which alone leaves rows out"
-        # --skip-actor-forward-only, requested or resolved, is refused in _compute_skip_actor_forward_only_blockers
-        assert not args.use_rollout_logprobs or args.get_mismatch_metrics, (
-            "--score-untrained-samples does nothing for the actor under --use-rollout-logprobs without "
-            "--get-mismatch-metrics: the actor's forward-only pass is skipped"
-        )
         assert (
             args.advantage_estimator != "ppo"
         ), "--score-untrained-samples is unsupported with a critic: its values cover only the trained samples"
