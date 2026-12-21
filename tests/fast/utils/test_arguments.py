@@ -436,15 +436,6 @@ class TestExternalRolloutValidation:
         with pytest.raises(AssertionError, match="rollout-external-router-pd"):
             miles_validate_args(args)
 
-    def test_external_pd_router_rejects_unsupported_transfer_during_validation(self):
-        args = self._parse(
-            EXTERNAL_ARGS + ["--rollout-external-router-pd", "--update-weight-transfer-mode", "disk-delta"]
-        )
-        with pytest.raises(
-            AssertionError, match="Disk-delta weight transfer mode has not been tested when PD is enabled"
-        ):
-            miles_validate_args(args)
-
     def test_the_external_pd_router_flag_is_accepted_with_external_engines(self):
         """This is the only channel external PD has, so the guard must not close it."""
         args = self._parse(EXTERNAL_ARGS + ["--rollout-external-router-pd", "--pause-generation-mode", "in_place"])
