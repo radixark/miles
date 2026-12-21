@@ -56,7 +56,6 @@ def _make_args(**overrides):
         hf_checkpoint="/fake/path",
         update_weight_buffer_size=1 << 30,
         update_weight_transfer_mode="broadcast_packed",
-        rollout_external=False,
         actor_num_nodes=1,
         actor_num_gpus_per_node=1,
         pause_generation_mode="retract",

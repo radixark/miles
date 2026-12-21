@@ -127,7 +127,6 @@ def _make_updater(
         fully_async=False,
         colocate=True,
         update_weight_transfer_mode="broadcast",
-        rollout_external=False,
         **config_overrides,
     )
     with patch(f"{_UPDATER_MODULE}.get_weight_transfer_protocol", return_value=protocol):
@@ -402,12 +401,11 @@ def test_weight_sync_selector_uses_actor_overrides_only(
 
 
 @pytest.mark.parametrize("train_mtp, expected", [(False, "target"), (True, "all")])
-@pytest.mark.parametrize("external", [False, True])
-def test_p2p_never_resets_an_untrained_draft(train_mtp, expected, external):
+def test_p2p_never_resets_an_untrained_draft(train_mtp, expected):
     calls = []
     updater = _make_updater(_make_engines(calls))
     updater.args = updater.args.model_copy(
-        update={"rollout_external": external, "update_weight_transfer_mode": "p2p", "enable_mtp_training": train_mtp}
+        update={"update_weight_transfer_mode": "p2p", "enable_mtp_training": train_mtp}
     )
     updater.protocol.connect = MagicMock()
     updater.connect_rollout_engines([], None, None, [])
