@@ -32,6 +32,7 @@ FAMILY_CHECKPOINTS = {
     TITOTokenizerType.DEEPSEEKV41: "deepseek-ai/DeepSeek-V4.1-Flash",
     TITOTokenizerType.INKLING: "thinkingmachines/Inkling-Small",
     TITOTokenizerType.MUSE_SPARK: "RadixArk/Muse-Spark-Open-last4-partial",
+    TITOTokenizerType.ERGO: "Amazon-FMR/Ergo",
 }
 _TOKENIZER_FILES = [
     "config.json",

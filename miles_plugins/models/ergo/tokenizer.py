@@ -12,6 +12,7 @@ from pathlib import Path
 
 from sglang.srt.entrypoints.openai.serving_ergo import encode_messages
 from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
+from tokenizers import AddedToken
 
 
 class ErgoTrainTokenizer(ErgoTokenizer):
@@ -23,6 +24,10 @@ class ErgoTrainTokenizer(ErgoTokenizer):
             if self.sp_model.is_control(token_id)
         }
         self._control_pattern = re.compile("(" + "|".join(map(re.escape, self._control_pieces)) + ")")
+        self._engine_tokenizer = ErgoTokenizer(*args, **kwargs)
+        self.added_tokens_decoder = {
+            token_id: AddedToken(piece, special=True) for piece, token_id in self._control_pieces.items()
+        }
 
     def encode(self, text: str, add_special_tokens: bool = False, **_) -> list[int]:
         token_ids = [self.bos_token_id] if add_special_tokens else []
@@ -37,13 +42,27 @@ class ErgoTrainTokenizer(ErgoTokenizer):
         Path(save_directory).mkdir(parents=True, exist_ok=True)
         shutil.copy(self.name_or_path, save_directory)
 
+    def decode(self, token_ids, skip_special_tokens: bool = False, **_) -> str:
+        """The inverse of ``encode``: CONTROL ids are spelled as their pieces unless special tokens are skipped."""
+        if skip_special_tokens:
+            return super().decode(token_ids, skip_special_tokens=True)
+        return self._render([token_ids] if isinstance(token_ids, int) else token_ids)
+
     def apply_chat_template(
         self, messages, *, tokenize: bool = False, add_generation_prompt: bool = True, tools=None, **kwargs
     ):
-        assert add_generation_prompt, "Ergo's encoder always opens the assistant turn"
         kwargs.pop("return_dict", None)
-        token_ids = encode_messages(messages, tokenizer=self, tools=tools, **kwargs)
+        # SGLang's own tokenizer encodes the messages, so text that spells a CONTROL piece stays text as in the engine.
+        token_ids = encode_messages(messages, tokenizer=self._engine_tokenizer, tools=tools, **kwargs)
+        if not add_generation_prompt:
+            token_ids = self._without_generation_prompt(token_ids)
         return token_ids if tokenize else self._render(token_ids)
+
+    def _without_generation_prompt(self, token_ids: list[int]) -> list[int]:
+        """Cut the assistant opener that Ergo's encoder always writes after the last message's close."""
+        close_id = self.control_protocol.close_id
+        last_close = max(index for index, token_id in enumerate(token_ids) if token_id == close_id)
+        return token_ids[: last_close + 1]
 
     def _render(self, token_ids: list[int]) -> str:
         """CONTROL ids spelled as their pieces, each run between them decoded as text."""
