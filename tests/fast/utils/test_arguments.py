@@ -2396,6 +2396,10 @@ class TestScoreUntrainedSamplesValidation:
         [
             ([], "without --use-dynamic-batch-size"),
             (
+                DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs", "--disable-compute-advantages-and-returns"],
+                "Megatron scores untrained samples during advantage computation",
+            ),
+            (
                 DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs", "--skip-actor-forward-only"],
                 "incompatible with: .*--score-untrained-samples",
             ),

@@ -1825,6 +1825,10 @@ def miles_validate_args(args):
         assert (
             args.train_backend == "megatron" or current_platform.dynamic_shapes
         ), "--score-untrained-samples requires dynamic shapes for torch-native rollout-side scheduling"
+        assert args.train_backend != "megatron" or args.compute_advantages_and_returns, (
+            "Megatron scores untrained samples during advantage computation. Remove "
+            "--disable-compute-advantages-and-returns or --score-untrained-samples."
+        )
         assert not args.indep_dp, "--score-untrained-samples is unsupported with --indep-dp"
         assert args.train_backend == "fsdp" or all(
             trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)
