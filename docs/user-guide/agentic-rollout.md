@@ -142,9 +142,8 @@ run_agent.preload_modules = _preload
 Each set of modules gets a server of its own, kept for the run, so a run that
 mixes agents forks each from its own server; the same modules in another order
 are another set. Forking a process that runs threads can deadlock it, so if a
-preloaded module starts a thread at import, Python's or a native one such as a
-BLAS pool (counted on Linux only, beyond those miles' own imports start), the
-calls for that set fall back to `subproc`,
+preloaded module starts a Python thread at import, the calls for that set fall
+back to `subproc`,
 with a warning naming the module. Every fork also shares whatever else the
 imports left open, such as a connection or a file, so a preloaded module should
 open those on first use rather than at import. A server that dies is replaced on
