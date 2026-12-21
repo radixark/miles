@@ -1,5 +1,6 @@
 from miles.backends.megatron_utils.megatron_config import ACTOR_ROLE
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.platforms import current_platform
 from miles.ray.specs.train import compute_trainer_configs
 from miles.utils.workers.types import DeployComponent
 
@@ -29,10 +30,11 @@ def get_placement_group_layout(args) -> tuple[int, int]:
 
 
 def resolve_non_gpu_bundle_size(args, *, num_devices: int, rollout_offset: int, resource_key: str) -> int:
-    if args.update_weight_transfer_mode != "disk-delta":
+    mode = args.update_weight_transfer_mode
+    if (modes := current_platform.weight_transfer_modes) is not None and mode not in modes:
+        supported = ", ".join(sorted(modes))
         raise ValueError(
-            f"Whole-slice {resource_key} placement requires --update-weight-transfer-mode disk-delta, "
-            f"got {args.update_weight_transfer_mode!r}."
+            f"Native {resource_key} placement requires --update-weight-transfer-mode in ({supported}), got {mode!r}."
         )
     if args.colocate and not args.debug_train_only and not args.rollout_external and not args.debug_rollout_only:
         raise ValueError(
@@ -40,10 +42,14 @@ def resolve_non_gpu_bundle_size(args, *, num_devices: int, rollout_offset: int, 
         )
     has_trainer = rollout_offset > 0
     has_rollout = rollout_offset < num_devices
-    if has_trainer and args.actor_num_nodes > 1:
+    if has_trainer and has_rollout and mode == "ici":
         raise ValueError(
-            f"Multi-host {resource_key} training (--actor-num-nodes={args.actor_num_nodes}) "
-            "is not supported yet; use single-host slices."
+            f"ICI {resource_key} placement requires external rollout engines; pass --rollout-external-engine-addrs."
+        )
+    if has_trainer and has_rollout and args.actor_num_nodes > 1:
+        raise ValueError(
+            f"Multi-host {resource_key} training (--actor-num-nodes={args.actor_num_nodes}) with Ray-managed rollout "
+            "is not supported yet; use single-host slices or external rollout engines."
         )
     if has_trainer and has_rollout and args.actor_num_gpus_per_node != args.num_gpus_per_node:
         raise ValueError(

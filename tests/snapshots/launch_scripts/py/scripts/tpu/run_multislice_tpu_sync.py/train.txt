@@ -23,7 +23,6 @@ ray stop
 export PYTHONUNBUFFERED=1 && ray start
   --head
   --node-ip-address 10.0.0.1
-  --num-gpus 8
   --disable-usage-stats
 
 ### 6

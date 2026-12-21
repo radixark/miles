@@ -74,6 +74,9 @@ def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.M
     assert '"TORCH_TPU_TOPOLOGY": "2,2,4,2"' in submit
     assert "10.0.0.4:30107" in submit
     assert "MILES_TPU_SHARED_SLICE" not in submit
+    head_cmd = next(c for c in rec.commands if "ray start --head" in c)
+    assert "--num-gpus" not in head_cmd
+    assert any("ray.nodes()" in c and '"TPU"' in c for c in rec.commands)
     assert any("ray status" in c for c in rec.commands)
 
 
@@ -94,7 +97,8 @@ def test_external_ray_skips_ray_start_and_worker_derives_node_rank(monkeypatch: 
     launcher.worker(trainer_hosts="10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4")
     ray_worker = rec.commands[-1]
     assert "PYTHONUNBUFFERED=1 MILES_RAY_NODE_RANK=2" in ray_worker
-    assert "ray start --address=10.0.0.1:6379 --num-gpus=8" in ray_worker
+    assert "ray start --address=10.0.0.1:6379 --disable-usage-stats --block" in ray_worker
+    assert "--num-gpus" not in ray_worker
     assert any("socket.create_connection((sys.argv[1], 6379)" in c and "10.0.0.1" in c for c in rec.commands)
 
     # Explicit --worker-ip and matching --node-rank are accepted.
@@ -242,6 +246,24 @@ def test_wait_for_head_port_times_out_loudly(monkeypatch: pytest.MonkeyPatch) ->
         launcher.worker(head_ip="10.0.0.1", node_rank=1)
     assert not any("ray start" in cmd for cmd in seen)
     assert sum(1 for cmd in seen if "socket.create_connection" in cmd) == 60
+
+
+def test_wait_for_ray_tpu_nodes_waits_for_alive_tpu_node_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    from miles.utils.external_utils.command_utils.base_backend import BaseCommandBackend
+
+    launcher, _ = _load_launcher(monkeypatch)
+    responses = iter(["", "1", "banner\n2", "4"])
+    seen: list[str] = []
+
+    def fake_exec(self, cmd: str, capture_output: bool = False, **kwargs) -> str | None:
+        seen.append(cmd)
+        return next(responses) if capture_output else None
+
+    monkeypatch.setattr(BaseCommandBackend, "exec_command_cpu", fake_exec)
+    launcher._wait_for_ray_tpu_nodes(launcher.ScriptArgs(head_ip="10.0.0.1"), expected_nodes=4)
+    assert sum(1 for cmd in seen if "ray.nodes()" in cmd) == 4
+    assert sum(1 for cmd in seen if cmd == "sleep 5") == 3
+    assert seen[-1] == "ray status"
 
 
 @pytest.mark.parametrize(

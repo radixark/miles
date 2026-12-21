@@ -5394,7 +5394,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
 
 
 class TestNonGpuWholeHostArgValidation:
-    """Whole-host non-GPU topology checks run at parse time for disk-delta so invalid runs fail before Ray starts."""
+    """Non-GPU placement checks run at parse time so invalid runs fail before Ray starts."""
 
     @staticmethod
     def _torchtitan_argv(tmp_path: Path, *extra: str, mode: str = "disk-delta") -> list[str]:
@@ -5546,7 +5546,7 @@ class TestNonGpuWholeHostArgValidation:
         with pytest.raises(ValueError, match=error_match):
             parse_args_and_get_parser()
 
-    def test_full_parse_skips_whole_host_checks_for_gpu_and_tpu_ici(
+    def test_full_parse_skips_non_gpu_checks_on_gpu_and_validates_tpu_ici_and_tpu_sync(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         monkeypatch.setattr(torch, "__version__", "2.14.0")
@@ -5572,9 +5572,32 @@ class TestNonGpuWholeHostArgValidation:
         config, _ = parse_args_and_get_parser()
         assert config.rollout_num_gpus_per_engine == 4
 
-        # On TPU with ICI shared-slice, sub-slice engines remain allowed.
         monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
         monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:30108")
+        # External-rollout ICI (scripts/tpu layout) passes; Ray-managed ICI is rejected before Ray starts.
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            self._torchtitan_argv(
+                tmp_path,
+                "--rollout-external-engine-addrs",
+                "http://localhost:30000",
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "4",
+                "--num-gpus-per-node",
+                "4",
+                "--rollout-num-gpus",
+                "4",
+                "--rollout-num-gpus-per-engine",
+                "4",
+                mode="ici",
+            ),
+        )
+        ici_config, _ = parse_args_and_get_parser()
+        assert ici_config.update_weight_transfer_mode == "ici"
+
         monkeypatch.setattr(
             sys,
             "argv",
@@ -5585,13 +5608,58 @@ class TestNonGpuWholeHostArgValidation:
                 "--actor-num-gpus-per-node",
                 "4",
                 "--num-gpus-per-node",
-                "4",
+                "8",
                 "--rollout-num-gpus",
                 "4",
                 "--rollout-num-gpus-per-engine",
-                "2",
+                "4",
                 mode="ici",
             ),
         )
-        ici_config, _ = parse_args_and_get_parser()
-        assert ici_config.update_weight_transfer_mode == "ici"
+        with pytest.raises(ValueError, match="ICI TPU placement requires external rollout engines"):
+            parse_args_and_get_parser()
+
+        # Multi-host external-rollout tpu-sync passes, while sub-slice Ray-managed tpu-sync fails before Ray starts.
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            self._torchtitan_argv(
+                tmp_path,
+                "--rollout-external-engine-addrs",
+                "http://10.0.0.2:30000",
+                "--actor-num-nodes",
+                "2",
+                "--actor-num-gpus-per-node",
+                "8",
+                "--num-gpus-per-node",
+                "8",
+                "--rollout-num-gpus",
+                "8",
+                "--rollout-num-gpus-per-engine",
+                "8",
+                mode="tpu-sync",
+            ),
+        )
+        sync_config, _ = parse_args_and_get_parser()
+        assert sync_config.update_weight_transfer_mode == "tpu-sync"
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            self._torchtitan_argv(
+                tmp_path,
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "8",
+                "--num-gpus-per-node",
+                "8",
+                "--rollout-num-gpus",
+                "8",
+                "--rollout-num-gpus-per-engine",
+                "4",
+                mode="tpu-sync",
+            ),
+        )
+        with pytest.raises(ValueError, match="Whole-slice TPU inference"):
+            parse_args_and_get_parser()

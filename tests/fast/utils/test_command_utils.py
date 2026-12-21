@@ -728,6 +728,38 @@ class TestExecuteTrain:
         assert "ray stop --force; " in commands[0]
         assert "ray start --head --node-ip-address 127.0.0.1 --num-gpus 8 --disable-usage-stats" in commands[1]
 
+    @pytest.mark.parametrize(
+        ("env_accelerator", "extra_env", "expect_num_gpus"),
+        [
+            (None, {"MILES_ACCELERATOR": "tpu"}, False),
+            ("tpu", {}, False),
+            ("tpu", {"MILES_ACCELERATOR": "cuda"}, True),
+            (None, {"MILES_ACCELERATOR": "neuron"}, True),
+        ],
+    )
+    def test_omits_fake_num_gpus_for_tpu_ray_head(
+        self, commands, monkeypatch, env_accelerator, extra_env, expect_num_gpus
+    ):
+        """TPU relies on Ray's auto-detected TPU resource; CUDA and Neuron keep --num-gpus."""
+        monkeypatch.delenv("MILES_ACCELERATOR", raising=False)
+        if env_accelerator is not None:
+            monkeypatch.setenv("MILES_ACCELERATOR", env_accelerator)
+
+        _backend().execute_train(
+            train_args="--train-backend torchtitan",
+            num_gpus_per_node=4,
+            megatron_model_type=None,
+            extra_env_vars={"NCCL_NVLS_ENABLE": "0", **extra_env},
+        )
+
+        started = next(command for command in commands if "ray start --head" in command)
+        expected = (
+            "ray start --head --node-ip-address 127.0.0.1 --num-gpus 4 --disable-usage-stats"
+            if expect_num_gpus
+            else "ray start --head --node-ip-address 127.0.0.1 --disable-usage-stats"
+        )
+        assert expected in started
+
     def test_the_local_ray_cluster_keeps_worker_ports_out_of_the_ephemeral_range(self, commands, monkeypatch):
         """On a host whose ephemeral range covers Ray's worker ports, the head starts with kernel-assigned ones."""
         monkeypatch.setattr(

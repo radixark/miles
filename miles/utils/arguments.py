@@ -482,7 +482,7 @@ def parse_args_and_get_parser(
 
 def _check_non_gpu_whole_host_args(args: AllConfig) -> None:
     resource_key = current_platform.ray_accelerator_resource
-    if resource_key != "GPU" and args.update_weight_transfer_mode == "disk-delta":
+    if resource_key != "GPU":
         num_devices, rollout_offset = get_placement_group_layout(args)
         if num_devices > 0:
             resolve_non_gpu_bundle_size(
