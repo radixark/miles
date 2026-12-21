@@ -82,14 +82,8 @@ Use [Miles #5489](https://github.com/radixark/miles/pull/5489) and its parent ch
 | `disk-delta`, `http-lora`, `tpu-sync`, `ici` | No | The restrictions apply to updatable PD models. A frozen PD reward model alone does not restrict the actor's transfer mode. |
 | Different FP8 MoE scale formats | No | When UE8M0 requantization applies to blockwise FP8 experts, both pools must accept the same scale format. Different backends can still select the same format. |
 
-With [Miles #5493](https://github.com/radixark/miles/pull/5493) and
-`--check-weight-update-equal`, startup compares the updated cells before
-registering them with the router. If any trainer resumes a training checkpoint,
-Miles disables the comparison because the initial HF weights no longer match.
-The parent change
-[#5492](https://github.com/radixark/miles/pull/5492) checks each engine
-passed to `verify_engine_version` under `--ci-test`. Megatron LoRA skips that
-version check. Matching version labels alone do not establish tensor equality.
+To verify a PD update, pass `--check-weight-update-equal`; the comparison runs
+at startup before the cells are registered with the router.
 
 ## When PD is worth it
 
