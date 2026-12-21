@@ -78,6 +78,7 @@ from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.object_store_config import compute_mooncake_init_kwargs_vanilla
 from miles.utils.run_uuid import RUN_UUID_LENGTH, validate_run_uuid
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH
+from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
 register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
 
@@ -4909,6 +4910,36 @@ def test_native_backends_own_the_mtp_detach_heads_argument(
     assert native_args is not None
     assert native_args.mtp_detach_heads is detach_heads
     assert "mtp_detach_heads" not in args.model_fields
+
+
+_V4_MILES_ARGS = ["--spec", DSV4_SPEC_MODULE, "get_dsv4_spec", "--dsv4-impl", "miles"]
+
+
+@pytest.mark.parametrize("packing", [["--micro-batch-size", "2"], DYNAMIC_BATCH_ARGS])
+def test_v4_rollout_indexer_replay_rejects_packed_thd(packing):
+    argv = [*_V4_MILES_ARGS, "--qkv-format", "thd"]
+    parse_megatron_test_config(*argv, *packing, "--use-indexer-replay")
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, *packing, "--use-rollout-indexer-replay")
+
+
+def test_v4_rollout_indexer_replay_uses_final_batch_size(tmp_path):
+    config = tmp_path / "override.yaml"
+    argv = [*_V4_MILES_ARGS, "--use-rollout-indexer-replay", "--custom-config-path", str(config)]
+    config.write_text("micro_batch_size: 2\n")
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, "--qkv-format", "thd")
+    parse_megatron_test_config(*argv, "--qkv-format", "bshd")
+    config.write_text("micro_batch_size: 1\n")
+    parse_megatron_test_config(*argv, "--qkv-format", "thd", "--micro-batch-size", "2")
+
+
+def test_v4_rollout_indexer_replay_checks_trainer_spec(tmp_path):
+    trainer = {"model_id": "solo", "overrides": {"spec": [DSV4_SPEC_MODULE, "get_dsv4_spec"]}}
+    config = write_megatron_config_trainers(tmp_path, [trainer])
+    argv = ["--megatron-config", config, "--dsv4-impl", "miles", "--qkv-format", "thd"]
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, "--micro-batch-size", "2", "--use-rollout-indexer-replay")
 
 
 def _dsv41_thd_args(**overrides) -> SimpleNamespace:
