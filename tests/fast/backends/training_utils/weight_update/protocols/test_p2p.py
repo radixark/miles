@@ -778,19 +778,6 @@ class TestHeterogeneousPdP2PRegressions:
             decode_api.target_address(0, "w"): [2001.0, 2002.0, 2003.0, 2004.0]
         }
 
-    def test_failed_shard_query_never_inserts_zero_gpu_count_cache_entry(
-        self, p2p_sender: Any, make_rollout_api: Any
-    ) -> None:
-        """When every shard query fails on reconnect, _connect_runner must return None without polluting the cache."""
-        protocol = p2p_sender.make_protocol()
-        api = make_rollout_api("cell-bad", gpu_count=1)
-        api.request_failures["get_remote_instance_transfer_engine_info target"] = RuntimeError("shard query failed")
-
-        p2p_sender.connect(protocol, [api])
-
-        assert not protocol.is_sender
-        assert protocol._model_replicas_by_runner_key == {}
-
     def test_pipeline_parallel_engine_is_rejected_before_replica_creation(self, p2p_sender, make_rollout_api):
         engine = make_rollout_api("external", gpu_count=2, speculative_args={"pp_size": 2})
         with pytest.raises(NotImplementedError, match="pipeline parallelism"):
@@ -879,29 +866,3 @@ class TestHeterogeneousPdP2PRegressions:
             p2p_sender.connect(
                 p1_nonft, [make_rollout_api("c0", gpu_count=1), make_rollout_api("c1", gpu_count=1, unreachable=True)]
             )
-
-        # 3. Single-engine multi-rank connection also broadcasts from rank 0 (rank 1 makes zero /server_info calls,
-        #    and a non-FT rank 0 failure propagates to rank 1 without deadlock).
-        broadcast_box.clear()
-        p0_single = p2p_sender.make_protocol()
-        p0_single.global_rank = 0
-        single_r0 = make_rollout_api("single-ok", gpu_count=2, moe_runner_backend="triton")
-        p2p_sender.connect(p0_single, [single_r0])
-
-        p1_single = p2p_sender.make_protocol()
-        p1_single.global_rank = 1
-        single_r1 = make_rollout_api("single-ok", gpu_count=2, moe_runner_backend="triton")
-        p2p_sender.connect(p1_single, [single_r1])
-        assert "get_server_info" not in single_r1.calls
-
-        broadcast_box.clear()
-        p0_single_bad = p2p_sender.make_protocol()
-        p0_single_bad.args.ft_components = []
-        p0_single_bad.global_rank = 0
-        with pytest.raises(ConnectionError, match="engine unreachable"):
-            p2p_sender.connect(p0_single_bad, [make_rollout_api("single-bad", gpu_count=2, unreachable=True)])
-        p1_single_bad = p2p_sender.make_protocol()
-        p1_single_bad.args.ft_components = []
-        p1_single_bad.global_rank = 1
-        with pytest.raises(RuntimeError, match="rank 0 failed while querying rollout engine layouts"):
-            p2p_sender.connect(p1_single_bad, [make_rollout_api("single-bad", gpu_count=2, unreachable=True)])

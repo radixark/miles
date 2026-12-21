@@ -127,7 +127,6 @@ def _make_updater(
         fully_async=False,
         colocate=True,
         update_weight_transfer_mode="broadcast",
-        rollout_external=False,
         **config_overrides,
     )
     with patch(f"{_UPDATER_MODULE}.get_weight_transfer_protocol", return_value=protocol):
@@ -440,12 +439,11 @@ def test_weight_sync_selector_uses_actor_overrides_only(
 
 
 @pytest.mark.parametrize("train_mtp, expected", [(False, "target"), (True, "all")])
-@pytest.mark.parametrize("external", [False, True])
-def test_p2p_never_resets_an_untrained_draft(train_mtp, expected, external):
+def test_p2p_never_resets_an_untrained_draft(train_mtp, expected):
     calls = []
     updater = _make_updater(_make_engines(calls))
     updater.args = updater.args.model_copy(
-        update={"rollout_external": external, "update_weight_transfer_mode": "p2p", "enable_mtp_training": train_mtp}
+        update={"update_weight_transfer_mode": "p2p", "enable_mtp_training": train_mtp}
     )
     updater.protocol.connect = MagicMock()
     updater.connect_rollout_engines([], None, None, [])
@@ -453,33 +451,6 @@ def test_p2p_never_resets_an_untrained_draft(train_mtp, expected, external):
     _run(updater)
     begins = [kwargs["selector"] for _, name, kwargs in calls if name == "begin_weight_update"]
     assert begins == [expected] * _ENGINE_COUNT
-
-
-def test_explicit_eval_update_uses_the_eval_selector_for_connect_and_begin():
-    calls = []
-    updater = _make_updater(_make_engines(calls))
-    group = ServerGroupConfig(worker_type=WorkerType.REGULAR, num_gpus_per_engine=1, pp_size=1, needs_offload=False)
-    actor = group.model_copy(update={"overrides": {"speculative_algorithm": None}})
-    sglang = SglangConfig(
-        base_args={"speculative_algorithm": "EAGLE"},
-        models=[
-            ModelConfig(name="actor", model_path=None, server_groups=[actor], update_weights=True),
-            ModelConfig(name="eval", model_path=None, server_groups=[group], update_weights=False),
-        ],
-    )
-    updater.args = updater.args.model_copy(update={"sglang": sglang})
-    updater.protocol.supports_receiver_pools = True
-    updater.protocol.connect = MagicMock()
-    with patch(
-        "miles.backends.training_utils.weight_update.receiver_pool.get_weight_transfer_protocol",
-        return_value=updater.protocol,
-    ):
-        with updater.receiver_pool("eval"):
-            updater.connect_rollout_engines([], None, None, [])
-            assert updater.protocol.connect.call_args.kwargs["selector"] == "target"
-            _run(updater)
-    begins = [kwargs["selector"] for _, name, kwargs in calls if name == "begin_weight_update"]
-    assert begins == ["target"] * _ENGINE_COUNT
 
 
 @pytest.mark.parametrize("gather_ep,buckets_sent", [(True, 0), (False, 1)])

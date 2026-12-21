@@ -16,7 +16,6 @@ from miles.backends.training_utils.weight_update import updater as updater_modul
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocols.broadcast import UpdateWeightFromDistributed
 from miles.backends.training_utils.weight_update.protocols.cuda_ipc import UpdateWeightFromTensor
-from miles.backends.training_utils.weight_update.receiver_pool import ReceiverPools
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 
@@ -210,9 +209,8 @@ def _real_protocol_updater(monkeypatch, events, protocol) -> WeightUpdater:
     updater, _ = _updater(monkeypatch, events)
     updater.protocol = protocol
     updater.args.sglang = make_sglang_config(speculative_algorithm=None)
-    updater.args.update_weight_transfer_mode = "broadcast"
-    updater._receiver_pools = ReceiverPools()
     updater.args.enable_mtp_training = False
+    updater.args.update_weight_transfer_mode = "broadcast"
     updater._registered_adapters = set()
     updater.parallel_state = SimpleNamespace(
         pp=SimpleNamespace(size=1, rank=0), tp=SimpleNamespace(rank=0), intra_dp_cp=SimpleNamespace(rank=0)

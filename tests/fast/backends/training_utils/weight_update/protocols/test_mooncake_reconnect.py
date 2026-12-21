@@ -22,7 +22,8 @@ class TestReconnect:
         try:
             assert hold.entered.wait(timeout=5)
             assert not queued.done()
-            assert transport.connect({}, [], [], []) == {}
+            transport.reset_connections()
+            assert transport.query_shards({}, [], [], []) == {}
             assert queued.cancelled()
             assert not running.done()
 

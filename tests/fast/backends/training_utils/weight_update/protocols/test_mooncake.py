@@ -115,7 +115,7 @@ class TestNativeFailure:
         with pytest.raises(RuntimeError):
             future.result(timeout=10)
 
-        transport.connect({}, [], [], [])
+        transport.reset_connections()
         with pytest.raises(RuntimeError, match="unknown native completion"):
             transport.unregister_memory(tensor)
         assert p2p_sender.transfer_engine.registered == [(tensor.data_ptr(), tensor.numel() * tensor.element_size())]
