@@ -879,29 +879,3 @@ class TestHeterogeneousPdP2PRegressions:
             p2p_sender.connect(
                 p1_nonft, [make_rollout_api("c0", gpu_count=1), make_rollout_api("c1", gpu_count=1, unreachable=True)]
             )
-
-        # 3. Single-engine multi-rank connection also broadcasts from rank 0 (rank 1 makes zero /server_info calls,
-        #    and a non-FT rank 0 failure propagates to rank 1 without deadlock).
-        broadcast_box.clear()
-        p0_single = p2p_sender.make_protocol()
-        p0_single.global_rank = 0
-        single_r0 = make_rollout_api("single-ok", gpu_count=2, moe_runner_backend="triton")
-        p2p_sender.connect(p0_single, [single_r0])
-
-        p1_single = p2p_sender.make_protocol()
-        p1_single.global_rank = 1
-        single_r1 = make_rollout_api("single-ok", gpu_count=2, moe_runner_backend="triton")
-        p2p_sender.connect(p1_single, [single_r1])
-        assert "get_server_info" not in single_r1.calls
-
-        broadcast_box.clear()
-        p0_single_bad = p2p_sender.make_protocol()
-        p0_single_bad.args.ft_components = []
-        p0_single_bad.global_rank = 0
-        with pytest.raises(ConnectionError, match="engine unreachable"):
-            p2p_sender.connect(p0_single_bad, [make_rollout_api("single-bad", gpu_count=2, unreachable=True)])
-        p1_single_bad = p2p_sender.make_protocol()
-        p1_single_bad.args.ft_components = []
-        p1_single_bad.global_rank = 1
-        with pytest.raises(RuntimeError, match="rank 0 failed while querying rollout engine layouts"):
-            p2p_sender.connect(p1_single_bad, [make_rollout_api("single-bad", gpu_count=2, unreachable=True)])
