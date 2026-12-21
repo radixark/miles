@@ -1658,8 +1658,10 @@ def _make_partial_target_controller(cells: list[_FakeTrainerCell], *, timeout: f
     controller.args = SimpleNamespace(
         debug_train_only=False,
         debug_rollout_only=False,
+        debug_skip_weight_update=False,
         trainer_model_id=None,
         colocate=False,
+        pause_generation_mode="retract",
         update_weight_transfer_mode="p2p",
         custom_weight_transfer_protocol_path=None,
         update_weights_timeout=timeout,
@@ -1763,6 +1765,38 @@ class TestUpdateWeightsFromEveryAliveCell:
         with pytest.raises(AssertionError, match="Disk-delta"):
             await controller.update_weights(info=info)
         assert _targets_of(cell) == []
+
+    async def test_separate_trainer_rejects_a_pd_pause_mode_other_than_in_place_before_dispatch(self):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.update_weight_transfer_mode = "broadcast"
+        controller.args.pause_generation_mode = "retract"
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+            await controller.update_weights(info=info)
+        assert _targets_of(cell) == []
+
+    @pytest.mark.parametrize(
+        ("transfer_mode", "pause_mode", "roles"),
+        [
+            pytest.param(
+                "broadcast", "in_place", [WorkerType.PREFILL, WorkerType.DECODE], id="pd_with_supported_modes"
+            ),
+            pytest.param("disk-delta", "retract", [WorkerType.REGULAR, WorkerType.REGULAR], id="regular_receivers"),
+        ],
+    )
+    async def test_pd_validation_stops_only_pd_receivers_with_unsupported_modes(
+        self, transfer_mode, pause_mode, roles
+    ):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.update_weight_transfer_mode = transfer_mode
+        controller.args.pause_generation_mode = pause_mode
+        info = replace(_make_engines(2), engine_worker_types=roles)
+
+        await controller.update_weights(info=info)
+
+        assert cell.received_infos == [info]
 
     async def test_the_targets_are_shared_only_among_the_cells_that_are_alive(self):
         """A share handed to a dead cell would leave its engines on the previous weights."""
