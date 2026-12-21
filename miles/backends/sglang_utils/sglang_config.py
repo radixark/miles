@@ -3,6 +3,7 @@
 import argparse
 import logging
 from argparse import Namespace
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -319,22 +320,17 @@ class SglangConfig(FrozenStrictBaseModel):
 
     def requires_prefill_weight_versions(self) -> bool:
         """A sample does not identify which prompt worker served it, so the actors' prompt workers must agree."""
-        prompt_groups = [
-            self.base_args | group.overrides
-            for model in self.models
-            if model.update_weights
-            for group in model.server_groups
-            if group.worker_type in (WorkerType.PREFILL, WorkerType.REGULAR)
-        ]
-        return _list_of_dicts_get(prompt_groups or [self.base_args], "enable_prefill_weight_versions")
+        prompt_groups = self._actor_group_args(worker_types=(WorkerType.PREFILL, WorkerType.REGULAR))
+        return _list_of_dicts_get(prompt_groups, "enable_prefill_weight_versions")
 
-    def _actor_group_args(self) -> list[dict[str, Any]]:
+    def _actor_group_args(self, *, worker_types: Collection[WorkerType] | None = None) -> list[dict[str, Any]]:
         groups = [
             self.base_args | group.overrides
             for model in self.models
             if model.update_weights
             for group in model.server_groups
             if group.worker_type != WorkerType.PLACEHOLDER
+            and (worker_types is None or group.worker_type in worker_types)
         ]
         return groups or [self.base_args]
 
