@@ -336,15 +336,12 @@ class SglangConfig(FrozenStrictBaseModel):
         ]
         return formats or [self.launch_load_format({})]
 
-    def requires_prefill_weight_versions(self, model_id: str | None) -> bool:
-        """A sample identifies its model, but not which of its prompt workers served it."""
-        actor_names = {model.name for model in self.models if model.update_weights}
-        if model_id is not None and actor_names and model_id not in actor_names:
-            raise ValueError(f"Unknown trainer_model_id {model_id!r}, expected one of {sorted(actor_names)}")
+    def requires_prefill_weight_versions(self) -> bool:
+        """A sample does not identify which prompt worker served it, so the actors' prompt workers must agree."""
         prompt_groups = [
             self.base_args | group.overrides
             for model in self.models
-            if model.update_weights and (model_id is None or model.name == model_id)
+            if model.update_weights
             for group in model.server_groups
             if group.worker_type in (WorkerType.PREFILL, WorkerType.REGULAR)
         ]
