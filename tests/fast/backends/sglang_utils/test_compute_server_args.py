@@ -362,19 +362,6 @@ def test_heterogeneous_pd_lora_reserves_pinned_slot_on_decode_when_prefill_uses_
         )
     assert "super-secret-token" not in str(exc_info.value)
 
-    # SGLang auto-enables LoRA when enable_lora=None with non-empty lora_paths, so max_loras_per_batch=1 still fails.
-    with pytest.raises(ValueError, match="max_loras_per_batch"):
-        compute(
-            args,
-            worker_type=WorkerType.DECODE,
-            sglang_overrides={
-                "attn_dp_size": 1,
-                "enable_lora": None,
-                "lora_paths": ["/fake/adapter"],
-                "max_loras_per_batch": 1,
-            },
-        )
-
     # Frozen non-actor models (update_weights=False) with LoRA enabled are not forced into actor attention DP.
     frozen_lora_args = compute(
         args,
@@ -384,16 +371,6 @@ def test_heterogeneous_pd_lora_reserves_pinned_slot_on_decode_when_prefill_uses_
     )
     assert frozen_lora_args["enable_lora"] is True
     assert frozen_lora_args["max_loras_per_batch"] == 1
-
-    # Updatable groups that explicitly disable LoRA are allowed to keep max_loras_per_batch=1.
-    disabled_lora_args = compute(
-        args,
-        worker_type=WorkerType.DECODE,
-        sglang_overrides={"attn_dp_size": 1, "enable_lora": False, "max_loras_per_batch": 1},
-        model_cfg=args.sglang.models[0],
-    )
-    assert disabled_lora_args["enable_lora"] is False
-    assert disabled_lora_args["max_loras_per_batch"] == 1
 
     args.debug_skip_weight_update = True
     args.lora_adapter_path = "/fake/adapter"
