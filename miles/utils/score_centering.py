@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from miles.backends.sglang_utils.sglang_config import SglangConfig
 
 
-def validate_score_centering_args(args: Namespace, *, sglang: "SglangConfig | None" = None) -> None:
+def validate_score_centering_args(args: Namespace, *, sglang: "SglangConfig") -> None:
     if args.loss_type != "score_centering":
         return
     if args.rollout_top_logprobs_num <= 0:
@@ -45,28 +45,21 @@ def validate_score_centering_args(args: Namespace, *, sglang: "SglangConfig | No
             args, option
         ):  # config-access-exempt: option is selected from the required compatibility field names
             raise ValueError(f"Score centering is incompatible with --{option.replace('_', '-')}: {reason}")
-    if sglang is None:
+    # The default generator routes to the first model even if its weights are frozen.
+    groups = [
+        group.overrides
+        for index, model in enumerate(sglang.models)
+        if index == 0 or model.update_weights
+        for group in model.server_groups
+        if group.worker_type in (WorkerType.REGULAR, WorkerType.DECODE)
+    ]
+    for overrides in groups or [{}]:
+        settings = sglang.base_args | overrides
         _validate_speculation(
-            args.sglang_speculative_algorithm,
-            args.sglang_speculative_accept_threshold_single,
-            args.sglang_speculative_accept_threshold_acc,
+            settings["speculative_algorithm"],
+            settings["speculative_accept_threshold_single"],
+            settings["speculative_accept_threshold_acc"],
         )
-    else:
-        # The default generator routes to the first model even if its weights are frozen.
-        groups = [
-            group.overrides
-            for index, model in enumerate(sglang.models)
-            if index == 0 or model.update_weights
-            for group in model.server_groups
-            if group.worker_type in (WorkerType.REGULAR, WorkerType.DECODE)
-        ]
-        for overrides in groups or [{}]:
-            settings = sglang.base_args | overrides
-            _validate_speculation(
-                settings["speculative_algorithm"],
-                settings["speculative_accept_threshold_single"],
-                settings["speculative_accept_threshold_acc"],
-            )
     if os.environ.get("SGLANG_RETURN_ORIGINAL_LOGPROB", "").lower() in ("1", "true"):
         raise ValueError("Score centering requires SGLANG_RETURN_ORIGINAL_LOGPROB=0 on rollout servers")
 

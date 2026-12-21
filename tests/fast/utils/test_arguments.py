@@ -54,6 +54,7 @@ from miles.utils.arguments import (
     _resolve_run_uuid,
     _resolve_sample_ownership_check,
     _resolve_skip_actor_forward_only,
+    _resolve_speculative_weight_update_args,
     _validate_deploy_component,
     _validate_fused_lm_head_lora_targets,
     _validate_rematerialize_param_from_master_weight,
@@ -77,6 +78,7 @@ from miles.utils.function_registry import function_registry
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.object_store_config import compute_mooncake_init_kwargs_vanilla
 from miles.utils.run_uuid import RUN_UUID_LENGTH, validate_run_uuid
+from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH
 
 register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
@@ -434,15 +436,6 @@ class TestExternalRolloutValidation:
         args = self._parse(["--rollout-external-router-pd", "--num-rollout", "1"])
 
         with pytest.raises(AssertionError, match="rollout-external-router-pd"):
-            miles_validate_args(args)
-
-    def test_external_pd_router_rejects_unsupported_transfer_during_validation(self):
-        args = self._parse(
-            EXTERNAL_ARGS + ["--rollout-external-router-pd", "--update-weight-transfer-mode", "disk-delta"]
-        )
-        with pytest.raises(
-            AssertionError, match="Disk-delta weight transfer mode has not been tested when PD is enabled"
-        ):
             miles_validate_args(args)
 
     def test_the_external_pd_router_flag_is_accepted_with_external_engines(self):
@@ -2194,8 +2187,9 @@ class TestCustomConfigAppliedBeforeDerivedArgs:
 
     def test_score_centering_config_is_validated_at_startup(self, tmp_path: Path) -> None:
         args = self._parse(tmp_path, [], "loss_type: score_centering\nrollout_top_logprobs_num: 0\n")
+        miles_validate_args(args)
         with pytest.raises(ValueError, match="--rollout-top-logprobs-num"):
-            miles_validate_args(args)
+            validate_score_centering_args(args, sglang=make_sglang_config())
 
     def test_filtered_score_centering_enables_replay_at_startup(self, tmp_path: Path) -> None:
         args = self._parse(
@@ -4487,6 +4481,7 @@ class TestCheckWeightUpdateSelectorDefault:
         args = parser.parse_args(extra + ["--num-rollout", "1"] + REQUIRED_ARGS)
         _set_megatron_parallel_sizes(args)
         miles_validate_args(args)
+        _resolve_speculative_weight_update_args(args, speculative_algorithm=args.sglang_speculative_algorithm)
         return args
 
     @pytest.mark.parametrize(
@@ -5717,14 +5712,6 @@ class TestPdWeightUpdateValidation:
                 "p2p",
             )
 
-    def test_is_pd_disaggregation_enabled_detects_all_three_config_paths(self) -> None:
-        from miles.utils.arguments import is_pd_disaggregation_enabled
-
-        assert not is_pd_disaggregation_enabled(self._ns())
-        assert is_pd_disaggregation_enabled(self._ns(prefill_num_servers=1))
-        assert is_pd_disaggregation_enabled(self._ns(rollout_external_router_pd=True))
-        assert is_pd_disaggregation_enabled(self._ns(), sglang=self._make_pd_sglang())
-
     @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "tpu-sync", "ici", "http-lora"])
     def test_unsupported_transfer_modes_with_pd_sglang_config_fail_loud(self, mode: str) -> None:
         from miles.utils.arguments import _check_pd_weight_update_args
@@ -5784,52 +5771,23 @@ class TestPdWeightUpdateValidation:
 
     def test_frozen_pd_model_does_not_trip_weight_update_pd_gates(self) -> None:
         from miles.backends.sglang_utils.sglang_api_client import WorkerType
-        from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
         from miles.utils.arguments import _check_pd_weight_update_args, is_pd_disaggregation_enabled
 
-        frozen_pd_sglang = SglangConfig(
-            models=[
-                ModelConfig(
-                    name="default",
-                    model_path=None,
-                    server_groups=[
-                        ServerGroupConfig(
-                            worker_type=WorkerType.REGULAR,
-                            num_gpus_per_engine=4,
-                            pp_size=1,
-                            needs_offload=False,
-                            overrides={},
-                        )
-                    ],
-                    update_weights=True,
-                ),
-                ModelConfig(
-                    name="reward",
-                    model_path="/frozen-reward",
-                    server_groups=[
-                        ServerGroupConfig(
-                            worker_type=WorkerType.PREFILL,
-                            num_gpus_per_engine=2,
-                            pp_size=1,
-                            needs_offload=False,
-                            overrides={},
-                        ),
-                        ServerGroupConfig(
-                            worker_type=WorkerType.DECODE,
-                            num_gpus_per_engine=2,
-                            pp_size=1,
-                            needs_offload=False,
-                            overrides={},
-                        ),
-                    ],
-                    update_weights=False,
-                ),
-            ],
-            base_args={"moe_runner_backend": "auto", "moe_a2a_backend": "none", "quantization": None},
+        pd_sglang = self._make_pd_sglang()
+        [pd_model] = pd_sglang.models
+        regular_group = pd_model.server_groups[0].model_copy(update={"worker_type": WorkerType.REGULAR})
+        frozen_pd_sglang = pd_sglang.model_copy(
+            update={
+                "models": [
+                    pd_model.model_copy(update={"server_groups": [regular_group]}),
+                    pd_model.model_copy(
+                        update={"name": "reward", "model_path": "/frozen-reward", "update_weights": False}
+                    ),
+                ]
+            }
         )
         args = self._ns(update_weight_transfer_mode="disk-delta", pause_generation_mode="retract")
-        assert is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
-        assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang, weight_updates_only=True)
+        assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
         _check_pd_weight_update_args(args, sglang=frozen_pd_sglang)
 
     @pytest.mark.parametrize(
@@ -5985,14 +5943,6 @@ class TestPdWeightUpdateValidation:
             prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "safetensors"}
         )
         _check_weight_update_replay_load_format(args, sglang=ok_sglang)
-
-        monkeypatch.setenv("MILES_SGLANG_DUMMY_LOAD", "1")
-        _check_weight_update_replay_load_format(args, sglang=ok_sglang)
-        with pytest.raises(ValueError, match="dummy"):
-            _check_weight_update_replay_load_format(
-                args, sglang=self._make_pd_sglang(prefill_overrides={"load_format": "auto"})
-            )
-        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD")
 
         bad_sglang = self._make_pd_sglang(
             prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "dummy"}

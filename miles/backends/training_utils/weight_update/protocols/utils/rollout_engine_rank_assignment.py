@@ -57,12 +57,9 @@ def assign_rollout_engine_ranks_for_data_replica(
     for rollout_engine_ind, gpu_count in enumerate(engine_gpu_counts):
         assert gpu_count > 0, f"rollout engine {rollout_engine_ind} has {gpu_count} GPUs; it needs at least one"
     layout_keys = tuple(engine_layout_keys) if engine_layout_keys is not None else ((),) * len(engine_gpu_counts)
-    assert len(layout_keys) == len(
-        engine_gpu_counts
-    ), f"got {len(layout_keys)} engine_layout_keys for {len(engine_gpu_counts)} rollout engines"
     targets = [
-        (layout_keys[rollout_engine_ind], rollout_engine_ind, rollout_engine_rank)
-        for rollout_engine_ind, gpu_count in enumerate(engine_gpu_counts)
+        (layout_key, rollout_engine_ind, rollout_engine_rank)
+        for rollout_engine_ind, (gpu_count, layout_key) in enumerate(zip(engine_gpu_counts, layout_keys, strict=True))
         for rollout_engine_rank in range(gpu_count)
     ]
     rollout_engine_indices_by_data_replica = [defaultdict(list) for _ in range(data_replica_size)]
