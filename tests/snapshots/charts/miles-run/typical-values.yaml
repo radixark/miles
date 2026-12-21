@@ -96,7 +96,7 @@ run:
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: 'false'
       SGLANG_MEMORY_SAVER_CUDA_GRAPH: 'true'
       SGLANG_RETURN_ORIGINAL_LOGPROB: '0'
-      SGLANG_TIMEOUT_KEEP_ALIVE: '60'
+      SGLANG_TIMEOUT_KEEP_ALIVE: '120'
     meta:
       gpu_ids: 0,1,2,3,4,5,6,7
     name: inference-engine-all-0-0
@@ -183,7 +183,7 @@ run:
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: 'false'
       SGLANG_MEMORY_SAVER_CUDA_GRAPH: 'true'
       SGLANG_RETURN_ORIGINAL_LOGPROB: '0'
-      SGLANG_TIMEOUT_KEEP_ALIVE: '60'
+      SGLANG_TIMEOUT_KEEP_ALIVE: '120'
     meta:
       gpu_ids: 0,1,2,3,4,5,6,7
     name: inference-engine-all-0-1

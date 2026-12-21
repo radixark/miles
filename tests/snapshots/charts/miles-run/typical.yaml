@@ -1390,7 +1390,7 @@ spec:
               - name: "SGLANG_RETURN_ORIGINAL_LOGPROB"
                 value: "0"
               - name: "SGLANG_TIMEOUT_KEEP_ALIVE"
-                value: "60"
+                value: "120"
               - name: MILES_POD_UID
                 valueFrom:
                   fieldRef:
@@ -1613,7 +1613,7 @@ spec:
               - name: "SGLANG_RETURN_ORIGINAL_LOGPROB"
                 value: "0"
               - name: "SGLANG_TIMEOUT_KEEP_ALIVE"
-                value: "60"
+                value: "120"
               - name: MILES_POD_UID
                 valueFrom:
                   fieldRef:

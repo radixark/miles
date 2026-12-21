@@ -171,7 +171,7 @@ def test_sglang_command_parses_cleanly_for_single_tp8_engine(monkeypatch: pytest
     assert "wait -n" not in cmd
     assert "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false" in cmd
     assert "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE=false" in cmd
-    assert "SGLANG_TIMEOUT_KEEP_ALIVE=60" in cmd
+    assert "SGLANG_TIMEOUT_KEEP_ALIVE=120" in cmd
     assert "SGLANG_RETURN_ORIGINAL_LOGPROB=0" in cmd
     assert "--tp-size 8" in shlex.join(shlex.split(cmd))
 
@@ -179,14 +179,14 @@ def test_sglang_command_parses_cleanly_for_single_tp8_engine(monkeypatch: pytest
 def test_sglang_external_engine_env_honors_caller_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     launcher, rec = _load_launcher(monkeypatch)
     monkeypatch.setenv("SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION", "true")
-    monkeypatch.setenv("SGLANG_TIMEOUT_KEEP_ALIVE", "120")
+    monkeypatch.setenv("SGLANG_TIMEOUT_KEEP_ALIVE", "180")
     monkeypatch.setenv("SGLANG_RETURN_ORIGINAL_LOGPROB", "1")
 
     launcher.sglang(model_name="Qwen3-4B", tp_size=8, ep_size=1)
     cmd = rec.commands[0]
     assert "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=true" in cmd
     assert "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE=false" in cmd
-    assert "SGLANG_TIMEOUT_KEEP_ALIVE=120" in cmd
+    assert "SGLANG_TIMEOUT_KEEP_ALIVE=180" in cmd
     assert "SGLANG_RETURN_ORIGINAL_LOGPROB=0" in cmd
 
 

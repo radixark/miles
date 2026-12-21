@@ -125,8 +125,8 @@ _EXTERNAL_ENGINE_ENV_DEFAULTS: dict[str, str] = {
     # Keep /health off the generation queue so sgl-router does not mark engines dead during weight syncs.
     "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
     "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
-    # Keep server-side idle connections open past the HTTP client's 5s expiry (#3982).
-    "SGLANG_TIMEOUT_KEEP_ALIVE": "60",
+    # Keep server-side idle connections open past httpx's 5s expiry and sgl-router/reqwest's 90s idle timeout (#3987).
+    "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
 }
 
 
