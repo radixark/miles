@@ -1,6 +1,7 @@
 """Qwen3.5 GDN and full attention with the original on-policy output projection and loss."""
 
 from common import F, c, conf, data, layout, name, path, raw, source_ids, torch, train
+from scripts.tpu.pruned_model import size_model_to_hf_config
 from torchtitan.models import qwen3_5
 
 from miles.backends.torchtitan_utils import true_on_policy as top
@@ -12,7 +13,7 @@ spec = qwen3_5.build_model_config(
 if "miles_source_layer_ids" in conf:
     spec.layers = [spec.layers[i] for i in source_ids]
 else:
-    c._size_model_to_hf_config(spec, hf_config=c.load_hf_config(str(path)), parallelism=c.ParallelismConfig())
+    size_model_to_hf_config(spec, hf_config=c.load_hf_config(str(path)), parallelism=c.ParallelismConfig())
 spec.enable_weight_tying = False
 c._disable_load_balancing(spec)
 c._replace_inner_attention(spec)
