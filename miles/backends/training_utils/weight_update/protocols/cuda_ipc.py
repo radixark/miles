@@ -97,13 +97,12 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
         self.use_distribute = len(rollout_engines) > colocate_engine_nums
         if self.use_distribute and lora_rollout_enabled(self.args):
             raise NotImplementedError("LoRA weight sync is not supported for hybrid colocated+distributed deployments")
-        # NCCL takes one group member per GPU, and the broadcast source is trainer rank 0 on GPU 0.
-        if 0 in engine_gpu_offsets[colocate_engine_nums:]:
+        # The engine on GPU 0 is larger than this trainer cell: CUDA IPC cannot cover it, and NCCL
+        # refuses to broadcast to it from rank 0 on the same GPU.
+        if engine_gpu_offsets and engine_gpu_offsets[0] == 0 and engine_gpu_counts[0] > total_actor_gpus:
             raise ValueError(
-                "An engine that starts on GPU 0 must fit in the trainer's process group (one cell under --indep-dp): "
-                "otherwise trainer rank 0 broadcasts to it over NCCL from a GPU the engine also uses, which NCCL "
-                f"refuses. Got {total_actor_gpus} trainer ranks and engine GPU counts {list(engine_gpu_counts)} at "
-                f"offsets {list(engine_gpu_offsets)}"
+                f"The engine on GPU 0 uses {engine_gpu_counts[0]} GPUs, but a trainer cell has only "
+                f"{total_actor_gpus}. It must fit in one trainer cell (TP x PP x CP ranks under --indep-dp)."
             )
 
         if self.use_distribute:

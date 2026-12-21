@@ -171,7 +171,7 @@ class TestConnect:
         engines = [MagicMock(name=f"engine{i}") for i in range(2)]
         protocol = self._make_protocol()
 
-        with pytest.raises(ValueError, match="starts on GPU 0 must fit"):
+        with pytest.raises(ValueError, match="uses 4 GPUs, but a trainer cell has only 2"):
             self._connect(
                 protocol,
                 engines,
