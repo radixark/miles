@@ -82,7 +82,8 @@ Use [Miles #5489](https://github.com/radixark/miles/pull/5489) and its parent ch
 | `disk-delta`, `http-lora`, `tpu-sync`, `ici` | No | The restrictions apply to updatable PD models. A frozen PD reward model alone does not restrict the actor's transfer mode. |
 | Different FP8 MoE scale formats | No | When UE8M0 requantization applies to blockwise FP8 experts, both pools must accept the same scale format. Different backends can still select the same format. |
 
-To verify a PD update, pass `--check-weight-update-equal`; the comparison runs
+To verify a PD update, pass `--check-weight-update-equal`. With
+[Miles #5493](https://github.com/radixark/miles/pull/5493), the comparison runs
 at startup before the cells are registered with the router.
 
 ## When PD is worth it
