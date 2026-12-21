@@ -531,6 +531,7 @@ def _text_decoder_config(tmp_path, text, model_type, family, ids, pruned_builder
 @pytest.mark.parametrize("moe", [False, True])
 @pytest.mark.parametrize("tiled", [False, True])
 def test_gemma_packed_decoder_matches_independent_documents(moe, tiled, pruned_builder, tmp_path, monkeypatch):
+    from miles.backends.torchtitan_utils.tiled_lm_head import install_tiled_lm_head
     from miles.platforms import current_platform
 
     monkeypatch.setattr(current_platform, "tile_gemma_attention", tiled)
@@ -579,6 +580,15 @@ def test_gemma_packed_decoder_matches_independent_documents(moe, tiled, pruned_b
         router = model.layers["0"].router
         for weight in (router.proj.weight, router.scale, router.per_expert_scale):
             assert weight.grad is not None and torch.isfinite(weight.grad).all()
+
+    model.zero_grad(set_to_none=True)
+    head = install_tiled_lm_head(model)
+    scores, _ = head(model(tokens, positions), tokens.roll(-1), 1.0, 7, False)
+    expected = logits.detach().log_softmax(-1).gather(1, tokens.roll(-1)[:, None]).squeeze(1)
+    torch.testing.assert_close(scores, expected, atol=1e-5, rtol=1e-5)
+    scores.sum().backward()
+    assert head.weight is model.tok_embeddings.weight
+    assert head.weight.grad.count_nonzero() > 0
 
 
 def test_qwen4_train_through_ple_gdn_and_indexed_attention(pruned_builder, tmp_path):
