@@ -183,3 +183,68 @@ def test_loss_mask_distill_skips_masked_answers():
     messages = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "OLD", "step_loss_mask": 0}, *tail]
     with pytest.raises(ValueError, match="step_loss_mask=1"):
         mask_generator.get_loss_mask(messages)
+
+
+# Generation blocks around what the model writes: the reply, its tool calls and the end token.
+_GENERATION_BLOCK_TEMPLATE = r"""
+{%- if tools -%}
+    {{- '<|im_start|>system\n' + tools | tojson + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {{- '<|im_start|>' + message['role'] + '\n' -}}
+    {%- if message['role'] == 'assistant' -%}
+        {%- generation -%}
+            {{- message['content'] -}}
+            {%- for tool_call in message['tool_calls'] or [] -%}
+                {{- '<tool_call>' + tool_call['function']['arguments'] | tojson + '</tool_call>' -}}
+            {%- endfor -%}
+            {{- '<|im_end|>' -}}
+        {%- endgeneration -%}
+    {%- else -%}
+        {{- message['content'] + '<|im_end|>' -}}
+    {%- endif -%}
+    {{- '\n' -}}
+{%- endfor -%}
+"""
+
+
+@pytest.fixture(scope="module")
+def chat_template_mask_generator(tmp_path_factory) -> MultiTurnLossMaskGenerator:
+    template_path = tmp_path_factory.mktemp("chat_template") / "generation_blocks.jinja"
+    template_path.write_text(_GENERATION_BLOCK_TEMPLATE)
+    tokenizer = load_tokenizer("Qwen/Qwen3-8B", chat_template_path=str(template_path))
+    return MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="chat_template")
+
+
+def test_loss_mask_chat_template_trains_generation_blocks(chat_template_mask_generator):
+    mask_generator = chat_template_mask_generator
+    tools = [{"type": "function", "function": {"name": "ls", "description": "", "parameters": {}}}]
+    # OpenAI wire format: the arguments are a JSON string and the call has no content.
+    tool_call = {"function": {"name": "ls", "arguments": '{"path": "."}'}, "id": "call_0", "type": "function"}
+    messages = [
+        {"role": "user", "content": "LIST FILES"},
+        {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        {"role": "tool", "content": "README.md"},
+        {"role": "assistant", "content": "ONE FILE"},
+    ]
+    token_ids, loss_mask = mask_generator.get_loss_mask(messages, tools=tools)
+    assert len(token_ids) == len(loss_mask)
+    assert '"name": "ls"' in mask_generator.tokenizer.decode(token_ids)
+    assert mask_generator.get_text_from_loss_mask(token_ids, loss_mask) == [
+        '<tool_call>{"path": "."}</tool_call><|im_end|>',
+        "ONE FILE<|im_end|>",
+    ]
+
+
+def test_loss_mask_chat_template_rejects_template_without_generation_blocks():
+    # The released Qwen3 template has none: Transformers warns and returns an all-zero mask.
+    mask_generator = MultiTurnLossMaskGenerator(load_tokenizer("Qwen/Qwen3-8B"), tokenizer_type="chat_template")
+    messages = [{"role": "user", "content": "QUESTION"}, {"role": "assistant", "content": "ANSWER"}]
+    with pytest.raises(ValueError, match="no generation blocks"):
+        mask_generator.get_loss_mask(messages)
+
+
+def test_loss_mask_chat_template_rejects_step_loss_mask(chat_template_mask_generator):
+    messages = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A", "step_loss_mask": 0}]
+    with pytest.raises(ValueError, match="step_loss_mask=0"):
+        chat_template_mask_generator.get_loss_mask(messages)
