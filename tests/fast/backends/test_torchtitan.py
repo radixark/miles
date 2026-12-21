@@ -763,6 +763,7 @@ def _config_args(*, update_weight_transfer_mode: str = "broadcast", **overrides:
     return Namespace(
         backend=TorchtitanArgsNamespace(**{**base, **overrides}),
         true_on_policy_mode=False,
+        log_probs_backend="torch",
         update_weight_transfer_mode=update_weight_transfer_mode,
     )
 
@@ -2105,3 +2106,26 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
         fake_trainer.parallelism = SimpleNamespace(get_optional_mesh=lambda axis: object() if axis == "pp" else None)
         with pytest.raises(NotImplementedError, match="does not support PP"):
             list(iterator.iter_hf_weights(None))
+
+
+@pytest.mark.parametrize("model", ["qwen3_5", "qwen3_6", "qwen3_8"])
+def test_tpu_tiled_head(on_tpu, monkeypatch, model):
+    monkeypatch.setattr(platforms.current_platform, "device_type", "tpu")
+    validate_torchtitan_args(_tpu_args(titan_model_name=model, log_probs_backend="fused_lm_head", entropy_coef=0.0))
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (dict(titan_model_name="qwen3"), "output layer"),
+        (dict(entropy_coef=0.1), "--entropy-coef"),
+        (dict(loss_type="score_centering"), "policy_loss"),
+        (dict(context_parallel_size=2), "TP=CP=1"),
+        (dict(titan_fp8_recipe="rowwise"), "FP8"),
+    ],
+)
+def test_tpu_tiled_head_rejects_unsupported_runs(on_tpu, monkeypatch, change, message):
+    monkeypatch.setattr(platforms.current_platform, "device_type", "tpu")
+    options = dict(titan_model_name="qwen3_6", log_probs_backend="fused_lm_head", entropy_coef=0.0)
+    with pytest.raises(ValueError, match=message):
+        validate_torchtitan_args(_tpu_args(**{**options, **change}))

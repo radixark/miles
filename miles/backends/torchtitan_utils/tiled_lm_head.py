@@ -1,0 +1,79 @@
+"""Score padded policy rows without keeping the full [tokens, vocabulary] projection for backward."""
+
+from functools import partial
+
+import torch
+import torch.nn.functional as F
+
+from miles.backends.training_utils.loss.hub.row_log_prob import _compiled
+
+# Bound a single fp32 score tile to 1 GiB at 8192 tokens in backward.
+_VOCAB_TILE = 32768
+
+
+def install_tiled_lm_head(model):
+    """Use TorchTitan's hidden-state output and let the loss call the original FSDP module."""
+    head = model.lm_head
+    if head.bias is not None:
+        raise ValueError("The tiled LM head requires a bias-free projection")
+    model._skip_lm_head = True
+    head.forward = partial(_score, head)
+    return head
+
+
+def _score(head, hidden, targets, temperature, chunk_size, with_entropy):
+    inv_t = 1.0 / temperature if temperature > 0 else 1.0
+    rows = chunk_size if chunk_size > 0 else 1024
+    return _TiledHead.apply(hidden, head.weight, targets, inv_t, rows, with_entropy)
+
+
+@_compiled
+def _score_rows(hidden, weight, targets, inv_t, with_entropy):
+    logits = F.linear(hidden, weight)
+    scores = logits.float() * inv_t
+    lse = torch.logsumexp(scores, dim=-1)
+    picked = logits.gather(-1, targets[:, None]).squeeze(-1).float()
+    entropy = lse - (torch.exp(scores - lse[:, None]) * scores).sum(-1) if with_entropy else None
+    return picked * inv_t - lse, entropy, lse
+
+
+@_compiled
+def _backward_columns(hidden, weight, targets, inv_t, lse, grad):
+    scores = F.linear(hidden, weight).float() * inv_t
+    # A label outside this tile contributes no hit. The normalizer covers the whole vocabulary.
+    ids = torch.arange(weight.size(0), device=targets.device, dtype=targets.dtype)
+    hit = (targets[:, None] == ids).float()
+    delta = ((hit - torch.exp(scores - lse[:, None])) * (grad * inv_t)[:, None]).to(weight.dtype)
+    return delta @ weight, delta.t() @ hidden
+
+
+class _TiledHead(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, weight, targets, inv_t, rows, with_entropy):
+        # Dynamo guards storage_offset. Copies give every full tile the same offset and one graph.
+        parts = [
+            _score_rows(x.clone(), weight, y.clone(), inv_t, with_entropy)
+            for x, y in zip(hidden.split(rows), targets.split(rows), strict=True)
+        ]
+        scores, entropies, normalizers = zip(*parts, strict=True)
+        ctx.save_for_backward(hidden, weight, targets, torch.cat(normalizers))
+        ctx.inv_t = inv_t
+        entropy = None
+        if with_entropy:
+            entropy = torch.cat(entropies)
+            ctx.mark_non_differentiable(entropy)
+        return torch.cat(scores), entropy
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad, _grad_entropy):
+        hidden, weight, targets, lse = ctx.saved_tensors
+        grad_hidden = torch.zeros_like(hidden, dtype=torch.float32)
+        grad_weight = []
+        # Recompute by columns so each weight row gets its full reduction over tokens exactly once.
+        for start in range(0, weight.size(0), _VOCAB_TILE):
+            tile = weight[start : start + _VOCAB_TILE].clone()
+            dx, dw = _backward_columns(hidden, tile, targets - start, ctx.inv_t, lse, grad.contiguous())
+            grad_hidden.add_(dx.float())
+            grad_weight.append(dw)
+        return grad_hidden.to(hidden.dtype), torch.cat(grad_weight), None, None, None, None

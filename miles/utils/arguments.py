@@ -1094,7 +1094,8 @@ def validate_log_probs_backend_args(args) -> None:
             f"--log-probs-backend {backend} needs --vocab-size (the HF config's vocab_size) on the megatron "
             "backend, to exclude Megatron's vocabulary padding from the softmax."
         )
-    if backend == "fused_lm_head":
+    # TorchTitan validates the static TPU head alongside its parallelism and padded-row requirements.
+    if backend == "fused_lm_head" and args.train_backend != "torchtitan":
         _validate_fused_lm_head_args(args)
 
 
