@@ -20,7 +20,7 @@ ARG SGLANG_REPO=https://github.com/sgl-project/sglang.git
 ARG SGLANG_COMMIT=8a834e3b274f8e3e0588b8f2d63d15d42ad7f8ae
 ARG SGL_KERNEL_ZIP=https://github.com/sgl-project/sgl-kernel-npu/releases/download/2026.11.0.post15/sgl-kernel-npu-2026.11.0.post15-torch2.13.0-py312-cann9.2.0-950-aarch64.zip
 ARG FLA_REPO=https://github.com/fla-org/flash-linear-attention.git
-ARG FLA_COMMIT=de9f182aaa2cfcb6af854f76d9f831cd662d747a
+ARG FLA_COMMIT=31b6474d72bad421e2edcdf4d02e6c9c7a15ee57
 
 ENV PIP_INDEX_URL=${PIP_INDEX_URL}
 ENV SGLANG_BUILD_RUST_EXTS=none

@@ -37,7 +37,7 @@ Start from the 950 image, which carries torch 2.13.0, torch_npu 2.13.0, CANN 9.2
 | triton / triton-ascend | 3.6.0 / 3.6.0; the Ascend wheel carries the patched `libtriton.so` and is installed after triton |
 | sgl-kernel-npu wheel | `2026.11.0.post15-torch2.13.0-py312-cann9.2.0-950-aarch64` |
 | SGLang | main or nightly containing `sgl-project/sglang#51818`, pinned at `8a834e3` |
-| flash-linear-attention | main at `de9f182`, installed without dependencies; supplies the Ascend GDN kernels |
+| flash-linear-attention | main at `31b6474`, installed without dependencies; supplies the Ascend GDN kernels |
 | miles | `pip install -e .` from this checkout |
 
 torch/torch_npu below 2.13 do not provide `torch.accelerator`'s memory APIs, which this target
