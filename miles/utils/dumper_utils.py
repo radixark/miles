@@ -84,8 +84,9 @@ async def configure_sglang(args: Namespace) -> None:
 async def _wait_registered_worker_urls(args: Namespace) -> list[str]:
     from miles.rollout.inference_rollout.inference_rollout_train import get_worker_urls
 
-    expected = args.init_expected_num_cells
-    expected_worker_count = expected[args.sglang.models[0].name] if isinstance(expected, dict) else expected
+    expected_worker_count = args.init_expected_num_cells
+    if isinstance(expected_worker_count, dict):
+        expected_worker_count = expected_worker_count[args.sglang.models[args.sglang.primary_model_index].name]
     assert expected_worker_count is not None, "the dumper needs the run's own engines, but none are expected"
 
     async def _attempt(_remaining_seconds: float) -> list[str]:
