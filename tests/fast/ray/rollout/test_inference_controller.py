@@ -133,10 +133,7 @@ class _RecordingServer:
 
     @property
     def engine_worker_types(self) -> list[WorkerType]:
-        return [
-            WorkerType(cell.meta.worker_type) if hasattr(cell.meta, "worker_type") else WorkerType.REGULAR
-            for cell in self.engine_cells
-        ]
+        return [WorkerType.REGULAR for _ in self.engine_cells]
 
     async def offload(self, tags=None):
         self.calls.append(("offload",))
