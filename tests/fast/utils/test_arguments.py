@@ -5724,48 +5724,20 @@ class TestPdWeightUpdateValidation:
 
     def test_frozen_pd_model_does_not_trip_weight_update_pd_gates(self) -> None:
         from miles.backends.sglang_utils.sglang_api_client import WorkerType
-        from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
         from miles.utils.arguments import _check_pd_weight_update_args, is_pd_disaggregation_enabled
 
-        frozen_pd_sglang = SglangConfig(
-            models=[
-                ModelConfig(
-                    name="default",
-                    model_path=None,
-                    server_groups=[
-                        ServerGroupConfig(
-                            worker_type=WorkerType.REGULAR,
-                            num_gpus_per_engine=4,
-                            pp_size=1,
-                            needs_offload=False,
-                            overrides={},
-                        )
-                    ],
-                    update_weights=True,
-                ),
-                ModelConfig(
-                    name="reward",
-                    model_path="/frozen-reward",
-                    server_groups=[
-                        ServerGroupConfig(
-                            worker_type=WorkerType.PREFILL,
-                            num_gpus_per_engine=2,
-                            pp_size=1,
-                            needs_offload=False,
-                            overrides={},
-                        ),
-                        ServerGroupConfig(
-                            worker_type=WorkerType.DECODE,
-                            num_gpus_per_engine=2,
-                            pp_size=1,
-                            needs_offload=False,
-                            overrides={},
-                        ),
-                    ],
-                    update_weights=False,
-                ),
-            ],
-            base_args={"moe_runner_backend": "auto", "moe_a2a_backend": "none", "quantization": None},
+        pd_sglang = self._make_pd_sglang()
+        [pd_model] = pd_sglang.models
+        regular_group = pd_model.server_groups[0].model_copy(update={"worker_type": WorkerType.REGULAR})
+        frozen_pd_sglang = pd_sglang.model_copy(
+            update={
+                "models": [
+                    pd_model.model_copy(update={"server_groups": [regular_group]}),
+                    pd_model.model_copy(
+                        update={"name": "reward", "model_path": "/frozen-reward", "update_weights": False}
+                    ),
+                ]
+            }
         )
         args = self._ns(update_weight_transfer_mode="disk-delta", pause_generation_mode="retract")
         assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
