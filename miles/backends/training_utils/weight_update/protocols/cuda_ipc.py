@@ -17,6 +17,7 @@ from miles.backends.training_utils.weight_update.protocol import WeightTransferP
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
 from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.utils import async_utils
+from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.lora.utils import lora_rollout_enabled
 
 try:
@@ -182,17 +183,110 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
             )
             if futures_distributed:
                 futures = (futures or []) + futures_distributed
+        self._wait_for_receivers(futures)
+        del long_lived_tensors
+
+    def _wait_for_receivers(self, futures: list[Future]) -> None:
         check_weight_sync_results(async_utils.wait_futures(futures or []), is_lora=False)
         # Only the gather source receives the engine RPC future, but every rank
         # owns storage referenced by the gathered CUDA IPC handles. Keep each
         # producer bucket alive until its consumer has completed the import.
         if self._ipc_gather_group is not None:
             dist.barrier(group=self._ipc_gather_group)
-        del long_lived_tensors
 
     def after_engines_resumed(self) -> None:
         torch.cuda.ipc_collect()
         torch.cuda.empty_cache()
+
+
+class UpdateWeightFromLocalExperts(UpdateWeightFromTensor):
+    """One full engine per PP stage. SGLang loads flattened_bucket[tp_rank] on the same GPU."""
+
+    required_placement = WeightUpdatePlacement(gather_pp=True, gather_ep=False)
+    supports_lora = False
+
+    def connect(
+        self,
+        rollout_engines: Sequence[SGLangApiClient],
+        engine_gpu_counts: Sequence[int] | None,
+        engine_gpu_offsets: Sequence[int] | None,
+        engine_cell_ids: Sequence[str],
+        parallel_state: ParallelState,
+        placement: WeightUpdatePlacement,
+        selector: str,
+    ) -> None:
+        width = self.args.rollout_num_gpus_per_engine
+        if not (
+            placement == self.required_placement
+            and parallel_state.ep.size == width
+            and len(rollout_engines) * width == dist.get_world_size()
+            and engine_gpu_counts is not None
+            and list(engine_gpu_counts) == [width] * len(rollout_engines)
+            and engine_gpu_offsets is not None
+            and list(engine_gpu_offsets) == list(range(0, dist.get_world_size(), width))
+            and len(set(engine_cell_ids)) == len(engine_cell_ids) == len(rollout_engines)
+        ):
+            raise ValueError("EP-local IPC needs complete, contiguous engines aligned with trainer EP")
+        super().connect(
+            rollout_engines,
+            engine_gpu_counts,
+            engine_gpu_offsets,
+            engine_cell_ids,
+            parallel_state,
+            placement,
+            selector,
+        )
+        # Validate the live layout on every (re)connect. Per-engine overrides can differ from launch flags.
+        with _agree_on_ipc_result():
+            if dist.get_rank() == self._ipc_gather_src:
+                info = async_utils.submit(self._ipc_engine.get_server_info()).result()
+                _validate_local_receiver(info, width)
+
+    def _wait_for_receivers(self, futures: list[Future]) -> None:
+        with _agree_on_ipc_result():
+            replies = async_utils.wait_futures(futures)
+            check_weight_sync_results(replies, is_lora=False)
+            if dist.get_rank() == self._ipc_gather_src and (
+                not replies
+                or any(not isinstance(reply, dict) or reply.get("success") is not True for reply in replies)
+            ):
+                raise RuntimeError("Missing EP-local IPC acknowledgement")
+
+
+@contextmanager
+def _agree_on_ipc_result() -> Iterator[None]:
+    # All PP columns must stop together on an RPC failure. The vote also keeps the IPC
+    # storage alive until every engine finishes importing it.
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    ok = torch.tensor(int(error is None), device="cpu")
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=get_gloo_group())
+    if not ok.item():
+        raise RuntimeError("EP-local IPC failed on a rollout engine") from error
+
+
+def _validate_local_receiver(info: dict[str, Any], width: int) -> None:
+    # Each TP rank must own exactly its contiguous EP interval for the entire session.
+    expected = {
+        "tp_size": width,
+        "ep_size": width,
+        "pp_size": 1,
+        "dp_size": 1,
+        "init_expert_location": "trivial",
+        "ep_num_redundant_experts": 0,
+        "enable_eplb": False,
+        "ep_join_mode": None,
+        "elastic_ep_initial_size": None,
+        "dwdp_size": 1,
+        "kt_weight_path": None,
+        "speculative_algorithm": None,
+    }
+    invalid = [key for key, value in expected.items() if key not in info or info[key] != value]
+    if invalid:
+        raise ValueError(f"EP-local IPC needs static expert placement; incompatible server fields: {invalid}")
 
 
 def _send_to_colocated_engine(

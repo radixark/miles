@@ -19,6 +19,7 @@ from miles.backends.megatron_utils.megatron_to_hf import (
     convert_to_hf,
     pending_conversion_pieces,
 )
+from miles.backends.megatron_utils.megatron_to_hf.kimi_k3 import expert_prefix
 from miles.backends.megatron_utils.named_weights import named_params_and_buffers
 from miles.backends.megatron_utils.sglang import monkey_patch_torch_reductions
 from miles.backends.megatron_utils.update_weight.expert_gather import ExpertGather
@@ -26,9 +27,10 @@ from miles.backends.megatron_utils.update_weight.hf_weight_iterator import (
     MegatronHfWeightIteratorBase,
     _iter_mm_tower_units,
 )
-from miles.backends.training_utils.parallel import get_parallel_state
+from miles.backends.training_utils.parallel import ParallelState, get_parallel_state
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.hf_weight_iterator.bucketing import ReplicaSpread
+from miles.backends.training_utils.weight_update.protocol_registry import EP_LOCAL_MODE
 from miles.backends.training_utils.weight_update.protocols.utils.data_replica import get_data_replica_rank_and_size
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, is_mxfp4_compressed_target
@@ -52,10 +54,14 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
     @classmethod
     def build(cls, args, model, *, required_placement, model_name, quantization_config):
         parallel = get_parallel_state()
-        # An expert is whole only after the ETP gather, and then on every rank of its ETP group; after a PP gather
-        # every rank of a PP group holds every stage's experts. Either way which rank would yield an expert is not
-        # defined, so the experts are gathered across EP as well.
-        if parallel.etp.size > 1 or (required_placement.gather_pp and parallel.pp.size > 1):
+        # ETP and PP gathers create multiple copies without a unique sender. Aligned IPC can
+        # keep the PP copies: each stage feeds a different engine with identical EP ownership.
+        if parallel.etp.size > 1 or (
+            required_placement.gather_pp
+            and not required_placement.gather_ep
+            and parallel.pp.size > 1
+            and args.update_weight_transfer_mode != EP_LOCAL_MODE
+        ):
             required_placement = dataclasses.replace(required_placement, gather_ep=True)
         return super().build(
             args,
@@ -92,6 +98,12 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
         non_expert_infos, expert_infos = _get_megatron_local_param_infos(
             self.args, self.model, gather_pp=self.placement.gather_pp
         )
+        if (
+            self.placement.gather_pp
+            and not self.placement.gather_ep
+            and self.args.update_weight_transfer_mode == EP_LOCAL_MODE
+        ):
+            expert_infos = self._checked_expert_infos(parallel, expert_infos)
         ep_size = parallel.ep.size
         self._non_expert_batches = _pack_param_infos_by_size(self.args, non_expert_infos)
         self._expert_batches = []
@@ -136,6 +148,67 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
                 )
                 for batches in itertools.zip_longest(*owner_batches, fillvalue=())
             ]
+
+    def _checked_expert_infos(self, parallel: ParallelState, infos: list[ParamInfo]) -> list[ParamInfo]:
+        # The engine-wide IPC gather and the trainer-wide ACK must see identical bucket counts.
+        # Agree once before any rank enters an expert gather with an incomplete roster.
+        try:
+            ordered = self._aligned_expert_infos(parallel, infos)
+            layout = tuple((info.dtype, info.shape) for info in ordered[:2])
+            if any((info.dtype, info.shape) != layout[i % 2] for i, info in enumerate(ordered)):
+                raise ValueError("Non-uniform expert projection layout")
+            signature = (len(ordered), layout, self.args.update_weight_buffer_size)
+        except ValueError as exc:
+            ordered = []
+            signature = str(exc)
+        signatures = [None] * dist.get_world_size()
+        dist.all_gather_object(signatures, signature, group=get_gloo_group())
+        for rank, other in enumerate(signatures):
+            if isinstance(other, str):
+                raise ValueError(f"EP-local IPC rank {rank}: {other}")
+            if other != signatures[0]:
+                raise ValueError(f"EP-local IPC expert layout differs on rank {rank}")
+        return ordered
+
+    def _aligned_expert_infos(self, parallel: ParallelState, infos: list[ParamInfo]) -> list[ParamInfo]:
+        """A PP column must own the same expert interval at every stage, in identical bucket order."""
+        ep, pp = parallel.ep, parallel.pp
+        if not (
+            self.model_name == "kimi_k31"
+            and is_mxfp4_compressed_target(self.quantization_config)
+            and self.packed_weight_basenames
+            and self.args.backend.num_experts
+            and parallel.etp.size == 1
+            and parallel.edp is not None
+            and parallel.edp.size == 1
+            and ep.size > 1
+            and ep.size * pp.size == dist.get_world_size()
+            and ep.rank == dist.get_rank() % ep.size
+        ):
+            raise ValueError("EP-local IPC needs Kimi K3.1 MXFP4, ETP1, EDP1 and aligned PP/EP ranks")
+        owners = set(range(ep.rank, dist.get_world_size(), ep.size))
+        if pp.size > 1 and (pp.group is None or set(dist.get_process_group_ranks(pp.group)) != owners):
+            raise ValueError("EP-local IPC needs the same expert owner throughout the pipeline")
+        count, remainder = divmod(self.args.backend.num_experts, ep.size)
+        if not count or remainder or not infos:
+            raise ValueError("EP-local IPC needs equal, non-empty expert shards")
+        # Numerical order avoids different bucket boundaries when global IDs span different digit counts.
+        by_name = {info.name: info for info in infos}
+        ordered = []
+        for layer in range(1, self.args.backend.num_layers):  # Layer zero is dense.
+            for expert in range(ep.rank * count, (ep.rank + 1) * count):
+                prefix = expert_prefix(layer, expert)
+                if any(f"{prefix}.w{i}" not in self.packed_weight_basenames for i in (1, 2, 3)):
+                    raise ValueError(f"Missing MXFP4 projection for {prefix}")
+                for fc in (1, 2):
+                    name = f"module.module.decoder.layers.{layer}.mlp.experts.linear_fc{fc}.weight{expert}"
+                    info = by_name.get(name)
+                    if info is None or info.src_rank not in owners:
+                        raise ValueError(f"Missing or misrouted expert parameter: {name}")
+                    ordered.append(info)
+        if len(ordered) != len(infos):
+            raise ValueError("Unexpected or duplicate EP-local expert parameters")
+        return ordered
 
     def _iter_hf_param_units(self, weights, *, materialize):
         rank = dist.get_rank()
