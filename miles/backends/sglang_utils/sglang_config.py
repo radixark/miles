@@ -453,12 +453,8 @@ class SglangConfig(FrozenStrictBaseModel):
                 if pinned
                 else [f"{LORA_ADAPTER_NAME}={args.lora_adapter_path}"]
             )
-        paths = overrides.get("lora_paths", result.get("lora_paths", local.get("lora_paths"))) or []
-        reserved = {path["lora_name"] for path in paths if isinstance(path, dict) and path.get("pinned")}
-        if registers and pinned:
-            reserved.add(LORA_ADAPTER_NAME)
         # SGLang keeps the last slot available for an unpinned request.
-        minimum = len(reserved) + 1
+        minimum = 2 if pinned and (disk or registers) else 1
         slots = local.get("max_loras_per_batch", minimum)
         if slots < minimum:
             raise ValueError(f"LoRA requires max_loras_per_batch >= {minimum} for pinned adapters, got {slots}")

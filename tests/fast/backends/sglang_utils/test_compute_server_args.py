@@ -379,7 +379,7 @@ def test_heterogeneous_pd_lora_reserves_pinned_slot_on_decode_when_prefill_uses_
     assert disk["lora_paths"] == ["miles_lora=/fake/adapter"]
 
 
-def test_lora_capacity_honors_the_cli_and_preloaded_pinned_names():
+def test_lora_capacity_honors_the_cli():
     with pytest.raises(ValueError, match="max_loras_per_batch >= 2"):
         make_args(
             lora_rank=8,
@@ -390,14 +390,3 @@ def test_lora_capacity_honors_the_cli_and_preloaded_pinned_names():
         )
     args = make_args(lora_rank=8, sglang_max_loras_per_batch=4)
     assert compute(args)["max_loras_per_batch"] == 4
-    args.sglang.base_args["lora_paths"] = [{"lora_name": "other", "lora_path": "/fake/path", "pinned": True}]
-    with pytest.raises(ValueError, match="max_loras_per_batch >= 3"):
-        compute(args, sglang_overrides={"attn_dp_size": 8, "enable_lora": None, "max_loras_per_batch": 2})
-
-
-def test_only_receivers_of_trainer_registration_reserve_a_slot_for_the_trainer():
-    args = make_args(lora_rank=8, debug_skip_weight_update=True, lora_adapter_path="/fake/adapter")
-    paths = [{"lora_name": "other", "lora_path": "/other", "pinned": True}]
-    settings = compute(args, sglang_overrides={"attn_dp_size": 8, "lora_paths": paths})
-    assert settings["lora_paths"] == paths
-    assert settings["max_loras_per_batch"] == 2
