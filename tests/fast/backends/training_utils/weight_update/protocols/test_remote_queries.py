@@ -81,7 +81,7 @@ class TestQueriesGiveUpOnBrokenCells:
             )
             == {}
         )
-        assert p2p_protocol.P2PTransport(mooncake_module.MooncakeTransport()).connect(
+        assert p2p_protocol.P2PTransport(mooncake_module.MooncakeTransport()).query_shards(
             {cell.cell_id: cell}, [cell.cell_id], assignments, ["target"]
         ) == {"target": {0: []}}
         assert api.calls == []
