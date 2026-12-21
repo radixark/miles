@@ -11,11 +11,6 @@ for bigger agentic workloads.
 # default (Qwen3.5-35B-A3B), in_place pause + broadcast weight transfer
 python run_random_async_3node.py
 
-# retract pause + p2p weight transfer
-python run_random_async_3node.py \
-    --pause-generation-mode retract \
-    --update-weight-transfer-mode p2p
-
 # swap in a different model
 python run_random_async_3node.py \
     --model-name Qwen3.5-35B-A3B --megatron-model-type qwen3.5-35B-A3B
