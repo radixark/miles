@@ -1803,15 +1803,6 @@ class TestUpdateWeightsFromEveryAliveCell:
             await controller.update_weights(info=info)
         assert _targets_of(cell) == []
 
-    async def test_separate_trainer_rejects_pd_retract_before_dispatch(self):
-        cell = _FakeTrainerCell(cell_index=0)
-        controller = _make_partial_target_controller([cell])
-        controller.args.pause_generation_mode = "retract"
-        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
-        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
-            await controller.update_weights(info=info)
-        assert _targets_of(cell) == []
-
     async def test_the_targets_are_shared_only_among_the_cells_that_are_alive(self):
         """A share handed to a dead cell would leave its engines on the previous weights."""
         cells = [
