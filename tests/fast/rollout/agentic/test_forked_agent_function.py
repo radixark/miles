@@ -43,7 +43,6 @@ from miles.utils.test_utils import forked_agent_function_stubs as forked_stubs
 register_cpu_ci(est_time=30, suite="stage-b-cpu", labels=["rollout"])
 
 THREAD_AT_IMPORT = "miles.utils.test_utils.forked_agent_function_thread_at_import"
-NATIVE_THREAD_AT_IMPORT = "miles.utils.test_utils.forked_agent_function_native_thread_at_import"
 EXIT_AT_IMPORT = "miles.utils.test_utils.forked_agent_function_exit_at_import"
 SLOW_IMPORT = "miles.utils.test_utils.forked_agent_function_slow_import"
 CHILD_AT_IMPORT = "miles.utils.test_utils.forked_agent_function_child_at_import"
@@ -316,14 +315,6 @@ def test_the_forked_agent_process_dies_with_the_rollout_process(tmp_path):
         rollout.wait()
     agent_pid = int(pid_file.read_text())
     assert asyncio.run(subproc_tests._wait_until_gone(agent_pid, timeout_s=10)), "the agent outlived its rollout"
-
-
-def test_a_preload_that_starts_a_native_thread_falls_back_to_subproc(caplog):
-    if not sys.platform.startswith("linux"):
-        pytest.skip("native threads are counted on Linux only")
-    reported = asyncio.run(_call(NATIVE_THREAD_AT_IMPORT))
-    assert reported["ppid"] == os.getpid(), "the call should fall back to subproc, a process the rollout started"
-    assert f"importing {NATIVE_THREAD_AT_IMPORT} started a thread" in caplog.text
 
 
 def test_a_preload_whose_import_needs_a_missing_module_fails_the_call(tmp_path, monkeypatch):

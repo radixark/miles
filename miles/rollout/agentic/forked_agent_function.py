@@ -303,17 +303,16 @@ async def _recv_exactly(connection: socket.socket, size: int) -> bytes | None:
 
 def _forkserver_main(parent_pid: int, control: socket.socket, modules: list[str]) -> None:
     _die_with_parent(parent_pid)
-    # the server's own imports, miles' and their dependencies', leave native threads of their own (a BLAS pool),
-    # with which every fork has run; only the threads a preload adds count
-    native_threads = _native_thread_count()
     for module in modules:
         try:
             _import_longest_prefix(module)
         except BaseException:
             control.sendall(pickle.dumps(("error", traceback.format_exc())))
             _exit(1)
-        # a process forked while another thread holds a lock can deadlock on it
-        if threading.active_count() > 1 or _native_thread_count() > native_threads:
+        # A process forked while another thread holds a lock can deadlock on it. Only Python's threads count:
+        # native pools such as numpy's BLAS threads prepare for fork themselves, and nearly every agent stack
+        # imports numpy.
+        if threading.active_count() > 1:
             control.sendall(pickle.dumps(("threads", f"importing {module} started a thread")))
             _exit(0)
     # what the imports printed would otherwise stay buffered, and every fork would write it again
@@ -339,14 +338,6 @@ def _import_longest_prefix(path: str) -> None:
             if error.name is None or not (prefix == error.name or prefix.startswith(f"{error.name}.")):
                 raise
     importlib.import_module(parts[0])
-
-
-def _native_thread_count() -> int:
-    # threading counts Python's threads only; Linux's count also has native ones, such as a BLAS or RPC pool
-    try:
-        return len(os.listdir("/proc/self/task"))
-    except FileNotFoundError:  # not Linux: Python's count alone
-        return 0
 
 
 def _serve_forks(control: socket.socket) -> NoReturn:
