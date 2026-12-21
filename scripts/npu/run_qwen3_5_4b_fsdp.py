@@ -5,8 +5,10 @@ The jobs are separate processes that the launcher pins with the platform visible
 card; start one process per engine card. Weights return through the platform's default `broadcast` mode, a HCCL
 weight group between the trainer and the engine.
 
-Run `prepare` once (it only checks the local model and dataset, no download when they already exist), then `sglang`
-in its own shell (it stays in the foreground), then `train`.
+Start Ray first, one slot per trainer card (starting Ray while the engine runs can abort it), then run `prepare`
+once (it only checks the local model and dataset, no download when they already exist), then `sglang` in its own
+shell (it stays in the foreground), then `train` with `MILES_SCRIPT_EXTERNAL_RAY=1` so it reuses that Ray cluster
+instead of restarting it.
 
 Args:
   --model-dir / --model-name: directory holding the local checkpoint and its subdirectory. Default to
@@ -19,8 +21,10 @@ Args:
   --extra-args: more train.py flags, appended last.
 
 Examples:
+  ray start --head --node-ip-address 127.0.0.1 --num-gpus 1 --disable-usage-stats
+  python scripts/npu/run_qwen3_5_4b_fsdp.py prepare
   python scripts/npu/run_qwen3_5_4b_fsdp.py sglang --engine-device 1
-  python scripts/npu/run_qwen3_5_4b_fsdp.py train --trainer-device 0
+  MILES_SCRIPT_EXTERNAL_RAY=1 python scripts/npu/run_qwen3_5_4b_fsdp.py train --trainer-device 0
 """
 
 import os
@@ -163,6 +167,8 @@ def _cards(value: str) -> list[str]:
     cards = [part.strip() for part in value.split(",") if part.strip()]
     if not cards or any(not card.isdigit() for card in cards):
         raise typer.BadParameter(f"expected comma-separated card ids, got {value!r}")
+    if len(set(cards)) != len(cards):
+        raise typer.BadParameter(f"duplicate card ids in {value!r}")
     return cards
 
 
@@ -327,6 +333,10 @@ def train(args: ScriptArgs):
     _require(args.data_path, "dataset")
     os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
     engine_cards = _cards(args.engine_device)
+    trainer_cards = _cards(args.trainer_device)
+    shared_cards = sorted(set(trainer_cards) & set(engine_cards))
+    if shared_cards:
+        raise typer.BadParameter(f"trainer and engine cards overlap: {','.join(shared_cards)}")
     engine_addrs = " ".join(f"http://127.0.0.1:{args.sglang_port + index}" for index in range(len(engine_cards)))
     train_args = " ".join(
         [

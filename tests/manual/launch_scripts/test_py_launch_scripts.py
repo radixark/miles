@@ -8,6 +8,7 @@ import pytest
 from tests.fast.launch_scripts.py_harness import (
     CLEARED_ENV,
     FROZEN_HARDWARE,
+    Recording,
     call_entrypoint,
     format_recording,
     freeze_environment,
@@ -244,3 +245,17 @@ class TestDiscovery:
         import miles.utils.external_utils.command_utils as command_utils
 
         assert command_utils.ExecuteTrainConfig().num_nodes == 1
+
+
+def test_the_interpreter_path_is_normalised_in_recordings(tmp_path):
+    """Two virtualenv interpreter paths must record the same text."""
+    recording = Recording(
+        commands=[
+            "/opt/venv-a/bin/python -m sglang.launch_server --port 31001",
+            "/opt/venv-b/bin/python3.12 -m sglang.launch_server --port 31001",
+        ],
+        pseudo_files=[],
+    )
+    text = format_recording(recording, sandbox=tmp_path)
+    assert text.count("<PYTHON> -m sglang.launch_server") == 2
+    assert "/opt/venv" not in text
