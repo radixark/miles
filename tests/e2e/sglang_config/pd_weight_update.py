@@ -14,7 +14,6 @@ def run_pd_training(*, test_file: str, num_gpus: int, layout_args: str, train_sc
     backend.hf_download_dataset("zhuzilin/gsm8k", data_dir=data_dir)
 
     # Start from the same HF weights so --ci-test can check the first transfer on each engine.
-    # Require prompt KV version metrics as well as successful training after the next transfer.
     backend.execute_train(
         train_script=train_script,
         num_gpus_per_node=num_gpus,
@@ -34,7 +33,7 @@ def run_pd_training(*, test_file: str, num_gpus: int, layout_args: str, train_sc
             "--pause-generation-mode in_place --namespaced-radix-cache "
             "--sglang-disaggregation-transfer-backend mooncake_tcp "
             "--sglang-mem-fraction-static 0.3 --sglang-max-running-requests 32 "
-            "--sglang-enable-prefill-weight-versions --ci-test "
+            "--ci-test "
             f"{layout_args} {command_utils.get_default_wandb_args(test_file)}"
         ),
     )

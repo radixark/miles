@@ -12,14 +12,24 @@ register_cuda_ci(
 )
 
 
+def check_decode_versions(rollout_id, args, samples, rollout_extra_metrics, rollout_time) -> bool:
+    # Fresh weights start at version 0. Each synchronous rollout trains exactly one global batch.
+    assert samples
+    for sample in samples:
+        versions = {span.version for span in sample.all_weight_version_spans}
+        assert versions == {str(rollout_id)}, f"{rollout_id=} {versions=}"
+    return False
+
+
 if __name__ == "__main__":
-    # No generation crosses a sync update. The prefill and decode versions must agree.
     run_pd_training(
         test_file=__file__,
         num_gpus=2,
         train_script="train.py",
         layout_args=(
             "--actor-num-gpus-per-node 2 --indep-dp --colocate --no-offload-rollout "
-            "--prefill-num-servers 1 --num-rollout 2 --ci-assert-prefill-lag-max 0"
+            "--prefill-num-servers 1 --num-rollout 2 "
+            "--custom-rollout-log-function-path "
+            "tests.e2e.sglang_config.test_pd_colocated_weight_update.check_decode_versions"
         ),
     )

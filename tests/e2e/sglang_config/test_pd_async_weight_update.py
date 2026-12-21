@@ -26,7 +26,7 @@ sglang:
 
 
 if __name__ == "__main__":
-    # Pre-existing requests can finish on newer weights after an in-place pause.
+    # Compare both engines with an HF reload after every sync, even with requests in flight.
     run_pd_training(
         test_file=__file__,
         num_gpus=4,
@@ -35,6 +35,7 @@ if __name__ == "__main__":
             "--actor-num-gpus-per-node 1 --rollout-num-gpus 3 "
             f"--sglang-config {command_utils.encode_pseudo_file(PD_CONFIG)} "
             "--update-weight-transfer-mode broadcast_packed --fully-async "
-            "--num-rollout 4 --ci-assert-prefill-lag-max 3"
+            "--num-rollout 4 "
+            f"--check-weight-update-replay-dir /root/shared_data/pd-replay-{command_utils.create_run_id()}"
         ),
     )
