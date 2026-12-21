@@ -11,11 +11,13 @@ import torch_tpu  # noqa: F401
 from safetensors import safe_open
 from stage import snapshot
 from tokenizers import Tokenizer
+from tools.fp8_cast_bf16 import FP8_BLOCK, dequant_fp8_block
 from torchtitan.distributed.spmd_types import _spmd_mesh_stack
 
 from miles.backends.torchtitan_utils import compat
 from miles.backends.torchtitan_utils import config as c  # noqa: F401
 from miles.kernels.tpu.moe import grouped_experts
+from miles.utils.mxfp4 import dequantize_mxfp4
 
 if int(os.getenv("WORLD_SIZE", "1")) != 1:
     raise ValueError("selected-layer checks require one rank")
@@ -55,11 +57,10 @@ def raw(k):
 def weight(k):
     w = raw(k)
     if w.dtype == torch.float8_e4m3fn:
-        scale = raw(k + "_scale_inv" if k + "_scale_inv" in layout else k[:-6] + "scale").float()
-        a, b = w.shape
-        rows, cols = conf["quantization_config"]["weight_block_size"]
-        scale = scale.repeat_interleave(rows, 0).repeat_interleave(cols, 1)
-        return (w.float() * scale[:a, :b]).bfloat16()
+        scale = raw(k + "_scale_inv" if k + "_scale_inv" in layout else k[:-6] + "scale")
+        block = conf["quantization_config"]["weight_block_size"]
+        assert block == [FP8_BLOCK, FP8_BLOCK], f"expected [{FP8_BLOCK}, {FP8_BLOCK}] FP8 block, got {block}"
+        return dequant_fp8_block(w, scale)
     return w
 
 
@@ -205,15 +206,10 @@ def load(layer, prefix):
     return layer
 
 
-lut = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6])
-
-
 def unpack(w, s):
-    if s.dtype == torch.uint8:
-        s = s.view(torch.float8_e8m0fnu)
-    a = w.view(torch.uint8)
-    bits = torch.stack((a & 15, a >> 4), -1).view(*s.shape, -1)
-    return (lut[bits.int()] * s.float().unsqueeze(-1)).flatten(-2).bfloat16()
+    cols = w.shape[-1] * 2
+    assert cols % s.shape[-1] == 0, (w.shape, s.shape)
+    return dequantize_mxfp4(w.view(torch.uint8), s.view(torch.uint8), cols // s.shape[-1])
 
 
 def single(n):
