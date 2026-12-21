@@ -320,10 +320,10 @@ def execute():
     check_gpu_delta_performance(
         U,
         f"/root/delta-updates/{RUN_ID}/gpu_delta",
-        max_prepare_s=1.0,
-        max_pause_s=0.1,
-        max_apply_and_resume_s=0.15,
-        max_encoding_stage_wall_s=1.0,
+        max_prepare_s=0.75,
+        max_pause_s=0.08,
+        max_apply_and_resume_s=0.1,
+        max_encoding_stage_wall_s=0.9,
         checkpoint_dir=f"/root/shared_data/{RUN_ID}/checkpoints",
     )
 
