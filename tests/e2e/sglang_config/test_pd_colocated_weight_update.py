@@ -27,7 +27,9 @@ if __name__ == "__main__":
         num_gpus=2,
         train_script="train.py",
         layout_args=(
-            "--actor-num-gpus-per-node 2 --indep-dp --colocate --no-offload-rollout "
+            # Independent cells know their DP layout only on the training side.
+            "--actor-num-gpus-per-node 2 --indep-dp --delay-split-train-data-by-dp "
+            "--colocate --no-offload-rollout "
             "--prefill-num-servers 1 --num-rollout 2 "
             "--custom-rollout-log-function-path "
             "tests.e2e.sglang_config.test_pd_colocated_weight_update.check_decode_versions"

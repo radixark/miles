@@ -35,7 +35,8 @@ if __name__ == "__main__":
             "--actor-num-gpus-per-node 1 --rollout-num-gpus 3 "
             f"--sglang-config {command_utils.encode_pseudo_file(PD_CONFIG)} "
             "--update-weight-transfer-mode broadcast_packed --fully-async "
-            "--num-rollout 4 "
+            # Keep one batch in flight without issuing samples beyond the ownership check's window.
+            "--num-rollout 4 --async-submit-within-staleness --max-weight-staleness 1 "
             f"--check-weight-update-replay-dir /root/shared_data/pd-replay-{command_utils.create_run_id()}"
         ),
     )
