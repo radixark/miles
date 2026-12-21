@@ -7,8 +7,15 @@ import torch.nn.functional as F
 
 from miles.backends.training_utils.loss.hub.row_log_prob import _compiled
 
-# Bound a single fp32 score tile to 1 GiB at 8192 tokens in backward.
 _VOCAB_TILE = 32768
+
+
+def _vocab_tile(tokens: int) -> int:
+    # Keep each fp32 score tile within 1 GiB, halving to retain aligned widths on longer sequences.
+    columns = _VOCAB_TILE
+    while columns > 1 and tokens * columns > 2**28:
+        columns //= 2
+    return columns
 
 
 def install_tiled_lm_head(model):
@@ -87,9 +94,11 @@ class _TiledHead(torch.autograd.Function):
         grad_hidden = torch.zeros_like(hidden, dtype=torch.float32)
         grad_weight = []
         # Recompute by columns so each weight row gets its full reduction over tokens exactly once.
-        for start in range(0, weight.size(0), _VOCAB_TILE):
-            tile = weight[start : start + _VOCAB_TILE].clone()
-            dx, dw = _backward_columns(hidden, tile, targets - start, ctx.inv_t, lse, grad.contiguous(), ctx.cap)
+        columns = _vocab_tile(hidden.size(0))
+        grad = grad.contiguous()
+        for start in range(0, weight.size(0), columns):
+            tile = weight[start : start + columns].clone()
+            dx, dw = _backward_columns(hidden, tile, targets - start, ctx.inv_t, lse, grad, ctx.cap)
             grad_hidden.add_(dx.float())
             grad_weight.append(dw)
         return grad_hidden.to(hidden.dtype), torch.cat(grad_weight), None, None, None, None, None
