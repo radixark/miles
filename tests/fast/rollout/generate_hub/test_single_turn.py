@@ -574,7 +574,7 @@ class TestMultimodal:
         Image.new("RGB", (64, 64), color="red").save(image_path)
         multimodal_inputs = {"images": [str(image_path)]}
         # Only the request Miles builds is under test, so the flag goes onto the parsed args: on the command line the
-        # argument check would reject it, since token space runs on the Megatron backend only.
+        # argument check would reject it, since token space runs on the Megatron and FSDP backends only.
         args = generation_env.args.model_copy(update={"multimodal_token_space_processing": True})
         env = replace(generation_env, args=args)
 
