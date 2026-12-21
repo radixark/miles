@@ -28,12 +28,8 @@ and its parent changes. Set `--pause-generation-mode in_place`. The [PD guide](/
 TP4 prefill and TP8 decode configuration. Both engines have a rank zero, but
 one needs a quarter of a TP-sharded tensor and the other needs an eighth.
 
-On a distributed connection, training rank zero queries `/server_info` and
-shares the layout inputs and failed engine indices over Gloo. Each sender
-groups its assignments by layout before looking up remote shards by rank.
-It caches `ModelReplicas` by runner role and layout, sharing transfer buffers
-between them. Both Mooncake and NIXL can carry the weight updates. The KV
-transfer backend is a separate choice.
+Both Mooncake and NIXL can carry the weight updates. The KV transfer backend is
+a separate choice.
 
 ## How It Works
 
