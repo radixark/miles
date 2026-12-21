@@ -48,10 +48,11 @@ Deadlines per launcher are in `pr-test-tpu.yml`'s `plan` step (download, both co
 
 ## Pruned rows
 
-`pruned:<model>` enables `--ci-test` to verify the engine's weight version after updates. Each rollout takes one
-optimizer step. After training, `tests/ci/tpu_metrics.py` checks that gradient norm, PPO KL, absolute train/rollout
-log-probability difference and train/rollout KL each have one finite value per expected step. A zero gradient is
-valid when rewards are uniform within each group.
+`pruned:<model>` enables `--ci-test` to verify the engine's weight version after updates. Labeled PRs run one
+representative per architecture family (`pruned:DeepSeek-V3.1`, `pruned:Qwen3.5-122B-A10B`); nightly runs all five.
+Each rollout takes one optimizer step. After training, `tests/ci/tpu_metrics.py` checks that gradient norm, PPO KL,
+absolute train/rollout log-probability difference and train/rollout KL each have one finite value per expected step.
+A zero gradient is valid when rewards are uniform within each group.
 
 ## True on-policy rows
 

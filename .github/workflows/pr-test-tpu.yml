@@ -94,8 +94,15 @@ jobs:
           timeout[pruned:Qwen3.5-122B-A10B]=180
           timeout[pruned:Qwen3.5-35B-A3B]=180
           timeout[pruned:Qwen3.5-397B-A17B]=180
-          # the map is the one row list: nightly and run-ci-tpu run every row it has
+          # the map is the full nightly row list; PRs skip same-architecture pruned variants to spare the shared pool
           all="${!timeout[*]}"
+          pr_rows=""
+          for entry in $all; do
+            case "$entry" in
+              pruned:DeepSeek-R1-0528|pruned:Qwen3.5-35B-A3B|pruned:Qwen3.5-397B-A17B) ;;
+              *) pr_rows="${pr_rows} ${entry}" ;;
+            esac
+          done
           recipe=smoke
           compile_cache_bucket=""
           case "$EVENT_NAME" in
@@ -106,7 +113,7 @@ jobs:
                   echo "::error::TPU CI cannot run on a fork PR (no cluster credentials); push the branch to radixark/miles"
                   exit 1
                 fi
-                selected="$all"
+                selected="${pr_rows# }"
                 recipe=two_step
                 # sglang-torchtpu's CI bucket, writable by every tpu-ci pod; objects expire after 7 days
                 compile_cache_bucket=sglang-torchtpu-ci-compile-cache
