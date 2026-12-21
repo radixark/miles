@@ -419,6 +419,8 @@ def parse_args_and_get_parser(
         validate_kernel_backend_args(args)
         validate_platform_args(args)
 
+    current_platform.validate_profiler_args(args)
+
     if backend != "megatron":
         training_backend_arg_names.update(
             {
