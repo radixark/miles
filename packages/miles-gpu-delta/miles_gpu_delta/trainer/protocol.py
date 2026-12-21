@@ -12,6 +12,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
 import time
 import uuid
 from collections import Counter
@@ -29,7 +30,7 @@ from miles_gpu_delta.trainer.weights_export import GPU_DELTA_FORMAT, GpuDeltaWei
 from miles_gpu_delta.utils import encoder as gpu_delta_encoder
 from miles_gpu_delta.utils import publication as gpu_delta_publication
 from miles_gpu_delta.utils.admission import validate_gpu_delta_args
-from miles_gpu_delta.utils.transfer import preferred_device_numa
+from miles_gpu_delta.utils.memory import PinnedHostSlab
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
@@ -89,6 +90,27 @@ _PLAIN_FLOAT_DTYPE_BY_SAFETENSORS_DTYPE = {
 }
 
 
+def _canonical_nbytes(spec) -> int:
+    return math.prod(spec["shape"]) * gpu_delta_publication.DTYPE_BYTES[spec["dtype"]]
+
+
+def _allocate_snapshot_slab(ordered_names, sizes, device_index, pin: bool = True):
+    """Sub-allocate 16-byte-aligned views for ``ordered_names`` inside one exact ``PinnedHostSlab``."""
+    offsets = []
+    total = 0
+    for name in ordered_names:
+        nbytes = sizes[name]
+        if nbytes:
+            offset = (total + 15) // 16 * 16
+            total = offset + nbytes
+        else:
+            offset = total
+        offsets.append((name, offset, nbytes))
+    slab = PinnedHostSlab(total, device_index=device_index, pin=pin)
+    views = {name: slab.tensor[offset : offset + nbytes] for name, offset, nbytes in offsets}
+    return slab, views
+
+
 class _CheckpointBase:
     """Each canonical tensor's HF base, read pageably from the checkpoint as a batch asks for it."""
 
@@ -134,23 +156,31 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._frame_bytes = gpu_delta_publication.configured_frame_bytes()
         # Trainer-only (--train-env-vars) values never reach driver admission; reject them before baseline capture.
         gpu_delta_publication.configured_skip_payload_hash()
-        self._keep_hf_base = gpu_delta_publication.configured_keep_hf_base()
+        configured_keep_hf_base = gpu_delta_publication.configured_keep_hf_base()
+        args_dict = vars(args)
+        wants_delta_exports = args_dict.get("save_engine_weights_format") == GPU_DELTA_FORMAT and bool(
+            args_dict.get("save_engine_weights_interval")
+        )
+        self._keep_hf_base = wants_delta_exports if configured_keep_hf_base is None else configured_keep_hf_base
         self._checkpoint_locations = None
         if (
-            not self._keep_hf_base
-            and getattr(args, "save_engine_weights_format", None) == GPU_DELTA_FORMAT
-            and getattr(args, "save_engine_weights_interval", None)
+            configured_keep_hf_base is False
+            and wants_delta_exports
             and (not dist.is_initialized() or dist.get_rank() == 0)
         ):
             logger.warning(
                 "[gpu delta] GPU_DELTA_KEEP_HF_BASE=0 with --save-engine-weights-format %s re-reads --hf-checkpoint "
-                "on every export; keep GPU_DELTA_KEEP_HF_BASE=1 if host RAM permits",
+                "on every export; keep GPU_DELTA_KEEP_HF_BASE=auto or 1 if host RAM permits",
                 GPU_DELTA_FORMAT,
             )
         self.codec = self._initial_sync_codec
         self._snapshot = {}
+        self._snapshot_slab = None
         self._next_snapshot = {}
-        self._hf_snapshot = {}
+        self._next_snapshot_slab = None
+        self._hf_snapshot = None
+        self._hf_snapshot_slab = None
+        self._owned_names = []
         self._source_step = None
         self._snapshot_step = None
         self._target_step = None
@@ -178,6 +208,23 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._post_write_hook = None
         if args.custom_update_weight_post_write_path:
             self._post_write_hook = load_function(args.custom_update_weight_post_write_path)
+
+    def close(self):
+        """Release worker pools and owned host slabs immediately."""
+        for pool in (self._encoder_pool, self._raw_pool):
+            if pool is not None:
+                pool.shutdown(wait=False)
+        self._encoder_pool = self._raw_pool = None
+        self._snapshot = {}
+        self._next_snapshot = {}
+        self._hf_snapshot = None
+        self._recovery_payload = None
+        for slab in (self._snapshot_slab, self._next_snapshot_slab, self._hf_snapshot_slab):
+            if slab is not None:
+                slab.close()
+        self._snapshot_slab = self._next_snapshot_slab = self._hf_snapshot_slab = None
+        for encoder in self._gpu_encoders.values():
+            encoder.clear_host_slab()
 
     def __del__(self):
         for pool in (self._encoder_pool, self._raw_pool):
@@ -345,6 +392,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             )
             if self._gpu_batch_names and self._encoder_pool is None:
                 self._encoder_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-encode")
+            self._ensure_next_snapshot()
         except Exception as error:
             self._error = error
         try:
@@ -355,9 +403,25 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             raise
         return True
 
+    def _ordered_snapshot_names(self):
+        if self._gpu_batch_names or self._raw_names:
+            return [name for batch in self._gpu_batch_names for name in batch] + list(self._raw_names)
+        return list(self._snapshot)
+
+    def _ensure_next_snapshot(self, device_index=None):
+        """Allocate one contiguous exact-size pinned slab for ``_next_snapshot`` in batch order."""
+        if len(self._next_snapshot) == len(self._snapshot):
+            return
+        ordered = self._ordered_snapshot_names()
+        sizes = {name: self._snapshot[name].numel() for name in ordered}
+        if device_index is None and torch.cuda.is_available():
+            device_index = torch.cuda.current_device()
+        self._next_snapshot_slab, self._next_snapshot = _allocate_snapshot_slab(ordered, sizes, device_index, pin=True)
+
     def _capture_buckets(self, iter_buckets):
-        """Read the HF prior of every tensor this rank owns, in one traversal of the export."""
+        """Read the HF prior of every tensor this rank owns into one contiguous pinned slab."""
         self._capturing = True
+        self._owned_names = []
         try:
             with ExitStack() as cleanup:
                 try:
@@ -372,6 +436,26 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                         self.send_bucket(bucket)
                 if self._error is not None:
                     raise self._error
+                self._prepare_gpu_schedule(self._owned_names)
+                ordered = self._ordered_snapshot_names()
+                sizes = {name: _canonical_nbytes(self._plan[name]) for name in ordered}
+                dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else None
+                slab, views = _allocate_snapshot_slab(ordered, sizes, dev_idx, pin=True)
+                try:
+                    for name in ordered:
+                        original = gpu_delta_publication.read_canonical_tensor(
+                            self._read_baseline, name, self._plan[name]
+                        )
+                        view = views[name]
+                        if original.nbytes != view.numel():
+                            raise ValueError(f"Canonical tensor byte count differs for {name}")
+                        if view.numel():
+                            np.copyto(view.numpy(), original)
+                except Exception:
+                    slab.close()
+                    raise
+                self._snapshot_slab = slab
+                self._snapshot = views
         finally:
             self._capturing = False
             self._read_baseline = None
@@ -379,10 +463,13 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
     def _capture_baseline(self, iter_buckets):
         with _collective_phase("baseline capture"):
             self._capture_buckets(iter_buckets)
-            self._prepare_gpu_schedule()
         inventory = _gather_all(list(self._snapshot))
         names = [name for shard in inventory for name in shard]
         if len(set(names)) != len(names) or set(names) != set(self._plan):
+            if self._snapshot_slab is not None:
+                self._snapshot_slab.close()
+                self._snapshot_slab = None
+            self._snapshot = {}
             missing = sorted(set(self._plan) - set(names))
             extra = sorted(set(names) - set(self._plan))
             duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
@@ -391,10 +478,12 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             )
         self._stream_id = _on_root(lambda: uuid.uuid4().hex)
         self._stream_dir = Path(self.args.update_weight_disk_dir) / self._stream_id
-        # Rolling and immutable snapshots share the startup allocation until
-        # the first commit, which must not recycle this storage for a new target.
-        # Without GPU_DELTA_KEEP_HF_BASE it does, and HF-relative payloads read the base from the checkpoint.
+        # Rolling and immutable snapshots share the startup slab until the first commit.
+        # When retained (GPU_DELTA_KEEP_HF_BASE=1, or auto with gpu-delta exports), commit 1
+        # unpins this slab in place instead of recycling it; otherwise commit 1 recycles it and
+        # rare HF-relative exports read from --hf-checkpoint via _CheckpointBase.
         self._hf_snapshot = self._snapshot if self._keep_hf_base else None
+        self._hf_snapshot_slab = self._snapshot_slab if self._keep_hf_base else None
         self._baseline_captured = True
         if dist.get_rank() == 0:
             logger.info(
@@ -475,20 +564,14 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                     raise ValueError(f"Duplicate canonical tensor owner for {name!r}")
                 self._seen.add(name)
                 if self._capturing:
-                    original = gpu_delta_publication.read_canonical_tensor(self._read_baseline, name, self._plan[name])
-                    dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else None
-                    with preferred_device_numa(dev_idx):
-                        self._snapshot[name] = torch.from_numpy(original).pin_memory()
+                    self._owned_names.append(name)
                     continue
                 if name not in self._snapshot:
                     raise ValueError(f"Canonical ownership changed for {name!r}")
                 flat = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
                 if name not in self._next_snapshot:
                     dev_idx = flat.device.index if flat.device.type == "cuda" else None
-                    with preferred_device_numa(dev_idx):
-                        self._next_snapshot[name] = torch.empty(
-                            self._snapshot[name].numel(), dtype=torch.uint8, device="cpu", pin_memory=True
-                        )
+                    self._ensure_next_snapshot(device_index=dev_idx)
                 staged[name] = flat
             except Exception as error:
                 self._error = error
@@ -634,7 +717,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             self._writer.add_raw_xor_tensor(name, np.bitwise_xor(self._snapshot[name].numpy(), current), spec)
         self._raw_cpu_write_s = time.monotonic() - started
 
-    def _prepare_gpu_schedule(self):
+    def _prepare_gpu_schedule(self, names=None):
         """Partition immutable owner geometry once, before the first update.
 
         Cache names in baseline callback order rather than lexical order or
@@ -644,15 +727,20 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         limit = self.args.update_weight_buffer_size
         if limit <= 0:
             raise ValueError("GPU delta requires a positive update_weight_buffer_size")
+        owned = list(self._snapshot) if names is None else list(names)
+        sizes = {
+            name: (self._snapshot[name].numel() if name in self._snapshot else _canonical_nbytes(self._plan[name]))
+            for name in owned
+        }
         raw_names, batches, batch, size = [], [], [], 0
-        for name in self._snapshot:
+        for name in owned:
             encoding = self._plan[name]["encoding"]
             if encoding == "xor_raw_bytes":
                 raw_names.append(name)
                 continue
             if encoding != "xor_bytes":
                 raise ValueError(f"Unsupported GPU delta encoding for {name!r}: {encoding!r}")
-            nbytes = self._snapshot[name].numel()
+            nbytes = sizes[name]
             if batch and size + nbytes > limit:
                 batches.append(tuple(batch))
                 batch, size = [], 0
@@ -663,9 +751,9 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._raw_names, self._gpu_batch_names = tuple(raw_names), tuple(batches)
         self._batch_by_name = {name: index for index, names in enumerate(batches) for name in names}
         self._batch_remaining = [len(names) for names in batches]
-        sorted_names = sorted(self._snapshot)
-        self._owner_canonical_bytes = sum(tensor.nbytes for tensor in self._snapshot.values())
-        self._owner_raw_bytes = sum(self._snapshot[name].nbytes for name in raw_names)
+        sorted_names = sorted(owned)
+        self._owner_canonical_bytes = sum(sizes.values())
+        self._owner_raw_bytes = sum(sizes[name] for name in raw_names)
         self._owner_raw_mask = np.fromiter(
             (self._plan[name]["encoding"] == "xor_raw_bytes" for name in sorted_names),
             dtype=bool,
@@ -721,8 +809,19 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
 
     def _commit_baseline(self, active=None):
         """Advance the baseline only after receiver activation succeeds."""
-        reusable = {} if self._snapshot is self._hf_snapshot else self._snapshot
+        if self._snapshot is self._hf_snapshot:
+            if self._hf_snapshot_slab is not None:
+                # Retained HF base is only needed for rare exports/recovery; unpin in place without copying.
+                self._hf_snapshot_slab.unpin()
+            reusable, reusable_slab = {}, None
+        else:
+            reusable, reusable_slab = self._snapshot, self._snapshot_slab
         self._snapshot, self._next_snapshot = self._next_snapshot, reusable
+        self._snapshot_slab, self._next_snapshot_slab = self._next_snapshot_slab, reusable_slab
+        if self._publication_version == 0 and self._initial_sync_codec != self._update_codec:
+            initial_encoder = self._gpu_encoders.get(self._initial_sync_codec)
+            if initial_encoder is not None:
+                initial_encoder.clear_host_slab()
         self._snapshot_step = self._source_step
         self._target_step = None
         self._base_stream_id = self._stream_id
@@ -748,7 +847,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             started = time.monotonic()
             if self._keep_hf_base:
                 base_ctx = nullcontext(self._hf_snapshot)
-            elif self._snapshot_step is None:
+            elif self._snapshot_step is None and self._publication_version == 0:
                 # Before the first commit, _snapshot still holds the pinned startup HF base.
                 base_ctx = nullcontext(self._snapshot)
             else:

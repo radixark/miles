@@ -373,3 +373,126 @@ def test_device_empty_validates_shape_dtype_device_and_handles_zero(monkeypatch)
     monkeypatch.setattr(torch, "empty", lambda shape, **kw: calls.append((shape, kw)) or sentinel)
     assert memory.device_empty((0, 4), dtype=torch.int64, device="cuda:0") is sentinel
     assert calls == [((0, 4), {"dtype": torch.int64, "device": torch.device("cuda:0")})]
+
+
+@pytest.mark.parametrize("pin,registration_failure", [(False, False), (True, False), (True, True)])
+def test_pinned_host_slab_registration_in_place_unpin_and_close(monkeypatch, pin, registration_failure):
+    import torch
+
+    from miles_gpu_delta.utils import transfer
+
+    calls = []
+    contexts = [17]
+
+    def register(address, size, flags):
+        assert flags == 0 and size >= 4096 and size % mmap.PAGESIZE == 0
+        calls.append(("register", address, size))
+        return (int(registration_failure),)
+
+    def unregister(address):
+        assert contexts[-1] == 17
+        calls.append(("unregister", address))
+        return (0,)
+
+    def push(context):
+        contexts.append(context)
+        calls.append(("push", context))
+        return (0,)
+
+    def pop():
+        context = contexts.pop()
+        calls.append(("pop", context))
+        return 0, context
+
+    monkeypatch.setattr(
+        memory,
+        "_driver",
+        lambda: SimpleNamespace(
+            cuMemHostRegister=register,
+            cuMemHostUnregister=unregister,
+            cuCtxGetCurrent=lambda: (0, contexts[-1]),
+            cuCtxPushCurrent=push,
+            cuCtxPopCurrent=pop,
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: memory.contextlib.nullcontext())
+    monkeypatch.setattr(transfer, "preferred_device_numa", lambda _: memory.contextlib.nullcontext())
+
+    with pytest.raises(ValueError, match="nonnegative"):
+        memory.PinnedHostSlab(-1)
+
+    empty = memory.PinnedHostSlab(0, device_index=0, pin=pin)
+    assert empty.capacity == 0 and empty.tensor.numel() == 0 and not empty.registered
+    empty.unpin()
+    empty.close()
+
+    if registration_failure:
+        with pytest.raises(RuntimeError, match="cuMemHostRegister"):
+            memory.PinnedHostSlab(5000, device_index=0, pin=True)
+        assert len(calls) == 1 and calls[0][0] == "register"
+        return
+
+    slab = memory.PinnedHostSlab(5000, device_index=0, pin=pin)
+    assert slab.nbytes == 5000 and slab.capacity >= 5000 and slab.capacity % mmap.PAGESIZE == 0
+    assert slab.registered is pin
+    slab.tensor[:4].copy_(torch.tensor([11, 22, 33, 44], dtype=torch.uint8))
+    escaped = slab.tensor[:4]
+
+    contexts[-1] = 31  # Unpin may run from another thread.
+    slab.unpin()
+    slab.unpin()  # Idempotent.
+    assert not slab.registered and contexts == [31]
+    # Unpinning in place preserves exact bytes without copying.
+    assert slab.tensor[:4].tolist() == [11, 22, 33, 44]
+    assert escaped.tolist() == [11, 22, 33, 44]
+
+    # Escaped view prevents immediate BufferError failure on close and stays readable.
+    slab.close()
+    assert slab.tensor is None and slab._mapping is None
+    assert escaped.tolist() == [11, 22, 33, 44]
+    del escaped
+
+    expected = [("register", slab.address, slab.capacity), ("push", 17), ("unregister", slab.address), ("pop", 17)]
+    assert calls == (expected if pin else [])
+
+
+def test_chunked_pinned_slab_and_pinned_byte_buffer_shrink(monkeypatch):
+    import torch
+
+    from miles_gpu_delta.utils import transfer
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    chunked = memory.ChunkedPinnedSlab(chunk_bytes=64, pin=False, align=16)
+    a = chunked.alloc(10)
+    b = chunked.alloc(20)
+    c = chunked.alloc(100)  # Exceeds chunk_bytes -> dedicated chunk.
+    z = chunked.alloc(0)
+    assert a.numel() == 10 and b.numel() == 20 and c.numel() == 100 and z.numel() == 0
+    assert a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+    assert (b.data_ptr() - a.data_ptr()) == 16
+    assert c.untyped_storage().data_ptr() != a.untyped_storage().data_ptr()
+    assert len(chunked._slabs) == 2
+    a.fill_(7)
+    b.fill_(9)
+    assert a.tolist() == [7] * 10 and b.tolist() == [9] * 20
+    chunked.unpin()
+    chunked.close()
+    assert chunked._slabs == []
+
+    buf = transfer.PinnedByteBuffer(align_bytes=4096, shrink_min_bytes=16384, shrink_after=2)
+    big = buf.view(32768)
+    assert buf.capacity == 32768 and big.numel() == 32768
+    del big
+    # First small use does not shrink yet (avoids thrashing on a one-off small step).
+    small1 = buf.view(4096)
+    assert buf.capacity == 32768 and small1.numel() == 4096
+    del small1
+    # Second consecutive small use <= capacity // 4 shrinks down with 2x headroom.
+    small2 = buf.view(4096)
+    assert buf.capacity == 8192 and small2.numel() == 4096
+    del small2
+    buf.clear()
+    assert buf.capacity == 0
