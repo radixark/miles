@@ -117,3 +117,48 @@ def test_convert_end_to_end_block_sizes_and_text_config(tmp_path, config, expect
 def test_non_square_block_size_fails():
     with pytest.raises(AssertionError, match="expected square weight_block_size"):
         _resolve_fp8_block_size({"quantization_config": {"weight_block_size": [64, 128]}})
+
+
+def test_non_expert_shard_copied_without_loading(tmp_path, monkeypatch):
+    import tools.convert_mxfp4_to_fp8 as mod
+
+    torch.manual_seed(0)
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+
+    out_dim, in_dim = 128, 128
+    codes = torch.randint(0, 16, (out_dim, in_dim))
+    exponents = torch.randint(122, 132, (out_dim, in_dim // 32), dtype=torch.uint8)
+    scale = torch.exp2(exponents.float() - 127)
+    packed = _pack_e2m1(codes)
+    engram = torch.randn(16, 16).bfloat16()
+
+    expert_shard = "model-00001-of-00002.safetensors"
+    engram_shard = "model-00002-of-00002.safetensors"
+    save_file({"layers.0.ffn.experts.0.w1.weight": packed, "layers.0.ffn.experts.0.w1.scale": scale}, str(src / expert_shard))
+    save_file({"layers.14.engram.embed.weight": engram}, str(src / engram_shard))
+    (src / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "layers.0.ffn.experts.0.w1.weight": expert_shard,
+                    "layers.0.ffn.experts.0.w1.scale": expert_shard,
+                    "layers.14.engram.embed.weight": engram_shard,
+                }
+            }
+        )
+    )
+    (src / "config.json").write_text(json.dumps({"quantization_config": {"weight_block_size": [32, 32]}}))
+
+    loaded_paths = []
+    orig_load_file = mod.load_file
+
+    def tracked_load_file(path, device="cpu"):
+        loaded_paths.append(path)
+        return orig_load_file(path, device=device)
+
+    monkeypatch.setattr(mod, "load_file", tracked_load_file)
+    mod.main(str(src), str(dst), device="cpu")
+
+    assert all(engram_shard not in p for p in loaded_paths)
+    assert torch.equal(load_file(str(dst / engram_shard))["layers.14.engram.embed.weight"], engram)

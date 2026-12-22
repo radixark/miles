@@ -12,6 +12,7 @@ python tools/convert_mxfp4_to_fp8.py --model-dir <mxfp4-hf> --save-dir <fp8-hf>
 
 import json
 import os
+import shutil
 from argparse import ArgumentParser
 from pathlib import Path
 
@@ -104,6 +105,13 @@ def main(model_dir: str, save_dir: str, device: str):
     fp4_scales = {name.removesuffix(".weight") + ".scale" for name in fp4_weights}
 
     for shard_name in tqdm(shard_names):
+        with safe_open(f"{model_dir}/{shard_name}", framework="pt") as f:
+            shard_keys = set(f.keys())
+        # Non-expert shards (e.g. ~100 GB Engram tables) can exceed single-GPU VRAM; copy them untouched.
+        if shard_keys.isdisjoint(fp4_weights) and shard_keys.isdisjoint(fp4_scales):
+            shutil.copy2(f"{model_dir}/{shard_name}", f"{save_dir}/{shard_name}")
+            continue
+
         state_dict = load_file(f"{model_dir}/{shard_name}", device=device)
         new_state_dict = {}
         for name, tensor in state_dict.items():
@@ -121,6 +129,9 @@ def main(model_dir: str, save_dir: str, device: str):
             else:
                 new_state_dict[name] = tensor
         save_file(new_state_dict, f"{save_dir}/{shard_name}")
+        del state_dict, new_state_dict
+        if device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     (Path(save_dir) / "model.safetensors.index.json").write_text(
         json.dumps({"metadata": {}, "weight_map": weight_map}, indent=2) + "\n"
