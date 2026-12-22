@@ -37,7 +37,12 @@ from tests.ci.ci_register import register_cuda_ci
 
 from miles.backends.megatron_utils.parallel import PackedSeqParamsWithHostCuSeqlens
 from miles_plugins.models.deepseek_v4.ops.thd_utils import get_q_positions_thd
-from miles_plugins.models.deepseek_v4_1.deepseek_v4_1 import DeepSeekV41Attention, V41Runtime
+from miles_plugins.models.deepseek_v4_1.deepseek_v4_1 import (
+    DeepSeekV41Attention,
+    V41Runtime,
+    v41_pack_carry,
+    v41_unpack_carry,
+)
 from miles_plugins.models.deepseek_v4_1.engram import DeepSeekV41Engram, compute_hash_multipliers
 
 register_cuda_ci(
@@ -227,12 +232,25 @@ def check_engram_hash():
     )
 
 
+def check_candidate_carry():
+    # An odd number of flags needs a padding byte in the BF16 carry.
+    runtime = V41Runtime()
+    runtime.candidates = torch.rand(1, 5, 3, device="cuda") > 0.5
+    hidden = torch.randn(5, 1, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    plan = SimpleNamespace(input_ids=False, latent_keys=(), index_k_keys=(), topk=False, candidates=True)
+    packed = v41_pack_carry(hidden, runtime, plan)
+    restored = V41Runtime()
+    assert torch.equal(v41_unpack_carry(packed, restored, HIDDEN), hidden)
+    assert torch.equal(restored.candidates, runtime.candidates)
+
+
 def main():
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl", timeout=timedelta(seconds=600))
     cp_sizes = sorted({1, *(cp for cp in (2, 4) if world % cp == 0)})
     failed = []
+    check_candidate_carry()
     engram_ok = check_engram_hash()
     if rank == 0:
         print(f"engram hash: {'ok' if engram_ok else 'FAIL'}")
