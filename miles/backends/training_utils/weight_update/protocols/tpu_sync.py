@@ -1,7 +1,7 @@
 """Weight sync over tpu-sync: trainer FSDP/EP local shards -> rollout TP/EP slices over DCN.
 
 Rank 0 hosts an in-process tpu-sync RaidenController; each trainer rank collects its
-local FSDP / EP dim-0 shards from ``iter_hf_weights`` (zero full-model All-Gather),
+local FSDP / EP single-axis shards from ``iter_hf_weights`` (zero full-model All-Gather),
 binds them in ``after_base_weights()``, registers once, and rank 0 coordinates one
 resharded transfer to all connected SGLang-TorchTPU engines via /plugin_weight_update
 (tpu_sync.init_receiver / prepare_receive / install).
@@ -16,6 +16,7 @@ import threading
 import time
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -60,29 +61,47 @@ def _run_d2h(synchronizer) -> None:
         raise RuntimeError(f"[tpu-sync] D2H failed: {future.error_message()}")
 
 
-def _fsdp_dim0_block(param: torch.Tensor) -> tuple[int, int] | None:
-    """Return ``(count, index)`` if this rank holds even dim-0 block ``index`` of ``count``, else ``None``."""
+class _ShardBlock(NamedTuple):
+    """Single-axis even shard owned by this rank: slice ``index`` of ``count`` along ``dim``."""
+
+    dim: int
+    count: int
+    index: int
+
+
+def _fsdp_shard_block(param: torch.Tensor) -> _ShardBlock | None:
+    """Return ``_ShardBlock(dim, count, index)`` for an even single-axis shard, else ``None``."""
     if not isinstance(param, DTensor) or param.ndim < 2:
         return None
-    if any(not (isinstance(p, Replicate) or (type(p) is Shard and p.dim == 0)) for p in param.placements):
+    shard_dims: set[int] = set()
+    for p in param.placements:
+        if isinstance(p, Replicate):
+            continue
+        if type(p) is not Shard:
+            return None
+        dim = p.dim if p.dim >= 0 else param.ndim + p.dim
+        if not 0 <= dim < param.ndim:
+            return None
+        shard_dims.add(dim)
+    if len(shard_dims) != 1:
         return None
+    dim = next(iter(shard_dims))
     count = math.prod(param.device_mesh.size(d) for d, p in enumerate(param.placements) if type(p) is Shard)
-    if count <= 1 or param.shape[0] % count != 0:
+    if count <= 1 or param.shape[dim] % count != 0:
         return None
     if param.device_mesh.ndim == 1:
-        return count, param.device_mesh.get_local_rank(0)
-    # 2D/ND mesh (e.g. HSDP / FSDP+EP): check whether local slice is an even dim-0 block.
+        return _ShardBlock(dim=dim, count=count, index=param.device_mesh.get_local_rank(0))
+    # 2D/ND mesh (e.g. HSDP / FSDP+EP): verify the local slice is one contiguous even block along `dim`.
     local_shape, global_offset = compute_local_shape_and_global_offset(
         param.shape, param.device_mesh, param.placements
     )
-    expected_dim0 = param.shape[0] // count
-    if (
-        local_shape[0] == expected_dim0
-        and tuple(local_shape[1:]) == tuple(param.shape[1:])
-        and global_offset[0] % expected_dim0 == 0
-    ):
-        return count, global_offset[0] // expected_dim0
-    return None
+    expected_dim = param.shape[dim] // count
+    if local_shape[dim] != expected_dim or global_offset[dim] % expected_dim != 0:
+        return None
+    for axis in range(param.ndim):
+        if axis != dim and (local_shape[axis] != param.shape[axis] or global_offset[axis] != 0):
+            return None
+    return _ShardBlock(dim=dim, count=count, index=global_offset[dim] // expected_dim)
 
 
 def _has_oversized_base(tensor: torch.Tensor) -> bool:
@@ -93,8 +112,8 @@ def _has_oversized_base(tensor: torch.Tensor) -> bool:
     )
 
 
-# (HF name, local tensor, (count, index) of a dim-0 FSDP/EP shard or None for whole tensor)
-_LocalWeight = tuple[str, torch.Tensor, tuple[int, int] | None]
+# (HF name, local tensor, single-axis FSDP/EP shard descriptor or None for whole tensor)
+_LocalWeight = tuple[str, torch.Tensor, _ShardBlock | None]
 
 
 class UpdateWeightTpuSync(WeightTransferProtocol):
@@ -211,11 +230,11 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             self._iter_t0 = time.perf_counter()
         device = current_platform.current_device()
         for name, tensor in bucket:
-            block = _fsdp_dim0_block(tensor)
+            block = _fsdp_shard_block(tensor)
             if block is None and isinstance(tensor, DTensor) and tensor.ndim >= 2 and tensor.numel() >= 1_000_000:
                 logger.warning(
                     "[tpu-sync] %s (shape=%s, placements=%s) fell back to full-tensor gather instead of local "
-                    "dim-0 shard export",
+                    "shard export",
                     name,
                     tuple(tensor.shape),
                     tensor.placements,
@@ -503,7 +522,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         bind_ip = NodeProbeMixin._get_node_ip()
         self._synchronizer = _new_weight_synchronizer(tensors, parallelism=self._parallelism, bind_ip=bind_ip)
         self._weights_bound = True
-        fsdp_size = max([1] + [block[0] for _, _, block in local_weights if block is not None])
+        fsdp_size = max([1] + [block.count for _, _, block in local_weights if block is not None])
         data_addr = _pick_data_endpoint(self._synchronizer, bind_ip, dist.get_rank())
         _controller_module().RaidenControllerClientFacade(
             self._controller_address, name_resolver=None
@@ -800,23 +819,22 @@ def _gather_and_validate_manifest(
     return weight_shapes, weight_dtypes
 
 
-def _full_shape(tensor: torch.Tensor, block: tuple[int, int] | None) -> list[int]:
+def _full_shape(tensor: torch.Tensor, block: _ShardBlock | None) -> list[int]:
     shape = list(tensor.shape)
     if block is not None:
-        shape[0] *= block[0]
+        shape[block.dim] *= block.count
     return shape
 
 
-def _trainer_variable(index: int, name: str, tensor: torch.Tensor, block: tuple[int, int] | None):
+def _trainer_variable(index: int, name: str, tensor: torch.Tensor, block: _ShardBlock | None):
     shape = _full_shape(tensor, block)
     if block is None:
         sharding = {"mesh_shape": [1] * len(shape), "sharding_spec": [""] * len(shape)}
     else:
-        count, block_index = block
         sharding = {
-            "mesh_shape": [count] + [1] * (len(shape) - 1),
-            "sharding_spec": ["fsdp"] + [""] * (len(shape) - 1),
-            "global_shard_indices": [block_index],
+            "mesh_shape": [block.count if axis == block.dim else 1 for axis in range(len(shape))],
+            "sharding_spec": ["fsdp" if axis == block.dim else "" for axis in range(len(shape))],
+            "global_shard_indices": [block.index],
         }
     from tpu_sync.rpc import raiden_service_pb2
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 import threading
 from argparse import Namespace
 from types import SimpleNamespace
@@ -13,7 +14,8 @@ import pytest
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
@@ -21,10 +23,12 @@ from miles.backends.training_utils.weight_update.protocol import get_weight_tran
 from miles.backends.training_utils.weight_update.protocols import tpu_sync as proto_mod
 from miles.backends.training_utils.weight_update.protocols.tpu_sync import (
     UpdateWeightTpuSync,
-    _fsdp_dim0_block,
+    _fsdp_shard_block,
     _full_shape,
     _gather_and_validate_manifest,
     _pick_data_endpoint,
+    _ShardBlock,
+    _trainer_variable,
 )
 from miles.utils.distributed_utils import RanksFailedError
 
@@ -227,7 +231,7 @@ def test_factory_dispatches_tpu_sync() -> None:
     assert protocol.use_weight_update_session is True
 
 
-def test_fsdp_dim0_block(rank_1_of_4_mesh) -> None:
+def test_fsdp_shard_block(rank_1_of_4_mesh) -> None:
     def _dtensor(shape: tuple[int, ...], local_shape: tuple[int, ...], placements, mesh=rank_1_of_4_mesh) -> DTensor:
         return DTensor.from_local(
             torch.zeros(local_shape),
@@ -239,35 +243,52 @@ def test_fsdp_dim0_block(rank_1_of_4_mesh) -> None:
         )
 
     # Non-DTensor and 1D tensors always gather whole (None).
-    assert _fsdp_dim0_block(torch.zeros(8, 16)) is None
-    assert _fsdp_dim0_block(_dtensor((8,), (2,), [Shard(0)])) is None
+    assert _fsdp_shard_block(torch.zeros(8, 16)) is None
+    assert _fsdp_shard_block(_dtensor((8,), (2,), [Shard(0)])) is None
 
-    # 1D mesh (4,) on rank 1: even dim-0 split vs. uneven split vs. non-dim-0 placements.
-    assert _fsdp_dim0_block(_dtensor((8, 16), (2, 16), [Shard(0)])) == (4, 1)
-    assert _fsdp_dim0_block(_dtensor((6, 16), (2, 16), [Shard(0)])) is None
-    assert _fsdp_dim0_block(_dtensor((8, 16), (8, 16), [Replicate()])) is None
-    assert _fsdp_dim0_block(_dtensor((8, 16), (8, 4), [Shard(1)])) is None
-    assert _fsdp_dim0_block(_dtensor((8, 4), (8, 1), [Shard(1)])) is None
+    # 1D mesh (4,) on rank 1: even single-axis splits along dim 0, dim 1 (e.g. Qwen3.5 GDN in_proj_qkv), and dim -1.
+    assert _fsdp_shard_block(_dtensor((8, 16), (2, 16), [Shard(0)])) == _ShardBlock(dim=0, count=4, index=1)
+    assert _fsdp_shard_block(_dtensor((8, 16), (8, 4), [Shard(1)])) == _ShardBlock(dim=1, count=4, index=1)
+    assert _fsdp_shard_block(_dtensor((8, 16), (8, 4), [Shard(-1)])) == _ShardBlock(dim=1, count=4, index=1)
+    assert _fsdp_shard_block(_dtensor((8, 4), (8, 1), [Shard(1)])) == _ShardBlock(dim=1, count=4, index=1)
+    assert _fsdp_shard_block(_dtensor((4, 8, 16), (4, 8, 4), [Shard(2)])) == _ShardBlock(dim=2, count=4, index=1)
+
+    # Uneven splits, replicated, Partial, and _StridedShard placements fall back to None.
+    assert _fsdp_shard_block(_dtensor((6, 16), (2, 16), [Shard(0)])) is None
+    assert _fsdp_shard_block(_dtensor((8, 6), (8, 2), [Shard(1)])) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (8, 16), [Replicate()])) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (8, 16), [Partial()])) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (2, 16), [_StridedShard(0, split_factor=2)])) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (8, 4), [_StridedShard(1, split_factor=2)])) is None
 
     # 2D mesh (edp_shard=2, ep=2) on rank 1 -> mesh coordinate (0, 1).
     mesh_2d = init_device_mesh("cpu", (2, 2), mesh_dim_names=("edp_shard", "ep"))
-    assert _fsdp_dim0_block(_dtensor((8, 16), (2, 16), [Shard(0), Shard(0)], mesh_2d)) == (4, 1)
-    assert _fsdp_dim0_block(_dtensor((256, 32, 16), (64, 32, 16), [Shard(0), Shard(0)], mesh_2d)) == (4, 1)
-    assert _fsdp_dim0_block(_dtensor((6, 16), (1, 16), [Shard(0), Shard(0)], mesh_2d)) is None
-    assert _fsdp_dim0_block(_dtensor((8, 16), (4, 16), [Replicate(), Shard(0)], mesh_2d)) == (2, 1)
-    assert _fsdp_dim0_block(_dtensor((8, 16), (4, 16), [Shard(0), Replicate()], mesh_2d)) == (2, 0)
-    assert _fsdp_dim0_block(_dtensor((8, 16), (4, 8), [Shard(0), Shard(1)], mesh_2d)) is None
-    assert _fsdp_dim0_block(_dtensor((8, 16), (8, 8), [Replicate(), Shard(1)], mesh_2d)) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (2, 16), [Shard(0), Shard(0)], mesh_2d)) == _ShardBlock(0, 4, 1)
+    assert _fsdp_shard_block(_dtensor((256, 32, 16), (64, 32, 16), [Shard(0), Shard(0)], mesh_2d)) == _ShardBlock(
+        0, 4, 1
+    )
+    assert _fsdp_shard_block(_dtensor((8, 16), (8, 4), [Shard(1), Shard(1)], mesh_2d)) == _ShardBlock(1, 4, 1)
+    assert _fsdp_shard_block(_dtensor((6, 16), (1, 16), [Shard(0), Shard(0)], mesh_2d)) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (4, 16), [Replicate(), Shard(0)], mesh_2d)) == _ShardBlock(0, 2, 1)
+    assert _fsdp_shard_block(_dtensor((8, 16), (4, 16), [Shard(0), Replicate()], mesh_2d)) == _ShardBlock(0, 2, 0)
+    assert _fsdp_shard_block(_dtensor((8, 16), (8, 8), [Replicate(), Shard(1)], mesh_2d)) == _ShardBlock(1, 2, 1)
+    assert _fsdp_shard_block(_dtensor((8, 16), (8, 8), [Shard(1), Replicate()], mesh_2d)) == _ShardBlock(1, 2, 0)
+    # Multi-axis sharding and FSDP2+TP strided sharding are not contiguous single-axis blocks -> None.
+    assert _fsdp_shard_block(_dtensor((8, 16), (4, 8), [Shard(0), Shard(1)], mesh_2d)) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (2, 16), [_StridedShard(0, split_factor=2), Shard(0)], mesh_2d)) is None
 
 
 def test_full_shape_and_manifest_preserve_mixed_dtypes() -> None:
-    sharded = torch.empty(4, 16, dtype=torch.bfloat16)
+    sharded_dim0 = torch.empty(4, 16, dtype=torch.bfloat16)
+    sharded_dim1 = torch.empty(16, 4, dtype=torch.bfloat16)
     gdn_alog = torch.empty(16, dtype=torch.float32)
     weights = [
-        ("model.layers.0.mlp.weight", sharded, (8, 3)),
         ("model.layers.0.linear_attn.A_log", gdn_alog, None),
+        ("model.layers.0.linear_attn.in_proj_qkv.weight", sharded_dim1, _ShardBlock(dim=1, count=8, index=3)),
+        ("model.layers.0.mlp.weight", sharded_dim0, _ShardBlock(dim=0, count=8, index=3)),
     ]
-    assert _full_shape(sharded, (8, 3)) == [32, 16]
+    assert _full_shape(sharded_dim0, _ShardBlock(0, 8, 3)) == [32, 16]
+    assert _full_shape(sharded_dim1, _ShardBlock(1, 8, 3)) == [16, 32]
     assert _full_shape(gdn_alog, None) == [16]
     with (
         patch.object(proto_mod, "get_gloo_group", return_value=None),
@@ -276,17 +297,63 @@ def test_full_shape_and_manifest_preserve_mixed_dtypes() -> None:
     ):
         shapes, dtypes = _gather_and_validate_manifest(weights)
     assert shapes == {
-        "model.layers.0.mlp.weight": [32, 16],
         "model.layers.0.linear_attn.A_log": [16],
+        "model.layers.0.linear_attn.in_proj_qkv.weight": [16, 32],
+        "model.layers.0.mlp.weight": [32, 16],
     }
     assert dtypes == {
-        "model.layers.0.mlp.weight": "bfloat16",
         "model.layers.0.linear_attn.A_log": "float32",
+        "model.layers.0.linear_attn.in_proj_qkv.weight": "bfloat16",
+        "model.layers.0.mlp.weight": "bfloat16",
     }
 
 
-def test_send_bucket_keeps_dim0_shards_local_and_sorts_for_layer_idx(rank_1_of_4_mesh) -> None:
-    """Dim-0 sharded DTensors stay local (no full gather), and buckets are sorted by name before bind."""
+def test_trainer_variable_encodes_sharding_along_shard_dim() -> None:
+    """_trainer_variable puts mesh_shape and sharding_spec='fsdp' on the tensor's sharded axis."""
+    fake_pb2 = SimpleNamespace(VariableMetadataProto=lambda **kw: kw)
+    fake_rpc = SimpleNamespace(raiden_service_pb2=fake_pb2)
+    fake_tpu_sync = SimpleNamespace(rpc=fake_rpc)
+    with patch.dict(
+        sys.modules,
+        {"tpu_sync": fake_tpu_sync, "tpu_sync.rpc": fake_rpc, "tpu_sync.rpc.raiden_service_pb2": fake_pb2},
+    ):
+        dim0_var = _trainer_variable(0, "w0", torch.empty(4, 16, dtype=torch.bfloat16), _ShardBlock(0, 8, 3))
+        dim1_var = _trainer_variable(1, "w1", torch.empty(16, 4, dtype=torch.bfloat16), _ShardBlock(1, 8, 3))
+        whole_var = _trainer_variable(2, "w2", torch.empty(16, dtype=torch.float32), None)
+
+    assert dim0_var == {
+        "name": "w0",
+        "shape": [32, 16],
+        "layout": [1, 0],
+        "item_size": 2,
+        "layer_idx": 0,
+        "mesh_shape": [8, 1],
+        "sharding_spec": ["fsdp", ""],
+        "global_shard_indices": [3],
+    }
+    assert dim1_var == {
+        "name": "w1",
+        "shape": [16, 32],
+        "layout": [1, 0],
+        "item_size": 2,
+        "layer_idx": 1,
+        "mesh_shape": [1, 8],
+        "sharding_spec": ["", "fsdp"],
+        "global_shard_indices": [3],
+    }
+    assert whole_var == {
+        "name": "w2",
+        "shape": [16],
+        "layout": [0],
+        "item_size": 4,
+        "layer_idx": 2,
+        "mesh_shape": [1],
+        "sharding_spec": [""],
+    }
+
+
+def test_send_bucket_keeps_single_axis_shards_local_and_sorts_for_layer_idx(rank_1_of_4_mesh) -> None:
+    """Single-axis sharded DTensors (dim-0 and dim-1) stay local, and buckets are sorted by name before bind."""
     ctrl = _FakeController()
     engine = _FakeEngine(ctrl)
     protocol = UpdateWeightTpuSync(_tpu_sync_args())
@@ -300,12 +367,20 @@ def test_send_bucket_keeps_dim0_shards_local_and_sorts_for_layer_idx(rank_1_of_4
         selector="all",
     )
 
-    sharded_weight = DTensor.from_local(
+    sharded_dim0 = DTensor.from_local(
         torch.ones(2, 8, dtype=torch.bfloat16),
         rank_1_of_4_mesh,
         [Shard(0)],
         shape=(8, 8),
         stride=(8, 1),
+        run_check=False,
+    )
+    sharded_dim1 = DTensor.from_local(
+        torch.ones(8, 4, dtype=torch.bfloat16),
+        rank_1_of_4_mesh,
+        [Shard(1)],
+        shape=(8, 16),
+        stride=(16, 1),
         run_check=False,
     )
     plain_tower = torch.ones(4, dtype=torch.float32)
@@ -317,10 +392,13 @@ def test_send_bucket_keeps_dim0_shards_local_and_sorts_for_layer_idx(rank_1_of_4
 
     created_ws: list[_FakeSynchronizer] = []
     registered_vars: list = []
-    # Deliver buckets out of alphabetical order (tower first, then model weight).
+    # Deliver buckets out of alphabetical order (tower first, then dim-1 and dim-0 weights).
     buckets = [
         [("visual.blocks.0.norm.weight", plain_tower)],
-        [("model.layers.0.weight", sharded_weight)],
+        [
+            ("model.layers.0.linear_attn.in_proj_qkv.weight", sharded_dim1),
+            ("model.layers.0.weight", sharded_dim0),
+        ],
     ]
 
     with contextlib.ExitStack() as stack:
@@ -329,17 +407,20 @@ def test_send_bucket_keeps_dim0_shards_local_and_sorts_for_layer_idx(rank_1_of_4
         stack.enter_context(patch.object(proto_mod, "gather_full_param", side_effect=_fake_gather))
         _run_sync(protocol, buckets)
 
-    # Only the plain tower went through gather_full_param; the dim-0 DTensor stayed local.
+    # Only the plain tower went through gather_full_param; both dim-0 and dim-1 DTensors stayed local.
     assert gathered_calls == ["(4,)"]
     assert registered_vars == [
-        (0, "model.layers.0.weight", (2, 8), (4, 1)),
-        (1, "visual.blocks.0.norm.weight", (4,), None),
+        (0, "model.layers.0.linear_attn.in_proj_qkv.weight", (8, 4), _ShardBlock(dim=1, count=4, index=1)),
+        (1, "model.layers.0.weight", (2, 8), _ShardBlock(dim=0, count=4, index=1)),
+        (2, "visual.blocks.0.norm.weight", (4,), None),
     ]
     assert engine.calls[0][1]["weight_shapes"] == {
+        "model.layers.0.linear_attn.in_proj_qkv.weight": [8, 16],
         "model.layers.0.weight": [8, 8],
         "visual.blocks.0.norm.weight": [4],
     }
     assert engine.calls[0][1]["weight_dtypes"] == {
+        "model.layers.0.linear_attn.in_proj_qkv.weight": "bfloat16",
         "model.layers.0.weight": "bfloat16",
         "visual.blocks.0.norm.weight": "float32",
     }

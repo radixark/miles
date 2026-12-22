@@ -12,6 +12,7 @@ scripts/tpu/README.md describes the environment both expect.
 import dataclasses
 import json
 import os
+import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, get_args
@@ -155,6 +156,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     opd_teacher_port: int = 30010
     # train_async.py: generates rollout N+1 while training on N, so samples are one weight update old
     async_train: bool = False
+    # requests each sglang server decodes at once (also its torch.compile batch bucket); None = every sample of a
+    # rollout step (--rollout-batch-size x --n-samples-per-prompt of the recipe), so a step's samples decode as one wave
+    max_running_requests: int | None = None
 
     @property
     def compile_warmup_enabled(self) -> bool:
@@ -183,6 +187,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
                 "--train-fp8 requires --rollout-fp8 (on both the sglang and train commands) so rollout and training "
                 "share channelwise W8A8 FP8 forward numerics"
             )
+
+        if self.max_running_requests is not None and self.max_running_requests <= 0:
+            raise ValueError(f"--max-running-requests must be positive, got {self.max_running_requests}")
 
     def engine_port(self, index: int) -> int:
         # sglang reserves --port + 233 .. + 239 for its own sockets, so consecutive servers sit 10 ports apart
@@ -249,6 +256,55 @@ def _validate_engine_layout(args: ScriptArgs) -> None:
         raise ValueError("--opd serves the policy as one server; leave --engine-tp unset")
     # a MoE launcher takes --engine-tp 4 only: under ICI weight transfer miles_validate_args requires
     # --sglang-ep-size == --rollout-num-gpus-per-engine (--engine-tp) == the trainer ranks (4)
+
+
+def _extra_args_int(extra_args: str, flag: str) -> int | None:
+    """The last value `flag` takes in `extra_args` (`--flag N` or `--flag=N`), as train.py's argparse reads it."""
+    tokens = shlex.split(extra_args)
+    value = None
+    for i, token in enumerate(tokens):
+        if token == flag and i + 1 < len(tokens):
+            value = tokens[i + 1]
+        elif token.startswith(f"{flag}="):
+            value = token.split("=", 1)[1]
+    if value is None:
+        return None
+    if int(value) <= 0:
+        raise ValueError(f"--extra-args {flag} must be positive, got {value}")
+    return int(value)
+
+
+def _samples_per_step(args: ScriptArgs) -> int:
+    """A rollout step's samples: the recipe's batch x samples per prompt, after any `--extra-args` override of either.
+
+    The sglang and train commands run in separate processes, so each derives this from its own `--recipe` and
+    `--extra-args`; both commands must be given the same ones.
+    """
+    recipe = _RECIPES[args.recipe]
+    batch = _extra_args_int(args.extra_args, "--rollout-batch-size")
+    n_samples = _extra_args_int(args.extra_args, "--n-samples-per-prompt")
+    return (recipe.rollout_batch_size if batch is None else batch) * (
+        recipe.n_samples_per_prompt if n_samples is None else n_samples
+    )
+
+
+def _max_running_requests(args: ScriptArgs) -> int:
+    """Each server's running-request cap: a rollout step's samples all at once, unless the caller sized it.
+
+    A cap below the samples a server receives splits the step into sequential waves, and each wave waits for its
+    longest sample before the next can start. With --engine-tp servers side by side each keeps the whole step's
+    count, as the fixed 128 did, so an uneven split between them still decodes as one wave.
+    """
+    return _samples_per_step(args) if args.max_running_requests is None else args.max_running_requests
+
+
+def _running_requests_log_line(args: ScriptArgs) -> str:
+    """The sglang command's log line; train prints its samples per step, so a mismatch shows in the two logs."""
+    source = "samples per rollout step" if args.max_running_requests is None else "--max-running-requests"
+    return (
+        f"engine running-request cap {_max_running_requests(args)} ({source}; recipe {args.recipe}, "
+        f"{_samples_per_step(args)} samples per rollout step)"
+    )
 
 
 def _shared_slice(args: ScriptArgs, rank_offset: int) -> str:
@@ -406,6 +462,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
+    print(f"sglang: {_running_requests_log_line(args)}", flush=True)
     servers = [_sglang_server_command(args, model, index) for index in range(_num_engines(args))]
     if len(servers) == 1:
         U.exec_command_cpu(f"source {args.sglang_env_script} && {servers[0]}")
@@ -464,9 +521,9 @@ def _sglang_server_command(args: ScriptArgs, model: TitanTpuModel, index: int) -
         "--gpu-id-step 1 "
         # no other job shares the engine's devices; the rest of HBM holds XLA's program buffers
         "--mem-fraction-static 0.7 "
-        # the bench and full recipes generate 128 samples per rollout: decode them all at once
-        "--max-running-requests 128 "
-        "--torch-compile-max-bs 128 "
+        # a rollout step's samples (128 for the bench and full recipes) decode as one wave
+        f"--max-running-requests {_max_running_requests(args)} "
+        f"--torch-compile-max-bs {_max_running_requests(args)} "
         f"{model.sglang_args}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if args.rollout_fp8 else ''}"
         f"{'--enable-return-routed-experts ' if model.routing_replay else ''}"
@@ -534,6 +591,12 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
+    # the engine's cap is set by the sglang command; below this, a step decodes in sequential waves
+    print(
+        f"train: {_samples_per_step(args)} samples per rollout step (recipe {args.recipe}); the sglang command's "
+        "engine running-request cap should be at least this",
+        flush=True,
+    )
     _clear_chip_masks()
 
     model_path = f"{args.model_dir}/{model.name}"
