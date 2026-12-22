@@ -319,13 +319,7 @@ class SglangConfig(FrozenStrictBaseModel):
         return group.overrides.get(name, self.base_args[name])
 
     def common_value(self, name: str) -> Any:
-        values = [
-            self.base_args | group.overrides
-            for model in self.models
-            for group in model.server_groups
-            if group.worker_type != WorkerType.PLACEHOLDER
-        ]
-        return _list_of_dicts_get(values or [self.base_args], name)
+        return _list_of_dicts_get(self._group_args(self.models), name)
 
     def actor_value(self, name: str) -> Any:
         """The actor engines' value of ``name``; raises when their groups disagree.
@@ -340,11 +334,21 @@ class SglangConfig(FrozenStrictBaseModel):
         """The value of ``name`` in each actor group, of ``worker_types`` if given, for a check that every group must pass."""
         return [group_args[name] for group_args in self._actor_group_args(worker_types)]
 
+    def generating_group_args(self) -> list[dict[str, Any]]:
+        """The settings of each group that may generate training samples: those of the updated models and of the
+        first model, which the default generator routes to even if its weights are frozen."""
+        models = [model for index, model in enumerate(self.models) if index == 0 or model.update_weights]
+        return self._group_args(models, worker_types=(WorkerType.REGULAR, WorkerType.DECODE))
+
     def _actor_group_args(self, worker_types: Collection[WorkerType] | None = None) -> list[dict[str, Any]]:
+        return self._group_args([model for model in self.models if model.update_weights], worker_types=worker_types)
+
+    def _group_args(
+        self, models: list[ModelConfig], *, worker_types: Collection[WorkerType] | None = None
+    ) -> list[dict[str, Any]]:
         groups = [
             self.base_args | group.overrides
-            for model in self.models
-            if model.update_weights
+            for model in models
             for group in model.server_groups
             if group.worker_type != WorkerType.PLACEHOLDER
             and (worker_types is None or group.worker_type in worker_types)

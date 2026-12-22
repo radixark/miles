@@ -5,7 +5,6 @@ import os
 from argparse import Namespace
 from typing import TYPE_CHECKING
 
-from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sampling
 
 if TYPE_CHECKING:
@@ -45,16 +44,7 @@ def validate_score_centering_args(args: Namespace, *, sglang: "SglangConfig") ->
             args, option
         ):  # config-access-exempt: option is selected from the required compatibility field names
             raise ValueError(f"Score centering is incompatible with --{option.replace('_', '-')}: {reason}")
-    # The default generator routes to the first model even if its weights are frozen.
-    groups = [
-        group.overrides
-        for index, model in enumerate(sglang.models)
-        if index == 0 or model.update_weights
-        for group in model.server_groups
-        if group.worker_type in (WorkerType.REGULAR, WorkerType.DECODE)
-    ]
-    for overrides in groups or [{}]:
-        settings = sglang.base_args | overrides
+    for settings in sglang.generating_group_args():
         _validate_speculation(
             settings["speculative_algorithm"],
             settings["speculative_accept_threshold_single"],
