@@ -5632,6 +5632,10 @@ class TestNonGpuWholeHostArgValidation:
 class TestPerEngineStartupChecks:
     """Server groups may override a setting, so a startup check looks at every group that receives the weights."""
 
+    @pytest.fixture(autouse=True)
+    def _platform_reports_prefill_versions(self, monkeypatch):
+        monkeypatch.setattr(arguments_module.current_platform, "prefill_weight_versions", True)
+
     @staticmethod
     def _sglang(prefill: dict | None = None, decode: dict | None = None, **base: object) -> SglangConfig:
         groups = [
@@ -5647,6 +5651,12 @@ class TestPerEngineStartupChecks:
         model = ModelConfig(name="default", model_path=None, server_groups=groups, update_weights=True)
         return SglangConfig(models=[model], base_args=base)
 
+    @staticmethod
+    def _two_engine_argv(tmp_path: Path, models: list[dict]) -> list[str]:
+        config_path = tmp_path / "sglang.yaml"
+        config_path.write_text(json.dumps({"sglang": models}))
+        return ["--sglang-config", str(config_path), "--rollout-num-gpus", "2", "--rollout-num-gpus-per-engine", "1"]
+
     def test_a_replay_refuses_dummy_weights_in_any_group(self, monkeypatch):
         monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD", raising=False)
         args = argparse.Namespace(check_weight_update_replay_dir="/tmp/replay")
@@ -5660,9 +5670,7 @@ class TestPerEngineStartupChecks:
             {"worker_type": "regular", "num_gpus": 1},
             {"worker_type": "regular", "num_gpus": 1, "overrides": {"speculative_algorithm": "EAGLE"}},
         ]
-        config_path = tmp_path / "sglang.yaml"
-        config_path.write_text(json.dumps({"sglang": [{"name": "default", "server_groups": groups}]}))
-        argv = ["--sglang-config", str(config_path), "--rollout-num-gpus", "2", "--rollout-num-gpus-per-engine", "1"]
+        argv = self._two_engine_argv(tmp_path, [{"name": "default", "server_groups": groups}])
         monkeypatch.setattr(torch, "__version__", "2.14.0")
         monkeypatch.setattr(
             sys, "argv", TestNonGpuWholeHostArgValidation._torchtitan_argv(tmp_path, *argv, mode="tpu-sync")
@@ -5681,6 +5689,19 @@ class TestPerEngineStartupChecks:
         name = "enable_prefill_weight_versions"
         sglang = self._sglang(prefill={name: enabled}, decode={name: not enabled}, **{name: False})
         assert self._require_prefill_versions(sglang) is enabled
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_a_frozen_model_does_not_decide_the_prefill_version_requirement(self, tmp_path, enabled):
+        def model(name: str, *, update_weights: bool, value: bool) -> dict:
+            group = {"worker_type": "regular", "num_gpus": 1, "overrides": {"enable_prefill_weight_versions": value}}
+            return {"name": name, "update_weights": update_weights, "server_groups": [group]}
+
+        models = [
+            model("default", update_weights=True, value=enabled),
+            model("ref", update_weights=False, value=not enabled),
+        ]
+        config = parse_megatron_test_config(*self._two_engine_argv(tmp_path, models))
+        assert config.require_prefill_weight_versions is enabled
 
     def test_prompt_engines_that_disagree_are_refused_unless_versions_are_not_checked(self):
         name = "enable_prefill_weight_versions"

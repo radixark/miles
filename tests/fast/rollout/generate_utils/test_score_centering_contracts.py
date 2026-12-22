@@ -7,6 +7,7 @@ import pytest
 from tests.fast.fixtures.score_centering_fixtures import _args, _flat_output_top_logprobs, _turn
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data
 from miles.rollout.generate_utils.rollout_topk_logprobs import (
     append_rollout_topk_logprobs,
@@ -20,7 +21,8 @@ from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.types import Sample
 
 
-def test_score_centering_checks_dflash_thresholds_on_the_same_actor_group():
+@pytest.mark.parametrize("worker_type", [WorkerType.REGULAR, WorkerType.DECODE])
+def test_score_centering_checks_dflash_thresholds_on_the_same_actor_group(worker_type: WorkerType) -> None:
     cfg = make_sglang_config(
         speculative_algorithm=None, speculative_accept_threshold_single=1.0, speculative_accept_threshold_acc=0.5
     )
@@ -31,7 +33,7 @@ def test_score_centering_checks_dflash_thresholds_on_the_same_actor_group():
 
     def with_dflash_group(**thresholds):
         overrides = {"speculative_algorithm": "DFLASH", **thresholds}
-        group = actor.server_groups[0].model_copy(update={"overrides": overrides})
+        group = actor.server_groups[0].model_copy(update={"worker_type": worker_type, "overrides": overrides})
         return actor.model_copy(update={"server_groups": [actor.server_groups[0], group]})
 
     check(with_dflash_group(speculative_accept_threshold_acc=1.0))
