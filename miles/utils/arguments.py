@@ -63,7 +63,7 @@ from miles.utils.hf_utils.config import is_dsa, load_hf_config
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
-from miles.utils.lora.utils import is_lora_enabled, lora_sync_sends_base
+from miles.utils.lora.utils import is_lora_enabled, is_multi_lora_enabled, lora_sync_sends_base
 from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp, pp_layer_splits
 from miles.utils.msc_utils import reject_msc_checkpoint_args, storage_path
 from miles.utils.object_store_config import (
@@ -149,7 +149,7 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig) -> None:
     if DeployComponent(args.deploy_component) is DeployComponent.INFERENCE:
         return  # it sends no weights, so its transfer options are not used
     receiver_types = set(sglang.weight_receiver_types)
-    if args.rollout_external_router_pd:
+    if args.rollout_external_router_pd and not is_multi_lora_enabled(args):  # multi-LoRA never updates the base
         receiver_types |= {WorkerType.PREFILL, WorkerType.DECODE}
     check_pd_weight_update(args, receiver_types)
 

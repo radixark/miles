@@ -262,7 +262,10 @@ class TestEngineListOrdering:
         cells = {}
         for index in sorted(range(num_cells), key=lambda i: f"inference-engine-0-0-{i}"):
             meta = SimpleNamespace(
-                cell_id=f"inference-engine-0-0-{index}", num_gpus_per_engine=index + 1, gpu_offset=index
+                cell_id=f"inference-engine-0-0-{index}",
+                num_gpus_per_engine=index + 1,
+                gpu_offset=index,
+                worker_type=WorkerType.PREFILL if index < 4 else WorkerType.DECODE,
             )
             cells[f"inference-engine-0-0-{index}"] = SimpleNamespace(
                 meta=meta, api_client=f"client-{index}", is_errored=False
@@ -277,13 +280,14 @@ class TestEngineListOrdering:
 
     @pytest.mark.asyncio
     async def test_engine_lists_are_ordered_by_gpu_offset_not_insertion(self):
-        """With 12 cells inserted in string-sorted id order all three derived lists come out offset-ordered."""
+        """With 12 cells inserted in string-sorted id order every derived list comes out offset-ordered."""
         srv = self._server_with_cells(12)
         async with srv.context_lock:
             assert srv.engine_gpu_offsets == list(range(12))
             assert srv.api_clients == [f"client-{i}" for i in range(12)]
             assert srv.engine_gpu_counts == [i + 1 for i in range(12)]
             assert srv.engine_cell_ids == [f"inference-engine-0-0-{i}" for i in range(12)]
+            assert srv.engine_worker_types == [WorkerType.PREFILL] * 4 + [WorkerType.DECODE] * 8
 
 
 class TestPublishGroups:

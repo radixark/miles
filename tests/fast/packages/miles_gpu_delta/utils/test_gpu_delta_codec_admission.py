@@ -11,7 +11,7 @@ import pytest
 import torch
 import zstandard as zstd
 
-from miles_gpu_delta.utils import codec, encoder, memory, nvcomp
+from miles_gpu_delta.utils import codec, encoder, gap, memory, nvcomp
 from miles_gpu_delta.utils.host_worker import HostPayloadPool, validate_codec
 
 P, S = ctypes.c_void_p, ctypes.c_size_t
@@ -530,6 +530,85 @@ def test_direct_apply_decoder_hook_validates_and_scatters_without_decoded_bounds
     nvcomp_decoder.alignments = nvcomp._Alignments(1, 16, 1)
     with pytest.raises(ValueError, match="Direct frame apply is not supported"):
         nvcomp_decoder._frame_geometry(all_direct_table, all_direct_counts, 0, 64, direct_counts=[2])
+
+
+def _gap_decoder(monkeypatch, launches, frame_bytes=1 << 20):
+    """A gap decoder whose compiled kernels record each launch instead of running."""
+
+    def make_kernel(kind):
+        class Kernel:
+            def __getitem__(self, grid):
+                return lambda *arguments, stream: launches.append((kind, grid, arguments, stream))
+
+        return Kernel()
+
+    monkeypatch.setattr(gap, "compiled_decode", lambda device_index, gap_bytes=3: make_kernel("decode"))
+    monkeypatch.setattr(gap, "compiled_validate", lambda device_index, gap_bytes=3: make_kernel("validate"))
+    monkeypatch.setattr(gap, "compiled_scatter", lambda device_index, gap_bytes=3: make_kernel("scatter"))
+    monkeypatch.setattr(codec, "compiled_gather_h2d", lambda device_index: make_kernel("gather"))
+    return codec.create_decoder(torch.device("cuda", 0), "gap", frame_bytes=frame_bytes)
+
+
+def test_gap_width_derives_from_frame_bytes_and_validates_geometry(monkeypatch):
+    assert gap.gap_bytes_for_frame(1) == 1
+    assert gap.gap_bytes_for_frame(256) == 1
+    assert gap.gap_bytes_for_frame(257) == 2
+    assert gap.gap_bytes_for_frame(65536) == 2
+    assert gap.gap_bytes_for_frame(65537) == 3
+    assert gap.gap_bytes_for_frame(1 << 20) == 3
+    assert gap.gap_bytes_for_frame(4 << 20) == 3
+    assert codec.decoder_cache_key("gap", 256) == ("gap", 1)
+    assert codec.decoder_cache_key("gap", 1 << 16) == ("gap", 2)
+    assert codec.decoder_cache_key("gap", 1 << 20) == ("gap", 3)
+
+    decoder = _gap_decoder(monkeypatch, [])
+    assert isinstance(decoder, codec.GapDecoder)
+    assert (decoder.inner_codec, decoder.backend, decoder.hardware, decoder.gap_bytes, decoder.change_bytes) == (
+        "gap",
+        "cuda",
+        False,
+        3,
+        4,
+    )
+    assert decoder.alignments.input == 1 and decoder.alignments.output == 16
+    assert decoder.decoded_slot_count == 1
+    assert decoder.temporary_bytes((3, 64, 192), 7) == 0
+    # Unaligned input offset (3) is allowed since gap frames are byte-addressed, while decoded output stays 16B-aligned.
+    table, counts = _frame_table([[(3, 8, 64, 0), (16, 256, 64, 64)], [(272, 4, 1, 0)]])
+    assert decoder._frame_geometry(table, counts, 0, 512) == ([(2, 64, 128), (1, 1, 1)], [128], [0])
+    # 100%-dense 4 MiB frame (encoded = 16 MiB) is admitted.
+    dense_4m, dense_counts = _frame_table([[(0, 4 * (4 << 20), 4 << 20, 0)]])
+    assert decoder._frame_geometry(dense_4m, dense_counts, 0, 4 * (4 << 20)) == (
+        [(1, 4 << 20, 4 << 20)],
+        [4 << 20],
+        [0],
+    )
+    for rows, error in (
+        ([(0, 7, 64, 0)], "4 bytes per change"),
+        ([(0, 260, 64, 0)], "at most one change per decoded byte"),
+        ([(0, 0, 64, 0)], "positive lengths"),
+        ([(0, 8, (4 << 20) + 1, 0)], "positive lengths"),
+        ([(0, 8, 64, 0), (16, 8, 64, 72)], "Misaligned decoded"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            decoder._frame_geometry(*_frame_table([rows]), 0, 512)
+
+    # 64 KiB frame size uses 2-byte gaps (3 bytes/change), allows 100%-dense 64 KiB frames, and caps decoded at 64 KiB.
+    dec2 = _gap_decoder(monkeypatch, [], frame_bytes=1 << 16)
+    assert (dec2.gap_bytes, dec2.change_bytes, dec2.maximum_chunk_bytes) == (2, 3, 3 * 65536)
+    t2, c2 = _frame_table([[(0, 6, 64, 0), (16, 3 * 65536, 65536, 64)]])
+    assert dec2._frame_geometry(t2, c2, 0, 16 + 3 * 65536) == ([(2, 65536, 65600)], [65600], [0])
+    with pytest.raises(ValueError, match="3 bytes per change"):
+        dec2._frame_geometry(*_frame_table([[(0, 4, 64, 0)]]), 0, 512)
+    with pytest.raises(ValueError, match="gap2 limit 65536"):
+        dec2._frame_geometry(*_frame_table([[(0, 3, 65537, 0)]]), 0, 512)
+
+    # 256 B frame size uses 1-byte gaps (2 bytes/change) and caps decoded at 256 B.
+    dec1 = _gap_decoder(monkeypatch, [], frame_bytes=256)
+    assert (dec1.gap_bytes, dec1.change_bytes, dec1.maximum_chunk_bytes) == (1, 2, 512)
+    assert dec1._frame_geometry(*_frame_table([[(0, 512, 256, 0)]]), 0, 512) == ([(1, 256, 256)], [256], [0])
+    with pytest.raises(ValueError, match="gap1 limit 256"):
+        dec1._frame_geometry(*_frame_table([[(0, 2, 257, 0)]]), 0, 512)
 
 
 def test_unchanged_frames_are_dropped_whatever_their_inner_output():

@@ -35,6 +35,10 @@ with external rollout engines (`--rollout-external-engine-addrs`); a PD
 external fleet declares itself with `--rollout-external-router-pd` instead
 (`arguments.py`).
 
+However PD is configured, a model that receives weight updates needs
+`--pause-generation-mode in_place`, and startup rejects an
+`--update-weight-transfer-mode` that does not support PD.
+
 ## When PD is worth it
 
 * Long prompts (≥ 4K). Prefill dominates total latency.

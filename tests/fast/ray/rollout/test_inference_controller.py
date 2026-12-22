@@ -1222,6 +1222,7 @@ class TestUpdatableEnginesPayload:
             snapshot_cell_id_to_hashes={"engine-0": "hash-a", "engine-1": "hash-b"},
             publish_groups=[frozenset({"engine-0", "engine-1"})],
             receiver_pool=receiver_pool,
+            engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE],
         )
 
         assert updatable[1:] == UpdatableEngines(
@@ -1232,6 +1233,7 @@ class TestUpdatableEnginesPayload:
             snapshot_cell_id_to_hashes={"engine-1": "hash-b"},
             publish_groups=[frozenset({"engine-0", "engine-1"})],
             receiver_pool=receiver_pool,
+            engine_worker_types=[WorkerType.DECODE],
         )
 
     @pytest.mark.asyncio
@@ -1290,7 +1292,9 @@ class TestUpdatableEnginesPayload:
         assert updatable.engine_gpu_offsets == [0, 4]
         assert updatable.snapshot_cell_id_to_hashes == {"engine-early": "hash-early", "engine-late": "hash-late"}
 
-    @pytest.mark.parametrize("field", ["engine_gpu_counts", "engine_gpu_offsets", "engine_cell_ids"])
+    @pytest.mark.parametrize(
+        "field", ["engine_gpu_counts", "engine_gpu_offsets", "engine_cell_ids", "engine_worker_types"]
+    )
     def test_a_metadata_list_that_covers_fewer_engines_is_rejected(self, field: str) -> None:
         """Every metadata list must cover the same engines without silently truncating their pairing."""
         payload = dict(
