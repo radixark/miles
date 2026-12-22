@@ -17,10 +17,7 @@ from miles.utils.external_utils.colocate_pairing.pods import _GATE_NAME, release
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_values_types import (
     _PLATFORM_OWNED_ENV_VARS,
 )
-from miles.utils.workers.env_vars import (
-    BASE_GPU_ID_ENV_VAR,
-    HOSTED_LAYOUT_ENV_VAR,
-)
+from miles.utils.workers.env_vars import BASE_GPU_ID_ENV_VAR, HOSTED_LAYOUT_ENV_VAR
 from miles.utils.workers.types import KubernetesColocateMode
 from miles.utils.workers.worker_provider.kubernetes.helm.env import DEFAULT_LABEL_KEYS
 

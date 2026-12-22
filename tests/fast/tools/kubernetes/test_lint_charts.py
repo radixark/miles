@@ -32,12 +32,17 @@ def lint_charts(tmp_path, monkeypatch):
 def write_chart(root: Path, name: str, *, library: bool = False, template: str = "") -> Path:
     chart = root / name
     (chart / "templates").mkdir(parents=True)
-    (chart / "Chart.yaml").write_text(textwrap.dedent(f"""
+    (chart / "Chart.yaml").write_text(
+        textwrap.dedent(
+            f"""
             apiVersion: v2
             name: {name}
             version: 0.1.0
             {"type: library" if library else ""}
-            """).strip() + "\n")
+            """
+        ).strip()
+        + "\n"
+    )
     (chart / "values.yaml").write_text("{}\n")
     if template:
         (chart / "templates" / "object.yaml").write_text(template)
