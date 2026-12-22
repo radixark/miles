@@ -157,8 +157,7 @@ patches:
   # --- attention internals ---
   - target: sglang.srt.models.qwen3_moe.Qwen3MoeAttention.forward_core
     edits:
-      - match: |
-          attn_output = self.attn(
+      - match: "attn_output = self.attn(q, k, v, fb, positions=positions)"
         prepend: |
           dumper.dump('attn_q', q, dims='t (num_heads*head_dim)[tp]')
           dumper.dump('attn_v', v, dims='t (num_kv_heads*head_dim)[tp]')
