@@ -1,6 +1,8 @@
 from pathlib import Path
 
+import numpy as np
 import pytest
+import torch
 from tests.fast.fixtures.fsync_recorder import record_fsyncs
 
 from miles.utils import simple_checkpointer
@@ -14,6 +16,23 @@ def test_a_saved_state_round_trips_through_its_directory(tmp_path: Path) -> None
     save_simple_checkpoint(directory=directory, data={"cursor": 7})
 
     assert load_simple_checkpoint(directory=directory) == {"cursor": 7}
+
+
+def test_a_numpy_array_is_written_at_its_own_size(tmp_path: Path) -> None:
+    """A rollout state holds hundreds of GB of replay arrays, and writing them blocks the rollout loop."""
+    routed_experts = np.random.default_rng(0).integers(0, 256, size=1 << 20, dtype=np.uint8)
+
+    save_simple_checkpoint(directory=tmp_path, data={"routed_experts": routed_experts})
+
+    assert (tmp_path / "state.pt").stat().st_size < 1.01 * routed_experts.nbytes
+    np.testing.assert_array_equal(load_simple_checkpoint(directory=tmp_path)["routed_experts"], routed_experts)
+
+
+def test_a_state_written_with_the_default_protocol_still_loads(tmp_path: Path) -> None:
+    """A run resumes from checkpoints that an older version wrote."""
+    torch.save({"cursor": np.arange(3)}, tmp_path / "state.pt")
+
+    np.testing.assert_array_equal(load_simple_checkpoint(directory=tmp_path)["cursor"], np.arange(3))
 
 
 def test_a_missing_file_inside_a_directory_is_refused(tmp_path: Path) -> None:

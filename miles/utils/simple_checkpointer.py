@@ -14,12 +14,14 @@ logger = logging.getLogger(__name__)
 
 _STATE_FILENAME = "state.pt"
 _TEMPORARY_PREFIX = ".tmp-"
+# torch.save's default, 2, writes a numpy array as escaped text: 1.5x its size, and 5x slower
+_PICKLE_PROTOCOL = 5
 
 
 def save_simple_checkpoint(directory: Path, data: Any) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / _STATE_FILENAME
-    atomic_torch_save(path=path, obj=data)
+    atomic_torch_save(path=path, obj=data, pickle_protocol=_PICKLE_PROTOCOL)
     logger.info(f"Saved checkpoint to {path}")
 
 
