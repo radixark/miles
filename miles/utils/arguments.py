@@ -4,7 +4,7 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -23,6 +23,7 @@ from miles.backends.megatron_utils.megatron_config import (
 from miles.backends.megatron_utils.msc import require_enable_msc, validate_msc_checkpoint_args
 from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides
 from miles.backends.sglang_utils.arguments import validate_args as sglang_validate_args
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
@@ -116,6 +117,35 @@ def supports_partial_target_weight_update(args) -> bool:
     from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
 
     return get_weight_transfer_protocol_class(args).supports_partial_target
+
+
+def check_pd_weight_update(args, receiver_types: Iterable[WorkerType]) -> None:
+    """Reject a weight update that cannot serve prefill and decode engines. ``receiver_types`` are the types of the
+    engines that receive it: those in the launch config at startup, those actually found before each dispatch."""
+    if {WorkerType.PREFILL, WorkerType.DECODE}.isdisjoint(receiver_types):
+        return
+    if args.debug_train_only or args.debug_rollout_only:
+        return
+    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+
+    protocol_class = get_weight_transfer_protocol_class(args)
+    assert protocol_class.supports_pd, (
+        f"{protocol_class.__name__} (--update-weight-transfer-mode {args.update_weight_transfer_mode}) does not support "
+        "prefill-decode disaggregation. A custom protocol tested with it declares supports_pd = True."
+    )
+    assert args.debug_skip_weight_update or args.pause_generation_mode == "in_place", (
+        "Weight updates of prefill-decode engines require --pause-generation-mode in_place, because paused KV transfers "
+        "can block a cache flush. --fully-async --colocate cannot pause in place, so it cannot run them."
+    )
+
+
+def _check_pd_weight_update_args(args, *, sglang: SglangConfig) -> None:
+    if DeployComponent(args.deploy_component) is DeployComponent.INFERENCE:
+        return  # it sends no weights, so its transfer options are not used
+    receiver_types = set(sglang.weight_receiver_types)
+    if args.rollout_external_router_pd:
+        receiver_types |= {WorkerType.PREFILL, WorkerType.DECODE}
+    check_pd_weight_update(args, receiver_types)
 
 
 def _resolve_rollout_functions(args) -> None:
@@ -466,6 +496,7 @@ def parse_args_and_get_parser(
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
+    _check_pd_weight_update_args(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
@@ -1933,7 +1964,6 @@ def miles_validate_args(args):
             "P2P weight transfer mode is not compatible with --colocate. "
             "Please use broadcast mode or disable colocate."
         )
-        assert args.prefill_num_servers is None, "P2P weight transfer mode has not been tested when PD is enabled."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p (RDMA) weight transfer."
 
     if args.update_weight_transfer_mode == "disk-delta":
@@ -1942,9 +1972,6 @@ def miles_validate_args(args):
             "weights via CUDA IPC (only a handle crosses processes), so the delta bookkeeping "
             "(snapshot + diff + encode) is pure overhead."
         )
-        assert (
-            args.prefill_num_servers is None
-        ), "Disk-delta weight transfer mode has not been tested when PD is enabled."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for disk-delta weight transfer."
         assert args.update_weight_disk_dir, (
             "--update-weight-transfer-mode=disk-delta requires --update-weight-disk-dir to point at "
@@ -1968,7 +1995,6 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "tpu-sync weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "tpu-sync weight transfer needs disaggregated engines; drop --colocate."
-        assert args.prefill_num_servers is None, "tpu-sync weight transfer does not support PD yet."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
         assert (
             args.pipeline_model_parallel_size == 1
@@ -1982,7 +2008,6 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "ICI weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.prefill_num_servers is None, "ICI weight transfer does not support prefill-decode disaggregation."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
         assert (
             not args.use_critic
@@ -2011,9 +2036,6 @@ def miles_validate_args(args):
             "and does not support multi-LoRA."
         )
         assert not args.colocate, "--update-weight-transfer-mode=http-lora is for non-colocated engines"
-        assert (
-            args.prefill_num_servers is None
-        ), "--update-weight-transfer-mode=http-lora has not been tested when PD is enabled."
         assert args.http_lora_ship == "tensors" or args.update_weight_disk_dir, (
             "--http-lora-ship path requires --update-weight-disk-dir as the staging directory (shared with "
             "the engines, or replicated by --custom-update-weight-post-write-path)."

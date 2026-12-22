@@ -391,6 +391,10 @@ class SglangConfig(FrozenStrictBaseModel):
     def has_pd_disaggregation(self) -> bool:
         return any(m.has_pd_disaggregation for m in self.models)
 
+    @property
+    def weight_receiver_types(self) -> set[WorkerType]:
+        return {group.worker_type for model in self.models if model.update_weights for group in model.server_groups}
+
 
 def _validate_pp_layer_partition(partition: str, models: list[ModelConfig]) -> None:
     # SGLang gives the one partition to every pipelined engine and checks it only when loading the model.

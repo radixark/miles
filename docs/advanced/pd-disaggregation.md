@@ -20,7 +20,7 @@ PD disaggregation splits them into two pools, each sized for its own workload.
 ## Enable
 
 ```bash
---prefill-num-servers 2
+--prefill-num-servers 2 --pause-generation-mode in_place
 ```
 
 `--prefill-num-servers` is a Miles-native flag added by
