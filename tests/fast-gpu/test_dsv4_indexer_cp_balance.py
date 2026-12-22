@@ -117,9 +117,10 @@ def _unbalanced_unpacked_topk(q, k, weights, rank, topk_fn, clean_logits):
 
 
 def _same_picks(got, expected, topk_backend):
-    if topk_backend in ("torch", "canonical"):
+    if topk_backend == "canonical":
         return torch.equal(got, expected)
-    # flashinfer returns each row's picks unsorted
+    # flashinfer returns each row's picks unsorted, and CUDA torch.topk does not guarantee
+    # stable tie-breaking order across different batch shapes
     return torch.equal(got.sort(dim=-1).values, expected.sort(dim=-1).values)
 
 
