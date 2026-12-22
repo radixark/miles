@@ -27,15 +27,17 @@ def test_sail_is_probed_behind_the_cuda_default(monkeypatch):
     assert type(platforms._select_platform()) is platforms.Platform
 
 
-def test_is_sail_probes_the_device_node_and_zw_device_name(monkeypatch):
+def test_is_sail_probes_the_device_node_without_initializing_cuda(monkeypatch):
+    """_select_platform() runs at import, in CPU-only processes too, so a torch.cuda call in the probe would take a
+    context on device 0 of every one of them."""
+
+    def refuse():
+        raise AssertionError("the probe must not touch torch.cuda")
+
+    monkeypatch.setattr(platforms.torch.cuda, "is_available", refuse)
+    monkeypatch.setattr(platforms.torch.cuda, "get_device_name", refuse)
     monkeypatch.setattr(platforms.os.path, "exists", lambda p: p == "/dev/alixpu")
-    monkeypatch.setattr(platforms.torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(platforms.torch.cuda, "get_device_name", lambda: "ZW-M890P")
     assert platforms._is_sail() is True
-    monkeypatch.setattr(platforms.torch.cuda, "get_device_name", lambda: "NVIDIA H200")
-    assert platforms._is_sail() is False
-    monkeypatch.setattr(platforms.torch.cuda, "is_available", lambda: False)
-    assert platforms._is_sail() is False
     monkeypatch.setattr(platforms.os.path, "exists", lambda p: False)
     assert platforms._is_sail() is False
 
