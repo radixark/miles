@@ -1,9 +1,11 @@
 from miles.utils.workers.connection_config import WORKER_METADATA_ANNOTATION, WorkerPodMetadata
+from miles.utils.workers.hosted_layout import HOSTED_LAYOUT_ANNOTATION, HostedLayout, HostedPool
 from miles.utils.workers.k8s_types import ContainerStatus, Pod, PodCondition, PodMetadata, PodSpec, PodStatus
+from miles.utils.workers.naming import compute_cell_id
 from miles.utils.workers.worker_provider.kubernetes.core import pod_view
 from miles.utils.workers.worker_provider.kubernetes.helm import env as helm_env
 from miles.utils.workers.worker_provider.kubernetes.helm.env import DEFAULT_LABEL_KEYS
-from miles.utils.workers.worker_spec import StaticMeta
+from miles.utils.workers.worker_spec import PortInfo, StaticMeta
 
 DEFAULT_WORKER_METADATA = WorkerPodMetadata(
     workers_per_pod=1,
@@ -56,6 +58,39 @@ def make_pod(
     )
     assert not kwargs, f"make_pod does not know {sorted(kwargs)}, so the fixture would not be what the test meant"
     return pod
+
+
+ENGINE_CELL_0 = compute_cell_id(pool_id="engine", cell_index=0)
+ENGINE_METADATA = DEFAULT_WORKER_METADATA.model_copy(
+    update={"port_infos": [PortInfo(name="primary", static_port=8000), PortInfo(name="gate", static_port=9000)]}
+)
+
+
+def _hosting_trainer_pod(**kwargs) -> Pod:
+    layout = HostedLayout(
+        gpus_per_trainer_pod=2,
+        pods_per_trainer_cell=2,
+        pools=[
+            HostedPool(
+                pool_id="engine",
+                num_cells=4,
+                num_workers_per_cell=1,
+                gpus_per_worker=1,
+                gpu_offset=0,
+                worker_metadata=ENGINE_METADATA,
+            )
+        ],
+    )
+    return make_pod(
+        name="trainer-0-1",
+        pool_id="trainer",
+        worker_metadata=DEFAULT_WORKER_METADATA.model_copy(update={"gpu_slots_per_worker": 2, "pods_per_cell": 2}),
+        annotations={
+            f"{DEFAULT_LABEL_KEYS.meta_annotation_prefix}{DEFAULT_LABEL_KEYS.gpu_ids_meta}": "0,1",
+            HOSTED_LAYOUT_ANNOTATION: layout.model_dump_json(),
+        },
+        **kwargs,
+    )
 
 
 def make_unlabelled_pod(
@@ -211,13 +246,56 @@ class TestParsePods:
         """Everything downstream numbers workers off this order, so the store's order must not leak through."""
         raw = [make_pod(name=f"engine-0-{index}", pod_in_cell_index=str(index)) for index in (2, 0, 1)]
 
-        assert [pod.pod_in_cell_index for pod in pod_view.parse_pods(raw, keys=DEFAULT_LABEL_KEYS)] == [0, 1, 2]
+        parsed = pod_view.parse_pods(raw, keys=DEFAULT_LABEL_KEYS, cell_id=ENGINE_CELL_0)
+
+        assert [pod.pod_in_cell_index for pod in parsed] == [0, 1, 2]
 
     def test_drops_the_pods_that_are_not_workers(self):
         """The label selector is coarser than the cell labels, so unrelated pods reach this function."""
         raw = [make_pod(), make_unlabelled_pod("prometheus-0")]
 
-        assert len(pod_view.parse_pods(raw, keys=DEFAULT_LABEL_KEYS)) == 1
+        assert len(pod_view.parse_pods(raw, keys=DEFAULT_LABEL_KEYS, cell_id=ENGINE_CELL_0)) == 1
+
+    def test_keeps_only_the_pods_of_the_cell_asked_for(self):
+        """A pod reaches a cell's listing through any cell it backs, so the listing has to pick its own."""
+        raw = [make_pod(name="engine-0-0"), make_pod(name="engine-1-0", cell_id_suffix="1")]
+
+        assert [pod.name for pod in pod_view.parse_pods(raw, keys=DEFAULT_LABEL_KEYS, cell_id=ENGINE_CELL_0)] == [
+            "engine-0-0"
+        ]
+
+
+class TestHostedEngineViews:
+    def test_a_trainer_pod_is_also_the_pod_of_each_engine_worker_it_hosts(self):
+        """The engines run inside the trainer pod, so only a view of it can stand in for the pods they lack."""
+        views = pod_view.parse_pod_views(_hosting_trainer_pod(pod_in_cell_index="1"), DEFAULT_LABEL_KEYS)
+
+        assert [(view.pool_id, view.cell_index, view.pod_in_cell_index, view.gpu_ids) for view in views] == [
+            ("trainer", 0, 1, (0, 1)),
+            ("engine", 2, 0, (0,)),
+            ("engine", 3, 0, (1,)),
+        ]
+
+    def test_a_hosted_view_carries_the_engine_pools_identity_on_the_trainer_pods_lifecycle(self):
+        """Consumers read an engine cell's metadata and ports from its pods, and its liveness from the pod it is in."""
+        trainer, engine, _ = pod_view.parse_pod_views(
+            _hosting_trainer_pod(pod_in_cell_index="1", restarts=3, uid="uid-t"), DEFAULT_LABEL_KEYS
+        )
+
+        assert engine.worker_metadata == ENGINE_METADATA
+        assert engine.cell_size == 1
+        assert engine.ports == {"primary": 20004, "gate": 20005}
+        assert (engine.name, engine.uid, engine.restart_count, engine.pod_ip) == (
+            trainer.name,
+            "uid-t",
+            3,
+            trainer.pod_ip,
+        )
+        assert trainer.ports is None
+
+    def test_a_pod_without_a_layout_has_only_its_own_view(self):
+        """Every pod outside a colocated run hosts nothing."""
+        assert len(pod_view.parse_pod_views(make_pod(), DEFAULT_LABEL_KEYS)) == 1
 
 
 class TestCellMembersHash:

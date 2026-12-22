@@ -70,7 +70,14 @@ from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
 from miles.utils.workers.argv_utils import with_relax_parser_required_args, with_suppressed_parser_help
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH, DNS_LABEL_PATTERN
-from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend, resolve_worker_comm_backend
+from miles.utils.workers.types import (
+    ClusterBackend,
+    DeployComponent,
+    KubernetesColocateMode,
+    WorkerCommBackend,
+    resolve_kubernetes_colocate_mode,
+    resolve_worker_comm_backend,
+)
 from miles.utils.workers.worker_provider.static import parse_host_and_port
 
 logger = logging.getLogger(__name__)
@@ -880,6 +887,24 @@ def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
 _FT_DEFAULT_COMPONENTS: list[str] = ["rollout", "weight_update"]
 
 
+def _resolve_kubernetes_colocate_mode(args: argparse.Namespace) -> None:
+    mode = resolve_kubernetes_colocate_mode(
+        cluster_backend=ClusterBackend(args.cluster_backend),
+        colocate=args.colocate,
+        requested=args.kubernetes_colocate_mode,
+    )
+    args.kubernetes_colocate_mode = None if mode is None else mode.value
+    if mode is KubernetesColocateMode.PAIRING:
+        logger.warning(
+            f"--kubernetes-colocate-mode {mode.value} is unmaintained and may be removed; "
+            f"{KubernetesColocateMode.SAME_POD.value} is the supported mode"
+        )
+    assert not (mode is KubernetesColocateMode.SAME_POD and "train" in args.ft_components), (
+        f"--colocate with train fault tolerance is not supported yet under --kubernetes-colocate-mode {mode.value}: "
+        "healing a trainer cell restarts its pods and the engines in them, and a colocated run cannot yet lose engines"
+    )
+
+
 def _resolve_ft_components(args: argparse.Namespace) -> list[str]:
     if not args.use_fault_tolerance:
         if args.ft_components is not None:
@@ -1290,6 +1315,7 @@ def miles_validate_args(args):
         raise ValueError(f"--train-gc-freeze supports --train-backend megatron only, not {args.train_backend}")
 
     args.ft_components = _resolve_ft_components(args)
+    _resolve_kubernetes_colocate_mode(args)
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (
         "rollout fault tolerance needs a partial-target weight update (--update-weight-transfer-mode p2p, no "
         "--colocate): a rollout cell may be stopped during a weight update"
@@ -1712,6 +1738,7 @@ def miles_validate_args(args):
             args.actor_num_gpus_per_node = min(8, args.rollout_num_gpus)
             args.actor_num_nodes = args.rollout_num_gpus // args.actor_num_gpus_per_node
         args.colocate = False
+        args.kubernetes_colocate_mode = None
         args.offload_train = args.offload_rollout = False
         # The forced value wins over the user's: no trainer runs, so a disk target would only trip
         # its --offload-train requirement on a recipe reused for a rollout-only run.

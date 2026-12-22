@@ -13,6 +13,15 @@ class WorkerCommBackend(Enum):
     RPC = "rpc"
 
 
+class KubernetesColocateMode(Enum):
+    """How a colocated engine reaches the trainer's gpus, which Kubernetes gives to one pod."""
+
+    # the engine runs as a process of the trainer pod that holds the gpus
+    SAME_POD = "same-pod"
+    # the engine gets a zero-gpu pod of its own on the trainer's node and picks the trainer's cards by index
+    PAIRING = "pairing"
+
+
 class DeployComponent(Enum):
     ALL = "all"
     PRIMARY = "primary"
@@ -71,6 +80,19 @@ _SUPPORTED_WORKER_COMM_BACKENDS = {
     ClusterBackend.RAY: (WorkerCommBackend.RAY, WorkerCommBackend.RPC),
     ClusterBackend.KUBERNETES: (WorkerCommBackend.RPC,),
 }
+
+
+def resolve_kubernetes_colocate_mode(
+    *, cluster_backend: ClusterBackend, colocate: bool, requested: str | None
+) -> KubernetesColocateMode | None:
+    if not colocate or cluster_backend is not ClusterBackend.KUBERNETES:
+        assert requested is None, (
+            f"--kubernetes-colocate-mode {requested} places the engines of a colocated Kubernetes run, so it needs "
+            f"--colocate and --cluster-backend {ClusterBackend.KUBERNETES.value}; got {colocate=} and "
+            f"--cluster-backend {cluster_backend.value}"
+        )
+        return None
+    return KubernetesColocateMode.SAME_POD if requested is None else KubernetesColocateMode(requested)
 
 
 def resolve_worker_comm_backend(*, cluster_backend: ClusterBackend, requested: str | None) -> WorkerCommBackend:

@@ -12,6 +12,10 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_
     PoolEntry,
     RunValues,
 )
+from miles.utils.external_utils.command_utils.helm_backend.launcher.values.hosted import (
+    HostedEngines,
+    compute_hosted_engines,
+)
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import (
     INFERENCE_ENGINES_SECTION,
     SECTION_OF_CATEGORY,
@@ -25,7 +29,7 @@ from miles.utils.external_utils.command_utils.helm_backend.naming import RunName
 from miles.utils.workers.connection_config import StaticConnConfig, build_static_conn_config
 from miles.utils.workers.naming import compute_cell_id
 from miles.utils.workers.serving.utils import override_env
-from miles.utils.workers.types import PlatformAccess
+from miles.utils.workers.types import KubernetesColocateMode, PlatformAccess
 from miles.utils.workers.worker_provider.kubernetes.helm.naming import static_cell_addrs
 from miles.utils.workers.worker_spec import RPC_PORT_NAME, BaseServeSpec, BaseSpec, NamedHostAndPorts
 
@@ -59,8 +63,8 @@ def _build_run_values(
             _assert_worker_ports_fit(spec, scaling=scaling)
     addresses = _compute_addresses(specs, plan.release, scaling=scaling)
 
-    colocate = _pairing_config(specs, plan, scaling=scaling)
-    layout_of_pool = {pool.pool_id: pool.layout for pool in colocate.inference_pools} if colocate else {}
+    hosted_engines, pairing = _colocated_engines(specs, plan, scaling=scaling, addresses=addresses)
+    layout_of_pool = {pool.pool_id: pool.layout for pool in pairing.inference_pools} if pairing else {}
 
     entries: dict[str, list[PoolEntry]] = {
         STATIC_WORKERS_SECTION: [],
@@ -68,12 +72,17 @@ def _build_run_values(
         TRAINER_ENGINES_SECTION: [],
     }
     for spec in specs:
+        if hosted_engines is not None and spec.name in hosted_engines.pool_ids:
+            continue
         section = SECTION_OF_CATEGORY[spec.category]
         entry = build_entry(
             spec,
             plan=plan,
             addresses=addresses,
             pairing_layout=layout_of_pool.get(spec.name),
+            hosted_engines=(
+                hosted_engines if hosted_engines is not None and spec.name == hosted_engines.trainer_pool_id else None
+            ),
             static_connections=static_connections,
             scaling=scaling,
         )
@@ -104,14 +113,26 @@ def _build_run_values(
         env=dict(plan.env) or None,
         extra_python_paths=list(plan.extra_python_paths) or None,
         mooncake=MooncakeInfo.section(plan.mooncake_plan) if plan.mooncake_plan is not None else None,
-        colocate=colocate,
+        colocate=pairing,
     )
 
 
-def _pairing_config(specs: list[BaseSpec], plan: LaunchPlan, *, scaling: ScalingConfig) -> PairingConfig | None:
-    if not plan.colocate or not any(SECTION_OF_CATEGORY[spec.category] == INFERENCE_ENGINES_SECTION for spec in specs):
-        return None
-    return pairing_config(specs, plan, scaling=scaling)
+def _colocated_engines(
+    specs: list[BaseSpec],
+    plan: LaunchPlan,
+    *,
+    scaling: ScalingConfig,
+    addresses: dict[str, dict[str, NamedHostAndPorts]],
+) -> tuple[HostedEngines | None, PairingConfig | None]:
+    if not any(SECTION_OF_CATEGORY[spec.category] == INFERENCE_ENGINES_SECTION for spec in specs):
+        return None, None
+    match plan.colocate_mode:
+        case None:
+            return None, None
+        case KubernetesColocateMode.SAME_POD:
+            return compute_hosted_engines(specs, plan, scaling=scaling, addresses=addresses), None
+        case KubernetesColocateMode.PAIRING:
+            return None, pairing_config(specs, plan, scaling=scaling)
 
 
 def _object_names(release: str) -> ObjectNames:

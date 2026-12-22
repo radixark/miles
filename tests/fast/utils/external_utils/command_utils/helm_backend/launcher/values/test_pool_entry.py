@@ -20,7 +20,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values impor
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_values_types import PortEntry
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import LaunchPlan
 from miles.utils.workers.connection_config import StaticConnConfig
-from miles.utils.workers.types import PlatformAccess
+from miles.utils.workers.types import KubernetesColocateMode, PlatformAccess
 from miles.utils.workers.worker_spec import BaseSpec, SchedulingSpec
 
 STAMP = "2026-08-12T09:00:00+00:00"
@@ -104,7 +104,7 @@ class TestBuildEntry:
         spec = engine(num_cells=2, gpus_per_engine=4).model_copy(
             update={"env_vars": lambda context: {"BASE_GPU": str(context.gpu_ids[0])}}
         )
-        layout = LAYOUT.model_copy(update={"colocate": True})
+        layout = LAYOUT.model_copy(update={"colocate_mode": KubernetesColocateMode.PAIRING})
 
         entry = build_values_as_launched(
             [spec, trainer(num_cells=1, gpus_per_cell=8)], layout, scaling=SCALING

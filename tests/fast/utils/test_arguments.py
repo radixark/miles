@@ -1150,6 +1150,63 @@ class TestClusterBackend:
         with pytest.raises(AssertionError, match="--use-distributed-post"):
             miles_validate_args(args)
 
+    def test_a_colocated_kubernetes_run_defaults_to_same_pod(self):
+        """The previous path is unmaintained, so a run lands on it only by naming it."""
+        args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--colocate"])
+
+        miles_validate_args(args)
+
+        assert args.kubernetes_colocate_mode == "same-pod"
+
+    @pytest.mark.parametrize(
+        "backend_args", [["--cluster-backend", "ray", "--colocate"], ["--cluster-backend", "kubernetes"]]
+    )
+    def test_refuses_a_colocate_mode_where_it_has_no_effect(self, backend_args: list[str]):
+        """Only a colocated Kubernetes run reads the mode; elsewhere it would be a silent no-op."""
+        args = self._parse([*backend_args, "--num-rollout", "1", "--kubernetes-colocate-mode", "pairing"])
+
+        with pytest.raises(AssertionError, match="--kubernetes-colocate-mode pairing"):
+            miles_validate_args(args)
+
+    def test_a_debug_rollout_only_run_drops_the_colocate_mode_with_colocate(self):
+        """That run has no trainer to share gpus with, and its command line is the training run's plus one flag."""
+        args = self._parse(
+            [
+                "--cluster-backend",
+                "kubernetes",
+                "--num-rollout",
+                "1",
+                "--colocate",
+                "--kubernetes-colocate-mode",
+                "same-pod",
+                "--debug-rollout-only",
+            ]
+        )
+
+        miles_validate_args(args)
+
+        assert (args.colocate, args.kubernetes_colocate_mode) == (False, None)
+
+    @pytest.mark.parametrize("mode_args", [[], ["--kubernetes-colocate-mode", "same-pod"]])
+    def test_refuses_a_same_pod_run_that_heals_trainer_cells(self, mode_args: list[str]):
+        """Its engines run inside the trainer's pods, so a healed trainer cell would take live engines with it."""
+        args = self._parse(
+            [
+                "--cluster-backend",
+                "kubernetes",
+                "--num-rollout",
+                "1",
+                "--colocate",
+                "--use-fault-tolerance",
+                "--ft-components",
+                "train",
+                *mode_args,
+            ]
+        )
+
+        with pytest.raises(AssertionError, match="--colocate with train fault tolerance"):
+            miles_validate_args(args)
+
     def test_a_kubernetes_run_may_use_the_output_store(self):
         """Its engines name the store their pod address and the in-cluster master, so it has nothing to refuse."""
         args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--use-output-store"])
