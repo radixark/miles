@@ -116,6 +116,6 @@ echo "== train exited rc=${rc} =="
 kill -TERM "$engine" 2>/dev/null || true
 [ -n "$teacher" ] && kill -TERM "$teacher" 2>/dev/null || true
 if [ "$rc" -eq 0 ] && [ "$LAUNCHER" = pruned ]; then
-  python3 -m tests.ci.tpu_metrics "$RECIPE" || exit 1
+  python3 -m tests.ci.tpu_metrics "$RECIPE" /dev/termination-log || exit 1
 fi
 exit "$rc"

@@ -55,6 +55,12 @@ Each rollout takes one optimizer step. After training, `tests/ci/tpu_metrics.py`
 absolute train/rollout log-probability difference and train/rollout KL each have one finite value per expected step.
 A zero gradient is valid when rewards are uniform within each group.
 
+The pod returns just these four series in the test container's termination message. Before deleting the JobSet,
+the runner reads that record and then calls the shared history gate with the runner's Neon credential. Each model
+has its own TPU suite. Only the scheduled run on `main` writes history. PRs compare steps 0 and 1 with those same
+steps from nightly runs. The gate enforces the shared numerical bands after ten trusted values per coordinate.
+Without `NEON_DATABASE_URL` the runner reports a skip and the in-pod checks still apply.
+
 ## True on-policy rows
 
 A `+true_on_policy` row runs its launcher with `--true-on-policy` (trainer on core 0, a TP1 engine on core 1 of one

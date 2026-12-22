@@ -42,6 +42,7 @@ class HWBackend(Enum):
     CPU = auto()
     CUDA = auto()
     ROCM = auto()
+    TPU = auto()
 
 
 @dataclass

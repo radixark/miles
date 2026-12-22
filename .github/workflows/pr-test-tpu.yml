@@ -267,8 +267,27 @@ jobs:
             --deadline-s "$deadline_s" \
             --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
           # outlast the JobSet's deadline, which restarts when a scale-up outlasts Kueue's 5-minute PodsReady wait
+          if [ "$LAUNCHER" = pruned ]; then
+            export TPU_GATE_RECORD="$RUNNER_TEMP/tpu-metrics.jsonl"
+          fi
           bash .github/tpu-ci/run_jobset.sh "$RUNNER_TEMP/jobset.json" "${LAUNCHER} ${MODEL_NAME} (${RECIPE})" \
             $((deadline_s + 1800))
+
+      - name: Install the metric history driver
+        if: matrix.launcher == 'pruned'
+        env:
+          HAS_HISTORY: ${{ secrets.NEON_DATABASE_URL != '' }}
+        run: |
+          if [ "$HAS_HISTORY" = true ]; then
+            python3 -m pip install --target "$RUNNER_TEMP/history" 'psycopg[binary]>=3.2,<4'
+          fi
+
+      - name: Check pruned TPU metrics against history
+        if: matrix.launcher == 'pruned'
+        env:
+          MODEL_NAME: ${{ matrix.model_name }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: PYTHONPATH="$RUNNER_TEMP/history" python3 -m tests.ci.tpu_gate "$RUNNER_TEMP/tpu-metrics.jsonl" "$MODEL_NAME"
 
       # a cancelled step may die before its trap deletes the JobSet, and the kubeconfig token may be past its hour
       - name: Refresh cluster credentials
