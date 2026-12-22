@@ -536,6 +536,7 @@ class TestMetricWindows:
         assert first["rollout/fully_async/stale_groups_filtered"] == 1
         assert first["rollout/fully_async/stale_filtered_samples"] == 2
         assert first["rollout/fully_async/stale_filtered_groups_within_token_weighted_limit"] == 0
+        assert first["rollout/fully_async/stale_filtered_oldest_lag_mean"] == pytest.approx(8.0)
         assert first["rollout/fully_async/stale_filtered_token_weighted_staleness"] == pytest.approx(8.0)
         assert first["rollout/raw_reward"] == 1.0
 
@@ -547,6 +548,7 @@ class TestMetricWindows:
         assert "rollout/fully_async/avg_staleness" not in second
         assert "rollout/fully_async/stale_filtered_response_len_mean" not in second
         assert "rollout/fully_async/stale_filtered_truncated_ratio" not in second
+        assert "rollout/fully_async/stale_filtered_oldest_lag_mean" not in second
         assert "rollout/fully_async/stale_filtered_token_weighted_staleness" not in second
         assert "rollout/raw_reward" not in second
 
@@ -610,6 +612,7 @@ class TestMetricWindows:
         assert metrics["rollout/fully_async/stale_filtered_samples"] == 3
         assert metrics["rollout/fully_async/stale_filtered_response_len_mean"] == pytest.approx((3 + 9 + 15) / 3)
         assert metrics["rollout/fully_async/stale_filtered_truncated_ratio"] == pytest.approx(2 / 3)
+        assert metrics["rollout/fully_async/stale_filtered_oldest_lag_mean"] == pytest.approx(9.0)
         assert metrics["rollout/fully_async/stale_filtered_token_weighted_staleness"] == pytest.approx(9.0)
         assert metrics["rollout/fully_async/stale_filtered_groups_within_token_weighted_limit"] == 0
         assert "token_weighted_lag=9.00, sample_count=2, response_len_mean=6.0, truncated=1" in caplog.text
@@ -654,6 +657,7 @@ class TestMetricWindows:
         assert metrics["rollout/fully_async/stale_groups_filtered"] == 4
         assert metrics["rollout/fully_async/stale_filtered_samples"] == 4
         assert metrics["rollout/fully_async/stale_filtered_groups_within_token_weighted_limit"] == 2
+        assert metrics["rollout/fully_async/stale_filtered_oldest_lag_mean"] == pytest.approx((5 + 6 + 5 + 9) / 4)
         assert metrics["rollout/fully_async/stale_filtered_token_weighted_staleness"] == pytest.approx(
             (1.4 * 10 + 3.0 * 2 + 4.2 * 5) / 17
         )
@@ -665,6 +669,7 @@ class TestMetricWindows:
         after = under_test.buffer.get_metrics()
         assert after["rollout/fully_async/stale_filtered_samples"] == 0
         assert after["rollout/fully_async/stale_filtered_groups_within_token_weighted_limit"] == 0
+        assert "rollout/fully_async/stale_filtered_oldest_lag_mean" not in after
         assert "rollout/fully_async/stale_filtered_token_weighted_staleness" not in after
 
     async def test_stale_filtered_length_stats_are_recorded_before_unused_handler_mutates_group(self) -> None:
@@ -708,6 +713,7 @@ class TestMetricWindows:
         assert metrics["rollout/fully_async/stale_filtered_groups_within_token_weighted_limit"] == 0
         assert "rollout/fully_async/stale_filtered_response_len_mean" not in metrics
         assert "rollout/fully_async/stale_filtered_truncated_ratio" not in metrics
+        assert "rollout/fully_async/stale_filtered_oldest_lag_mean" not in metrics
         assert "rollout/fully_async/stale_filtered_token_weighted_staleness" not in metrics
 
     async def test_the_queue_size_metric_survives_the_window_reset(self) -> None:

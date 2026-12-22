@@ -363,6 +363,7 @@ rollout/fully_async/stale_groups_filtered
 rollout/fully_async/stale_filtered_samples
 rollout/fully_async/stale_filtered_groups_within_token_weighted_limit
 rollout/fully_async/stale_filtered_response_len_mean, rollout/fully_async/stale_filtered_truncated_ratio
+rollout/fully_async/stale_filtered_oldest_lag_mean
 rollout/fully_async/stale_filtered_token_weighted_staleness
 rollout/fully_async/avg_staleness, rollout/fully_async/max_staleness
 rollout/fully_async/avg_post_generation_staleness, rollout/fully_async/max_post_generation_staleness
@@ -386,7 +387,11 @@ otherwise it does not. The metrics separate three parts of policy provenance:
   `stale_filtered_truncated_ratio` report the sample-weighted mean
   `effective_response_length` and `TRUNCATED` fraction across the dropped groups
   (matching `rollout/response_len/mean` and `rollout/truncated_ratio`).
-  `stale_filtered_token_weighted_staleness` reports the token-weighted lag of dropped
+  `stale_filtered_oldest_lag_mean` reports the mean `oldest_lag` across dropped groups
+  when at least one stale group is dropped in the window (indicating how far past
+  `--max-weight-staleness` rejected groups fell, e.g., to decide whether raising the
+  threshold suffices). `stale_filtered_token_weighted_staleness` reports the
+  token-weighted lag of dropped
   groups with versioned tokens (matching `token_weighted_staleness`), and
   `stale_filtered_groups_within_token_weighted_limit` counts dropped groups whose
   `token_weighted_lag` stayed `<= --max-weight-staleness` (isolating groups rejected

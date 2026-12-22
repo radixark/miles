@@ -199,6 +199,7 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_gatherer = MetricGatherer()
         self._metric_aborted_groups = 0
         self._metric_stale_groups = 0
+        self._metric_stale_oldest_lag_sum = 0
         self._metric_stale_samples = 0
         self._metric_stale_response_length_sum = 0
         self._metric_stale_truncated_samples = 0
@@ -318,6 +319,7 @@ class DefaultDataBuffer(DataBuffer):
                     )
                 logger.info(f"Filtered stale group ({', '.join(details)})")
                 self._metric_stale_groups += 1
+                self._metric_stale_oldest_lag_sum += staleness
                 self._metric_stale_samples += sample_count
                 self._metric_stale_response_length_sum += length_sum
                 self._metric_stale_truncated_samples += truncated_count
@@ -391,6 +393,10 @@ class DefaultDataBuffer(DataBuffer):
             ),
             **self._metric_gatherer.collect(),
         }
+        if self._metric_stale_groups:
+            metrics[f"{prefix}stale_filtered_oldest_lag_mean"] = (
+                self._metric_stale_oldest_lag_sum / self._metric_stale_groups
+            )
         if self._metric_stale_samples:
             metrics[f"{prefix}stale_filtered_response_len_mean"] = (
                 self._metric_stale_response_length_sum / self._metric_stale_samples
@@ -434,7 +440,7 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_versioned_tokens = 0
         self._metric_selected_samples = 0
         self._metric_selected_versioned_samples = 0
-        self._metric_aborted_groups = self._metric_stale_groups = 0
+        self._metric_aborted_groups = self._metric_stale_groups = self._metric_stale_oldest_lag_sum = 0
         self._metric_stale_samples = self._metric_stale_response_length_sum = self._metric_stale_truncated_samples = 0
         self._metric_stale_token_lag_sum = 0.0
         self._metric_stale_versioned_tokens = self._metric_stale_groups_within_token_weighted_limit = 0
