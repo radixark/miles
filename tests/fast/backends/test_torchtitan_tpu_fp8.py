@@ -6,7 +6,14 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from scripts.tpu.run_qwen3_5_torchtitan import Qwen35ScriptArgs
-from scripts.tpu.torchtitan_launch import ScriptArgs, TitanFp8Recipe, TitanTpuModel, execute_train, serve_sglang
+from scripts.tpu.torchtitan_launch import (
+    ScriptArgs,
+    TitanFp8Recipe,
+    TitanTpuModel,
+    execute_train,
+    serve_opd_teacher,
+    serve_sglang,
+)
 from tests.fast.backends.test_torchtitan import _checkpoint_dir, _config_args, on_tpu, single_gpu_dims  # noqa: F401
 
 from miles.backends.torchtitan_utils.arguments import TITAN_FP8_RECIPES, build_torchtitan_parser
@@ -114,6 +121,28 @@ def test_tpu_launcher_refuses_opd_for_a_model_without_an_opd_eval_grader(monkeyp
 
     with pytest.raises(ValueError, match="--opd has no recipe for Qwen3.5-2B"):
         execute_train(qwen35, qwen35.model, launcher_file="run_qwen3_5_torchtitan.py")
+
+
+def test_serve_opd_teacher_uses_isolated_compile_cache_subdir(monkeypatch):
+    backend = MagicMock()
+    monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: backend)
+    model = TitanTpuModel(name="Qwen3-4B", titan_model_name="qwen3", titan_model_flavor="4B")
+
+    serve_opd_teacher(ScriptArgs(compile_cache_dir=""))
+    cmd_no_cache = backend.exec_command_cpu.call_args.args[0]
+    assert "SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV=" not in cmd_no_cache
+    assert "--unsafe-load-torch-compile-bundle" not in cmd_no_cache
+
+    args = ScriptArgs(compile_cache_dir="/compile-cache/test")
+    serve_opd_teacher(args)
+    cmd_teacher = backend.exec_command_cpu.call_args.args[0]
+    assert "SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV=SGLANG_ADMIN_API_KEY,TORCH_TPU_INTERNAL_TOPMOST_PID " in cmd_teacher
+    assert "--unsafe-load-torch-compile-bundle /compile-cache/test/opd_teacher " in cmd_teacher
+
+    serve_sglang(args, model)
+    cmd_student = backend.exec_command_cpu.call_args.args[0]
+    assert "SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV=SGLANG_ADMIN_API_KEY,TORCH_TPU_INTERNAL_TOPMOST_PID " in cmd_student
+    assert "--unsafe-load-torch-compile-bundle /compile-cache/test/engine " in cmd_student
 
 
 def test_tp_unaligned_linear_and_grouped_projections_stay_in_high_precision():

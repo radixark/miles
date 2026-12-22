@@ -34,7 +34,7 @@ pr-test-tpu.yml: plan ─▶ image-build (PRs that change the TPU image) ─▶ 
    never the container overlay.
 3. **Pod.** `smoke.sh` checks out the commit under test over the image's `/root/miles`, installs it without
    dependencies, runs the launcher's `prepare`, starts `sglang` in the background, then `train`. The pod's exit code
-   is `train`'s, or 1 if the engine dies first. On a PR it mounts sglang-torchtpu's bucket
+   is `train`'s, or 1 if a server dies first or the pruned metrics check fails. On a PR it mounts the bucket
    `gs://sglang-torchtpu-ci-compile-cache` at `/compile-cache` through gcsfuse, as sglang-torchtpu's CI does, and
    passes `--compile-cache-dir /compile-cache/miles/torch_tpu-<build>`, one directory per torch and torch_tpu build,
    so the trainer (torch_tpu's tier-3 cache) and every engine but GLM's, which traces with dynamo (sglang-torchtpu's
@@ -45,6 +45,15 @@ pr-test-tpu.yml: plan ─▶ image-build (PRs that change the TPU image) ─▶ 
    step exits, and by label when the run is cancelled.
 
 Deadlines per launcher are in `pr-test-tpu.yml`'s `plan` step (download, both cold compiles and three steps).
+
+## Pruned rows
+
+`pruned:<model>` enables `--ci-test` to verify the engine's weight version after updates. Labeled PRs run one
+representative per architecture family (`pruned:DeepSeek-V3.1`, `pruned:Qwen3.5-397B-A17B`). The 397B row
+also tests reducing the routed expert count from 512 to 128. Nightly runs all five.
+Each rollout takes one optimizer step. After training, `tests/ci/tpu_metrics.py` checks that gradient norm, PPO KL,
+absolute train/rollout log-probability difference and train/rollout KL each have one finite value per expected step.
+A zero gradient is valid when rewards are uniform within each group.
 
 ## True on-policy rows
 

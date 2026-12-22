@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 
 import pytest
 import tools.convert_mimo_v2_to_bf16 as converter
@@ -15,6 +17,13 @@ from tools.convert_mimo_v2_to_bf16 import (
 )
 
 E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
+
+
+def test_script_runs_without_repo_on_pythonpath(tmp_path, monkeypatch):
+    # Hide any editable install that would let a script import tools from another checkout.
+    (tmp_path / "tools.py").touch()
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    subprocess.run([sys.executable, converter.__file__, "--help"], cwd=tmp_path, check=True)
 
 
 def _pack_mxfp4(codes: torch.Tensor) -> torch.Tensor:
