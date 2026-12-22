@@ -110,11 +110,12 @@ def _admit_receiver(parallel, moe, spec, scheduler) -> None:
     from sglang.srt.model_executor.model_runner_components.weight_updater import (
         _unsupported_derived_weight_cache_error,
     )
+    from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
     runner = scheduler.tp_worker.model_runner
     # Reuse the ordinary updater's exclusions: shared IPC weights may belong
     # to other engines, and untracked derived caches would retain old values.
-    runner.weight_updater._assert_weight_cache_inactive("apply_gpu_delta")
+    assert_weight_cache_inactive("apply_gpu_delta")
     error = _unsupported_derived_weight_cache_error(runner.model)
     if error is not None:
         raise ValueError(error)

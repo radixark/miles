@@ -549,9 +549,12 @@ def describe_control(monkeypatch):
             "sglang.srt.model_executor.model_runner_components.weight_updater",
             SimpleNamespace(_unsupported_derived_weight_cache_error=check_derived),
         )
-        runner = SimpleNamespace(
-            weight_updater=SimpleNamespace(_assert_weight_cache_inactive=check_shared), model=model
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.weight_cache.utils",
+            SimpleNamespace(assert_weight_cache_inactive=check_shared),
         )
+        runner = SimpleNamespace(model=model)
         scheduler = SimpleNamespace(
             enable_lora=False,
             disaggregation_mode=SimpleNamespace(value="null"),
@@ -940,10 +943,7 @@ def test_describe_binds_published_scheduler_ranks(
     try:
         # Derive the serving identity from the published launch-time ranks.
         launch()
-        runner = SimpleNamespace(
-            model=object(),
-            weight_updater=SimpleNamespace(_assert_weight_cache_inactive=lambda _: None),
-        )
+        runner = SimpleNamespace(model=object())
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.enable_lora = False
         scheduler.rust_server = None
