@@ -73,15 +73,32 @@ class TestQueriesGiveUpOnBrokenCells:
         cell = make_cell_updater("lost", api)
         cell.mark_errored(RuntimeError("lost"))
         assignments = [RolloutEngineRankAssignment(rollout_engine_rank=0, rollout_engine_indices=[0])]
+        server_args_by_engine_ind = model_replica_module.parse_engine_server_args(
+            model_replica_module.query_engine_server_info({cell.cell_id: cell}, [cell.cell_id])
+        )
 
-        assert model_replica_module.query_runner_roles({cell.cell_id: cell}, [cell.cell_id], assignments, "all") == ()
+        assert server_args_by_engine_ind == {0: None}
+        assert (
+            model_replica_module.query_runner_roles(
+                {cell.cell_id: cell},
+                [cell.cell_id],
+                assignments,
+                "all",
+                server_args_by_engine_ind=server_args_by_engine_ind,
+            )
+            == ()
+        )
         assert (
             model_replica_module.query_rollout_engine_rank_configs(
-                {cell.cell_id: cell}, [cell.cell_id], assignments, "target"
+                {cell.cell_id: cell},
+                [cell.cell_id],
+                assignments,
+                "target",
+                server_args_by_engine_ind=server_args_by_engine_ind,
             )
             == {}
         )
-        assert p2p_protocol.P2PTransport(mooncake_module.MooncakeTransport()).connect(
+        assert p2p_protocol.P2PTransport(mooncake_module.MooncakeTransport()).query_shards(
             {cell.cell_id: cell}, [cell.cell_id], assignments, ["target"]
         ) == {"target": {0: []}}
         assert api.calls == []

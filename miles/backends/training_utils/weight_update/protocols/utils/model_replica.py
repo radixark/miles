@@ -1,3 +1,4 @@
+import json
 import logging
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -71,7 +72,7 @@ class RolloutEngineRankConfig:
 def _get_shard_layout_server_args(server_args: ServerArgs) -> dict[str, object]:
     """The server args that change the bytes a model replica writes and may differ between the rollout engines of
     one model, by PD role or a server group's sglang overrides. The other args that shape a replica, such as the
-    model path and its config overrides, are the same for every rollout engine of a model."""
+    model path, are the same for every rollout engine of a model."""
     field_names = (
         # precision: a server group may quantize the same weights its own way
         "quantization",
@@ -80,6 +81,12 @@ def _get_shard_layout_server_args(server_args: ServerArgs) -> dict[str, object]:
         "enable_dp_lm_head",
         "moe_dense_tp_size",
         "dcp_size",
+        "dcp_replicate_q_proj",
+        "language_model_only",
+        "speculative_draft_model_quantization",
+        "enable_shared_experts_attn_tp",
+        "shared_experts_tp_size",
+        "mm_enable_dp_encoder",
         # MoE structure: expert count, shared-expert fusion and its sharding
         "moe_a2a_backend",
         "moe_runner_backend",
@@ -96,9 +103,66 @@ def _get_shard_layout_server_args(server_args: ServerArgs) -> dict[str, object]:
         "enable_w4a4_mxfp4_megamoe",
         "flashinfer_a2a_dispatch_type",
     )
-    return {
+    fields = {
         name: getattr(server_args, name) for name in field_names
     }  # config-access-exempt: server argument name is selected from the explicit shard-layout field list
+    overrides = server_args.json_model_override_args or "{}"
+    fields["json_model_override_args"] = json.dumps(
+        json.loads(overrides) if isinstance(overrides, str) else overrides, sort_keys=True
+    )
+    return fields
+
+
+def compute_engine_layout_key(server_args: ServerArgs, gpu_count: int) -> tuple[tuple[str, object], ...]:
+    """Partition rollout engines whose shard geometry or runner roles differ so P2P never merges
+    incompatible engines (e.g. heterogeneous PD prefill TP4 vs decode TP8) into one ModelReplica."""
+    fields = _get_shard_layout_server_args(server_args) | {
+        "gpu_count": gpu_count,
+        "tp_size": server_args.tp_size,
+        "ep_size": server_args.ep_size,
+        "pp_size": server_args.pp_size,
+        "attn_dp_size": server_args.attn_dp_size,
+        "attn_cp_size": server_args.attn_cp_size,
+        "dp_size": server_args.dp_size,
+        "moe_dp_size": server_args.moe_dp_size,
+        "speculative_algorithm": server_args.speculative_algorithm,
+        "speculative_draft_model_path": server_args.speculative_draft_model_path,
+        "enable_multi_layer_eagle": server_args.enable_multi_layer_eagle,
+    }
+    if server_args.pp_size != 1:
+        raise NotImplementedError("Rollout pipeline parallelism is not tested yet.")
+    return tuple(sorted(fields.items()))
+
+
+def query_engine_server_info(
+    cell_updaters_of_cell_id: dict[str, _RolloutCellUpdater],
+    engine_cell_ids: Sequence[str],
+) -> dict[int, dict | None]:
+    """Query /server_info concurrently for every rollout engine; errored engines map to None."""
+    futures = [
+        (rollout_engine_ind, cell_updaters_of_cell_id[cell_id].submit_client_call("get_server_info"))
+        for rollout_engine_ind, cell_id in enumerate(engine_cell_ids)
+    ]
+    results: dict[int, dict | None] = {}
+    first_error: BaseException | None = None
+    for rollout_engine_ind, future in futures:
+        try:
+            info = future.result()
+            results[rollout_engine_ind] = None if info is None else _replica_server_args(info)
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise first_error
+    return results
+
+
+def parse_engine_server_args(raw_server_info_by_ind: Mapping[int, dict | None]) -> dict[int, ServerArgs | None]:
+    """Build local ServerArgs from the filtered layout inputs. Errored engines stay None."""
+    return {
+        rollout_engine_ind: None if data is None else ServerArgs(**data)
+        for rollout_engine_ind, data in raw_server_info_by_ind.items()
+    }
 
 
 def query_rollout_engine_rank_configs(
@@ -106,6 +170,8 @@ def query_rollout_engine_rank_configs(
     engine_cell_ids: Sequence[str],
     assignments: Sequence[RolloutEngineRankAssignment],
     runner_role: str,
+    *,
+    server_args_by_engine_ind: Mapping[int, ServerArgs | None],
 ) -> dict[int, RolloutEngineRankConfig]:
     """Query `runner_role` configs by rollout rank, requiring matching layouts across engines.
 
@@ -119,6 +185,7 @@ def query_rollout_engine_rank_configs(
                 cell_updaters_of_cell_id[engine_cell_ids[rollout_engine_ind]],
                 assignment.rollout_engine_rank,
                 runner_role,
+                server_args_by_engine_ind[rollout_engine_ind],
             )
             if config is not None:
                 _assert_expert_placement_reproducible(config.server_args, rollout_engine_ind)
@@ -140,12 +207,12 @@ def query_rollout_engine_rank_configs(
 
 
 def _query_config(
-    cell_updater: _RolloutCellUpdater, rollout_engine_rank: int, runner_role: str
+    cell_updater: _RolloutCellUpdater, rollout_engine_rank: int, runner_role: str, server_args: ServerArgs | None
 ) -> RolloutEngineRankConfig | None:
     parallelism_info = cell_updater.submit_client_call(
         "get_parallelism_info", rank=rollout_engine_rank, role=runner_role
     ).result()
-    if parallelism_info is None or (server_args := _query_server_args(cell_updater)) is None:
+    if parallelism_info is None or server_args is None:
         return None
     return RolloutEngineRankConfig(
         runner_role=runner_role,
@@ -154,16 +221,20 @@ def _query_config(
     )
 
 
-def _query_server_args(cell_updater: _RolloutCellUpdater) -> ServerArgs | None:
-    data = cell_updater.submit_client_call("get_server_info").result()
-    return None if data is None else create_server_args_from_dict(data)
+def _replica_server_args(data: dict) -> dict:
+    # Filter before the Gloo broadcast. Replicas never serve requests or use engine credentials.
+    fields = set(_record_field_names(ServerArgs)) - {
+        "api_key",
+        "admin_api_key",
+        "ssl_keyfile_password",
+        "hicache_storage_backend_extra_config",
+        "unified_cache_external_linker_config",
+    }
+    return {k: v for k, v in data.items() if k in fields and not k.startswith("watermark_")}
 
 
 def create_server_args_from_dict(data_dict: dict) -> ServerArgs:
-    valid_fields = set(_record_field_names(ServerArgs))
-    # /server_info reports watermark secrets as "<redacted>", even unset ones, and a replica never samples.
-    filtered_data = {k: v for k, v in data_dict.items() if k in valid_fields and not k.startswith("watermark_")}
-    return ServerArgs(**filtered_data)
+    return ServerArgs(**_replica_server_args(data_dict))
 
 
 def _assert_expert_placement_reproducible(server_args: ServerArgs, rollout_engine_ind: int) -> None:
@@ -194,14 +265,15 @@ def query_runner_roles(
     engine_cell_ids: Sequence[str],
     assignments: Sequence[RolloutEngineRankAssignment],
     selector: str,
+    *,
+    server_args_by_engine_ind: Mapping[int, ServerArgs | None],
 ) -> tuple[str, ...]:
     """Return target-first update roles, requiring the same roles on every assigned engine."""
     distinct_runner_roles = {
         _select_runner_roles(server_args, selector)
         for assignment in assignments
         for rollout_engine_ind in assignment.rollout_engine_indices
-        if (server_args := _query_server_args(cell_updaters_of_cell_id[engine_cell_ids[rollout_engine_ind]]))
-        is not None
+        if (server_args := server_args_by_engine_ind[rollout_engine_ind]) is not None
     }
     if not distinct_runner_roles:
         return ()
