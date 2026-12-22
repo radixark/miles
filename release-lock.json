@@ -1,0 +1,12 @@
+{
+  "release_branch": "release/v0.2.1",
+  "sglang_repo": "sgl-project/sglang",
+  "sglang_branch": "sglang-miles",
+  "sglang_commit": "a0f2d89236fc73f5dbc928cf22922ee5be596019",
+  "megatron_repo": "radixark/Megatron-LM",
+  "megatron_branch": "miles-main",
+  "megatron_commit": "42fd63693b7d9012c0d0bb80f5ec85553f6f2ead",
+  "ci_image_tag": "release-v0.2.1-ci",
+  "wheels_fingerprint_cu130_x86_64": "59c9082071953a4b8dd52113dd80fe2859793ecf3466e3097bbae0cd4fb7038c",
+  "wheels_fingerprint_cu130_aarch64": "00bf8459d793a4479899037c60246506516084415304c9237c8af4a7cf6c9618"
+}
