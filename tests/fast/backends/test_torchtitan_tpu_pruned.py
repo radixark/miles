@@ -44,6 +44,8 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypa
     assert args.model.name.endswith("-single") == single_file
     if name == "Qwen3.5-397B-A17B":
         assert repo == "pb09204048/Qwen3.5-397B-A17B-4layer-128experts-TPU"
+    elif name.startswith("DeepSeek-"):
+        assert repo == f"pb09204048/{name}-4layer-BF16-TPU"
     else:
         assert repo == f"pb09204048/{name}-4layer-TPU"
     path = f"{args.model_dir}/{args.model.name}"
@@ -61,7 +63,7 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypa
     qwen = name.startswith("Qwen")
     expected_titan_model = "qwen3_5" if qwen else "deepseek_v3"
     assert f"--titan-model-name {expected_titan_model} " in train
-    assert any("tools.fp8_cast_bf16" in cmd for cmd in commands) == (not qwen)
+    assert not any("tools.fp8_cast_bf16" in cmd for cmd in commands)
 
 
 def _fake_qwen_hf(name: str):

@@ -58,18 +58,11 @@ class PrunedArgs(ScriptArgs):
 def _prepare(args: PrunedArgs) -> None:
     repo, revision = checkpoint(args.model_name)
     path = f"{args.model_dir}/{args.model.name}"
-    fp8 = args.model_name.startswith("DeepSeek-")
-    src = f"{path}-fp8" if fp8 else path
-    commands = [f"hf download {repo} --revision {revision} --local-dir {quote(src)}"]
+    download = f"hf download {repo} --revision {revision} --local-dir {quote(path)}"
     if args.single_file:
         # TorchTitan expects a shard number in every indexed filename. model.safetensors has none.
-        commands[0] += " --exclude model.safetensors.index.json"
-    if fp8:
-        commands.append(
-            f"python3 -m tools.fp8_cast_bf16 --input-fp8-hf-path {quote(src)} --output-bf16-hf-path {quote(path)} "
-            "--device cpu --strip-quant-config --strip-auto-map"
-        )
-    prepare_model_and_data(args, commands)
+        download += " --exclude model.safetensors.index.json"
+    prepare_model_and_data(args, [download])
 
 
 app = typer.Typer()
