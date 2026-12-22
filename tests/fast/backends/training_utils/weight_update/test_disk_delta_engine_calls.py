@@ -39,6 +39,7 @@ def _make_protocol(calls: list[tuple[str, dict]]) -> UpdateWeightFromDiskDelta:
     protocol._post_write_hook = None
     protocol._version_dir = "/shared/delta/v7"
     protocol._snapshot_file_version = 7
+    protocol._stream_id = "stream-of-v7"
     return protocol
 
 
@@ -63,6 +64,7 @@ def test_reload_engines_pulls_with_both_checkpoint_dirs_then_reloads():
         "target_version": 7,
         "local_checkpoint_dir": "/local/ckpt",
         "source_dir": "/shared/delta",
+        "stream_id": "stream-of-v7",
     }
     assert calls[3][1] == {"model_path": "/local/ckpt", "weight_version": "42"}
 
@@ -160,7 +162,21 @@ def test_baseline_capture_only_materializes_the_checkpoint(tmp_path, check_weigh
         "target_version": 0,
         "local_checkpoint_dir": "/local/ckpt",
         "source_dir": "/shared/delta",
+        "stream_id": protocol._stream_id,
     }
+
+
+def test_every_baseline_capture_starts_a_stream_the_hosts_can_tell_apart(tmp_path):
+    """Version numbers restart at each capture; a host that kept another stream's checkpoint must re-seed."""
+    calls: list[tuple[str, dict]] = []
+    first, second = _make_protocol(calls), _make_protocol(calls)
+
+    _capture_baseline(first, tmp_path)
+    _capture_baseline(second, tmp_path)
+
+    stream_ids = [kwargs["stream_id"] for _name, kwargs in calls]
+    assert len(set(stream_ids)) == 2
+    assert "stream-of-v7" not in stream_ids
 
 
 def test_non_source_rank_waits_for_baseline_materialization(tmp_path):
@@ -246,5 +262,6 @@ def test_initial_sync_encodes_loaded_trainer_from_hf_baseline(tmp_path, changed)
         "continue_generation",
     ]
     assert [calls[i][1]["target_version"] for i in (0, 1)] == [0, 1]
+    assert calls[0][1]["stream_id"] == calls[1][1]["stream_id"]
     assert calls[4][1] == {"model_path": "/local/ckpt", "weight_version": "37"}
     np.testing.assert_array_equal(protocol._snapshot["w"], new)

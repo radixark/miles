@@ -61,6 +61,7 @@ class SessionStateV2:
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     closing: bool = field(default=False, repr=False, compare=False)
+    api_key: str | None = field(default=None, repr=False, compare=False)
     store_refs: SessionStoreRefs = field(default_factory=SessionStoreRefs, repr=False, compare=False)
     tree: SessionTree = field(default_factory=SessionTree)
     evaluation: bool = False
@@ -266,9 +267,11 @@ class SessionRegistryV2(SessionRegistry):
         extra_key: str | None = None,
         priority: int | None = None,
         max_seq_len: int | None = None,
+        api_key: str | None = None,
     ) -> str:
         session_id = uuid.uuid4().hex
         self.sessions[session_id] = SessionStateV2(
+            api_key=api_key,
             evaluation=evaluation,
             sampling_defaults=dict(sampling_defaults or {}),
             sampling_support_replay=sampling_support_replay,

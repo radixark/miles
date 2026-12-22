@@ -434,6 +434,16 @@ def _write_megatron_checkpoint(tmp_path) -> str:
 
 
 class TestResolveArgsCheckpointLoad:
+    def test_bridge_uses_the_selected_msc_step_as_initial_weights(self, tmp_path):
+        args = _make_checkpoint_args(
+            tmp_path, megatron_to_hf_mode="bridge", ref_load="msc://training/run", ref_ckpt_step=7
+        )
+
+        assert not resolve_args_checkpoint_load(args, role="actor")
+
+        assert (args.load, args.ckpt_step) == ("msc://training/run", 7)
+        assert args.finetune and args.no_load_optim and args.no_load_rng
+
     def test_a_fresh_bridge_run_falls_back_to_the_reference_weights(self, tmp_path):
         """--load points at a directory the first run has not written yet, which load_checkpoint asserts on."""
         args = _make_checkpoint_args(tmp_path, megatron_to_hf_mode="bridge")

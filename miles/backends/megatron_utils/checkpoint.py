@@ -1,5 +1,4 @@
 import logging
-import os
 import re
 import shutil
 from collections.abc import Sequence
@@ -13,7 +12,7 @@ from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import unwrap_model
 
 # TODO: may need to copy those 2 functions and do refactoring.
-from megatron.training.checkpointing import get_checkpoint_name
+from megatron.training.checkpointing import get_checkpoint_name, get_loaded_iteration
 from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
 from megatron.training.checkpointing import save_checkpoint
 from torch.serialization import safe_globals
@@ -33,9 +32,11 @@ from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.file_utils import fsync_path
+from miles.utils.msc_utils import is_msc_path, storage_is_dir, storage_path, storage_reader
 from miles_plugins.models.deepseek_v4.arguments import assert_checkpoint_is_current, is_dsv4_model
 
 from .model_provider import LinearForLastLayer
+from .msc import assert_megatron_msc_enabled, reject_msc_hf_checkpoint
 
 try:
     # Here we patch out the `validate_non_overlapping_shards_metadata` in both functions
@@ -117,7 +118,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["save_checkpoint", "load_checkpoint"]
+__all__ = ["save_checkpoint", "load_checkpoint", "has_checkpoint_files"]
 
 
 class _CheckpointLoadResult(NamedTuple):
@@ -142,10 +143,10 @@ def load_checkpoint(
     has_local_checkpoint_manager = "local_checkpoint_manager" in (checkpointing_context or {})
     if has_local_checkpoint_manager:
         logger.info("Skipping disk path validation: using in-memory checkpoint via local_checkpoint_manager")
-    else:
-        assert Path(load_path).exists() and _is_dir_nonempty(
-            load_path
-        ), f"{args.backend.load=} does not exist or is an empty directory. Did you specify the wrong folder?"
+    elif not has_checkpoint_files(load_path):
+        raise FileNotFoundError(
+            f"Checkpoint {load_path!r} does not exist or is an empty directory. Check the path on this worker."
+        )
 
     if SNAPSHOT_TESTING_ENABLED:
         ConfigSnapshotDumper.dump(
@@ -161,6 +162,8 @@ def load_checkpoint(
             assert_checkpoint_is_current(checkpoint_path)
         if not has_local_checkpoint_manager and _has_linear_attention(ddp_model):
             assert_linear_attn_checkpoint_is_current(checkpoint_path)
+        if not has_local_checkpoint_manager:
+            assert_megatron_msc_enabled(load_path)
         with safe_globals([MegatronArgsNamespace]), args.backend.mutable():
             result_iteration, _ = _load_checkpoint_megatron(
                 ddp_model=ddp_model,
@@ -169,10 +172,17 @@ def load_checkpoint(
                 checkpointing_context=checkpointing_context,
                 skip_load_to_model_and_opt=skip_load_to_model_and_opt,
             )
+        if is_msc_path(load_path) and not has_local_checkpoint_manager and get_loaded_iteration() == -1:
+            raise RuntimeError(
+                f"Megatron found no checkpoint tracker under {load_path} although Miles did; MSC reads it with "
+                "an error-swallowing is_file(), so a storage error here would otherwise train from random weights."
+            )
         if ckpt_step is not None and not args.backend.finetune and result_iteration != ckpt_step:
             raise ValueError(f"Requested checkpoint step {ckpt_step}, but Megatron loaded step {result_iteration}")
         restored_trained_iteration = not args.backend.finetune
     else:
+        # The HF loaders read local paths only; validate_msc_checkpoint_args rejects this at launch already.
+        reject_msc_hf_checkpoint("--load", load_path)
         if args.backend.exit_on_missing_checkpoint and not has_hf_checkpoint(load_path):
             raise FileNotFoundError(f"No checkpoint found under --load={load_path!r}")
         result_iteration, _ = _load_checkpoint_hf(
@@ -223,13 +233,11 @@ def assert_linear_attn_checkpoint_is_current(load_dir: str) -> None:
     """Reject torch_dist checkpoints written before the shared linear-attention layer (group-major GDN
     q/k/v and conv rows, Kimi-K3 KDA under linear_attn.*). Megatron skips tensors a checkpoint lacks, so
     such a checkpoint would load scrambled or half-initialized instead of failing."""
-    from torch.distributed.checkpoint import FileSystemReader
-
     path = tracked_checkpoint_dir(load_dir)
-    if not path.is_dir():
+    if not storage_is_dir(path):
         return
     if not any(
-        key.endswith(LINEAR_ATTN_LAYOUT_KEY) for key in FileSystemReader(path).read_metadata().state_dict_metadata
+        key.endswith(LINEAR_ATTN_LAYOUT_KEY) for key in storage_reader(str(path)).read_metadata().state_dict_metadata
     ):
         raise ValueError(
             f"{load_dir} was written before the shared linear-attention layer's weight layout and would load "
@@ -360,6 +368,8 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):
     return iteration, num_floating_point_operations_so_far
 
 
-def _is_dir_nonempty(path):
-    with os.scandir(path) as it:
-        return any(it)
+def has_checkpoint_files(load_dir: str | None) -> bool:
+    if not load_dir:
+        return False
+    path = storage_path(load_dir)
+    return storage_is_dir(path) and any(path.iterdir())

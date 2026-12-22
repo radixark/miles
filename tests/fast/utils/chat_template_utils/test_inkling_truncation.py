@@ -13,6 +13,8 @@ tokenized as the sampled output, and cut at every token.  At each cut:
   passes ``check_turn_structure``;
 - appending the next message through ``merge_tokens`` keeps every token of the
   closed turn, and the result matches the template render.
+
+A completed turn whose tool call is malformed must likewise keep that message.
 """
 
 from __future__ import annotations
@@ -198,6 +200,37 @@ def test_cut_turn_returns_its_complete_calls_only(tito):
     _, choice = _store(tito, cut, finish_reason="stop")
     assert choice["meta_info"]["miles_response_parse_error"] == "unterminated_content_block"
     assert "tool_calls" not in choice["message"]
+
+
+@pytest.mark.parametrize(
+    ("second_call", "parse_error"),
+    [
+        ('{"name":"get_date","arguments":{"timezone":"UTC"}}', "invalid_tool_payload_shape"),
+        ('{"name":"get_date","args":{"timezone":"UTC"}', "malformed_tool_json"),
+    ],
+)
+def test_completed_turn_with_a_malformed_call_renders_every_message(tito, second_call, parse_error):
+    messages, assistant = _FIXTURES["two_calls"]
+    args = extract_template_args(
+        tito.resolve_request_args({"chat_template_kwargs": {}, "tools": _TOOLS}, turn_args=None)
+    )
+    prompt_ids = _render_ids(tito, messages, args, add_generation_prompt=True)
+    rendered = tito.apply_chat_template(messages + [assistant], add_generation_prompt=False, template_args=args)
+    well_formed = '{"name":"get_date","args":{"timezone":"UTC"}}'
+    assert rendered.count(well_formed) == 1
+    turn = _encode(tito, rendered.replace(well_formed, second_call))
+    assert turn[: len(prompt_ids)] == prompt_ids
+    stored, choice = _store(tito, turn[len(prompt_ids) :], finish_reason="stop")
+
+    assert choice["meta_info"]["miles_response_parse_error"] == parse_error
+    assert "tool_calls" not in choice["message"]
+    assert stored["content_blocks"][-1] == {"type": "tool_call", "recipient": "get_date", "raw_json": second_call}
+    assert _render_ids(tito, messages + [stored], args) == turn
+
+    new_messages = messages + [stored, _NEXT_USER]
+    merged = tito.merge_tokens(messages + [stored], new_messages, turn, template_args=args)
+    expected = _render_ids(tito, new_messages, args, add_generation_prompt=True)
+    assert tito.create_comparator().compare_sequences(expected, merged) == []
 
 
 def test_check_turn_structure_reports_what_a_cut_leaves_open(tito):

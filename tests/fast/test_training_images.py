@@ -2,14 +2,18 @@ import importlib.util
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUILD_SCRIPT = REPO_ROOT / "docker" / "build.py"
 INSTALL_SCRIPT = REPO_ROOT / "docker" / "install-kube-tools.sh"
+CHECKPOINT_UPLOAD_SCRIPT = REPO_ROOT / "docker" / "install_checkpoint_upload.py"
 DEFAULT_DOCKERFILE = "docker/Dockerfile"
 INSTALL_STEP = "install-kube-tools.sh"
+CHECKPOINT_UPLOAD_STEP = "install_checkpoint_upload.py"
+ARCHIVED_DOCKERFILES = frozenset({"Dockerfile.cu12"})
 
 
 def build_module():
@@ -91,6 +95,62 @@ class TestClusterToolsInEveryTrainingImage:
     def test_every_variant_of_the_build_script_is_covered(self):
         """A new variant pointing at a third Dockerfile must not quietly opt out of this check."""
         assert len(training_dockerfiles()) == 4
+
+
+def active_training_dockerfiles() -> list[Path]:
+    paths = {
+        *training_dockerfiles(),
+        *(
+            path
+            for path in (REPO_ROOT / "docker").glob("Dockerfile*")
+            if path.is_file() and not path.name.endswith(".dockerignore") and path.name not in ARCHIVED_DOCKERFILES
+        ),
+    }
+    return sorted(paths)
+
+
+def _checkpoint_upload_module():
+    spec = importlib.util.spec_from_file_location("miles_install_checkpoint_upload", CHECKPOINT_UPLOAD_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestCheckpointUploadInEveryTrainingImage:
+    @pytest.mark.parametrize("dockerfile", active_training_dockerfiles(), ids=lambda path: path.name)
+    def test_the_image_installs_checkpoint_upload_sdks(self, dockerfile):
+        """Checkpoint uploads to S3 and GCS must work out of the box in every active training image."""
+        text = dockerfile.read_text()
+        assert CHECKPOINT_UPLOAD_STEP in text, f"{dockerfile.name} builds an image without {CHECKPOINT_UPLOAD_STEP}"
+        assert "source=setup.py" in text, f"{dockerfile.name} must bind-mount setup.py for {CHECKPOINT_UPLOAD_STEP}"
+
+    def test_every_active_training_dockerfile_is_covered(self):
+        """A newly added Dockerfile must not silently drop out of the checkpoint-upload guard."""
+        names = {path.name for path in active_training_dockerfiles()}
+        assert {"Dockerfile", "Dockerfile.neuron", "Dockerfile.rocm", "Dockerfile.rubin", "Dockerfile.tpu"} <= names
+
+    def test_checkpoint_upload_requirements_parses_setup_py(self):
+        """Turning setup.py's checkpoint-upload extra non-literal would break image builds at install time."""
+        requirements = _checkpoint_upload_module().checkpoint_upload_requirements(REPO_ROOT / "setup.py")
+        assert any(spec.startswith("boto3[crt]") for spec in requirements)
+        assert any(spec.startswith("google-cloud-storage") for spec in requirements)
+
+    def test_installed_constraints_preserves_pinned_packages_and_drops_invalid_entries(self):
+        """Non-PEP-440 system packages, duplicates, or constrained targets would break or stall pip resolution."""
+        module = _checkpoint_upload_module()
+        distributions = [
+            SimpleNamespace(metadata={"Name": "torch"}, version="2.15.0.dev20260818+cu134"),
+            SimpleNamespace(metadata={"Name": "opentelemetry-api"}, version="1.45.2"),
+            SimpleNamespace(metadata={"Name": "OpenTelemetry_API"}, version="1.40.0"),
+            SimpleNamespace(metadata={"Name": "Boto3"}, version="1.35.0"),
+            SimpleNamespace(metadata={"Name": "google_cloud_storage"}, version="2.5.0"),
+            SimpleNamespace(metadata={"Name": "python-apt"}, version="2.7.7ubuntu4"),
+            SimpleNamespace(metadata={"Name": ""}, version="1.0.0"),
+        ]
+        assert module.installed_constraints(distributions) == [
+            "opentelemetry-api==1.45.2",
+            "torch==2.15.0.dev20260818+cu134",
+        ]
 
 
 def _arg_default(dockerfile: str, name: str) -> str:

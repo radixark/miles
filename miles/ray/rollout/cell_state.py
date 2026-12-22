@@ -14,6 +14,7 @@ class StateUninitialized(FrozenStrictBaseModel):
 class StateInitializing(FrozenStrictBaseModel):
     addr_info: CellAddrInfo
     start_time: float
+    weights_snapshotted: bool = False
 
 
 class StatePendingWeights(FrozenStrictBaseModel):

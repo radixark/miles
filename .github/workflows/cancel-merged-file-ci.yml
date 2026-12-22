@@ -13,6 +13,8 @@ jobs:
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      queued: ${{ steps.cancel.outputs.queued }}
     steps:
       - name: Check out the trusted cancellation handler
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -23,6 +25,27 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Cancel unfinished file runs for the merged PR
+        id: cancel
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/workflows/scripts/cancel_merged_file_ci.py
+
+  report-queued-cancellations:
+    needs: cancel-file-runs
+    if: always() && needs.cancel-file-runs.outputs.queued != ''
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Link queued file runs that could not announce themselves
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.number }}
+          QUEUED: ${{ needs.cancel-file-runs.outputs.queued }}
+        run: |
+          body=$(jq -r --arg repo "$GITHUB_REPOSITORY" '
+            "This PR merged. Requested cancellation of queued `/rerun-test` runs (\(length) total).",
+            (.[:10][] | "- [Run \(.)](https://github.com/\($repo)/actions/runs/\(.))")
+          ' <<< "$QUEUED")
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body"

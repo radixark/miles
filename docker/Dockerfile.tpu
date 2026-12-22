@@ -12,9 +12,9 @@ FROM lmsysorg/sglang:${SGLANG_TPU_IMAGE_TAG}
 # ======================================== Arguments =============================================
 
 ARG SGLANG_TPU_REPO=sgl-project/sglang-torchtpu
-# sglang-torchtpu main (2026-12-11, with sgl-project/sglang-torchtpu#2731); swap the commit for a release image tag
+# sglang-torchtpu main (2026-12-17, with sgl-project/sglang-torchtpu#2913); swap the commit for a release image tag
 # once one ships.
-ARG SGLANG_TPU_COMMIT=2782e01fc79647dd0ec09287284574150843321c
+ARG SGLANG_TPU_COMMIT=60c77e1eea9cfff1b4c5667a6dae5b91909ac461
 ARG TORCH_VERSION=2.14.1
 ARG TORCHVISION_VERSION=0.29.1
 # the triton torch 2.14 pairs with; torchtitan imports triton unconditionally
@@ -122,10 +122,15 @@ if a['name'].startswith('sglang_router-') and a['name'].endswith('.whl')))") && 
 COPY docker/install-kube-tools.sh /tmp/install-kube-tools.sh
 RUN bash /tmp/install-kube-tools.sh "${TARGETARCH}" && rm -f /tmp/install-kube-tools.sh
 
+RUN --mount=type=bind,source=docker/install_checkpoint_upload.py,target=/tmp/install_checkpoint_upload.py \
+    --mount=type=bind,source=setup.py,target=/tmp/setup.py \
+    python3 /tmp/install_checkpoint_upload.py /tmp/setup.py
+
 # imports only, before MILES_ACCELERATOR=tpu: the build host has no TPU. miles' torchtitan package goes
 # first: it backports the torch 2.15 APIs torchtitan 0.4.0 imports, and training_engine is what miles runs.
 RUN python3 -c 'import sglang.srt.entrypoints.http_server, sglang_tpu, torch, ray, \
-miles.backends.torchtitan_utils.actor, torchtitan.training_engine; \
+miles.backends.torchtitan_utils.actor, torchtitan.training_engine, \
+miles.utils.checkpoint_service.upload.s3_store, miles.utils.checkpoint_service.upload.gcs_store; \
 assert torch.__version__.startswith("'"${TORCH_VERSION}"'"), torch.__version__'
 
 ENV MILES_ACCELERATOR=tpu
