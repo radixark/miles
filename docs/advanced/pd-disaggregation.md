@@ -69,7 +69,7 @@ sglang:
 
 PD weight updates require `--pause-generation-mode in_place` on the trainer. The default `retract` and explicit `abort` are rejected because a paused KV transfer can prevent the cache flush from completing. A frozen PD model or an inference-only deployment does not require this flag.
 
-Use [Miles #5489](https://github.com/radixark/miles/pull/5489) and its parent changes on the driver and trainer. Miles pauses both pools concurrently and keeps their KV caches. After the update, at least one receiver in each pool must publish the new version before generation resumes.
+Use [Miles #5600](https://github.com/radixark/miles/pull/5600) and its parent changes on the driver and trainer. Miles pauses both pools concurrently and keeps their KV caches. After the update, at least one receiver in each pool must publish the new version before generation resumes.
 
 | Setting | Supported with PD | Conditions |
 |---|---|---|
@@ -80,7 +80,7 @@ Use [Miles #5489](https://github.com/radixark/miles/pull/5489) and its parent ch
 | `--fully-async --colocate` | No | Colocated fully asynchronous training releases the KV cache. Use separate GPUs for PD weight updates in this mode. |
 | `--indep-dp` (including training fault tolerance) with PD P2P | No | Independent trainers cannot verify that both pools published the version before resuming. |
 | `disk-delta`, `http-lora`, `tpu-sync`, `ici` | No | The restrictions apply to updatable PD models. A frozen PD reward model alone does not restrict the actor's transfer mode. |
-| Different FP8 MoE scale formats | No | When UE8M0 requantization applies to blockwise FP8 experts, both pools must accept the same scale format. Different backends can still select the same format. |
+| Different FP8 MoE backends | No | When UE8M0 requantization applies to blockwise FP8 experts, both pools must set the same `moe_runner_backend` and, if it is `auto`, the same `moe_a2a_backend`. The first weight update fails otherwise. |
 
 To verify a PD update, pass `--check-weight-update-equal`. With
 [Miles #5493](https://github.com/radixark/miles/pull/5493), the comparison runs
