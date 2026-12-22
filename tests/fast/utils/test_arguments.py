@@ -77,7 +77,6 @@ from miles.utils.function_registry import function_registry
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.object_store_config import compute_mooncake_init_kwargs_vanilla
 from miles.utils.run_uuid import RUN_UUID_LENGTH, validate_run_uuid
-from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH
 from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
@@ -2186,10 +2185,10 @@ class TestCustomConfigAppliedBeforeDerivedArgs:
         )
 
     def test_score_centering_config_is_validated_at_startup(self, tmp_path: Path) -> None:
-        args = self._parse(tmp_path, [], "loss_type: score_centering\nrollout_top_logprobs_num: 0\n")
-        miles_validate_args(args)
+        config_path = tmp_path / "custom.yaml"
+        config_path.write_text("loss_type: score_centering\nrollout_top_logprobs_num: 0\n")
         with pytest.raises(ValueError, match="--rollout-top-logprobs-num"):
-            validate_score_centering_args(args, sglang=make_sglang_config())
+            parse_megatron_test_config("--custom-config-path", str(config_path))
 
     def test_filtered_score_centering_enables_replay_at_startup(self, tmp_path: Path) -> None:
         args = self._parse(
@@ -5656,12 +5655,20 @@ class TestPerEngineStartupChecks:
         with pytest.raises(ValueError, match="dummy"):
             check(args, sglang=self._sglang(decode={"load_format": "dummy"}, load_format="auto"))
 
-    def test_tpu_sync_refuses_a_group_that_speculates(self):
-        args = argparse.Namespace(update_weight_transfer_mode="tpu-sync")
-        check = arguments_module._check_tpu_sync_speculation
-        check(args, sglang=self._sglang(speculative_algorithm=None))
+    def test_tpu_sync_refuses_a_group_that_speculates(self, monkeypatch, tmp_path):
+        groups = [
+            {"worker_type": "regular", "num_gpus": 1},
+            {"worker_type": "regular", "num_gpus": 1, "overrides": {"speculative_algorithm": "EAGLE"}},
+        ]
+        config_path = tmp_path / "sglang.yaml"
+        config_path.write_text(json.dumps({"sglang": [{"name": "default", "server_groups": groups}]}))
+        argv = ["--sglang-config", str(config_path), "--rollout-num-gpus", "2", "--rollout-num-gpus-per-engine", "1"]
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(
+            sys, "argv", TestNonGpuWholeHostArgValidation._torchtitan_argv(tmp_path, *argv, mode="tpu-sync")
+        )
         with pytest.raises(ValueError, match="does not support speculative decoding"):
-            check(args, sglang=self._sglang(decode={"speculative_algorithm": "EAGLE"}, speculative_algorithm=None))
+            parse_args_and_get_parser()
 
     @staticmethod
     def _require_prefill_versions(sglang: SglangConfig, **overrides: object) -> bool:

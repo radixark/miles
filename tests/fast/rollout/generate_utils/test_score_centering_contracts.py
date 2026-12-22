@@ -22,20 +22,27 @@ from miles.utils.types import Sample
 
 def test_score_centering_checks_dflash_thresholds_on_the_same_actor_group():
     cfg = make_sglang_config(
-        speculative_algorithm=None, speculative_accept_threshold_single=1.0, speculative_accept_threshold_acc=1.0
+        speculative_algorithm=None, speculative_accept_threshold_single=1.0, speculative_accept_threshold_acc=0.5
     )
     actor = cfg.models[0]
-    group = actor.server_groups[0].model_copy(
-        update={"overrides": {"speculative_algorithm": "DFLASH", "speculative_accept_threshold_acc": 0.5}}
-    )
-    serving = actor.model_copy(update={"server_groups": [actor.server_groups[0], group]})
-    with pytest.raises(ValueError, match="threshold-acc"):
-        validate_score_centering_args(_args(), sglang=cfg.model_copy(update={"models": [serving]}))
 
-    frozen = serving.model_copy(update={"name": "eval", "update_weights": False})
-    validate_score_centering_args(_args(), sglang=cfg.model_copy(update={"models": [actor, frozen]}))
+    def check(*models):
+        validate_score_centering_args(_args(), sglang=cfg.model_copy(update={"models": list(models)}))
+
+    def with_dflash_group(**thresholds):
+        overrides = {"speculative_algorithm": "DFLASH", **thresholds}
+        group = actor.server_groups[0].model_copy(update={"overrides": overrides})
+        return actor.model_copy(update={"server_groups": [actor.server_groups[0], group]})
+
+    check(with_dflash_group(speculative_accept_threshold_acc=1.0))
+    low_threshold = with_dflash_group()
     with pytest.raises(ValueError, match="threshold-acc"):
-        validate_score_centering_args(_args(), sglang=cfg.model_copy(update={"models": [frozen, actor]}))
+        check(low_threshold)
+
+    frozen = low_threshold.model_copy(update={"name": "eval", "update_weights": False})
+    check(actor, frozen)
+    with pytest.raises(ValueError, match="threshold-acc"):
+        check(frozen, actor)
 
 
 @pytest.mark.parametrize("field", ["rollout_topk_token_ids", "rollout_topk_log_probs", "rollout_log_probs"])
