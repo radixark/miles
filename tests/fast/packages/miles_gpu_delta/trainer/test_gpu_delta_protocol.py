@@ -831,6 +831,140 @@ def test_engine_weights_export_publishes_committed_weights_against_the_anchor(tm
     assert failed.poll(wait=True).state == "failed" and not (tmp_path / "weights" / "step_3").exists()
 
 
+def test_without_a_kept_hf_base_the_first_commit_recycles_it_and_exports_read_the_checkpoint(
+    tmp_path, single_rank, monkeypatch
+):
+    monkeypatch.setenv("GPU_DELTA_KEEP_HF_BASE", "0")
+    protocol = _ready_protocol(tmp_path, monkeypatch)
+
+    async def activate(clients, cohort, publication, weight_version=None, **options):
+        return _activation_result(cohort)
+
+    monkeypatch.setattr(gpu_delta.gpu_delta_session, "activate_publication", activate)
+    hf_base = protocol._snapshot["w"]
+    assert protocol._hf_snapshot is None and hf_base.tolist() == [1, 2, 3, 4]
+    assert protocol.begin_sync(1, _buckets)
+    protocol.send_bucket([("w", torch.tensor([5, 6, 7, 8], dtype=torch.uint8))])
+    protocol.after_base_weights()
+    protocol.finalize(1)
+    # Two pinned copies: the committed target and the recycled HF allocation for the next one.
+    assert protocol._next_snapshot["w"] is hf_base
+    first = tmp_path / "weights" / "step_1"
+    protocol.publish_committed_weights(first)
+    assert (first / "owner-00000.bin").read_bytes() == bytes([4, 4, 4, 12])
+
+    assert protocol.begin_sync(2, _buckets)
+    protocol.send_bucket([("w", torch.tensor([9, 10, 11, 12], dtype=torch.uint8))])
+    protocol.after_base_weights()
+    protocol.finalize(2)
+    assert protocol._snapshot["w"] is hf_base
+    second = tmp_path / "weights" / "step_2"
+    protocol.publish_committed_weights(second)
+    # Relative to the checkpoint's bytes, not to the allocation that once held them.
+    assert (second / "owner-00000.bin").read_bytes() == bytes([8, 8, 8, 8])
+
+
+def test_without_a_kept_hf_base_reads_matrix_tensors_once_caches_headers_and_closes_reader(
+    tmp_path, single_rank, monkeypatch
+):
+    monkeypatch.setenv("GPU_DELTA_KEEP_HF_BASE", "0")
+    mat_hf = np.arange(8, dtype=np.uint8).reshape(2, 4)
+    raw_hf = np.array([1, 2, 3, 4], dtype=np.uint8)
+    safetensors.numpy.save_file({"mat": mat_hf, "w": raw_hf}, tmp_path / "model.safetensors")
+    (tmp_path / "config.json").write_text('{"architectures": ["DeepseekV3ForCausalLM"], "num_hidden_layers": 1}')
+
+    protocol = gpu_delta.UpdateWeightFromGpuDelta(
+        Namespace(
+            hf_checkpoint=str(tmp_path),
+            run_uuid="run",
+            update_weight_transfer_mode="custom",
+            sglang=SimpleNamespace(models=[]),
+            update_weight_disk_dir=str(tmp_path / "delta"),
+            custom_update_weight_post_write_path=None,
+            update_weight_buffer_size=64,
+            update_weight_engine_request_timeout=1,
+            ft_components=[],
+            pause_generation_mode="retract",
+            save_engine_weights_format="gpu-delta",
+            save_engine_weights_interval=1,
+        )
+    )
+    protocol.get_export_plan()
+    protocol.is_sender = True
+    protocol._receivers = gpu_delta.gpu_delta_session.EngineIdentities((), ())
+
+    class _FakeMatrixEncoder:
+        codec = "bitcomp-zstd"
+        frame_bytes = 64
+        device = SimpleNamespace(index=None)
+
+        def __init__(self):
+            self.seen_pairs = []
+
+        def encode_device(self, pairs):
+            self.seen_pairs.extend(pairs)
+            return pairs
+
+        def finish_device(self, encoded):
+            return encoded
+
+        def take_last_slab(self):
+            return None
+
+    fake_encoder = _FakeMatrixEncoder()
+    protocol._gpu_encoders[protocol._initial_sync_codec] = fake_encoder
+
+    def init_buckets(materialize):
+        assert materialize
+        yield [("mat", torch.from_numpy(mat_hf)), ("w", torch.from_numpy(raw_hf))]
+
+    protocol._capture_baseline(init_buckets)
+    assert protocol._gpu_batch_names == (("mat",),) and protocol._raw_names == ("w",)
+    assert protocol._checkpoint_locations is not None
+
+    read_counts = []
+    orig_read = gpu_delta.gpu_delta_publication.read_canonical_tensor
+
+    def spy_read(reader, name, entry):
+        read_counts.append(name)
+        return orig_read(reader, name, entry)
+
+    header_scans = []
+    orig_headers = gpu_delta.gpu_delta_publication.read_safetensors_headers
+
+    def spy_headers(files):
+        header_scans.append(files)
+        return orig_headers(files)
+
+    exit_handles = []
+    orig_exit = gpu_delta._CheckpointBase.__exit__
+
+    def spy_exit(self, *exc):
+        before = len(self._read._handles)
+        result = orig_exit(self, *exc)
+        exit_handles.append((before, len(self._read._handles)))
+        return result
+
+    monkeypatch.setattr(gpu_delta.gpu_delta_publication, "read_canonical_tensor", spy_read)
+    monkeypatch.setattr(gpu_delta.gpu_delta_publication, "read_safetensors_headers", spy_headers)
+    monkeypatch.setattr(gpu_delta._CheckpointBase, "__exit__", spy_exit)
+
+    # Before first commit (_snapshot_step is None), _snapshot still holds the pinned HF base: zero disk reads.
+    target = {"mat": torch.from_numpy((mat_hf ^ 1).reshape(-1)), "w": torch.tensor([5, 6, 7, 8], dtype=torch.uint8)}
+    protocol._cache_recovery_payload(target, source_step=0)
+    assert read_counts == [] and header_scans == [] and exit_handles == []
+
+    # After first commit, HF base is recycled and recovery reads each tensor from disk once, reuses headers, and closes.
+    protocol._snapshot_step = 1
+    fake_encoder.seen_pairs.clear()
+    protocol._cache_recovery_payload(target, source_step=1)
+    assert read_counts == ["mat", "w"]
+    assert header_scans == []
+    assert exit_handles == [(1, 0)]
+    assert len(fake_encoder.seen_pairs) == 1
+    np.testing.assert_array_equal(fake_encoder.seen_pairs[0][0].numpy(), mat_hf.reshape(-1))
+
+
 @pytest.mark.parametrize("recovery_fails", [False, True], ids=["recovered", "failed-recovery"])
 def test_replacement_engine_gets_an_anchor_relative_recovery(tmp_path, single_rank, monkeypatch, recovery_fails):
     model_version = 42

@@ -1,10 +1,11 @@
 """What the TPU launchers share: GRPO on one TPU v7x 2x2x1 host, torchtitan trainer + sglang-torchtpu rollout.
 
-The host's 8 TensorCores form one slice that the two jobs share. sglang serves the policy on devices 4-7 (chips 2-3);
-the torchtitan trainer runs as 4 ranks on devices 0-3 (chips 0-1) and drives that server as an external rollout
-engine. Weights reach the server device to device over ICI (`--update-weight-transfer-mode ici`). With
-`--true-on-policy` the two jobs share one chip instead: the trainer on core 0, a TP1 engine on core 1. With `--opd`
-a third job joins the slice: the trainer on devices 0-1, a TP4 engine on 2-5 and a TP2 teacher on 6-7.
+The host's 8 TensorCores form one slice that the two jobs share. sglang serves the policy on devices 4-7 (chips 2-3),
+as one TP4 server or, with `--engine-tp 1|2`, as 4 or 2 smaller servers side by side; the torchtitan trainer runs
+as 4 ranks on devices 0-3 (chips 0-1) and drives those servers as external rollout engines. Weights reach every
+server device to device over ICI (`--update-weight-transfer-mode ici`). With `--true-on-policy` the two jobs share
+one chip instead: the trainer on core 0, a TP1 engine on core 1. With `--opd` a third job joins the slice: the
+trainer on devices 0-1, a TP4 engine on 2-5 and a TP2 teacher on 6-7.
 scripts/tpu/README.md describes the environment both expect.
 """
 
@@ -143,6 +144,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # matching dynamic rowwise W8A8 FP8 GEMMs on the torchtitan trainer (--titan-fp8-recipe)
     train_fp8: bool = False
     titan_fp8_recipe: TitanFp8Recipe | None = None
+    # devices per sglang server; 0 = all of the layout's engine devices as one server (a TP4 server on devices 4-7).
+    # 2 or 1 start 2 or 4 servers side by side, each on its own devices, slice ranks and port (--sglang-port, +10,
+    # ..), for a model whose decode step is latency-bound
+    engine_tp: int = 0
     # on-policy distillation from --opd-teacher (a checkpoint directory under --model-dir) in the _OPD layout; the
     # reward is the teacher's sampled-token reverse KL only
     opd: bool = False
@@ -179,6 +184,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
                 "share channelwise W8A8 FP8 forward numerics"
             )
 
+    def engine_port(self, index: int) -> int:
+        # sglang reserves --port + 233 .. + 239 for its own sockets, so consecutive servers sit 10 ports apart
+        return self.sglang_port + 10 * index
+
 
 # the associative-scan emitter off: libtpu >= 0.0.44 miscompiles cumulative ops for lengths not a multiple of 1024
 _SCAN_EMITTER_OFF = "--xla_tpu_use_associative_scan_emitter=false"
@@ -206,6 +215,40 @@ def _layout(args: ScriptArgs) -> _Layout:
     if args.true_on_policy:
         return _ONE_CHIP
     return _OPD if args.opd else _WHOLE_HOST
+
+
+# sglang-torchtpu's default --nccl-port is a random free port per server; two servers started together on one host can
+# draw the same one. Servers started side by side get the port sgl-project/sglang-torchtpu#2428 derives from --port,
+# under its rule: only below Linux's default ephemeral range (sglang keeps the rendezvous out of it), else the server
+# draws its own
+_NCCL_PORT_DELTA = 466
+_EPHEMERAL_PORTS_START = 32768
+
+
+def _engine_tp(args: ScriptArgs) -> int:
+    return args.engine_tp or _layout(args).engine_devices
+
+
+def _num_engines(args: ScriptArgs) -> int:
+    return _layout(args).engine_devices // _engine_tp(args)
+
+
+def _nccl_port(args: ScriptArgs, index: int) -> int | None:
+    if _num_engines(args) == 1:
+        return None
+    port = args.engine_port(index) + _NCCL_PORT_DELTA
+    return port if port < _EPHEMERAL_PORTS_START else None
+
+
+def _validate_engine_layout(args: ScriptArgs) -> None:
+    engine_devices = _layout(args).engine_devices
+    if _engine_tp(args) not in (1, 2, engine_devices) or engine_devices % _engine_tp(args):
+        raise ValueError(f"--engine-tp {args.engine_tp} must be 1, 2 or {engine_devices} (the engine devices)")
+    if args.opd and _num_engines(args) > 1:
+        # the servers after the first take --sglang-port + 10, + 20 ..., where --opd-teacher-port sits by default
+        raise ValueError("--opd serves the policy as one server; leave --engine-tp unset")
+    # a MoE launcher takes --engine-tp 4 only: under ICI weight transfer miles_validate_args requires
+    # --sglang-ep-size == --rollout-num-gpus-per-engine (--engine-tp) == the trainer ranks (4)
 
 
 def _shared_slice(args: ScriptArgs, rank_offset: int) -> str:
@@ -357,20 +400,56 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
 
 
 def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
-    """Serve the policy in the foreground on devices 4-7 (2-5 with --opd, core 1 with --true-on-policy)."""
+    """Serve the policy in the foreground on devices 4-7 (2-5 with --opd, core 1 with --true-on-policy): one server,
+    or --engine-tp smaller ones side by side."""
+    _validate_engine_layout(args)
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
-    compile_cache_env, compile_cache_args = "", ""
+    servers = [_sglang_server_command(args, model, index) for index in range(_num_engines(args))]
+    if len(servers) == 1:
+        U.exec_command_cpu(f"source {args.sglang_env_script} && {servers[0]}")
+        return
+    # every server is a direct background job of this shell, so the env script applies to all of them and the kill
+    # below reaches each one; the first keeps this terminal, the others log to sglang-<port>.log in the directory the
+    # launcher runs in. The first to exit ends them all, as one server's exit ends the single-server command.
+    # A SIGTERM to this shell alone never reaches the servers, and a background job of a shell without job control
+    # may ignore SIGINT: the trap stops them on Ctrl-C, SIGTERM or any exit of the shell, and an interrupted
+    # `wait -n` falls through to the kill + wait below, so the shell still outlives the servers
+    launches = " ".join(
+        f"({command}) {'' if index == 0 else f'> sglang-{args.engine_port(index)}.log 2>&1 '}& "
+        for index, command in enumerate(servers)
+    )
+    U.exec_command_cpu(
+        f"source {args.sglang_env_script} || exit 1; "
+        "trap 'kill $(jobs -p) 2> /dev/null' EXIT INT TERM; "
+        f"{launches}"
+        "wait -n; status=$?; kill $(jobs -p) 2> /dev/null; wait; exit $status"
+    )
+
+
+def _compile_cache(args: ScriptArgs, model: TitanTpuModel) -> tuple[str, str]:
+    """(env assignments, server flags) that load the engine's compiled programs from --compile-cache-dir."""
     # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
     # under dynamo the flag loads a bundle saved beforehand, keyed by nothing, so a dynamo engine compiles cold
-    if args.compile_cache_dir and model.compile_tracer == "direct":
-        # the store keys the environment; these two are new on every launch, so keyed, no run would find another's
-        compile_cache_env = "SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV=SGLANG_ADMIN_API_KEY,TORCH_TPU_INTERNAL_TOPMOST_PID "
-        compile_cache_args = f"--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine "
-    U.exec_command_cpu(
-        f"source {args.sglang_env_script} && "
-        f"SGLANG_TPU_SHARED_SLICE={_shared_slice(args, rank_offset=_layout(args).trainer_devices)} "
+    if not (args.compile_cache_dir and model.compile_tracer == "direct"):
+        return "", ""
+    # the store keys the environment; these two are new on every launch, so keyed, no run would find another's
+    return (
+        "SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV=SGLANG_ADMIN_API_KEY,TORCH_TPU_INTERNAL_TOPMOST_PID ",
+        f"--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine ",
+    )
+
+
+def _sglang_server_command(args: ScriptArgs, model: TitanTpuModel, index: int) -> str:
+    """Server `index`: devices engine_base + index * tp .., the slice ranks behind the trainer's, port --sglang-port
+    + 10 index."""
+    layout = _layout(args)
+    compile_cache_env, compile_cache_args = _compile_cache(args, model)
+    first_device = layout.engine_base_device + index * _engine_tp(args)
+    rank_offset = layout.trainer_devices + index * _engine_tp(args)
+    return (
+        f"SGLANG_TPU_SHARED_SLICE={_shared_slice(args, rank_offset=rank_offset)} "
         f"{'SGLANG_TPU_ENABLE_TRUE_ON_POLICY=1 ' if args.true_on_policy else ''}"
         # the batched ragged paged attention reads this KV layout fastest; the cache stays bf16
         "SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1 "
@@ -380,8 +459,8 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         "python3 -m sglang.launch_server "
         f"--model-path {args.model_dir}/{model.name} "
         f"{_engine_flags(args, model.compile_tracer)}"
-        f"--tp-size {_layout(args).engine_devices} "
-        f"--base-gpu-id {_layout(args).engine_base_device} "
+        f"--tp-size {_engine_tp(args)} "
+        f"--base-gpu-id {first_device} "
         "--gpu-id-step 1 "
         # no other job shares the engine's devices; the rest of HBM holds XLA's program buffers
         "--mem-fraction-static 0.7 "
@@ -393,7 +472,8 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         f"{'--enable-return-routed-experts ' if model.routing_replay else ''}"
         f"{'--enable-fp32-lm-head ' if args.score_centering else ''}"
         f"{compile_cache_args}"
-        f"--host 0.0.0.0 --port {args.sglang_port}"
+        f"{f'--nccl-port {nccl_port} ' if (nccl_port := _nccl_port(args, index)) is not None else ''}"
+        f"--host 0.0.0.0 --port {args.engine_port(index)}"
     )
 
 
@@ -448,7 +528,8 @@ def _opd_eval_config(eval_data: str, rm_type: str) -> str:
 
 
 def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str) -> None:
-    """Train on the trainer's devices (0-3; 0-1 with --opd; core 0 with --true-on-policy) against the sglang server."""
+    """Train on the trainer's devices (0-3; 0-1 with --opd; core 0 with --true-on-policy) against the sglang server(s)."""
+    _validate_engine_layout(args)
     if args.opd and model.opd_eval_rm_type is None:
         raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
     U = args.create_backend()
@@ -505,10 +586,11 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--adam-beta2 0.98 "
     )
 
+    engine_addrs = " ".join(f"http://localhost:{args.engine_port(index)}" for index in range(_num_engines(args)))
     sglang_args = (
-        f"--rollout-external-engine-addrs http://localhost:{args.sglang_port} "
+        f"--rollout-external-engine-addrs {engine_addrs} "
         f"--rollout-num-gpus {_layout(args).engine_devices} "
-        f"--rollout-num-gpus-per-engine {_layout(args).engine_devices} "
+        f"--rollout-num-gpus-per-engine {_engine_tp(args)} "
         f"--update-weight-transfer-mode {WEIGHT_TRANSFER_MODE} "
     )
 
