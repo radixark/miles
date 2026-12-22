@@ -58,13 +58,16 @@ Enable GPU-delta via Miles's custom weight-transfer protocol mode:
   and parallelism are part of the receiver contract.
 - The dedicated eval fleet loads standard HF snapshots like every other transfer mode.
 
-The codecs are `snappy-zstd`, `lz4-zstd`, `lz4`, `bitcomp-zstd` (default), `bitcomp`,
-`gap-zstd` and `gap`. `*-zstd` wraps the inner codec with GPU Zstd on the trainer and CPU
-Zstd on the receiver; `lz4`, `bitcomp` and `gap` skip both outer stages. Bitcomp always
+The codecs are `gap-zstd` (default), `gap`, `bitcomp-zstd`, `bitcomp`, `snappy-zstd`,
+`lz4-zstd` and `lz4`. `*-zstd` wraps the inner codec with GPU Zstd on the trainer and CPU
+Zstd on the receiver; `gap`, `bitcomp` and `lz4` skip both outer stages. Bitcomp always
 uses the sparse algorithm with lossless U8 bytes and no quantization; LZ4 uses byte input
-with bitshuffle disabled. `gap` encodes only the non-zero XOR positions as split 3-byte
-delta-gap and 1-byte value planes and scatters directly into CUDA target layouts with zero
-decoded HBM scratch (`gap-zstd` adds outer Zstd). None adds a weight-layout transform.
+with bitshuffle disabled. `gap`, which Miles encodes and decodes on CUDA SMs, writes each
+changed byte of a frame as its distance from the previous change in `gap_bytes`
+little-endian byte planes (`1` through `256 B`, `2` through `64 KiB`, `3` through `4 MiB`,
+derived from the manifest's `frame_bytes`), followed by the changed values (`gap_bytes + 1`
+bytes per changed byte), and scatters directly into CUDA target layouts with zero decoded
+HBM scratch (`gap-zstd` adds outer Zstd). None adds a weight-layout transform.
 Scalars and vectors carry uncompressed XOR masks;
 the `overwrite` encoding belongs to disk-delta. The trainer reads `GPU_DELTA_CODEC`,
 `GPU_DELTA_INITIAL_SYNC_CODEC` and `GPU_DELTA_FRAME_BYTES` once at launch (see the
@@ -89,12 +92,17 @@ anchor-relative delta against `--hf-checkpoint` for fresh engines; `connect()` m
 existing engine at an unknown `(stream_id, version)` errored so rollout fault tolerance
 replaces it with a fresh engine at the anchor.
 
-Initial and learned publications both default to Bitcomp-Zstd. Phase-specific codec
+Initial and learned publications both default to `gap-zstd`. Phase-specific codec
 overrides follow the initial-sync call, not transfer-version arithmetic. Encoder setup is
 lazy and cached before publication or export; receivers cache decoders by the manifest
-codec during preparation. The canonical plan and version-stream identity do not depend on
-the codec. The startup delta may be large: it reuses the ordinary transport and
-publication directory and is not a full-checkpoint bootstrap.
+codec (and gap byte width for `gap` / `gap-zstd`) during preparation. The canonical plan
+and version-stream identity do not depend on the codec. The startup delta may be large: it
+reuses the ordinary transport and publication directory and is not a full-checkpoint
+bootstrap. For workloads with dense cumulative diffs against `--hf-checkpoint` (~30–100%
+changed bytes, such as resumed runs far from the base checkpoint, late-stage replacement
+recovery, or `--save-engine-weights-format gpu-delta` exports), `gap` expands inner bytes
+up to `gap_bytes + 1`× (up to 4× at 1 MiB frames) before outer Zstd, so overriding
+`GPU_DELTA_INITIAL_SYNC_CODEC=bitcomp-zstd` can be smaller and faster.
 
 ## Trainer pipeline
 
