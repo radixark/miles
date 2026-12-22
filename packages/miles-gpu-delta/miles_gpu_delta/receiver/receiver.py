@@ -27,15 +27,20 @@ from miles_gpu_delta.utils.transfer import PinnedByteBuffer, PinnedInt64Buffer
 
 
 @dataclass(frozen=True)
-class _DirectBatchPlan:
-    """Cached direct-scatter piece geometry for one batch's CUDA-eligible tensors."""
+class _DirectGapPlan:
+    """Cached flat rank-local direct-scatter tensor and affine piece tables across all batches."""
 
-    ordinals: np.ndarray
-    piece_counts: np.ndarray
-    src_offsets: np.ndarray
-    src_spans: np.ndarray
-    desc_offsets: np.ndarray
-    target_ptrs: np.ndarray
+    n_batches: int
+    tensor_ordinals: np.ndarray
+    tensor_batch: np.ndarray
+    tensor_piece_start: np.ndarray
+    tensor_piece_count: np.ndarray
+    tensor_min_start: np.ndarray
+    tensor_max_end: np.ndarray
+    piece_src_off: np.ndarray
+    piece_span_end: np.ndarray
+    piece_desc_off: np.ndarray
+    piece_target_ptr: np.ndarray
     all_single_piece: bool
 
 
@@ -284,49 +289,21 @@ class _BindingTable:
         return plans
 
     def plan_direct_batches(self, groups, previous):
-        """Partition each batch into dense-fallback tensors (first) and direct-scatter CUDA tensors (second)."""
+        """Partition each batch into dense-fallback tensors (first) and flat direct-scatter CUDA plan (second)."""
         self.ensure_geometry()
         fallback_groups = []
-        direct_plans = []
+        direct_groups = []
         for rows in groups:
             if not len(rows):
                 fallback_groups.append(rows)
-                direct_plans.append(None)
+                direct_groups.append(rows)
                 continue
             eligible = self.direct_eligible[rows]
             fallback_groups.append(rows[~eligible])
-            direct_rows = rows[eligible]
-            if not len(direct_rows):
-                direct_plans.append(None)
-                continue
-            ordinals = self.ordinals[direct_rows]
-            piece_counts = []
-            src_offsets = []
-            src_spans = []
-            desc_offsets = []
-            target_ptrs = []
-            for row in direct_rows.tolist():
-                entries = self.direct_pieces[row]
-                piece_counts.append(len(entries))
-                for src_off, src_span, desc_off, tgt_ptr in entries:
-                    src_offsets.append(src_off)
-                    src_spans.append(src_span)
-                    desc_offsets.append(desc_off)
-                    target_ptrs.append(tgt_ptr)
-            pc_arr = np.asarray(piece_counts, dtype=np.int64)
-            direct_plans.append(
-                _DirectBatchPlan(
-                    ordinals=ordinals,
-                    piece_counts=pc_arr,
-                    src_offsets=np.asarray(src_offsets, dtype=np.int64),
-                    src_spans=np.asarray(src_spans, dtype=np.int64),
-                    desc_offsets=np.asarray(desc_offsets, dtype=np.int64),
-                    target_ptrs=np.asarray(target_ptrs, dtype=np.int64),
-                    all_single_piece=bool(np.all(pc_arr == 1)),
-                )
-            )
+            direct_groups.append(rows[eligible])
         fallback_plans = self.plan_batches(fallback_groups, previous)
-        return fallback_plans, direct_plans
+        direct_plan = _build_direct_gap_plan(self, direct_groups)
+        return fallback_plans, direct_plan
 
     def select(self, tensors):
         # Index only the two required fields instead of copying all 56-byte structured records.
@@ -355,6 +332,50 @@ def _build_flat_plan(plans):
     return ids, offsets, boundaries
 
 
+def _build_direct_gap_plan(table, direct_groups):
+    """Build flat cross-batch direct-scatter tensor and affine piece tables for vectorized frame filtering."""
+    t_ordinals, t_batch, t_pstart, t_pcount, t_min_start, t_max_end = [], [], [], [], [], []
+    p_src_off, p_span_end, p_desc_off, p_target_ptr = [], [], [], []
+    ordinals = table.ordinals
+    direct_pieces = table.direct_pieces
+    for batch_idx, rows in enumerate(direct_groups):
+        for row in rows.tolist():
+            entries = direct_pieces[row]
+            t_ordinals.append(int(ordinals[row]))
+            t_batch.append(batch_idx)
+            t_pstart.append(len(p_src_off))
+            t_pcount.append(len(entries))
+            min_start = entries[0][0]
+            max_end = entries[0][0] + entries[0][1]
+            for src_off, src_span, desc_off, tgt_ptr in entries:
+                span_end = src_off + src_span
+                if src_off < min_start:
+                    min_start = src_off
+                if span_end > max_end:
+                    max_end = span_end
+                p_src_off.append(src_off)
+                p_span_end.append(span_end)
+                p_desc_off.append(desc_off)
+                p_target_ptr.append(tgt_ptr)
+            t_min_start.append(min_start)
+            t_max_end.append(max_end)
+    p_count_arr = np.asarray(t_pcount, dtype=np.int64)
+    return _DirectGapPlan(
+        n_batches=len(direct_groups),
+        tensor_ordinals=np.asarray(t_ordinals, dtype=np.int64),
+        tensor_batch=np.asarray(t_batch, dtype=np.int64),
+        tensor_piece_start=np.asarray(t_pstart, dtype=np.int64),
+        tensor_piece_count=p_count_arr,
+        tensor_min_start=np.asarray(t_min_start, dtype=np.int64),
+        tensor_max_end=np.asarray(t_max_end, dtype=np.int64),
+        piece_src_off=np.asarray(p_src_off, dtype=np.int64),
+        piece_span_end=np.asarray(p_span_end, dtype=np.int64),
+        piece_desc_off=np.asarray(p_desc_off, dtype=np.int64),
+        piece_target_ptr=np.asarray(p_target_ptr, dtype=np.int64),
+        all_single_piece=bool(len(p_count_arr) and np.all(p_count_arr == 1)),
+    )
+
+
 @profiling.annotate("gpu_delta.prepare.layer_plan")
 def _plan_layers(backend, table, rows, direct=False):
     """Cache membership, canonical offsets and apply geometry, never wire frames."""
@@ -371,12 +392,16 @@ def _plan_layers(backend, table, rows, direct=False):
             np.concatenate(model_layers[start : start + layers_per_batch])
             for start in range(0, len(model_layers), layers_per_batch)
         )
-        previous = backend.batch_plan[1] if backend.batch_plan is not None else ()
+        previous = (
+            backend.batch_plan[1]
+            if backend.batch_plan is not None and backend.batch_plan[0][1] == bool(direct)
+            else ()
+        )
         if direct:
-            plans, direct_plans = table.plan_direct_batches(groups, previous)
+            plans, direct_plan = table.plan_direct_batches(groups, previous)
         else:
-            plans, direct_plans = table.plan_batches(groups, previous), None
-        backend.batch_plan = key, plans, _build_flat_plan(plans), direct_plans
+            plans, direct_plan = table.plan_batches(groups, previous), None
+        backend.batch_plan = key, plans, _build_flat_plan(plans), direct_plan
     return backend.batch_plan[1]
 
 
@@ -414,111 +439,117 @@ def _plan_decode(plans, publication, offsets, flat_plan=None):
 
 
 @profiling.annotate("gpu_delta.prepare.direct_frame_plan")
-def _plan_direct_decode(plans, direct_plans, publication, offsets, flat_plan=None):
-    """Build combined [fallback, direct] frame table and vectorized per-batch direct scatter jobs."""
+def _plan_direct_gap(plans, direct_plan, publication, offsets, flat_plan=None):
+    """Rebase fallback frames and rank-overlapping direct-scatter frames/jobs in one flat vectorized pass."""
     fb_table, fb_counts, fb_gaps = _plan_decode(plans, publication, offsets, flat_plan=flat_plan)
-    n_batches = len(plans)
-    if not n_batches:
-        empty_jobs = np.empty((4, 0), dtype=np.int64)
-        return fb_table, fb_counts, [], fb_gaps, empty_jobs, []
+    n_batches = direct_plan.n_batches
+    empty_jobs = np.empty((4, 0), dtype=np.int64)
+    if not len(direct_plan.tensor_ordinals):
+        return fb_table, fb_counts, [0] * n_batches, fb_gaps, empty_jobs, [0] * n_batches
 
-    direct_counts = [0] * n_batches
-    dir_tables: list[np.ndarray] = []
-    job_chunks: list[np.ndarray] = []
-    job_slices: list[tuple[int, int]] = []
-    job_cursor = 0
+    ids = direct_plan.tensor_ordinals
+    tensors = publication.tensors
+    frame_counts = tensors["frame_count"][ids]
+    total_raw = int(frame_counts.sum())
+    if not total_raw:
+        return fb_table, fb_counts, [0] * n_batches, fb_gaps, empty_jobs, [0] * n_batches
+
+    starts = tensors["frame_start"][ids] - (np.cumsum(frame_counts) - frame_counts)
+    indices = np.repeat(starts, frame_counts) + np.arange(total_raw, dtype=np.int64)
+    raw_frames = np.empty((4, total_raw), dtype=np.int64)
     pub_frames = publication.frames
-    pub_tensors = publication.tensors
+    for row in range(4):
+        np.take(pub_frames[row], indices, out=raw_frames[row])
+    raw_frames[0] += np.repeat(offsets[ids], frame_counts)
+    frame_tensor = np.repeat(np.arange(len(ids), dtype=np.int64), frame_counts)
 
-    for idx, dp in enumerate(direct_plans):
-        if dp is None or not len(dp.ordinals):
-            job_slices.append((job_cursor, job_cursor))
-            continue
-        tensors = pub_tensors[dp.ordinals]
-        fc = tensors["frame_count"]
-        n_dir = int(fc.sum())
-        direct_counts[idx] = n_dir
-        if not n_dir:
-            job_slices.append((job_cursor, job_cursor))
-            continue
-        starts = tensors["frame_start"] - (np.cumsum(fc) - fc)
-        indices = np.repeat(starts, fc) + np.arange(n_dir, dtype=np.int64)
-        dtable = np.empty((4, n_dir), dtype=np.int64)
-        for row in range(4):
-            np.take(pub_frames[row], indices, out=dtable[row])
-        dtable[0] += np.repeat(offsets[dp.ordinals], fc)
-        dir_tables.append(dtable)
+    # Filter out frames that do not overlap this rank's local slice before H2D transfer or GPU validation.
+    dec_off, dec_bytes = raw_frames[3], raw_frames[2]
+    cand = (dec_off + dec_bytes > direct_plan.tensor_min_start[frame_tensor]) & (
+        dec_off < direct_plan.tensor_max_end[frame_tensor]
+    )
+    if not np.all(cand):
+        raw_frames = raw_frames[:, cand]
+        frame_tensor = frame_tensor[cand]
+    n_cand = len(frame_tensor)
+    if not n_cand:
+        return fb_table, fb_counts, [0] * n_batches, fb_gaps, empty_jobs, [0] * n_batches
 
-        dec_off = dtable[3]
-        dec_bytes = dtable[2]
-        if dp.all_single_piece:
-            f_ids = np.arange(n_dir, dtype=np.int64)
-            f_off, f_len = dec_off, dec_bytes
-            p_src = np.repeat(dp.src_offsets, fc)
-            p_span = np.repeat(dp.src_spans, fc)
-            p_desc = np.repeat(dp.desc_offsets, fc)
-            p_tgt = np.repeat(dp.target_ptrs, fc)
-        else:
-            # Multi-piece bindings: expand each direct frame across all pieces of its tensor.
-            f_pc = np.repeat(dp.piece_counts, fc)
-            p_starts = np.cumsum(dp.piece_counts) - dp.piece_counts
-            base_p = np.repeat(p_starts, fc)
-            n_pairs = int(f_pc.sum())
-            f_ids = np.repeat(np.arange(n_dir, dtype=np.int64), f_pc)
-            p_ids = np.repeat(base_p, f_pc) + (
-                np.arange(n_pairs, dtype=np.int64) - np.repeat(np.cumsum(f_pc) - f_pc, f_pc)
-            )
-            f_off, f_len = dec_off[f_ids], dec_bytes[f_ids]
-            p_src, p_span = dp.src_offsets[p_ids], dp.src_spans[p_ids]
-            p_desc, p_tgt = dp.desc_offsets[p_ids], dp.target_ptrs[p_ids]
-
-        overlap = (f_off + f_len > p_src) & (f_off < p_src + p_span)
-        n_ov = int(overlap.sum())
-        if n_ov:
-            chunk = np.empty((4, n_ov), dtype=np.int64)
-            chunk[0] = f_ids[overlap]
-            chunk[1] = f_off[overlap] - p_src[overlap]
-            chunk[2] = p_desc[overlap]
-            chunk[3] = p_tgt[overlap]
-            job_chunks.append(chunk)
-            job_slices.append((job_cursor, job_cursor + n_ov))
-            job_cursor += n_ov
-        else:
-            job_slices.append((job_cursor, job_cursor))
-
-    total_counts = [fb + dr for fb, dr in zip(fb_counts, direct_counts, strict=True)]
-    total_frames = sum(total_counts)
-    total_fb = fb_table.shape[1]
-    if total_fb == 0:
-        if len(dir_tables) == 1:
-            frame_table = dir_tables[0]
-        elif dir_tables:
-            frame_table = np.concatenate(dir_tables, axis=1)
-        else:
-            frame_table = np.empty((4, 0), dtype=np.int64)
-    elif not dir_tables:
-        frame_table = fb_table
+    if direct_plan.all_single_piece:
+        kept_frames = raw_frames
+        kept_batch = direct_plan.tensor_batch[frame_tensor]
+        global_frame_idx = np.arange(n_cand, dtype=np.int64)
+        job_piece = frame_tensor
+        job_dec_off = kept_frames[3].copy()
     else:
-        frame_table = np.empty((4, total_frames), dtype=np.int64)
-        fb_pos = dst_pos = dt_idx = 0
-        for fb_c, dr_c in zip(fb_counts, direct_counts, strict=True):
-            if fb_c:
-                frame_table[:, dst_pos : dst_pos + fb_c] = fb_table[:, fb_pos : fb_pos + fb_c]
-                fb_pos += fb_c
-                dst_pos += fb_c
-            if dr_c:
-                dt = dir_tables[dt_idx]
-                dt_idx += 1
-                frame_table[:, dst_pos : dst_pos + dr_c] = dt
-                dst_pos += dr_c
+        p_counts = direct_plan.tensor_piece_count[frame_tensor]
+        total_pairs = int(p_counts.sum())
+        p_starts = direct_plan.tensor_piece_start[frame_tensor] - (np.cumsum(p_counts) - p_counts)
+        pair_piece = np.repeat(p_starts, p_counts) + np.arange(total_pairs, dtype=np.int64)
+        pair_cand = np.repeat(np.arange(n_cand, dtype=np.int64), p_counts)
+        pair_dec_off = raw_frames[3, pair_cand]
+        pair_dec_end = pair_dec_off + raw_frames[2, pair_cand]
+        ov = (pair_dec_end > direct_plan.piece_src_off[pair_piece]) & (
+            pair_dec_off < direct_plan.piece_span_end[pair_piece]
+        )
+        if not np.all(ov):
+            pair_piece = pair_piece[ov]
+            pair_cand = pair_cand[ov]
+            pair_dec_off = pair_dec_off[ov]
+        if not len(pair_cand):
+            return fb_table, fb_counts, [0] * n_batches, fb_gaps, empty_jobs, [0] * n_batches
+        used = np.zeros(n_cand, dtype=bool)
+        used[pair_cand] = True
+        if np.all(used):
+            kept_frames = raw_frames
+            kept_batch = direct_plan.tensor_batch[frame_tensor]
+            global_frame_idx = pair_cand
+        else:
+            kept_frames = raw_frames[:, used]
+            kept_batch = direct_plan.tensor_batch[frame_tensor[used]]
+            remap = np.empty(n_cand, dtype=np.int64)
+            remap[used] = np.arange(int(used.sum()), dtype=np.int64)
+            global_frame_idx = remap[pair_cand]
+        job_piece = pair_piece
+        job_dec_off = pair_dec_off
 
-    if len(job_chunks) == 1:
-        direct_jobs_np = job_chunks[0]
-    elif job_chunks:
-        direct_jobs_np = np.concatenate(job_chunks, axis=1)
-    else:
-        direct_jobs_np = np.empty((4, 0), dtype=np.int64)
-    return frame_table, total_counts, direct_counts, fb_gaps, direct_jobs_np, job_slices
+    direct_counts = np.bincount(kept_batch, minlength=n_batches).tolist()
+    job_batch = kept_batch[global_frame_idx]
+    direct_job_counts = (
+        list(direct_counts) if direct_plan.all_single_piece else np.bincount(job_batch, minlength=n_batches).tolist()
+    )
+    dc_arr = np.asarray(direct_counts, dtype=np.int64)
+    batch_f_starts = np.cumsum(dc_arr) - dc_arr
+    direct_jobs = np.empty((4, len(job_piece)), dtype=np.int64)
+    direct_jobs[0] = global_frame_idx - batch_f_starts[job_batch]
+    direct_jobs[1] = job_dec_off - direct_plan.piece_src_off[job_piece]
+    direct_jobs[2] = direct_plan.piece_desc_off[job_piece]
+    direct_jobs[3] = direct_plan.piece_target_ptr[job_piece]
+    kept_frames[3] = 0
+
+    if not any(fb_counts):
+        return (
+            np.ascontiguousarray(kept_frames),
+            direct_counts,
+            direct_counts,
+            fb_gaps,
+            direct_jobs,
+            direct_job_counts,
+        )
+
+    counts = [fb + dc for fb, dc in zip(fb_counts, direct_counts, strict=True)]
+    frame_table = np.empty((4, sum(counts)), dtype=np.int64)
+    fb_pos = dc_pos = out_pos = 0
+    for fb_c, dr_c in zip(fb_counts, direct_counts, strict=True):
+        if fb_c:
+            frame_table[:, out_pos : out_pos + fb_c] = fb_table[:, fb_pos : fb_pos + fb_c]
+            fb_pos += fb_c
+            out_pos += fb_c
+        if dr_c:
+            frame_table[:, out_pos : out_pos + dr_c] = kept_frames[:, dc_pos : dc_pos + dr_c]
+            dc_pos += dr_c
+            out_pos += dr_c
+    return frame_table, counts, direct_counts, fb_gaps, direct_jobs, direct_job_counts
 
 
 @profiling.annotate("gpu_delta.prepare.canonical_plan")
@@ -602,9 +633,10 @@ class PreparedDelta:
         self.error_host = None
         self._direct_counts = None
         self._direct_jobs_np = None
-        self._direct_job_slices = []
+        self._direct_job_counts = None
         self._direct_jobs_gpu = None
         self._direct_jobs_host = None
+        self._staged_direct_desc = None
         self._direct_descriptors_gpu = None
         self.backend, self.device = backend, backend.device
 
@@ -634,22 +666,22 @@ class PreparedDelta:
 
         tensors_started = time.perf_counter()
         compressed, raw_rows, self.derived, self.computed = table.select(publication.tensors)
-        use_direct = bool(getattr(self.decoder, "supports_direct_apply", False))
+        use_direct = self.decoder.supports_direct_apply
         previous_plan = backend.batch_plan
         self.static_plans = _plan_layers(backend, table, compressed, direct=use_direct)
         self.timings["host_batch_plan_reused"] = int(previous_plan is not None and backend.batch_plan is previous_plan)
-        direct_plans = backend.batch_plan[3] if len(backend.batch_plan) > 3 else None
-        if use_direct and direct_plans is not None:
+        direct_plan = backend.batch_plan[3] if len(backend.batch_plan) > 3 else None
+        if use_direct and direct_plan is not None:
             (
                 frame_table,
                 frame_counts,
                 self._direct_counts,
                 self.gaps,
                 self._direct_jobs_np,
-                self._direct_job_slices,
-            ) = _plan_direct_decode(
+                self._direct_job_counts,
+            ) = _plan_direct_gap(
                 self.static_plans,
-                direct_plans,
+                direct_plan,
                 publication,
                 self.host_snapshot.offsets,
                 flat_plan=backend.batch_plan[2],
@@ -657,7 +689,7 @@ class PreparedDelta:
         else:
             self._direct_counts = None
             self._direct_jobs_np = None
-            self._direct_job_slices = []
+            self._direct_job_counts = None
             frame_table, frame_counts, self.gaps = _plan_decode(
                 self.static_plans,
                 publication,
@@ -739,6 +771,7 @@ class PreparedDelta:
                 prepare_computed_images,
                 prepare_derived_transpose,
                 prepare_gated_copies,
+                prewarm_apply_kernels,
                 prewarm_receiver_kernels,
             )
 
@@ -754,6 +787,7 @@ class PreparedDelta:
                     backend.layout.derived_updates,
                     backend.binding_table.computed,
                 )
+                prewarm_apply_kernels(self.device.index)
                 backend._receiver_kernels_prewarmed = True
             if self.derived and is_cuda:
                 self.derived_transpose, self.derived, backend.derived_transpose_cache = prepare_derived_transpose(
@@ -809,6 +843,7 @@ class PreparedDelta:
             self.apply_slab.release_staged_metadata()
         if self.raw_slab is not None:
             self.raw_slab.release_staged_metadata()
+        self._direct_jobs_host = self._staged_direct_desc = None
         gather_meta_bytes = self.decode_plan.gather_metadata_bytes if self.decode_plan is not None else 0
         self.timings.update(
             host_metadata_prepare_s=time.perf_counter() - started,
@@ -878,7 +913,7 @@ class PreparedDelta:
             return 0
         backend = self.backend
         pin = torch.device(self.device).type == "cuda"
-        desc_gpu = getattr(backend, "direct_descriptors_gpu", None)
+        desc_gpu = backend.direct_descriptors_gpu if isinstance(backend, GpuDeltaBackend) else None
         if desc_gpu is None:
             desc_np = backend.binding_table.direct_descriptors
             desc_host = torch.empty(len(desc_np), dtype=torch.int64, pin_memory=pin)
@@ -1022,19 +1057,21 @@ class PreparedDelta:
             self.io_stream.wait_stream(self.stream)
             self._copy_decoder(decoders[0], 0)
         apply_calls = self._bind_apply_metadata()
+        direct_job_offset = 0
         for index, decode in enumerate(decoders):
             scratch = self.decoded[index % slots]
             batch_gaps = self.gaps[index]
             direct_apply = None
-            if self._direct_jobs_gpu is not None and index < len(self._direct_job_slices):
-                j_start, j_end = self._direct_job_slices[index]
-                if j_end > j_start:
-                    direct_apply = partial(
-                        decode.direct_apply,
-                        self._direct_jobs_gpu[:, j_start:j_end],
-                        self._direct_descriptors_gpu,
-                        self.error,
-                    )
+            njobs = self._direct_job_counts[index] if self._direct_job_counts is not None else 0
+            if njobs:
+                job_slice = self._direct_jobs_gpu[:, direct_job_offset : direct_job_offset + njobs]
+                direct_job_offset += njobs
+                direct_apply = partial(
+                    decode.direct_apply,
+                    job_slice,
+                    self._direct_descriptors_gpu,
+                    self.error,
+                )
             self.batches.append(
                 _PreparedBatch(
                     decode,
@@ -1212,8 +1249,7 @@ class PreparedDelta:
         self.raw_apply = self.raw_masks = self.raw_slab = self.apply_slab = None
         self._staged_direct_desc = None
         self._direct_jobs_gpu = self._direct_jobs_host = self._direct_descriptors_gpu = None
-        self._direct_jobs_np = self._direct_counts = None
-        self._direct_job_slices = []
+        self._direct_jobs_np = self._direct_counts = self._direct_job_counts = None
         self.cpu_mirrors.clear()
         self.cpu_storages.clear()
         self.cpu_target_groups.clear()
