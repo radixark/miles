@@ -1,19 +1,16 @@
 # doc-dev: docs/developer/ci/02-docker-build.md
-# Miles-for-SAIL image (build context: repository root). Build via
-# docker/build.py:
-#       python docker/build.py --variant sail --image-tag dev --push   # radixark/miles:dev-sail (amd64)
+# Build the Miles training image for PPU from the repository root.
+#       python docker/build.py --variant ppu --image-tag dev --push   # radixark/miles:dev-ppu (amd64)
 #
-# Built on the upstream sglang-miles checkout with SAIL patches for dual GEMM
-# and activation math, on the SAIL base image and its matching platform packages.
+# Apply PPU patches for dual GEMM, activation math and speculative sampling
+# to the upstream SGLang checkout.
 
-ARG SAIL_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-cuda13.0-py312-20261103
-FROM ${SAIL_BASE_IMAGE}
+ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch@sha256:6301b0696fcf1ac9e97118680841869007554d12ae985aa4b727aa87a4c65488
+FROM ${PPU_BASE_IMAGE}
 
 # ======================================== Arguments =============================================
 
-# Source selection mirrors the upstream main Dockerfile: empty commit args track
-# the branch HEAD at build time; release builds pass --build-arg to freeze one
-# commit (the M890-verified SGLANG_COMMIT / MEGATRON_COMMIT).
+# Follow the upstream branches by default. Pass commit SHAs to reproduce a build.
 ARG SGLANG_REPO=sgl-project/sglang
 ARG SGLANG_BRANCH=sglang-miles
 ARG SGLANG_COMMIT=""
@@ -22,7 +19,7 @@ ARG MEGATRON_BRANCH=miles-main
 ARG MEGATRON_COMMIT=""
 ARG TORCHTITAN_REPO=pytorch/torchtitan
 ARG TORCHTITAN_COMMIT=45e33cd413b64cb37a7840cfd3c9765d3c639ae1
-ARG SAIL_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
+ARG PPU_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
 # Match the miles-ext-kernels submodule pinned by the Miles release lock.
 ARG MILES_EXT_KERNELS_COMMIT=34da9a8da93b5fe9c7b67d25582bbaf6ddb3653a
 ARG TARGETARCH
@@ -33,7 +30,7 @@ WORKDIR /root/
 
 ENV GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60
 RUN git config --global http.version HTTP/1.1
-COPY docker/sail_patch/sglang_*.patch /tmp/sglang-patches/
+COPY docker/ppu_patch/sglang_*.patch /tmp/sglang-patches/
 
 # ======================================== Apt dependencies =============================================
 
@@ -44,28 +41,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends rsync && \
 
 # ====================================== Install sglang-miles and Megatron-LM ============================
 
-# Same source as upstream main: sgl-project/sglang sglang-miles.
-# radix_transfer_plugins ships with it. This commit already carries the initial
-# in-tree SAIL platform (upstream PR #43826: platforms/sail.py, is_sail,
-# sailify). Pins before SGLang #48942 lack the shared activation header.
+# SGLang supplies radix_transfer_plugins and the PPU runtime detection APIs.
+# Pins before SGLang #48942 lack the shared activation header.
 # Skip the backport if both changes from SGLang #47588 are already present.
 RUN set -eu; \
     git init /sgl-workspace/sglang; \
     cd /sgl-workspace/sglang; \
     git remote add origin "https://github.com/${SGLANG_REPO}.git"; \
-    git fetch --depth 1 origin "${SGLANG_BRANCH}"; \
+    git fetch --depth 1 origin "${SGLANG_COMMIT:-$SGLANG_BRANCH}"; \
     git checkout --detach FETCH_HEAD; \
     if [ -n "${SGLANG_COMMIT}" ]; then \
-      git fetch --depth 1 origin "${SGLANG_COMMIT}"; \
-      git checkout --detach "${SGLANG_COMMIT}"; \
       test "$(git rev-parse HEAD)" = "${SGLANG_COMMIT}"; \
     fi; \
-    git apply --check /tmp/sglang-patches/sglang_dual_gemm_sail_guard.patch; \
-    git apply /tmp/sglang-patches/sglang_dual_gemm_sail_guard.patch; \
+    git apply /tmp/sglang-patches/sglang_dual_gemm_ppu_guard.patch \
+              /tmp/sglang-patches/sglang_speculative_sampling_ppu.patch; \
     if [ -f python/sglang/kernels/jit/include/sgl_kernel/activation.cuh ]; then \
-      patch=/tmp/sglang-patches/sglang_activation_sail_math.patch; \
+      patch=/tmp/sglang-patches/sglang_activation_ppu_math.patch; \
       if git apply --reverse --check "$patch" 2>/dev/null; then \
-        echo "SGLang already has the SAIL activation math fix"; \
+        echo "SGLang already has the PPU activation math fix"; \
       else \
         git apply --check "$patch"; \
         git apply "$patch"; \
@@ -73,24 +66,24 @@ RUN set -eu; \
     fi
 
 RUN set -eu; \
-    git clone --branch "${MEGATRON_BRANCH}" --single-branch --depth 1 \
-        "https://github.com/${MEGATRON_REPO}.git" /root/Megatron-LM; \
+    git init /root/Megatron-LM; \
     cd /root/Megatron-LM; \
+    git remote add origin "https://github.com/${MEGATRON_REPO}.git"; \
+    git fetch --depth 1 origin "${MEGATRON_COMMIT:-$MEGATRON_BRANCH}"; \
+    git checkout --detach FETCH_HEAD; \
     if [ -n "${MEGATRON_COMMIT}" ]; then \
-      git fetch --depth 1 origin "${MEGATRON_COMMIT}"; \
-      git checkout --detach "${MEGATRON_COMMIT}"; \
       test "$(git rev-parse HEAD)" = "${MEGATRON_COMMIT}"; \
     fi; \
     git submodule update --init --recursive
 
 # The platform sdist builds against system setuptools; packaging must be new
 # enough for canonicalize_version(strip_trailing_zero=...) before installing it.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
     pip install --index-url https://pypi.org/simple 'packaging>=24.2' pybind11 'setuptools-scm>=8.0'
 
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
-    mkdir -p /tmp/sail-wheels && \
-    pip install --no-deps --index-url "$SAIL_PIP_INDEX" \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
+    mkdir -p /tmp/ppu-wheels && \
+    pip install --no-deps --index-url "$PPU_PIP_INDEX" \
         'sglang_kernel==0.4.10+v0.1.0.ppu2.2.1' && \
     python3 -c 'from importlib.metadata import version; assert version("sglang-kernel") == "0.4.10+v0.1.0.ppu2.2.1"'
 
@@ -106,12 +99,12 @@ RUN SGLANG_BUILD_RUST_EXTS=none pip install --no-build-isolation --no-deps -e /s
 # the torchft-nightly 2026.4.3 import guard below. The pins go into the
 # shared constraints file so the later torchft install cannot re-upgrade them.
 COPY requirements.txt /tmp/miles-upstream-requirements.txt
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
     set -eu; \
-    python3 -c 'from importlib.metadata import version; print(*(f"{package}=={version(package)}" for package in ("torch", "torchvision")), sep="\n")' > /tmp/sail-runtime-constraints.txt && \
-    printf 'opentelemetry-sdk==1.45.2\nopentelemetry-api==1.45.2\nopentelemetry-semantic-conventions==0.66b2\n' >> /tmp/sail-runtime-constraints.txt && \
+    python3 -c 'from importlib.metadata import version; print(*(f"{package}=={version(package)}" for package in ("torch", "torchvision")), sep="\n")' > /tmp/ppu-runtime-constraints.txt && \
+    printf 'opentelemetry-sdk==1.45.2\nopentelemetry-api==1.45.2\nopentelemetry-semantic-conventions==0.66b2\n' >> /tmp/ppu-runtime-constraints.txt && \
     grep -Ev '^(ring_flash_attn|sglang-router|torchft-nightly)([[:space:];>=<]|$)' /tmp/miles-upstream-requirements.txt > /tmp/miles-python-requirements.txt && \
-    pip install --index-url "$SAIL_PIP_INDEX" --constraint /tmp/sail-runtime-constraints.txt \
+    pip install --index-url "$PPU_PIP_INDEX" --constraint /tmp/ppu-runtime-constraints.txt \
         -r /tmp/miles-python-requirements.txt 'datasets>=3.6,<4.8' 'numpy<1.28' \
         'pyarrow==25.0.1' \
         'onnx==1.23.2' \
@@ -123,9 +116,9 @@ RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
     python3 -c 'import einops, fastapi, msgspec, orjson, setproctitle, zmq; import radix_transfer_plugins.stashes.token_output'
 
 # Install the release-pinned FT wheel for the independent-DP training path.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
     grep '^torchft-nightly==' /tmp/miles-upstream-requirements.txt > /tmp/torchft-requirement.txt && \
-    pip install --index-url https://pypi.org/simple --constraint /tmp/sail-runtime-constraints.txt -r /tmp/torchft-requirement.txt && \
+    pip install --index-url https://pypi.org/simple --constraint /tmp/ppu-runtime-constraints.txt -r /tmp/torchft-requirement.txt && \
     python3 -c 'from torchft.process_group import ProcessGroupGloo, ProcessGroupNCCL; from torchft.checkpointing.pg_transport import PGTransport'
 
 # ====================================== Install sgl-model-gateway ============================================
@@ -149,16 +142,16 @@ RUN set -eu; \
     chmod +x /usr/local/bin/sgl-model-gateway; \
     sgl-model-gateway --version
 
-# ====================================== SAIL runtime libraries ==========================================
-# SAIL platform packages interleaved with the upstream runtime deps. Their build
+# ====================================== PPU runtime libraries ==========================================
+# PPU platform packages interleaved with the upstream runtime deps. Their build
 # order is load-bearing (sglang_kernel before the editable install above, the
 # shared constraints file before every constrained install, the SDK envsetup
 # before each source build, tvm-ffi reconciled right after its dependents), so
 # they keep their verified relative positions rather than being hoisted.
 
-# FlashInfer and Sailify JIT runtime for SAIL.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip set -eu; \
-    pip install --no-deps --index-url "$SAIL_PIP_INDEX" --constraint /tmp/sail-runtime-constraints.txt \
+# FlashInfer and Sailify JIT runtime for PPU.
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip set -eu; \
+    pip install --no-deps --index-url "$PPU_PIP_INDEX" --constraint /tmp/ppu-runtime-constraints.txt \
         'flashinfer_python==0.6.18+v0.2.0.ppu2.2.0' 'sailify==1.0.0+ppu2.2.1'; \
     pip install --no-deps --index-url https://pypi.org/simple 'apache-tvm-ffi==0.1.11' nvidia-ml-py; \
     python3 -c 'from importlib.metadata import version; from inspect import signature; from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper; assert version("flashinfer-python") == "0.6.18+v0.2.0.ppu2.2.0"; assert "map_dataclass_to_tuple" in signature(make_kwargs_wrapper).parameters'
@@ -174,7 +167,7 @@ RUN git init -q /tmp/torch_memory_saver && \
     python3 -c 'from pathlib import Path; from torch_memory_saver.utils import get_binary_path_from_package; assert Path(get_binary_path_from_package("torch_memory_saver_hook_mode_preload")).is_file()'
 
 # Install the original training bridges from Git.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
     git init -q /tmp/mbridge && \
     git -C /tmp/mbridge remote add origin https://github.com/ISEEKYAN/mbridge.git && \
     git -C /tmp/mbridge fetch --depth 1 origin 89eb10887887bc74853f89a4de258c0702932a1c && \
@@ -185,17 +178,17 @@ RUN pip install --no-deps --no-build-isolation \
 
 # TorchTitan is installed for parity with upstream, but the torchtitan backend
 # requires torch>=2.14 (miles/backends/torchtitan_utils/arguments.py) while the
-# SAIL base image ships torch 2.13.0. The validated training backend on this
-# image is Megatron; TorchTitan is not runnable here until a compatible SAIL
+# PPU base image ships torch 2.13.0. The validated training backend on this
+# image is Megatron; TorchTitan is not runnable here until a compatible PPU
 # torch is available.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
-    pip install --index-url "$SAIL_PIP_INDEX" --constraint /tmp/sail-runtime-constraints.txt \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
+    pip install --index-url "$PPU_PIP_INDEX" --constraint /tmp/ppu-runtime-constraints.txt \
         git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.3.0
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
     git clone "https://github.com/${TORCHTITAN_REPO}.git" /root/torchtitan && \
     git -C /root/torchtitan checkout --detach "${TORCHTITAN_COMMIT}" && \
     pip install --index-url https://pypi.org/simple --no-deps -e /root/torchtitan && \
-    pip install --index-url "$SAIL_PIP_INDEX" --constraint /tmp/sail-runtime-constraints.txt \
+    pip install --index-url "$PPU_PIP_INDEX" --constraint /tmp/ppu-runtime-constraints.txt \
         'spmd_types==0.3.1' 'torch_remat==0.2.2' 'torch_checkpointing==0.1.1' 'grain==0.2.18' && \
     pip install --no-deps --index-url https://pypi.org/simple 'attn-gym==0.0.17'
 
@@ -203,55 +196,55 @@ RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
 # the release was cut; version strings are unchanged and the digests were
 # re-verified against the current artifacts.
 RUN bash -e -o pipefail -c 'source "${PPU_SDK:-/usr/local/PPU_SDK}/envsetup.sh" ppu; \
-    set -u; cd /tmp/sail-wheels; mkdir -p /tmp/sail-built-wheels; \
+    set -u; cd /tmp/ppu-wheels; mkdir -p /tmp/ppu-built-wheels; \
     for spec in \
         "cuda-bindings cuda_bindings 13.0.0+v0.1.0.ppu2.2.0 234b2a6337c119c70bd8d9f9f5a3e25208dc79311b9a43c091e00d0493dc1774" \
         "cuda-python cuda_python 13.0.0+v0.1.0.ppu2.2.0 0156360a75ca7fbba608f8c22e9164ad2a56b3cc3c5827fead4a1c944825db4b" \
         "deep-ep deep_ep 2.2.1+v0.1.0.ppu2.2.0 da480a5bade4d79a85f3c53969389fb2edaf881f311aee26d7a5fb896a03b51e"; do \
         read -r project package version digest <<< "$spec"; \
         file="$package-$version.tar.gz"; \
-        curl -fsSL -o "$file" "${SAIL_PIP_INDEX%/simple}/$project/$version/$file"; \
+        curl -fsSL -o "$file" "${PPU_PIP_INDEX%/simple}/$project/$version/$file"; \
         printf "%s  %s\n" "$digest" "$file" | sha256sum -c -; \
         MAX_JOBS=8 python3 -m pip wheel --no-cache-dir --no-deps --no-build-isolation \
-            --wheel-dir /tmp/sail-built-wheels "./$file"; \
+            --wheel-dir /tmp/ppu-built-wheels "./$file"; \
     done; \
-    python3 -m pip install --no-index --no-deps /tmp/sail-built-wheels/*.whl'
+    python3 -m pip install --no-index --no-deps /tmp/ppu-built-wheels/*.whl'
 
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip set -eu; \
-    pip install --no-deps --index-url "${SAIL_PIP_INDEX}" 'transformer_engine==2.18.0+v0.2.0.ppu2.2.0'; \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip set -eu; \
+    pip install --no-deps --index-url "${PPU_PIP_INDEX}" 'transformer_engine==2.18.0+v0.2.0.ppu2.2.0'; \
     python3 -c 'from importlib.metadata import version; assert version("transformer-engine") == "2.18.0+v0.2.0.ppu2.2.0"'
 
 # Additional SGLang and TE runtime dependencies.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
-    pip install --index-url "${SAIL_PIP_INDEX}" --constraint /tmp/sail-runtime-constraints.txt \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
+    pip install --index-url "${PPU_PIP_INDEX}" --constraint /tmp/ppu-runtime-constraints.txt \
         IPython 'numba==0.65.1' 'tml-renderers==0.1.0' nvdlfw-inspect
 
-# Qwen rollout uses the SAIL GEMM tuner and linear-attention kernels.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
+# Qwen rollout uses the PPU GEMM tuner and linear-attention kernels.
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
     bash -e -o pipefail -c 'source "${PPU_SDK:-/usr/local/PPU_SDK}/envsetup.sh" ppu; \
         MAX_JOBS=8 python3 -m pip install --no-build-isolation \
-            --index-url "$SAIL_PIP_INDEX" --constraint /tmp/sail-runtime-constraints.txt \
+            --index-url "$PPU_PIP_INDEX" --constraint /tmp/ppu-runtime-constraints.txt \
             "deep-gemm==1.1.0+v1.1.0.ppu2.2.1" "pla==1.0.0+v0.1.0.ppu2.2.0" \
             "flash-linear-attention==0.5.2+v0.1.0.ppu2.2.1" "xgrammar==0.2.7"'
 
 # SGLang's quantization registry imports ACExt even for BF16 models.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
     bash -e -o pipefail -c 'source "${PPU_SDK:-/usr/local/PPU_SDK}/envsetup.sh" ppu; \
         MAX_JOBS=8 python3 -m pip install --no-build-isolation \
-            --index-url "$SAIL_PIP_INDEX" --constraint /tmp/sail-runtime-constraints.txt \
+            --index-url "$PPU_PIP_INDEX" --constraint /tmp/ppu-runtime-constraints.txt \
             "acext==1.1.0+v0.2.0.ppu2.2.0"; \
-        pip install tilelang==0.1.12+v0.2.0.ppu2.2.1 -i "$SAIL_PIP_INDEX"; \
-        python3 -m pip install --no-deps --index-url "$SAIL_PIP_INDEX" "tile_kernels==1.0.0"'
+        pip install tilelang==0.1.12+v0.2.0.ppu2.2.1 -i "$PPU_PIP_INDEX"; \
+        python3 -m pip install --no-deps --index-url "$PPU_PIP_INDEX" "tile_kernels==1.0.0"'
 
-# TileLang 0.1.12 supports TVM-FFI 0.1.10–0.1.11. The SAIL FlashInfer JIT
+# TileLang 0.1.12 supports TVM-FFI 0.1.10–0.1.11. The PPU FlashInfer JIT
 # needs make_kwargs_wrapper(map_dataclass_to_tuple=...) from 0.1.11.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
-    pip install --no-deps --index-url "$SAIL_PIP_INDEX" 'apache-tvm-ffi==0.1.11' && \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
+    pip install --no-deps --index-url "$PPU_PIP_INDEX" 'apache-tvm-ffi==0.1.11' && \
     python3 -c 'from inspect import signature; from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper; assert "map_dataclass_to_tuple" in signature(make_kwargs_wrapper).parameters'
 
 # cuda-bindings is installed without dependencies above.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
-    pip install --index-url "$SAIL_PIP_INDEX" "cuda-pathfinder==1.9.1"
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
+    pip install --index-url "$PPU_PIP_INDEX" "cuda-pathfinder==1.9.1"
 
 # ====================================== Install main package ============================================
 
@@ -264,8 +257,8 @@ RUN pip install --no-build-isolation --no-deps -e /root/miles && \
 
 # CI resolver, recipe tokenizer, Tinker gateway client, and the
 # Workplace example's argument parser.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
-    python3 -m pip install --index-url "$SAIL_PIP_INDEX" 'uv==0.13.9' 'deepseek-recipe==0.2.0' 'tinker==0.36.0' 'typed-argument-parser==1.12.0' && \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
+    python3 -m pip install --index-url "$PPU_PIP_INDEX" 'uv==0.13.9' 'deepseek-recipe==0.2.0' 'tinker==0.36.0' 'typed-argument-parser==1.12.0' && \
     uv --version && \
     python3 -c 'from tinker.types.topk_logprobs import MASK_LOGPROB; from tap import Tap'
 
@@ -277,12 +270,12 @@ RUN git init -q /opt/miles-ext-kernels && \
 ENV PYTHONPATH=/opt/miles-ext-kernels:$PYTHONPATH
 RUN python3 -c 'import miles_ext_kernels; assert callable(miles_ext_kernels.add_arguments)'
 
-# ====================================== SAIL platform modifications =====================================
+# ====================================== PPU platform modifications =====================================
 
-# SAIL attention, transfer, and training kernels for the release runtime.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
-    python3 -m pip install --no-build-isolation --index-url "$SAIL_PIP_INDEX" \
-        --constraint /tmp/sail-runtime-constraints.txt \
+# PPU attention, transfer, and training kernels for the release runtime.
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
+    python3 -m pip install --no-build-isolation --index-url "$PPU_PIP_INDEX" \
+        --constraint /tmp/ppu-runtime-constraints.txt \
         'flash-attn==2.8.2+v0.2.0.ppu2.2.1' 'flash-attn-3==3.0.0+v1.0.0.ppu2.2.1' \
         'flash-mla==2.1.0+v1.1.0.ppu2.2.1' 'apex==24.4.1+v0.1.0.ppu2.2.0' \
         'causal-conv1d==1.7.0+v0.1.0.ppu2.2.0' 'mamba-ssm==2.3.1+v0.1.0.ppu2.2.0' \
@@ -290,19 +283,19 @@ RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
 
 # The 2026-11-30 modelopt re-upload ships a ce wheel while its sdist still declares
 # edition oe, so the thin installer's strategy match fails; install the wheel directly.
-RUN --mount=type=cache,id=miles-sail-pip,target=/root/.cache/pip \
+RUN --mount=type=cache,id=miles-ppu-pip,target=/root/.cache/pip \
     set -eu; \
     modelopt_wheel=nvidia_modelopt-0.47.0+cu130torch2.13.0ubuntu2404ce-cp312-cp312-linux_x86_64.whl; \
-    curl -fsSL -o "/tmp/$modelopt_wheel" "${SAIL_PIP_INDEX%/api/pypi/pypi_index/simple}/pypi_generic/nvidia_modelopt/0.47.0%2Bv0.1.0.ppu2.2.1/$modelopt_wheel"; \
+    curl -fsSL -o "/tmp/$modelopt_wheel" "${PPU_PIP_INDEX%/api/pypi/pypi_index/simple}/pypi_generic/nvidia_modelopt/0.47.0%2Bv0.1.0.ppu2.2.1/$modelopt_wheel"; \
     printf '%s  %s\n' 2cf55b0d7223298b3ff8a0803bbf5abe4ffcf19069f75ec8be72cc290f203603 "/tmp/$modelopt_wheel" | sha256sum -c -; \
-    python3 -m pip install --index-url "$SAIL_PIP_INDEX" \
-        --constraint /tmp/sail-runtime-constraints.txt "/tmp/$modelopt_wheel"; \
+    python3 -m pip install --index-url "$PPU_PIP_INDEX" \
+        --constraint /tmp/ppu-runtime-constraints.txt "/tmp/$modelopt_wheel"; \
     python3 -c 'from importlib.metadata import version; assert version("nvidia-modelopt") == "0.47.0+v0.1.0.ppu2.2.1"; import modelopt.torch.quantization'
 
 # The platform sdist emits a wheel named mooncake-transfer-engine in its metadata.
 # Rebuild the index artifact on each uncached layer to avoid pip rejecting its cached wheel.
-RUN python3 -m pip install --no-cache-dir --no-build-isolation --index-url "$SAIL_PIP_INDEX" \
-    --constraint /tmp/sail-runtime-constraints.txt 'mooncake==0.3.12.post1+v0.1.0.ppu2.2.0'
+RUN python3 -m pip install --no-cache-dir --no-build-isolation --index-url "$PPU_PIP_INDEX" \
+    --constraint /tmp/ppu-runtime-constraints.txt 'mooncake==0.3.12.post1+v0.1.0.ppu2.2.0'
 
 # Apply the KDA fix shipped in the source tree.
 RUN fla_dir=$(python3 -c 'import importlib.util; print(importlib.util.find_spec("fla").submodule_search_locations[0])') && \
@@ -319,7 +312,7 @@ RUN bash -e -c 'source "${PPU_SDK:-/usr/local/PPU_SDK}/envsetup.sh" ppu; \
 # segfaults.
 ENV HGGC_DEVICE_GRAPH=2
 
-# The SAIL FlashInfer build carries a platform version string below the upstream
+# The PPU FlashInfer build carries a platform version string below the upstream
 # minimum-version assertion, so use the official version-check skip flag. The
 # build-time guard above only checks the package version and the tvm_ffi API
 # signature, not kernel execution.
@@ -328,7 +321,7 @@ ENV SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 # The verifiers E2E resolves its own requirements in a fresh system-site-packages venv.
 # Keep the optional wheels available there without replacing serving-stack packages.
 RUN python3 -m pip install --dry-run --report /tmp/verifiers-deps.json \
-        --index-url https://pypi.org/simple --constraint /tmp/sail-runtime-constraints.txt \
+        --index-url https://pypi.org/simple --constraint /tmp/ppu-runtime-constraints.txt \
         -r /root/miles/examples/experimental/verifiers/requirements.txt && \
     python3 -c 'import json; print(*(p["download_info"]["url"] for p in json.load(open("/tmp/verifiers-deps.json"))["install"]), sep="\n")' > /tmp/verifiers-wheels.txt && \
     python3 -m pip wheel --no-deps --wheel-dir /opt/miles-verifiers-wheels -r /tmp/verifiers-wheels.txt
@@ -338,6 +331,10 @@ ENV PIP_FIND_LINKS=/opt/miles-verifiers-wheels
 
 COPY docker/install-kube-tools.sh /tmp/install-kube-tools.sh
 RUN bash /tmp/install-kube-tools.sh "${TARGETARCH}" && rm -f /tmp/install-kube-tools.sh
+
+RUN --mount=type=bind,source=docker/install_checkpoint_upload.py,target=/tmp/install_checkpoint_upload.py \
+    --mount=type=bind,source=setup.py,target=/tmp/setup.py \
+    PIP_INDEX_URL=https://pypi.org/simple python3 /tmp/install_checkpoint_upload.py /tmp/setup.py
 
 # ==================== Image smoke check ====================
 # The image must import its OpenTelemetry SDK as built: a mismatched api/sdk

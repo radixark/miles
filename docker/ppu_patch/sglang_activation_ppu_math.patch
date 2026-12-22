@@ -1,5 +1,5 @@
 # Backport the activation guards and JIT flag from sgl-project/sglang#47588
-# (806ce2cfa9df57a47d6ac5f82efcbc449606e7df). SAIL needs the SDK math
+# (806ce2cfa9df57a47d6ac5f82efcbc449606e7df). PPU needs the SDK math
 # functions because its linker cannot resolve NVIDIA libdevice symbols.
 
 --- a/python/sglang/kernels/jit/include/sgl_kernel/activation.cuh

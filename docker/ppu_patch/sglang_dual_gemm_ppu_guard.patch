@@ -1,7 +1,7 @@
 # CuTe DSL dual GEMM targets NVIDIA kernels. The CUDA-only gate does not skip
-# it on SAIL, whose torch build still reports is_cuda() == True, and DualGemm is
+# it on PPU, whose torch build still reports is_cuda() == True, and DualGemm is
 # instantiated unconditionally, so _select_mode() would import an unavailable
-# CuTe DSL kernel module. Keep the normal projection on SAIL via is_sail().
+# CuTe DSL kernel module. Keep the normal projection on PPU via is_sail().
 
 --- a/python/sglang/srt/layers/dual_gemm.py
 +++ b/python/sglang/srt/layers/dual_gemm.py

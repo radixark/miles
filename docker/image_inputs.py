@@ -60,9 +60,9 @@ INPUT_GLOBS_BY_HARDWARE = {
         "docker/Dockerfile.tpu.dockerignore",
         "docker/tpu_patch/*",
     ),
-    "sail": (
-        "docker/Dockerfile.sail",
-        "docker/sail_patch/*",
+    "ppu": (
+        "docker/Dockerfile.ppu",
+        "docker/ppu_patch/*",
         "docker/patch/fla_kda_hoist_next_power_of_2.patch",
         "miles/kernels/quant/int4_fake/*",
         "examples/experimental/verifiers/requirements.txt",
@@ -73,7 +73,7 @@ HARDWARE_BY_VARIANT = {
     **dict.fromkeys(("cu13", "cu13-x86", "cu13-aarch64", "rubin"), "cuda"),
     **dict.fromkeys(("rocm724-mi35x", "rocm10-mi35x", "rocm10-mi30x", "rocm10-mi35x-pr"), "rocm"),
     "tpu": "tpu",
-    "sail": "sail",
+    "ppu": "ppu",
 }
 
 LABEL_KEY = "miles.image-inputs"

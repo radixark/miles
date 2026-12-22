@@ -51,10 +51,10 @@ VARIANTS = {
         "dockerfile": "docker/Dockerfile.tpu",
         "build_args": {},
     },
-    "sail": {
+    "ppu": {
         "platforms": ["linux/amd64"],
-        "tag_postfix": "-sail",
-        "dockerfile": "docker/Dockerfile.sail",
+        "tag_postfix": "-ppu",
+        "dockerfile": "docker/Dockerfile.ppu",
         "build_args": {},
     },
     "rocm724-mi35x": {
@@ -211,7 +211,7 @@ class Variant(str, Enum):
     cu13_aarch64 = "cu13-aarch64"
     rubin = "rubin"
     tpu = "tpu"
-    sail = "sail"
+    ppu = "ppu"
     rocm724_mi35x = "rocm724-mi35x"
     rocm10_mi35x = "rocm10-mi35x"
     rocm10_mi35x_pr = "rocm10-mi35x-pr"
