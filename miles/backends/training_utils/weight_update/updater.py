@@ -7,7 +7,6 @@ LoRA adapter pushes.
 """
 
 import logging
-import random
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -172,12 +171,24 @@ class WeightUpdater:
         return paused
 
     def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
-        if not rollout_engines:
+        if not rollout_engines or (dist.is_initialized() and dist.get_rank() != 0):
             return
-        engine = random.choice(list(rollout_engines))
-        engine_version = async_utils.run(engine.get_weight_version())
-        if str(engine_version) != str(weight_version):
-            raise RuntimeError(f"Weight version mismatch! Engine: {engine_version}, Updater: {weight_version}")
+
+        versions = async_utils.run(
+            async_utils.CancellableTasks().gather(
+                (engine.get_weight_version() for engine in rollout_engines),
+                timeout=self.args.update_weight_engine_request_timeout,
+            )
+        )
+        mismatches = [
+            f"{engine.server_url}={version!r}"
+            for engine, version in zip(rollout_engines, versions, strict=True)
+            if str(version) != str(weight_version)
+        ]
+        if mismatches:
+            raise RuntimeError(
+                f"Weight version mismatch! Updater: {weight_version}, mismatched engines: {', '.join(mismatches)}"
+            )
 
     def pop_metrics(self) -> dict[str, float]:
         """Return and clear the protocol's metrics; the actor drains them onto the step log."""

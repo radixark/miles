@@ -1,3 +1,4 @@
+import asyncio
 from argparse import Namespace
 from typing import Any
 
@@ -141,3 +142,146 @@ class TestGatherLoraChecksums:
     def test_other_ranks_get_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Only rank 0 passes the manifest to the engines."""
         assert self._gather(monkeypatch, rank=1, manifests=[{"lora": {}}, {"lora": {"x": "h"}}]) is None
+
+
+class TestVerifyEngineVersion:
+    class _FakeEngine:
+        def __init__(self, server_url: str, version: str) -> None:
+            self.server_url = server_url
+            self._version = version
+            self.calls = 0
+
+        async def get_weight_version(self) -> str:
+            self.calls += 1
+            return self._version
+
+    def _make_updater(self, *, timeout: float = 10.0) -> updater_module.WeightUpdater:
+        updater = object.__new__(updater_module.WeightUpdater)
+        updater.args = Namespace(update_weight_engine_request_timeout=timeout)
+        return updater
+
+    def test_verifies_every_engine_when_all_match(self) -> None:
+        engines = [
+            self._FakeEngine("http://prefill-0:20000", "3"),
+            self._FakeEngine("http://decode-0:20001", "3"),
+            self._FakeEngine("http://decode-1:20002", "3"),
+        ]
+
+        self._make_updater().verify_engine_version(engines, weight_version=3)
+
+        assert [engine.calls for engine in engines] == [1, 1, 1]
+
+    def test_reports_every_stale_engine_among_prefill_and_decode_pools(self) -> None:
+        engines = [
+            self._FakeEngine("http://prefill-0:20000", "2"),
+            self._FakeEngine("http://decode-0:20001", "3"),
+            self._FakeEngine("http://decode-1:20002", "4"),
+        ]
+
+        with pytest.raises(RuntimeError) as exc_info:
+            self._make_updater().verify_engine_version(engines, weight_version=4)
+
+        message = str(exc_info.value)
+        assert "http://prefill-0:20000='2'" in message
+        assert "http://decode-0:20001='3'" in message
+        assert "http://decode-1:20002" not in message
+        assert [engine.calls for engine in engines] == [1, 1, 1]
+
+    def test_non_zero_rank_skips_redundant_version_queries(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        engines = [
+            self._FakeEngine("http://prefill-0:20000", "1"),
+            self._FakeEngine("http://decode-0:20001", "1"),
+        ]
+        monkeypatch.setattr(updater_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(updater_module.dist, "get_rank", lambda: 1)
+
+        self._make_updater().verify_engine_version(engines, weight_version=4)
+
+        assert [engine.calls for engine in engines] == [0, 0]
+
+    def test_empty_engine_list_is_a_noop(self) -> None:
+        self._make_updater().verify_engine_version([], weight_version=0)
+
+    def test_verify_engine_version_times_out_on_hanging_engine(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class _SlowEngine:
+            server_url = "http://prefill-0:20000"
+
+            async def get_weight_version(self) -> str:
+                await asyncio.sleep(0.5)
+                return "1"
+
+        monkeypatch.setattr(updater_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(updater_module.dist, "get_rank", lambda: 0)
+        updater = self._make_updater(timeout=0.05)
+
+        with pytest.raises(TimeoutError):
+            updater.verify_engine_version([_SlowEngine()], weight_version=1)
+
+    def test_verify_engine_version_cancels_hanging_peer_when_another_engine_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cancelled = False
+
+        class _FailingEngine:
+            server_url = "http://prefill-0:20000"
+
+            async def get_weight_version(self) -> str:
+                raise ConnectionError("prefill down")
+
+        class _HangingEngine:
+            server_url = "http://decode-0:20001"
+
+            async def get_weight_version(self) -> str:
+                nonlocal cancelled
+                try:
+                    await asyncio.sleep(5.0)
+                    return "1"
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+        monkeypatch.setattr(updater_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(updater_module.dist, "get_rank", lambda: 0)
+        updater = self._make_updater(timeout=5.0)
+
+        with pytest.raises(ConnectionError, match="prefill down"):
+            updater.verify_engine_version([_FailingEngine(), _HangingEngine()], weight_version=1)
+        assert cancelled is True
+
+    def test_verify_engine_version_timeout_lets_slow_peer_finish_async_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cleanup_done = False
+        double_cancelled = False
+
+        class _FastCancelEngine:
+            server_url = "http://prefill-0:20000"
+
+            async def get_weight_version(self) -> str:
+                await asyncio.sleep(5.0)
+                return "1"
+
+        class _SlowCleanupEngine:
+            server_url = "http://decode-0:20001"
+
+            async def get_weight_version(self) -> str:
+                nonlocal cleanup_done, double_cancelled
+                try:
+                    await asyncio.sleep(5.0)
+                    return "1"
+                finally:
+                    try:
+                        await asyncio.sleep(0.05)
+                        cleanup_done = True
+                    except asyncio.CancelledError:
+                        double_cancelled = True
+                        raise
+
+        monkeypatch.setattr(updater_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(updater_module.dist, "get_rank", lambda: 0)
+        updater = self._make_updater(timeout=0.02)
+
+        with pytest.raises(TimeoutError):
+            updater.verify_engine_version([_FastCancelEngine(), _SlowCleanupEngine()], weight_version=1)
+        assert cleanup_done is True
+        assert double_cancelled is False
