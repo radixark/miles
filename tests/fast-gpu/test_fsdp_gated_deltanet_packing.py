@@ -122,6 +122,7 @@ def _packed_batch(docs, padded_length):
 
 def _actor_for(model):
     actor = object.__new__(FSDPTrainRayActor)
+    actor.args = SimpleNamespace(trie_packing=False)
     actor.arch_adapter = resolve_arch_adapter(model.config)
     return actor
 
@@ -282,6 +283,7 @@ def test_packed_image_document_matches_the_image_document_run_alone(linear_head_
 def test_building_packing_kwargs_never_syncs_the_device():
     """A host-device sync on every micro-batch from sizing `seq_idx` with a device-side length."""
     actor = object.__new__(FSDPTrainRayActor)
+    actor.args = SimpleNamespace(trie_packing=False)
     actor.arch_adapter = resolve_arch_adapter(SimpleNamespace(model_type="qwen3_5"))
     docs = [_random_tokens(length, seed) for seed, length in enumerate((37, 64, 129))]
     batch = _packed_batch(docs, padded_length=256)
@@ -301,6 +303,7 @@ def test_building_packing_kwargs_never_syncs_the_device():
 def test_building_attention_boundaries_never_syncs_the_device():
     """Stock HF attention gets the pad tail as 1-token segments, built on the device from host lengths."""
     actor = object.__new__(FSDPTrainRayActor)
+    actor.args = SimpleNamespace(trie_packing=False)
     actor.arch_adapter = resolve_arch_adapter(SimpleNamespace(model_type="qwen3"))
     docs = [_random_tokens(length, seed) for seed, length in enumerate((37, 64, 129))]
     batch = _packed_batch(docs, padded_length=256)
