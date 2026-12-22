@@ -28,7 +28,9 @@ from miles.rollout.base_types import (
 from miles.rollout.data_source import RolloutDataSource
 from miles.rollout.inference_rollout import inference_rollout_common
 from miles.rollout.inference_rollout.inference_rollout_common import GenerateState
+from miles.utils import http_utils
 from miles.utils.args.component_rollout import InferenceRuntimeImmutState, InferenceRuntimeMutState
+from miles.utils.async_utils import AsyncLoopThread
 from miles.utils.audit_utils.event_analyzer.rules.sample_ownership.models import SampleOwnershipViolation
 from miles.utils.audit_utils.event_logger.logger import EventLogger, read_events, set_event_logger
 from miles.utils.audit_utils.event_logger.models import (
@@ -213,6 +215,58 @@ class TestDispose:
         await executor.dispose()
 
         assert disposed == ["train", "eval", "sweep"]
+
+    async def test_dispose_closes_rollout_http_clients_on_their_owning_loops(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Rollout clients live on both the actor loop and AsyncLoopThread; dispose closes all of them before exit."""
+        monkeypatch.setattr(http_utils, "_http_clients", {})
+        monkeypatch.setattr(http_utils, "_client_concurrency", 4)
+
+        local_client = http_utils._rollout_client()
+        local_client._ensure_session()
+
+        bg = AsyncLoopThread()
+
+        async def _open_on_bg() -> http_utils._AiohttpRolloutClient:
+            client = http_utils._rollout_client()
+            client._ensure_session()
+            return client
+
+        disposed: list[str] = []
+        executor = _inited_executor()
+        executor._disposed = False
+        executor.use_legacy_rollout_v1 = False
+        executor.generate_rollout = _SynchronousDisposable(disposed, "train")
+        executor.eval_generate_rollout = _SynchronousDisposable(disposed, "eval")
+        executor.data_source = object()
+        executor.args = make_args(ci_test=False, fully_async=False, partial_rollout=False)
+        executor._metric_checker = None
+        executor._delete_store_refs = lambda refs: None
+        executor._unreleased_store_refs = {}
+        monkeypatch.setattr(rollout_executor_module, "CheckpointEvalFn", _SynchronousDisposable)
+        monkeypatch.setattr(rollout_executor_module.event_analyzer, "run_analysis_from_args", lambda _args: None)
+        monkeypatch.setattr(
+            rollout_executor_module.event_analyzer, "run_sample_ownership_analysis", lambda *, args: None
+        )
+
+        def _check_closed_before_sweep(_args) -> int:
+            assert http_utils._http_clients == {}
+            assert local_client.is_closed
+            assert bg_client.is_closed
+            disposed.append("sweep")
+            return 0
+
+        monkeypatch.setattr(rollout_executor_module, "sweep_output_store", _check_closed_before_sweep)
+
+        try:
+            bg_client = await asyncio.wrap_future(bg.submit(_open_on_bg()))
+            await executor.dispose()
+            assert disposed == ["train", "eval", "sweep"]
+        finally:
+            bg.loop.call_soon_threadsafe(bg.loop.stop)
+            bg._thread.join(timeout=5.0)
+            bg.loop.close()
 
     async def test_the_final_ownership_check_runs_before_the_run_ends(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Violations that only mature after the last get would otherwise never be checked."""

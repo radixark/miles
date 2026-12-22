@@ -23,7 +23,9 @@ This lets us simulate 20 seconds of polling in <1ms of real time.
 
 import asyncio
 import inspect
+import json
 import multiprocessing
+import pickle
 import socket
 import subprocess
 import sys
@@ -37,6 +39,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 import ray
+from aiohttp import web
 from tests.fast.import_isolation_utils import run_with_blocked_imports
 from tests.fast.utils.fake_ray_ids import fake_ray_node_id
 
@@ -924,7 +927,7 @@ class TestInitHttpClientConcurrency:
         monkeypatch.setattr(http_utils, "_client_concurrency", 0)
         http_utils.init_http_client(args)
 
-        async def _create_client() -> httpx.AsyncClient | None:
+        async def _create_client() -> http_utils._AiohttpRolloutClient | None:
             if http_utils._client_concurrency == 0:
                 return None
             client = http_utils._rollout_client()
@@ -964,3 +967,472 @@ assert wrap_ipv6("::1") == "[::1]"
 assert wrap_ipv6("127.0.0.1") == "127.0.0.1"
 """,
     )
+
+
+class TestAiohttpRolloutClient:
+    """Tests for _AiohttpRolloutClient preserving Miles's httpx error, streaming, and concurrency contracts."""
+
+    @staticmethod
+    async def _start_server(app: web.Application) -> tuple[web.AppRunner, str]:
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0, backlog=512)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        return runner, f"http://127.0.0.1:{port}"
+
+    def test_rejects_non_positive_max_connections(self) -> None:
+        with pytest.raises(ValueError, match="max_connections"):
+            http_utils._AiohttpRolloutClient(max_connections=0)
+        with pytest.raises(ValueError, match="max_connections"):
+            http_utils._AiohttpRolloutClient(max_connections=-4)
+
+    async def test_closed_client_rejects_requests_and_aclose_is_idempotent(self) -> None:
+        client = http_utils._AiohttpRolloutClient(max_connections=4)
+        assert not client.is_closed
+        await client.aclose()
+        assert client.is_closed
+        await client.aclose()
+        with pytest.raises(RuntimeError, match="closed"):
+            await client.post("http://127.0.0.1:1/generate", json={})
+
+    async def test_post_get_delete_json_and_text_fallback(self) -> None:
+        seen_headers: list[str | None] = []
+
+        async def handle_json(request: web.Request) -> web.Response:
+            seen_headers.append(request.headers.get("X-Test"))
+            data = await request.json()
+            return web.json_response({"echo": data})
+
+        async def handle_text(_request: web.Request) -> web.Response:
+            return web.Response(text="plain ok")
+
+        async def handle_workers(_request: web.Request) -> web.Response:
+            return web.json_response({"workers": ["http://w0:30000"]})
+
+        async def handle_delete(_request: web.Request) -> web.Response:
+            return web.json_response({"deleted": True})
+
+        app = web.Application()
+        app.router.add_post("/generate", handle_json)
+        app.router.add_post("/text", handle_text)
+        app.router.add_get("/workers", handle_workers)
+        app.router.add_delete("/sessions/1", handle_delete)
+        runner, base_url = await self._start_server(app)
+        try:
+            async with http_utils._AiohttpRolloutClient(max_connections=8) as client:
+                assert await http_utils._post(
+                    client, f"{base_url}/generate", {"prompt": "hi"}, headers={"X-Test": "abc"}
+                ) == {"echo": {"prompt": "hi"}}
+                assert seen_headers == ["abc"]
+                assert await http_utils._post(client, f"{base_url}/text", {}) == "plain ok"
+                assert await http_utils._post(client, f"{base_url}/sessions/1", {}, action="delete") == {
+                    "deleted": True
+                }
+                resp = await client.get(f"{base_url}/workers")
+                resp.raise_for_status()
+                assert resp.json() == {"workers": ["http://w0:30000"]}
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("status", [400, 422])
+    async def test_permanent_4xx_and_no_retry_header_raise_picklable_httpx_status_error(
+        self, status: int, streaming: bool
+    ) -> None:
+        calls = 0
+
+        async def handle_err(_request: web.Request) -> web.Response:
+            nonlocal calls
+            calls += 1
+            return web.Response(status=status, text="bad payload")
+
+        async def handle_no_retry(_request: web.Request) -> web.Response:
+            nonlocal calls
+            calls += 1
+            return web.Response(status=502, headers={NO_RETRY_HEADER: "false"}, text="backend lost")
+
+        app = web.Application()
+        app.router.add_post("/err", handle_err)
+        app.router.add_post("/noretry", handle_no_retry)
+        runner, base_url = await self._start_server(app)
+        try:
+            async with http_utils._AiohttpRolloutClient(max_connections=4) as client:
+                with pytest.raises(httpx.HTTPStatusError, match=rf"{status}.*bad payload") as exc_info:
+                    await http_utils._post(
+                        client, f"{base_url}/err", {}, response_decoder=_decode_json if streaming else None
+                    )
+                assert calls == 1
+                roundtripped = pickle.loads(pickle.dumps(exc_info.value))
+                assert roundtripped.response.status_code == status
+                assert roundtripped.response.text == "bad payload"
+
+                calls = 0
+                with pytest.raises(httpx.HTTPStatusError, match=r"502.*backend lost") as exc_info2:
+                    await http_utils._post(
+                        client, f"{base_url}/noretry", {}, response_decoder=_decode_json if streaming else None
+                    )
+                assert calls == 1
+                assert exc_info2.value.response.headers.get(NO_RETRY_HEADER) == "false"
+        finally:
+            await runner.cleanup()
+
+    async def test_transient_503_retries_and_streaming_aiter_bytes_decodes(self, monkeypatch) -> None:
+        attempts = 0
+
+        async def handle_flaky(_request: web.Request) -> web.StreamResponse:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return web.Response(status=503, text="busy")
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(_request)
+            await resp.write(b'{"chunk": 1}\n')
+            await resp.write(b'{"chunk": 2}\n')
+            await resp.write_eof()
+            return resp
+
+        async def decode_lines(response) -> list[dict[str, int]]:
+            buf = b""
+            async for chunk in response.aiter_bytes():
+                buf += chunk
+            return [json.loads(line) for line in buf.splitlines() if line]
+
+        async def no_wait(_: float) -> None:
+            pass
+
+        monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+        app = web.Application()
+        app.router.add_post("/stream", handle_flaky)
+        runner, base_url = await self._start_server(app)
+        try:
+            async with http_utils._AiohttpRolloutClient(max_connections=4) as client:
+                out = await http_utils._post(client, f"{base_url}/stream", {}, response_decoder=decode_lines)
+                assert out == [{"chunk": 1}, {"chunk": 2}]
+                assert attempts == 2
+        finally:
+            await runner.cleanup()
+
+    async def test_transport_errors_map_to_httpx_transport_error(self) -> None:
+        closed_port = _find_free_port()
+        async with http_utils._AiohttpRolloutClient(max_connections=2) as client:
+            with pytest.raises(httpx.ConnectError):
+                await http_utils._post(client, f"http://127.0.0.1:{closed_port}/generate", {}, max_retries=1)
+
+    async def test_single_host_concurrency_honors_max_connections_without_per_host_cap(self) -> None:
+        """All rollout requests target one router host; limit_per_host must not throttle below max_connections."""
+        num_requests = 160
+        arrived = 0
+        all_arrived = asyncio.Event()
+
+        async def handle_barrier(_request: web.Request) -> web.Response:
+            nonlocal arrived
+            arrived += 1
+            if arrived == num_requests:
+                all_arrived.set()
+            await asyncio.wait_for(all_arrived.wait(), timeout=15)
+            return web.json_response({"ok": True})
+
+        app = web.Application()
+        app.router.add_post("/generate", handle_barrier)
+        runner, base_url = await self._start_server(app)
+        try:
+            async with http_utils._AiohttpRolloutClient(max_connections=num_requests) as client:
+                results = await asyncio.gather(
+                    *[http_utils._post(client, f"{base_url}/generate", {"i": i}) for i in range(num_requests)]
+                )
+            assert len(results) == num_requests
+            assert all(r == {"ok": True} for r in results)
+        finally:
+            await runner.cleanup()
+
+    async def test_json_serialization_matches_httpx_compact_utf8_and_rejects_nan(self) -> None:
+        """Matches httpx's compact non-ASCII JSON encoding and allow_nan=False contract."""
+        received_bodies: list[bytes] = []
+
+        async def handle_echo(request: web.Request) -> web.Response:
+            received_bodies.append(await request.read())
+            return web.json_response({"ok": True})
+
+        app = web.Application()
+        app.router.add_post("/echo", handle_echo)
+        runner, base_url = await self._start_server(app)
+        try:
+            async with http_utils._AiohttpRolloutClient(max_connections=8) as client:
+                payload = {"tokens": [1, 2, 3], "text": "你好"}
+                resp = await client.post(f"{base_url}/echo", json=payload)
+                assert resp.is_success
+                assert received_bodies == [b'{"tokens":[1,2,3],"text":"\xe4\xbd\xa0\xe5\xa5\xbd"}']
+                with pytest.raises(ValueError):
+                    await client.post(f"{base_url}/echo", json={"bad": float("nan")})
+        finally:
+            await runner.cleanup()
+
+    @staticmethod
+    async def _start_raw_tcp_server(response_bytes: bytes):
+        calls = 0
+        received_headers: list[bytes] = []
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal calls
+            calls += 1
+            header_block = await reader.readuntil(b"\r\n\r\n")
+            received_headers.append(header_block)
+            content_length = 0
+            for line in header_block.split(b"\r\n")[1:]:
+                if line.lower().startswith(b"content-length:"):
+                    content_length = int(line.split(b":", 1)[1].strip())
+            if content_length:
+                await reader.readexactly(content_length)
+            writer.write(response_bytes)
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        return server, port, lambda: calls, received_headers
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("header_encoding", ["utf-8", "latin-1"])
+    async def test_non_ascii_response_header_preserves_no_retry_and_pickle_roundtrip(
+        self, streaming: bool, header_encoding: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Non-ASCII response headers must not trigger UnicodeEncodeError before x-should-retry or during pickle."""
+
+        async def no_wait(_: float) -> None:
+            pass
+
+        monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+        raw_label = "café".encode(header_encoding)
+        raw_resp = (
+            b"HTTP/1.1 502 Bad Gateway\r\n"
+            b"x-should-retry: false\r\n" + b"X-Label: " + raw_label + b"\r\n"
+            b"Content-Length: 12\r\n"
+            b"Connection: close\r\n\r\n"
+            b"backend lost"
+        )
+        server, port, get_calls, _ = await self._start_raw_tcp_server(raw_resp)
+        try:
+            async with http_utils._AiohttpRolloutClient(max_connections=4) as client:
+                with pytest.raises(httpx.HTTPStatusError, match=r"502.*backend lost") as exc_info:
+                    await http_utils._post(
+                        client,
+                        f"http://127.0.0.1:{port}/generate",
+                        {},
+                        max_retries=2,
+                        response_decoder=_decode_json if streaming else None,
+                    )
+            assert get_calls() == 1
+            assert exc_info.value.response.headers.get(NO_RETRY_HEADER) == "false"
+            assert (b"X-Label", raw_label) in exc_info.value.response.headers.raw
+
+            roundtripped = pickle.loads(pickle.dumps(exc_info.value))
+            assert roundtripped.response.status_code == 502
+            assert roundtripped.response.headers.get(NO_RETRY_HEADER) == "false"
+            assert (b"X-Label", raw_label) in roundtripped.response.headers.raw
+            assert roundtripped.response.text == "backend lost"
+
+            task_error = ray.exceptions.RayTaskError("do_post", str(exc_info.value), exc_info.value)
+            ray_roundtripped = ray.exceptions.RayTaskError.from_bytes(task_error.to_bytes()).as_instanceof_cause()
+            assert isinstance(ray_roundtripped, httpx.HTTPStatusError)
+            assert ray_roundtripped.response.status_code == 502
+            assert ray_roundtripped.response.headers.get(NO_RETRY_HEADER) == "false"
+            assert (b"X-Label", raw_label) in ray_roundtripped.response.headers.raw
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_env_proxy_routing_with_empty_no_proxy_and_bypass_with_no_proxy(
+        self, streaming: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Honors HTTP_PROXY (with empty NO_PROXY and Basic auth) and NO_PROXY bypass for regular and streaming POSTs."""
+        proxy_body = b'{"via":"proxy"}'
+        proxy_resp = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(proxy_body)}\r\n".encode()
+            + b"Connection: close\r\n\r\n"
+            + proxy_body
+        )
+        proxy_srv, proxy_port, get_proxy_calls, proxy_reqs = await self._start_raw_tcp_server(proxy_resp)
+
+        direct_calls = 0
+
+        async def handle_direct(_request: web.Request) -> web.Response:
+            nonlocal direct_calls
+            direct_calls += 1
+            return web.json_response({"via": "direct"})
+
+        app = web.Application()
+        app.router.add_post("/generate", handle_direct)
+        runner, direct_base_url = await self._start_server(app)
+
+        try:
+            # Case 1: HTTP_PROXY set, NO_PROXY empty -> even a loopback/unresolvable URL routes through the proxy.
+            for key in ("http_proxy", "HTTP_PROXY"):
+                monkeypatch.setenv(key, f"http://alice:secret@127.0.0.1:{proxy_port}")
+            for key in ("no_proxy", "NO_PROXY"):
+                monkeypatch.setenv(key, "")
+
+            async with http_utils._AiohttpRolloutClient(max_connections=4) as client:
+                proxied = await http_utils._post(
+                    client,
+                    "http://unreachable-backend.invalid:9999/generate",
+                    {"prompt": "hi"},
+                    max_retries=1,
+                    response_decoder=_decode_json if streaming else None,
+                )
+                assert proxied == {"via": "proxy"}
+                assert get_proxy_calls() == 1
+                assert b"Proxy-Authorization: Basic " in proxy_reqs[0]
+
+                proxied_loopback = await http_utils._post(
+                    client,
+                    f"{direct_base_url}/generate",
+                    {"prompt": "hi"},
+                    max_retries=1,
+                    response_decoder=_decode_json if streaming else None,
+                )
+                assert proxied_loopback == {"via": "proxy"}
+                assert get_proxy_calls() == 2
+                assert direct_calls == 0
+
+            # Case 2: NO_PROXY="127.0.0.1" -> loopback bypasses a dead proxy while other hosts still use HTTP_PROXY.
+            for key in ("http_proxy", "HTTP_PROXY"):
+                monkeypatch.setenv(key, f"http://127.0.0.1:{proxy_port}")
+            for key in ("no_proxy", "NO_PROXY"):
+                monkeypatch.setenv(key, "127.0.0.1")
+
+            async with http_utils._AiohttpRolloutClient(max_connections=4) as client:
+                direct = await http_utils._post(
+                    client,
+                    f"{direct_base_url}/generate",
+                    {"prompt": "hi"},
+                    max_retries=1,
+                    response_decoder=_decode_json if streaming else None,
+                )
+                assert direct == {"via": "direct"}
+                assert direct_calls == 1
+                assert get_proxy_calls() == 2
+
+                proxied_other = await http_utils._post(
+                    client,
+                    "http://unreachable-backend.invalid:9999/generate",
+                    {"prompt": "hi"},
+                    max_retries=1,
+                    response_decoder=_decode_json if streaming else None,
+                )
+                assert proxied_other == {"via": "proxy"}
+                assert get_proxy_calls() == 3
+        finally:
+            await runner.cleanup()
+            proxy_srv.close()
+            await proxy_srv.wait_closed()
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("header_len", [8200, 65536])
+    async def test_large_response_header_above_8kb_preserves_no_retry(
+        self, streaming: bool, header_len: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Responses with >8,190-byte headers (100 KiB per-line/field cap, no stricter than httpx) preserve x-should-retry."""
+
+        async def no_wait(_: float) -> None:
+            pass
+
+        monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+        raw_resp = (
+            b"HTTP/1.1 502 Bad Gateway\r\n"
+            b"x-should-retry: false\r\n" + b"X-Large: " + (b"x" * header_len) + b"\r\n"
+            b"Content-Length: 12\r\n"
+            b"Connection: close\r\n\r\n"
+            b"backend lost"
+        )
+        server, port, get_calls, _ = await self._start_raw_tcp_server(raw_resp)
+        try:
+            async with http_utils._AiohttpRolloutClient(max_connections=4) as client:
+                with pytest.raises(httpx.HTTPStatusError, match=r"502.*backend lost") as exc_info:
+                    await http_utils._post(
+                        client,
+                        f"http://127.0.0.1:{port}/generate",
+                        {},
+                        max_retries=2,
+                        response_decoder=_decode_json if streaming else None,
+                    )
+            assert get_calls() == 1
+            assert exc_info.value.response.headers.get(NO_RETRY_HEADER) == "false"
+            assert len(exc_info.value.response.headers["X-Large"]) == header_len
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    async def test_premature_server_disconnect_maps_to_remote_protocol_error(self) -> None:
+        async def handle_eof(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(handle_eof, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            async with http_utils._AiohttpRolloutClient(max_connections=2) as client:
+                with pytest.raises(httpx.RemoteProtocolError):
+                    await http_utils._post(client, f"http://127.0.0.1:{port}/generate", {}, max_retries=1)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    async def test_close_rollout_clients_closes_each_client_on_its_owning_loop_and_clears_cache(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Same-loop clients await directly, foreign running loops close via run_coroutine_threadsafe, closed loops drop."""
+        from miles.utils.async_utils import AsyncLoopThread
+
+        monkeypatch.setattr(http_utils, "_http_clients", {})
+        monkeypatch.setattr(http_utils, "_client_concurrency", 4)
+
+        current_loop = asyncio.get_running_loop()
+        local_client = http_utils._rollout_client()
+        local_client._ensure_session()
+
+        bg = AsyncLoopThread()
+        closed_on_loops: list[asyncio.AbstractEventLoop] = []
+
+        async def _create_bg_client() -> http_utils._AiohttpRolloutClient:
+            client = http_utils._rollout_client()
+            client._ensure_session()
+            orig_aclose = client.aclose
+
+            async def _tracked_aclose() -> None:
+                closed_on_loops.append(asyncio.get_running_loop())
+                await orig_aclose()
+
+            client.aclose = _tracked_aclose  # type: ignore[method-assign]
+            return client
+
+        closed_loop = asyncio.new_event_loop()
+        closed_loop.close()
+        closed_loop_aclose_called = False
+
+        class _ClosedLoopClient:
+            async def aclose(self) -> None:
+                nonlocal closed_loop_aclose_called
+                closed_loop_aclose_called = True
+
+        try:
+            bg_client = await asyncio.wrap_future(bg.submit(_create_bg_client()))
+            http_utils._http_clients[closed_loop] = _ClosedLoopClient()  # type: ignore[assignment]
+            assert set(http_utils._http_clients) == {current_loop, bg.loop, closed_loop}
+
+            await http_utils.close_rollout_clients()
+
+            assert http_utils._http_clients == {}
+            assert local_client.is_closed
+            assert bg_client.is_closed
+            assert closed_on_loops == [bg.loop]
+            assert not closed_loop_aclose_called
+        finally:
+            bg.loop.call_soon_threadsafe(bg.loop.stop)
+            bg._thread.join(timeout=5.0)
+            bg.loop.close()
