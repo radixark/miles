@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
+import threading
 from argparse import Namespace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -59,6 +60,22 @@ class _FakeControllerServer:
         return 51234
 
 
+class _FakeD2hFuture:
+    def __init__(self, *, ok: bool = True, error_message: str = "") -> None:
+        self._ok = ok
+        self._error_message = error_message
+        self.waited = False
+
+    def wait(self) -> None:
+        self.waited = True
+
+    def ok(self) -> bool:
+        return self._ok
+
+    def error_message(self) -> str:
+        return self._error_message
+
+
 class _FakeSynchronizer:
     def __init__(self, tensors, *, parallelism: int, bind_ip: str) -> None:
         self.bound = tensors
@@ -67,6 +84,7 @@ class _FakeSynchronizer:
         self.local_port = 41000
         self.listener_port = 42000
         self.events: list[str] = []
+        self.d2h_future_factory = lambda: _FakeD2hFuture()
 
     def get_local_endpoints(self):
         return [{"endpoint": f"{self.bind_ip}:{self.local_port}"}]
@@ -79,14 +97,46 @@ class _FakeSynchronizer:
         self.bound = None
         self.events.append("unbind")
 
+    def d2h(self):
+        self.events.append("d2h")
+        return self.d2h_future_factory()
+
 
 class _FakeEngine:
     def __init__(self, controller: _FakeController) -> None:
         self.calls: list[tuple[str, dict]] = []
+        self.session_events: list[str] = []
         self._controller = controller
+        self.weight_version: str | None = None
+
+    async def pause_generation(self, mode: str = "abort") -> dict:
+        self.session_events.append(f"pause:{mode}")
+        return {"success": True}
+
+    async def flush_cache(self) -> dict:
+        self.session_events.append("flush_cache")
+        return {"success": True}
+
+    async def begin_weight_update(self, selector: str = "all", sync_base: bool = True) -> dict:
+        self.session_events.append(f"begin:{selector}:{sync_base}")
+        return {"success": True}
+
+    async def end_weight_update(self, expected_lora_checksums=None) -> dict:
+        self.session_events.append("end")
+        return {"success": True}
+
+    async def update_weight_version(self, weight_version: str) -> dict:
+        self.weight_version = weight_version
+        self.session_events.append(f"set_version:{weight_version}")
+        return {"success": True}
+
+    async def continue_generation(self) -> dict:
+        self.session_events.append("resume")
+        return {"success": True}
 
     async def plugin_weight_update(self, handler: str, payload: dict, flush_cache: bool = False) -> dict:
         self.calls.append((handler, payload))
+        self.session_events.append(handler)
         if handler == "tpu_sync.init_receiver":
             job = payload["job_name"]
             for rank in range(4):
@@ -99,12 +149,15 @@ def _tpu_sync_args(**overrides) -> Namespace:
         update_weight_transfer_mode="tpu-sync",
         custom_weight_transfer_protocol_path=None,
         colocate=False,
+        fully_async=False,
+        pause_generation_mode="abort",
         update_weight_engine_request_timeout=30.0,
         ft_components=(),
         tpu_sync_parallelism=8,
         tpu_sync_group_size=16,
         tpu_sync_registration_timeout=120.0,
         tpu_sync_release_staging_hbm=True,
+        tpu_sync_return_after_d2h=False,
     )
     defaults.update(overrides)
     return Namespace(**defaults)
@@ -647,3 +700,513 @@ def test_bind_registration_failure_unbinds_and_does_not_cache_signature() -> Non
     assert created_ws[0].events == ["unbind"]
     assert protocol._signature is None
     assert protocol._collected_weights == []
+
+
+def test_return_after_d2h_owns_session_and_overlaps_sync2() -> None:
+    """Sync #1 runs synchronously; Sync #2 unbinds right after d2h() and streams skip_d2h=True in the background."""
+    transfer_started = threading.Event()
+    release_transfer = threading.Event()
+    events: list[str] = []
+
+    class _GatedTransfer:
+        def __init__(self, *, skip_d2h: bool) -> None:
+            self._skip_d2h = skip_d2h
+
+        async def wait(self) -> None:
+            events.append(f"xfer_start:skip_d2h={self._skip_d2h}")
+            if self._skip_d2h:
+                transfer_started.set()
+                await asyncio.to_thread(release_transfer.wait, 5.0)
+            events.append(f"xfer_done:skip_d2h={self._skip_d2h}")
+
+    class _GatedController(_FakeController):
+        def start_transfer(self, **kwargs):
+            self.transfers.append(kwargs)
+            return _GatedTransfer(skip_d2h=bool(kwargs.get("skip_d2h", False)))
+
+    ctrl = _GatedController()
+    eng = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(
+        _tpu_sync_args(fully_async=True, tpu_sync_return_after_d2h=True, tpu_sync_release_staging_hbm=True)
+    )
+    assert protocol.use_weight_update_session is False
+    protocol.connect(
+        rollout_engines=[eng],
+        engine_gpu_counts=[4],
+        engine_gpu_offsets=[0],
+        engine_cell_ids=["cell-0"],
+        parallel_state=None,
+        placement=protocol.required_placement,
+        selector="all",
+    )
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+
+        # Sync #1: must block, no d2h(), no skip_d2h, full session completes inline.
+        _run_sync(protocol, buckets, version=1)
+        assert protocol.has_pending_sync is False
+        assert created_ws[0].events == ["unbind"]
+        assert "skip_d2h" not in ctrl.transfers[0]
+        assert eng.weight_version == "1"
+        assert eng.session_events == [
+            "pause:abort",
+            "flush_cache",
+            "begin:all:True",
+            "tpu_sync.init_receiver",
+            "tpu_sync.install",
+            "end",
+            "set_version:1",
+            "resume",
+        ]
+
+        sync1_metrics = protocol.pop_metrics()
+        assert "tpu_sync/total_transfer_s" in sync1_metrics
+        assert "tpu_sync/d2h_net_s" in sync1_metrics
+        assert "tpu_sync/engine_install_s" in sync1_metrics
+
+        eng.session_events.clear()
+        # Sync #2: returns right after d2h() + unbind while background transfer is still blocked.
+        _run_sync(protocol, buckets, version=2)
+        assert protocol.has_pending_sync is True
+        assert created_ws[0].events == ["unbind", "bind", "d2h", "unbind"]
+        assert transfer_started.wait(timeout=5.0), "background transfer did not start"
+        assert eng.weight_version == "1"  # background install has not finished yet
+
+        # Starting Sync #3 must join Sync #2 before calling bind_weights().
+        join_release = threading.Timer(0.05, release_transfer.set)
+        join_release.start()
+        try:
+            protocol.wait_pending_sync()
+        finally:
+            join_release.cancel()
+        assert protocol.has_pending_sync is False
+        assert ctrl.transfers[1]["skip_d2h"] is True
+        assert eng.weight_version == "2"
+        assert eng.session_events == [
+            "pause:abort",
+            "flush_cache",
+            "begin:all:True",
+            "tpu_sync.prepare_receive",
+            "tpu_sync.install",
+            "end",
+            "set_version:2",
+            "resume",
+        ]
+        metrics = protocol.pop_metrics()
+        assert "tpu_sync/exposed_s" in metrics
+        assert "tpu_sync/d2h_s" in metrics
+        assert "tpu_sync/wait_prev_s" in metrics
+        assert "tpu_sync/bg_pause_s" in metrics
+        assert "tpu_sync/bg_prepare_receive_s" in metrics
+        assert "tpu_sync/bg_xfer_s" in metrics
+        assert "tpu_sync/bg_install_s" in metrics
+        assert "tpu_sync/bg_finalize_s" in metrics
+        assert "tpu_sync/bg_total_s" in metrics
+        # Async metrics must not collide with synchronous blocking keys.
+        assert "tpu_sync/total_transfer_s" not in metrics
+        assert "tpu_sync/d2h_net_s" not in metrics
+        assert "tpu_sync/engine_install_s" not in metrics
+
+
+def test_return_after_d2h_pauses_after_transfer_when_staging_kept_resident() -> None:
+    """With release_staging_hbm=False, Sync #2 streams to host DRAM before pausing generation for install."""
+    timeline: list[str] = []
+
+    class _TracingTransfer:
+        async def wait(self) -> None:
+            timeline.append("transfer")
+
+    class _TracingController(_FakeController):
+        def start_transfer(self, **kwargs):
+            self.transfers.append(kwargs)
+            return _TracingTransfer()
+
+    class _TracingEngine(_FakeEngine):
+        async def pause_generation(self, mode: str = "abort") -> dict:
+            timeline.append("pause")
+            return await super().pause_generation(mode=mode)
+
+        async def begin_weight_update(self, selector: str = "all", sync_base: bool = True) -> dict:
+            timeline.append("begin")
+            return await super().begin_weight_update(selector=selector, sync_base=sync_base)
+
+        async def plugin_weight_update(self, handler: str, payload: dict, flush_cache: bool = False) -> dict:
+            timeline.append(handler)
+            return await super().plugin_weight_update(handler, payload, flush_cache=flush_cache)
+
+        async def end_weight_update(self, expected_lora_checksums=None) -> dict:
+            timeline.append("end")
+            return await super().end_weight_update(expected_lora_checksums=expected_lora_checksums)
+
+        async def update_weight_version(self, weight_version: str) -> dict:
+            timeline.append(f"set_version:{weight_version}")
+            return await super().update_weight_version(weight_version)
+
+        async def continue_generation(self) -> dict:
+            timeline.append("resume")
+            return await super().continue_generation()
+
+    ctrl = _TracingController()
+    eng = _TracingEngine(ctrl)
+    protocol = UpdateWeightTpuSync(
+        _tpu_sync_args(fully_async=True, tpu_sync_return_after_d2h=True, tpu_sync_release_staging_hbm=False)
+    )
+    protocol.connect(
+        rollout_engines=[eng],
+        engine_gpu_counts=[4],
+        engine_gpu_offsets=[0],
+        engine_cell_ids=["cell-0"],
+        parallel_state=None,
+        placement=protocol.required_placement,
+        selector="all",
+    )
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+
+        _run_sync(protocol, buckets, version=1)
+        timeline.clear()
+
+        _run_sync(protocol, buckets, version=2)
+        protocol.wait_pending_sync()
+
+    assert timeline == [
+        "transfer",
+        "pause",
+        "begin",
+        "tpu_sync.install",
+        "end",
+        "set_version:2",
+        "resume",
+    ]
+
+
+def test_return_after_d2h_surfaces_bg_error_resumes_engines_and_recovers_synchronously() -> None:
+    """A background failure best-effort resumes engines, raises on next barrier, and forces next sync synchronous."""
+    ctrl = _FakeController()
+    eng = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(_tpu_sync_args(fully_async=True, tpu_sync_return_after_d2h=True))
+    protocol.connect(
+        rollout_engines=[eng],
+        engine_gpu_counts=[4],
+        engine_gpu_offsets=[0],
+        engine_cell_ids=["cell-0"],
+        parallel_state=None,
+        placement=protocol.required_placement,
+        selector="all",
+    )
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+
+        _run_sync(protocol, buckets, version=1)
+
+        orig_plugin = eng.plugin_weight_update
+        fail_install = True
+
+        async def _flaky_plugin(handler: str, payload: dict, flush_cache: bool = False) -> dict:
+            if fail_install and handler == "tpu_sync.install":
+                return {"success": False, "error": "install exploded"}
+            return await orig_plugin(handler, payload, flush_cache=flush_cache)
+
+        eng.plugin_weight_update = _flaky_plugin
+        eng.session_events.clear()
+
+        _run_sync(protocol, buckets, version=2)
+        assert protocol.has_pending_sync is True
+
+        with pytest.raises(RanksFailedError, match="install exploded"):
+            protocol.wait_pending_sync()
+
+        assert protocol.has_pending_sync is False
+        assert "resume" in eng.session_events
+        assert protocol._cached_dst_cell_ids is None
+
+        # Next sync must run synchronously because the cached topology was invalidated on failure.
+        fail_install = False
+        _run_sync(protocol, buckets, version=3)
+        assert protocol.has_pending_sync is False
+        assert "skip_d2h" not in ctrl.transfers[-1]
+        assert eng.weight_version == "3"
+
+
+@pytest.mark.parametrize("d2h_result", ["error_future", "none"])
+def test_return_after_d2h_d2h_failure_unbinds_without_spawning_bg_thread(d2h_result: str) -> None:
+    ctrl = _FakeController()
+    eng = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(_tpu_sync_args(fully_async=True, tpu_sync_return_after_d2h=True))
+    protocol.connect(
+        rollout_engines=[eng],
+        engine_gpu_counts=[4],
+        engine_gpu_offsets=[0],
+        engine_cell_ids=["cell-0"],
+        parallel_state=None,
+        placement=protocol.required_placement,
+        selector="all",
+    )
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+
+        _run_sync(protocol, buckets, version=1)
+        if d2h_result == "error_future":
+            created_ws[0].d2h_future_factory = lambda: _FakeD2hFuture(ok=False, error_message="dma error")
+            expected = "dma error"
+        else:
+            created_ws[0].d2h_future_factory = lambda: None
+            expected = "returned None"
+
+        with pytest.raises(RanksFailedError, match=expected):
+            _run_sync(protocol, buckets, version=2)
+
+    assert protocol.has_pending_sync is False
+    assert protocol._bg_thread is None
+    assert created_ws[0].bound is None
+    assert protocol._collected_weights == []
+
+
+def test_return_after_d2h_reconnect_and_ft_cell_drop_fall_back_to_sync_once() -> None:
+    """Topology changes (reconnect or FT dropping one engine) run one synchronous sync to re-cache plan."""
+    ctrl = _FakeController()
+    eng0 = _FakeEngine(ctrl)
+    eng1 = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(
+        _tpu_sync_args(fully_async=True, tpu_sync_return_after_d2h=True, ft_components=("weight_update",))
+    )
+    protocol.connect(
+        rollout_engines=[eng0, eng1],
+        engine_gpu_counts=[4, 4],
+        engine_gpu_offsets=[0, 4],
+        engine_cell_ids=["cell-0", "cell-1"],
+        parallel_state=None,
+        placement=protocol.required_placement,
+        selector="all",
+    )
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+
+        # Sync #1: synchronous init with 2 cells.
+        _run_sync(protocol, buckets, version=1)
+        assert protocol.has_pending_sync is False
+
+        # Sync #2: async, but cell-1 fails during install -> marked errored under FT.
+        orig_eng1 = eng1.plugin_weight_update
+
+        async def _drop_on_install(handler: str, payload: dict, flush_cache: bool = False) -> dict:
+            if handler == "tpu_sync.install":
+                raise ConnectionError("cell-1 lost")
+            return await orig_eng1(handler, payload, flush_cache=flush_cache)
+
+        eng1.plugin_weight_update = _drop_on_install
+        _run_sync(protocol, buckets, version=2)
+        assert protocol.has_pending_sync is True
+
+        # Sync #3: joins Sync #2 (cell-1 is now errored), sees topology shrunk to (cell-0,), runs synchronously.
+        _run_sync(protocol, buckets, version=3)
+        assert protocol.has_pending_sync is False
+        assert "skip_d2h" not in ctrl.transfers[-1]
+        assert ctrl.transfers[-1]["dst_units"] == [f"engine-cell-0/{r}" for r in range(4)]
+
+        # Sync #4: topology (cell-0,) is now cached -> async again.
+        _run_sync(protocol, buckets, version=4)
+        assert protocol.has_pending_sync is True
+
+        # Reconnect drains pending Sync #4 and resets registration -> Sync #5 runs synchronously.
+        protocol.connect(
+            rollout_engines=[eng0],
+            engine_gpu_counts=[4],
+            engine_gpu_offsets=[0],
+            engine_cell_ids=["cell-0"],
+            parallel_state=None,
+            placement=protocol.required_placement,
+            selector="all",
+        )
+        assert protocol.has_pending_sync is False
+        _run_sync(protocol, buckets, version=5)
+        assert protocol.has_pending_sync is False
+        assert "skip_d2h" not in ctrl.transfers[-1]
+
+
+def test_return_after_d2h_non_zero_rank_follows_rank0_decision_and_broadcast_errors() -> None:
+    """Non-zero ranks run d2h() + unbind without spawning a thread and receive errored cells on wait."""
+    ctrl = _FakeController()
+    eng0 = _FakeEngine(ctrl)
+    eng1 = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(
+        _tpu_sync_args(fully_async=True, tpu_sync_return_after_d2h=True, ft_components=("weight_update",))
+    )
+    protocol.connect(
+        rollout_engines=[eng0, eng1],
+        engine_gpu_counts=[4, 4],
+        engine_gpu_offsets=[0, 4],
+        engine_cell_ids=["cell-0", "cell-1"],
+        parallel_state=None,
+        placement=protocol.required_placement,
+        selector="all",
+    )
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
+    created_ws: list[_FakeSynchronizer] = []
+    broadcast_values = iter(["127.0.0.1:51234", False, True, ["cell-1"]])
+
+    def _fake_broadcast(obj_list, src=0, group=None):
+        obj_list[0] = next(broadcast_values)
+
+    def _fake_all_gather(out, obj, group=None):
+        out[0] = obj
+        out[1] = obj
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+        stack.enter_context(patch("torch.distributed.get_rank", return_value=1))
+        stack.enter_context(patch("torch.distributed.get_world_size", return_value=2))
+        stack.enter_context(patch("torch.distributed.all_gather_object", side_effect=_fake_all_gather))
+        stack.enter_context(patch("torch.distributed.broadcast_object_list", side_effect=_fake_broadcast))
+
+        # Sync #1: rank 0 broadcasts run_async=False.
+        _run_sync(protocol, buckets, version=1)
+        assert protocol.has_pending_sync is False
+        assert created_ws[0].events == ["unbind"]
+
+        # Sync #2: rank 0 broadcasts run_async=True -> rank 1 runs d2h() + unbind, no bg thread.
+        _run_sync(protocol, buckets, version=2)
+        assert protocol.has_pending_sync is True
+        assert protocol._bg_thread is None
+        assert created_ws[0].events == ["unbind", "bind", "d2h", "unbind"]
+
+        # wait_pending_sync receives ["cell-1"] from rank 0 broadcast.
+        protocol.wait_pending_sync()
+        assert protocol.has_pending_sync is False
+        assert not protocol.cell_updaters_of_cell_id["cell-0"].is_errored
+        assert protocol.cell_updaters_of_cell_id["cell-1"].is_errored
+
+
+def test_torch_native_actor_drains_pending_sync_on_save_sleep_and_deferred_ci_verify() -> None:
+    """TorchNativeTrainRayActor drains pending background sync before save/sleep and defers ci_test version check."""
+    from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
+
+    actor = object.__new__(TorchNativeTrainRayActor)
+    actor.args = Namespace(
+        debug_train_only=False,
+        debug_rollout_only=False,
+        ci_test=True,
+        colocate=False,
+        offload_train=True,
+        backend=Namespace(save=None),
+    )
+    actor._published_weight_version = 1
+    actor._pending_verify_version = None
+    updater = MagicMock()
+    updater.update_weights.return_value = True
+    updater.has_pending_sync = True
+    actor.weight_updater = updater
+    info = SimpleNamespace(rollout_engines=["eng0"])
+
+    with patch("miles.backends.training_utils.torch_native.actor.print_memory"):
+        out = actor.update_weights(info=info, debug_weight_update_id="id", rollout_id=1)
+    assert out.weight_version == 2
+    updater.verify_engine_version.assert_not_called()
+
+    # Draining runs wait_pending_sync() then verifies the deferred engine version.
+    actor.wait_pending_weight_update()
+    updater.wait_pending_sync.assert_called_once()
+    updater.verify_engine_version.assert_called_once_with(["eng0"], weight_version=2)
+
+    # sleep() also drains pending weight sync before offloading model state.
+    actor._move_train_state = MagicMock()
+    actor.sleep()
+    assert updater.wait_pending_sync.call_count == 2
+    actor._move_train_state.assert_called_once_with(to_host=True)
+
+
+@pytest.mark.parametrize("release_staging_hbm", [True, False])
+@pytest.mark.parametrize("ft_components", [(), ("weight_update",)])
+def test_tpu_sync_return_after_d2h_background_transfer_timeout_surfaces_on_wait(
+    release_staging_hbm: bool,
+    ft_components: tuple[str, ...],
+) -> None:
+    """A background DCN transfer timeout raises on wait_pending_sync and resumes paused engines."""
+    events: list[str] = []
+
+    class _RecordingEngine(_FakeEngine):
+        async def pause_generation(self, mode: str = "abort") -> dict:
+            events.append("pause")
+            return await super().pause_generation(mode=mode)
+
+        async def continue_generation(self) -> dict:
+            events.append("resume")
+            return await super().continue_generation()
+
+        async def update_weight_version(self, weight_version: str) -> dict:
+            events.append(f"version:{weight_version}")
+            return await super().update_weight_version(weight_version)
+
+    ctrl = _FakeController()
+    eng = _RecordingEngine(ctrl)
+    protocol = UpdateWeightTpuSync(
+        _tpu_sync_args(
+            fully_async=True,
+            tpu_sync_return_after_d2h=True,
+            tpu_sync_release_staging_hbm=release_staging_hbm,
+            ft_components=ft_components,
+        )
+    )
+    protocol.connect(
+        rollout_engines=[eng],
+        engine_gpu_counts=[4],
+        engine_gpu_offsets=[0],
+        engine_cell_ids=["cell-0"],
+        parallel_state=None,
+        placement=protocol.required_placement,
+        selector="all",
+    )
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
+    created_ws: list[_FakeSynchronizer] = []
+
+    class _TimeoutTransfer:
+        async def wait(self) -> None:
+            raise TimeoutError("simulated timeout")
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+        _run_sync(protocol, buckets, version=1)
+        events.clear()
+
+        def _timeout_start_transfer(**kwargs):
+            ctrl.transfers.append(kwargs)
+            return _TimeoutTransfer()
+
+        ctrl.start_transfer = _timeout_start_transfer
+        _run_sync(protocol, buckets, version=2)
+        assert protocol.has_pending_sync is True
+
+        with pytest.raises(RanksFailedError) as exc_info:
+            protocol.wait_pending_sync()
+        assert isinstance(exc_info.value.__cause__, TimeoutError)
+        assert "sync#2 timed out" in str(exc_info.value.__cause__)
+
+        assert protocol.has_pending_sync is False
+        assert protocol._cached_dst_cell_ids is None
+        if release_staging_hbm:
+            # In FT mode, errored cells are intentionally skipped by maybe_resume_engines.
+            assert events == (["pause"] if ft_components else ["pause", "resume"])
+        else:
+            assert events == []

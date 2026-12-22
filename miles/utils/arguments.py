@@ -1975,6 +1975,11 @@ def miles_validate_args(args):
             not args.sglang_speculative_algorithm and not args.enable_mtp_training
         ), "tpu-sync weight transfer does not support speculative decoding / MTP yet."
 
+    if args.tpu_sync_return_after_d2h:
+        assert (
+            args.update_weight_transfer_mode == "tpu-sync"
+        ), "--tpu-sync-return-after-d2h requires --update-weight-transfer-mode tpu-sync."
+
     if args.update_weight_transfer_mode == "ici":
         assert (
             args.train_backend == "torchtitan"

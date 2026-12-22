@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import threading
 import time
+from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
 from typing import NamedTuple
 
@@ -27,6 +29,13 @@ from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
+from miles.backends.training_utils.weight_update.session import (
+    begin_weight_update,
+    end_weight_update,
+    maybe_pause_engines,
+    maybe_resume_engines,
+    set_weight_version,
+)
 from miles.platforms import current_platform
 from miles.utils import async_utils
 from miles.utils.distributed_utils import agree_on_failure_context, get_gloo_group
@@ -38,6 +47,18 @@ logger = logging.getLogger(__name__)
 def _sync_accelerator() -> None:
     if torch.accelerator.is_available():
         torch.accelerator.synchronize()
+
+
+def _run_d2h(synchronizer) -> None:
+    future = synchronizer.d2h()
+    if future is None:
+        raise RuntimeError(
+            "[tpu-sync] WeightSynchronizer.d2h() returned None instead of a RaidenFuture; "
+            "upgrade tpu-sync-torch to use --tpu-sync-return-after-d2h"
+        )
+    future.wait()
+    if not future.ok():
+        raise RuntimeError(f"[tpu-sync] D2H failed: {future.error_message()}")
 
 
 class _ShardBlock(NamedTuple):
@@ -105,12 +126,28 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
     supports_sender_failover = False
     required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
 
+    @classmethod
+    def validate_args(cls, args: Namespace) -> None:
+        if args.tpu_sync_return_after_d2h:
+            assert (
+                args.fully_async
+            ), "--tpu-sync-return-after-d2h requires --fully-async; sync training cannot overlap weight transfer with the next step."
+            assert not args.log_inference_engine_weight_checksums, (
+                "--tpu-sync-return-after-d2h is incompatible with --log-inference-engine-weight-checksums "
+                "(checksum collection reads rollout engine weights immediately after update_weights returns)."
+            )
+
     def __init__(self, args) -> None:
         super().__init__(args)
         self._parallelism = args.tpu_sync_parallelism
         self._group_size = args.tpu_sync_group_size
         self._registration_timeout_s = args.tpu_sync_registration_timeout
         self._release_staging_hbm = args.tpu_sync_release_staging_hbm
+        self._return_after_d2h = args.tpu_sync_return_after_d2h
+        # In return_after_d2h mode, UpdateWeightTpuSync owns the engine session frame
+        # (pause -> begin -> push -> end -> set_version -> resume) so steady-state syncs
+        # can run the full frame on rank 0's background thread after D2H + HBM unbind.
+        self.use_weight_update_session = not self._return_after_d2h
 
         self._synchronizer = None
         self._weights_bound = False
@@ -122,6 +159,19 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._sync_counter = 0
         self._collected_weights: list[_LocalWeight] = []
         self._iter_t0: float | None = None
+        self._selector = "all"
+        self._current_weight_version = 0
+        self._cached_dst_cell_ids: tuple[str, ...] | None = None
+        self._has_pending_sync = False
+        self._bg_thread: threading.Thread | None = None
+        self._bg_error: BaseException | None = None
+        self._bg_timings: dict[str, float] = {}
+        self._bg_dst_cell_ids: tuple[str, ...] | None = None
+        self._last_wait_prev_s = 0.0
+
+    @property
+    def has_pending_sync(self) -> bool:
+        return self._has_pending_sync
 
     def connect(
         self,
@@ -133,21 +183,47 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         placement: WeightUpdatePlacement,
         selector: str,
     ) -> None:
+        self.wait_pending_sync()
         self.rollout_engines = rollout_engines
         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, rollout_engines, engine_cell_ids)
         self.group_name = "miles-tpu-sync"
         self.is_sender = True
+        self._selector = selector
         self._engine_tp_sizes = dict(zip(engine_cell_ids, engine_gpu_counts or (), strict=True))
         self._receivers_registered = False
+        self._cached_dst_cell_ids = None
 
     def begin_sync(
         self,
         weight_version: int,
         iter_buckets: Callable[..., Iterator[list[tuple[str, torch.Tensor]]]],
     ) -> bool:
+        self.wait_pending_sync()
+        self._current_weight_version = weight_version
         self._collected_weights = []
         self._iter_t0 = None
         return True
+
+    def wait_pending_sync(self) -> None:
+        if not self._has_pending_sync:
+            self._last_wait_prev_s = 0.0
+            return
+        t_wait0 = time.perf_counter()
+        try:
+            with agree_on_failure_context(context="[tpu-sync] background transfer"):
+                if dist.get_rank() == 0:
+                    self._join_bg_transfer()
+            self._broadcast_errored_cells()
+            dist.barrier(group=get_gloo_group())
+        finally:
+            self._has_pending_sync = False
+        wait_s = time.perf_counter() - t_wait0
+        self._last_wait_prev_s = wait_s
+        if dist.get_rank() == 0:
+            self.update_weight_metrics["tpu_sync/wait_prev_s"] = wait_s
+            if self._bg_timings:
+                self.update_weight_metrics.update(self._bg_timings)
+                self._bg_timings = {}
 
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         if self._iter_t0 is None:
@@ -177,6 +253,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
 
     def after_base_weights(self) -> None:
         t0 = self._iter_t0 if self._iter_t0 is not None else time.perf_counter()
+        t_unbind_start: float | None = None
+        run_async = False
         try:
             # Sort by HF name so trainer layer_idx matches TpuSyncReceiver's sorted(weight_shapes),
             # even when atomic groups, experts, and checkpoint towers arrive in separate stream segments.
@@ -187,35 +265,56 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             weight_shapes, weight_dtypes = _gather_and_validate_manifest(local_weights)
 
             self._ensure_controller()
+            signature_was_cached = False
             with agree_on_failure_context(context="[tpu-sync] bind weights"):
-                self._bind(local_weights)
-            # Ensure every trainer rank has finished bind_weights() before rank 0 triggers start_transfer().
+                signature_was_cached = self._bind(local_weights)
+            # Ensure every trainer rank has finished bind_weights() before rank 0 triggers start_transfer() or d2h().
             dist.barrier(group=get_gloo_group())
             t_bind = time.perf_counter()
 
+            run_async = self._decide_run_async(signature_was_cached=signature_was_cached)
             self._sync_counter += 1
             sync_uuid = self._sync_counter
+
+            if run_async:
+                self._dispatch_after_d2h(
+                    t0=t0,
+                    t_iter=t_iter,
+                    t_bind=t_bind,
+                    weight_shapes=weight_shapes,
+                    weight_dtypes=weight_dtypes,
+                    sync_uuid=sync_uuid,
+                )
+                return
+
             transfer_timings: dict[str, float] = {}
             with agree_on_failure_context(context="[tpu-sync] transfer"):
                 if dist.get_rank() == 0:
-                    transfer_timings = self._push(
-                        weight_shapes=weight_shapes,
-                        weight_dtypes=weight_dtypes,
-                        sync_uuid=sync_uuid,
-                    )
+                    if self.use_weight_update_session:
+                        transfer_timings, dst_cell_ids = self._push(
+                            weight_shapes=weight_shapes,
+                            weight_dtypes=weight_dtypes,
+                            sync_uuid=sync_uuid,
+                            skip_d2h=False,
+                        )
+                    else:
+                        transfer_timings, dst_cell_ids = self._run_engine_session(
+                            weight_shapes=weight_shapes,
+                            weight_dtypes=weight_dtypes,
+                            sync_uuid=sync_uuid,
+                            weight_version=self._current_weight_version,
+                            skip_d2h=False,
+                        )
+                    self._cached_dst_cell_ids = dst_cell_ids
             dist.barrier(group=get_gloo_group())
-            t_push = time.perf_counter()
+            t_unbind_start = time.perf_counter()
         finally:
-            # Release trainer HBM holds immediately after the transfer completes (or fails).
-            if self._weights_bound and self._synchronizer is not None:
-                self._synchronizer.unbind_weights()
-                self._weights_bound = False
-            self._collected_weights.clear()
-            self._iter_t0 = None
+            self._unbind_local_weights()
         t_end = time.perf_counter()
 
-        if dist.get_rank() == 0:
+        if dist.get_rank() == 0 and not run_async:
             total_s = t_end - t0
+            unbind_s = t_end - t_unbind_start if t_unbind_start is not None else 0.0
             self.update_weight_metrics.update(
                 {
                     "tpu_sync/iter_local_s": t_iter - t0,
@@ -235,8 +334,168 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 transfer_timings.get("tpu_sync/prepare_receive_s", 0.0),
                 transfer_timings.get("tpu_sync/d2h_net_s", 0.0),
                 transfer_timings.get("tpu_sync/engine_install_s", 0.0),
-                t_end - t_push,
+                unbind_s,
             )
+
+    def _unbind_local_weights(self) -> None:
+        if self._weights_bound and self._synchronizer is not None:
+            self._synchronizer.unbind_weights()
+            self._weights_bound = False
+        self._collected_weights.clear()
+        self._iter_t0 = None
+
+    def _healthy_cell_ids(self) -> tuple[str, ...]:
+        return tuple(u.cell_id for u in self.cell_updaters_of_cell_id.values() if not u.is_errored)
+
+    def _decide_run_async(self, *, signature_was_cached: bool) -> bool:
+        """Agree across all trainer ranks whether this sync may return after D2H.
+
+        tpu-sync requires device weights to remain bound across the first transfer to any
+        uncached destination topology (or freshly created WeightSynchronizer) so skip_tiling
+        layout mismatches can re-stage from device. Only rank 0 tracks receiver registration
+        and cached destination topology, so rank 0 broadcasts the decision to all ranks.
+        """
+        if not self._return_after_d2h:
+            return False
+        local_ok = signature_was_cached
+        # Every rank must have reused its WeightSynchronizer (same signature).
+        all_cached = [False] * dist.get_world_size()
+        dist.all_gather_object(all_cached, local_ok, group=get_gloo_group())
+        decision = False
+        if dist.get_rank() == 0:
+            healthy_ids = self._healthy_cell_ids()
+            decision = (
+                all(all_cached)
+                and self._receivers_registered
+                and self._sync_counter >= 1
+                and bool(healthy_ids)
+                and healthy_ids == self._cached_dst_cell_ids
+            )
+        flag = [decision]
+        dist.broadcast_object_list(flag, src=0, group=get_gloo_group())
+        return bool(flag[0])
+
+    def _dispatch_after_d2h(
+        self,
+        *,
+        t0: float,
+        t_iter: float,
+        t_bind: float,
+        weight_shapes: dict[str, list[int]],
+        weight_dtypes: dict[str, str],
+        sync_uuid: int,
+    ) -> None:
+        with agree_on_failure_context(context="[tpu-sync] d2h"):
+            _run_d2h(self._synchronizer)
+        # Every rank's host staging buffers are populated before unbinding HBM or starting skip_d2h transfer.
+        dist.barrier(group=get_gloo_group())
+        t_d2h = time.perf_counter()
+
+        self._unbind_local_weights()
+        t_unbind = time.perf_counter()
+
+        with agree_on_failure_context(context="[tpu-sync] start background transfer"):
+            if dist.get_rank() == 0:
+                self._start_bg_transfer(
+                    weight_shapes=weight_shapes,
+                    weight_dtypes=weight_dtypes,
+                    sync_uuid=sync_uuid,
+                    weight_version=self._current_weight_version,
+                )
+        self._has_pending_sync = True
+        t_end = time.perf_counter()
+
+        if dist.get_rank() == 0:
+            exposed_s = t_end - t0
+            self.update_weight_metrics.update(
+                {
+                    "tpu_sync/wait_prev_s": self._last_wait_prev_s,
+                    "tpu_sync/iter_local_s": t_iter - t0,
+                    "tpu_sync/bind_s": t_bind - t_iter,
+                    "tpu_sync/d2h_s": t_d2h - t_bind,
+                    "tpu_sync/exposed_s": exposed_s,
+                }
+            )
+            logger.info(
+                "[tpu-sync] sync#%d async-dispatched exposed=%.3fs "
+                "(wait_prev=%.3fs iter=%.3fs bind=%.3fs d2h=%.3fs unbind=%.3fs)",
+                sync_uuid,
+                exposed_s,
+                self._last_wait_prev_s,
+                t_iter - t0,
+                t_bind - t_iter,
+                t_d2h - t_bind,
+                t_unbind - t_d2h,
+            )
+
+    def _start_bg_transfer(
+        self,
+        *,
+        weight_shapes: dict[str, list[int]],
+        weight_dtypes: dict[str, str],
+        sync_uuid: int,
+        weight_version: int,
+    ) -> None:
+        assert self._bg_thread is None, "previous background tpu-sync thread was not joined"
+        self._bg_error = None
+        self._bg_timings = {}
+        self._bg_dst_cell_ids = None
+
+        def _worker() -> None:
+            t_bg0 = time.perf_counter()
+            try:
+                timings, dst_cell_ids = self._run_engine_session(
+                    weight_shapes=weight_shapes,
+                    weight_dtypes=weight_dtypes,
+                    sync_uuid=sync_uuid,
+                    weight_version=weight_version,
+                    skip_d2h=True,
+                )
+                bg_total_s = time.perf_counter() - t_bg0
+                timings["tpu_sync/bg_total_s"] = bg_total_s
+                self._bg_timings = timings
+                self._bg_dst_cell_ids = dst_cell_ids
+                logger.info(
+                    "[tpu-sync] sync#%d bg-done total=%.3fs "
+                    "(pause=%.3fs prep=%.3fs xfer=%.3fs install=%.3fs finalize=%.3fs)",
+                    sync_uuid,
+                    bg_total_s,
+                    timings.get("tpu_sync/bg_pause_s", 0.0),
+                    timings.get("tpu_sync/bg_prepare_receive_s", 0.0),
+                    timings.get("tpu_sync/bg_xfer_s", 0.0),
+                    timings.get("tpu_sync/bg_install_s", 0.0),
+                    timings.get("tpu_sync/bg_finalize_s", 0.0),
+                )
+            except BaseException as exc:  # noqa: BLE001
+                self._bg_error = exc
+                self._bg_dst_cell_ids = None
+                logger.error("[tpu-sync] sync#%d background transfer failed: %s", sync_uuid, exc, exc_info=True)
+
+        thread = threading.Thread(target=_worker, name=f"tpu-sync-bg-{sync_uuid}", daemon=True)
+        thread.start()
+        self._bg_thread = thread
+
+    def _join_bg_transfer(self) -> None:
+        thread, self._bg_thread = self._bg_thread, None
+        if thread is not None:
+            thread.join()
+        err, self._bg_error = self._bg_error, None
+        dst_cell_ids, self._bg_dst_cell_ids = self._bg_dst_cell_ids, None
+        if err is not None:
+            self._cached_dst_cell_ids = None
+            raise err
+        self._cached_dst_cell_ids = dst_cell_ids
+
+    def _broadcast_errored_cells(self) -> None:
+        errored = (
+            [u.cell_id for u in self.cell_updaters_of_cell_id.values() if u.is_errored] if dist.get_rank() == 0 else []
+        )
+        payload = [errored]
+        dist.broadcast_object_list(payload, src=0, group=get_gloo_group())
+        for cell_id in payload[0]:
+            updater = self.cell_updaters_of_cell_id.get(cell_id)
+            if updater is not None and not updater.is_errored:
+                updater.mark_errored(RuntimeError(f"[tpu-sync] rank 0 failed to update cell {cell_id}"))
 
     def _ensure_controller(self) -> None:
         if self._controller_address is not None:
@@ -253,13 +512,13 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         dist.broadcast_object_list(address, src=0, group=get_gloo_group())
         self._controller_address = address[0]
 
-    def _bind(self, local_weights: list[_LocalWeight]) -> None:
+    def _bind(self, local_weights: list[_LocalWeight]) -> bool:
         signature = [(name, tuple(t.shape), t.dtype, block) for name, t, block in local_weights]
         tensors = [[t] for _, t, _ in local_weights]
         if signature == self._signature:
             self._synchronizer.bind_weights(tensors)
             self._weights_bound = True
-            return
+            return True
         bind_ip = NodeProbeMixin._get_node_ip()
         self._synchronizer = _new_weight_synchronizer(tensors, parallelism=self._parallelism, bind_ip=bind_ip)
         self._weights_bound = True
@@ -276,6 +535,165 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             mesh_axes=["fsdp", "tp"],
         )
         self._signature = signature
+        return False
+
+    def _run_engine_session(
+        self,
+        *,
+        weight_shapes: dict[str, list[int]],
+        weight_dtypes: dict[str, str],
+        sync_uuid: int,
+        weight_version: int,
+        skip_d2h: bool,
+    ) -> tuple[dict[str, float], tuple[str, ...] | None]:
+        """Run the full rollout-side engine session for a sync (pause, begin, transfer, install, end, resume).
+
+        When receivers are already registered and ``release_staging_hbm`` is disabled, no engine RPC runs
+        before the DCN transfer (which only writes rollout host DRAM), so generation stays unpaused until
+        right before ``install``. Otherwise ``init_receiver`` / ``prepare_receive`` must run inside an open
+        weight-update session, so engines are paused first.
+        """
+        healthy = [u for u in self.cell_updaters_of_cell_id.values() if not u.is_errored]
+        if not healthy:
+            raise RuntimeError("[tpu-sync] no healthy rollout engines available for weight sync")
+
+        needs_pre_transfer_rpc = (not self._receivers_registered) or self._release_staging_hbm
+        pause_key = "tpu_sync/bg_pause_s" if skip_d2h else "tpu_sync/pause_s"
+        finalize_key = "tpu_sync/bg_finalize_s" if skip_d2h else "tpu_sync/finalize_s"
+        paused = False
+        resumed = False
+        timings: dict[str, float] = {}
+        try:
+            if needs_pre_transfer_rpc:
+                t_pause0 = time.perf_counter()
+                paused = True
+                maybe_pause_engines(self.args, healthy)
+                begin_weight_update(healthy, self._selector, sync_base=True)
+                timings[pause_key] = time.perf_counter() - t_pause0
+
+                push_timings, dst_cell_ids = self._push(
+                    weight_shapes=weight_shapes,
+                    weight_dtypes=weight_dtypes,
+                    sync_uuid=sync_uuid,
+                    skip_d2h=skip_d2h,
+                )
+                timings.update(push_timings)
+                if dst_cell_ids is None and skip_d2h:
+                    raise TimeoutError(
+                        f"[tpu-sync] background transfer sync#{sync_uuid} timed out after "
+                        f"{self.args.update_weight_engine_request_timeout}s"
+                    )
+            else:
+                # Transfer lands in rollout host DRAM only (auto_h2d=False); keep generation running until install.
+                updaters, transfer_timings, dst_cell_ids = self._transfer_only(
+                    sync_uuid=sync_uuid,
+                    skip_d2h=skip_d2h,
+                )
+                timings.update(transfer_timings)
+                if dst_cell_ids is None:
+                    if skip_d2h:
+                        raise TimeoutError(
+                            f"[tpu-sync] background transfer sync#{sync_uuid} timed out after "
+                            f"{self.args.update_weight_engine_request_timeout}s"
+                        )
+                    return timings, None
+
+                t_pause0 = time.perf_counter()
+                paused = True
+                maybe_pause_engines(self.args, updaters)
+                begin_weight_update(updaters, self._selector, sync_base=True)
+                timings[pause_key] = time.perf_counter() - t_pause0
+
+                t_inst0 = time.perf_counter()
+                updaters = _call_engines(
+                    [u for u in updaters if not u.is_errored],
+                    "tpu_sync.install",
+                    lambda updater: {
+                        "sync_uuid": sync_uuid,
+                        "timeout_s": self.args.update_weight_engine_request_timeout,
+                    },
+                    flush_cache=False,
+                )
+                install_key = "tpu_sync/bg_install_s" if skip_d2h else "tpu_sync/engine_install_s"
+                timings[install_key] = time.perf_counter() - t_inst0
+
+            t_fin0 = time.perf_counter()
+            post_updaters = [u for u in healthy if not u.is_errored]
+            if post_updaters:
+                end_weight_update(post_updaters)
+                set_weight_version(post_updaters, weight_version)
+            resumed = True
+            maybe_resume_engines(self.args, healthy)
+            timings[finalize_key] = time.perf_counter() - t_fin0
+            return timings, dst_cell_ids
+        finally:
+            if paused and not resumed:
+                try:
+                    maybe_resume_engines(self.args, healthy)
+                except Exception:
+                    logger.warning(
+                        "[tpu-sync] sync#%d best-effort resume failed while unwinding an earlier error",
+                        sync_uuid,
+                        exc_info=True,
+                    )
+
+    def _transfer_only(
+        self,
+        *,
+        sync_uuid: int,
+        skip_d2h: bool,
+    ) -> tuple[list, dict[str, float], tuple[str, ...] | None]:
+        prep_key = "tpu_sync/bg_prepare_receive_s" if skip_d2h else "tpu_sync/prepare_receive_s"
+        xfer_key = "tpu_sync/bg_xfer_s" if skip_d2h else "tpu_sync/d2h_net_s"
+        timings: dict[str, float] = {prep_key: 0.0}
+        if not skip_d2h:
+            timings["tpu_sync/init_receiver_s"] = 0.0
+        updaters = [u for u in self.cell_updaters_of_cell_id.values() if not u.is_errored]
+        if not updaters:
+            raise RuntimeError("[tpu-sync] no healthy rollout engines available for weight sync")
+        transfer_cell_ids = tuple(u.cell_id for u in updaters)
+        ok, xfer_s = self._run_controller_transfer(updaters=updaters, sync_uuid=sync_uuid, skip_d2h=skip_d2h)
+        timings[xfer_key] = xfer_s
+        return updaters, timings, transfer_cell_ids if ok else None
+
+    def _run_controller_transfer(self, *, updaters: list, sync_uuid: int, skip_d2h: bool) -> tuple[bool, float]:
+        src_units = [_unit_id("trainer", rank) for rank in range(dist.get_world_size())]
+        dst_units = [
+            _unit_id(_engine_job_name(u.cell_id), rank)
+            for u in updaters
+            for rank in range(self._engine_tp_sizes[u.cell_id])
+        ]
+        _wait_for_registration(self._controller, src_units + dst_units, timeout_s=self._registration_timeout_s)
+
+        t_xfer0 = time.perf_counter()
+        transfer_kwargs = {"skip_d2h": True} if skip_d2h else {}
+        transfer = self._controller.start_transfer(
+            src_units=src_units,
+            dst_units=dst_units,
+            dst_mem_type=_controller_module().RaidenMemoryType.DRAM,
+            use_block_chunks=True,
+            is_sender=True,
+            expected_block_count=0,
+            parallelism=self._parallelism,
+            group_size=self._group_size,
+            uuid=sync_uuid,
+            req_id=f"miles-{sync_uuid}-{time.time_ns()}",
+            **transfer_kwargs,
+        )
+        try:
+            async_utils.run(asyncio.wait_for(transfer.wait(), timeout=self.args.update_weight_engine_request_timeout))
+        except TimeoutError:
+            err = TimeoutError(
+                f"[tpu-sync] transfer sync#{sync_uuid} timed out after "
+                f"{self.args.update_weight_engine_request_timeout}s"
+            )
+            # RaidenController.start_transfer returns one aggregate RaidenFuture without per-unit status,
+            # so mark every participating engine errored to avoid installing partial/mixed weight versions.
+            for updater in updaters:
+                if not updater.is_errored:
+                    updater.mark_errored(err)
+            return False, time.perf_counter() - t_xfer0
+        return True, time.perf_counter() - t_xfer0
 
     def _push(
         self,
@@ -283,7 +701,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         weight_shapes: dict[str, list[int]],
         weight_dtypes: dict[str, str],
         sync_uuid: int,
-    ) -> dict[str, float]:
+        skip_d2h: bool = False,
+    ) -> tuple[dict[str, float], tuple[str, ...] | None]:
         timings: dict[str, float] = {}
         updaters = [u for u in self.cell_updaters_of_cell_id.values() if not u.is_errored]
         if not updaters:
@@ -307,7 +726,12 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             )
             self._receivers_registered = True
             just_initialized = True
-        timings["tpu_sync/init_receiver_s"] = time.perf_counter() - t_init0
+        if not skip_d2h:
+            timings["tpu_sync/init_receiver_s"] = time.perf_counter() - t_init0
+
+        prep_key = "tpu_sync/bg_prepare_receive_s" if skip_d2h else "tpu_sync/prepare_receive_s"
+        xfer_key = "tpu_sync/bg_xfer_s" if skip_d2h else "tpu_sync/d2h_net_s"
+        install_key = "tpu_sync/bg_install_s" if skip_d2h else "tpu_sync/engine_install_s"
 
         t_prep0 = time.perf_counter()
         if self._release_staging_hbm and not just_initialized:
@@ -317,44 +741,13 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 lambda updater: {"sync_uuid": sync_uuid},
                 flush_cache=False,
             )
-        timings["tpu_sync/prepare_receive_s"] = time.perf_counter() - t_prep0
+        timings[prep_key] = time.perf_counter() - t_prep0
 
-        src_units = [_unit_id("trainer", rank) for rank in range(dist.get_world_size())]
-        dst_units = [
-            _unit_id(_engine_job_name(u.cell_id), rank)
-            for u in updaters
-            for rank in range(self._engine_tp_sizes[u.cell_id])
-        ]
-        _wait_for_registration(self._controller, src_units + dst_units, timeout_s=self._registration_timeout_s)
-
-        t_xfer0 = time.perf_counter()
-        transfer = self._controller.start_transfer(
-            src_units=src_units,
-            dst_units=dst_units,
-            dst_mem_type=_controller_module().RaidenMemoryType.DRAM,
-            use_block_chunks=True,
-            is_sender=True,
-            expected_block_count=0,
-            parallelism=self._parallelism,
-            group_size=self._group_size,
-            uuid=sync_uuid,
-            req_id=f"miles-{sync_uuid}-{time.time_ns()}",
-        )
-        try:
-            async_utils.run(asyncio.wait_for(transfer.wait(), timeout=self.args.update_weight_engine_request_timeout))
-        except TimeoutError:
-            err = TimeoutError(
-                f"[tpu-sync] transfer sync#{sync_uuid} timed out after "
-                f"{self.args.update_weight_engine_request_timeout}s"
-            )
-            # RaidenController.start_transfer returns one aggregate RaidenFuture without per-unit status,
-            # so mark every participating engine errored to avoid installing partial/mixed weight versions.
-            for updater in updaters:
-                if not updater.is_errored:
-                    updater.mark_errored(err)
-            timings["tpu_sync/d2h_net_s"] = time.perf_counter() - t_xfer0
-            return timings
-        timings["tpu_sync/d2h_net_s"] = time.perf_counter() - t_xfer0
+        transfer_cell_ids = tuple(u.cell_id for u in updaters)
+        ok, xfer_s = self._run_controller_transfer(updaters=updaters, sync_uuid=sync_uuid, skip_d2h=skip_d2h)
+        timings[xfer_key] = xfer_s
+        if not ok:
+            return timings, None
 
         t_inst0 = time.perf_counter()
         updaters = _call_engines(
@@ -366,8 +759,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             },
             flush_cache=False,
         )
-        timings["tpu_sync/engine_install_s"] = time.perf_counter() - t_inst0
-        return timings
+        timings[install_key] = time.perf_counter() - t_inst0
+        return timings, transfer_cell_ids
 
 
 def _call_engines(updaters, handler: str, payload_of, *, flush_cache: bool) -> list:

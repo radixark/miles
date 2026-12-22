@@ -628,6 +628,75 @@ def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch, on_tpu, flags, ski
     assert args.tpu_sync_group_size == 16
     assert args.tpu_sync_registration_timeout == 120.0
     assert args.tpu_sync_release_staging_hbm is True
+    assert args.tpu_sync_return_after_d2h is False
+
+
+def _tpu_sync_base_argv(tmp_path, *, transfer_mode: str = "tpu-sync") -> list[str]:
+    return [
+        "test",
+        "--train-backend",
+        "torchtitan",
+        "--hf-checkpoint",
+        str(tmp_path),
+        "--update-weight-transfer-mode",
+        transfer_mode,
+        "--actor-num-gpus-per-node",
+        "4",
+        "--rollout-num-gpus",
+        "4",
+        "--rollout-num-gpus-per-engine",
+        "4",
+        "--rollout-batch-size",
+        "2",
+        "--num-rollout",
+        "1",
+        "--micro-batch-size",
+        "1",
+        "--rollout-max-response-len",
+        "1024",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("transfer_mode", "extra_flags", "expected_error"),
+    [
+        (
+            "broadcast",
+            ["--fully-async", "--tpu-sync-return-after-d2h"],
+            "requires --update-weight-transfer-mode tpu-sync",
+        ),
+        ("tpu-sync", ["--tpu-sync-return-after-d2h"], "requires --fully-async"),
+        (
+            "tpu-sync",
+            ["--tpu-sync-return-after-d2h", "--fully-async", "--log-inference-engine-weight-checksums"],
+            "incompatible with --log-inference-engine-weight-checksums",
+        ),
+    ],
+)
+def test_tpu_sync_return_after_d2h_validation_rejects_invalid_combos(
+    tmp_path, monkeypatch, transfer_mode, extra_flags, expected_error
+):
+    from transformers import Qwen3Config
+
+    Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(sys, "argv", [*_tpu_sync_base_argv(tmp_path, transfer_mode=transfer_mode), *extra_flags])
+    with pytest.raises(AssertionError, match=expected_error):
+        parse_args_and_get_parser()
+
+
+def test_tpu_sync_return_after_d2h_valid_with_fully_async(tmp_path, monkeypatch):
+    from transformers import Qwen3Config
+
+    Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [*_tpu_sync_base_argv(tmp_path), "--fully-async", "--tpu-sync-return-after-d2h"],
+    )
+    args, _ = parse_args_and_get_parser()
+    assert args.tpu_sync_return_after_d2h is True
 
 
 def test_adapter_splits_experts_per_rank():
