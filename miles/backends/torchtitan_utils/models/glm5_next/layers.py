@@ -2,8 +2,13 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
-from fla.modules.convolution import causal_conv1d
-from fla.modules.fused_norm_gate import rms_norm_gated
+try:
+    from fla.modules.causal_conv1d import causal_conv1d
+    from fla.modules.norm.fused_norm_gate import rms_norm_gated
+except ModuleNotFoundError:
+    # fla < 0.6 (Dockerfile.cu12 / Dockerfile.rubin still pin 0.5.2)
+    from fla.modules.convolution import causal_conv1d
+    from fla.modules.fused_norm_gate import rms_norm_gated
 from fla.ops.kda import chunk_kda
 from fla.ops.kda.gate import fused_kda_gate
 from torch import nn
