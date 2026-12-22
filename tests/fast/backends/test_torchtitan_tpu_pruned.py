@@ -187,7 +187,8 @@ def test_pruned_prefix_layers_and_experts(name, titan_models):
         assert len({type(layer.feed_forward) for layer in model.layers[:3]}) == 1
         assert type(model.layers[3].feed_forward) is not type(model.layers[0].feed_forward)
         assert model.layers[0].attention.rope.theta == 10000.0
-        assert model.layers[0].attention.rope.scaling.factor == 40.0
+        assert model.layers[0].attention.rope.scaling == "yarn"
+        assert model.layers[0].attention.rope.rope_factor == 40.0
     if "experts" in CHECKPOINTS[name]:
         expected = CHECKPOINTS[name]["experts"]
         moe = model.layers[3].feed_forward

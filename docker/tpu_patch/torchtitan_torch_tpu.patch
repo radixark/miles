@@ -129,7 +129,7 @@ index 9de899fd2..5c8576497 100644
      world_size: int,
      *,
 diff --git a/torchtitan/models/deepseek_v3/flavors.py b/torchtitan/models/deepseek_v3/flavors.py
-index 4f8a5858f..acdd29354 100644
+index 4f8a5858f..45fdba91f 100644
 --- a/torchtitan/models/deepseek_v3/flavors.py
 +++ b/torchtitan/models/deepseek_v3/flavors.py
 @@ -10,6 +10,7 @@ import copy
@@ -140,7 +140,7 @@ index 4f8a5858f..acdd29354 100644
  
  import spmd_types as spmd
  import torch.nn as nn
-@@ -820,6 +821,136 @@ MODEL_FLAVORS = {
+@@ -820,6 +821,144 @@ MODEL_FLAVORS = {
  }
  
  
@@ -197,12 +197,20 @@ index 4f8a5858f..acdd29354 100644
 +        if isinstance(rope_parameters, dict)
 +        else getattr(text, "rope_scaling", None)
 +    )
-+    scaling = None
++    rope_kwargs: dict[str, Any] = {}
 +    mscale = 1.0
 +    if isinstance(rope_scaling, dict):
 +        rope_type = rope_scaling.get("rope_type") or rope_scaling.get("type")
 +        if rope_type == "yarn":
-+            scaling = YaRNScalingConfig(factor=float(rope_scaling["factor"]))
++            rope_kwargs = dict(
++                scaling="yarn",
++                rope_factor=float(rope_scaling["factor"]),
++                beta_fast=float(rope_scaling.get("beta_fast", 32.0)),
++                beta_slow=float(rope_scaling.get("beta_slow", 1.0)),
++                original_seq_len=int(
++                    rope_scaling.get("original_max_position_embeddings", 4096)
++                ),
++            )
 +            mscale = float(rope_scaling.get("mscale", 1.0))
 +
 +    dim = text.hidden_size
@@ -236,7 +244,7 @@ index 4f8a5858f..acdd29354 100644
 +            dim=rope_dim,
 +            max_context_length=context_len,
 +            theta=float(rope_theta),
-+            scaling=scaling,
++            **rope_kwargs,
 +        ),
 +        enable_sp=enable_sp,
 +        enable_ep=parallelism.expert_parallel_degree > 1,
@@ -245,7 +253,7 @@ index 4f8a5858f..acdd29354 100644
 +        max_context_length=context_len,
 +        vocab_size=vocab_size,
 +        dim=dim,
-+        tok_embeddings=VocabParallelEmbedding.Config(
++        tok_embeddings=Embedding.Config(
 +            num_embeddings=vocab_size,
 +            embedding_dim=dim,
 +            param_init=_EMBEDDING_INIT,
@@ -255,7 +263,7 @@ index 4f8a5858f..acdd29354 100644
 +            normalized_shape=dim,
 +            eps=float(getattr(text, "rms_norm_eps", 1e-6)),
 +            param_init=_NORM_INIT,
-+            sharding_config=norm_sharding_config(enable_sp=enable_sp),
++            sharding_config=pre_lm_head_norm_sharding_config(enable_sp=enable_sp),
 +        ),
 +        lm_head=Linear.Config(
 +            in_features=dim,
@@ -277,7 +285,7 @@ index 4f8a5858f..acdd29354 100644
  def build_model_config(
      flavor: str,
      *,
-@@ -828,20 +959,30 @@ def build_model_config(
+@@ -828,20 +967,30 @@ def build_model_config(
      attn_backend: str = "varlen",
      converters: list[ModelConfigConverter.Config] | None = None,
      num_mtp_layers: int = 0,
