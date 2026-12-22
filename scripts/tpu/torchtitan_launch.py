@@ -329,6 +329,18 @@ def _engine_flags(args: ScriptArgs, compile_tracer: str) -> str:
     return tpu_engine_flags(kv_cache_dtype=args.kv_cache_dtype, compile_tracer=compile_tracer)
 
 
+def _compile_cache_launch_parts(args: ScriptArgs, compile_tracer: str, subdir: str = "engine") -> tuple[str, str]:
+    # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
+    # under dynamo the flag loads a bundle saved beforehand, keyed by nothing, so a dynamo engine compiles cold
+    if args.compile_cache_dir and compile_tracer == "direct":
+        # the store keys the environment; these two are new on every launch, so keyed, no run would find another's
+        return (
+            "SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV=SGLANG_ADMIN_API_KEY,TORCH_TPU_INTERNAL_TOPMOST_PID ",
+            f"--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/{subdir} ",
+        )
+    return "", ""
+
+
 def serve_opd_teacher(args: ScriptArgs) -> None:
     """Serve the --opd-teacher checkpoint on the teacher's devices (6-7) of the shared slice in the foreground.
 
@@ -340,11 +352,13 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
     layout = _layout(args)
+    compile_cache_env, compile_cache_args = _compile_cache_launch_parts(args, "direct", subdir="opd_teacher")
     U.exec_command_cpu(
         f"source {args.sglang_env_script} && "
         f"SGLANG_TPU_SHARED_SLICE={_shared_slice(args, rank_offset=layout.teacher_base_device)} "
         "SGLANG_TPU_ENABLE_PROMPT_LOGPROB=1 "
         "SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1 "
+        f"{compile_cache_env}"
         "python3 -m sglang.launch_server "
         f"--model-path {args.model_dir}/{args.opd_teacher} "
         f"{_engine_flags(args, compile_tracer='direct')}"
@@ -352,6 +366,7 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
         f"--base-gpu-id {layout.teacher_base_device} "
         "--gpu-id-step 1 "
         "--mem-fraction-static 0.7 "
+        f"{compile_cache_args}"
         f"--host 0.0.0.0 --port {args.opd_teacher_port}"
     )
 
@@ -361,13 +376,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
-    compile_cache_env, compile_cache_args = "", ""
-    # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
-    # under dynamo the flag loads a bundle saved beforehand, keyed by nothing, so a dynamo engine compiles cold
-    if args.compile_cache_dir and model.compile_tracer == "direct":
-        # the store keys the environment; these two are new on every launch, so keyed, no run would find another's
-        compile_cache_env = "SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV=SGLANG_ADMIN_API_KEY,TORCH_TPU_INTERNAL_TOPMOST_PID "
-        compile_cache_args = f"--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine "
+    compile_cache_env, compile_cache_args = _compile_cache_launch_parts(args, model.compile_tracer)
     U.exec_command_cpu(
         f"source {args.sglang_env_script} && "
         f"SGLANG_TPU_SHARED_SLICE={_shared_slice(args, rank_offset=_layout(args).trainer_devices)} "

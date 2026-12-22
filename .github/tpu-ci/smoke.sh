@@ -28,8 +28,10 @@ if [ -n "${MODEL_NAME:-}" ]; then
   args+=(--model-name "$MODEL_NAME")
 fi
 if [ "$LAUNCHER" = pruned ]; then
-  # keep version check; ownership needs Megatron, weight checker counts rotary buffers, logprobs recompute alters path
-  args+=(--extra-args "--ci-test --no-enable-sample-ownership-checker --ci-disable-weight-update-checker --ci-disable-logprobs-checker")
+  # keep version check; ownership needs Megatron, weight checker counts rotary buffers, logprobs recompute alters path.
+  # Cap response length like +true_on_policy: 4-layer pruned models emit gibberish to max length otherwise.
+  args+=(--extra-args "--ci-test --no-enable-sample-ownership-checker --ci-disable-weight-update-checker \
+--ci-disable-logprobs-checker --rollout-max-response-len 1024")
   MILES_CI_GATE_RECORD_DIR=$(mktemp -d) || exit 1
   export MILES_CI_GATE_RECORD_DIR
 fi
