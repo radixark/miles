@@ -219,12 +219,17 @@ class ServerCell:
         if not await self._probe_startup_health(addr_info):
             return
 
-        if self.args.check_weight_update_equal and self.meta.update_weights:
+        if self.args.check_weight_update_equal and self.meta.update_weights and not self._state.weights_snapshotted:
             await self.check_weights(
                 action="snapshot",
                 allow_quant_error=False,
                 selector=self.args.check_weight_update_selector,
                 skip_list=None,
+            )
+            self._change_state(
+                "record_weight_snapshot",
+                StateInitializing,
+                self._state.model_copy(update={"weights_snapshotted": True}),
             )
 
         if self.meta.needs_offload:
