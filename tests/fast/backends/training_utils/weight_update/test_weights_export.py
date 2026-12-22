@@ -191,7 +191,7 @@ class TestUpdaterExport:
             dist_mock.get_rank.return_value = 0
             dist_mock.get_world_size.return_value = 1
             dist_mock.all_gather_object.side_effect = lambda results, value, group: results.__setitem__(0, value)
-            return updater.update_weights(weight_version=1, export_dir=export_dir)
+            return updater.update_weights(weight_version=1, publish_groups=[], export_dir=export_dir)
 
     def test_an_export_materializes_on_every_rank_and_writes_what_the_update_streams(self, tmp_path):
         """A rank that sends nothing still holds its share of the export, so it must convert the buckets too."""

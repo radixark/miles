@@ -133,7 +133,13 @@ def check_pd_weight_update(args, receiver_types: Iterable[WorkerType]) -> None:
         f"{protocol_class.__name__} (--update-weight-transfer-mode {args.update_weight_transfer_mode}) does not support "
         "prefill-decode disaggregation. A custom protocol tested with it declares supports_pd = True."
     )
-    assert args.debug_skip_weight_update or args.pause_generation_mode == "in_place", (
+    if args.debug_skip_weight_update:
+        return
+    assert not (args.indep_dp and protocol_class.supports_partial_target), (
+        "--indep-dp (which trainer fault tolerance turns on) splits the engines among the trainer cells, but one cell "
+        "must update both the prefill and the decode engines to publish a version to neither or both."
+    )
+    assert args.pause_generation_mode == "in_place", (
         "Weight updates of prefill-decode engines require --pause-generation-mode in_place, because paused KV transfers "
         "can block a cache flush. --fully-async --colocate cannot pause in place, so it cannot run them."
     )
@@ -146,6 +152,13 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig) -> None:
     if args.rollout_external_router_pd:
         receiver_types |= {WorkerType.PREFILL, WorkerType.DECODE}
     check_pd_weight_update(args, receiver_types)
+
+
+def _check_p2p_pipeline_parallelism(args, *, sglang: SglangConfig) -> None:
+    if args.update_weight_transfer_mode != "p2p" or args.debug_train_only or args.debug_rollout_only:
+        return
+    pp_sizes = {group.pp_size for model in sglang.models if model.update_weights for group in model.server_groups}
+    assert pp_sizes <= {1}, f"P2P weight transfer needs pp_size 1 in every engine that receives it, got {pp_sizes}"
 
 
 def _resolve_rollout_functions(args) -> None:
@@ -497,6 +510,7 @@ def parse_args_and_get_parser(
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
     _check_pd_weight_update_args(args, sglang=sglang)
+    _check_p2p_pipeline_parallelism(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,

@@ -1561,6 +1561,7 @@ class TestUpdateWeightsReachesTheWorker:
             engine_worker_types=None,
             engine_cell_ids=["trainer-actor-0"],
             snapshot_cell_id_to_hashes={"trainer-actor-0": "workers-hash-9"},
+            publish_groups=[frozenset({"trainer-actor-0"})],
         )
         group = await _make_alive_controller(num_cells=1)
         for handle in get_raw_actor_handles(_cell(group, 0)):
@@ -1656,6 +1657,7 @@ class _FakeTrainerCell:
 def _make_partial_target_controller(cells: list[_FakeTrainerCell], *, timeout: float | None = 60.0):
     controller = TrainerController.__new__(TrainerController)
     controller.args = SimpleNamespace(
+        indep_dp=False,
         debug_train_only=False,
         debug_rollout_only=False,
         debug_skip_weight_update=False,
@@ -1680,6 +1682,7 @@ def _make_engines(num_engines: int) -> UpdatableEngines:
         engine_gpu_offsets=list(range(len(cell_ids))),
         engine_cell_ids=cell_ids,
         snapshot_cell_id_to_hashes={cell_id: "workers-hash" for cell_id in cell_ids},
+        publish_groups=[frozenset(cell_ids)] if cell_ids else [],
     )
 
 
@@ -1743,6 +1746,33 @@ class TestUpdateWeightsFromEveryAliveCell:
         assert _targets_of(cells[0]) == [["rollout-0"]]
         assert _targets_of(cells[1]) == [["rollout-1"]]
         assert _targets_of(cells[2]) == []
+
+    @pytest.mark.parametrize("failed_id", ["rollout-0", "rollout-1"])
+    async def test_an_update_that_misses_a_whole_publish_group_is_rejected(self, failed_id):
+        controller = _make_partial_target_controller([_FakeTrainerCell(cell_index=0, output=_output(7, failed_id))])
+        info = replace(_make_engines(2), publish_groups=[frozenset({"rollout-0"}), frozenset({"rollout-1"})])
+        with pytest.raises(NonRetryableError, match=rf"a whole group of inference cells .*\['{failed_id}'\]"):
+            await controller.update_weights(info=info)
+
+    async def test_a_publish_group_may_lose_a_cell_if_another_received_the_weights(self):
+        controller = _make_partial_target_controller([_FakeTrainerCell(cell_index=0, output=_output(7, "rollout-0"))])
+        groups = [frozenset({"rollout-0", "rollout-1"}), frozenset({"rollout-2"})]
+        output = await controller.update_weights(info=replace(_make_engines(3), publish_groups=groups))
+        assert output.weight_version == 7
+        assert output.failed_cell_ids == ("rollout-0",)
+
+    @pytest.mark.parametrize("option", [None, "debug_rollout_only", "debug_skip_weight_update"])
+    async def test_two_trainer_cells_cannot_each_update_a_part_of_the_publish_groups(self, option):
+        cells = [_FakeTrainerCell(cell_index=i) for i in range(2)]
+        controller = _make_partial_target_controller(cells)
+        info = replace(_make_engines(2), publish_groups=[frozenset({"rollout-0"}), frozenset({"rollout-1"})])
+        if option is not None:  # nothing is sent, so nothing can be published by halves
+            setattr(controller.args, option, True)
+            await controller.update_weights(info=info)
+            return
+        with pytest.raises(NonRetryableError, match="must be updated by one trainer cell"):
+            await controller.update_weights(info=info)
+        assert all(not _targets_of(cell) for cell in cells)
 
     @pytest.mark.parametrize("debug_flag", ["debug_rollout_only", "debug_train_only"])
     async def test_debug_runs_that_transfer_nothing_skip_pd_transfer_validation(self, debug_flag):
@@ -1886,6 +1916,7 @@ class TestUpdateWeightsFromEveryAliveCell:
             engine_gpu_offsets=[0, 1, 3],
             engine_cell_ids=["rollout-0", "rollout-1", "rollout-2"],
             snapshot_cell_id_to_hashes={"rollout-0": "hash-0", "rollout-1": "hash-1", "rollout-2": "hash-2"},
+            publish_groups=[frozenset({"rollout-0", "rollout-1", "rollout-2"})],
         )
 
         await controller.update_weights(info=info)
@@ -1986,7 +2017,7 @@ class TestUpdateWeightsGivesUpOnADeadTrainersTargets:
         ]
         controller = _make_partial_target_controller(cells)
 
-        with pytest.raises(NonRetryableError, match="No inference cell received the weights"):
+        with pytest.raises(NonRetryableError, match="a whole group of inference cells did not receive it"):
             await controller.update_weights(info=_make_engines(2))
 
     async def test_no_engine_receiving_the_weights_is_not_worth_retrying(self):
@@ -1997,7 +2028,7 @@ class TestUpdateWeightsGivesUpOnADeadTrainersTargets:
         ]
         controller = _make_partial_target_controller(cells)
 
-        with pytest.raises(NonRetryableError, match="No inference cell received the weights"):
+        with pytest.raises(NonRetryableError, match="a whole group of inference cells did not receive it"):
             await controller.update_weights(info=_make_engines(2))
 
     async def test_one_engine_out_of_several_failing_is_reported_rather_than_raised(self):
@@ -2089,7 +2120,7 @@ class TestBlameTheSenderThatReachedNoneOfItsTargets:
         ]
         controller = _make_partial_target_controller(cells)
 
-        with pytest.raises(NonRetryableError, match="No inference cell received the weights"):
+        with pytest.raises(NonRetryableError, match="a whole group of inference cells did not receive it"):
             await controller.update_weights(info=_make_engines(4))
 
         assert cells[0].killed and cells[1].killed

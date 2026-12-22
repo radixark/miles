@@ -121,9 +121,8 @@ class TestUpdateWeightsEmptyBaseIteration:
             patch(f"{_UPDATER_MODULE}.get_gloo_group", return_value=MagicMock()),
             patch(f"{_UPDATER_MODULE}.maybe_pause_engines"),
             patch(f"{_UPDATER_MODULE}.begin_weight_update"),
-            patch(f"{_UPDATER_MODULE}.set_weight_version"),
             patch(f"{_UPDATER_MODULE}.end_weight_update"),
-            patch(f"{_UPDATER_MODULE}.maybe_resume_engines"),
+            patch(f"{_UPDATER_MODULE}.publish_and_resume"),
         ):
             mock_dist.get_rank.return_value = 0
             updater = WeightUpdater(
@@ -136,7 +135,7 @@ class TestUpdateWeightsEmptyBaseIteration:
                 parallel_state=MagicMock(),
                 is_lora=False,
             )
-            updater.update_weights(weight_version=1)
+            updater.update_weights(weight_version=1, publish_groups=[])
 
         protocol.send_bucket.assert_not_called()
         protocol.after_base_weights.assert_called_once()

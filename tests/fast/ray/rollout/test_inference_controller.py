@@ -132,6 +132,10 @@ class _RecordingServer:
         return [cell.meta.cell_id for cell in self.engine_cells]
 
     @property
+    def publish_groups(self) -> list[frozenset[str]]:
+        return [frozenset(cell.meta.cell_id for cell in self.engine_cells)] if self.engine_cells else []
+
+    @property
     def engine_worker_types(self) -> list[WorkerType]:
         return [WorkerType.REGULAR for _ in self.engine_cells]
 
@@ -977,6 +981,7 @@ class TestUpdatableModelSelection:
             engine_gpu_offsets=[8],
             engine_cell_ids=["eval-cell"],
             snapshot_cell_id_to_hashes={"eval-cell": "eval-incarnation"},
+            publish_groups=[frozenset({"eval-cell"})],
             receiver_pool="eval",
             engine_worker_types=[WorkerType.REGULAR],
         )
@@ -1215,6 +1220,7 @@ class TestUpdatableEnginesPayload:
             engine_gpu_offsets=[0, 2],
             engine_cell_ids=["engine-0", "engine-1"],
             snapshot_cell_id_to_hashes={"engine-0": "hash-a", "engine-1": "hash-b"},
+            publish_groups=[frozenset({"engine-0", "engine-1"})],
             receiver_pool=receiver_pool,
         )
 
@@ -1224,6 +1230,7 @@ class TestUpdatableEnginesPayload:
             engine_gpu_offsets=[2],
             engine_cell_ids=["engine-1"],
             snapshot_cell_id_to_hashes={"engine-1": "hash-b"},
+            publish_groups=[frozenset({"engine-0", "engine-1"})],
             receiver_pool=receiver_pool,
         )
 
@@ -1255,6 +1262,7 @@ class TestUpdatableEnginesPayload:
             engine_gpu_offsets=[0, 2],
             engine_cell_ids=["engine-0", "engine-1"],
             snapshot_cell_id_to_hashes={"engine-0": "hash-a", "engine-1": "hash-b"},
+            publish_groups=[frozenset({"engine-0", "engine-1"})],
             engine_worker_types=[WorkerType.REGULAR, WorkerType.REGULAR],
         )
 
@@ -1291,6 +1299,7 @@ class TestUpdatableEnginesPayload:
             engine_gpu_offsets=[0],
             engine_cell_ids=["engine-0"],
             snapshot_cell_id_to_hashes={"engine-0": "hash-a"},
+            publish_groups=[frozenset({"engine-0"})],
         )
         payload[field] = []
 
@@ -1306,6 +1315,7 @@ class TestUpdatableEnginesPayload:
                 engine_gpu_offsets=[0, 1],
                 engine_cell_ids=["engine-0", "engine-0"],
                 snapshot_cell_id_to_hashes={"engine-0": "hash-a"},
+                publish_groups=[frozenset({"engine-0"})],
             )
 
     def test_a_snapshot_that_misses_an_engine_is_rejected(self):
@@ -1317,6 +1327,7 @@ class TestUpdatableEnginesPayload:
                 engine_gpu_offsets=[0, 1],
                 engine_cell_ids=["engine-0", "engine-1"],
                 snapshot_cell_id_to_hashes={"engine-0": "hash-a"},
+                publish_groups=[frozenset({"engine-0", "engine-1"})],
             )
 
     def test_a_snapshot_naming_a_foreign_cell_is_rejected(self):
@@ -1328,6 +1339,7 @@ class TestUpdatableEnginesPayload:
                 engine_gpu_offsets=[0],
                 engine_cell_ids=["engine-0"],
                 snapshot_cell_id_to_hashes={"engine-0": "hash-a", "engine-9": "hash-b"},
+                publish_groups=[frozenset({"engine-0"})],
             )
 
     @pytest.mark.parametrize("gpu_count", [0, -1, True])
@@ -1340,6 +1352,7 @@ class TestUpdatableEnginesPayload:
                 engine_gpu_offsets=[0],
                 engine_cell_ids=["engine-0"],
                 snapshot_cell_id_to_hashes={"engine-0": "hash-a"},
+                publish_groups=[frozenset({"engine-0"})],
             )
 
     @pytest.mark.asyncio
