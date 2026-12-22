@@ -28,7 +28,7 @@ from tests.fast.fixtures.session_fixtures import make_session_server_config
 from tests.fast.rollout.session.test_samples import _make_record, _routed_experts, _store_record
 from tests.fast.utils.output_store.test_plan import fake_store_refs
 
-from miles.rollout.session.errors import OutputStoreContractError, TokenizationError
+from miles.rollout.session.errors import OutputStoreContractError, SGLangOutputContractError, TokenizationError
 from miles.rollout.session.samples.codec import COMPUTED_FIELDS_V2, decode_samples_and_merge_input_sample
 from miles.rollout.session.sessions import setup_session_routes
 from miles.rollout.session.v2.core import SessionCoreV2
@@ -480,6 +480,16 @@ async def test_missing_store_ref_is_an_output_store_contract_error(core, monkeyp
     del record.response["choices"][0]["meta_info"][OUTPUT_STORE_REF_KEY]
     sid = await _make_session(core, [record], [1, 2, 3, 10, 11])
     with pytest.raises(OutputStoreContractError, match="output store ref has none"):
+        await _collect_via_op(core, sid)
+
+
+async def test_missing_sglang_output_is_a_contract_error(core):
+    """A response without the flat sampling mask the request asked for (an SGLang or router build that does not return
+    it) reaches the client as 424, which stops the rollout, not as a retried 422."""
+    record = _make_record([1, 2, 3], [10, 11], sampling_masks=[[10, 12], [11]], sampling_log_probs=[-0.5, -0.6])
+    del record.response["choices"][0]["meta_info"]["output_token_sampling_mask_flat_b64"]
+    sid = await _make_session(core, [record], [1, 2, 3, 10, 11])
+    with pytest.raises(SGLangOutputContractError, match="missing output_token_sampling_mask_flat_b64"):
         await _collect_via_op(core, sid)
 
 

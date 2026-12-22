@@ -27,7 +27,7 @@ from tests.fast.rollout.session.test_samples import _make_record, _routed_expert
 from tests.fast.utils.output_store.test_plan import fake_store_refs
 
 from miles.rollout.session.core import SessionCore
-from miles.rollout.session.errors import OutputStoreContractError
+from miles.rollout.session.errors import OutputStoreContractError, SGLangOutputContractError
 from miles.rollout.session.linear_trajectory import SessionRegistry
 from miles.rollout.session.samples.codec import decode_samples_and_merge_input_sample
 from miles.rollout.session.sessions import setup_session_routes
@@ -454,6 +454,16 @@ async def test_store_gap_is_an_output_store_contract_error(addition_core, monkey
     sid = await _make_session(addition_core, records, _ACCUMULATED)
     with pytest.raises(OutputStoreContractError, match="continues from row 5, but only 4 rows precede it"):
         await _collect_via_op(addition_core, sid)
+
+
+async def test_missing_sglang_output_is_a_contract_error(core):
+    """A response without the flat sampling mask the request asked for (an SGLang or router build that does not return
+    it) reaches the client as 424, which stops the rollout, not as a retried 422."""
+    record = _make_record([1, 2, 3], [10, 11], sampling_masks=[[10, 12], [11]], sampling_log_probs=[-0.5, -0.6])
+    del record.response["choices"][0]["meta_info"]["output_token_sampling_mask_flat_b64"]
+    sid = await _make_session(core, [record], [1, 2, 3, 10, 11])
+    with pytest.raises(SGLangOutputContractError, match="missing output_token_sampling_mask_flat_b64"):
+        await _collect_via_op(core, sid)
 
 
 # ── empty_reason discriminator ──

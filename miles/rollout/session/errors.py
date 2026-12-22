@@ -12,6 +12,7 @@ SessionError (base)
 │   └── RoutingReplayForcingRefusedError → 503  routing replay forcing refused the turn
 └── SessionContractError       → 424  a contract the rollout depends on is broken; the rollout stops
     ├── OutputStoreContractError          output store contract broken
+    ├── SGLangOutputContractError         SGLang responses lack an output a launch-time feature needs
     └── RoutingReplayForcingContractError routing replay forcing never reached a forcing engine
 """
 
@@ -82,6 +83,11 @@ class SessionContractError(SessionError):
 
 class OutputStoreContractError(SessionContractError):
     """Raised for a ``StorePlanError``: the output store contract is broken, so retrying cannot fix it."""
+
+
+class SGLangOutputContractError(SessionContractError):
+    """Raised for a ``MissingSGLangOutputError``: the engine or router build does not return an output the run's
+    features need, so every later session fails the same way."""
 
 
 class RoutingReplayForcingContractError(SessionContractError):
