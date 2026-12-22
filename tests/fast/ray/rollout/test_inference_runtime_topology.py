@@ -15,7 +15,6 @@ from miles.rollout.base_types import RolloutFnInput
 from miles.utils.args.component_rollout import InferenceRuntimeImmutState, InferenceRuntimeMutState
 from miles.utils.args.runtime import RolloutConfig
 from miles.utils.context_lock import ContextLock
-from miles.utils.init_once import InitOnce
 
 
 @pytest.mark.parametrize("include_eval", [False, True])
@@ -94,13 +93,13 @@ async def test_external_rollout_workers_keep_runtime_counts_without_contacting_a
 
 async def test_initial_http_client_observes_the_first_controller_topology(monkeypatch: pytest.MonkeyPatch) -> None:
     """The first HTTP pool is sized after discovery rather than from the configuration's empty runtime state."""
-    worker = object.__new__(RolloutExecutor)
-    worker.args = RolloutConfig.slice_from(parse_megatron_test_config())
-    worker._init_once = InitOnce(debug_owner_name="runtime-topology-test")
-    worker._router_providers = []
-    worker._session_server_provider = None
-    worker._inference_controller_provider = _ControllerProvider(
-        _SnapshotController([InferenceRuntimeImmutState(engine_count=2, gpu_count=4)])
+    worker = RolloutExecutor(
+        args=RolloutConfig.slice_from(parse_megatron_test_config()),
+        router_providers=[],
+        session_server_provider=None,
+        inference_controller_provider=_ControllerProvider(
+            _SnapshotController([InferenceRuntimeImmutState(engine_count=2, gpu_count=4)])
+        ),
     )
     observed: list[tuple[int, int]] = []
 

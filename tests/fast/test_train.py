@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 import train as train_driver
+from tests.fast.fixtures.args_fixtures import parser_defaults, resolve_parse_boundary_configs
 from tests.fast.fixtures.driver_fakes import (
     FakeInferenceController,
     FakeObjectStore,
@@ -13,57 +14,27 @@ from tests.fast.fixtures.driver_fakes import (
     FakeWorkerManager,
 )
 
-from miles.backends.megatron_utils.megatron_config import MegatronConfig, MegatronTrainerConfig
+from miles.backends.megatron_utils.megatron_config import MegatronTrainerConfig
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.ray import placement_group, wiring
 from miles.utils import object_store
 from miles.utils.async_utils import with_disposer
+from miles.utils.function_registry import function_registry
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
+from miles.utils.workers import ray_worker_manager
 
 
 def _make_args(**overrides: Any) -> SimpleNamespace:
-    args = SimpleNamespace(
-        api_server_host="127.0.0.1",
-        api_server_port=None,
-        check_weight_update_allow_quant_error=False,
-        check_weight_update_equal=False,
-        check_weight_update_selector=None,
-        check_weight_update_skip_list=None,
-        colocate_memory_peak_device="cpu",
-        debug_exit_after_rollout=None,
-        eval_interval=None,
-        eval_uses_snapshots=False,
+    args = SimpleNamespace(**parser_defaults())
+    defaults: dict[str, Any] = dict(
         ft_components=[],
-        fully_async=False,
         hf_checkpoint="/base/checkpoint",
-        num_critic_only_steps=0,
         num_rollout=0,
-        offload_rollout=False,
-        offload_rollout_level="",
-        offload_train=False,
-        save_interval=None,
-        keep_recent_checkpoints=None,
-        save_trigger_sentinel=None,
-        skip_eval_before_train=False,
         start_rollout_id=0,
-        use_critic=False,
     )
-    for key, value in overrides.items():
+    for key, value in {**defaults, **overrides}.items():
         setattr(args, key, value)
-    args.raw_megatron = MegatronConfig(
-        trainers=[
-            MegatronTrainerConfig(
-                trainer_id=role,
-                model_id=None,
-                role=role,
-                actor_index=0 if role == "actor" else None,
-                overrides={},
-            )
-            for role in (["actor", "critic"] if args.use_critic else ["actor"])
-        ],
-        base_args={},
-    )
-    return args
+    return resolve_parse_boundary_configs(args)
 
 
 def _startup_info(args: SimpleNamespace) -> ArgvOrchestratorStartupInfo:
@@ -109,9 +80,15 @@ def _install_driver_fakes(
         return rollout, components.actor_model, components.critic_model
 
     async def update_weights(
-        _args: Any, _model: Any, _executor: Any, _inference_controller: Any, *, rollout_id: int | None = None
+        _args: Any,
+        _model: Any,
+        _executor: Any,
+        _inference_controller: Any,
+        *,
+        rollout_id: int | None = None,
+        export_dir: str | None = None,
     ) -> None:
-        events.append(f"update_weights:{rollout_id}")
+        events.append(f"update_weights:{rollout_id}" + ("+export" if export_dir is not None else ""))
 
     monkeypatch.setattr(train_driver, "init_orchestration_script", lambda _startup_info, *, disposer: capability)
     monkeypatch.setattr(train_driver, "create_trainer_handles", create_trainer_handles)
@@ -304,7 +281,7 @@ class TestCheckpointPublication:
         args = _make_args(num_rollout=1, save_interval=20)
         components = _install_driver_fakes(monkeypatch, args, events)
 
-        async def fail_rollout_save(rollout_id):
+        async def fail_rollout_save(rollout_id, *, save_subdir):
             raise OSError("rollout state write failed")
 
         components.rollout_executor.save = fail_rollout_save
@@ -313,6 +290,60 @@ class TestCheckpointPublication:
             await with_disposer(train_driver.train, _startup_info(args))
 
         assert components.actor_model.saved == []
+
+
+class _ExportingCheckpointer:
+    """Saves nothing and exports on every rollout, recording the calls the loop makes."""
+
+    def __init__(self, context, export_root) -> None:
+        self.context = context
+        self.export_root = export_root
+        self.calls: list = []
+
+    def save_due(self, rollout_id: int) -> bool:
+        return False
+
+    def scheduled_save_due(self, rollout_id: int) -> bool:
+        return False
+
+    def exports_engine_weights(self, rollout_id: int) -> bool:
+        return True
+
+    async def after_train(self, rollout_id: int) -> None:
+        self.calls.append(("after_train", rollout_id))
+
+    async def engine_weights_export_dir(self, rollout_id: int) -> str:
+        return f"{self.export_root}/{rollout_id}"
+
+    async def after_update_weights(self, rollout_id: int) -> None:
+        self.calls.append(("after_update_weights", rollout_id))
+
+    async def close(self, succeeded: bool) -> None:
+        self.calls.append(("close", succeeded))
+
+
+class TestInstalledCheckpointer:
+    async def test_an_installed_checkpointer_gets_the_trainers_and_drives_the_export(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ):
+        """The last rollout updates the engines only for the export, which rides on that update."""
+        events: list[str] = []
+        installed: list[_ExportingCheckpointer] = []
+        args = _make_args(num_rollout=1, custom_checkpointer_path="tests.fast.exporting_checkpointer")
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        def factory(factory_args, context):
+            installed.append(_ExportingCheckpointer(context, tmp_path))
+            return installed[-1]
+
+        with function_registry.temporary("tests.fast.exporting_checkpointer", factory):
+            await with_disposer(train_driver.train, _startup_info(args))
+
+        (checkpointer,) = installed
+        assert checkpointer.context.trainers == [components.actor_model]
+        assert checkpointer.context.weights_exporter is components.actor_model
+        assert "update_weights:0+export" in events
+        assert checkpointer.calls == [("after_train", 0), ("after_update_weights", 0), ("close", True)]
 
 
 class TestTerminalLifecycle:
@@ -391,10 +422,10 @@ class TestTerminalLifecycle:
         _install_driver_fakes(monkeypatch, args, events)
 
         def init_orchestration_script(_startup_info: ArgvOrchestratorStartupInfo, *, disposer: Any) -> None:
-            disposer.add(partial(wiring.shutdown_worker_manager, manager))
+            disposer.add(partial(wiring.shutdown_worker_manager, manager.launched))
 
         monkeypatch.setattr(train_driver, "init_orchestration_script", init_orchestration_script)
-        monkeypatch.setattr(wiring.ray, "kill", manager.kill)
+        monkeypatch.setattr(ray_worker_manager.ray, "kill", manager.kill)
 
         await with_disposer(train_driver.train, _startup_info(args))
 

@@ -1,4 +1,5 @@
-"""Causal attention over packed sequences on TPU: JAX's Pallas splash-attention kernel, called through torch_tpu.
+"""Causal or sliding-window attention over packed sequences on TPU, called through torch_tpu: JAX's Pallas
+splash-attention kernel for causal attention, `miles.kernels.tpu.band_attention` for a sliding window.
 
 The torch ops wrap the JAX functions with torch_tpu's Pallas bridge, as sglang-torchtpu does
 (sglang_tpu/attention_pallas.py). Skipping the q/kv blocks that share no segment follows google-pytorch/torchtitan
@@ -16,6 +17,7 @@ from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_ma
 from torch_tpu._internal import pallas
 
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK as BLOCK
+from miles.kernels.tpu.band_attention import band_backward, band_forward
 
 
 def _skip_blocks_across_segments(mask_info, segment_ids, block_q: int, block_kv: int, *, is_dkv: bool):
@@ -64,34 +66,50 @@ def _scaled(x):
 
 
 def _forward(
-    q: jax.Array, k: jax.Array, v: jax.Array, segment_ids: jax.Array, *, interpret: bool = False
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    segment_ids: jax.Array,
+    *,
+    sinks: jax.Array | None = None,
+    window_size: int | None = None,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK)
-    kw = kernel.kwargs
+    if window_size is not None:
+        out, lse = band_forward(_scaled(q), k, v, segment_ids, window=window_size, interpret=interpret)
+    else:
+        block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK)
+        kw = kernel.kwargs
 
-    def one(q, k, v, seg):
-        info = _skip_blocks_across_segments(
-            kernel.fwd_mask_info, seg, block_sizes.block_q, block_sizes.block_kv, is_dkv=False
-        )
-        out, (lse,) = sk._splash_attention_forward(
-            info,
-            q,
-            k,
-            v,
-            segment_ids=sk.SegmentIds(q=seg, kv=seg),
-            sinks=None,
-            mask_value=kw.get("mask_value", sk.DEFAULT_MASK_VALUE),
-            is_mqa=False,
-            block_sizes=block_sizes,
-            residual_checkpoint_name=kw.get("residual_checkpoint_name"),
-            save_residuals=True,
-            mask_function=kw.get("mask_function"),
-            attn_logits_soft_cap=kw.get("attn_logits_soft_cap"),
-            interpret=interpret,
-        )
-        return out, lse
+        def one(q, k, v, seg):
+            info = _skip_blocks_across_segments(
+                kernel.fwd_mask_info, seg, block_sizes.block_q, block_sizes.block_kv, is_dkv=False
+            )
+            out, (lse,) = sk._splash_attention_forward(
+                info,
+                q,
+                k,
+                v,
+                segment_ids=sk.SegmentIds(q=seg, kv=seg),
+                sinks=None,
+                mask_value=kw.get("mask_value", sk.DEFAULT_MASK_VALUE),
+                is_mqa=False,
+                block_sizes=block_sizes,
+                residual_checkpoint_name=kw.get("residual_checkpoint_name"),
+                save_residuals=True,
+                mask_function=kw.get("mask_function"),
+                attn_logits_soft_cap=kw.get("attn_logits_soft_cap"),
+                interpret=interpret,
+            )
+            return out, lse
 
-    return jax.vmap(one)(_scaled(q), k, v, segment_ids)
+        out, lse = jax.vmap(one)(_scaled(q), k, v, segment_ids)
+
+    if sinks is not None:
+        sinks_f32 = sinks.astype(jnp.float32)[None, :, None]
+        out = (out.astype(jnp.float32) * jax.nn.sigmoid(lse - sinks_f32)[..., None]).astype(out.dtype)
+        lse = jnp.logaddexp(lse, sinks_f32)
+    return out, lse
 
 
 def _backward(
@@ -103,75 +121,52 @@ def _backward(
     grad_out: jax.Array,
     segment_ids: jax.Array,
     *,
+    sinks: jax.Array | None = None,
+    window_size: int | None = None,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK)
-    kw = kernel.kwargs
-
-    def one(q, k, v, out, lse, grad_out, seg):
-        info = _skip_blocks_across_segments(
-            kernel.dkv_mask_info, seg, block_sizes.block_q_dkv, block_sizes.block_kv_dkv, is_dkv=True
+) -> tuple[jax.Array, ...]:
+    if window_size is not None:
+        dq, dk, dv = band_backward(
+            _scaled(q), k, v, out, lse, grad_out, segment_ids, window=window_size, interpret=interpret
         )
-        residuals = (q, k, v, sk.SegmentIds(q=seg, kv=seg), None, out, lse, None, info)
-        grads = sk._splash_attention_bwd(
-            save_residuals=False,
-            mask_value=kw.get("mask_value", sk.DEFAULT_MASK_VALUE),
-            is_mqa=False,
-            block_sizes=block_sizes,
-            residual_checkpoint_name=kw.get("residual_checkpoint_name"),
-            mask_function=kw.get("mask_function"),
-            attn_logits_soft_cap=kw.get("attn_logits_soft_cap"),
-            interpret=interpret,
-            res=residuals,
-            do=grad_out,
+        dq = _scaled(dq)
+    else:
+        block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK)
+        kw = kernel.kwargs
+
+        def one(q, k, v, out, lse, grad_out, seg):
+            info = _skip_blocks_across_segments(
+                kernel.dkv_mask_info, seg, block_sizes.block_q_dkv, block_sizes.block_kv_dkv, is_dkv=True
+            )
+            residuals = (q, k, v, sk.SegmentIds(q=seg, kv=seg), None, out, lse, None, info)
+            grads = sk._splash_attention_bwd(
+                save_residuals=False,
+                mask_value=kw.get("mask_value", sk.DEFAULT_MASK_VALUE),
+                is_mqa=False,
+                block_sizes=block_sizes,
+                residual_checkpoint_name=kw.get("residual_checkpoint_name"),
+                mask_function=kw.get("mask_function"),
+                attn_logits_soft_cap=kw.get("attn_logits_soft_cap"),
+                interpret=interpret,
+                res=residuals,
+                do=grad_out,
+            )
+            return grads[3], grads[4], grads[5]
+
+        _, (dq, dk, dv) = jax.lax.scan(
+            lambda carry, xs: (carry, one(*xs)), None, (_scaled(q), k, v, out, lse, grad_out, segment_ids)
         )
-        return grads[3], grads[4], grads[5]
+        dq = _scaled(dq)
 
-    _, (dq, dk, dv) = jax.lax.scan(
-        lambda carry, xs: (carry, one(*xs)), None, (_scaled(q), k, v, out, lse, grad_out, segment_ids)
-    )
-    return _scaled(dq), dk, dv
-
-
-# torch_tpu's Pallas bridge traces every parameter of the function it is given, so a static flag such as `interpret`
-# would arrive as a tracer: the registered kernels take tensors only
-def _forward_on_tpu(q: jax.Array, k: jax.Array, v: jax.Array, segment_ids: jax.Array) -> tuple[jax.Array, jax.Array]:
-    return _forward(q, k, v, segment_ids)
-
-
-def _backward_on_tpu(
-    q: jax.Array,
-    k: jax.Array,
-    v: jax.Array,
-    out: jax.Array,
-    lse: jax.Array,
-    grad_out: jax.Array,
-    segment_ids: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    return _backward(q, k, v, out, lse, grad_out, segment_ids)
-
-
-# registered at import, outside any compiled region. custom_jax_kernel, not jax_op: jax_op exports the function, and
-# the splash mask metadata it closes over then counts as extra inputs
-_forward_op = torch.library.custom_op(
-    "miles_tpu::flash_attention_fwd",
-    pallas.custom_jax_kernel(jax.jit(_forward_on_tpu), name="flash_attention_fwd"),
-    mutates_args=(),
-    schema="(Tensor q, Tensor k, Tensor v, Tensor segment_ids) -> (Tensor, Tensor)",
-)
-_backward_op = torch.library.custom_op(
-    "miles_tpu::flash_attention_bwd",
-    pallas.custom_jax_kernel(jax.jit(_backward_on_tpu), name="flash_attention_bwd"),
-    mutates_args=(),
-    schema="(Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, Tensor grad_out, Tensor segment_ids)"
-    " -> (Tensor, Tensor, Tensor)",
-)
-_forward_op.register_fake(
-    lambda q, k, v, segment_ids: (torch.empty_like(q), q.new_empty(q.shape[:3], dtype=torch.float32))
-)
-_backward_op.register_fake(
-    lambda q, k, v, out, lse, grad_out, segment_ids: (torch.empty_like(q), torch.empty_like(k), torch.empty_like(v))
-)
+    if sinks is not None:
+        # out and lse are already post-sink, so splash/band backward computes exact dq, dk, dv with p = exp(s - lse)
+        # and delta = sum(out * grad_out). The sink's softmax probability is exp(sinks - lse) with value 0.
+        delta = jnp.sum(out.astype(jnp.float32) * grad_out.astype(jnp.float32), axis=-1)
+        dsinks = -jnp.sum(jnp.exp(sinks.astype(jnp.float32)[None, :, None] - lse) * delta, axis=(0, 2)).astype(
+            sinks.dtype
+        )
+        return dq, dk, dv, dsinks
+    return dq, dk, dv
 
 
 def _setup_context(ctx, inputs, output):
@@ -179,13 +174,123 @@ def _setup_context(ctx, inputs, output):
     ctx.save_for_backward(q, k, v, output[0], output[1], segment_ids)
 
 
-def _grad(ctx, grad_out, grad_lse):
-    q, k, v, out, lse, segment_ids = ctx.saved_tensors
-    dq, dk, dv = _backward_op(q, k, v, out, lse, grad_out.contiguous(), segment_ids)
-    return dq, dk, dv, None
+def _setup_sinks_context(ctx, inputs, output):
+    q, k, v, sinks, segment_ids = inputs
+    ctx.save_for_backward(q, k, v, sinks, output[0], output[1], segment_ids)
 
 
-_forward_op.register_autograd(_grad, setup_context=_setup_context)
+@functools.cache
+def _register_ops(window_size: int | None, *, with_sinks: bool = False):
+    """Register the forward and backward torch ops of one mask, with the backward as the forward's autograd."""
+    suffix = "" if window_size is None else f"_window{window_size}"
+    if with_sinks:
+        suffix = f"_sinks{suffix}"
+
+    # torch_tpu's Pallas bridge traces every parameter of the function it is given, so static settings such as
+    # `interpret` or the window would arrive as tracers: the registered kernels take tensors only.
+    # custom_jax_kernel, not jax_op: jax_op exports the function, and the splash mask metadata it closes over then
+    # counts as extra inputs.
+    if with_sinks:
+
+        def forward_on_tpu(
+            q: jax.Array, k: jax.Array, v: jax.Array, sinks: jax.Array, segment_ids: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return _forward(q, k, v, segment_ids, sinks=sinks, window_size=window_size)
+
+        def backward_on_tpu(
+            q: jax.Array,
+            k: jax.Array,
+            v: jax.Array,
+            sinks: jax.Array,
+            out: jax.Array,
+            lse: jax.Array,
+            grad_out: jax.Array,
+            segment_ids: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _backward(q, k, v, out, lse, grad_out, segment_ids, sinks=sinks, window_size=window_size)
+
+        fwd_schema = "(Tensor q, Tensor k, Tensor v, Tensor sinks, Tensor segment_ids) -> (Tensor, Tensor)"
+        bwd_schema = (
+            "(Tensor q, Tensor k, Tensor v, Tensor sinks, Tensor out, Tensor lse, Tensor grad_out, Tensor segment_ids)"
+            " -> (Tensor, Tensor, Tensor, Tensor)"
+        )
+
+        def fwd_fake(q, k, v, sinks, segment_ids):
+            return q.new_empty((*q.shape[:3], v.shape[-1])), q.new_empty(q.shape[:3], dtype=torch.float32)
+
+        def bwd_fake(q, k, v, sinks, out, lse, grad_out, segment_ids):
+            return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v), torch.empty_like(sinks)
+
+        setup_ctx = _setup_sinks_context
+    else:
+
+        def forward_on_tpu(
+            q: jax.Array, k: jax.Array, v: jax.Array, segment_ids: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return _forward(q, k, v, segment_ids, window_size=window_size)
+
+        def backward_on_tpu(
+            q: jax.Array,
+            k: jax.Array,
+            v: jax.Array,
+            out: jax.Array,
+            lse: jax.Array,
+            grad_out: jax.Array,
+            segment_ids: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return _backward(q, k, v, out, lse, grad_out, segment_ids, window_size=window_size)
+
+        fwd_schema = "(Tensor q, Tensor k, Tensor v, Tensor segment_ids) -> (Tensor, Tensor)"
+        bwd_schema = (
+            "(Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, Tensor grad_out, Tensor segment_ids)"
+            " -> (Tensor, Tensor, Tensor)"
+        )
+
+        def fwd_fake(q, k, v, segment_ids):
+            return q.new_empty((*q.shape[:3], v.shape[-1])), q.new_empty(q.shape[:3], dtype=torch.float32)
+
+        def bwd_fake(q, k, v, out, lse, grad_out, segment_ids):
+            return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+        setup_ctx = _setup_context
+
+    forward_op = torch.library.custom_op(
+        f"miles_tpu::flash_attention_fwd{suffix}",
+        pallas.custom_jax_kernel(jax.jit(forward_on_tpu), name=f"flash_attention_fwd{suffix}"),
+        mutates_args=(),
+        schema=fwd_schema,
+    )
+    backward_op = torch.library.custom_op(
+        f"miles_tpu::flash_attention_bwd{suffix}",
+        pallas.custom_jax_kernel(jax.jit(backward_on_tpu), name=f"flash_attention_bwd{suffix}"),
+        mutates_args=(),
+        schema=bwd_schema,
+    )
+    forward_op.register_fake(fwd_fake)
+    backward_op.register_fake(bwd_fake)
+
+    def grad(ctx, grad_out, grad_lse):
+        *inputs, out, lse, segment_ids = ctx.saved_tensors
+        return (*backward_op(*inputs, out, lse, grad_out.contiguous(), segment_ids), None)
+
+    forward_op.register_autograd(grad, setup_context=setup_ctx)
+    return forward_op, backward_op
+
+
+# the causal ops at import: a compiled region cannot register ops
+_forward_op, _backward_op = _register_ops(None)
+_sinks_forward_op, _sinks_backward_op = _register_ops(None, with_sinks=True)
+
+
+def _flash_attention(q, k, v, *, segment_ids, forward_op, sinks_forward_op, sinks=None, scale=None) -> torch.Tensor:
+    head_dim = q.shape[-1]
+    if scale is not None and abs(scale * math.sqrt(head_dim) - 1.0) > 1e-6:
+        q = q * (scale * math.sqrt(head_dim))  # the kernel applies 1/sqrt(head_dim)
+    if sinks is not None:
+        out, _ = sinks_forward_op(q.contiguous(), k.contiguous(), v.contiguous(), sinks.contiguous(), segment_ids)
+        return out
+    out, _ = forward_op(q.contiguous(), k.contiguous(), v.contiguous(), segment_ids)
+    return out
 
 
 def flash_attention(
@@ -194,12 +299,83 @@ def flash_attention(
     v: torch.Tensor,
     *,
     segment_ids: torch.Tensor,
+    sinks: torch.Tensor | None = None,
     scale: float | None = None,
 ) -> torch.Tensor:
     """Causal attention within each segment, GQA included. q: [B, Hq, L, D]; k, v: [B, Hkv, L, D];
-    segment_ids: [B, L] int32, non-decreasing, L a multiple of `BLOCK`."""
-    head_dim = q.shape[-1]
-    if scale is not None and abs(scale * math.sqrt(head_dim) - 1.0) > 1e-6:
-        q = q * (scale * math.sqrt(head_dim))  # the kernel applies 1/sqrt(head_dim)
-    out, _ = _forward_op(q.contiguous(), k.contiguous(), v.contiguous(), segment_ids)
-    return out
+    segment_ids: [B, L] int32, non-decreasing, L a multiple of `BLOCK`; optional sinks: [Hq]."""
+    return _flash_attention(
+        q,
+        k,
+        v,
+        segment_ids=segment_ids,
+        sinks=sinks,
+        scale=scale,
+        forward_op=_forward_op,
+        sinks_forward_op=_sinks_forward_op,
+    )
+
+
+@functools.cache
+def sliding_window_flash_attention(window_size: int):
+    """`flash_attention` where each token sees itself and the `window_size - 1` tokens before it. Call it outside
+    any compiled region: the first call for a window registers that window's torch ops."""
+    forward_op, _ = _register_ops(window_size)
+    sinks_forward_op, _ = _register_ops(window_size, with_sinks=True)
+    return functools.partial(_flash_attention, forward_op=forward_op, sinks_forward_op=sinks_forward_op)
+
+
+def _bhtd(x: torch.Tensor) -> torch.Tensor:
+    return x.transpose(0, 1).unsqueeze(0)
+
+
+def _thd(x: torch.Tensor) -> torch.Tensor:
+    return x.squeeze(0).transpose(0, 1)
+
+
+def _packed_training(q, k, v, segment_ids, *, kernel, sinks=None, scale=None):
+    qk_dim, value_dim = q.shape[-1], v.shape[-1]
+    if qk_dim != value_dim:
+        # MLA materializes 192-wide Q/K and 128-wide V. Splash accepts separate lane-aligned widths.
+        if k.shape[-1] != qk_dim:
+            raise ValueError("packed attention requires matching query and key widths")
+        width = math.ceil(max(qk_dim, value_dim) / 128) * 128
+        q, k = (torch.nn.functional.pad(x, (0, width - qk_dim)) for x in (q, k))
+        if kernel is not flash_attention or value_dim % 128:
+            v = torch.nn.functional.pad(v, (0, width - value_dim))
+        if scale is None:
+            scale = qk_dim**-0.5
+    out = kernel(_bhtd(q), _bhtd(k), _bhtd(v), segment_ids=segment_ids.unsqueeze(0), sinks=sinks, scale=scale)
+    return _thd(out)[..., :value_dim] if qk_dim != value_dim else _thd(out)
+
+
+def bind_packed_attention(*, window_size: int | None = None, engine_forward=None):
+    """Bind before compilation. Both paths take [tokens, heads, dim] Q/K/V and per-token segment ids.
+
+    Training accepts sinks and scale. True on-policy also needs the segments' start offsets for the
+    engine, which only supports causal attention at head_dim**-0.5. Inject it to keep SGLang optional.
+    """
+    if engine_forward is None:
+        kernel = flash_attention if window_size is None else sliding_window_flash_attention(window_size)
+        return functools.partial(_packed_training, kernel=kernel)
+
+    if window_size is not None:
+        raise ValueError("true on-policy packed attention does not support a sliding window")
+
+    class _PackedAttention(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, q, k, v, segment_ids, starts):
+            ctx.save_for_backward(q, k, v, segment_ids)
+            return engine_forward(q, k, v, starts, q.shape[-1] ** -0.5)
+
+        @staticmethod
+        def backward(ctx, grad):
+            q, k, v, segment_ids = ctx.saved_tensors
+            q4, k4, v4, g4 = (_bhtd(x).contiguous() for x in (q, k, v, grad))
+            seg = segment_ids.unsqueeze(0)
+            # Recompute both residuals together: Splash's LSE belongs to its own output, not the engine's.
+            out, lse = _forward_op(q4, k4, v4, seg)
+            dq, dk, dv = _backward_op(q4, k4, v4, out, lse, g4, seg)
+            return _thd(dq), _thd(dk), _thd(dv), None, None
+
+    return _PackedAttention.apply

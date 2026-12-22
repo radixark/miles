@@ -28,6 +28,11 @@ from miles.utils.types import RolloutBatch
 DEFAULT_LM_HEAD_TILE_ROWS = 4096
 
 
+def lm_head_tile_rows(log_probs_chunk_size: int) -> int:
+    """Rows the output layer projects per tile: ``--log-probs-chunk-size`` when set, else the default."""
+    return log_probs_chunk_size if log_probs_chunk_size > 0 else DEFAULT_LM_HEAD_TILE_ROWS
+
+
 class LMHead(Protocol):
     """The micro-batch's output layer under `--log-probs-backend fused_lm_head` (megatron_utils.lm_head.LMHeadContext)."""
 
@@ -481,7 +486,7 @@ def _fused_log_probs_and_entropy(
             lm_head.project,
             rows,
             all_targets,
-            tile_rows=args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else DEFAULT_LM_HEAD_TILE_ROWS,
+            tile_rows=lm_head_tile_rows(args.log_probs_chunk_size),
             **common,
         )
     else:

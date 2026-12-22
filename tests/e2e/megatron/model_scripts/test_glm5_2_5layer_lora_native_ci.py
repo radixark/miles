@@ -16,7 +16,7 @@ register_cuda_ci(
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         model_name="GLM-5.2_5layer",
         model_dir="/root/models",
         num_nodes=1,

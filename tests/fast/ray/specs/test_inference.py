@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shlex
 import socket
 import sys
@@ -38,6 +39,7 @@ from miles.ray.specs.inference import (
     compute_inference_controller_provider,
     compute_inference_engine_env_vars,
     compute_router_pool_id,
+    compute_session_server_instance_id,
     inference_controller_worker_name,
 )
 from miles.rollout.session.config import SessionServerConfig
@@ -52,6 +54,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.place
 from miles.utils.function_registry import load_function
 from miles.utils.http_utils import GeneralHttpClientProvider
 from miles.utils.workers.argv_utils import parse_config_argv
+from miles.utils.workers.env_vars import CELL_INDEX_ENV_VAR
 from miles.utils.workers.registration.hub import RegistrationHub
 from miles.utils.workers.serving.utils import parse_serve_worker_config
 from miles.utils.workers.types import PlatformAccess
@@ -136,6 +139,7 @@ def _make_router_ctx(
         scaling=ScalingConfig(sglang_scaling=args.sglang_scaling),
         num_workers_per_cell=1,
         cell_index=0,
+        cell_index_in_command="0",
         worker_in_cell_index=0,
         self_addrs=dict(
             primary=HostAndPort(host=host, port=port),
@@ -366,6 +370,7 @@ class TestComputeSpecSessionServer:
             scaling=ScalingConfig(sglang_scaling=spec.args.sglang_scaling),
             num_workers_per_cell=1,
             cell_index=1,
+            cell_index_in_command="1",
             worker_in_cell_index=0,
             self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
             reachable_host="127.0.0.1",
@@ -411,6 +416,73 @@ class TestComputeSpecSessionServer:
         assert cells == {False: 2, True: 0}
 
 
+class TestSessionServerInstanceId:
+    NUM_PODS = 32
+
+    def _make_args(self, *, session_server_workers: int) -> Namespace:
+        args = _make_session_server_args(sglang_router_ip=None, sglang_router_port=None)
+        args.session_server_workers = session_server_workers
+        return args
+
+    def _launch_argv(self, args: Namespace, *, cell_index: int) -> list[str]:
+        spec = spec_session_server(args)
+        ctx = LaunchCommandContext(
+            args=spec.args,
+            scaling=ScalingConfig(sglang_scaling=spec.args.sglang_scaling),
+            num_workers_per_cell=1,
+            cell_index=cell_index,
+            cell_index_in_command=str(cell_index),
+            worker_in_cell_index=0,
+            self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
+            reachable_host="127.0.0.1",
+            pool_addrs={compute_router_pool_id(0): [dict(primary=HostAndPort(host="127.0.0.1", port=3000))]},
+            gpu_ids=[],
+            local_gpu_ids=[],
+        )
+        return shlex.split(spec.launch_command(ctx))
+
+    def test_every_kubernetes_pod_reports_the_id_the_rollout_side_expects_of_it(self):
+        """One command is rendered for the whole pool, so each pod's index must come from its own environment."""
+        args = self._make_args(session_server_workers=self.NUM_PODS)
+        spec = spec_session_server(args)
+        specs = [spec, _compute_spec_router(args, model_idx=0, model_cfg=_make_model_cfg("regular"))]
+
+        values = build_values(
+            specs,
+            _controller_layout(),
+            scaling=SCALING,
+            static_connections=compute_static_connections(specs, scaling=SCALING),
+        ).as_values()
+
+        (entry,) = [entry for entry in values["run"]["staticWorkers"] if entry["name"] == spec.name]
+        assert entry["replicas"] == self.NUM_PODS
+        config_argv = entry["command"][3:]
+        instance_ids = [
+            parse_config_argv(
+                SessionServerConfig,
+                [_expand_like_the_kubelet(argument, {CELL_INDEX_ENV_VAR: str(pod_index)}) for argument in config_argv],
+            ).instance_id
+            for pod_index in range(self.NUM_PODS)
+        ]
+        assert instance_ids == [compute_session_server_instance_id(args, str(index)) for index in range(self.NUM_PODS)]
+        assert len(set(instance_ids)) == self.NUM_PODS
+
+    @pytest.mark.parametrize("cell_index", [0, 1, 3])
+    def test_a_ray_cell_reports_the_index_it_is_launched_with(self, cell_index: int):
+        """Ray launches each cell with its own command, so the id is final when the command is built."""
+        args = self._make_args(session_server_workers=4)
+
+        argv = self._launch_argv(args, cell_index=cell_index)
+
+        config = parse_config_argv(SessionServerConfig, argv[3:])
+        assert config.instance_id == compute_session_server_instance_id(args, str(cell_index))
+        assert config.instance_id == f"{args.run_uuid}-{cell_index}"
+
+
+def _expand_like_the_kubelet(argument: str, env: dict[str, str]) -> str:
+    return re.sub(r"\$\(([A-Za-z_][A-Za-z0-9_]*)\)", lambda match: env.get(match.group(1), match.group(0)), argument)
+
+
 def _make_session_server_args(**overrides) -> Namespace:
     return make_args(
         use_session_server="v1",
@@ -448,6 +520,7 @@ class TestSessionServerAddressPinning:
             scaling=ScalingConfig(sglang_scaling=spec.args.sglang_scaling),
             num_workers_per_cell=1,
             cell_index=0,
+            cell_index_in_command="0",
             worker_in_cell_index=0,
             self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
             reachable_host="127.0.0.1",
@@ -476,6 +549,7 @@ class TestSessionServerInterpreterFlags:
             scaling=ScalingConfig(sglang_scaling=spec.args.sglang_scaling),
             num_workers_per_cell=1,
             cell_index=0,
+            cell_index_in_command="0",
             worker_in_cell_index=0,
             self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
             reachable_host="127.0.0.1",
@@ -499,6 +573,7 @@ class TestSessionServerInterpreterFlags:
             scaling=ScalingConfig(sglang_scaling=spec.args.sglang_scaling),
             num_workers_per_cell=1,
             cell_index=0,
+            cell_index_in_command="0",
             worker_in_cell_index=0,
             self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
             reachable_host="127.0.0.1",
@@ -519,6 +594,7 @@ class TestSessionServerRouterPoolLookup:
             scaling=ScalingConfig(sglang_scaling=args.sglang_scaling),
             num_workers_per_cell=1,
             cell_index=0,
+            cell_index_in_command="0",
             worker_in_cell_index=0,
             self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
             reachable_host="127.0.0.1",
@@ -590,7 +666,7 @@ class TestInferenceEngineEnvVars:
             fake_dumper_utils,
         )
 
-        envs = compute_inference_engine_env_vars(args, tp_size=1, pp_size=1, health_check_timeout_seconds=20)
+        envs = compute_inference_engine_env_vars(args, pp_size=1, health_check_timeout_seconds=20)
 
         assert get_sglang_env_calls == [args]
         assert envs["DUMPER_SERVER_PORT"] == "reuse"
@@ -601,7 +677,7 @@ class TestInferenceEngineEnvVars:
     def test_training_enforces_sampler_logprobs_on_workers(self, monkeypatch, loss_type):
         monkeypatch.setenv("SGLANG_RETURN_ORIGINAL_LOGPROB", "1")
         envs = compute_inference_engine_env_vars(
-            make_args(loss_type=loss_type), tp_size=1, pp_size=1, health_check_timeout_seconds=20
+            make_args(loss_type=loss_type), pp_size=1, health_check_timeout_seconds=20
         )
         assert envs["SGLANG_RETURN_ORIGINAL_LOGPROB"] == "0"
 
@@ -610,7 +686,7 @@ class TestInferenceEngineEnvVars:
         monkeypatch.setenv("SGLANG_JIT_DEEPGEMM_PRECOMPILE", "true")
         monkeypatch.setenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", "false")
 
-        envs = compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=1, health_check_timeout_seconds=20)
+        envs = compute_inference_engine_env_vars(make_args(), pp_size=1, health_check_timeout_seconds=20)
 
         assert envs["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] == "true"
         assert envs["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "false"
@@ -621,14 +697,14 @@ class TestInferenceEngineEnvVars:
         args = make_args()
         args.sglang_pp_layer_partition = "10,8,12,8"
 
-        envs = compute_inference_engine_env_vars(args, tp_size=1, pp_size=pp_size, health_check_timeout_seconds=20)
+        envs = compute_inference_engine_env_vars(args, pp_size=pp_size, health_check_timeout_seconds=20)
 
         assert envs.get("SGLANG_PP_LAYER_PARTITION") == expected
 
     def test_the_engine_gets_the_health_check_budget_its_cell_probes_with(self, monkeypatch):
         monkeypatch.setenv("SGLANG_HEALTH_CHECK_TIMEOUT", "600")
 
-        envs = compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=8, health_check_timeout_seconds=160)
+        envs = compute_inference_engine_env_vars(make_args(), pp_size=8, health_check_timeout_seconds=160)
 
         assert envs["SGLANG_HEALTH_CHECK_TIMEOUT"] == "160"
 
@@ -638,27 +714,11 @@ class TestInferenceEngineEnvVars:
         monkeypatch.delenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", raising=False)
         monkeypatch.delenv("SGLANG_TIMEOUT_KEEP_ALIVE", raising=False)
 
-        envs = compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=1, health_check_timeout_seconds=20)
+        envs = compute_inference_engine_env_vars(make_args(), pp_size=1, health_check_timeout_seconds=20)
 
         assert envs["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] == "false"
         assert envs["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"
         assert int(envs["SGLANG_TIMEOUT_KEEP_ALIVE"]) > GeneralHttpClientProvider._LIMITS.keepalive_expiry
-
-    def test_custom_all_reduce_v2_is_disabled_only_for_colocated_multi_gpu_engines(self, monkeypatch):
-        """Only a colocated engine spanning several gpus hits the v2 all-reduce conflict; disabling it elsewhere
-        silently gives up throughput."""
-        monkeypatch.delenv("SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2", raising=False)
-
-        def _value_for(*, colocate: bool, tp_size: int, pp_size: int = 1) -> str:
-            envs = compute_inference_engine_env_vars(
-                make_args(colocate=colocate), tp_size=tp_size, pp_size=pp_size, health_check_timeout_seconds=20
-            )
-            return envs["SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2"]
-
-        assert _value_for(colocate=True, tp_size=2) == "0"
-        assert _value_for(colocate=True, tp_size=1) == "1"
-        assert _value_for(colocate=True, tp_size=1, pp_size=2) == "1"
-        assert _value_for(colocate=False, tp_size=2) == "1"
 
 
 class TestSpecsInferenceEngine:
@@ -1138,6 +1198,7 @@ def _make_engine_ctx(
         scaling=scaling,
         num_workers_per_cell=spec.scheduling(scaling).num_workers_per_cell,
         cell_index=cell_index,
+        cell_index_in_command=str(cell_index),
         worker_in_cell_index=worker_in_cell_index,
         self_addrs=dict(
             primary=HostAndPort(host="10.0.0.1", port=30000),
@@ -1635,7 +1696,7 @@ class TestTheEngineEnvironment:
     def test_every_engine_is_told_to_report_its_own_env_vars(self) -> None:
         """Without the gate the engine answers /server_info with no env_vars, and the audit is empty."""
         assert (
-            compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=1, health_check_timeout_seconds=20)[
+            compute_inference_engine_env_vars(make_args(), pp_size=1, health_check_timeout_seconds=20)[
                 "SGLANG_EXPOSE_OWN_ENV_VARS"
             ]
             == "1"

@@ -685,6 +685,16 @@
           },
           "type": "object"
         },
+        "extraPythonPaths": {
+          "items": {
+            "not": {
+              "pattern": "(^|/)\\.\\.(/|$)"
+            },
+            "pattern": "^/",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "mooncake": {
           "$ref": "#/definitions/MooncakeSection"
         },

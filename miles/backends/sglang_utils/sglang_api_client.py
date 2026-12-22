@@ -358,10 +358,19 @@ class SGLangApiClient:
             {"lora_name": lora_name, "config_dict": config_dict, "pinned": pinned},
         )
 
-    async def load_lora_adapter(self, lora_name: str, lora_path: str, pinned: bool = False, upsert: bool = False):
+    async def load_lora_adapter(
+        self,
+        lora_name: str,
+        lora_path: str,
+        pinned: bool = False,
+        upsert: bool = False,
+        timeout: float | None = None,
+    ):
         """Load a PEFT adapter directory. With ``upsert``, a same-name adapter is replaced in place."""
         return await self._make_request(
-            "load_lora_adapter", {"lora_name": lora_name, "lora_path": lora_path, "pinned": pinned, "upsert": upsert}
+            "load_lora_adapter",
+            {"lora_name": lora_name, "lora_path": lora_path, "pinned": pinned, "upsert": upsert},
+            timeout=timeout,
         )
 
     async def release_memory_occupation(self, tags: list[str] = None):
@@ -397,17 +406,19 @@ class SGLangApiClient:
             payload["names"] = names
         return await self._make_request("weights_checker", payload)
 
-    async def pull_weights(self, target_version: int, local_checkpoint_dir: str, source_dir: str):
+    async def pull_weights(self, target_version: int, local_checkpoint_dir: str, source_dir: str, stream_id: str):
         """Have the engine sync every host it spans to target_version: each host pulls the
         published weights (a full checkpoint copied as-is, or deltas verified per-tensor and
         applied onto the local checkpoint) into its local checkpoint dir. The engine reloads
-        it afterwards via update_weights_from_disk."""
+        it afterwards via update_weights_from_disk. ``stream_id`` names the publisher whose
+        version numbers these are; a host holding another stream's checkpoint re-seeds it."""
         return await self._make_request(
             "pull_weights",
             {
                 "local_checkpoint_dir": local_checkpoint_dir,
                 "source_dir": source_dir,
                 "target_version": target_version,
+                "stream_id": stream_id,
             },
         )
 
@@ -505,6 +516,12 @@ class SGLangApiClient:
         """Open a weight-update session on the engine. sync_base=False declares an
         adapter-only session (no quant unpack; base tensors rejected)."""
         return await self._make_request("begin_weight_update", {"selector": selector, "sync_base": sync_base})
+
+    async def plugin_weight_update(self, handler: str, payload: dict, flush_cache: bool = False):
+        """Invoke a platform weight-update handler registered via /plugin_weight_update."""
+        return await self._make_request(
+            "plugin_weight_update", {"handler": handler, "payload": payload, "flush_cache": flush_cache}
+        )
 
     async def end_weight_update(self, expected_lora_checksums=None):
         """Close the weight-update session: re-finalize base weights (sync_base

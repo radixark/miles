@@ -640,6 +640,7 @@ class TestAssertColocateSupported:
         """What the launcher checks before rendering: whole-node pods and an inference pool_id that tiles."""
         _assert_colocate_supported(
             num_gpus_per_node=GPUS_PER_NODE,
+            trainer_num_gpus_per_node=GPUS_PER_NODE,
             gpus_per_inference_pod=8,
             gpus_per_trainer_pod=8,
         )
@@ -648,6 +649,7 @@ class TestAssertColocateSupported:
         """Several small inference pods may share one trainer node, each paired with the pod running there."""
         _assert_colocate_supported(
             num_gpus_per_node=GPUS_PER_NODE,
+            trainer_num_gpus_per_node=GPUS_PER_NODE,
             gpus_per_inference_pod=4,
             gpus_per_trainer_pod=8,
         )
@@ -664,6 +666,7 @@ class TestAssertColocateSupported:
         with pytest.raises(AssertionError, match="reaches past the node it is pinned to"):
             _assert_colocate_supported(
                 num_gpus_per_node=GPUS_PER_NODE,
+                trainer_num_gpus_per_node=GPUS_PER_NODE,
                 gpus_per_inference_pod=16,
                 gpus_per_trainer_pod=8,
             )
@@ -673,7 +676,18 @@ class TestAssertColocateSupported:
         with pytest.raises(AssertionError, match="sub-node pod"):
             _assert_colocate_supported(
                 num_gpus_per_node=GPUS_PER_NODE,
+                trainer_num_gpus_per_node=GPUS_PER_NODE,
                 gpus_per_inference_pod=8,
+                gpus_per_trainer_pod=4,
+            )
+
+    def test_refuses_a_trainer_counting_a_different_node_size(self):
+        """The layout splits a gpu index into trainer pod and card by the trainer's count, so it must be the node's."""
+        with pytest.raises(AssertionError, match="the two must agree"):
+            _assert_colocate_supported(
+                num_gpus_per_node=4,
+                trainer_num_gpus_per_node=8,
+                gpus_per_inference_pod=4,
                 gpus_per_trainer_pod=4,
             )
 
@@ -1127,7 +1141,7 @@ class TestKeyOf:
         assert controller.key_of(_pod(TRAINER_POOL_ID, 1)) == _key(TRAINER_POOL_ID, 1)
 
     def test_keys_every_sub_node_inference_pod_of_one_node_by_the_same_trainer(self):
-        """The loop hands a pod exactly one key, so a trainer seating several inference pods needs one key."""
+        """`key_of` gives a pod exactly one key, so a trainer seating several inference pods needs one key."""
         controller = _controller(FakeCoreV1(), _sub_node_layout())
 
         assert [controller.key_of(_pod(INFERENCE_POOL_ID, index)) for index in range(4)] == [
@@ -1309,7 +1323,7 @@ class PairingHarness:
         self.loop = ReconcileLoop(
             source=self.source,
             reconcile=self.controller.reconcile,
-            key_map=self.controller.key_of,
+            key_map=lambda pod: frozenset({self.controller.key_of(pod)}),
             clock=self.clock,
             resync_period=60.0,
         )

@@ -144,13 +144,16 @@ def _orchestration_args(**overrides) -> Namespace:
         mini_ft_controller_poll_interval=0.01,
         log_inference_engine_weight_checksums=True,
         update_weight_engine_request_timeout=5.0,
+        check_weight_update_replay_dir=None,
     )
     values.update(overrides)
     return Namespace(**values)
 
 
 def _actor_model(order: list[str]) -> MagicMock:
-    async def _record_update_weights(*, info: object, rollout_id: int | None = None) -> WeightUpdateOutput:
+    async def _record_update_weights(
+        *, info: object, rollout_id: int | None = None, export_dir: str | None = None
+    ) -> WeightUpdateOutput:
         order.append("trainer_update_weights")
         return WeightUpdateOutput(weight_version=11, failed_cell_ids=())
 

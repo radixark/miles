@@ -8,7 +8,7 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "aiohttp>=3.9",
-    "tinker==0.36.0",
+    "tinker==0.39.2",
     "tinker-cookbook==0.5.9",
 ]
 

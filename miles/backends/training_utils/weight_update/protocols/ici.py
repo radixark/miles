@@ -32,6 +32,8 @@ class UpdateWeightFromIci(WeightTransferProtocol):
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
         self.group_name = "miles-ici"
+        self._streaming = False
+        self._pending_load = None
 
     def connect(
         self,
@@ -58,11 +60,18 @@ class UpdateWeightFromIci(WeightTransferProtocol):
                 f"slice rank offset {shared.rank_offset} (must be 0), trainer ranks {trainer_size}, engine devices "
                 f"{engine_gpu_counts} at offsets {engine_gpu_offsets}, slice size {shared.size}"
             )
-        # startup checked the flags; an external engine's real size can still differ, and then experts go stale
-        if self.args.sglang.actor_value("ep_size") > 1 and set(engine_gpu_counts) != {trainer_size}:
+        # startup checked the flags; an external engine's real size can still differ, and then experts go stale. Each
+        # rank sends only its own experts, so every engine must be one expert shard group (all trainer ranks, or
+        # dp_shard under HSDP) and start on a multiple of it, which pairs shard s with the engine's EP rank s
+        shard_group = trainer_size // self.args.backend.dp_replicate_size
+        if self.args.sglang.actor_value("ep_size") > 1 and (
+            set(engine_gpu_counts) != {shard_group} or any(offset % shard_group for offset in engine_gpu_offsets)
+        ):
             raise ValueError(
-                f"ICI weight transfer of a MoE model needs every engine to have {trainer_size} devices (one per "
-                f"trainer rank), got {engine_gpu_counts}"
+                f"ICI weight transfer of a MoE model needs every engine to have {shard_group} devices (one per rank "
+                f"of the trainer's expert shard group: {trainer_size} trainer ranks / --dp-replicate-size "
+                f"{self.args.backend.dp_replicate_size}) at an offset that is a multiple of {shard_group}, got "
+                f"{engine_gpu_counts} at offsets {engine_gpu_offsets}"
             )
         source_of = {dst: (dst - trainer_size) % trainer_size for dst in engine_slice_ranks}
         self.rollout_engines = rollout_engines
@@ -89,15 +98,32 @@ class UpdateWeightFromIci(WeightTransferProtocol):
             ]
             async_utils.wait_futures(futures)
 
+    def begin_sync(self, weight_version: int, iter_buckets) -> bool:
+        # A previous stream must have drained before its weight version can be published.
+        if self._pending_load is not None:
+            raise RuntimeError("Previous ICI bucket has not finished loading")
+        self._streaming = True
+        return True
+
+    def after_base_weights(self) -> None:
+        self._streaming = False
+        if self._pending_load is not None:
+            self._finish_load()
+
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         names = [name for name, _ in bucket]
         # pack before asking the engine to enter its receives, so a refused dtype cannot strand it there; rank 0 packs
         # even with no engine rank of its own, since only it posts the receives
-        packed = (
-            tpu_shared_slice.pack([tensor for _, tensor in bucket])
-            if self._dst_slice_ranks or dist.get_rank() == 0
-            else None
-        )
+        pack_error = None
+        packed = None
+        try:
+            if self._dst_slice_ranks or dist.get_rank() == 0:
+                packed = tpu_shared_slice.pack([tensor for _, tensor in bucket])
+        except Exception as error:
+            pack_error = error
+        # Agree on packing even for the first bucket. A single rank can run out of
+        # memory while holding both buffers, leaving its receiver blocked.
+        self._finish_load(pack_error)
         futures = []
         if dist.get_rank() == 0:
             # posts the engine's receives; each engine rank reads its paired trainer rank's names from the store
@@ -115,20 +141,33 @@ class UpdateWeightFromIci(WeightTransferProtocol):
         with timer("ici_send"):
             for dst_slice_rank in self._dst_slice_ranks:
                 tpu_shared_slice.send(packed, dst_slice_rank, names=names)
+        # Keep the source alive until the paired receiver has read it. Direct callers
+        # outside an update session still get a synchronous result.
+        self._pending_load = futures, packed
+        if not self._streaming:
+            self._finish_load()
+
+    def _finish_load(self, pack_error: Exception | None = None) -> None:
+        pending = self._pending_load
+        self._pending_load = None
         with timer("ici_engine_load"):
             engine_error = None
-            if futures:
+            if pending is not None and pending[0]:
                 try:
-                    check_weight_sync_results(async_utils.wait_futures(futures), is_lora=False)
+                    check_weight_sync_results(async_utils.wait_futures(pending[0]), is_lora=False)
                 except Exception as error:  # re-raised below, once every rank knows
                     engine_error = error
-            # only rank 0 hears from the engine; every rank must stop here, not block in the next bucket's send
-            loaded = torch.tensor([engine_error is None], dtype=torch.int32)
-            dist.all_reduce(loaded, op=dist.ReduceOp.MIN, group=get_gloo_group())
+            # Share both results in the same collective before advancing any tag.
+            status = torch.tensor([engine_error is None, pack_error is None], dtype=torch.int32)
+            dist.all_reduce(status, op=dist.ReduceOp.MIN, group=get_gloo_group())
         if engine_error is not None:
             raise engine_error
-        if not loaded.item():
+        if pack_error is not None:
+            raise pack_error
+        if not status[0].item():
             raise RuntimeError("the engine failed to load an ICI weight bucket (see trainer rank 0)")
+        if not status[1].item():
+            raise RuntimeError("another trainer rank failed to pack an ICI weight bucket")
 
 
 def _assert_engines_serve_fp8(cell_updaters_of_cell_id: dict) -> None:

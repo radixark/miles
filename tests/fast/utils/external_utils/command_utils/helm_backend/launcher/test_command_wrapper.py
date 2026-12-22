@@ -58,32 +58,32 @@ class TestLogCommands:
 class TestUpgradeCommand:
     def test_installs_a_missing_release_and_updates_an_existing_one(self):
         """Relaunching a run id must update it in place, which plain upgrade would refuse to do."""
-        command = Helm.upgrade_command("r", "rl", "/c", [], ci_run=False)
+        command = Helm.upgrade_command("r", "rl", "/c", [], ci_runner="")
 
         assert command[:4] == ["helm", "upgrade", "--install", "r"]
 
     def test_keeps_the_user_values_ahead_of_the_computed_ones(self):
         """A run value must win over a cluster default, and helm lets the later file win."""
-        command = Helm.upgrade_command("r", "rl", "/c", ["/infra.yaml", "/run.yaml"], ci_run=False)
+        command = Helm.upgrade_command("r", "rl", "/c", ["/infra.yaml", "/run.yaml"], ci_runner="")
 
         assert command[command.index("/infra.yaml") - 1] == "--values"
         assert command.index("/infra.yaml") < command.index("/run.yaml")
 
     def test_labels_a_ci_release_so_the_next_run_can_clean_it_up(self):
         """The cleanup selects on this label, and an unlabelled CI release is one nothing will ever remove."""
-        command = Helm.upgrade_command("r", "rl", "/c", [], ci_run=True)
+        command = Helm.upgrade_command("r", "rl", "/c", [], ci_runner="runner-a")
 
-        assert command[command.index("--labels") + 1] == f"{command_wrapper.CI_LABEL}=true"
+        assert command[command.index("--labels") + 1] == f"{command_wrapper.CI_LABEL}=runner-a"
 
     def test_leaves_a_human_release_unlabelled(self):
         """A developer's run carrying the CI label would be uninstalled by the next CI job in that namespace."""
-        command = Helm.upgrade_command("r", "rl", "/c", [], ci_run=False)
+        command = Helm.upgrade_command("r", "rl", "/c", [], ci_runner="")
 
         assert "--labels" not in command
 
     def test_labels_the_release_rather_than_its_objects(self):
         """helm --labels records release metadata; a values-level label would not be selectable by helm list."""
-        command = Helm.upgrade_command("r", "rl", "/c", [], ci_run=True)
+        command = Helm.upgrade_command("r", "rl", "/c", [], ci_runner="runner-a")
 
         assert command.index("--labels") > command.index("--namespace")
 
@@ -339,7 +339,7 @@ def _recorded_ci_cleanup(
         return subprocess.CompletedProcess(args=command, returncode=0, stdout=json.dumps(listed or []), stderr="")
 
     monkeypatch.setattr(command_wrapper, "_run", fake_run)
-    entrypoint._uninstall_leftover_ci_releases(namespace, keep_run_id=LAUNCHING_RUN_ID)
+    entrypoint._uninstall_leftover_ci_releases(namespace, ci_runner="runner-a", keep_run_id=LAUNCHING_RUN_ID)
     return commands
 
 
@@ -349,7 +349,7 @@ class TestCiCleanup:
         command = _recorded_ci_cleanup(monkeypatch, "ci-runner-3")[0]
 
         assert command[command.index("--namespace") + 1] == "ci-runner-3"
-        assert command[command.index("--selector") + 1] == f"{command_wrapper.CI_LABEL}=true"
+        assert command[command.index("--selector") + 1] == f"{command_wrapper.CI_LABEL}=runner-a"
 
     def test_reads_the_release_names_helm_reports(self):
         """The names drive uninstall, so a parse that silently returns nothing would leave releases behind."""
@@ -532,12 +532,12 @@ class TestUpgradeTimeout:
         monkeypatch.setattr(command_wrapper, "run_process", fake_run_process)
 
         Helm.upgrade(
-            release="r", namespace="rl", chart="/chart", values_files=["/v.yaml"], ci_run=False, timeout=timeout
+            release="r", namespace="rl", chart="/chart", values_files=["/v.yaml"], ci_runner="", timeout=timeout
         )
 
         assert calls == [
             (
-                Helm.upgrade_command("r", "rl", "/chart", ["/v.yaml"], ci_run=False),
+                Helm.upgrade_command("r", "rl", "/chart", ["/v.yaml"], ci_runner=""),
                 {"capture_output": False, "check": True, "timeout": timeout},
             )
         ]

@@ -247,6 +247,7 @@
        "advanced/p2p-weight-transfer",
        "advanced/mooncake-rollout-transfer",
        "advanced/disaggregated-rollout",
+       "advanced/gpu-delta-weight-transfer",
        "advanced/disk-offload"
       ]
      },
@@ -292,6 +293,7 @@
        "examples/ppo",
        "examples/retool-v2",
        "examples/swe-agent-harbor-docker",
+       "examples/tpu",
        "examples/text-to-sql"
       ]
      },

@@ -7,7 +7,6 @@ import math
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from functools import partial
-from pathlib import Path
 
 import torch
 from megatron.core import mpu
@@ -24,7 +23,11 @@ from megatron.core.utils import get_model_config
 from megatron.training.training import get_model
 
 from miles.backends.megatron_utils.ft.indep_dp import allreduce_grads_and_losses_across_replicas
-from miles.backends.megatron_utils.lm_head import check_model_takes_output_processor, lm_head_forward_kwargs
+from miles.backends.megatron_utils.lm_head import (
+    check_model_takes_output_processor,
+    lm_head_forward_kwargs,
+    tile_mtp_loss,
+)
 from miles.backends.megatron_utils.local_weight_checksum import dump_local_weight_checksums
 from miles.backends.megatron_utils.lora.native import wrap_model_provider_with_lora
 from miles.backends.megatron_utils.optimizer_state_reset import reset_optimizer_states
@@ -35,6 +38,7 @@ from miles.backends.training_utils.metrics.checks import check_grad_norm, check_
 from miles.backends.training_utils.metrics.log_utils import (
     aggregate_forward_results,
     aggregate_train_losses,
+    compute_accumulated_step_id,
     log_train_step,
 )
 from miles.backends.training_utils.model_companion import (
@@ -50,9 +54,11 @@ from miles.utils.bf16_stochastic_rounding import (
     is_bf16_stochastic_rounding_enabled,
     validate_bf16_stochastic_rounding_optimizer,
 )
+from miles.utils.dp_schedule import compute_dynamic_global_batch
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
-from miles.utils.lora.utils import is_multi_lora_enabled
+from miles.utils.lora.utils import is_multi_lora_enabled, lora_rollout_enabled
 from miles.utils.memory_utils import clear_memory
+from miles.utils.msc_utils import is_msc_path
 from miles.utils.nvfp4_fake_qat import nvfp4_fake_qat_amax_cache
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
@@ -61,7 +67,7 @@ from miles.utils.types import SampleLineage
 
 from ...utils.misc import filter_keys
 from ..training_utils.parallel import get_parallel_state
-from .checkpoint import load_checkpoint, save_checkpoint
+from .checkpoint import has_checkpoint_files, load_checkpoint, save_checkpoint
 from .ci_utils import (
     check_model_hashes,
     check_peak_gpu_memory_after_load,
@@ -72,16 +78,18 @@ from .initialize import is_first_replica_megatron_main_rank
 from .lora.bridge_adapter_slots import BridgeAdapterSlots
 from .lora.checkpoint import restore_single_lora, save_single_lora
 from .lora.native.checkpoint import NativeAdapterSlots
-from .lora.utils import is_lora_enabled, is_lora_model, patch_param_grad_buffer_for_colocate_mode_lora
+from .lora.utils import (
+    freeze_router_expert_bias,
+    is_lora_enabled,
+    is_lora_model,
+    keep_adapter_params_resident,
+    patch_param_grad_buffer_for_colocate_mode_lora,
+)
 from .model_provider import get_model_provider_func
+from .optimizer_utils import is_chunked_optimizer_state_offload_enabled
 from .parallel import get_packed_seq_params
 
 logger = logging.getLogger(__name__)
-
-
-def _has_loadable_ckpt(load_dir: str | None) -> bool:
-    """Whether ``--load`` holds anything; ``load_checkpoint`` dispatches dist vs HF itself."""
-    return bool(load_dir) and Path(load_dir).is_dir() and any(Path(load_dir).iterdir())
 
 
 from .fp32_param_utils import enforce_marked_param_dtypes
@@ -186,8 +194,18 @@ def setup_model_and_optimizer(
                 patch_param_grad_buffer_for_colocate_mode_lora()
         with args.backend.mutable():
             model = get_model(provider_func, ModelType.encoder_or_decoder)
+    # --lora-train-only has no weight sync and sleep() pauses every region, so the adapter needs the host backup.
+    if (
+        lora_attached
+        and lora_rollout_enabled(args)
+        and args.offload_train
+        and not args.backend.use_distributed_optimizer
+    ):
+        keep_adapter_params_resident(model)
     for model_chunk in model:
         model_chunk.lora_attached = lora_attached
+    if lora_attached:
+        freeze_router_expert_bias(model)
 
     if args.debug_disable_optimizer:
         if is_first_replica_megatron_main_rank():
@@ -617,7 +635,23 @@ def train_one_step(
     disable_optimizer = args.debug_disable_optimizer or optimizer is None
     if args.enable_sample_ownership_checker:
         sample_consumption_start = data_iterator[0].offset
+    chunked_offload = not disable_optimizer and is_chunked_optimizer_state_offload_enabled(args)
+    pre_forward_param_sync = chunked_offload and optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
+    if chunked_offload and not pre_forward_param_sync:
+        optimizer.offload_optimizer_state_for_forward()
     _zero_grads(model, optimizer, disable_optimizer)
+    if pre_forward_param_sync:
+        optimizer.ensure_master_weights_for_pre_forward_param_sync()
+        optimizer.start_param_sync_for_bucket_group_subset(force_sync=True)
+        optimizer.offload_optimizer_state_for_forward()
+    # Absent only from a training-side split that left no row out; per-rollout metric means are taken over the
+    # trained rollouts.
+    num_trained_rollouts = data_iterator[0].rollout_data.get("num_trained_rollouts")
+    metric_num_rollouts = (
+        None
+        if args.backend.calculate_per_token_loss
+        else num_rollouts if num_trained_rollouts is None else num_trained_rollouts[step_id]
+    )
 
     if (x := args.custom_megatron_before_train_step_hook_path) is not None:
         from miles.utils.args.custom_view import compute_custom_function_config
@@ -649,7 +683,6 @@ def train_one_step(
 
         reach_fault_hook(FaultHookName.TRAINER_STEP_BEFORE_ALLREDUCE, rollout_id=rollout_id, attempt=attempt)
 
-        metric_num_rollouts = None if args.backend.calculate_per_token_loss else num_rollouts
         ok, indep_dp_loss_reduced = allreduce_grads_and_losses_across_replicas(
             args,
             model,
@@ -727,12 +760,13 @@ def train_one_step(
     )
 
     if outcome == TrainStepOutcome.NORMAL:
+        if chunked_offload and args.save_local_weight_checksum:
+            optimizer.synchronize_optimizer_state_for_checkpoint()
         dump_local_weight_checksums(args=args, model=model, optimizer=optimizer)
         if args.enable_witness:
             witness_dump_and_clear_stale(model=model, witness_info=witness_info, optimizer=optimizer)
 
         if mpu.is_pipeline_last_stage(ignore_virtual=True):
-            metric_num_rollouts = None if args.backend.calculate_per_token_loss else num_rollouts
             loss_reduced = (
                 indep_dp_loss_reduced
                 if parallel_state.indep_dp.size > 1
@@ -743,12 +777,16 @@ def train_one_step(
     return {}, grad_norm, outcome
 
 
-def finalize_model_grads_with_empty_cache(*args, finalize=finalize_model_grads, **kwargs):
+def finalize_model_grads_with_empty_cache(
+    *args, finalize=finalize_model_grads, chunked_offload_optimizer: MegatronOptimizer | None = None, **kwargs
+):
     # TODO: this is an ad-hoc method and we should figure out why the oom happens in the first place.
     device = torch.cuda.current_device()
     free, total = torch.cuda.mem_get_info(device)
     if free / total < 0.1:
         clear_memory()
+    if chunked_offload_optimizer is not None:
+        chunked_offload_optimizer.prefetch_optimizer_state_for_gradient_finalization()
     from .lora.utils import reduce_marked_lora_grads
 
     reduce_marked_lora_grads(args[0])
@@ -773,8 +811,22 @@ def setup_train_iteration_config(args, model, optimizer, disable_optimizer):
     if is_lora_enabled(args) and args.megatron_to_hf_mode == "bridge":
         # Bridge expert adapters sum their EP-replicated grads in finalize; other runs need no Bridge
         from megatron.bridge.peft.utils import finalize_model_grads_with_expert_adapter_sync as finalize
-    config.finalize_model_grads_func = partial(finalize_model_grads_with_empty_cache, finalize=finalize)
+    finalize_kwargs = {"finalize": finalize}
+    if not disable_optimizer and is_chunked_optimizer_state_offload_enabled(args):
+        finalize_kwargs["chunked_offload_optimizer"] = optimizer
+    config.finalize_model_grads_func = partial(
+        finalize_model_grads_with_empty_cache,
+        **finalize_kwargs,
+    )
     return config
+
+
+def _mtp_depth_losses(tracker: dict, scale: float) -> list[float]:
+    """One loss per MTP depth from Megatron's reduced tracker; empty when it tracked none."""
+    for key in ("values", "loss_values"):
+        if key in tracker:
+            return (tracker[key] * scale).reshape(-1).tolist()
+    return []
 
 
 def train(
@@ -825,6 +877,8 @@ def train(
     if args.reset_optimizer_states and not disable_optimizer:
         if is_first_replica_megatron_main_rank():
             logger.info("Reset optimizer states")
+        if is_chunked_optimizer_state_offload_enabled(args):
+            optimizer.synchronize_optimizer_state_for_checkpoint()
         reset_optimizer_states(optimizer)
 
     if args.backend.manual_gc:
@@ -850,6 +904,8 @@ def train(
     num_steps_per_rollout = len(num_microbatches)
     if parallel_state.indep_dp.size > 1:
         assert num_steps_per_rollout == 1, "indep_dp is incompatible with num_steps_per_rollout>1 currently"
+
+    train_step_log_function = _load_train_step_log_function(args)
 
     # Run training iterations till done.
     for step_id in range(num_steps_per_rollout):
@@ -879,30 +935,45 @@ def train(
                 pre_hook_enabled = True
 
         mtp_losses = None
+        mtp_depth_losses: list[float] = []
         if args.enable_mtp_training:
             from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 
             mtp_loss_scale = 1.0 if args.backend.calculate_per_token_loss else 1 / num_microbatches[step_id]
             MTPLossLoggingHelper.reduce_loss_in_tracker()
-            tracker = MTPLossLoggingHelper.tracker
-            # here we assume only one mtp layer
-            if "values" in tracker:
-                mtp_losses = (tracker["values"] * mtp_loss_scale).item()
-            elif "loss_values" in tracker:
-                mtp_losses = (tracker["loss_values"] * mtp_loss_scale).item()
+            mtp_depth_losses = _mtp_depth_losses(MTPLossLoggingHelper.tracker, mtp_loss_scale)
+            if mtp_depth_losses:
+                # `mtp_loss` is the mean over depths.
+                mtp_losses = sum(mtp_depth_losses) / len(mtp_depth_losses)
 
             if mtp_losses is not None:
                 MTPLossLoggingHelper.clean_loss_in_tracker()
 
-                # CI check: verify MTP loss is within expected bounds
+                # CI check: the bound is for the first depth; a repeated layer's later depths sit far higher
                 if args.ci_test:
                     from miles.backends.megatron_utils.ci_utils import check_mtp_loss
 
-                    check_mtp_loss(mtp_losses)
+                    check_mtp_loss(mtp_depth_losses[0])
+
+        # On every rank and every step, since the function may run collectives; the rank that logs the step logs what
+        # it adds.
+        log_function_metrics: dict[str, float] = {}
+        if train_step_log_function is not None:
+            train_step_log_function(
+                rollout_id,
+                step_id,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                num_microbatches[step_id],
+                log_function_metrics,
+            )
 
         # per train step log.
         if (train_step_outcome == TrainStepOutcome.NORMAL) and is_first_replica_megatron_main_rank():
-            accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
+            accumulated_step_id = compute_accumulated_step_id(
+                args, rollout_id=rollout_id, step_id=step_id, num_steps_per_rollout=num_steps_per_rollout
+            )
             role = getattr(
                 model[0], "role", "actor"
             )  # config-access-exempt: upstream model wrappers do not carry Miles actor/critic roles
@@ -911,10 +982,20 @@ def train(
             extra_metrics = {}
             if args.enable_mtp_training and mtp_losses is not None:
                 extra_metrics["mtp_loss"] = mtp_losses
+                if len(mtp_depth_losses) > 1:
+                    for depth, depth_loss in enumerate(mtp_depth_losses, start=1):
+                        extra_metrics[f"mtp_loss_depth_{depth}"] = depth_loss
 
             if not disable_optimizer:
                 for param_group_id, param_group in enumerate(optimizer.param_groups):
                     extra_metrics[f"lr-pg_{param_group_id}"] = opt_param_scheduler.get_lr(param_group)
+            if clash := log_function_metrics.keys() & (
+                loss_dict.keys() | extra_metrics.keys() | {"grad_norm", "step"}
+            ):
+                raise ValueError(
+                    f"--custom-megatron-train-step-log-function-path logged metrics miles logs: {sorted(clash)}"
+                )
+            extra_metrics.update(log_function_metrics)
 
             log_dict = log_train_step(
                 args=args,
@@ -947,7 +1028,25 @@ def train(
     if pre_hook_enabled:
         disable_forward_pre_hook(model)
 
+    if not disable_optimizer and is_chunked_optimizer_state_offload_enabled(args):
+        optimizer.offload_optimizer_state_for_forward()
+
     return train_step_outcome
+
+
+def _load_train_step_log_function(args: TrainerConfig) -> Callable[..., None] | None:
+    if (x := args.custom_megatron_train_step_log_function_path) is None:
+        return None
+    from miles.utils.args.custom_view import compute_custom_function_config
+    from miles.utils.function_registry import load_function
+
+    log_function = load_function(x)
+    fn_args = compute_custom_function_config(args, x)
+
+    def call(rollout_id: int, step_id: int, *operands: object) -> None:
+        log_function(rollout_id, step_id, fn_args, *operands)
+
+    return call
 
 
 def save(
@@ -978,6 +1077,8 @@ def save(
         hashes = compute_model_hashes_by_layer(model)
     if should_disable_forward_pre_hook(args):
         disable_forward_pre_hook(model)
+    if optimizer is not None and is_chunked_optimizer_state_offload_enabled(args):
+        optimizer.synchronize_optimizer_state_for_checkpoint()
 
     if is_lora_model(model):
         assert adapter_slots is not None, "a LoRA --save needs the model's adapter slots"
@@ -1043,6 +1144,8 @@ def build_model_and_optimizer(
     model[0].role = role
     if args.log_probs_backend == "fused_lm_head":
         check_model_takes_output_processor(model)
+    if args.enable_mtp_training:
+        tile_mtp_loss(args, model)
     clear_memory()
     return model, optimizer, opt_param_scheduler
 
@@ -1086,7 +1189,8 @@ def load_model_state(
         or "local_checkpoint_manager" in (checkpointing_context or {})
     )
     explicit_selection = args.backend.ckpt_step is not None or args.backend.exit_on_missing_checkpoint
-    if load_dir is None or explicit_selection or _has_loadable_ckpt(load_dir):
+    # An empty local resume directory can mean a fresh run. An MSC reference is always required.
+    if load_dir is None or explicit_selection or is_msc_path(load_dir) or has_checkpoint_files(load_dir):
         with load_ctx:
             iteration, restored_trained_iteration = load_checkpoint(
                 model,
@@ -1124,6 +1228,8 @@ def load_model_state(
             restored_trained_iteration = True
             scheduler_restored = restored.scheduler_restored
 
+    if optimizer is not None and is_chunked_optimizer_state_offload_enabled(args):
+        optimizer.offload_optimizer_state_for_forward()
     check_peak_gpu_memory_after_load(args)
     clear_memory()
 
@@ -1134,12 +1240,17 @@ def load_model_state(
             # the scheduler counts trained samples: a rollout trains whole global batches and trims the rest
             rollout_samples = args.rollout_batch_size * args.n_samples_per_prompt
             if args.use_dynamic_global_batch_size:
-                # one step on the rollout rounded down to the DP size
-                batch_size = get_parallel_state().effective_dp.size
+                # the batch and step count the rollout side trimmed each rollout to
+                batch_size, num_steps = compute_dynamic_global_batch(
+                    num_samples=rollout_samples,
+                    dp_size=get_parallel_state().effective_dp.size,
+                    steps=args.dynamic_global_batch_steps,
+                )
             else:
                 batch_size = args.backend.global_batch_size
+                num_steps = rollout_samples // batch_size
             # an adapter's iteration is its last completed rollout; its run trained from its first rollout on
-            increment = (adapter_iteration + 1 - adapter_first_rollout) * (rollout_samples // batch_size * batch_size)
+            increment = (adapter_iteration + 1 - adapter_first_rollout) * (num_steps * batch_size)
         else:
             increment = iteration * args.backend.global_batch_size
         opt_param_scheduler.step(increment=increment)

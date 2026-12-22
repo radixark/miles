@@ -52,6 +52,7 @@ jobs:
   publish:
     needs: [pins, smoke]
     runs-on: ubuntu-latest
+    environment: release
     timeout-minutes: 10
     permissions:
       contents: write

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # TPU CI pod entrypoint (render_jobset.py): run one scripts/tpu launcher's recipe on the pod's v7x 2x2x1 host.
 # Env: MILES_SHA, LAUNCHER (run_<LAUNCHER>_torchtitan.py), MODEL_NAME (the launcher's --model-name, may be empty),
-# TRUE_ON_POLICY and FP8 (true or false), RECIPE, COMPILE_CACHE_ROOT (set with the cache mounted). Exits with train's code,
-# or 1 if sglang dies first.
+# TRUE_ON_POLICY, FP8, EP and OPD (true or false), RECIPE, COMPILE_CACHE_ROOT (set with the cache mounted). Exits with
+# train's code, or 1 if sglang or opd-teacher dies first.
 set -uo pipefail
 
 # core files of crashed TPU processes run to tens of GB
@@ -18,7 +18,7 @@ if ! git fetch -q --depth 1 origin "$MILES_SHA" || ! git checkout -q FETCH_HEAD;
 fi
 # the image installed miles' dependencies; only the source changes here
 pip install -q --no-deps -e . || { echo "FAIL: pip install miles"; exit 1; }
-echo "== miles $(git rev-parse HEAD) launcher=${LAUNCHER} model=${MODEL_NAME:-default} true_on_policy=${TRUE_ON_POLICY} fp8=${FP8} recipe=${RECIPE} =="
+echo "== miles $(git rev-parse HEAD) launcher=${LAUNCHER} model=${MODEL_NAME:-default} true_on_policy=${TRUE_ON_POLICY} fp8=${FP8} ep=${EP} opd=${OPD:-false} recipe=${RECIPE} =="
 
 # the launchers import `scripts.tpu`, which only the repo root on the path provides
 export PYTHONPATH="/root/miles${PYTHONPATH:+:$PYTHONPATH}"
@@ -37,6 +37,13 @@ fi
 if [ "$FP8" = true ]; then
   # every command takes both flags: the launcher refuses --train-fp8 without --rollout-fp8
   args+=(--rollout-fp8 --train-fp8)
+fi
+if [ "$EP" = true ]; then
+  # TPU trainer EP is 1 or every trainer rank: the host's four trainer devices
+  args+=(--extra-args "--expert-model-parallel-size 4")
+fi
+if [ "${OPD:-false}" = true ]; then
+  args+=(--opd)
 fi
 if [ -n "${COMPILE_CACHE_ROOT:-}" ]; then
   # one directory per torch and torch_tpu build: a patched torch_tpu rebuild keeps the wheel's version, not its RECORD
@@ -57,7 +64,12 @@ export SGLANG_ADMIN_API_KEY
 
 python3 "$script" sglang "${args[@]}" > >(sed -u 's/^/[sglang] /') 2>&1 &
 engine=$!
-# the engine compiles only after the trainer joins, so train starts without waiting for /health
+teacher=""
+if [ "${OPD:-false}" = true ]; then
+  python3 "$script" opd-teacher "${args[@]}" > >(sed -u 's/^/[opd-teacher] /') 2>&1 &
+  teacher=$!
+fi
+# the engines compile only after the trainer joins, so train starts without waiting for /health
 sleep 60
 python3 "$script" train "${args[@]}" &
 trainer=$!
@@ -66,6 +78,14 @@ while kill -0 "$trainer" 2>/dev/null; do
   if ! kill -0 "$engine" 2>/dev/null; then
     wait "$engine"
     echo "FAIL: sglang exited (rc=$?) before training finished"
+    [ -n "$teacher" ] && kill -TERM "$teacher" 2>/dev/null || true
+    kill -TERM "$trainer" 2>/dev/null || true
+    exit 1
+  fi
+  if [ -n "$teacher" ] && ! kill -0 "$teacher" 2>/dev/null; then
+    wait "$teacher"
+    echo "FAIL: opd-teacher exited (rc=$?) before training finished"
+    kill -TERM "$engine" "$trainer" 2>/dev/null || true
     exit 1
   fi
   sleep 10
@@ -73,6 +93,7 @@ done
 wait "$trainer"
 rc=$?
 echo "== train exited rc=${rc} =="
-# the pod's exit ends the engine; SIGTERM first so it can release the slice cleanly
+# the pod's exit ends the servers; SIGTERM first so they can release the slice cleanly
 kill -TERM "$engine" 2>/dev/null || true
+[ -n "$teacher" ] && kill -TERM "$teacher" 2>/dev/null || true
 exit "$rc"

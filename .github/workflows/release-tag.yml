@@ -35,6 +35,7 @@ jobs:
   create-tag:
     if: github.repository == 'radixark/miles'
     runs-on: ubuntu-latest
+    environment: release
     steps:
       - name: Validate version format
         env:
@@ -54,12 +55,13 @@ jobs:
       - name: Verify version matches setup.py
         env:
           VERSION: ${{ github.event.inputs.version }}
+          REF: ${{ github.event.inputs.ref }}
         run: |
           # rc/postN tags share the branch with the base release and setup.py
           # keeps the base version (hotfixes don't bump), so compare X.Y.Z only.
           BASE_VERSION=$(echo "$VERSION" | sed -E 's/(rc[0-9]+|\.post[0-9]+)$//')
           if ! grep -q "version=\"${BASE_VERSION}\"" setup.py; then
-            echo "::error::setup.py at '${{ github.event.inputs.ref }}' does not carry version=\"${BASE_VERSION}\" — merge the bump PR (release step ①) and get it onto this branch first"
+            echo "::error::setup.py at '${REF}' does not carry version=\"${BASE_VERSION}\" — merge the bump PR (release step ①) and get it onto this branch first"
             grep -n 'version="' setup.py
             exit 1
           fi

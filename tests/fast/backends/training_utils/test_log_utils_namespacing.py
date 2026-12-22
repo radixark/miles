@@ -33,7 +33,9 @@ class TestLogTrainStep:
         calls = _capture(monkeypatch)
 
         log_dict = log_utils.log_train_step(
-            args=Namespace(trainer_model_id="alpha", wandb_always_use_train_step=False),
+            args=Namespace(
+                trainer_model_id="alpha", wandb_always_use_train_step=False, use_dynamic_global_batch_size=False
+            ),
             loss_dict={"loss": 0.5},
             grad_norm=2.0,
             rollout_id=2,
@@ -57,7 +59,9 @@ class TestLogTrainStep:
         calls = _capture(monkeypatch)
 
         log_dict = log_utils.log_train_step(
-            args=Namespace(trainer_model_id=None, wandb_always_use_train_step=False),
+            args=Namespace(
+                trainer_model_id=None, wandb_always_use_train_step=False, use_dynamic_global_batch_size=False
+            ),
             loss_dict={"loss": 0.5},
             grad_norm=2.0,
             rollout_id=2,
@@ -76,6 +80,7 @@ class TestLogTrainStep:
         args = Namespace(
             trainer_model_id=None,
             wandb_always_use_train_step=True,
+            use_dynamic_global_batch_size=False,
             rollout_batch_size=8,
             n_samples_per_prompt=4,
             global_batch_size=16,
@@ -93,6 +98,30 @@ class TestLogTrainStep:
 
         [(payload, _)] = calls
         assert payload["rollout/step"] == compute_rollout_step(args, 2) == 4
+
+    def test_a_dynamic_batch_keeps_train_step_increasing_when_a_rollout_trains_fewer_steps(self, monkeypatch):
+        """A rollout with fewer than --dynamic-global-batch-steps samples per DP rank trains fewer steps."""
+        calls = _capture(monkeypatch)
+        args = Namespace(
+            trainer_model_id=None,
+            wandb_always_use_train_step=False,
+            use_dynamic_global_batch_size=True,
+            dynamic_global_batch_steps=2,
+        )
+
+        # rollout 10 trains both of its steps; rollout 11 has samples for one step only
+        for rollout_id, step_id, num_steps_per_rollout in [(10, 0, 2), (10, 1, 2), (11, 0, 1)]:
+            log_utils.log_train_step(
+                args=args,
+                loss_dict={"loss": 0.5},
+                grad_norm=2.0,
+                rollout_id=rollout_id,
+                step_id=step_id,
+                num_steps_per_rollout=num_steps_per_rollout,
+                should_log=True,
+            )
+
+        assert [payload["train/step"] for payload, _ in calls] == [20, 21, 22]
 
 
 class TestGatherLogData:

@@ -4,7 +4,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from tests.fast.ray.rollout.conftest import make_args
+from tests.fast.ray.rollout.conftest import make_args, make_serving_registry
 
 from miles.backends.training_utils.weight_update.protocols.broadcast import connect_rollout_engines_from_distributed
 from miles.ray.rollout import external_engine_provider as external_engine_provider_module
@@ -41,7 +41,7 @@ async def _discovered_server(
     urls: list[str],
     rollout_num_gpus_per_engine: int,
 ) -> RolloutServer:
-    async def _fetch(url: str, *, api_key: str | None) -> dict[str, Any]:
+    async def _fetch(url: str, *, api_key: str | None, timeout_seconds: float) -> dict[str, Any]:
         return payloads[url]
 
     monkeypatch.setattr(external_engine_provider_module, "_fetch_server_info_with_retry", _fetch)
@@ -60,6 +60,7 @@ async def _discovered_server(
         meta = _compute_server_cell_meta_from_info(info)
         cells[info.cell_id] = SimpleNamespace(meta=meta, api_client=f"client-{meta.gpu_offset}", is_errored=False)
     return RolloutServer(
+        serving_registry=make_serving_registry(),
         all_server_cells=cells,
         args=args,
         context_lock=ContextLock("InferenceController"),
@@ -124,7 +125,7 @@ class TestExternalPdFleetWeightUpdateLayout:
         }
         answered: list[str] = []
 
-        async def _fetch(url: str, *, api_key: str | None) -> dict[str, Any]:
+        async def _fetch(url: str, *, api_key: str | None, timeout_seconds: float) -> dict[str, Any]:
             while url == "http://slow:8000" and not answered:
                 await asyncio.sleep(0)
             answered.append(url)

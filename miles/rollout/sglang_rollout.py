@@ -663,6 +663,7 @@ async def eval_rollout_single_dataset(
             apply_chat_template=args.apply_chat_template,
             apply_chat_template_kwargs=args.apply_chat_template_kwargs,
             media_dir=args.shared_media_dir,
+            inline_media=args.inline_media,
             token_space_processing=args.multimodal_token_space_processing,
         )
     dataset = EVAL_PROMPT_DATASET[cache_key]
@@ -689,6 +690,7 @@ async def eval_rollout_single_dataset(
             sample.index = sample_index
             sample_index += 1
             sample.metadata = dataset_cfg.inject_metadata(sample.metadata)
+            sample.reward_spec = dataset_cfg.reward_spec
             sample.generate_function_path = x.path if (x := dataset_cfg.custom_generate_function_path) else None
             if router_routes_by_key(args):
                 sample.routing_key = str(uuid.uuid4())

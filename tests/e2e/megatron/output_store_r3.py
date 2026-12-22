@@ -3,7 +3,8 @@
 Each run dumps train data to ``{dump_dir}/{mode}/{rollout_id}_{rank}.pt`` (``--save-debug-train-data``), which keeps
 rollout_routed_experts as routing replay consumed it on that rank: each sample's rows at the rank's CP positions, of
 the layers it replays, padded, before packing. The output store run reads only those rows, so the two runs are
-compared per CP rank.
+compared per CP rank. Training leaves out the samples that cannot change the gradient (a zero GRPO advantage), so
+only the samples each rollout trained on are dumped and compared.
 """
 
 from collections import Counter
@@ -35,10 +36,10 @@ def trainer_r3(dump_dir: Path, mode: str, *, cp_size: int) -> dict[tuple[int, tu
     return r3
 
 
-def assert_same_trainer_r3(dump_dir: Path, *, cp_size: int, num_samples: int) -> None:
+def assert_same_trainer_r3(dump_dir: Path, *, cp_size: int, num_rollout: int) -> None:
     inline, store = trainer_r3(dump_dir, "inline", cp_size=cp_size), trainer_r3(dump_dir, "store", cp_size=cp_size)
-    samples = {(rollout_id, tokens) for rollout_id, tokens, _ in inline}
-    assert len(samples) == num_samples, f"expected {num_samples} distinct samples, got {len(samples)}"
+    rollout_ids = {rollout_id for rollout_id, _, _ in inline}
+    assert rollout_ids == set(range(num_rollout)), f"expected samples of {num_rollout} rollouts, got {rollout_ids}"
     assert inline.keys() == store.keys(), "the two runs generated different tokens; R3 cannot be compared"
     for (rollout_id, tokens, cp_rank), expected in inline.items():
         actual = store[(rollout_id, tokens, cp_rank)]

@@ -177,7 +177,7 @@ def get_ft_args(
         ft_components.append("weight_update")
 
     return (
-        "--use-fault-tolerance --enable-event-analyzer --enable-witness "
+        "--use-fault-tolerance --enable-event-analyzer --enable-witness --mooncake-replica-num 2 "
         f"--ft-components {' '.join(ft_components)} {api_server_args}"
     )
 

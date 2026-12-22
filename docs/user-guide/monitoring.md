@@ -51,6 +51,15 @@ should be supplied via Ray's `env_vars` rather than baked into the launch script
 Panel names follow what `loss.py` and the rollout logger emit; Miles's wandb metrics
 live under `train/`, `rollout/`, `perf/`, `multi_turn/`, `passrate/` namespaces.
 
+Two trainer phases time how a step's batch reaches the device: `perf/rollout_data_fetch_time` (the object-store
+read of this rank's shard) and `perf/rollout_data_prepare_time` (the per-sample lists becoming tensors). On the
+torch-native trainers (FSDP, torchtitan) they are the first phases of `perf/train_time`, before
+`perf/log_probs_time` (when that pass runs) and `perf/actor_train_time`. On Megatron they run before the train
+step, inside `perf/data_preprocess_time`. On the rollout side, the executor times two phases between the end of
+generation and the batch being ready for the trainer, `convert_train_data` (samples to train data) and
+`store_train_data` (DP split and object-store put), prefixed with the trainer model id in multi-policy runs like
+the `rollout` phase. These two are not wandb metrics: they reach only the dashboard, when an observer is active.
+
 ## Custom loggers
 
 Replace the default rollout logger with your own to push to internal systems:
@@ -87,7 +96,9 @@ The PyTorch profiler is wired into Miles via `miles/utils/profile_utils.py`. It 
 --pytorch-profiler-collect-shapes             # optional: tensor shapes
 ```
 
-`--profile-target train_overall` (the default) traces whole training steps on every backend. `train_actor` and `train_log_probs` trace the microbatch loop of each optimizer step, so their window counts microbatches and restarts at every step; the Megatron backend rejects them.
+`--profile-target train_overall` (the default) traces whole training steps on every backend. `train_actor` and `train_log_probs` trace the microbatch loop of each optimizer step, so their window counts microbatches and restarts at every step; the Megatron backend rejects them. A window that the run (`--num-rollout`) or the microbatch loop ends early is still written, with the steps it recorded.
+
+On TPU (`MILES_ACCELERATOR=tpu`) the same flags run `torch.profiler` with torch_tpu's Kineto plugin (torch 2.12 or newer): the platform adds the TPU activity and a `TpuProfilerConfig` (`miles/platforms/tpu.py`), and the window, `--profile-ranks` and the trace handler are the ones above. Besides the `.pt.trace.json.gz` file, each traced rank writes an XProf xplane (device and host planes) to `--tensorboard-dir/plugins/profile/<time>/<host>_<rank>.xplane.pb`, which TensorBoard's profile plugin or `xprof --logdir <tensorboard-dir>` opens. `--tensorboard-dir` must be set and must be a local (or mounted) path; copy the trace to GCS afterwards. Only `--profile-target train_overall` is supported there: the torchtitan trainer gathers a step's microbatches before it computes them, so a `train_actor` or `train_log_probs` window would cover batch fetching and none of the compute, and one trace session runs per process. `--pytorch-profiler-collect-callstack` also turns on XProf's Python tracer.
 
 `--record-memory-history` records a memory snapshot instead (CUDA with the default `--memory-recorder torch`, host memory with `memray`; it needs `train_overall` in `--profile-target`). It is written under `--memory-snapshot-dir` once rollout id `--memory-snapshot-num-steps` - 1 has trained, and the torch recorder also writes one on a CUDA OOM.
 

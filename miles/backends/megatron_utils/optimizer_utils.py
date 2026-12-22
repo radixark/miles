@@ -8,6 +8,17 @@ import torch
 if TYPE_CHECKING:
     from megatron.core.optimizer.optimizer import MegatronOptimizer
 
+    from miles.utils.args.runtime import TrainerConfig
+
+
+def is_chunked_optimizer_state_offload_enabled(args: TrainerConfig) -> bool:
+    """Return whether Megatron's chunked optimizer-state offloader is active."""
+    backend = args.backend
+    return bool(
+        (backend.chunked_optimizer_state_offload or backend.offload_optimizer_states)
+        and backend.optimizer_state_offload_fraction > 0.0
+    )
+
 
 def non_stub_optimizers(optimizer: MegatronOptimizer) -> Iterator[MegatronOptimizer]:
     """Yield each non-stub leaf sub-optimizer, flattening any ``ChainedOptimizer`` wrappers."""

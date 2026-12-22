@@ -206,7 +206,7 @@ class TestEndpointRouting:
             requested_urls.append(url)
             return {"text": "", "meta_info": {"finish_reason": {"type": "stop"}}}
 
-        monkeypatch.setattr(single_turn, "post", fake_post)
+        monkeypatch.setattr("miles.router.dynamo.api_client.post", fake_post)
         state = GenerateState(generation_env.args)
         generate_input = GenerateFnInput(
             state=state,

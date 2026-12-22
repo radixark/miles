@@ -18,6 +18,8 @@ REASONING_DELIMITERS: dict[str, tuple[str | None, str]] = {
     "gemma4": ("<|channel>", "<channel|>"),
     "kimi_vl": ("◁think▷", "◁/think▷"),
     "think": ("<think>", "</think>"),
+    # Ergo's CONTROL pieces, spelled out by its training tokenizer (the engine decodes them to nothing)
+    "ergo": ("<ctrl1>", "<ctrl2>"),
     "legacy_response": (None, "###Response"),
 }
 
@@ -43,11 +45,12 @@ _NEXT_BLOCK_RE: dict[str, re.Pattern[str]] = {
 }
 # Trailing end-of-answer / end-of-turn markers stripped in linear time when rollout_skip_special_tokens=False.
 _TRAILING_END_TOKENS: dict[str, tuple[str, ...]] = {
-    "kimi_k3": ("<|close|>response<|sep|>", "<|close|>message<|sep|>"),
+    "kimi_k3": ("<|close|>response<|sep|>", "<|close|>message<|sep|>", "<|end_of_msg|>"),
     "harmony": ("<|return|>", "<|end|>"),
     "muse_spark": ("<|eot|>", "<|eom|>"),
     "gemma4": ("<turn|>",),
     "think": ("<|im_end|>", "<｜end▁of▁sentence｜>", "[e~["),
+    "ergo": ("<ctrl100>",),
 }
 
 

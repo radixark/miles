@@ -123,6 +123,28 @@ class TestTheValuesCarryAWholePairingConfig:
         with pytest.raises(AssertionError, match="sub-node"):
             build_values_as_launched(specs, COLOCATE_LAYOUT, scaling=SCALING).as_values()
 
+    def test_rejects_a_trainer_that_uses_part_of_the_node_the_run_declares(self):
+        """A one-card trainer pod gets whichever card the device plugin picks, while its engine takes card 0."""
+        one_card = trainer(num_cells=1, gpus_per_cell=1)
+        one_card = one_card.model_copy(
+            update={"fixed_scheduling": one_card.fixed_scheduling.model_copy(update={"num_gpus_per_node": 1})}
+        )
+        specs = [engine(num_cells=1, gpus_per_engine=1), one_card]
+
+        with pytest.raises(AssertionError, match="sub-node"):
+            build_values_as_launched(specs, COLOCATE_LAYOUT, scaling=SCALING).as_values()
+
+    def test_rejects_a_trainer_that_counts_more_gpus_per_node_than_the_run_declares(self):
+        """A whole-node trainer pod still pairs wrongly when the layout splits gpu indexes by the trainer's count."""
+        four_card_node = engine(num_cells=2, gpus_per_engine=4)
+        four_card_node = four_card_node.model_copy(
+            update={"fixed_scheduling": four_card_node.fixed_scheduling.model_copy(update={"num_gpus_per_node": 4})}
+        )
+        specs = [four_card_node, trainer(num_cells=2, gpus_per_cell=4)]
+
+        with pytest.raises(AssertionError, match=r"places 8 gpus on each node .* run's nodes have 4"):
+            pairing_config(specs, COLOCATE_LAYOUT, scaling=SCALING)
+
     def test_places_one_engine_per_gpu_of_a_single_trainer_node(self):
         """The shape a user reaches for first: eight engines sharing the eight cards of one trainer node."""
         specs = [engine(num_cells=8, gpus_per_engine=1), trainer(num_cells=1, gpus_per_cell=8)]

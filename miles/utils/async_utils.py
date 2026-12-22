@@ -239,6 +239,13 @@ class Disposer:
 
     def add_exit(self, teardown: Callable[[bool], Any]) -> None:
         """Like ``add``, for a teardown that needs to know whether the body succeeded."""
+        if inspect.iscoroutinefunction(teardown):
+
+            async def on_async_exit(exc_type, exc, exc_traceback) -> None:
+                await teardown(exc_type is None)
+
+            self._stack.push_async_exit(on_async_exit)
+            return
 
         def on_exit(exc_type, exc, exc_traceback) -> None:
             teardown(exc_type is None)

@@ -14,7 +14,7 @@ class TestTrainerWorkerContext:
             cell_index=3,
             worker_in_cell_index=1,
             num_workers_per_cell=2,
-            gpu_ids=[0],
+            gpu_ids=[6],
             capability=FakeBackendCapability(),
         )
         spec = TrainerSpec.model_construct()
@@ -24,3 +24,4 @@ class TestTrainerWorkerContext:
         assert kwargs["world_size"] == 2
         assert kwargs["rank"] == 1
         assert kwargs["cell_index"] == 3
+        assert kwargs["gpu_ids"] == [6]

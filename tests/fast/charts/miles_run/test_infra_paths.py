@@ -290,6 +290,26 @@ class TestPythonPathIsNotAnEnvironmentVariable:
             for container in containers
         )
 
+    def test_a_run_puts_its_extra_python_paths_ahead_of_every_checkout(self):
+        """A launcher's own source tree has to win over the image's copy of the same package."""
+        extra = "/root/shared_data/k3-sglang/python:/opt/sglang-miles/python"
+        containers = containers_of(
+            render_run(*WHOLE_TOPOLOGY, "--set-json", f'run.extraPythonPaths={json.dumps(extra.split(":"))}')
+        )
+
+        assert containers
+        assert all(
+            [entry["value"] for entry in container["env"] if entry["name"] == "PYTHONPATH"]
+            == [f"{extra}:{CODE_PYTHONPATH}"]
+            for container in containers
+        )
+
+    def test_the_schema_refuses_a_relative_extra_python_path(self):
+        """A relative entry would resolve against each pod's own cwd."""
+        error = render_run_error("--set-json", 'run.extraPythonPaths=["sglang/python"]')
+
+        assert "extraPythonPaths" in error
+
     def test_the_schema_refuses_a_pythonpath_in_the_cluster_environment(self):
         """The platform owns checkout precedence, so a hand-set PYTHONPATH cannot shadow it."""
         error = render_run_error("--set", "infra.env.PYTHONPATH=/somewhere")
