@@ -27,10 +27,18 @@ this path uses:
 Env vars (read on the rollout worker):
   HARBOR_TASKS_DIR       directory holding one Harbor task dir per
                          ``metadata.instance_id`` (required)
-  HARBOR_ENV_TYPE        Harbor ``EnvironmentType`` value (required; no default
-                         -- it decides whose quota a run spends)
+  HARBOR_ENV_TYPE        Harbor ``EnvironmentType`` value, or a provider in
+                         ``PROVIDER_CREDENTIALS`` that declares ``harbor_import_path``
+                         (e.g. ``ate-env``) (required; no default -- it decides
+                         whose quota a run spends)
+  HARBOR_ENV_IMPORT_PATH optional ``module:Class`` override for an external
+                         Harbor ``BaseEnvironment`` plugin
   HARBOR_ENV_KWARGS      JSON object passed as ``EnvironmentConfig.kwargs``
                          (backend-specific, e.g. Daytona's auto_snapshot)
+  HARBOR_ATE_ENV_WARM    opt-in (``1``/``true``): warm ``HARBOR_TASKS_DIR``
+                         images via ``ate_env_harbor.warm`` once in ``preflight``
+                         (paired with optional ``HARBOR_ATE_ENV_WARM_NODES``,
+                         ``HARBOR_ATE_ENV_WARM_SELECTOR``, ``HARBOR_ATE_ENV_WARM_PARALLEL``)
   E2B_API_KEY_FILE / DAYTONA_API_KEY_FILE / ...
                          the launcher forwards the provider key by file PATH;
                          the worker resolves it into the SDK's env var here
@@ -52,17 +60,22 @@ Env vars (read on the rollout worker):
   HARBOR_OVERRIDE_STORAGE_MB
                          per-sandbox disk, Harbor's ``override_storage_mb``
 
-Failure semantics: a verdict is returned as-is; every episode that ends
-without one scores 0 with a named ``exit_status`` (``TimeLimitExceeded``,
+Failure semantics: a verdict is returned as-is; agent/model failures without a
+verdict score 0 with a named ``exit_status`` (``TimeLimitExceeded``,
 ``SequenceLengthLimitExceeded``, ``AgentError``), matching the agent-server
-path. Setup errors raise instead, which aborts only this sample: ``preflight``
-has already checked, before the first rollout, the setup every trial on this
-host shares, so an error here belongs to this sample, such as a row whose task
-dir is missing.
+path. Infrastructure faults (lost/unavailable sandboxes, control-plane RPC or
+transport errors) return ``exit_status="InfrastructureError"`` with
+``reward=None`` so Miles's missing-reward filter drops and resamples the group
+instead of training on a 0.0 reward. Setup errors raise instead, which aborts
+only this sample: ``preflight`` has already checked, before the first rollout,
+the setup every trial on this host shares, so an error here belongs to this
+sample, such as a row whose task dir is missing.
 """
 
 import asyncio
 import functools
+import importlib
+import inspect
 import json
 import logging
 import math
@@ -87,6 +100,26 @@ _SAFE_INSTANCE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # Harbor exception class names -> the exit_status vocabulary the reward path reads.
 _TIMEOUT_EXCEPTIONS = {"AgentTimeoutError", "VerifierTimeoutError", "EnvironmentStartTimeoutError"}
 _OUTPUT_LIMIT_EXCEPTIONS = {"MaxSeqLenExceededError", "SingleTurnMaxSeqLenExceededError"}
+# Sandbox/provider/transport faults that are not the policy's doing: leave
+# reward=None so Miles's apply_missing_reward_filter drops the group instead of
+# scoring it 0.0.
+_INFRASTRUCTURE_EXCEPTIONS = {
+    "InfrastructureError",
+    "SandboxUnavailableError",
+    "SandboxLostError",
+    "SandboxStartError",
+    "ProcessLostError",
+    "PreflightError",
+    "RpcError",
+    "ConnectionError",
+    "ConnectionResetError",
+    "ConnectionRefusedError",
+    "BrokenPipeError",
+}
+
+
+def _is_infrastructure_exception(exc: BaseException) -> bool:
+    return any(cls.__name__ in _INFRASTRUCTURE_EXCEPTIONS for cls in type(exc).__mro__)
 
 
 def _trial_timeout_s() -> int:
@@ -307,31 +340,62 @@ def _harbor_env_type() -> str:
     return os.getenv("HARBOR_ENV_TYPE", "").strip().lower()
 
 
+def _harbor_import_path(raw_env_type: str) -> str | None:
+    """External Harbor ``module:Class`` path from env override or provider registry."""
+    if override := os.getenv("HARBOR_ENV_IMPORT_PATH", "").strip():
+        return override
+    spec = PROVIDER_CREDENTIALS.get(resolve_provider(raw_env_type))
+    return spec.get("harbor_import_path") if spec else None
+
+
+def _load_import_path(import_path: str) -> Any:
+    module_name, sep, attr = import_path.partition(":")
+    if not sep or not module_name.strip() or not attr.strip():
+        raise ValueError(f"invalid HARBOR_ENV_IMPORT_PATH {import_path!r}: expected 'module:Class'")
+    module = importlib.import_module(module_name.strip())
+    return getattr(
+        module, attr.strip()
+    )  # config-access-exempt: Harbor external environment import_path resolves a user/provider-configured class name
+
+
 def _ensure_provider_key() -> None:
     """Resolve the key file the launcher forwarded (by PATH) into the env var the
     provider's SDK reads. Modal needs nothing here: its SDK reads the config file
-    MODAL_CONFIG_PATH names."""
+    MODAL_CONFIG_PATH names. Providers with ``sdk_reads_key_file`` read their
+    ``file_env_var`` natively, so we validate the credential without copying its
+    value into ``key_env_vars`` (which would conflict on SDKs that forbid setting both)."""
     spec = PROVIDER_CREDENTIALS.get(resolve_provider(_harbor_env_type()))
     if not spec or len(spec["key_env_vars"]) != 1:
         return
     key_env = spec["key_env_vars"][0]
-    if not os.getenv(key_env, "").strip():
-        os.environ[key_env] = resolve_provider_api_key(key_env, spec["file_env_var"], spec["default_path"])
+    if os.getenv(key_env, "").strip():
+        return
+    if spec.get("sdk_reads_key_file"):
+        # Validate that a non-empty token file is readable, then hand only the
+        # file PATH to the SDK instead of duplicating the secret into key_env.
+        resolve_provider_api_key(key_env, spec["file_env_var"], spec["default_path"])
+        if not os.getenv(spec["file_env_var"], "").strip():
+            os.environ[spec["file_env_var"]] = str(Path(spec["default_path"]).expanduser())
+        return
+    os.environ[key_env] = resolve_provider_api_key(key_env, spec["file_env_var"], spec["default_path"])
 
 
 def _environment_config():
-    """``HARBOR_ENV_TYPE`` straight through to Harbor's ``EnvironmentType``: adding a
-    backend is Harbor's job, not a branch here. Backend-specific settings ride in
-    ``HARBOR_ENV_KWARGS`` (a JSON object) as ``EnvironmentConfig.kwargs``."""
+    """``HARBOR_ENV_TYPE`` straight through to Harbor's ``EnvironmentType`` (or an
+    external ``import_path`` plugin declared in ``PROVIDER_CREDENTIALS`` /
+    ``HARBOR_ENV_IMPORT_PATH``): adding a backend is Harbor's or the plugin's job,
+    not a branch here. Backend-specific settings ride in ``HARBOR_ENV_KWARGS``
+    (a JSON object) as ``EnvironmentConfig.kwargs``."""
     from harbor.models.environment_type import EnvironmentType
     from harbor.models.trial.config import EnvironmentConfig
 
     raw = _harbor_env_type()
     if not raw:
         raise ValueError("set HARBOR_ENV_TYPE to the Harbor environment type to run trials on (e.g. e2b, daytona)")
-    env_type = EnvironmentType(raw)  # raises on an unknown backend instead of guessing
+    import_path = _harbor_import_path(raw)
+    env_type = None if import_path else EnvironmentType(raw)  # raises on an unknown backend instead of guessing
     kwargs = json.loads(os.getenv("HARBOR_ENV_KWARGS", "{}") or "{}")
-    provider = resolve_provider(env_type.value)
+    provider = resolve_provider(raw if import_path else env_type.value)
     if provider == "daytona":
         # a killed worker never reaches Harbor's teardown, and Harbor's Daytona defaults (0) never reclaim;
         # the stop timer outlasts the trial cap because an in-sandbox agent looks idle to Daytona
@@ -370,6 +434,8 @@ def _environment_config():
     ):
         if value := os.getenv(var, "").strip():
             policies[field] = value
+    if import_path:
+        return EnvironmentConfig(import_path=import_path, delete=True, kwargs=kwargs, **overrides, **policies)
     return EnvironmentConfig(type=env_type, delete=True, kwargs=kwargs, **overrides, **policies)
 
 
@@ -451,6 +517,8 @@ def trial_result_to_metadata(result) -> dict[str, Any]:
             exit_status = "TimeLimitExceeded"
         elif exc_type in _OUTPUT_LIMIT_EXCEPTIONS:
             exit_status = "SequenceLengthLimitExceeded"
+        elif exc_type in _INFRASTRUCTURE_EXCEPTIONS:
+            exit_status = "InfrastructureError"
         else:
             exit_status = "AgentError"
     elif (
@@ -466,7 +534,10 @@ def trial_result_to_metadata(result) -> dict[str, Any]:
     rewards = (
         dict(getattr(verifier, "rewards", None) or {}) if verifier is not None else {}
     )  # config-access-exempt: Harbor verifier results may omit rewards before grading completes
-    reward = float(rewards.get("reward", next(iter(rewards.values()), 0.0))) if rewards else 0.0
+    if exit_status == "InfrastructureError":
+        reward: float | None = None
+    else:
+        reward = float(rewards.get("reward", next(iter(rewards.values()), 0.0))) if rewards else 0.0
 
     metrics: dict[str, Any] = {}
     agent_result = getattr(
@@ -507,8 +578,8 @@ def trial_result_to_metadata(result) -> dict[str, Any]:
     return {"reward": reward, "exit_status": exit_status, "eval_report": rewards, "agent_metrics": metrics}
 
 
-def _failed(exit_status: str) -> dict[str, Any]:
-    return {"reward": 0.0, "exit_status": exit_status, "eval_report": {}, "agent_metrics": {}}
+def _failed(exit_status: str, *, reward: float | None = 0.0) -> dict[str, Any]:
+    return {"reward": reward, "exit_status": exit_status, "eval_report": {}, "agent_metrics": {}}
 
 
 # --- sandbox telemetry -----------------------------------------------------
@@ -537,7 +608,7 @@ def _environment_sandbox_id(env: Any) -> str | None:
     """Best-effort provider sandbox id from a Harbor ``BaseEnvironment``."""
     if env is None:
         return None
-    for attr in ("sandbox_id", "_sandbox_id"):
+    for attr in ("sandbox_id", "_sandbox_id", "env_id", "_env_id"):
         value = getattr(
             env, attr, None
         )  # config-access-exempt: Harbor environment backends expose sandbox ids under backend-specific attributes
@@ -687,11 +758,73 @@ def _check_trial_setup() -> None:
     _trial_timeout_s()
     _ensure_provider_key()
     # every sample builds its trial config from the same environment, so a stand-in sample per harness checks it
-    stand_in_metadata = {"instance_id": _stand_in_task_id(_tasks_dir())}
+    tasks_dir = _tasks_dir()
+    stand_in_metadata = {"instance_id": _stand_in_task_id(tasks_dir)}
+    last_cfg = None
     for agent_name in HARNESS_BINDINGS:
-        build_trial_config({**stand_in_metadata, "agent_name": agent_name}, "http://preflight.invalid/v1", {})
+        last_cfg = build_trial_config(
+            {**stand_in_metadata, "agent_name": agent_name}, "http://preflight.invalid/v1", {}
+        )
     if resolve_provider(env_type) == "e2b":
         _check_e2b_api()
+    if import_path := _harbor_import_path(env_type):
+        env_kwargs = dict(
+            getattr(last_cfg.environment, "kwargs", None) or {}
+        )  # config-access-exempt: external plugins pass their kwargs to preflight
+        _check_external_provider_preflight(import_path, env_kwargs)
+        if resolve_provider(env_type) == "ate-env" and _env_flag("HARBOR_ATE_ENV_WARM"):
+            _warm_ate_env_dataset(tasks_dir, env_kwargs)
+
+
+def _check_external_provider_preflight(import_path: str, env_kwargs: dict[str, Any]) -> None:
+    """Invoke ``preflight`` on an external Harbor provider class when it defines one."""
+    env_cls = _load_import_path(import_path)
+    hook = getattr(
+        env_cls, "preflight", None
+    )  # config-access-exempt: Harbor BaseEnvironment.preflight is optional on third-party plugins
+    if not callable(hook):
+        return
+    try:
+        sig = inspect.signature(hook)
+        if any(
+            p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for p in sig.parameters.values()
+        ):
+            hook(env_kwargs)
+        else:
+            hook()
+    except SystemExit as e:
+        raise RuntimeError(str(e) or f"{import_path} preflight failed") from e
+
+
+def _warm_ate_env_dataset(tasks_dir: Path, env_kwargs: dict[str, Any]) -> None:
+    """Opt-in once-per-run image & golden-snapshot warming for ``ate-env``."""
+    from ate_env_harbor.warm import main as warm_main
+
+    argv = [str(tasks_dir)]
+    if atespace := env_kwargs.get("atespace"):
+        argv += ["--atespace", str(atespace)]
+    if template := env_kwargs.get("template"):
+        argv += ["--template", str(template)]
+    if prefix := env_kwargs.get("template_prefix"):
+        argv += ["--prefix", str(prefix)]
+    selector = os.getenv("HARBOR_ATE_ENV_WARM_SELECTOR", "").strip()
+    if not selector and (ws := env_kwargs.get("worker_selector")):
+        selector = ",".join(f"{k}={v}" for k, v in ws.items()) if isinstance(ws, dict) else str(ws)
+    if selector:
+        argv += ["--selector", selector]
+    if nodes := _env_int("HARBOR_ATE_ENV_WARM_NODES"):
+        argv += ["--nodes", str(nodes)]
+    if parallel := _env_int("HARBOR_ATE_ENV_WARM_PARALLEL"):
+        argv += ["--parallel", str(parallel)]
+    rc = warm_main(argv)
+    if rc:
+        raise RuntimeError(f"ate_env_harbor.warm failed with exit code {rc} for {tasks_dir}")
 
 
 def _check_e2b_api() -> None:
@@ -739,10 +872,13 @@ async def run(
     _ensure_provider_key()
     config = build_trial_config(metadata, session_url, request_kwargs, api_key=api_key)
 
+    env_type = getattr(
+        config.environment, "type", None
+    )  # config-access-exempt: external import_path environments omit EnvironmentConfig.type
     reporter = _TrialSandboxReporter(
         sandbox_key=_sandbox_key(config),
         task=str(instance_id) if instance_id else None,
-        provider=config.environment.type.value,
+        provider=env_type.value if env_type is not None else _harbor_env_type(),
     )
     reporter.start()
     try:
@@ -758,6 +894,11 @@ async def run(
         return _failed("TimeLimitExceeded")
     except Exception as e:
         reporter.error(type(e).__name__)
+        if _is_infrastructure_exception(e):
+            logger.error(
+                f"Harbor trial for {instance_id} hit infrastructure error; dropping sample: {e}", exc_info=True
+            )
+            return _failed("InfrastructureError", reward=None)
         logger.error(f"Harbor trial for {instance_id} failed: {e}", exc_info=True)
         return _failed("AgentError")
     else:

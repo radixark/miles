@@ -134,6 +134,11 @@ def tasks_dir(tmp_path, monkeypatch):
     # so tests never read a real key file from the developer's machine
     monkeypatch.setenv("E2B_API_KEY", "test-key")
     monkeypatch.delenv("HARBOR_ENV_KWARGS", raising=False)
+    monkeypatch.delenv("HARBOR_ENV_IMPORT_PATH", raising=False)
+    monkeypatch.delenv("HARBOR_ATE_ENV_WARM", raising=False)
+    monkeypatch.delenv("HARBOR_ATE_ENV_WARM_NODES", raising=False)
+    monkeypatch.delenv("HARBOR_ATE_ENV_WARM_SELECTOR", raising=False)
+    monkeypatch.delenv("HARBOR_ATE_ENV_WARM_PARALLEL", raising=False)
     monkeypatch.delenv("HARBOR_CPU_ENFORCEMENT_POLICY", raising=False)
     monkeypatch.delenv("HARBOR_MEMORY_ENFORCEMENT_POLICY", raising=False)
     return tmp_path
@@ -378,6 +383,155 @@ def test_harbor_exceptions_map_to_the_exit_status_vocabulary(exc_type, exit_stat
     out = haf.trial_result_to_metadata(result)
     assert out["reward"] == 0.0
     assert out["exit_status"] == exit_status
+
+
+@pytest.mark.parametrize(
+    "exc_type",
+    [
+        "InfrastructureError",
+        "SandboxUnavailableError",
+        "SandboxLostError",
+        "SandboxStartError",
+        "ProcessLostError",
+        "RpcError",
+        "ConnectionResetError",
+    ],
+)
+def test_infrastructure_exceptions_leave_reward_none_for_resampling(exc_type):
+    """Sandbox/control-plane faults must not score 0.0 and pollute GRPO advantage."""
+    result = SimpleNamespace(
+        exception_info=SimpleNamespace(exception_type=exc_type), verifier_result=None, agent_result=None
+    )
+    out = haf.trial_result_to_metadata(result)
+    assert out["reward"] is None
+    assert out["exit_status"] == "InfrastructureError"
+
+
+def test_external_import_path_provider_builds_environment_config_without_enum(tasks_dir, monkeypatch):
+    monkeypatch.setenv("HARBOR_ENV_TYPE", "ate-env")
+    monkeypatch.setenv("HARBOR_ENV_KWARGS", '{"build": "none", "atespace": "rl"}')
+    cfg = haf.build_trial_config({"instance_id": "task-1", "agent_name": "terminus-2"}, "http://s/v1", {})
+    assert cfg.environment.import_path == "ate_env_harbor:AteEnvEnvironment"
+    assert getattr(cfg.environment, "type", None) is None
+    assert cfg.environment.kwargs == {"build": "none", "atespace": "rl"}
+    assert cfg.environment.delete is True
+
+
+def test_explicit_harbor_env_import_path_overrides_enum(tasks_dir, monkeypatch):
+    monkeypatch.setenv("HARBOR_ENV_TYPE", "custom-provider")
+    monkeypatch.setenv("HARBOR_ENV_IMPORT_PATH", "custom_pkg.env:CustomEnv")
+    cfg = haf.build_trial_config({"instance_id": "task-1", "agent_name": "terminus-2"}, "http://s/v1", {})
+    assert cfg.environment.import_path == "custom_pkg.env:CustomEnv"
+    assert getattr(cfg.environment, "type", None) is None
+
+
+def test_ate_env_key_resolution_keeps_token_file_native_without_duplicating_token_env(
+    tasks_dir, fake_harbor, tmp_path, monkeypatch
+):
+    """ate-env-rl rejects having both SUBSTRATE_ENV_AUTH_TOKEN and SUBSTRATE_ENV_AUTH_TOKEN_FILE set."""
+    monkeypatch.setenv("HARBOR_ENV_TYPE", "ate-env")
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    token_file = tmp_path / "token"
+    token_file.write_text("sub_tok_123\n")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(token_file))
+    fake_harbor.result = _verdict(reward=1.0)
+
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+    assert out["reward"] == 1.0
+    assert os.environ.get("SUBSTRATE_ENV_AUTH_TOKEN") is None
+    assert os.environ["SUBSTRATE_ENV_AUTH_TOKEN_FILE"] == str(token_file)
+
+
+def test_ate_env_key_resolution_populates_file_env_from_default_path(tasks_dir, fake_harbor, tmp_path, monkeypatch):
+    monkeypatch.setenv("HARBOR_ENV_TYPE", "ate-env")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+    default_file = tmp_path / ".config" / "ate-env" / "token"
+    default_file.parent.mkdir(parents=True)
+    default_file.write_text("sub_default_tok\n")
+    fake_harbor.result = _verdict(reward=1.0)
+
+    run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+    assert os.environ.get("SUBSTRATE_ENV_AUTH_TOKEN") is None
+    assert os.environ["SUBSTRATE_ENV_AUTH_TOKEN_FILE"] == str(default_file)
+
+
+def test_run_returns_infrastructure_error_with_none_reward_on_uncaught_infra_exception(tasks_dir, fake_harbor):
+    class SandboxLostError(Exception):
+        pass
+
+    fake_harbor.result = SandboxLostError("worker preempted")
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+    assert out["reward"] is None
+    assert out["exit_status"] == "InfrastructureError"
+
+
+def test_run_reports_external_provider_name_and_env_id_in_telemetry(
+    tasks_dir, fake_harbor, sandbox_reports, monkeypatch
+):
+    monkeypatch.setenv("HARBOR_ENV_TYPE", "ate-env")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "tok")
+    _attach_trial_name(monkeypatch, "task-1__ate__001")
+
+    class _AteEnvDouble(_FakeEnvironment):
+        def __init__(self):
+            super().__init__()
+            self.env_id = "ate-env-actor-7"
+
+    fake_harbor.env_factory = lambda cfg: _AteEnvDouble()
+
+    async def run_trial(trial):
+        await trial.agent_environment.start(force_build=False)
+        await trial.agent_environment.exec("echo ok")
+        return _verdict(reward=1.0)
+
+    fake_harbor.run_hook = run_trial
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+    assert out["reward"] == 1.0
+    assert sandbox_reports[0]["provider"] == "ate-env"
+    assert sandbox_reports[1]["sandbox_id"] == "ate-env-actor-7"
+    assert sandbox_reports[-1]["status"] == "finished"
+
+
+def test_preflight_invokes_external_provider_preflight_and_optional_warm(tasks_dir, fake_harbor, monkeypatch):
+    monkeypatch.setenv("HARBOR_ENV_TYPE", "ate-env")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "tok")
+    monkeypatch.setenv("HARBOR_ENV_KWARGS", '{"atespace": "rl", "worker_selector": "pool=harbor"}')
+    preflight_seen: list[dict] = []
+    warm_seen: list[list[str]] = []
+
+    class _FakeAteEnv:
+        @classmethod
+        def preflight(cls, kwargs=None):
+            preflight_seen.append(kwargs)
+
+    pkg = types.ModuleType("ate_env_harbor")
+    pkg.AteEnvEnvironment = _FakeAteEnv
+    warm_mod = types.ModuleType("ate_env_harbor.warm")
+    warm_mod.main = lambda argv: (warm_seen.append(argv), 0)[1]
+    monkeypatch.setitem(sys.modules, "ate_env_harbor", pkg)
+    monkeypatch.setitem(sys.modules, "ate_env_harbor.warm", warm_mod)
+
+    run_async(haf.preflight(None))
+    assert preflight_seen == [{"atespace": "rl", "worker_selector": "pool=harbor"}]
+    assert warm_seen == []
+
+    monkeypatch.setenv("HARBOR_ATE_ENV_WARM", "1")
+    monkeypatch.setenv("HARBOR_ATE_ENV_WARM_NODES", "4")
+    monkeypatch.setenv("HARBOR_ATE_ENV_WARM_PARALLEL", "8")
+    run_async(haf.preflight(None))
+    assert warm_seen == [
+        [str(tasks_dir), "--atespace", "rl", "--selector", "pool=harbor", "--nodes", "4", "--parallel", "8"]
+    ]
+
+    # SystemExit from provider preflight becomes RuntimeError so the worker doesn't exit abruptly.
+    def fail_preflight(kwargs=None):
+        raise SystemExit("ate-env preflight: cannot reach API")
+
+    _FakeAteEnv.preflight = classmethod(lambda cls, kwargs=None: fail_preflight(kwargs))
+    with pytest.raises(RuntimeError, match="cannot reach API"):
+        run_async(haf.preflight(None))
 
 
 # --- entry -----------------------------------------------------------------

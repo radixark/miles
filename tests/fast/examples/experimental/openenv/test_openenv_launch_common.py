@@ -15,10 +15,10 @@ import pytest
 def test_every_backend_has_a_credential_spec():
     """A backend registered without credential wiring would fail at launch with
     a KeyError instead of telling the operator what to provision."""
-    assert set(launch.PROVIDER_CREDENTIALS) == set(common.AGENT_MODULES)
+    assert set(common.AGENT_MODULES) <= set(launch.PROVIDER_CREDENTIALS)
 
 
-@pytest.mark.parametrize("backend", sorted(launch.PROVIDER_CREDENTIALS))
+@pytest.mark.parametrize("backend", sorted(common.AGENT_MODULES))
 def test_every_spec_names_a_launcher_arg(backend):
     """The arg the launcher reads must be declared on the shared config Protocol,
     else a launcher can never override the key-file path."""

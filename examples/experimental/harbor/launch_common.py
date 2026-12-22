@@ -124,6 +124,11 @@ def harbor_env_vars(args) -> dict[str, str]:
         "HARBOR_VERIFIER_TIMEOUT_SEC",
         "HARBOR_ENV_BUILD_TIMEOUT_MULTIPLIER",
         "HARBOR_AGENT_ALLOWED_HOSTS",
+        "HARBOR_ENV_IMPORT_PATH",
+        "HARBOR_ATE_ENV_WARM",
+        "HARBOR_ATE_ENV_WARM_NODES",
+        "HARBOR_ATE_ENV_WARM_SELECTOR",
+        "HARBOR_ATE_ENV_WARM_PARALLEL",
     ):
         if value := os.environ.get(var, "").strip():
             env[var] = value
