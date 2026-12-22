@@ -55,8 +55,8 @@ def validate_score_centering_args(args: Namespace, *, sglang: "SglangConfig") ->
 
 
 def _validate_speculation(speculative: str | None, single: float, acc: float) -> None:
-    # FIXME: speculative decoding should not be refused here. Accept EAGLE, EAGLE3 and NEXTN once
-    # SGLang returns their sampling support: https://github.com/sgl-project/sglang/pull/59222
+    # FIXME: speculative decoding should not be refused here. SGLang already returns DSPARK's sampling support;
+    # accept EAGLE, EAGLE3 and NEXTN once it returns theirs: https://github.com/sgl-project/sglang/pull/59222
     if speculative and speculative.upper() != "DFLASH":
         raise ValueError(
             f"Score centering is incompatible with --sglang-speculative-algorithm {speculative}: "
