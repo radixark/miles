@@ -127,12 +127,14 @@ RUN pip install -v --no-deps --no-build-isolation "git+https://github.com/QwenLM
 # lspci, which a build host does not have, hence pciutils and the explicit target. Its setup.py
 # also stamps the wall clock into the version, so metadata and wheel builds that straddle a
 # second boundary disagree and pip rejects the wheel; pin the stamp for a deterministic version.
-RUN apt-get update && apt-get install -y --no-install-recommends pciutils && rm -rf /var/lib/apt/lists/* && \
+# Retry the two network reads once without repeating the build or changing either revision.
+RUN retry_once() { "$@" || { sleep 10 && "$@"; }; } && \
+    apt-get update && apt-get install -y --no-install-recommends pciutils && rm -rf /var/lib/apt/lists/* && \
     git init -q /tmp/DeepSelect && cd /tmp/DeepSelect && \
     git remote add origin https://github.com/deepseek-ai/DeepSelect.git && \
-    git fetch --depth 1 origin 0f03b68748b304863fdf0181a11458d04ae533a9 && \
+    retry_once git fetch --depth 1 origin 0f03b68748b304863fdf0181a11458d04ae533a9 && \
     git checkout -q 0f03b68748b304863fdf0181a11458d04ae533a9 && \
-    git submodule update --init --depth 1 csrc/3rdparty/cutlass && \
+    retry_once git submodule update --init --depth 1 csrc/3rdparty/cutlass && \
     sed -i 's/^datetime_rev = .*/datetime_rev = "0"/' setup.py && \
     DEEP_SELECT_BUILD_TARGET_PLATFORM=CUDA MAX_JOBS=${MAX_JOBS:-32} pip install --no-build-isolation . && \
     rm -rf /tmp/DeepSelect
@@ -233,6 +235,9 @@ RUN --mount=type=bind,source=docker/install_checkpoint_upload.py,target=/tmp/ins
     --mount=type=bind,source=setup.py,target=/tmp/setup.py \
     python3 /tmp/install_checkpoint_upload.py /tmp/setup.py
 
+# CUDA 13 nvCOMP C library required by packages/miles-gpu-delta (installed here so PR images carry it before merge).
+RUN pip install --no-deps "nvidia-libnvcomp-cu13==6.0.0.12"
+
 # The apt copy shadows the pip one in ldconfig and the loader interleaves the two,
 # so transformer_engine gets a mixed set of libcudnn sub-libraries. The packages are
 # held, hence --allow-change-held-packages.
@@ -269,12 +274,13 @@ RUN bash /tmp/install-kube-tools.sh "${TARGETARCH}" && rm -f /tmp/install-kube-t
 # ====================================== Install main package ============================================
 
 ARG MILES_COMMIT=main
-# the dashboard plugin is installed only when MILES_COMMIT already has it
+# the dashboard and gpu-delta plugins are installed only when MILES_COMMIT already has them
 RUN git clone https://github.com/radixark/miles.git /root/miles && \
     cd /root/miles && \
     git checkout ${MILES_COMMIT} && \
     pip install -e . --no-deps && \
-    if [ -d packages/miles-dashboard ]; then pip install -e packages/miles-dashboard --no-deps; fi
+    if [ -d packages/miles-dashboard ]; then pip install -e packages/miles-dashboard --no-deps; fi && \
+    if [ -d packages/miles-gpu-delta ]; then pip install -e packages/miles-gpu-delta --no-deps; fi
 
 # int4 fake-quant extension (source: miles/kernels/quant/int4_fake)
 RUN pip install /tmp/wheels/fake_int4_quant_cuda-*.whl
