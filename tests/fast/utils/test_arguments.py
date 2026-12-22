@@ -4348,6 +4348,159 @@ class TestWeightTransferModeSelection:
         with pytest.raises(SystemExit):
             self._parse(["--update-weight-transfer-mode", "typo"])
 
+    @pytest.mark.parametrize("mx_config", ['{"type":"nixl"}', '{"type":"nixl","extra":1}'])
+    def test_modelexpress_configures_rollout_from_run_uuid(self, mx_config):
+        args = self._parse(
+            [
+                "--update-weight-transfer-mode",
+                "modelexpress",
+                "--modelexpress-config",
+                mx_config,
+                "--sglang-enable-engine-info-bootstrap",
+                "--sglang-moe-runner-backend",
+                "triton",
+            ]
+        )
+        _set_megatron_parallel_sizes(args)
+        miles_validate_args(args)
+        config, _ = SglangConfig.parse_args(args)
+        assert config.base_args["enable_engine_info_bootstrap"]
+        assert not config.base_args["remote_instance_weight_loader_start_seed_via_nixl"]
+        assert config.base_args["moe_runner_backend"] == "triton"
+        assert json.loads(config.base_args["modelexpress_config"]) == {
+            "model_name": args.run_uuid,
+            "weight_source": "TRAINER",
+            "rpc_timeout_seconds": args.update_weight_engine_request_timeout,
+        }
+
+    @pytest.mark.parametrize(
+        "override, error",
+        [
+            ("modelexpress_config: {model_name: other}", "modelexpress_config"),
+            ("enable_engine_info_bootstrap: false", "enable_engine_info_bootstrap"),
+            ("moe_runner_backend: triton", None),
+        ],
+    )
+    def test_modelexpress_checks_only_updated_server_groups(self, monkeypatch, tmp_path, override, error):
+        config = tmp_path / "sglang.yaml"
+        config.write_text(
+            f"""sglang:
+  - name: actor
+    update_weights: true
+    server_groups:
+      - worker_type: regular
+        num_gpus: 1
+        overrides:
+          {override}
+  - name: reference
+    update_weights: false
+    server_groups:
+      - worker_type: regular
+        num_gpus: 1
+        overrides:
+          modelexpress_config: null
+          enable_engine_info_bootstrap: false
+"""
+        )
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        argv = [
+            "test",
+            "--train-backend",
+            "fsdp",
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--actor-num-gpus-per-node",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+            "--rollout-num-gpus",
+            "2",
+            "--rollout-num-gpus-per-engine",
+            "1",
+            "--update-weight-transfer-mode",
+            "modelexpress",
+            "--modelexpress-config",
+            '{"type":"nixl"}',
+            "--sglang-enable-engine-info-bootstrap",
+            "--sglang-config",
+            str(config),
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+        if error:
+            with pytest.raises(ValueError, match=error):
+                parse_args_and_get_parser()
+        else:
+            args, _ = parse_args_and_get_parser()
+            assert args.sglang.actor_value("moe_runner_backend") == "triton"
+
+    @pytest.mark.parametrize("config", [None, "{}", '"nixl"', '{"type":"object_storage"}'])
+    def test_modelexpress_requires_nixl_config(self, config):
+        extra = [] if config is None else ["--modelexpress-config", config]
+        args = self._parse(["--update-weight-transfer-mode", "modelexpress", *extra])
+        _set_megatron_parallel_sizes(args)
+        with pytest.raises(AssertionError, match="--modelexpress-config"):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize(
+        "flags, error",
+        [
+            (["--sglang-modelexpress-config", "{}"], "--sglang-modelexpress-config"),
+            (["--sglang-moe-runner-backend", "triton"], "--sglang-enable-engine-info-bootstrap"),
+        ],
+    )
+    def test_modelexpress_validates_sglang_args(self, flags, error):
+        args = self._parse(
+            ["--update-weight-transfer-mode", "modelexpress", "--modelexpress-config", '{"type":"nixl"}', *flags]
+        )
+        _set_megatron_parallel_sizes(args)
+        with pytest.raises(AssertionError, match=error):
+            miles_validate_args(args)
+
+    def test_modelexpress_rejects_colocation(self):
+        args = self._parse(["--update-weight-transfer-mode", "modelexpress", "--colocate"])
+        _set_megatron_parallel_sizes(args)
+        with pytest.raises(ValueError, match="non-colocated weight transfer"):
+            miles_validate_args(args)
+
+    def test_modelexpress_rejects_in_place_pause(self):
+        args = self._parse(
+            [
+                "--update-weight-transfer-mode",
+                "modelexpress",
+                "--modelexpress-config",
+                '{"type":"nixl"}',
+                "--sglang-enable-engine-info-bootstrap",
+                "--sglang-moe-runner-backend",
+                "triton",
+                "--pause-generation-mode",
+                "in_place",
+            ]
+        )
+        _set_megatron_parallel_sizes(args)
+        with pytest.raises(AssertionError, match="abort or retract"):
+            miles_validate_args(args)
+
+    def test_modelexpress_accepts_checksum(self):
+        args = self._parse(
+            [
+                "--update-weight-transfer-mode",
+                "modelexpress",
+                "--modelexpress-config",
+                '{"type":"nixl"}',
+                "--sglang-enable-engine-info-bootstrap",
+                "--sglang-moe-runner-backend",
+                "triton",
+                "--check-weight-transfer-checksum",
+            ]
+        )
+        _set_megatron_parallel_sizes(args)
+        miles_validate_args(args)
+        assert args.check_weight_transfer_checksum
+
     def test_packed_mode_from_yaml_overrides_cli_and_remains_observable(self, tmp_path):
         config = tmp_path / "custom.yaml"
         config.write_text("update_weight_transfer_mode: broadcast_packed\n")
@@ -4700,6 +4853,20 @@ class TestRolloutFaultToleranceNeedsAPartialTargetWeightUpdate:
             miles_validate_args(args)
 
         assert "no --colocate" in str(exc_info.value)
+
+    def test_modelexpress_requires_all_readers(self) -> None:
+        args = self._parse(
+            [
+                "--use-fault-tolerance",
+                "--update-weight-transfer-mode",
+                "modelexpress",
+                "--modelexpress-config",
+                '{"type":"nixl"}',
+                "--sglang-enable-engine-info-bootstrap",
+            ]
+        )
+        with pytest.raises(AssertionError, match=self._MESSAGE):
+            miles_validate_args(args)
 
     def test_the_disk_delta_transfer_mode_is_rejected(self) -> None:
         """Only p2p is a partial-target update; every other mode fails the same way broadcast does."""
