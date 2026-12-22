@@ -20,6 +20,7 @@ from miles.backends.megatron_utils.megatron_config import (
     resolve_megatron_config,
     resolve_mtp_num_layers,
 )
+from miles.backends.megatron_utils.msc import require_enable_msc, validate_msc_checkpoint_args
 from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides
 from miles.backends.sglang_utils.arguments import validate_args as sglang_validate_args
 from miles.backends.sglang_utils.sglang_config import SglangConfig
@@ -63,6 +64,7 @@ from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_af
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
 from miles.utils.lora.utils import is_lora_enabled, lora_sync_sends_base
 from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp, pp_layer_splits
+from miles.utils.msc_utils import reject_msc_checkpoint_args, storage_path
 from miles.utils.object_store_config import (
     MOONCAKE_MASTER_ADDRESS_KEY,
     ObjectStoreBackend,
@@ -79,6 +81,7 @@ from miles.utils.workers.argv_utils import with_relax_parser_required_args, with
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH, DNS_LABEL_PATTERN
 from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend, resolve_worker_comm_backend
 from miles.utils.workers.worker_provider.static import parse_host_and_port
+from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
 logger = logging.getLogger(__name__)
 
@@ -416,6 +419,8 @@ def parse_args_and_get_parser(
         validate_hybrid_shard_args(args)
         validate_kernel_backend_args(args)
         validate_platform_args(args)
+
+    current_platform.validate_profiler_args(args)
 
     if backend != "megatron":
         training_backend_arg_names.update(
@@ -1579,14 +1584,21 @@ def miles_validate_args(args):
             raise FileNotFoundError(f"--chat-template-path file not found: {args.chat_template_path}")
         args.sglang_chat_template = args.chat_template_path
 
+    if args.train_backend != "megatron":
+        reject_msc_checkpoint_args(args)
     if args.no_moe_permute_fusion:
         assert args.train_backend == "megatron", "--no-moe-permute-fusion applies to --train-backend megatron"
         assert not args.moe_permute_fusion, "--moe-permute-fusion and --no-moe-permute-fusion contradict each other"
     if args.kl_coef != 0 or args.use_kl_loss:
-        if not os.path.exists(args.ref_load):
+        if args.train_backend == "megatron":
+            # Before the existence check, which would reach object storage for an msc:// path.
+            require_enable_msc("--ref-load", args.ref_load, args)
+        # storage_path("") would resolve to the working directory, so an empty path fails here.
+        ref_load = storage_path(args.ref_load) if args.ref_load else None
+        if ref_load is None or not ref_load.exists():
             raise FileNotFoundError(f"ref_load {args.ref_load} does not exist, please check the path.")
 
-        if not os.path.exists(os.path.join(args.ref_load, "latest_checkpointed_iteration.txt")):
+        if not (ref_load / "latest_checkpointed_iteration.txt").exists():
             logger.info(
                 f"ref_load {args.ref_load} does not have latest_checkpointed_iteration.txt, "
                 "please make sure it is a valid megatron checkpoint directory."
@@ -1809,6 +1821,9 @@ def miles_validate_args(args):
             "--score-untrained-samples is untested with routing or indexer replay: the replayed decisions are "
             "attached per training micro-batch"
         )
+    if args.train_backend == "megatron":
+        # After use_critic: the msc:// checks cover every trainer, the critic's --critic-load included.
+        validate_msc_checkpoint_args(args)
     if args.use_critic:
         assert not args.indep_dp, (
             "Shared Actor/Critic PPO hands the critic outputs to a single trainer cell as external data; "
@@ -1874,9 +1889,7 @@ def miles_validate_args(args):
 
     if args.check_weight_update_selector is None:
         # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites
-        args.check_weight_update_selector = weight_update_selector(
-            speculative_algorithm=args.sglang_speculative_algorithm, enable_mtp_training=args.enable_mtp_training
-        )
+        args.check_weight_update_selector = weight_update_selector(enable_mtp_training=args.enable_mtp_training)
 
     if args.check_weight_update_replay_dir is not None:
         assert args.train_backend == "megatron", (
@@ -2340,6 +2353,12 @@ def miles_validate_args(args):
         assert args.context_parallel_size == 1 or (
             args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp
         ), "rollout indexer replay under context parallelism needs Megatron zigzag CP (no --allgather-cp) on THD"
+        if args.train_backend == "megatron" and any(t.spec and t.spec[0] == DSV4_SPEC_MODULE for t in trainer_args):
+            # THD rebases rollout picks by token count, but V4 picks index compressed keys.
+            assert args.qkv_format != "thd" or (not args.use_dynamic_batch_size and args.micro_batch_size == 1), (
+                "DeepSeek-V4 rollout indexer replay needs --micro-batch-size 1 without --use-dynamic-batch-size "
+                "under --qkv-format thd, or use --qkv-format bshd."
+            )
 
     if args.max_seq_len is not None:
         if args.rollout_max_prompt_len is None:

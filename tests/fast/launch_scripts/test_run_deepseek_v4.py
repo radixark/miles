@@ -257,11 +257,29 @@ def test_precision_selections_reach_training_recipe_and_rollout_checkpoint(
         recipe = "blockwise" if train_precision == "blockwise-fp8" else "mxfp8"
         assert f"--fp8-recipe {recipe}" in command
         assert "--te-precision-config-file" in command
+    # block-wise training takes the engine's power-of-two scales instead of the hardware default
+    assert ("""--train-env-vars '{"NVTE_FP8_BLOCK_SCALING_FP32_SCALES":"0"}'""" in command) == (
+        train_precision == "blockwise-fp8"
+    )
     assert "--sglang-fp8-gemm-backend auto" in command
     assert "--sglang-moe-runner-backend auto" in command
     assert "--rollout-routed-expert-format" not in command
     suffix = {"bf16": "-bf16", "blockwise-fp8": ""}[rollout_precision]
     assert f"--hf-checkpoint /root/models/DeepSeek-V4-Flash-FP8-4layer{suffix} " in command
+
+
+@pytest.mark.parametrize(
+    ("dsv4_impl", "train_precision", "quantizes_kv_from_bf16"),
+    [("miles", "blockwise-fp8", True), ("miles", "bf16", False), ("megatron", "blockwise-fp8", False)],
+)
+def test_the_engine_quantizes_kv_from_bf16_where_the_miles_trainer_simulates_it(
+    monkeypatch, tmp_path, dsv4_impl, train_precision, quantizes_kv_from_bf16
+):
+    command = _train_command(
+        monkeypatch, tmp_path, _SINGLE_NODE_4LAYER | {"dsv4_impl": dsv4_impl, "train_precision": train_precision}
+    )
+
+    assert ('"SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE": "1"' in command) == quantizes_kv_from_bf16
 
 
 @pytest.mark.parametrize(

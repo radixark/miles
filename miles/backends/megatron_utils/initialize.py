@@ -20,6 +20,7 @@ from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.hf_utils.config import register_hf_config_aliases
 
 from .ft.indep_dp import create_indep_dp_group
+from .msc import enable_megatron_msc
 from .parallel import create_megatron_parallel_state
 
 logger = logging.getLogger(__name__)
@@ -106,6 +107,7 @@ def init(
         indep_dp_info = IndepDPInfo.create_trivial()
 
     set_args(args.backend)
+    enable_megatron_msc(args.backend)
     if args.backend.enable_experimental:
         logger.info("Enable megatron experimental")
         set_experimental_flag(True)
