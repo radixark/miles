@@ -119,7 +119,8 @@ def test_implicit_openai_grammar_constraints_are_rejected(constraint: dict) -> N
         ("use_tis", True),
         ("advantage_estimator", "gspo"),
         ("recompute_logprobs_via_prefill", True),
-        ("sglang_speculative_algorithm", "EAGLE"),
+        ("sglang_speculative_algorithm", "STANDALONE"),
+        ("sglang_speculative_algorithm", "NGRAM"),
         ("custom_convert_samples_to_train_data_path", "pkg.convert"),
     ],
 )
@@ -128,11 +129,16 @@ def test_invalid_options_fail_early(field: str, value: object) -> None:
         validate_score_centering_args(_args(**{field: value}))
 
 
-def test_dflash_is_accepted_with_exact_acceptance() -> None:
-    validate_score_centering_args(_args(sglang_speculative_algorithm="DFLASH"))
+@pytest.mark.parametrize("algorithm", ["DFLASH", "EAGLE", "EAGLE3", "NEXTN"])
+def test_verified_speculative_algorithms_require_exact_acceptance(algorithm: str) -> None:
+    validate_score_centering_args(_args(sglang_speculative_algorithm=algorithm))
     with pytest.raises(ValueError, match="accept-threshold"):
         validate_score_centering_args(
-            _args(sglang_speculative_algorithm="DFLASH", sglang_speculative_accept_threshold_acc=0.5)
+            _args(sglang_speculative_algorithm=algorithm, sglang_speculative_accept_threshold_acc=0.5)
+        )
+    with pytest.raises(ValueError, match="accept-threshold"):
+        validate_score_centering_args(
+            _args(sglang_speculative_algorithm=algorithm, sglang_speculative_accept_threshold_single=0.5)
         )
 
 

@@ -1331,11 +1331,10 @@ def _fused_lm_head_args(extra):
     [
         (["--true-on-policy-mode"], "fused_lm_head does not support --true-on-policy-mode"),
         (["--train-backend", "fsdp"], "needs --train-backend megatron"),
-        (["--loss-type", "custom_loss"], "supports --loss-type policy_loss and sft_loss"),
-        (["--loss-type", "score_centering"], "supports --loss-type policy_loss and sft_loss"),
+        (["--loss-type", "custom_loss"], "supports --loss-type policy_loss, sft_loss, and score_centering"),
         (["--multi-lora-n-adapters", "2"], "does not support multi-LoRA"),
     ],
-    ids=["true_on_policy", "fsdp", "custom_loss", "score_centering", "multi_lora"],
+    ids=["true_on_policy", "fsdp", "custom_loss", "multi_lora"],
 )
 def test_fused_lm_head_backend_rejects_what_it_does_not_cover(extra, message):
     with pytest.raises(ValueError, match=message):
@@ -1383,8 +1382,8 @@ def test_fused_lm_head_backend_rejects_lora_on_the_output_layer(backend, lora_ra
             _validate_fused_lm_head_lora_targets(args)
 
 
-@pytest.mark.parametrize("loss_type", ["policy_loss", "sft_loss"])
-def test_fused_lm_head_backend_accepts_policy_and_sft_losses_on_megatron(loss_type):
+@pytest.mark.parametrize("loss_type", ["policy_loss", "sft_loss", "score_centering"])
+def test_fused_lm_head_backend_accepts_supported_losses_on_megatron(loss_type):
     validate_log_probs_backend_args(_fused_lm_head_args(["--loss-type", loss_type, "--train-backend", "megatron"]))
 
 
