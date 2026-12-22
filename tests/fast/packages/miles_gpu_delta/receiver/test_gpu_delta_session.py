@@ -946,7 +946,6 @@ def test_describe_binds_published_scheduler_ranks(
         )
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.enable_lora = False
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.rust_server = None
         scheduler.tp_worker = SimpleNamespace(model_runner=runner)
 
