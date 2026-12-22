@@ -33,6 +33,7 @@ _ARGS_TO_CONFIG_FIELD = {
     "lora_adapter_path": "lora_adapter_path",
     "lora_train_only": "lora_train_only",
     "use_session_server": "use_session_server",
+    "session_server_auth_token_file": "session_server_auth_token_file",
     "session_message_matcher": "session_message_matcher",
     "pause_generation_mode": "pause_generation_mode",
     "session_sample_picker_path": "session_sample_picker_path",
@@ -47,7 +48,7 @@ _ARGS_TO_CONFIG_FIELD = {
 
 _CALL_SITE_FIELDS = ("host", "port", "instance_id", "backend_url")
 # Derived from several args, tested on their own below.
-_DERIVED_FIELDS = ("output_store_backend_config",)
+_DERIVED_FIELDS = ("output_store_backend_config", "session_server_auth")
 _ROUTER_DERIVED_FIELDS = ("routing_key_header",)
 
 _DISTINCT_ARGS_VALUES = dict(
@@ -72,6 +73,8 @@ _DISTINCT_ARGS_VALUES = dict(
     lora_adapter_path="/fake/adapters/x",
     lora_train_only=True,
     use_session_server="v2",
+    session_server_auth=False,
+    session_server_auth_token_file="/fake/session_token",
     session_message_matcher="fake.matcher",
     pause_generation_mode="in_place",
     session_sample_picker_path="fake.picker",
@@ -179,6 +182,27 @@ class TestComputeSessionServerConfig:
         assert config.routing_key_header == expected
         assert ("does not route by session" in caplog.text) is (expected is None)
 
+    @pytest.mark.parametrize(
+        ("flag", "token_file", "expected_auth"),
+        [
+            (False, None, False),
+            (True, None, True),
+            (False, "/run/secrets/session-token", True),
+        ],
+        ids=["off", "flag_only", "token_file_implies_auth"],
+    )
+    def test_auth_is_enabled_by_flag_or_token_file(self, flag: bool, token_file: str | None, expected_auth: bool):
+        """Setting a token file enables authentication even when --session-server-auth was not passed separately."""
+        config = compute_session_server_config(
+            _make_args(session_server_auth=flag, session_server_auth_token_file=token_file),
+            host="10.0.0.1",
+            port=5001,
+            instance_id="abc",
+            backend_url="http://10.0.0.2:3000",
+        )
+        assert config.session_server_auth is expected_auth
+        assert config.session_server_auth_token_file == token_file
+
     def test_older_args_default_rollout_temperature(self) -> None:
         """Older session inputs retain the default temperature after owner migration."""
         args = _make_args()
@@ -215,6 +239,8 @@ _COMPLETE_CONFIG_KWARGS = dict(
     lora_adapter_path=None,
     lora_train_only=False,
     use_session_server=None,
+    session_server_auth=False,
+    session_server_auth_token_file=None,
     session_message_matcher="strict",
     pause_generation_mode=None,
     session_sample_picker_path=None,
@@ -278,6 +304,11 @@ class TestSessionServerConfig:
         config = SessionServerConfig(**_COMPLETE_CONFIG_KWARGS)
         with pytest.raises(ValidationError):
             config.port = 5002
+
+    def test_token_file_without_auth_is_rejected(self):
+        """A token file without auth enabled would silently run unauthenticated."""
+        with pytest.raises(ValidationError, match="session_server_auth"):
+            SessionServerConfig(**{**_COMPLETE_CONFIG_KWARGS, "session_server_auth_token_file": "/fake/token"})
 
 
 class TestOptionalBackendRoutingMetadata:

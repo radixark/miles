@@ -20,6 +20,7 @@ from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config,
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.fsdp_utils.arguments import build_fsdp_parser
+from miles.backends.megatron_utils.arguments import set_default_megatron_args
 from miles.backends.megatron_utils.megatron_config import (
     MegatronConfig,
     MegatronTrainerConfig,
@@ -77,6 +78,7 @@ from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.object_store_config import compute_mooncake_init_kwargs_vanilla
 from miles.utils.run_uuid import RUN_UUID_LENGTH, validate_run_uuid
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH
+from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
 register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
 
@@ -2036,6 +2038,36 @@ def test_dynamic_global_batch_size_requires_dynamic_batch_size():
         miles_validate_args(args)
 
 
+def test_async_staleness_rejects_two_dynamic_steps_even_if_the_static_batch_matches():
+    args = _parse_megatron_args(
+        DYNAMIC_BATCH_ARGS
+        + [
+            "--use-dynamic-global-batch-size",
+            "--dynamic-global-batch-steps",
+            "2",
+            "--fully-async",
+            "--async-submit-within-staleness",
+            "--max-weight-staleness",
+            "1",
+            "--n-samples-per-prompt",
+            "2",
+            "--global-batch-size",
+            "128",
+        ]
+    )
+    with pytest.raises(AssertionError, match="one optimizer step per rollout"):
+        miles_validate_args(args)
+
+
+def test_dynamic_global_batch_steps_require_rollout_trimming():
+    args = _parse_megatron_args(
+        DYNAMIC_BATCH_ARGS
+        + ["--use-dynamic-global-batch-size", "--dynamic-global-batch-steps", "2", "--disable-rollout-trim-samples"]
+    )
+    with pytest.raises(AssertionError, match="--disable-rollout-trim-samples"):
+        miles_validate_args(args)
+
+
 def test_shared_actor_critic_ppo_rejects_indep_dp():
     """Multi-cell PPO used to pass validation and fail only at the first training step's external-data assert."""
     args = _parse_megatron_args(["--advantage-estimator", "ppo", "--indep-dp"] + DYNAMIC_BATCH_ARGS)
@@ -2304,6 +2336,48 @@ class TestScoreUntrainedSamplesValidation:
         miles_validate_args(args)
         return args
 
+    @pytest.mark.parametrize(
+        "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
+    )
+    def test_torch_native_can_score_untrained_samples(self, backend, build_parser):
+        parser = build_parser(extra_args_provider=get_miles_extra_args_provider())
+        args = parser.parse_args(
+            ["--train-backend", backend, "--score-untrained-samples", "--num-rollout", "1"]
+            + DYNAMIC_BATCH_ARGS
+            + REQUIRED_ARGS
+        )
+        miles_validate_args(args)
+        assert args.score_untrained_samples
+
+    @pytest.mark.parametrize(
+        "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
+    )
+    def test_torch_native_rejects_partial_steps(self, backend, build_parser):
+        parser = build_parser(extra_args_provider=get_miles_extra_args_provider())
+        args = parser.parse_args(
+            ["--train-backend", backend, "--allow-partial-train-step", "--num-rollout", "1"]
+            + DYNAMIC_BATCH_ARGS
+            + REQUIRED_ARGS
+        )
+        with pytest.raises(AssertionError, match="--allow-partial-train-step requires Megatron"):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize(
+        "dynamic_shapes, pp, match",
+        [(False, 1, "requires dynamic shapes"), (True, 2, "unsupported with pipeline parallelism")],
+    )
+    def test_torchtitan_rejects_score_only_without_rollout_scheduling(self, monkeypatch, dynamic_shapes, pp, match):
+        monkeypatch.setattr(arguments_module.current_platform, "dynamic_shapes", dynamic_shapes)
+        parser = build_torchtitan_parser(extra_args_provider=get_miles_extra_args_provider())
+        args = parser.parse_args(
+            ["--train-backend", "torchtitan", "--score-untrained-samples", "--num-rollout", "1"]
+            + ["--pipeline-model-parallel-size", str(pp)]
+            + DYNAMIC_BATCH_ARGS
+            + REQUIRED_ARGS
+        )
+        with pytest.raises(AssertionError, match=match):
+            miles_validate_args(args)
+
     def test_one_pipeline_stage_is_accepted(self):
         assert self._validate(DYNAMIC_BATCH_ARGS).score_untrained_samples
 
@@ -2343,6 +2417,20 @@ class TestRowsWithoutGradientValidation:
 
         assert args.enable_sample_ownership_checker
         assert not args.sample_without_loss_has_no_gradient
+
+    @pytest.mark.parametrize("mode", ["raw", "bridge"])
+    def test_omitted_router_loss_flags_still_drop_rows_without_loss(self, mode):
+        """Bridge mode leaves an omitted router-loss flag None for the provider to fill, and the checks run on those
+        args, so they must read None as no router loss, as they read the raw path's Megatron defaults."""
+        args = get_megatron_arg_parser().parse_args(
+            ["--megatron-to-hf-mode", mode, "--num-rollout", "1"] + DYNAMIC_BATCH_ARGS + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+        set_default_megatron_args(args)
+
+        miles_validate_args(args)
+
+        assert args.sample_without_loss_has_no_gradient
 
 
 class TestMtpTrainingValidation:
@@ -3750,6 +3838,7 @@ def _make_skip_actor_forward_only_args(**overrides) -> SimpleNamespace:
         dumper_fwd_only=None,
         dumper_source_patcher_config_train=None,
         dump_details=None,
+        dynamic_global_batch_steps=1,
         get_mismatch_metrics=False,
         global_batch_size=64,
         hidden_dropout=0.0,
@@ -3806,6 +3895,12 @@ class TestResolveSkipActorForwardOnly:
     def test_an_unset_flag_skips_the_pass_when_it_is_redundant(self):
         """One optimizer step with nothing reading the pass: the training forward already yields its log-probs."""
         assert _resolve_skip_actor_forward_only(self._args()) is True
+
+    @pytest.mark.parametrize("overrides", [{"global_batch_size": 32}, {"use_opd": True}, {"use_routing_replay": True}])
+    def test_torchtitan_rejects_incompatible_explicit_skip(self, overrides):
+        args = self._args(train_backend="torchtitan", skip_actor_forward_only=True, **overrides)
+        with pytest.raises(AssertionError, match="--skip-actor-forward-only"):
+            _resolve_skip_actor_forward_only(args)
 
     @pytest.mark.parametrize(
         "overrides",
@@ -3883,6 +3978,10 @@ class TestValidateSkipActorForwardOnly:
     def test_zero_moe_input_jitter_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(moe_input_jitter_eps=0.0))
 
+    def test_an_omitted_load_balancing_type_passes(self):
+        # miles leaves an omitted --moe-router-load-balancing-type None in bridge mode.
+        validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(moe_router_load_balancing_type=None))
+
     def test_tis_configuration_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(use_tis=True))
 
@@ -3950,6 +4049,7 @@ class TestValidateSkipActorForwardOnly:
             {"use_indexer_replay": True},
             {"num_steps_per_rollout": 2},
             {"global_batch_size": 32},
+            {"use_dynamic_global_batch_size": True, "dynamic_global_batch_steps": 2},
         ],
     )
     def test_incompatible_configuration_is_rejected(self, overrides):
@@ -4752,6 +4852,26 @@ def test_checkpoint_decay_rejects_megatron_save_retain_interval() -> None:
         miles_validate_args(_parse_megatron_args(decay_args + ["--save-retain-interval", "20"]))
 
 
+def test_session_server_auth_requires_session_server_and_token_file_enables_it() -> None:
+    """Auth flags must fail fast without --use-session-server, and a token file enables auth on its own."""
+    with pytest.raises(ValueError, match="--session-server-auth requires --use-session-server"):
+        miles_validate_args(_parse_megatron_args(["--session-server-auth"]))
+    with pytest.raises(ValueError, match="--session-server-auth requires --use-session-server"):
+        miles_validate_args(_parse_megatron_args(["--session-server-auth-token-file", "/run/secrets/token"]))
+
+    args = _parse_megatron_args(
+        [
+            "--use-session-server",
+            "--hf-checkpoint",
+            "/fake/model",
+            "--session-server-auth-token-file",
+            "/run/secrets/token",
+        ]
+    )
+    miles_validate_args(args)
+    assert args.session_server_auth is True
+
+
 def test_async_save_without_the_persistent_worker_is_refused() -> None:
     """Megatron would silently turn async saving off, making every save block training."""
     with pytest.raises(ValueError, match="--async-save requires --use-persistent-ckpt-worker"):
@@ -4790,6 +4910,36 @@ def test_native_backends_own_the_mtp_detach_heads_argument(
     assert native_args is not None
     assert native_args.mtp_detach_heads is detach_heads
     assert "mtp_detach_heads" not in args.model_fields
+
+
+_V4_MILES_ARGS = ["--spec", DSV4_SPEC_MODULE, "get_dsv4_spec", "--dsv4-impl", "miles"]
+
+
+@pytest.mark.parametrize("packing", [["--micro-batch-size", "2"], DYNAMIC_BATCH_ARGS])
+def test_v4_rollout_indexer_replay_rejects_packed_thd(packing):
+    argv = [*_V4_MILES_ARGS, "--qkv-format", "thd"]
+    parse_megatron_test_config(*argv, *packing, "--use-indexer-replay")
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, *packing, "--use-rollout-indexer-replay")
+
+
+def test_v4_rollout_indexer_replay_uses_final_batch_size(tmp_path):
+    config = tmp_path / "override.yaml"
+    argv = [*_V4_MILES_ARGS, "--use-rollout-indexer-replay", "--custom-config-path", str(config)]
+    config.write_text("micro_batch_size: 2\n")
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, "--qkv-format", "thd")
+    parse_megatron_test_config(*argv, "--qkv-format", "bshd")
+    config.write_text("micro_batch_size: 1\n")
+    parse_megatron_test_config(*argv, "--qkv-format", "thd", "--micro-batch-size", "2")
+
+
+def test_v4_rollout_indexer_replay_checks_trainer_spec(tmp_path):
+    trainer = {"model_id": "solo", "overrides": {"spec": [DSV4_SPEC_MODULE, "get_dsv4_spec"]}}
+    config = write_megatron_config_trainers(tmp_path, [trainer])
+    argv = ["--megatron-config", config, "--dsv4-impl", "miles", "--qkv-format", "thd"]
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, "--micro-batch-size", "2", "--use-rollout-indexer-replay")
 
 
 def _dsv41_thd_args(**overrides) -> SimpleNamespace:

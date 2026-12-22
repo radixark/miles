@@ -193,6 +193,7 @@ Sections mirror the launch-script argument groups.
 | `--n-samples-per-prompt` | int | `1` | Responses per prompt. |
 | `--global-batch-size` | int | derived | Samples per optimizer step. |
 | `--num-steps-per-rollout` | int | – | Optimizer steps per rollout. Alternative to `--global-batch-size`; setting one derives the other. |
+| `--dynamic-global-batch-steps` | int | `1` | Optimizer steps per rollout with `--use-dynamic-global-batch-size`. Each step takes the rollout's sample count divided by this value, rounded down to a multiple of the DP size; batches past this many steps are dropped, so at most `steps × DP size − 1` samples are dropped. A rollout with fewer than `steps × DP size` samples trains fewer steps, of one sample per DP rank. Above 1 it is refused with multi-LoRA, `--async-submit-within-staleness`, `--skip-actor-forward-only`, Tinker, and compact rollouts (samples with a `rollout_id`). |
 | `--over-sampling-batch-size` | int | – | Oversample size for dynamic sampling (DAPO). |
 | `--balance-data` | flag | off | Balance per-rank token count. |
 
@@ -342,6 +343,8 @@ contract, session behavior, and model-family selection.
 | `--session-server-external-host` | str | – | Host that peers outside the cluster reach every session server on. Keeps the session servers on the head node. Leave unset when each node sets `MILES_NODE_EXTERNAL_IP`. |
 | `--session-server-port` | int | auto | First port for standalone session-server instances. When unset, each worker port is auto-allocated. |
 | `--session-server-workers` | int | `32` | Number of instances, at least 1; an explicit `--session-server-port` anchors a consecutive range. |
+| `--session-server-auth` | flag | off | Require authentication on session servers: control routes require a shared control token read on each node from `--session-server-auth-token-file`, `MILES_SESSION_SERVER_AUTH_TOKEN`, or `MILES_SESSION_SERVER_AUTH_TOKEN_FILE`, and inference routes require the per-session API key returned by `POST /sessions`. |
+| `--session-server-auth-token-file` | path | – | File readable on every node containing the session server control token. Implies `--session-server-auth`. |
 | `--session-sample-picker-path` | `<module>.<fn>` | `drop_same_prompt_retries` | v2 only: selects leaf samples before post-processing. The default trims identical re-sends, including a re-sent first turn; `drop_rolled_back_leaves` also trims a leaf whose later sibling sent a different request. |
 | `--session-sample-postprocessor-path` | `<module>.<fn>` | `default_postprocess` | v2 only: finalizes loss masks and rewards. |
 
@@ -380,6 +383,7 @@ contract, session behavior, and model-family selection.
 | `--log-interval` | int | `1` | Stdout log cadence (rollouts). |
 | `--custom-rollout-log-function-path` | str | – | Custom train logger. |
 | `--custom-eval-rollout-log-function-path` | str | – | Custom eval logger. |
+| `--custom-megatron-train-step-log-function-path` | str | – | Custom Megatron train-step logger, called on every rank. |
 
 ### Profiling
 

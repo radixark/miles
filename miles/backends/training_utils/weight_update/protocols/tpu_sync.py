@@ -79,6 +79,11 @@ _LocalWeight = tuple[str, torch.Tensor, tuple[int, int] | None]
 class UpdateWeightTpuSync(WeightTransferProtocol):
     """Cross-slice DCN weight transfer protocol powered by google/tpu-sync."""
 
+    # A new sender cannot take over receivers that a failed one left mid-sync: SGLang's
+    # begin_weight_update() refuses while a session is open, and tpu_sync.init_receiver() raises
+    # while the previous receiver still has an active wait. A failed sync surfaces instead of
+    # being resent from another trainer cell.
+    supports_sender_failover = False
     required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
 
     def __init__(self, args) -> None:

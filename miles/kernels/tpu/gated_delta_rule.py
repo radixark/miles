@@ -37,6 +37,80 @@ def short_conv(x_TC: torch.Tensor, weight_C1W: torch.Tensor, *, segment_ids: tor
     return F.silu(out_TC).to(x_TC.dtype)
 
 
+def packed_gated_delta_net(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    conv_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    *,
+    key_head_dim: int,
+    value_head_dim: int,
+    segment_ids: torch.Tensor,
+    starts: torch.Tensor | None = None,
+    engine_forward=None,
+) -> torch.Tensor:
+    """Packed GDN from projected [tokens, channels] inputs to [tokens, value heads, value head dim].
+
+    The engine takes sequence starts for the value. The differentiable chunked recurrence takes per-token
+    ids for the same segments. Keep the original parameters for its backward, including the fp32 decay.
+    """
+    if (engine_forward is None) != (starts is None):
+        raise ValueError("true on-policy GDN needs both engine_forward and sequence starts")
+
+    if engine_forward is not None:
+        # The engine keeps recurrent state in VMEM. A single 128-value-head call exceeds 64 MiB
+        # on TPU7x. Split at whole key groups so the value heads still read their own query and key.
+        n_key = q.shape[-1] // key_head_dim
+        n_value = v.shape[-1] // value_head_dim
+        per_key = n_value // n_key
+        keys_per_call = max(1, 64 // per_key)
+        parts = []
+        for first in range(0, n_key, keys_per_call):
+            last = min(first + keys_per_call, n_key)
+            keys = slice(first * key_head_dim, last * key_head_dim)
+            heads = slice(first * per_key, last * per_key)
+            values = slice(heads.start * value_head_dim, heads.stop * value_head_dim)
+            cq, ck, cv = conv_weights
+            part = engine_forward(
+                torch.cat([q[:, keys], k[:, keys], v[:, values]], dim=-1).detach(),
+                b[:, heads].detach(),
+                a[:, heads].detach(),
+                torch.cat([cq[keys], ck[keys], cv[values]]).detach(),
+                A_log[heads].detach().to(torch.bfloat16),
+                dt_bias[heads].detach().to(torch.bfloat16),
+                starts,
+                last - first,
+                (last - first) * per_key,
+                key_head_dim,
+                value_head_dim,
+            )
+            parts.append(part)
+        engine = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+        if not torch.is_grad_enabled():
+            return engine
+
+    def conv_heads(x: torch.Tensor, weight: torch.Tensor, head_dim: int) -> torch.Tensor:
+        return short_conv(x, weight, segment_ids=segment_ids).reshape(q.shape[0], -1, head_dim)
+
+    g = -torch.exp(A_log.float()) * F.softplus(a.float() + dt_bias)
+    training = gated_delta_rule(
+        conv_heads(q, conv_weights[0], key_head_dim),
+        conv_heads(k, conv_weights[1], key_head_dim),
+        conv_heads(v, conv_weights[2], value_head_dim),
+        g,
+        torch.sigmoid(b),
+        segment_ids=segment_ids,
+    )
+    if engine_forward is None:
+        return training
+    # Preserve the engine's per-token rounding while routing the gradient through the chunked implementation.
+    return engine + (training - training.detach()).to(engine.dtype)
+
+
 def _l2norm(x: torch.Tensor) -> torch.Tensor:
     # attn_gym's rsqrt form, not F.normalize's clamp
     return x * torch.rsqrt(x.pow(2).sum(-1, keepdim=True) + 1e-6)
@@ -88,6 +162,22 @@ class _UnitLowerInverse(torch.autograd.Function):
         return (x.mT @ dx @ x.mT).tril(-1)
 
 
+def _segment_cumsum(g: torch.Tensor, segments: torch.Tensor) -> torch.Tensor:
+    """Inclusive log-decay sums within each segment of a chunk, with no cross-segment gradient.
+
+    Subtracting two ordinary prefix sums cancels earlier segments only in exact arithmetic. Double the
+    span at each step, adding the previous span only when both endpoints belong to the same segment.
+    """
+    width = g.shape[-1]
+    offset = 1
+    while offset < width:
+        same = segments[:, offset:] == segments[:, :-offset]
+        previous = torch.where(same, g[..., :-offset], 0.0)
+        g = g + F.pad(previous, (offset, 0))
+        offset *= 2
+    return g
+
+
 def gated_delta_rule(
     q_THK: torch.Tensor,
     k_THK: torch.Tensor,
@@ -97,9 +187,12 @@ def gated_delta_rule(
     *,
     segment_ids: torch.Tensor,
     chunk_size: int = 128,
+    log_decay_lower_bound: float | None = None,
 ) -> torch.Tensor:
     """attn_gym's `chunk_gdn` (gated delta rule on l2-normalized q, k; scale K^-0.5) with the state reset per segment.
 
+    g_TH is log decay per head [T,H] (GDN) or per key channel [T,H,K] (Kimi Delta Attention).
+    For channel decay, a known lower bound on each log decay lets short chunks use two matrix products.
     The chunked form of the recurrence, in fp32. Within a chunk, decays exp(G_i - G_j) are only taken for j <= i
     of one segment, so they never exceed 1; the state crosses chunks in a scan.
     """
@@ -118,28 +211,53 @@ def gated_delta_rule(
     k = chunked(_l2norm(k_THK.float()))
     v = chunked(v_THV)
     beta = chunked(beta_TH)
-    g = chunked(g_TH).cumsum(-1)
     seg = F.pad(segment_ids, (0, pad), value=-1).unflatten(0, (-1, chunk_size))  # [N, C]
+    # Keep head-major sums contiguous. With the movedim strides, TorchTPU 0.2.1 misreads saved
+    # decays in compiled backward when the layer is not activation-checkpointed.
     prev_seg = F.pad(seg[:-1, -1], (1, 0), value=-2)  # [N], the segment of the token before each chunk
-
     causal = torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q.device).tril()
     in_segment_causal = (seg[:, :, None] == seg[:, None, :]) & causal
-    decay = torch.where(in_segment_causal, g[..., :, None] - g[..., None, :], -torch.inf).exp()
+    if g_TH.ndim == 3:
+        # Accumulate each key channel separately. Apply its decay before reducing the dot product.
+        g = _segment_cumsum(chunked(g_TH).movedim(-1, 0), seg).movedim(0, -1).contiguous()
+        if log_decay_lower_bound is not None and -80.0 <= log_decay_lower_bound * chunk_size <= 0.0:
+            # Factor exp(g_i - g_j) across the dot product to avoid [H,N,C,C,K] activations.
+            # Center both factors in exp([-40, 40]) so even masked pairs fit in fp32.
+            centered = g - 0.5 * log_decay_lower_bound * chunk_size
+            scale = centered.exp()
+            keys = (k * (-centered).exp()).mT
+            a_kk = ((k * scale) @ keys).masked_fill(~in_segment_causal, 0.0)
+            a_qk = ((q * scale) @ keys).masked_fill(~in_segment_causal, 0.0)
+        else:
+            # For unbounded decays mask before exp to avoid overflow at a segment reset.
+            diff = g.unsqueeze(-2) - g.unsqueeze(-3)
+            weighted_keys = k.unsqueeze(-3) * torch.where(in_segment_causal[..., None], diff, -torch.inf).exp()
+            a_kk = (k.unsqueeze(-2) * weighted_keys).sum(-1)
+            a_qk = (q.unsqueeze(-2) * weighted_keys).sum(-1)
+    else:
+        prefix = _segment_cumsum(chunked(g_TH), seg).contiguous()
+        decay = torch.where(in_segment_causal, prefix[..., :, None] - prefix[..., None, :], -torch.inf).exp()
+        a_kk = (k @ k.mT) * decay
+        a_qk = (q @ k.mT) * decay
+        g = prefix[..., None]
 
-    # (I + A)^-1, A[i, j] = beta_i <k_i, k_j> exp(G_i - G_j) for j < i in one segment
-    transform = _UnitLowerInverse.apply(-(k @ k.mT) * decay.tril(-1) * beta[..., None])
+    transform = _UnitLowerInverse.apply(-a_kk.tril(-1) * beta[..., None])
     u = transform @ (v * beta[..., None])
-    w = transform @ (k * (beta * g.exp())[..., None])
-    a_qk = (q @ k.mT) * decay
+    # With zero initial state and no successor, only the within-chunk term contributes.
+    if seq_len <= chunk_size:
+        return (a_qk @ u).flatten(1, 2).movedim(0, 1)[:seq_len].to(v_THV.dtype)
+    w = transform @ (k * (beta[..., None] * g.exp()))
 
     # tokens continuing the carried state's segment read it; the chunk's last segment writes it
     reads_state = (seg == prev_seg[:, None]).float()[..., None]  # [N, C, 1]
-    writes_state = (seg == seg[:, -1:]).float()[..., None]
+    writes_state = seg == seg[:, -1:]
     state_survives = (seg[:, -1] == prev_seg).float()  # [N]
     w_from_state = w * reads_state
-    q_from_state = q * g.exp()[..., None] * reads_state
-    k_to_last_T = (k * (g[..., -1:] - g).exp()[..., None] * writes_state).mT
-    state_decay = g[..., -1].exp() * state_survives  # [H, N]
+    q_from_state = q * g.exp() * reads_state
+    # Earlier segments now have independent sums. Mask before exp to avoid inf * 0 at a reset.
+    to_last = torch.where(writes_state[..., None], g[..., -1:, :] - g, -torch.inf)
+    k_to_last_T = (k * to_last.exp()).mT
+    state_decay = g[..., -1, :].exp() * state_survives[:, None]  # [H, N, 1 or K]
 
     out_HNCV = _ChunkRecurrence.apply(u, w_from_state, q_from_state, a_qk, k_to_last_T, state_decay)
     return out_HNCV.flatten(1, 2).movedim(0, 1)[:seq_len].to(v_THV.dtype)
@@ -167,7 +285,7 @@ class _ChunkRecurrence(torch.autograd.Function):
         def step(state, chunk):
             u_n, w_n, q_n, a_qk_n, k_to_last_n, decay_n = chunk
             v_new = u_n - w_n @ state
-            next_state = state * decay_n[:, None, None] + k_to_last_n @ v_new
+            next_state = state * decay_n[..., None] + k_to_last_n @ v_new
             return next_state, (q_n @ state + a_qk_n @ v_new, state.clone())  # scan outputs may not alias the carry
 
         initial = q.new_zeros(q.shape[0], q.shape[-1], u.shape[-1])
@@ -183,14 +301,14 @@ class _ChunkRecurrence(torch.autograd.Function):
             u_n, w_n, q_n, a_qk_n, k_to_last_n, decay_n, state, d_out_n = chunk
             v_new = u_n - w_n @ state
             d_v = a_qk_n.mT @ d_out_n + k_to_last_n.mT @ d_next_state
-            d_state = d_next_state * decay_n[:, None, None] + q_n.mT @ d_out_n - w_n.mT @ d_v
+            d_state = d_next_state * decay_n[..., None] + q_n.mT @ d_out_n - w_n.mT @ d_v
             grads = (
                 d_v,
                 -d_v @ state.mT,
                 d_out_n @ state.mT,
                 d_out_n @ v_new.mT,
                 d_next_state @ v_new.mT,
-                (d_next_state * state).sum((-2, -1)),
+                (d_next_state * state).sum(-1).sum_to_size(decay_n.shape),
             )
             return d_state, grads
 

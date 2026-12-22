@@ -21,3 +21,8 @@ def validate_tinker_args(args):
     for flag, value in (("--save", args.save), ("--save-hf", args.save_hf)):
         assert value is None, f"Tinker does not support {flag}; checkpoints are saved through the Tinker API"
     assert args.tinker_checkpoint_root, "Tinker requires --tinker-checkpoint-root"
+    # a command trains as one step over its datums (dynamic_global_batch_size = the datum count)
+    assert args.dynamic_global_batch_steps == 1, (
+        "Tinker trains each command as one optimizer step; "
+        f"got --dynamic-global-batch-steps {args.dynamic_global_batch_steps}"
+    )

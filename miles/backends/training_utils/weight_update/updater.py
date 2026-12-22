@@ -29,7 +29,9 @@ from miles.backends.training_utils.weight_update.session import (
     end_weight_update,
     maybe_pause_engines,
     maybe_resume_engines,
+    pause_pipeline_parallel_engines,
     register_lora_adapter,
+    resume_engines,
     set_weight_version,
     weight_update_selector,
 )
@@ -133,14 +135,41 @@ class WeightUpdater:
         return True
 
     def reconnect(self, info: "UpdatableEngines") -> None:
-        self.connect_rollout_engines(
-            info.rollout_engines,
-            engine_gpu_counts=info.engine_gpu_counts,
-            engine_gpu_offsets=info.engine_gpu_offsets,
-            engine_cell_ids=info.engine_cell_ids,
-        )
-        self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
-        dist.barrier(group=get_gloo_group())
+        paused = self._pause_engines_for_connect(info.rollout_engines)
+        try:
+            self.connect_rollout_engines(
+                info.rollout_engines,
+                engine_gpu_counts=info.engine_gpu_counts,
+                engine_gpu_offsets=info.engine_gpu_offsets,
+                engine_cell_ids=info.engine_cell_ids,
+            )
+            self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
+            # Every sender has joined its group once all ranks pass this barrier.
+            dist.barrier(group=get_gloo_group())
+        except BaseException:
+            resume_engines(paused, raise_errors=False)
+            raise
+        resume_engines(paused)
+
+    def _pause_engines_for_connect(self, engines: Sequence[SGLangApiClient]) -> list[SGLangApiClient]:
+        """Rank 0 pauses the pipeline-parallel engines once for every sender's join, since SGLang's pause is a
+        flag rather than a count, and tells every rank whether that worked so none starts a join the engines
+        cannot finish. Returns the engines this rank paused (only rank 0 pauses)."""
+        if not self.protocol.joins_engine_group:
+            return []
+        paused, error = [], None
+        if dist.get_rank() == 0:
+            try:
+                paused = pause_pipeline_parallel_engines(self.args, engines)
+            except Exception as e:
+                error = e
+        ok = [error is None]
+        dist.broadcast_object_list(ok, src=0, group=get_gloo_group())
+        if error is not None:
+            raise error
+        if not ok[0]:
+            raise RuntimeError("rank 0 failed to pause the pipeline-parallel engines before the weight-update connect")
+        return paused
 
     def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
         if not rollout_engines:

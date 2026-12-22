@@ -426,6 +426,8 @@ def _build_server_config(
         port=port,
         instance_id=f"bench-i{instance_idx}",
         use_session_server=bench_args.use_session_server,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         session_message_matcher="strict",
         pause_generation_mode="retract",
         session_sample_picker_path=None,

@@ -13,7 +13,8 @@ from miles.backends.sglang_utils.server_args_utils import parse_server_args_argv
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import ServerGroupConfig
 from miles.backends.sglang_utils.sglang_engine import compute_engine_launch_cmd
-from miles.ray.specs.inference import InferenceEngineSpec
+from miles.ray.specs.inference import InferenceEngineSpec, RouterSpec
+from miles.router.backend import make_router_backend
 from miles.router.dynamo.config import DynamoConfig
 from miles.router.dynamo.sidecar import sidecar_command, sidecar_env, sidecar_overrides, sidecar_ports
 from miles.utils.args.configs.scaling import ScalingConfig
@@ -45,6 +46,7 @@ def test_miles_allocates_and_launches_sidecar_with_engine(config, monkeypatch):
         args=args,
         scaling=scaling,
         cell_index=0,
+        cell_index_in_command="0",
         worker_in_cell_index=0,
         num_workers_per_cell=1,
         gpu_ids=[4, 5],
@@ -289,3 +291,37 @@ def test_engine_spec_reserves_effective_dp_ports(config, scope, dp_size, attn_dp
     ports = {port.name: port for port in spec.port_infos}
     assert ports["dynamo_kv"].num_consecutive == dp_size * attn_dp_size
     assert ports["dist_init"].num_consecutive == 30 + dp_size * attn_dp_size
+
+
+def test_frontend_uses_shared_router_spec_and_allocated_listener(config, monkeypatch):
+
+    monkeypatch.setenv("DYN_HTTP_PORT", "9999")
+    monkeypatch.setenv("RAY_JOB_ID", "driver-job")
+    monkeypatch.setenv("LAUNCHER_ONLY", "driver-value")
+    args = make_args(router="dynamo", dynamo_config=config)
+    (spec,) = RouterSpec.create(args)
+    early = WorkerLaunchContext(args=args, cell_index=0, worker_in_cell_index=0, num_workers_per_cell=1, gpu_ids=[])
+    env = spec.env_var(early)
+    assert not ({"DYN_HTTP_PORT", "RAY_JOB_ID", "LAUNCHER_ONLY"} & env.keys())
+    assert env["DYN_ROUTER_MIN_INITIAL_WORKERS"] == "0"
+    assert env["DYN_SGLANG_ENABLE_GENERATE"] == "1"
+    scaling = ScalingConfig.model_validate({name: getattr(args, name) for name in ScalingConfig.model_fields})
+    ctx = LaunchCommandContext(
+        args=args,
+        scaling=scaling,
+        cell_index=0,
+        cell_index_in_command="0",
+        worker_in_cell_index=0,
+        num_workers_per_cell=1,
+        gpu_ids=[],
+        local_gpu_ids=[],
+        pool_addrs={},
+        reachable_host="127.0.0.2",
+        self_addrs={"primary": HostAndPort(host="127.0.0.2", port=18001)},
+    )
+    argv = shlex.split(spec.launch_command(ctx))
+    assert argv[argv.index("-m") + 1] == "dynamo.frontend"
+    assert argv[argv.index("--http-port") + 1] == "18001"
+    assert argv[argv.index("--router-min-initial-workers") + 1] == "0"
+    assert spec.scheduling(scaling).num_gpus_per_worker == 0
+    assert make_router_backend(args).routing_headers("request-key", args.sglang.models) == {}

@@ -49,12 +49,12 @@ shapes would save little compute for a compile each. With the launcher's setting
 the smoke recipe) a cold run's step 0 ended 34:40 after launch instead of 40:48, and the step itself took 16 s
 instead of 31 min; that warmup compiled four power-of-two lengths (1024 to 8192) in 32 min of the trainer's init.
 
-`--engine-max-running-requests N` caps the requests the sglang server decodes at once (and sizes its torch.compile
-batch bucket). The default, 0, is the samples of one rollout step (`--rollout-batch-size` x `--n-samples-per-prompt`:
+`--max-running-requests N` caps the requests each sglang server decodes at once (and sizes its torch.compile
+batch bucket), as on `run_multislice_tpu_sync.py`. Left unset, it is the samples of one rollout step (`--rollout-batch-size` x `--n-samples-per-prompt`:
 128 for `bench` and `full`, 32 for `smoke` and `two_step`, after any override of either flag in `--extra-args`), so a
 step's samples decode as one wave. The cap is set by the `sglang` command, which derives it from its own `--recipe`
 and `--extra-args`: give the `sglang` and `train` commands the same `--recipe` and `--extra-args` (the `sglang`
-command reads only the two batch flags from `--extra-args`), and pass `--engine-max-running-requests` to the `sglang`
+command reads only the two batch flags from `--extra-args`), and pass `--max-running-requests` to the `sglang`
 command. Both commands print the number they derive (`sglang: engine running-request cap ...`, `train: ... samples
 per rollout step`); a cap below the train side's count splits each step into sequential waves that each wait for
 their longest sample. On the multi-host Qwen3.5-35B-A3B GRPO launcher this one descends from (not in this repo; 64
@@ -65,7 +65,10 @@ larger bucket costs a one-time compile in the first steps. miles itself sends at
 
 ## Run
 
-One launcher per model family, each with the same `prepare`, `sglang` and `train` commands:
+One launcher per model family, each with the same `prepare`, `sglang` and `train` commands. Run all
+`scripts/tpu/run_*.py` launchers from the repo root with `PYTHONPATH=.` so Python resolves
+`scripts.tpu` (matching `.github/tpu-ci/smoke.sh`; an editable install of `miles` only puts the
+`miles` package on `sys.path`):
 
 | Launcher | Model | Trainer |
 |---|---|---|
@@ -116,6 +119,20 @@ checkpoint it serves, and the Qwen3.5 launcher's adds dapo-math's "Answer:" inst
    rollouts, the fewest that send trained weights to the engine; `--recipe bench` runs 4 rollouts at full shapes
    without eval, for timing. `--compile-cache-dir <dir>` reuses compiled programs across runs.
    Pass extra `train.py` flags through `--extra-args`.
+
+`--engine-tp 1` or `--engine-tp 2` (both `sglang` and `train`, same value) serves the policy as 4 TP1 or 2 TP2
+servers side by side on devices 4-7 instead of one TP4 server: each gets its own devices, slice ranks and port
+(`--sglang-port`, +10, ...), and the trainer drives them as that many external engines, with weights synced to each
+over ICI. The first server logs to the terminal; the others log to `sglang-<port>.log` in the directory the `sglang`
+command runs from, overwritten on every launch. When one server exits the command stops the others and exits with
+its status. A small model's decode step is bound by its per-token latency, not by throughput, so splitting the
+engine devices into independent servers raises the batch's throughput by the number of servers: on tpu7x with
+Qwen3.5-0.8B at 512 samples per step, 16 TP1 servers on the same chips as 2 TP8 ones took the step from 22.1 s to
+14.6 s (GSM8K unchanged). A TP4 or larger server stays right for a model whose weights or KV cache need the HBM of 4
+devices, and every MoE launcher (each fixes `--ep-size 4`, the engine's 4 devices) takes `--engine-tp 4` only: the
+trainer's argument check rejects a MoE engine whose size or `--sglang-ep-size` differs from the trainer's 4 ranks.
+ICI weight sync (radixark/miles#5137) feeds every server in the shared slice. `--opd` serves the policy as one
+server only: a second server would take `--sglang-port` + 10, the OPD teacher's default port.
 
 wandb is on when `WANDB_API_KEY` is set. On `sglang-torchtpu` builds that include upstream SGLang's admin-endpoint
 gate (`sgl-project/sglang#49896`), export a shared `SGLANG_ADMIN_API_KEY` in both the `sglang` and `train` shells so
@@ -172,6 +189,59 @@ python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --score-centering --recipe 
   can also enable FP32 logits.
 - `train` passes `--loss-type score_centering --rollout-top-logprobs-num 128` and skips `--compile-warmup`, which
   refuses rollout top-k log-probs, so a cold first step compiles its passes.
+
+## Multi-slice (`tpu-sync`)
+
+For runs spanning independent trainer and rollout TPU slices (weights transferred over DCN via
+`--update-weight-transfer-mode tpu-sync`), run `scripts/tpu/run_multislice_tpu_sync.py` with one
+role command per host (`prepare`, `sglang`, `worker`, `train`):
+
+```bash
+# Shared storage once:
+python3 scripts/tpu/run_multislice_tpu_sync.py prepare --model-name Qwen3.5-35B-A3B
+
+# Each 2x2x1 rollout host (serves 8 // tp_size engines, e.g. 4x TP2/EP2 online FP8):
+SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py sglang --model-name Qwen3.5-35B-A3B
+
+# Trainer worker hosts (pass the same --trainer-hosts in TORCH_TPU_SLICEBUILDER_ADDRESSES order
+# so each worker derives both head_ip (index 0) and its own 1-based MILES_RAY_NODE_RANK from local IP):
+SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py worker \
+  --trainer-hosts <t0>,<t1>,<t2>,<t3>
+
+# Trainer head host (node_rank 0; --head-ip defaults to --trainer-hosts[0]):
+SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3.5-35B-A3B \
+  --trainer-hosts <t0>,<t1>,<t2>,<t3> --rollout-hosts <r0>,<r1>,<r2>,<r3> --recipe full
+```
+
+Operational notes for multi-slice runs:
+
+- **External Ray (`MILES_SCRIPT_EXTERNAL_RAY=1`):** `InfoActor` reads `MILES_RAY_NODE_RANK` from
+  each node's raylet process environment rather than the submitted job environment — export
+  `MILES_RAY_NODE_RANK=<0..num_nodes-1>` (matching `--trainer-hosts` order, head = `0`) on every
+  trainer host *before* running `ray start`.
+- **Shared storage on multi-node trainers (`--num-nodes > 1`):** Ray can schedule `RolloutExecutor`
+  onto any trainer worker node, not only host `0`. Point `--data-dir` (and pre-staged `--model-dir`)
+  to shared storage mounted on every trainer host.
+- **Presets, recipes & overrides:** Supported `--model-name` presets are `Qwen3-4B`, `Qwen3.5-0.8B`,
+  and `Qwen3.5-35B-A3B`; add `--fully-async` to submit `train_async.py`, `--recipe epoch` for one
+  pass over `dapo-math-17k` (`--num-epoch 1`, matching the single-host Qwen3-4B ICI recipe), and
+  `--max-running-requests` / `--disable-radix-cache` (`--no-disable-radix-cache`) /
+  `--sglang-extra-args` to tune `sglang.launch_server`. `Qwen3.5-*` presets enable
+  `--disable-radix-cache` by default so SGLang's 5x RadixCache Mamba/GDN slot reservation does not
+  clamp concurrency on low `--mem-fraction-static` runs (pass `--no-disable-radix-cache` for
+  multi-turn / prefix-sharing workloads). Note that
+  `Qwen3.5-0.8B` uses DAPO-Math-17k with `max_resp=4096` (which truncates ~90–97% of 0.8B responses
+  and yields `grad_norm=0`), so it is intended for fast connectivity / weight-sync smoke tests
+  (`two_step` / `smoke`); for 0.8B convergence runs, raise `--rollout-max-response-len` via
+  `--extra-args` or use an easier math dataset such as GSM8K.
+- **Optimizer offload (`--optimizer-cpu-offload`):** `radixark/miles:dev-tpu` (#5332) includes the
+  `torch_tpu` fix for fused AdamW on 0-element FSDP shards; `--optimizer-cpu-offload` (optionally
+  with `--extra-args "--titan-params-on-device"` for `HostAdamW`) remains available when extra
+  trainer HBM headroom is needed on large models or older `torch_tpu` builds.
+- **`--check-weight-update-equal` on Qwen3.5:** Also pass
+  `--check-weight-update-skip-list axis_map` in `--extra-args`: Qwen3.5 models keep non-persistent
+  `rotary_emb.axis_map` buffers that `reset_tensors` randomizes without weight sync restoring them
+  (checkpoint `visual.*` towers are synced by `TitanHfWeightIterator`).
 
 ## Notes
 
