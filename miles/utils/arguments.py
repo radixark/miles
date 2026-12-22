@@ -81,6 +81,7 @@ from miles.utils.workers.argv_utils import with_relax_parser_required_args, with
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH, DNS_LABEL_PATTERN
 from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend, resolve_worker_comm_backend
 from miles.utils.workers.worker_provider.static import parse_host_and_port
+from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
 logger = logging.getLogger(__name__)
 
@@ -418,6 +419,8 @@ def parse_args_and_get_parser(
         validate_hybrid_shard_args(args)
         validate_kernel_backend_args(args)
         validate_platform_args(args)
+
+    current_platform.validate_profiler_args(args)
 
     if backend != "megatron":
         training_backend_arg_names.update(
@@ -1886,9 +1889,7 @@ def miles_validate_args(args):
 
     if args.check_weight_update_selector is None:
         # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites
-        args.check_weight_update_selector = weight_update_selector(
-            speculative_algorithm=args.sglang_speculative_algorithm, enable_mtp_training=args.enable_mtp_training
-        )
+        args.check_weight_update_selector = weight_update_selector(enable_mtp_training=args.enable_mtp_training)
 
     if args.check_weight_update_replay_dir is not None:
         assert args.train_backend == "megatron", (
@@ -2347,6 +2348,12 @@ def miles_validate_args(args):
         assert args.context_parallel_size == 1 or (
             args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp
         ), "rollout indexer replay under context parallelism needs Megatron zigzag CP (no --allgather-cp) on THD"
+        if args.train_backend == "megatron" and any(t.spec and t.spec[0] == DSV4_SPEC_MODULE for t in trainer_args):
+            # THD rebases rollout picks by token count, but V4 picks index compressed keys.
+            assert args.qkv_format != "thd" or (not args.use_dynamic_batch_size and args.micro_batch_size == 1), (
+                "DeepSeek-V4 rollout indexer replay needs --micro-batch-size 1 without --use-dynamic-batch-size "
+                "under --qkv-format thd, or use --qkv-format bshd."
+            )
 
     if args.max_seq_len is not None:
         if args.rollout_max_prompt_len is None:

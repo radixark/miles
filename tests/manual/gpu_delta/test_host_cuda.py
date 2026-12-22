@@ -122,7 +122,7 @@ def publish(
         writer.close()
 
 
-@pytest.mark.parametrize("codec", ["bitcomp", "bitcomp-zstd"])
+@pytest.mark.parametrize("codec", ["bitcomp", "bitcomp-zstd", "gap", "gap-zstd"])
 @pytest.mark.parametrize("residency", ["cuda", "mixed"])
 def test_bitcomp_receiver_double_buffer_exact_updates_and_stale_target(codec, residency, monkeypatch):
     """Real producer/receiver, five batches, omitted frames and small XOR masks."""
@@ -198,7 +198,9 @@ def test_bitcomp_receiver_double_buffer_exact_updates_and_stale_target(codec, re
                 assert not prepared.decode_plan.decoded_slots and not prepared.decode_plan.input_slots
                 assert backend.host_arena.tensor.is_pinned()
                 assert prepared.timings["compressed_batches"] == 5
-                assert prepared.timings["decoded_zero_bytes"] == 5 * frame_bytes
+                is_gap = codec in {"gap", "gap-zstd"}
+                expected_zero_bytes = (0 if residency == "cuda" else frame_bytes) if is_gap else 5 * frame_bytes
+                assert prepared.timings["decoded_zero_bytes"] == expected_zero_bytes
                 assert prepared.timings["host_batch_plan_reused"] == int(version > 1)
                 for name, value in model.named_parameters():
                     assert torch.equal(value.cpu().flatten(), before[name])
@@ -220,7 +222,12 @@ def test_bitcomp_receiver_double_buffer_exact_updates_and_stale_target(codec, re
                     result = prepared.apply()
                     assert result["applied"] and result["target_version"] == version
                     assert result["timings"]["compressed_input_buffers"] == 2
-                    assert result["timings"]["decoded_buffers"] == 1
+                    if is_gap and residency == "cuda":
+                        assert result["timings"]["decoded_buffers"] == 0
+                        assert result["timings"]["decoded_scratch_bytes"] == 0
+                    else:
+                        assert result["timings"]["decoded_buffers"] == 1
+                        assert result["timings"]["decoded_scratch_bytes"] > 0
                     assert result["timings"]["compressed_input_h2d_bytes"] > 0
                     assert result["timings"]["de_host_input_bytes"] == 0
                     for name, value in model.named_parameters():

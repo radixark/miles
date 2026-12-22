@@ -8,13 +8,9 @@ import torch
 from sglang.srt import server_args as server_args_module
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.distributed.parallel_state import ParallelismContext, RankParallelismConfig
 from sglang.srt.layers.moe import initialize_moe_config
-from sglang.srt.layers.moe.utils import (
-    draft_model_build_scope,
-    speculative_moe_a2a_backend_context,
-    speculative_moe_backend_context,
-)
 from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
@@ -565,11 +561,7 @@ def build_model_replica(
 
 @contextmanager
 def _draft_build_context() -> Iterator[None]:
-    with (
-        speculative_moe_backend_context(),
-        speculative_moe_a2a_backend_context(),
-        draft_model_build_scope(),
-    ):
+    with draft_model_scope():
         yield
 
 
