@@ -6,6 +6,7 @@ disk users never import them.
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
 import time
@@ -17,6 +18,8 @@ from miles_gpu_delta.receiver import io as delta_io
 from miles_gpu_delta.receiver.session import DeltaSession
 from sglang.srt.managers.io_struct import ContinueGenerationReqInput, PauseGenerationReqInput
 from torch.distributed import ReduceOp, gather_object
+
+logger = logging.getLogger(__name__)
 
 # Every receipt state, classified explicitly: an unknown state is an error, never a success.
 _FAILED_STATES = frozenset({"FAILED", "POISONED"})
@@ -313,6 +316,7 @@ class GpuDeltaSchedulerControl:
             if receipt["state"] == "POISONED":
                 self.scheduler.pause_state.pause()
             success, message = False, f"{type(exc).__name__}: {exc}"
+            logger.warning("GPU delta control %s rejected: %s", type(request).__name__, message)
         if isinstance(request, delta_io.PrepareGpuDeltaReqInput):
             self._reply_prepare(request, receipt, success, message)
             return None
