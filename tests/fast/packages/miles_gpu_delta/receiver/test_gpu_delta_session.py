@@ -919,7 +919,6 @@ def test_update_owns_pause_fence_cache_and_resume_order(
 def test_describe_binds_published_scheduler_ranks(
     monkeypatch, tp_size, dp_size, attn_dp_size, dcp_size, world_rank, dp_rank
 ):
-    from sglang.srt.disaggregation.mode import DisaggregationMode
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
     from sglang.srt.server_args import ServerArgs
