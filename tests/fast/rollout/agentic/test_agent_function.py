@@ -7,8 +7,9 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
-import warnings
+import types
 from pathlib import Path
 
 import pytest
@@ -20,21 +21,6 @@ from miles.rollout.agentic.rollout_limits import current_scope
 from miles.utils.test_utils import agent_function_stubs as stubs
 
 register_cpu_ci(est_time=30, suite="stage-b-cpu", labels=["rollout"])
-
-
-@pytest.fixture(autouse=True, params=["asyncio", "uvloop"])
-def event_loop_kind(request):
-    """Each test runs on asyncio's loop and, where uvloop is installed, on uvloop's, which the rollout loop runs on
-    under Ray and which starts subprocesses and closes transports differently."""
-    if request.param == "uvloop":
-        uvloop = pytest.importorskip("uvloop")
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)  # event loop policies, deprecated in Python 3.14
-            asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-    yield request.param
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        asyncio.set_event_loop_policy(None)
 
 
 def _wait_for(path: Path, timeout_s: float = 60.0) -> bool:
@@ -66,12 +52,12 @@ async def _wait_until_gone(pid: int, timeout_s: float) -> bool:
     return not _is_running(pid)
 
 
-def test_inline_runs_on_the_calling_process():
-    assert asyncio.run(call_agent_function(stubs.report_pid, mode="inline"))["pid"] == os.getpid()
+def test_inline_runs_on_the_calling_process(run):
+    assert run(call_agent_function(stubs.report_pid, mode="inline"))["pid"] == os.getpid()
 
 
-def test_subproc_runs_in_a_child_process():
-    reported = asyncio.run(call_agent_function(stubs.report_pid, mode="subproc"))
+def test_subproc_runs_in_a_child_process(run):
+    reported = run(call_agent_function(stubs.report_pid, mode="subproc"))
     assert reported["pid"] != os.getpid()
     assert reported["ppid"] == os.getpid()
 
@@ -95,9 +81,28 @@ def _open_fds() -> set[int]:
     return {int(fd) for fd in os.listdir("/dev/fd")}
 
 
+async def _settled_fds(timeout_s: float = 10.0) -> set[int]:
+    # a call returns on its outcome, and its stream closes once the process exits, a few loop iterations later
+    deadline = time.monotonic() + timeout_s
+    fds = _open_fds()
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+        if (now := _open_fds()) == fds:
+            break
+        fds = now
+    return fds
+
+
+async def _wait_for_fds(expected: set[int], timeout_s: float = 10.0) -> set[int]:
+    deadline = time.monotonic() + timeout_s
+    while _open_fds() != expected and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    return _open_fds()
+
+
 # a socket left for the garbage collector to close warns from its finalizer
 @pytest.mark.filterwarnings("error::ResourceWarning", "error::pytest.PytestUnraisableExceptionWarning")
-def test_a_call_cancelled_while_its_process_starts_leaves_nothing_behind(monkeypatch):
+def test_a_call_cancelled_while_its_process_starts_leaves_nothing_behind(monkeypatch, run):
     started: list[subprocess.Popen] = []
     real_popen = subprocess.Popen
 
@@ -128,48 +133,80 @@ def test_a_call_cancelled_while_its_process_starts_leaves_nothing_behind(monkeyp
 
     async def main() -> None:
         await call_agent_function(stubs.report_pid, mode="subproc")  # the loop makes its own fds on first use
-        before = _open_fds()
+        while started[0].poll() is None:
+            await asyncio.sleep(0.01)
+        before = await _settled_fds()
         # cancelled before the call starts, while each of its streams connects, and once it is running
         for loop_iterations in range(8):
             await cancel_after(loop_iterations)
-        assert _open_fds() == before
+        assert await _wait_for_fds(before) == before
 
-    asyncio.run(main())
+    run(main())
     for process in started:
         assert process.wait(timeout=60) is not None
 
 
-def test_what_the_agent_prints_does_not_reach_the_result():
-    assert asyncio.run(call_agent_function(stubs.print_and_return, mode="subproc")) == "returned by the agent"
+@pytest.mark.filterwarnings("error::ResourceWarning", "error::pytest.PytestUnraisableExceptionWarning")
+def test_a_process_whose_exit_thread_cannot_start_is_killed_and_its_streams_closed(monkeypatch, run):
+    started: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args, **kwargs):
+        started.append(real_popen(*args, **kwargs))
+        return started[-1]
+
+    class Unstartable(threading.Thread):
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")  # as at the process's thread limit
+
+    monkeypatch.setattr(agent_function.subprocess, "Popen", recording_popen)
+
+    async def main() -> None:
+        await call_agent_function(stubs.report_pid, mode="subproc")  # the loop makes its own fds on first use
+        while started[0].poll() is None:
+            await asyncio.sleep(0.01)
+        before = await _settled_fds()
+        # only the module's own name: asyncio starts threads too
+        monkeypatch.setattr(agent_function, "threading", types.SimpleNamespace(Thread=Unstartable))
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            await call_agent_function(stubs.report_pid, mode="subproc")
+        assert started[1].returncode is not None, "the process should be reaped"
+        assert await _wait_for_fds(before) == before
+
+    run(main())
 
 
-def test_subproc_raises_the_agent_error_with_its_traceback():
+def test_what_the_agent_prints_does_not_reach_the_result(run):
+    assert run(call_agent_function(stubs.print_and_return, mode="subproc")) == "returned by the agent"
+
+
+def test_subproc_raises_the_agent_error_with_its_traceback(run):
     with pytest.raises(ValueError, match="agent failed on purpose") as raised:
-        asyncio.run(call_agent_function(stubs.fail, mode="subproc"))
+        run(call_agent_function(stubs.fail, mode="subproc"))
     assert "in fail" in str(raised.value.__cause__), "the agent process's traceback should be the cause"
 
 
-def test_an_error_that_cannot_be_rebuilt_arrives_by_name():
+def test_an_error_that_cannot_be_rebuilt_arrives_by_name(run):
     with pytest.raises(RuntimeError, match="NeedsKeywordError: agent failed on purpose"):
-        asyncio.run(call_agent_function(stubs.fail_unrebuildably, mode="subproc"))
+        run(call_agent_function(stubs.fail_unrebuildably, mode="subproc"))
 
 
-def test_an_agent_process_that_exits_without_returning_fails_the_call():
+def test_an_agent_process_that_exits_without_returning_fails_the_call(run):
     with pytest.raises(RuntimeError, match="exited with code 3"):
-        asyncio.run(call_agent_function(stubs.exit_without_returning, mode="subproc"))
+        run(call_agent_function(stubs.exit_without_returning, mode="subproc"))
 
 
-def test_an_agent_that_exits_fails_only_its_own_call():
+def test_an_agent_that_exits_fails_only_its_own_call(run):
     """``sys.exit`` in an agent must not reach the rollout process as ``SystemExit``."""
     with pytest.raises(RuntimeError, match="SystemExit"):
-        asyncio.run(call_agent_function(stubs.call_sys_exit, mode="subproc"))
+        run(call_agent_function(stubs.call_sys_exit, mode="subproc"))
 
 
-def test_the_agent_process_shares_the_callers_rollout_limits():
-    assert asyncio.run(call_agent_function(stubs.report_limits_scope, mode="subproc")) == current_scope()
+def test_the_agent_process_shares_the_callers_rollout_limits(run):
+    assert run(call_agent_function(stubs.report_limits_scope, mode="subproc")) == current_scope()
 
 
-def test_cancelling_the_caller_runs_the_agent_cleanup(tmp_path):
+def test_cancelling_the_caller_runs_the_agent_cleanup(tmp_path, run):
     """A cancelled episode still gets to close what it opened, such as its sandbox."""
     pid_file, cleaned_up = tmp_path / "agent_pid", tmp_path / "cleaned_up"
 
@@ -186,11 +223,11 @@ def test_cancelling_the_caller_runs_the_agent_cleanup(tmp_path):
             await call
         return await _wait_until_gone(int(pid_file.read_text()), timeout_s=30)
 
-    assert asyncio.run(asyncio.wait_for(cancel_and_watch(), timeout=120)), "the cancelled agent never exited"
+    assert run(asyncio.wait_for(cancel_and_watch(), timeout=120)), "the cancelled agent never exited"
     assert cleaned_up.exists(), "the cancelled agent never ran its cleanup"
 
 
-def test_an_agent_that_ignores_cancellation_is_killed_after_the_grace_period(tmp_path, monkeypatch):
+def test_an_agent_that_ignores_cancellation_is_killed_after_the_grace_period(tmp_path, monkeypatch, run):
     monkeypatch.setattr(agent_function, "_CANCEL_GRACE_S", 1.0)
     pid_file = tmp_path / "agent_pid"
 
@@ -205,10 +242,10 @@ def test_an_agent_that_ignores_cancellation_is_killed_after_the_grace_period(tmp
             await call
         return await _wait_until_gone(int(pid_file.read_text()), timeout_s=30)
 
-    assert asyncio.run(asyncio.wait_for(cancel_and_watch(), timeout=120)), "the agent process outlived the grace"
+    assert run(asyncio.wait_for(cancel_and_watch(), timeout=120)), "the agent process outlived the grace"
 
 
-def test_a_cleanup_thread_finishes_after_the_call_returns(tmp_path):
+def test_a_cleanup_thread_finishes_after_the_call_returns(tmp_path, run):
     """The outcome must not wait for a thread the agent left closing a sandbox, nor may the process cut it short."""
     marker = tmp_path / "cleanup_done"
 
@@ -217,22 +254,22 @@ def test_a_cleanup_thread_finishes_after_the_call_returns(tmp_path):
         returned_first = not marker.exists()
         return returned_first, await _wait_until_gone(pid, timeout_s=30)
 
-    returned_first, exited = asyncio.run(call_and_watch())
+    returned_first, exited = run(call_and_watch())
     assert returned_first, "the call waited for the agent's cleanup thread"
     assert exited and marker.exists(), "the agent process exited before its cleanup thread finished"
 
 
-def test_leftover_cleanup_is_cut_at_its_deadline(monkeypatch):
+def test_leftover_cleanup_is_cut_at_its_deadline(monkeypatch, run):
     monkeypatch.setattr(agent_function, "_LEFTOVER_CLEANUP_S", 1.0)
 
     async def call_and_watch() -> bool:
         pid = await call_agent_function(stubs.leave_endless_thread, mode="subproc")
         return await _wait_until_gone(pid, timeout_s=30)
 
-    assert asyncio.run(call_and_watch()), "the agent process outlived its leftover-cleanup deadline"
+    assert run(call_and_watch()), "the agent process outlived its leftover-cleanup deadline"
 
 
-def test_idle_module_pool_workers_do_not_hold_the_process(tmp_path):
+def test_idle_module_pool_workers_do_not_hold_the_process(tmp_path, run):
     """A pool's queued work still runs, then its idle workers exit long before the leftover-cleanup deadline."""
     marker = tmp_path / "logged"
 
@@ -240,19 +277,19 @@ def test_idle_module_pool_workers_do_not_hold_the_process(tmp_path):
         pid = await call_agent_function(stubs.leave_module_pool_work, mode="subproc", marker=str(marker), delay_s=1.0)
         return await _wait_until_gone(pid, timeout_s=30)
 
-    assert asyncio.run(call_and_watch()), "idle pool workers held the agent process"
+    assert run(call_and_watch()), "idle pool workers held the agent process"
     assert marker.exists(), "the agent process exited before its pool's queued work ran"
 
 
-def test_an_idle_module_process_pool_does_not_hold_the_process():
+def test_an_idle_module_process_pool_does_not_hold_the_process(run):
     async def call_and_watch() -> bool:
         pid = await call_agent_function(stubs.leave_module_process_pool, mode="subproc")
         return await _wait_until_gone(pid, timeout_s=30)
 
-    assert asyncio.run(call_and_watch()), "an idle process pool held the agent process"
+    assert run(call_and_watch()), "an idle process pool held the agent process"
 
 
-def test_leftover_cleanup_can_still_use_a_pool(tmp_path):
+def test_leftover_cleanup_can_still_use_a_pool(tmp_path, run):
     """Closing a sandbox can need a pool after the call (asyncio's DNS), even from a thread it starts."""
     marker = tmp_path / "used"
 
@@ -262,7 +299,7 @@ def test_leftover_cleanup_can_still_use_a_pool(tmp_path):
         )
         return await _wait_until_gone(pid, timeout_s=30)
 
-    assert asyncio.run(call_and_watch()), "the agent process outlived its cleanup"
+    assert run(call_and_watch()), "the agent process outlived its cleanup"
     assert marker.exists(), "the cleanup could not use a pool after the call"
 
 

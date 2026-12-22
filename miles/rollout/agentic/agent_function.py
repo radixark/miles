@@ -133,13 +133,14 @@ class _AgentProcess:
         exited: asyncio.Future[int],
     ):
         self._popen = popen
+        self.pid = popen.pid
         self.stdin = stdin
         self.stdout = stdout
         self._exited = exited
 
     @property
     def returncode(self) -> int | None:
-        return self._popen.returncode
+        return self._exited.result() if self._exited.done() else None
 
     async def wait(self) -> int:
         return await asyncio.shield(self._exited)
@@ -170,31 +171,52 @@ async def _start_agent_process(env: dict[str, str]) -> _AgentProcess:
     # that file object, closing again whatever took the fd's number in between.
     stdin, stdin_child = socket.socketpair()
     stdout, stdout_child = socket.socketpair()
+    try:
+        # connected before the process starts, so a call cancelled here leaves no process behind
+        writer, reader, reading = await _open_streams(stdin, stdout)
+        popen: subprocess.Popen | None = None
+        try:
+            popen = subprocess.Popen(
+                [sys.executable, "-c", _CHILD_BOOTSTRAP, str(os.getpid())],
+                stdin=stdin_child.fileno(),
+                stdout=stdout_child.fileno(),
+                env=env,
+            )
+            exited: asyncio.Future[int] = loop.create_future()
+            # a thread per process waits for its exit, as asyncio's ThreadedChildWatcher does
+            threading.Thread(target=_wait_for_exit, args=(popen, loop, exited), daemon=True).start()
+        except BaseException:
+            writer.close()
+            reading.close()
+            if popen is not None:  # no thread to wait for it, as when the process is at its thread limit
+                popen.kill()
+                popen.wait()
+            raise
+    finally:
+        stdin_child.close()
+        stdout_child.close()
+    return _AgentProcess(popen, writer, reader, exited)
+
+
+async def _open_streams(
+    stdin: socket.socket, stdout: socket.socket
+) -> tuple[asyncio.StreamWriter, asyncio.StreamReader, asyncio.BaseTransport]:
+    """A writer on ``stdin`` and a reader of ``stdout``, this process's ends of a child's socket pairs.
+
+    Also returns the reader's transport, for a caller that must close the streams before anything reads them."""
+    loop = asyncio.get_running_loop()
     writer: asyncio.StreamWriter | None = None
     reading: asyncio.BaseTransport | None = None
     try:
-        # connected before the process starts, so a call cancelled here leaves no process behind
         _, writer = await asyncio.open_connection(sock=stdin)
         reader = asyncio.StreamReader()
         reading, _ = await loop.create_connection(lambda: _ClosingOnEof(reader), sock=stdout)
-        popen = subprocess.Popen(
-            [sys.executable, "-c", _CHILD_BOOTSTRAP, str(os.getpid())],
-            stdin=stdin_child.fileno(),
-            stdout=stdout_child.fileno(),
-            env=env,
-        )
     except BaseException:
         # a transport, once made, owns its socket
         (writer if writer is not None else stdin).close()
         (reading if reading is not None else stdout).close()
         raise
-    finally:
-        stdin_child.close()
-        stdout_child.close()
-    exited: asyncio.Future[int] = loop.create_future()
-    # a thread per process waits for its exit, as asyncio's ThreadedChildWatcher does
-    threading.Thread(target=_wait_for_exit, args=(popen, loop, exited), daemon=True).start()
-    return _AgentProcess(popen, writer, reader, exited)
+    return writer, reader, reading
 
 
 def _wait_for_exit(popen: subprocess.Popen, loop: asyncio.AbstractEventLoop, exited: asyncio.Future[int]) -> None:
