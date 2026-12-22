@@ -59,7 +59,7 @@ python3 tests/e2e/short/test_qwen2.5_0.5B_gsm8k_short.py
 ```
 
 For Qwen3.5-35B-A3B on eight PPUs, the script also converts the checkpoint to Megatron
-format and enables [Rollout Routing Replay (R3)](https://github.com/radixark/miles/blob/main/docs/advanced/miles-router.md). The trainer
+format and enables [Rollout Routing Replay (R3)](/advanced/miles-router). The trainer
 reuses the expert assignments that SGLang recorded during rollout.
 
 ```bash
@@ -68,5 +68,5 @@ python3 tests/e2e/megatron/test_qwen3_5_35B_A3B/test_nospec_r3_bf16_sgl_dpattn1x
 
 ## Next steps
 
-- [Training Backend](https://github.com/radixark/miles/blob/main/docs/user-guide/training-backend.md) — Megatron parallelism, offload, and checkpoints.
-- [Docker build](https://github.com/radixark/miles/blob/main/docs/developer/ci/02-docker-build.md) — image variants, tags, and build arguments.
+- [Training Backend](/user-guide/training-backend) — Megatron parallelism, offload, and checkpoints.
+- [Docker build](/developer/ci/02-docker-build) — image variants, tags, and build arguments.
