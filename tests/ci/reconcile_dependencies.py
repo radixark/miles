@@ -32,7 +32,9 @@ def uv_changes(output: str) -> set[str]:
     changes = re.findall(r"^ ([+-]) ([\w.-]+)(?:==| @ ).+$", output, re.MULTILINE)
     counts = re.findall(r"^Would (uninstall|install) (\d+) packages?$", output, re.MULTILINE)
     if not counts:
-        if not changes and "Would make no changes" in output:
+        if not changes and (
+            "Would make no changes" in output or "Would update installer metadata" in output
+        ):
             return set()
         raise RuntimeError("Unrecognized uv install plan; refusing to install")
     expected = dict(counts)
