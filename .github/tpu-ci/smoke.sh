@@ -63,8 +63,19 @@ print(hashlib.sha256(key.encode()).hexdigest()[:16])') \
   echo "compile cache: ${COMPILE_CACHE_ROOT}/torch_tpu-${build}"
 fi
 
-# the engine serves the checkpoint, so it must be on disk before sglang starts
-python3 "$script" prepare "${args[@]}" || { echo "FAIL: ${script} prepare"; exit 1; }
+# the engine serves the checkpoint, so it must be on disk before sglang starts;
+# disable Xet CAS to avoid anonymous 429s from us.gcp.cdn.hf.co/xorbs on large BF16 shards
+for attempt in 1 2 3; do
+  if HF_HUB_DISABLE_XET=1 python3 "$script" prepare "${args[@]}"; then
+    break
+  fi
+  if [ "$attempt" -eq 3 ]; then
+    echo "FAIL: ${script} prepare"
+    exit 1
+  fi
+  echo "WARN: ${script} prepare failed (attempt ${attempt}/3), retrying in 15s..."
+  sleep 15
+done
 
 # the engine refuses weight updates without an admin key; engine and trainer read this one
 SGLANG_ADMIN_API_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(16))') || exit 1
