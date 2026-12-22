@@ -1329,8 +1329,8 @@ def _check_tpu_sync_speculation(args, *, sglang: SglangConfig) -> None:
 
 def _resolve_require_prefill_weight_versions(args, *, sglang: SglangConfig) -> bool:
     """Whether every sample must say which weights computed its prompt KV. Only the engines that run prompts report it."""
-    if "enable_prefill_weight_versions" not in sglang.base_args:
-        return False  # the SGLang build of some platforms does not have the option
+    if not current_platform.prefill_weight_versions or "enable_prefill_weight_versions" not in sglang.base_args:
+        return False  # the platform's engines do not report them, or the image's SGLang predates the option
     enabled = sglang.actor_values(
         "enable_prefill_weight_versions", worker_types=(WorkerType.PREFILL, WorkerType.REGULAR)
     )

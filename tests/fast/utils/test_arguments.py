@@ -5695,3 +5695,8 @@ class TestPerEngineStartupChecks:
 
     def test_an_sglang_without_the_option_never_requires_prefill_versions(self):
         assert self._require_prefill_versions(self._sglang()) is False
+
+    def test_a_platform_that_does_not_report_prefill_versions_never_requires_them(self, monkeypatch):
+        monkeypatch.setattr(arguments_module.current_platform, "prefill_weight_versions", False)
+        sglang = self._sglang(prefill={"enable_prefill_weight_versions": True}, enable_prefill_weight_versions=False)
+        assert self._require_prefill_versions(sglang) is False
