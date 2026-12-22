@@ -44,7 +44,7 @@ def validate_score_centering_args(args: Namespace, *, sglang: "SglangConfig") ->
             args, option
         ):  # config-access-exempt: option is selected from the required compatibility field names
             raise ValueError(f"Score centering is incompatible with --{option.replace('_', '-')}: {reason}")
-    for settings in sglang.generating_group_args():
+    for settings in sglang.generating_engine_args():
         _validate_speculation(
             settings["speculative_algorithm"],
             settings["speculative_accept_threshold_single"],
