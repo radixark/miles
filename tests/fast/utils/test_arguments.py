@@ -5682,6 +5682,17 @@ class TestPdWeightUpdateValidation:
         with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
             parse_megatron_test_config(*engines, *topology)
 
+    def test_external_pd_engines_are_checked_unless_multi_lora_keeps_their_base_frozen(self):
+        args = self._args(
+            deploy_component="all", rollout_external_router_pd=True, pause_generation_mode="retract", multi_lora=True
+        )
+        sglang = SimpleNamespace(weight_receiver_types=set())
+        arguments_module._check_pd_weight_update_args(args, sglang=sglang)
+
+        args.multi_lora = False
+        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+            arguments_module._check_pd_weight_update_args(args, sglang=sglang)
+
     @staticmethod
     def _args(**overrides) -> argparse.Namespace:
         values = dict(

@@ -94,7 +94,8 @@ network mount. Under `--worker-comm-backend rpc` (the default of
 `init()` RPC, which times out after 3600 s, so discovery there cannot run
 longer than that. If the attached fleet runs PD disaggregation, add
 `--rollout-external-router-pd`, because the router starts before the engines
-are discovered.
+are discovered, and `--pause-generation-mode in_place`, which weight updates
+of prefill and decode engines require.
 
 The engines must be reachable from the miles job and must have server settings
 compatible with the rollout configuration. Because miles retains individual
