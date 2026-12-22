@@ -25,6 +25,7 @@ from miles.rollout.generate_utils.openai_endpoint_utils import OpenAIEndpointTra
 from miles.rollout.session.samples.codec import SamplesReply
 from miles.rollout.session.server import SessionServer
 from miles.rollout.session.types import SessionServerInstance
+from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils import http_utils
 from miles.utils.http_utils import find_available_port
 from miles.utils.test_utils.session_verify_agent import (
@@ -190,7 +191,8 @@ def assert_agentic_retry_trajectory_parity(v1: SessionParityRun, v2: SessionPari
     assert isinstance(v1.samples[0].metadata["session_id"], str)
     assert isinstance(v2.samples[0].metadata["session_id"], str)
 
-    v2_linear_metadata = {key: value for key, value in v2.session_metadata.items() if key not in ("agent", "tree")}
+    v2_only_keys = ("agent", "tree", SESSION_ROLLOUT_METRICS_KEY)
+    v2_linear_metadata = {key: value for key, value in v2.session_metadata.items() if key not in v2_only_keys}
     _assert_bits_equal(v1.session_metadata, v2_linear_metadata, path="session_metadata")
     assert_sample_bitwise_equal(
         v1.samples[0],
@@ -278,6 +280,7 @@ def _training_metadata_projection(metadata: dict[str, Any]) -> dict[str, Any]:
     projected = deepcopy(metadata)
     projected.pop("leaf", None)
     projected.pop("max_trim_tokens", None)
+    projected.pop(SESSION_ROLLOUT_METRICS_KEY, None)
     # each path opens its own session, so the ids differ by construction
     if "session_id" in projected:
         projected["session_id"] = "<session>"

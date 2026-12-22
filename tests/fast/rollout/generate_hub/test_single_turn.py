@@ -364,7 +364,6 @@ class TestMetaInfo:
         "generation_env",
         [
             {
-                "args_kwargs": {"sglang_speculative_algorithm": "EAGLE"},
                 "process_fn_kwargs": {
                     "spec_num_correct_drafts": 10,
                     "spec_num_proposed_drafts": 15,
