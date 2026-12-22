@@ -3,6 +3,7 @@
 import argparse
 import logging
 from argparse import Namespace
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -333,14 +334,22 @@ class SglangConfig(FrozenStrictBaseModel):
         its samples. A frozen reference, reward or eval model may set ``name`` differently. With no actor engine
         (``--debug-train-only``) the base args stand in.
         """
-        values = [
+        return _list_of_dicts_get(self._actor_group_args(), name)
+
+    def actor_values(self, name: str, *, worker_types: Collection[WorkerType] | None = None) -> list[Any]:
+        """The value of ``name`` in each actor group, of ``worker_types`` if given, for a check that every group must pass."""
+        return [group_args[name] for group_args in self._actor_group_args(worker_types)]
+
+    def _actor_group_args(self, worker_types: Collection[WorkerType] | None = None) -> list[dict[str, Any]]:
+        groups = [
             self.base_args | group.overrides
             for model in self.models
             if model.update_weights
             for group in model.server_groups
             if group.worker_type != WorkerType.PLACEHOLDER
+            and (worker_types is None or group.worker_type in worker_types)
         ]
-        return _list_of_dicts_get(values or [self.base_args], name)
+        return groups or [self.base_args]
 
     @classmethod
     def add_arguments(cls, parser: argparse.ArgumentParser) -> None:

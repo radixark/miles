@@ -77,6 +77,7 @@ from miles.utils.function_registry import function_registry
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.object_store_config import compute_mooncake_init_kwargs_vanilla
 from miles.utils.run_uuid import RUN_UUID_LENGTH, validate_run_uuid
+from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH
 from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
@@ -2186,8 +2187,9 @@ class TestCustomConfigAppliedBeforeDerivedArgs:
 
     def test_score_centering_config_is_validated_at_startup(self, tmp_path: Path) -> None:
         args = self._parse(tmp_path, [], "loss_type: score_centering\nrollout_top_logprobs_num: 0\n")
+        miles_validate_args(args)
         with pytest.raises(ValueError, match="--rollout-top-logprobs-num"):
-            miles_validate_args(args)
+            validate_score_centering_args(args, sglang=make_sglang_config())
 
     def test_filtered_score_centering_enables_replay_at_startup(self, tmp_path: Path) -> None:
         args = self._parse(
@@ -5626,3 +5628,63 @@ class TestNonGpuWholeHostArgValidation:
         )
         ici_config, _ = parse_args_and_get_parser()
         assert ici_config.update_weight_transfer_mode == "ici"
+
+
+class TestPerEngineStartupChecks:
+    """Server groups may override a setting, so a startup check looks at every group that receives the weights."""
+
+    @staticmethod
+    def _sglang(prefill: dict | None = None, decode: dict | None = None, **base: object) -> SglangConfig:
+        groups = [
+            ServerGroupConfig(
+                worker_type=worker_type,
+                num_gpus_per_engine=1,
+                pp_size=1,
+                needs_offload=False,
+                overrides=overrides or {},
+            )
+            for worker_type, overrides in [(WorkerType.PREFILL, prefill), (WorkerType.DECODE, decode)]
+        ]
+        model = ModelConfig(name="default", model_path=None, server_groups=groups, update_weights=True)
+        return SglangConfig(models=[model], base_args=base)
+
+    def test_a_replay_refuses_dummy_weights_in_any_group(self, monkeypatch):
+        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD", raising=False)
+        args = argparse.Namespace(check_weight_update_replay_dir="/tmp/replay")
+        check = arguments_module._check_weight_update_replay_load_format
+        check(args, sglang=self._sglang(decode={"load_format": "safetensors"}, load_format="auto"))
+        with pytest.raises(ValueError, match="dummy"):
+            check(args, sglang=self._sglang(decode={"load_format": "dummy"}, load_format="auto"))
+
+    def test_tpu_sync_refuses_a_group_that_speculates(self):
+        args = argparse.Namespace(update_weight_transfer_mode="tpu-sync")
+        check = arguments_module._check_tpu_sync_speculation
+        check(args, sglang=self._sglang(speculative_algorithm=None))
+        with pytest.raises(ValueError, match="does not support speculative decoding"):
+            check(args, sglang=self._sglang(decode={"speculative_algorithm": "EAGLE"}, speculative_algorithm=None))
+
+    @staticmethod
+    def _require_prefill_versions(sglang: SglangConfig, **overrides: object) -> bool:
+        values = dict(debug_rollout_only=False, debug_skip_weight_update=False, lora_rank=0, lora_adapter_path=None)
+        args = argparse.Namespace(**(values | overrides))
+        return arguments_module._resolve_require_prefill_weight_versions(args, sglang=sglang)
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_only_the_engines_that_run_prompts_decide_the_prefill_version_requirement(self, enabled):
+        name = "enable_prefill_weight_versions"
+        sglang = self._sglang(prefill={name: enabled}, decode={name: not enabled}, **{name: False})
+        assert self._require_prefill_versions(sglang) is enabled
+
+    def test_prompt_engines_that_disagree_are_refused_unless_versions_are_not_checked(self):
+        name = "enable_prefill_weight_versions"
+        sglang = self._sglang(prefill={name: True}, **{name: False})
+        [model] = sglang.models
+        regular = model.server_groups[1].model_copy(update={"worker_type": WorkerType.REGULAR})
+        groups = [model.server_groups[0], regular]
+        mixed = sglang.model_copy(update={"models": [model.model_copy(update={"server_groups": groups})]})
+        with pytest.raises(ValueError, match="must be the same for every engine that runs prompts"):
+            self._require_prefill_versions(mixed)
+        assert self._require_prefill_versions(mixed, lora_rank=8) is False
+
+    def test_an_sglang_without_the_option_never_requires_prefill_versions(self):
+        assert self._require_prefill_versions(self._sglang()) is False

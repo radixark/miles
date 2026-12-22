@@ -5,6 +5,7 @@ from copy import deepcopy
 import numpy as np
 import pytest
 from tests.fast.fixtures.score_centering_fixtures import _args, _flat_output_top_logprobs, _turn
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data
 from miles.rollout.generate_utils.rollout_topk_logprobs import (
@@ -17,6 +18,24 @@ from miles.rollout.session.samples.codec import COMPUTED_FIELDS, decode_samples_
 from miles.utils.sampling_mask import RolloutSamplingMask
 from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.types import Sample
+
+
+def test_score_centering_checks_dflash_thresholds_on_the_same_actor_group():
+    cfg = make_sglang_config(
+        speculative_algorithm=None, speculative_accept_threshold_single=1.0, speculative_accept_threshold_acc=1.0
+    )
+    actor = cfg.models[0]
+    group = actor.server_groups[0].model_copy(
+        update={"overrides": {"speculative_algorithm": "DFLASH", "speculative_accept_threshold_acc": 0.5}}
+    )
+    serving = actor.model_copy(update={"server_groups": [actor.server_groups[0], group]})
+    with pytest.raises(ValueError, match="threshold-acc"):
+        validate_score_centering_args(_args(), sglang=cfg.model_copy(update={"models": [serving]}))
+
+    frozen = serving.model_copy(update={"name": "eval", "update_weights": False})
+    validate_score_centering_args(_args(), sglang=cfg.model_copy(update={"models": [actor, frozen]}))
+    with pytest.raises(ValueError, match="threshold-acc"):
+        validate_score_centering_args(_args(), sglang=cfg.model_copy(update={"models": [frozen, actor]}))
 
 
 @pytest.mark.parametrize("field", ["rollout_topk_token_ids", "rollout_topk_log_probs", "rollout_log_probs"])
@@ -124,52 +143,54 @@ def test_implicit_openai_grammar_constraints_are_rejected(constraint: dict) -> N
     ],
 )
 def test_invalid_options_fail_early(field: str, value: object) -> None:
+    args = _args(**{field: value})
     with pytest.raises(ValueError):
-        validate_score_centering_args(_args(**{field: value}))
+        validate_score_centering_args(args, sglang=args.sglang)
 
 
 def test_dflash_is_accepted_with_exact_acceptance() -> None:
-    validate_score_centering_args(_args(sglang_speculative_algorithm="DFLASH"))
+    args = _args(sglang_speculative_algorithm="DFLASH")
+    validate_score_centering_args(args, sglang=args.sglang)
+    args = _args(sglang_speculative_algorithm="DFLASH", sglang_speculative_accept_threshold_acc=0.5)
     with pytest.raises(ValueError, match="accept-threshold"):
-        validate_score_centering_args(
-            _args(sglang_speculative_algorithm="DFLASH", sglang_speculative_accept_threshold_acc=0.5)
-        )
+        validate_score_centering_args(args, sglang=args.sglang)
 
 
 @pytest.mark.parametrize("session", ["v1", "v2"])
 @pytest.mark.parametrize("top_k", [21, 128])
 def test_large_session_heads_can_use_sglang_router(session: str, top_k: int) -> None:
-    validate_score_centering_args(_args(use_session_server=session, rollout_top_logprobs_num=top_k, router="sglang"))
+    args = _args(use_session_server=session, rollout_top_logprobs_num=top_k, router="sglang")
+    validate_score_centering_args(args, sglang=args.sglang)
 
 
 @pytest.mark.parametrize("session", ["v1", "v2"])
 def test_standard_openai_head_size_can_use_sglang_router(session: str) -> None:
-    validate_score_centering_args(_args(use_session_server=session, rollout_top_logprobs_num=20, router="sglang"))
+    args = _args(use_session_server=session, rollout_top_logprobs_num=20, router="sglang")
+    validate_score_centering_args(args, sglang=args.sglang)
 
 
 def test_large_native_heads_can_use_sglang_router() -> None:
-    validate_score_centering_args(_args(use_session_server=None, rollout_top_logprobs_num=128, router="sglang"))
+    args = _args(use_session_server=None, rollout_top_logprobs_num=128, router="sglang")
+    validate_score_centering_args(args, sglang=args.sglang)
 
 
 @pytest.mark.parametrize("session", ["v1", "v2"])
 def test_filtered_session_support_does_not_use_top_logprobs_router_cap(session: str) -> None:
-    validate_score_centering_args(
-        _args(
-            use_session_server=session,
-            router="sglang",
-            rollout_top_logprobs_num=128,
-            rollout_top_p=0.9,
-            rollout_top_k=64,
-            rollout_sampling_logprobs_mode="support",
-            use_sampling_support_replay=True,
-        )
+    args = _args(
+        use_session_server=session,
+        router="sglang",
+        rollout_top_logprobs_num=128,
+        rollout_top_p=0.9,
+        rollout_top_k=64,
+        rollout_sampling_logprobs_mode="support",
+        use_sampling_support_replay=True,
     )
+    validate_score_centering_args(args, sglang=args.sglang)
 
 
 def test_other_losses_do_not_require_score_centering_router() -> None:
-    validate_score_centering_args(
-        _args(loss_type="policy_loss", use_session_server="v2", rollout_top_logprobs_num=128, router="sglang")
-    )
+    args = _args(loss_type="policy_loss", use_session_server="v2", rollout_top_logprobs_num=128, router="sglang")
+    validate_score_centering_args(args, sglang=args.sglang)
 
 
 def test_missing_or_mismatched_probabilities_fail_before_training() -> None:
@@ -284,7 +305,6 @@ def test_candidate_validation_preserves_order_and_allows_repeated_padding(candid
         "use_opsm",
         "true_on_policy_mode",
         "recompute_logprobs_via_prefill",
-        "sglang_speculative_algorithm",
         "custom_pg_loss_reducer_function_path",
         "multi_lora",
         "use_opd",
@@ -296,4 +316,4 @@ def test_missing_declared_compatibility_field_is_rejected(field: str) -> None:
     args = _args()
     delattr(args, field)
     with pytest.raises(AttributeError, match=field):
-        validate_score_centering_args(args)
+        validate_score_centering_args(args, sglang=args.sglang)
