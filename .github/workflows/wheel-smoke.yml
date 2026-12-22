@@ -93,8 +93,10 @@ jobs:
           python3 -c "import tomllib; deps = tomllib.load(open('sglang/python/pyproject.toml', 'rb'))['project']['dependencies']; print(next(d for d in deps if d.startswith('torch==')))" \
             > "$RUNNER_TEMP/overrides.txt"
           echo torchvision >> "$RUNNER_TEMP/overrides.txt"
-          # a release wheel pins a sglang-miles wheel PyPI does not have; sglang is the source tree here
-          echo sglang > "$RUNNER_TEMP/excludes.txt"
+          # a release wheel pins a sglang-miles wheel PyPI does not have; sglang is the source tree here.
+          # torchaudio has no PyPI release matching sglang's torch>=2.15 (CUDA 13.2), and transformers crashes
+          # on import when an older CUDA 13.0 torchaudio is present; wheel smoke does not use audio.
+          printf 'sglang\ntorchaudio\n' > "$RUNNER_TEMP/excludes.txt"
           uv venv --python 3.12 "$RUNNER_TEMP/venv"
           VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install \
             "$(ls "$RUNNER_TEMP"/dist/miles-*-py3-none-any.whl)[torchtitan]" \
