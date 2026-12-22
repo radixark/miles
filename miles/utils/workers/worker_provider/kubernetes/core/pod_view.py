@@ -4,7 +4,7 @@ import hashlib
 
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.workers.connection_config import WORKER_METADATA_ANNOTATION, WorkerPodMetadata
-from miles.utils.workers.hosted_layout import HOSTED_LAYOUT_ANNOTATION, HostedLayout, hosted_slots
+from miles.utils.workers.hosted_layout import HOSTED_LAYOUT_ANNOTATION, HostedLayout
 from miles.utils.workers.k8s_types import Pod, PodStatus
 from miles.utils.workers.naming import compute_cell_id
 
@@ -60,22 +60,21 @@ def parse_pod_views(pod: Pod, keys: CellLabelKeys) -> list[ParsedPod]:
 
 
 def _hosted_views(trainer_pod: ParsedPod, *, layout: HostedLayout, keys: CellLabelKeys) -> list[ParsedPod]:
-    pool_of_id = {pool.pool_id: pool for pool in layout.pools}
     views = []
-    for slot in hosted_slots(layout, trainer_pod_index=trainer_pod.pod_in_cell_index):
-        pool = pool_of_id[slot.pool_id]
+    for worker in layout.compute_workers_of_pod(trainer_pod.pod_in_cell_index):
+        pool = worker.pool
         views.append(
             trainer_pod.model_copy(
                 update=dict(
-                    cell_id=compute_cell_id(pool_id=pool.pool_id, cell_index=slot.cell_index),
-                    cell_index=slot.cell_index,
+                    cell_id=compute_cell_id(pool_id=pool.pool_id, cell_index=worker.cell_index),
+                    cell_index=worker.cell_index,
                     pool_id=pool.pool_id,
-                    pod_in_cell_index=slot.worker_in_cell_index,
+                    pod_in_cell_index=worker.worker_in_cell_index,
                     meta={keys.gpu_ids_meta: ",".join(str(gpu) for gpu in range(pool.gpus_per_worker))},
                     cell_size=pool.num_workers_per_cell,
-                    gpu_ids=tuple(slot.local_gpu_ids),
+                    gpu_ids=tuple(worker.local_gpu_ids),
                     worker_metadata=pool.worker_metadata,
-                    ports=slot.ports,
+                    ports=worker.ports,
                 )
             )
         )

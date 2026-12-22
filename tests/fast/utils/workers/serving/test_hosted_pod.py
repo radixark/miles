@@ -41,8 +41,6 @@ LAYOUT = HostedLayout(
         HostedPool(
             pool_id="engine",
             num_cells=2,
-            num_workers_per_cell=2,
-            gpus_per_worker=2,
             gpu_offset=0,
             worker_metadata=ENGINE_METADATA,
         )
@@ -53,7 +51,6 @@ CONFIG = HostedPodConfig(
     all_args={"seed": 1},
     pool_addrs={},
     env_of_pool={"engine": {"OMP_NUM_THREADS": "4", "FROM_SPEC": "default"}},
-    prepare_script="echo prepare",
 )
 
 
@@ -132,7 +129,8 @@ class TestMain:
         for name, value in _environ(pod_index=1).items():
             monkeypatch.setenv(name, value)
 
-        exit_code = hosted_pod.main(["--config", CONFIG.model_dump_json(), "--", "python", "-m", "serve"])
+        own_argv = ["--config", CONFIG.model_dump_json(), "--prepare-script", "echo prepare"]
+        exit_code = hosted_pod.main([*own_argv, "--", "python", "-m", "serve"])
 
         assert exit_code == 7
         assert supervised["prepare_script"] == "echo prepare"

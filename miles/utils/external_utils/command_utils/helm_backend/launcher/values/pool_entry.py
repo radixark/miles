@@ -4,9 +4,9 @@ import shlex
 from typing import Any
 
 from miles.utils.args.configs.scaling import ScalingConfig
-from miles.utils.external_utils.colocate_pairing.config import PairingLayout
 from miles.utils.external_utils.command_utils.base_backend import TRAINER_ROLE
 from miles.utils.external_utils.command_utils.helm_backend import naming
+from miles.utils.external_utils.command_utils.helm_backend.launcher.values.colocate_placement import ColocatePlacement
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_values_types import (
     PoolEntry,
     PortEntry,
@@ -53,9 +53,8 @@ def build_entry(
     spec: BaseSpec,
     plan: LaunchPlan,
     addresses: dict[str, dict[str, NamedHostAndPorts]],
-    pairing_layout: PairingLayout | None = None,
     *,
-    hosted_engines: HostedEngines | None = None,
+    placement: ColocatePlacement,
     static_connections: StaticConnConfig,
     scaling: ScalingConfig,
 ) -> PoolEntry:
@@ -64,7 +63,8 @@ def build_entry(
         f"Spec '{spec.name}' asks for {scheduling.num_cells} cells; a spec a run has turned off is dropped "
         f"before conversion, because a values entry always renders at least one pod"
     )
-    is_sub_node = _is_sub_node(pairing_layout)
+    hosted_engines = placement.engines_hosted_by(spec.name)
+    is_sub_node = placement.is_sub_node(spec.name)
     context = _launch_context(
         spec,
         args=spec.args,
@@ -271,9 +271,3 @@ def _supervised_serve_command(
         str(workers_per_pod),
         "--",
     ] + serve
-
-
-def _is_sub_node(pairing_layout: PairingLayout | None) -> bool:
-    if pairing_layout is None:
-        return False
-    return pairing_layout.num_gpus_per_inference_pod < pairing_layout.num_gpus_per_node

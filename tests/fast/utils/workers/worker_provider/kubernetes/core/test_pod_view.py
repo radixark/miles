@@ -74,8 +74,6 @@ def _hosting_trainer_pod(**kwargs) -> Pod:
             HostedPool(
                 pool_id="engine",
                 num_cells=4,
-                num_workers_per_cell=1,
-                gpus_per_worker=1,
                 gpu_offset=0,
                 worker_metadata=ENGINE_METADATA,
             )

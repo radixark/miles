@@ -15,7 +15,7 @@ from miles.utils.workers.connection_config import (
     build_worker_annotations,
 )
 from miles.utils.workers.env_vars import OMP_NUM_THREADS_ENV_VAR
-from miles.utils.workers.hosted_layout import HOSTED_PORT_BASE, HostedLayout, HostedPool, hosted_slots
+from miles.utils.workers.hosted_layout import HOSTED_PORT_BASE, HostedLayout, HostedPool
 from miles.utils.workers.serving.hosted_pod import HostedPodConfig
 from miles.utils.workers.worker_spec import BaseSpec, NamedHostAndPorts
 
@@ -37,7 +37,8 @@ class HostedEngines(FrozenStrictBaseModel):
             "-m",
             _HOSTED_POD_MODULE,
             "--config",
-            config_json_for_argv(self.pod_config.model_copy(update={"prepare_script": prepare_script})),
+            config_json_for_argv(self.pod_config),
+            *(["--prepare-script", prepare_script] if prepare_script is not None else []),
             "--",
             *trainer_command,
         ]
@@ -92,7 +93,6 @@ def compute_hosted_engines(
             all_args=plan.all_args,
             pool_addrs={pool_id: list(cells.values()) for pool_id, cells in addresses.items()},
             env_of_pool={spec.name: _default_env_of_pool(spec, plan=plan, scaling=scaling) for spec in hosted},
-            prepare_script=None,
         ),
     )
 
@@ -102,8 +102,6 @@ def _hosted_pool(spec: BaseSpec, *, scaling: ScalingConfig) -> HostedPool:
     return HostedPool(
         pool_id=spec.name,
         num_cells=scheduling.num_cells,
-        num_workers_per_cell=scheduling.num_workers_per_cell,
-        gpus_per_worker=scheduling.num_gpu_slots_per_worker,
         gpu_offset=scheduling.pg_slot_offset,
         worker_metadata=WorkerPodMetadata.model_validate_json(
             build_worker_annotations(spec=spec, scaling=scaling)[WORKER_METADATA_ANNOTATION]
@@ -118,7 +116,7 @@ def _assert_layout_is_hostable(layout: HostedLayout, *, trainer: BaseSpec) -> No
             f"'{trainer.name}' holds {layout.gpus_per_trainer_pod}; pass --num-gpus-per-node "
             f"{layout.gpus_per_trainer_pod} so the engine spans whole trainer pods as a multi-node engine"
         )
-    hosted_slots(layout)
+    layout.compute_workers()  # raises unless every worker has gpus and ports of its own
     for port in trainer.port_infos:
         assert port.static_port + port.num_consecutive <= HOSTED_PORT_BASE, (
             f"'{trainer.name}' serves '{port.name}' from port {port.static_port}, which reaches the ports from "

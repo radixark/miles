@@ -30,7 +30,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc 
 from miles.utils.external_utils.model_args_utils import load_model_args
 from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
 from miles.utils.workers.env_vars import HOSTED_LAYOUT_ENV_VAR, POD_INDEX_ENV_VAR, POD_IP_ENV_VAR
-from miles.utils.workers.hosted_layout import HostedLayout, hosted_slots
+from miles.utils.workers.hosted_layout import HostedLayout
 from miles.utils.workers.serving import hosted_pod
 from miles.utils.workers.serving.hosted_pod import HostedPodConfig
 from miles.utils.workers.serving.utils import override_argv, split_worker_argv
@@ -313,15 +313,15 @@ class TestHostedEnginesStartFromTheGeneratedValues:
         processes = hosted_pod._engine_processes(config, environ=environ)
 
         layout = HostedLayout.model_validate_json(trainer["hostedLayout"])
-        slots = hosted_slots(layout, trainer_pod_index=1)
+        workers = layout.compute_workers_of_pod(1)
         # pod 1 of four 8-gpu pods holds the second node of the 16-gpu engine that starts at gpu 0
         assert [process.name for process in processes] == ["inference-engine-all-0-0/0/1"]
-        for process, slot in zip(processes, slots, strict=True):
+        for process, worker in zip(processes, workers, strict=True):
             argv = process.argv
             assert "sglang.launch_server" in argv
-            assert argv[argv.index("--port") + 1] == str(slot.ports["primary"])
+            assert argv[argv.index("--port") + 1] == str(worker.ports["primary"])
             assert argv[argv.index("--dist-init-addr") + 1].startswith("trainer-0.trainer.rl:")
-            assert argv[argv.index("--node-rank") + 1] == str(slot.worker_in_cell_index)
+            assert argv[argv.index("--node-rank") + 1] == str(worker.worker_in_cell_index)
 
 
 class TestRandomSeedMasking:

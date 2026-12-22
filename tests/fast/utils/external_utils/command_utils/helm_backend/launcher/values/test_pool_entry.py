@@ -17,6 +17,7 @@ from miles.ray.specs.rollout import ROLLOUT_EXECUTOR_POOL_ID
 from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.args.runtime_base import BaseLeafConfig
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values import placeholders, pool_entry
+from miles.utils.external_utils.command_utils.helm_backend.launcher.values.colocate_placement import ColocatePlacement
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_values_types import PortEntry
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import LaunchPlan
 from miles.utils.workers.connection_config import StaticConnConfig
@@ -77,7 +78,12 @@ class TestBuildEntry:
 
         with pytest.raises(AssertionError, match="neither launched by a command nor served over rpc"):
             pool_entry.build_entry(
-                spec, plan=LAYOUT, addresses={}, static_connections=StaticConnConfig(), scaling=SCALING
+                spec,
+                plan=LAYOUT,
+                addresses={},
+                placement=ColocatePlacement(),
+                static_connections=StaticConnConfig(),
+                scaling=SCALING,
             )
 
     def test_refuses_to_build_an_entry_for_a_spec_that_wants_no_cell(self):
@@ -87,6 +93,7 @@ class TestBuildEntry:
                 session_server(num_cells=0),
                 plan=LAYOUT,
                 addresses={},
+                placement=ColocatePlacement(),
                 static_connections=StaticConnConfig(),
                 scaling=SCALING,
             )

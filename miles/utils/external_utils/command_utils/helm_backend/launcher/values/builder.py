@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from miles.utils.args.configs.scaling import ScalingConfig
-from miles.utils.external_utils.colocate_pairing.config import PairingConfig, PairingLayout
 from miles.utils.external_utils.command_utils.helm_backend import naming
-from miles.utils.external_utils.command_utils.helm_backend.launcher.values.colocate import pairing_config
+from miles.utils.external_utils.command_utils.helm_backend.launcher.values.colocate_placement import (
+    compute_colocate_placement,
+)
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_values_types import (
     AutoUninstallSection,
     MilesRunChartValues,
@@ -11,10 +12,6 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_
     OrchestratorSection,
     PoolEntry,
     RunValues,
-)
-from miles.utils.external_utils.command_utils.helm_backend.launcher.values.hosted import (
-    HostedEngines,
-    compute_hosted_engines,
 )
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import (
     INFERENCE_ENGINES_SECTION,
@@ -26,11 +23,10 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc 
 )
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.pool_entry import build_entry
 from miles.utils.external_utils.command_utils.helm_backend.naming import RunNames
-from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.workers.connection_config import StaticConnConfig, build_static_conn_config
 from miles.utils.workers.naming import compute_cell_id
 from miles.utils.workers.serving.utils import override_env
-from miles.utils.workers.types import KubernetesColocateMode, PlatformAccess
+from miles.utils.workers.types import PlatformAccess
 from miles.utils.workers.worker_provider.kubernetes.helm.naming import static_cell_addrs
 from miles.utils.workers.worker_spec import RPC_PORT_NAME, BaseServeSpec, BaseSpec, NamedHostAndPorts
 
@@ -64,7 +60,7 @@ def _build_run_values(
             _assert_worker_ports_fit(spec, scaling=scaling)
     addresses = _compute_addresses(specs, plan.release, scaling=scaling)
 
-    placement = _compute_colocate_placement(specs, plan, scaling=scaling, addresses=addresses)
+    placement = compute_colocate_placement(specs, plan, scaling=scaling, addresses=addresses)
 
     entries: dict[str, list[PoolEntry]] = {
         STATIC_WORKERS_SECTION: [],
@@ -79,8 +75,7 @@ def _build_run_values(
             spec,
             plan=plan,
             addresses=addresses,
-            pairing_layout=placement.pairing_layout_of(spec.name),
-            hosted_engines=placement.engines_hosted_by(spec.name),
+            placement=placement,
             static_connections=static_connections,
             scaling=scaling,
         )
@@ -113,47 +108,6 @@ def _build_run_values(
         mooncake=MooncakeInfo.section(plan.mooncake_plan) if plan.mooncake_plan is not None else None,
         colocate=placement.pairing,
     )
-
-
-class _ColocatePlacement(FrozenStrictBaseModel):
-    """Where a run's colocated engines go. Only the field of the run's colocate mode is set, and neither is when no
-    engine is colocated."""
-
-    hosted_engines: HostedEngines | None = None
-    pairing: PairingConfig | None = None
-
-    def hosts_in_trainer_pods(self, pool_id: str) -> bool:
-        return self.hosted_engines is not None and pool_id in self.hosted_engines.pool_ids
-
-    def engines_hosted_by(self, pool_id: str) -> HostedEngines | None:
-        if self.hosted_engines is None or pool_id != self.hosted_engines.trainer_pool_id:
-            return None
-        return self.hosted_engines
-
-    def pairing_layout_of(self, pool_id: str) -> PairingLayout | None:
-        if self.pairing is None:
-            return None
-        return next((pool.layout for pool in self.pairing.inference_pools if pool.pool_id == pool_id), None)
-
-
-def _compute_colocate_placement(
-    specs: list[BaseSpec],
-    plan: LaunchPlan,
-    *,
-    scaling: ScalingConfig,
-    addresses: dict[str, dict[str, NamedHostAndPorts]],
-) -> _ColocatePlacement:
-    if not any(SECTION_OF_CATEGORY[spec.category] == INFERENCE_ENGINES_SECTION for spec in specs):
-        return _ColocatePlacement()
-    match plan.colocate_mode:
-        case None:
-            return _ColocatePlacement()
-        case KubernetesColocateMode.SAME_POD:
-            return _ColocatePlacement(
-                hosted_engines=compute_hosted_engines(specs, plan, scaling=scaling, addresses=addresses)
-            )
-        case KubernetesColocateMode.PAIRING:
-            return _ColocatePlacement(pairing=pairing_config(specs, plan, scaling=scaling))
 
 
 def _object_names(release: str) -> ObjectNames:

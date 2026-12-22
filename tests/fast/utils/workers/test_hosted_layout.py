@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from miles.utils.workers.connection_config import WorkerPodMetadata
-from miles.utils.workers.hosted_layout import HOSTED_PORT_BASE, HostedLayout, HostedPool, hosted_slots
+from miles.utils.workers.hosted_layout import HOSTED_PORT_BASE, HostedLayout, HostedPool
 from miles.utils.workers.worker_spec import PortInfo, StaticMeta
 
 PORT_INFOS = [
@@ -19,8 +19,6 @@ def _pool(
     return HostedPool(
         pool_id=pool_id,
         num_cells=num_cells,
-        num_workers_per_cell=max(1, gpus_per_engine // pod_gpus),
-        gpus_per_worker=min(gpus_per_engine, pod_gpus),
         gpu_offset=gpu_offset,
         worker_metadata=WorkerPodMetadata(
             workers_per_pod=1,
@@ -43,15 +41,15 @@ class TestEnginesInsideOnePod:
         """Two engines in one container must not open the same card or listen on the same port."""
         layout = _layout(_pool(gpus_per_engine=1, num_cells=4, pod_gpus=2), pod_gpus=2, pods=2)
 
-        slots = hosted_slots(layout)
+        workers = layout.compute_workers()
 
-        assert [(slot.cell_index, slot.trainer_pod_index, slot.local_gpu_ids) for slot in slots] == [
+        assert [(worker.cell_index, worker.trainer_pod_index, worker.local_gpu_ids) for worker in workers] == [
             (0, 0, [0]),
             (1, 0, [1]),
             (2, 1, [0]),
             (3, 1, [1]),
         ]
-        assert [slot.ports["primary"] for slot in slots] == [
+        assert [worker.ports["primary"] for worker in workers] == [
             HOSTED_PORT_BASE + index * PORTS_PER_WORKER for index in range(4)
         ]
 
@@ -59,13 +57,13 @@ class TestEnginesInsideOnePod:
         """A trainer pod starts what this returns for its own index, so another pod's engines must stay out."""
         layout = _layout(_pool(gpus_per_engine=1, num_cells=4, pod_gpus=2), pod_gpus=2, pods=2)
 
-        assert [slot.cell_index for slot in hosted_slots(layout, trainer_pod_index=1)] == [2, 3]
+        assert [worker.cell_index for worker in layout.compute_workers_of_pod(1)] == [2, 3]
 
     def test_gpus_an_engine_does_not_fill_are_left_to_the_trainer(self):
         """A three-gpu engine in a four-gpu pod is a valid run; the fourth card just hosts no engine."""
         layout = _layout(_pool(gpus_per_engine=3, num_cells=1, pod_gpus=4), pod_gpus=4, pods=1)
 
-        assert [slot.local_gpu_ids for slot in hosted_slots(layout)] == [[0, 1, 2]]
+        assert [worker.local_gpu_ids for worker in layout.compute_workers()] == [[0, 1, 2]]
 
 
 class TestEnginesSpanningPods:
@@ -73,24 +71,24 @@ class TestEnginesSpanningPods:
         """SGLang runs such an engine as one node per pod, and its nodes meet on the ports of the first."""
         layout = _layout(_pool(gpus_per_engine=4, num_cells=2, pod_gpus=2), pod_gpus=2, pods=4)
 
-        slots = hosted_slots(layout)
+        workers = layout.compute_workers()
 
-        assert [(slot.cell_index, slot.worker_in_cell_index, slot.trainer_pod_index) for slot in slots] == [
+        assert [(worker.cell_index, worker.worker_in_cell_index, worker.trainer_pod_index) for worker in workers] == [
             (0, 0, 0),
             (0, 1, 1),
             (1, 0, 2),
             (1, 1, 3),
         ]
-        assert [slot.leader_pod_index for slot in slots] == [0, 0, 2, 2]
-        assert slots[1].ports["dist_init"] == slots[0].ports["dist_init"]
-        assert slots[1].ports["primary"] != slots[0].ports["primary"]
+        assert [worker.leader_pod_index for worker in workers] == [0, 0, 2, 2]
+        assert workers[1].ports["dist_init"] == workers[0].ports["dist_init"]
+        assert workers[1].ports["primary"] != workers[0].ports["primary"]
 
     def test_an_engine_that_would_straddle_two_pods_unevenly_is_refused(self):
         """SGLang gives every node of an engine the same number of gpus, so a 1+2 split cannot be launched."""
         layout = _layout(_pool(gpus_per_engine=3, num_cells=2, pod_gpus=4), pod_gpus=4, pods=2)
 
         with pytest.raises(AssertionError, match="does not fit inside one"):
-            hosted_slots(layout)
+            layout.compute_workers()
 
 
 class TestRefusedLayouts:
@@ -104,11 +102,11 @@ class TestRefusedLayouts:
         )
 
         with pytest.raises(AssertionError, match="both take gpu 1"):
-            hosted_slots(layout)
+            layout.compute_workers()
 
     def test_more_engines_than_the_port_range_holds_are_refused(self):
         """Past the range the kernel hands out outgoing ports from, and an engine could lose its port to one."""
         layout = _layout(_pool(gpus_per_engine=1, num_cells=4000, pod_gpus=8), pod_gpus=8, pods=500)
 
         with pytest.raises(AssertionError, match="outgoing connections"):
-            hosted_slots(layout)
+            layout.compute_workers()

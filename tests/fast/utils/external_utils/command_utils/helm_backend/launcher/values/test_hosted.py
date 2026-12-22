@@ -12,6 +12,7 @@ from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.
 )
 
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import LaunchPlan
+from miles.utils.workers.serving.utils import split_worker_argv
 from miles.utils.workers.types import KubernetesColocateMode
 from miles.utils.workers.worker_spec import BaseSpec
 
@@ -50,7 +51,8 @@ class TestTheTrainerPodCommand:
         ]
 
         assert entry["command"][0] != "bash"
-        assert _pod_config(entry)["prepare_script"] == "cp -r /a /b"
+        own_argv, _ = split_worker_argv(entry["command"])
+        assert own_argv[own_argv.index("--prepare-script") + 1] == "cp -r /a /b"
 
     def test_a_hosted_engine_gets_the_thread_default_a_pool_of_its_own_would_have_had(self):
         """It inherits the trainer container's OMP_NUM_THREADS, which was sized for a trainer rank."""
