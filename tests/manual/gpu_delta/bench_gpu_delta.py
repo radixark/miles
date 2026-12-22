@@ -1872,7 +1872,7 @@ def main():
         action="store_true",
         help="Load the full target checkpoint and compare selected outputs on all routes (expensive)",
     )
-    parser.add_argument("--codecs", choices=CODECS, nargs="+", default=["bitcomp-zstd"], help="Sender/receiver codecs")
+    parser.add_argument("--codecs", choices=CODECS, nargs="+", default=["gap-zstd"], help="Sender/receiver codecs")
     parser.add_argument("--frame-bytes", type=int, default=FRAME_BYTES, help="Inner frame bytes; at most 4 MiB")
     parser.add_argument("--sender-gpus", type=int, help="Compression GPUs; defaults to all visible GPUs")
     parser.add_argument(

@@ -50,7 +50,6 @@ _ARGS = make_session_server_config(
     chat_template_path=None,
     apply_chat_template_kwargs={"enable_thinking": False},
     tito_model="default",
-    sglang_speculative_algorithm=None,
     instance_id=uuid.uuid4().hex,
     save_debug_trajectory_data=None,
     session_sample_picker_path="miles.rollout.session.v2.picker_hub.drop_rolled_back_leaves",
@@ -99,11 +98,6 @@ def same_prompt_core():
             update={"session_sample_picker_path": "miles.rollout.session.v2.picker_hub.drop_same_prompt_retries"}
         )
     )
-
-
-@pytest.fixture(scope="module")
-def spec_core():
-    return _build_core(_ARGS.model_copy(update={"sglang_speculative_algorithm": "EAGLE"}))
 
 
 # ── fixtures: a two-turn trajectory with R3 / cache stats / weight versions ──
@@ -242,15 +236,15 @@ async def test_assembled_samples_golden_merged(core, encoding):
     assert reply.session_metadata["agent"] == _AGENT_METADATA
 
 
-async def test_spec_info_crosses_samples_wire(spec_core):
+async def test_spec_info_crosses_samples_wire(core):
     output_token_ids = [10, 11, 12, 13, 14, 15, 16]
     record = _make_record(prompt_token_ids=[1, 2, 3], output_token_ids=output_token_ids)
     record.response["choices"][0]["meta_info"].update(
         {"spec_num_correct_drafts": 3, "spec_num_proposed_drafts": 5, "spec_verify_ct": 2}
     )
-    sid = await _make_session(spec_core, [record], [1, 2, 3, *output_token_ids])
+    sid = await _make_session(core, [record], [1, 2, 3, *output_token_ids])
 
-    status, payload = await _collect_via_op(spec_core, sid)
+    status, payload = await _collect_via_op(core, sid)
     assert status == 200
     (sample,), _ = _new_pipeline(payload, _input_sample())
 
@@ -262,20 +256,15 @@ async def test_spec_info_crosses_samples_wire(spec_core):
     }
 
 
-async def test_session_rollout_metrics_are_absent_when_spec_is_disabled(core):
-    record = _single_turn_record(
-        [1, 2, 3],
-        [10, 11],
-        spec_info={"spec_num_correct_drafts": 3, "spec_num_proposed_drafts": 5, "spec_verify_ct": 2},
-    )
-    sid = await _make_session(core, [record], [1, 2, 3, 10, 11])
+async def test_session_rollout_metrics_are_zero_without_speculative_verification(core):
+    sid = await _make_session(core, [_single_turn_record([1, 2, 3], [10, 11])], [1, 2, 3, 10, 11])
 
     status, payload = await _collect_via_op(core, sid)
     assert status == 200
     (sample,), reply = _new_pipeline(payload, _input_sample())
 
     assert sample.spec_info == Sample.SpecInfo()
-    assert SESSION_ROLLOUT_METRICS_KEY not in reply.session_metadata
+    assert reply.session_metadata[SESSION_ROLLOUT_METRICS_KEY]["metrics"]["spec_info"] == Sample.SpecInfo().to_dict()
 
 
 async def test_assembled_sample_carries_prefill_spans_per_turn(core):
@@ -332,14 +321,15 @@ async def test_truncation_golden(core):
 
 
 async def test_session_metadata_matches_get_session(core):
-    """The samples reply and the records GET must expose the same metadata dict
-    (both are built by the extracted _session_metadata helper)."""
+    """The samples reply and the records GET must expose the same metadata dict (both are built by the
+    extracted _session_metadata helper); only a samples reply also carries the session's metrics."""
     sid = await _make_session(core, _two_turn_records(), _ACCUMULATED)
     _, payload = await _collect_via_op(core, sid)
     reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
 
     response = await core.get_session(sid)
     assert response.status_code == 200
+    assert reply.session_metadata.pop(SESSION_ROLLOUT_METRICS_KEY)["session_id"] == sid
     assert reply.session_metadata == json.loads(response.body)["metadata"]
     assert reply.session_metadata["accumulated_token_ids"] == _ACCUMULATED
 
@@ -646,8 +636,8 @@ async def test_deep_abandoned_branch_survives_and_masks_shared_prefix(core, traj
     assert [sample.metadata["reward"] for sample in reply.samples] == [trajectory_reward, trajectory_reward]
 
 
-async def test_session_rollout_metrics_count_every_tree_node_once(spec_core):
-    sid, state = await _fresh_state(spec_core)
+async def test_session_rollout_metrics_count_every_tree_node_once(core):
+    sid, state = await _fresh_state(core)
     root = _fabricate_node(
         state,
         None,
@@ -702,7 +692,7 @@ async def test_session_rollout_metrics_count_every_tree_node_once(spec_core):
         response_id="late",
     )
 
-    status, payload = await _collect_via_op(spec_core, sid)
+    status, payload = await _collect_via_op(core, sid)
     assert status == 200
     reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
     early_sample, late_sample = reply.samples
@@ -736,7 +726,7 @@ async def test_session_rollout_metrics_count_every_tree_node_once(spec_core):
     }
 
 
-async def test_session_rollout_metrics_include_node_excluded_by_max_seq_len(spec_core):
+async def test_session_rollout_metrics_include_node_excluded_by_max_seq_len(core):
     records = _two_turn_records()
     records[0].response["choices"][0]["meta_info"].update(
         {"spec_num_correct_drafts": 1, "spec_num_proposed_drafts": 2, "spec_verify_ct": 1}
@@ -744,9 +734,9 @@ async def test_session_rollout_metrics_include_node_excluded_by_max_seq_len(spec
     records[1].response["choices"][0]["meta_info"].update(
         {"spec_num_correct_drafts": 3, "spec_num_proposed_drafts": 5, "spec_verify_ct": 1}
     )
-    sid = await _make_session(spec_core, records, _ACCUMULATED)
+    sid = await _make_session(core, records, _ACCUMULATED)
 
-    status, payload = await _collect_via_op(spec_core, sid, max_seq_len=5)
+    status, payload = await _collect_via_op(core, sid, max_seq_len=5)
     assert status == 200
     reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
     (sample,) = reply.samples
@@ -1064,7 +1054,6 @@ async def test_custom_picker_reorder_keeps_earliest_leaf_as_owner(core):
 async def test_custom_postprocessor_cannot_replace_session_rollout_metrics():
     with function_registry.temporary("test_hooks.replace_metrics", _replace_session_rollout_metrics):
         hooked = _build_core_with_hooks(
-            sglang_speculative_algorithm="EAGLE",
             session_sample_postprocessor_path="test_hooks.replace_metrics",
         )
         sid = await _rolled_back_session(hooked)
@@ -1261,6 +1250,7 @@ async def test_metadata_omits_payloads_without_changing_stored_turn_args(core):
     status, payload = await _collect_via_op(core, sid)
     assert status == 200
     reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
+    del reply.session_metadata[SESSION_ROLLOUT_METRICS_KEY]
     assert reply.session_metadata == metadata
     assert reply.samples
     for sample in reply.samples:

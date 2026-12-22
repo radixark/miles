@@ -4485,12 +4485,13 @@ class TestCheckWeightUpdateSelectorDefault:
     @pytest.mark.parametrize(
         ("extra", "selector"),
         [
-            ([], "all"),
+            ([], "target"),
+            (["--enable-mtp-training", "--mtp-num-layers", "1"], "all"),
             (["--sglang-speculative-algorithm", "EAGLE"], "target"),
             (["--sglang-speculative-algorithm", "EAGLE", "--enable-mtp-training", "--mtp-num-layers", "1"], "all"),
             (["--sglang-speculative-algorithm", "EAGLE", "--check-weight-update-selector", "draft"], "draft"),
         ],
-        ids=["no_draft", "frozen_draft", "trained_draft", "explicit"],
+        ids=["no_draft", "no_draft_with_mtp", "frozen_draft", "trained_draft", "explicit"],
     )
     def test_the_checker_covers_what_the_sync_rewrites_unless_narrowed(self, extra, selector):
         assert self._validate(extra).check_weight_update_selector == selector
