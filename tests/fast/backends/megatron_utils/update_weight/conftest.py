@@ -6,7 +6,6 @@ import torch
 from tests.fast.fixtures.args_fixtures import make_trainer_config
 
 from miles.backends.megatron_utils.update_weight import hf_weight_iterator_direct as direct_module
-from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 
 
@@ -24,7 +23,6 @@ def expert_owner_iterator(
         args = make_trainer_config(
             num_experts=3,
             update_weight_buffer_size=1024,
-            sglang=SglangConfig(models=[], base_args={"speculative_algorithm": None}),
         )
         monkeypatch.setattr(direct_module, "get_parallel_state", lambda: parallel)
         monkeypatch.setattr(direct_module, "named_params_and_buffers", lambda _args, _model: iter(weights))
