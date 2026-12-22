@@ -140,7 +140,7 @@ index 4f8a5858f..45fdba91f 100644
  
  import spmd_types as spmd
  import torch.nn as nn
-@@ -820,6 +821,144 @@ MODEL_FLAVORS = {
+@@ -820,6 +821,146 @@ MODEL_FLAVORS = {
  }
  
  
@@ -213,6 +213,7 @@ index 4f8a5858f..45fdba91f 100644
 +            )
 +            mscale = float(rope_scaling.get("mscale", 1.0))
 +
++    norm_eps = float(getattr(text, "rms_norm_eps", 1e-6))
 +    dim = text.hidden_size
 +    vocab_size = text.vocab_size
 +    rope_dim = text.qk_rope_head_dim
@@ -222,7 +223,7 @@ index 4f8a5858f..45fdba91f 100644
 +        n_dense_layers=text.first_k_dense_replace,
 +        dim=dim,
 +        n_heads=text.num_attention_heads,
-+        q_lora_rank=getattr(text, "q_lora_rank", None),
++        q_lora_rank=getattr(text, "q_lora_rank", None) or 0,
 +        kv_lora_rank=text.kv_lora_rank,
 +        qk_nope_head_dim=text.qk_nope_head_dim,
 +        qk_rope_head_dim=rope_dim,
@@ -246,6 +247,7 @@ index 4f8a5858f..45fdba91f 100644
 +            theta=float(rope_theta),
 +            **rope_kwargs,
 +        ),
++        norm_eps=norm_eps,
 +        enable_sp=enable_sp,
 +        enable_ep=parallelism.expert_parallel_degree > 1,
 +    )
@@ -261,7 +263,7 @@ index 4f8a5858f..45fdba91f 100644
 +        ),
 +        norm=RMSNorm.Config(
 +            normalized_shape=dim,
-+            eps=float(getattr(text, "rms_norm_eps", 1e-6)),
++            eps=norm_eps,
 +            param_init=_NORM_INIT,
 +            sharding_config=pre_lm_head_norm_sharding_config(enable_sp=enable_sp),
 +        ),
@@ -285,7 +287,7 @@ index 4f8a5858f..45fdba91f 100644
  def build_model_config(
      flavor: str,
      *,
-@@ -828,20 +967,30 @@ def build_model_config(
+@@ -828,20 +969,30 @@ def build_model_config(
      attn_backend: str = "varlen",
      converters: list[ModelConfigConverter.Config] | None = None,
      num_mtp_layers: int = 0,

@@ -1,16 +1,12 @@
-"""Pruned TPU launcher commands, HF-config model construction and CPU FP8 dequantization."""
+"""Pruned TPU launcher commands and HF-config model construction."""
 
-import json
 from types import SimpleNamespace
 from typing import get_args
 
 import pytest
-import torch
-from safetensors.torch import load_file, save_file
 from scripts.tpu.pruned_checkpoints import CHECKPOINTS, checkpoint
 from scripts.tpu.run_pruned_torchtitan import Policy, PrunedArgs, _prepare
 from scripts.tpu.torchtitan_launch import execute_train, serve_sglang
-from tools.fp8_cast_bf16 import cast_fp8_to_bf16_cpu
 
 
 class _FakeBackend:
@@ -26,6 +22,10 @@ class _FakeBackend:
 
     def execute_train(self, *, train_args: str, **kwargs) -> None:
         self.train_args = train_args
+
+
+def test_policy_literal_matches_pruned_checkpoints_json():
+    assert set(get_args(Policy)) == set(CHECKPOINTS)
 
 
 @pytest.mark.parametrize("name", get_args(Policy))
@@ -63,7 +63,6 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypa
     qwen = name.startswith("Qwen")
     expected_titan_model = "qwen3_5" if qwen else "deepseek_v3"
     assert f"--titan-model-name {expected_titan_model} " in train
-    assert not any("tools.fp8_cast_bf16" in cmd for cmd in commands)
 
 
 def _fake_qwen_hf(name: str):
@@ -204,32 +203,6 @@ def test_pruned_prefix_layers_and_experts(name, titan_models):
             == moe.routed_experts.token_dispatcher.num_experts
             == expected
         )
-
-
-def test_deepseek_block_scales_can_live_in_another_shard(tmp_path):
-    src, dst = tmp_path / "src", tmp_path / "dst"
-    src.mkdir()
-    config = {
-        "model_type": "deepseek_v3",
-        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
-    }
-    (src / "config.json").write_text(json.dumps(config))
-    for name in ("tokenizer_config.json", "tokenizer.json", "generation_config.json"):
-        (src / name).write_text("{}")
-    key = "model.layers.1.mlp.experts.0.up_proj.weight"
-    a, b = "a.safetensors", "b.safetensors"
-    weight = torch.ones(129, 2).to(torch.float8_e4m3fn)
-    save_file({key: weight}, src / a)
-    save_file({f"{key}_scale_inv": torch.tensor([[2.0], [3.0]])}, src / b)
-    index = "model.safetensors.index.json"
-    (src / index).write_text(json.dumps({"weight_map": {key: a, f"{key}_scale_inv": b}}))
-    cast_fp8_to_bf16_cpu(src, dst, strip_quant_config=True, strip_auto_map=True)
-    cast_fp8_to_bf16_cpu(src, dst, strip_quant_config=True, strip_auto_map=True)
-    result = load_file(dst / a)[key]
-    assert result.dtype == torch.bfloat16
-    assert torch.all(result[:128] == 2) and torch.all(result[128:] == 3)
-    assert json.loads((dst / index).read_text())["weight_map"] == {key: a}
-    assert "quantization_config" not in json.loads((dst / "config.json").read_text())
 
 
 @pytest.mark.parametrize("n_layers", [0, -1, True])

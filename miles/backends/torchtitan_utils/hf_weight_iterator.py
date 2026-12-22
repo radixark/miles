@@ -354,7 +354,7 @@ def _group_local_expert_units(
         match = _LOCAL_EXPERT_UNIT.match(unit[0][0]) if len(unit) == 1 else None
         key = (match.group(1), "gate_up" if match.group(2) != "down_proj" else "down") if match else None
         unit_bytes = sum(t.nbytes for _, t in unit)
-        if key is None or key != pending_key or pending_bytes + unit_bytes > max_bytes:
+        if key is None or key != pending_key or pending_bytes + unit_bytes >= max_bytes:
             if pending:
                 yield pending
                 pending, pending_key, pending_bytes = [], None, 0

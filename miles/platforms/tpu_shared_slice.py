@@ -151,4 +151,4 @@ def pack(tensors: list[torch.Tensor]) -> torch.Tensor:
             pieces.append(words.new_zeros(pad_words))
     # one concatenation: writing each tensor into a slice of a preallocated buffer rewrites the whole buffer per
     # tensor on TPU; skipping zero-length pads halves torch.cat arity for aligned weights
-    return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+    return pieces[0] if len(pieces) == 1 and pieces[0].storage_offset() == 0 else torch.cat(pieces)
