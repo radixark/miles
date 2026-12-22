@@ -73,6 +73,8 @@ async def test_create_reads_session_server_instance_id_from_args(monkeypatch, cr
         session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345", instance_id="server-instance-123")],
         use_sampling_support_replay=expected_payload.get("top_p", 1.0) < 1.0 or expected_payload.get("top_k", -1) > 0,
         use_session_server=False,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         rollout_temperature=expected_payload.get("temperature", 1.0),
         rollout_top_p=expected_payload.get("top_p", 1.0),
         rollout_top_k=expected_payload.get("top_k", -1),
@@ -97,6 +99,8 @@ async def test_create_without_instance_id_on_args(monkeypatch):
         session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345")],
         use_sampling_support_replay=False,
         use_session_server=False,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         rollout_temperature=1.0,
     )
     tracer = await OpenAIEndpointTracer.create(args)
@@ -129,6 +133,8 @@ async def test_create_distributes_sessions_across_port_range(monkeypatch):
         session_server_instances=[SessionServerInstance(addr=f"127.0.0.1:{port}") for port in ports],
         use_sampling_support_replay=False,
         use_session_server=False,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         rollout_temperature=1.0,
     )
 
@@ -175,6 +181,8 @@ class TestOpenAIEndpointTracerCreate:
             ],
             use_sampling_support_replay=False,
             use_session_server=False,
+            session_server_auth=False,
+            session_server_auth_token_file=None,
             rollout_temperature=1.0,
         )
         tracer = await OpenAIEndpointTracer.create(args)
@@ -216,10 +224,42 @@ class TestOpenAIEndpointTracerCreate:
                 session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345")],
                 use_sampling_support_replay=False,
                 use_session_server=False,
+                session_server_auth=False,
+                session_server_auth_token_file=None,
                 rollout_temperature=1.0,
             ),
             extra_key=extra_key,
             priority=priority,
+        )
+
+        assert bodies == [expected_body]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fit", "max_seq_len", "expected_body"),
+        [
+            (True, 4096, {"evaluation": False, "max_seq_len": 4096}),
+            (False, 4096, {"evaluation": False}),
+            (True, None, {"evaluation": False}),
+        ],
+        ids=["fitted", "flag_off", "no_limit"],
+    )
+    async def test_create_posts_the_sample_limit_only_under_session_fit_max_seq_len(
+        self, monkeypatch, fit, max_seq_len, expected_body
+    ):
+        bodies = self._capture_session_posts(monkeypatch)
+
+        await OpenAIEndpointTracer.create(
+            SimpleNamespace(
+                session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345")],
+                use_sampling_support_replay=False,
+                use_session_server="v2",
+                session_server_auth=False,
+                session_server_auth_token_file=None,
+                session_fit_max_seq_len=fit,
+                rollout_temperature=1.0,
+            ),
+            max_seq_len=max_seq_len,
         )
 
         assert bodies == [expected_body]
@@ -246,6 +286,8 @@ class TestOpenAIEndpointTracerCreate:
             ],
             use_sampling_support_replay=False,
             use_session_server=False,
+            session_server_auth=False,
+            session_server_auth_token_file=None,
             rollout_temperature=1.0,
         )
         tracer = await OpenAIEndpointTracer.create(args)
@@ -268,6 +310,8 @@ class TestOpenAIEndpointTracerCreate:
             session_server_instances=[SessionServerInstance(addr="10.0.0.1:5005")],
             use_sampling_support_replay=False,
             use_session_server=False,
+            session_server_auth=False,
+            session_server_auth_token_file=None,
             rollout_temperature=1.0,
         )
         tracer = await OpenAIEndpointTracer.create(args)
@@ -752,6 +796,8 @@ async def test_create_selects_wire_fields_by_session_server_version(monkeypatch)
         return SimpleNamespace(
             session_server_instances=[SessionServerInstance(addr="127.0.0.1:7000")],
             use_session_server=version,
+            session_server_auth=False,
+            session_server_auth_token_file=None,
             use_sampling_support_replay=top_p < 1.0 or top_k > 0,
             rollout_temperature=1.0,
             rollout_top_p=top_p,

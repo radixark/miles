@@ -17,6 +17,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc 
     LaunchPlan,
 )
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.placeholders import (
+    CELL_INDEX_PLACEHOLDER,
     LEADER_ADDRESS_PLACEHOLDER,
     POD_IP_PLACEHOLDER,
     RENDERED_CELL_INDEX,
@@ -205,6 +206,7 @@ def _launch_context(
         self_addrs=self_addrs,
         reachable_host=POD_IP_PLACEHOLDER,
         pool_addrs={pool_id: list(cells.values()) for pool_id, cells in addresses.items()},
+        cell_index_in_command=CELL_INDEX_PLACEHOLDER,
     )
 
 

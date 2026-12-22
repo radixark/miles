@@ -52,6 +52,17 @@ The trainer loads a **BF16 HF checkpoint** directly (no `torch_dist` conversion)
 
 `tools/fp8_cast_bf16.py` covers the fp8 dense format only; the cast tool that also handles the fp4 experts and the engram layout (`dsv41_cut_cast.py --src <fp8 ckpt> --dst <bf16 ckpt> --config <flattened config.json> --layers 0,...,39`) is kept with the bring-up scripts. The result is about 1.2 TB and must be present on **every training node's local NVMe** at the same path, for example `/scratch/models/DeepSeek-V4.1-bf16`. Reserve a further ~1 TB per node for the streamed optimizer state.
 
+#### Flash 1214
+
+To use [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), download its weights and tokenizer together.
+
+```bash
+python scripts/run_deepseek_v4_1.py prepare-download \
+  --model-name DeepSeek-V4.1-Flash-1214 --model-dir /scratch/models --hardware GB300 --task dapo_aime
+```
+
+Use the conversion above with the downloaded `DeepSeek-V4.1-Flash-1214` directory as the source and `DeepSeek-V4.1-Flash-1214-bf16` as the destination under the same model directory. In the [launch command](#35-launch), replace the model name with `DeepSeek-V4.1-Flash-1214` and remove the old `--hf-checkpoint` argument. An explicit path overrides the release-specific BF16 directory. If you use `prepare-spmd`, pass the same model name so the distributed checkpoint stays separate from earlier releases.
+
 ### 3.3 Prepare the data
 
 Once, on the head node:
@@ -124,9 +135,9 @@ Three flags are not optional in this configuration:
 
 | Flag | Default | Use |
 |---|---|---|
-| `--hf-checkpoint` | required | BF16 HF checkpoint; with `--load-from-hf` it is also the reference model (`--ref-load`) |
+| `--hf-checkpoint` | `<model-dir>/DeepSeek-V4.1-Flash-1214-bf16` for 1214, required otherwise | BF16 HF checkpoint. With `--load-from-hf` it is also the reference model (`--ref-load`) |
 | `--data-dir` | `/root/datasets` | HF datasets (dapo-math-17k, aime-2024, gsm8k) |
-| `--model-dir` | `/root/models` | parent of `DeepSeek-V4.1_torch_dist` when not loading from HF |
+| `--model-dir` | `/root/models` | parent of `<model-name>_torch_dist` when not loading from HF |
 | `--save-dir` | `/root/models` | training checkpoints under `{save-dir}/{run-id}/checkpoints/` (`--no-skip-saving`) |
 | `--offload-disk-dir` | unset | node-local NVMe directory for the streamed optimizer state and the trainer's weight backups |
 

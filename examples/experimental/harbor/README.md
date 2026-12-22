@@ -106,6 +106,20 @@ HARBOR_ENV_TYPE=e2b python examples/experimental/harbor/run.py \
     --num-rollout 200 --save-interval 10
 ```
 
+`--hf-checkpoint` is a Hub id or the absolute path of a local directory. Without
+`--skip-prepare`, the launcher downloads `--model-org`/`--model-name` into a
+directory that does not hold the model yet, and then converts it. An interrupted
+download resumes on the next launch.
+
+Arguments for `train.py` that the launcher has no option for go in
+`--extra-args`. They follow the launcher's own, so a flag repeated there takes
+the value given there.
+
+On a Ray cluster that is already running, launch with
+`MILES_SCRIPT_EXTERNAL_RAY=1`. The launcher then submits to that cluster and
+skips the cleanup that otherwise kills the SGLang and trainer processes an
+earlier launch left on the machine.
+
 `--save-dir` needs real headroom: a GLM-4.7-Flash torch_dist checkpoint with
 optimizer state is several hundred GB, and the end-of-run save will fill
 whatever is there.

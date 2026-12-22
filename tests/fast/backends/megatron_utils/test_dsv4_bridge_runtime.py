@@ -18,6 +18,8 @@ def _runtime_args(**overrides):
         "context_parallel_size": 1,
         "calculate_per_token_loss": False,
         "variable_seq_lengths": True,
+        "cross_entropy_loss_fusion": False,
+        "cross_entropy_fusion_impl": "native",
         "attention_softmax_in_fp32": True,
         "gradient_accumulation_fusion": True,
         "fp32_residual_connection": False,
@@ -35,12 +37,15 @@ def _runtime_args(**overrides):
         "dsa_kernel_backend": "cudnn",
         "mtp_num_layers": None,
         "mtp_detach_heads": True,
+        "mtp_use_repeated_layer": False,
         "moe_token_dispatcher_type": "alltoall",
         "decoder_first_pipeline_num_layers": 4,
         "decoder_last_pipeline_num_layers": 3,
         "pipeline_model_parallel_layout": None,
         "moe_router_bias_update_rate": None,
         "moe_aux_loss_coeff": None,
+        "moe_router_load_balancing_type": None,
+        "moe_z_loss_coeff": None,
     }
     values.update(overrides)
     return SimpleNamespace(
@@ -48,6 +53,9 @@ def _runtime_args(**overrides):
         enable_mtp_training=False,
         dsa_attention_backend=values.get("dsa_attention_backend"),
         routed_expert_qat=values.get("routed_expert_qat"),
+        no_moe_permute_fusion=values.get("no_moe_permute_fusion", False),
+        use_indexer_replay=values.get("use_indexer_replay", False),
+        use_rollout_indexer_replay=values.get("use_rollout_indexer_replay", False),
     )
 
 

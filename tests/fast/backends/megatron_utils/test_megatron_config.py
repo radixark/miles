@@ -25,7 +25,8 @@ from miles.backends.megatron_utils.megatron_config import (
     resolve_megatron_config,
 )
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
-from miles.utils.external_utils.model_args_utils import load_model_args
+from miles.utils.external_utils.model_args_utils import load_model_args, moe_permute_fusion
+from miles.utils.workers.argv_utils import parse_declared_args
 from miles.utils.workers.naming import TRAINER_ID_MAX_LENGTH
 
 
@@ -433,6 +434,16 @@ def _write_megatron_checkpoint(tmp_path) -> str:
 
 
 class TestResolveArgsCheckpointLoad:
+    def test_bridge_uses_the_selected_msc_step_as_initial_weights(self, tmp_path):
+        args = _make_checkpoint_args(
+            tmp_path, megatron_to_hf_mode="bridge", ref_load="msc://training/run", ref_ckpt_step=7
+        )
+
+        assert not resolve_args_checkpoint_load(args, role="actor")
+
+        assert (args.load, args.ckpt_step) == ("msc://training/run", 7)
+        assert args.finetune and args.no_load_optim and args.no_load_rng
+
     def test_a_fresh_bridge_run_falls_back_to_the_reference_weights(self, tmp_path):
         """--load points at a directory the first run has not written yet, which load_checkpoint asserts on."""
         args = _make_checkpoint_args(tmp_path, megatron_to_hf_mode="bridge")
@@ -601,6 +612,59 @@ class TestComputeTrainerArgs:
 
         with pytest.raises(AssertionError, match="global_batch_size"):
             _model_args(_make_args(path), model_id="a")
+
+
+_NO_PERMUTE_FLAGS = {"moe_permute_fusion": False, "no_moe_permute_fusion": False}
+
+
+class TestPerTrainerMoePermuteFusion:
+    """A policy's model args carry --moe-permute-fusion or --no-moe-permute-fusion, while the base command line
+    may carry the other one from another policy's model script; both on one trainer would keep raw Megatron on
+    the fused permute and turn Bridge off it."""
+
+    @pytest.mark.parametrize(
+        "base,override,expected",
+        [
+            ({"no_moe_permute_fusion": True}, {"moe_permute_fusion": True}, (True, False)),
+            ({"moe_permute_fusion": True}, {"no_moe_permute_fusion": True}, (False, True)),
+            ({}, {"no_moe_permute_fusion": True}, (False, True)),
+            ({"moe_permute_fusion": True}, {}, (True, False)),
+        ],
+        ids=["fusion-over-base-off", "off-over-base-fusion", "off-over-default", "base-kept"],
+    )
+    def test_a_trainer_setting_one_of_the_pair_replaces_the_base_other(self, tmp_path, base, override, expected):
+        path = _write_yaml({"trainers": [{"model_id": "a", "overrides": override}, {"model_id": "b"}]}, tmp_path)
+        args = _make_args(path, **{**_NO_PERMUTE_FLAGS, **base})
+
+        model_a = _model_args(args, model_id="a")
+
+        assert (model_a.moe_permute_fusion, model_a.no_moe_permute_fusion) == expected
+        assert (args.moe_permute_fusion, args.no_moe_permute_fusion) == (
+            base.get("moe_permute_fusion", False),
+            base.get("no_moe_permute_fusion", False),
+        )
+
+    def test_a_trainer_setting_both_is_refused_with_its_id(self, tmp_path):
+        path = _write_yaml(
+            {
+                "trainers": [
+                    {"model_id": "a", "overrides": {"moe_permute_fusion": True, "no_moe_permute_fusion": True}},
+                    {"model_id": "b"},
+                ]
+            },
+            tmp_path,
+        )
+
+        with pytest.raises(AssertionError, match="trainer 'a-actor' sets both"):
+            _model_args(_make_args(path, **_NO_PERMUTE_FLAGS), model_id="a")
+
+    @pytest.mark.parametrize("env,dest", [("0", "no_moe_permute_fusion"), ("1", "moe_permute_fusion")])
+    def test_the_flag_a_moe_model_script_passes_is_admitted_as_a_policys_override(self, monkeypatch, env, dest):
+        """Multi-policy launches parse each policy's model script into overrides (compute_model_args_overrides)."""
+        monkeypatch.setenv("MODEL_ARGS_MOE_PERMUTE_FUSION", env)
+        parsed = parse_declared_args(moe_permute_fusion(), parser=get_megatron_arg_parser())
+
+        assert _resolve_overrides(parsed, model_id="a") == {dest: True}
 
 
 class TestTrainerCheckpointDirs:

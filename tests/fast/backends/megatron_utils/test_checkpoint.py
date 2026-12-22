@@ -198,3 +198,24 @@ class TestDeepSeekCheckpointCompatibility:
                 skip_load_to_model_and_opt=False,
                 args=args,
             )
+
+
+def test_a_finished_save_fsyncs_the_files_megatron_writes_without_it(tmp_path, monkeypatch):
+    """The commit runs on another node, so only rank 0 can make its own metadata writes durable."""
+    iteration_dir = tmp_path / "iter_0000006"
+    iteration_dir.mkdir()
+    for name in ("metadata.json", ".metadata", "__0_0.distcp"):
+        (iteration_dir / name).write_text("x")
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("6")
+    synced = []
+    monkeypatch.setattr(checkpoint, "fsync_path", lambda path: synced.append(Path(path)))
+
+    checkpoint.fsync_save_metadata(str(tmp_path), 6)
+
+    assert set(synced) == {
+        iteration_dir / "metadata.json",
+        iteration_dir / ".metadata",
+        tmp_path / "latest_checkpointed_iteration.txt",
+        iteration_dir,
+        tmp_path,
+    }

@@ -1,8 +1,14 @@
+import math
 from dataclasses import dataclass, field
 
 import torch
 
-from miles.backends.fsdp_utils.arguments import FSDPArgs, build_dataclass_parser, load_args_from_parser
+from miles.backends.fsdp_utils.arguments import (
+    FSDPArgs,
+    build_dataclass_parser,
+    load_args_from_parser,
+    validate_platform_args,
+)
 from miles.backends.training_utils.loss.hub.response_layout import padded_rows_enabled, validate_response_layout_args
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK
 from miles.platforms import current_platform, tpu_shared_slice
@@ -29,6 +35,9 @@ class TorchtitanArgs(FSDPArgs):
     titan_fsdp_gather_once: bool = False
     # FSDP's gradient reduce dtype: bfloat16 halves the reduce-scatter buffers and bytes
     titan_fsdp_reduce_dtype: str = "float32"
+    # static-shape EP dispatch (AllGatherTokenDispatcher): each rank's expert buffer holds this many times its own
+    # routed rows (tokens x top-k) and drops the rows past it; unset: the worst case, every routed row, nothing dropped
+    titan_moe_capacity_factor: float | None = None
     # dynamic rowwise W8A8 FP8 GEMMs on transformer block projections ("rowwise" or "rowwise_with_gw_hp")
     titan_fp8_recipe: str | None = None
     # module FQN substrings kept in BF16 when --titan-fp8-recipe is set
@@ -75,6 +84,16 @@ def validate_torchtitan_args(args) -> None:
         raise ValueError(
             f"--titan-fsdp-reduce-dtype {args.titan_fsdp_reduce_dtype!r}: expected one of {_FSDP_REDUCE_DTYPES}"
         )
+    if args.titan_moe_capacity_factor is not None:
+        if not math.isfinite(args.titan_moe_capacity_factor) or args.titan_moe_capacity_factor <= 0:
+            raise ValueError(
+                f"--titan-moe-capacity-factor {args.titan_moe_capacity_factor}: expected a finite value > 0"
+            )
+        if args.expert_model_parallel_size == 1 or current_platform.dynamic_shapes:
+            raise ValueError(
+                "--titan-moe-capacity-factor sizes the static-shape EP dispatcher; it needs "
+                "--expert-model-parallel-size > 1 on a static-shape platform (TPU)"
+            )
     if args.titan_fp8_recipe is not None and args.titan_fp8_recipe not in TITAN_FP8_RECIPES:
         raise ValueError(f"--titan-fp8-recipe {args.titan_fp8_recipe!r}: expected one of {TITAN_FP8_RECIPES}")
     if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:
@@ -95,6 +114,8 @@ def validate_torchtitan_args(args) -> None:
         )
     if args.ref_update_interval is not None:
         raise ValueError("--ref-update-interval is not supported by the torchtitan backend")
+    if args.async_save and is_lora_enabled(args):
+        raise ValueError("torchtitan saves LoRA adapters synchronously; drop --async-save")
     if args.true_on_policy_mode:
         _validate_true_on_policy_args(args)
     if args.fp16:
@@ -192,10 +213,6 @@ def _validate_platform_args(args) -> None:
             f"--multimodal-keys: multimodal training is not supported on {platform.device_type} yet; the trainer "
             "builds the language model alone there"
         )
-    if args.log_probs_backend == "fused" and not platform.triton_kernels:
-        raise ValueError(
-            f"--log-probs-backend fused is a Triton kernel; on {platform.device_type} use --log-probs-backend torch"
-        )
     if args.tensor_model_parallel_size != 1 and not platform.tensor_parallel:
         raise NotImplementedError(
             f"--tensor-model-parallel-size {args.tensor_model_parallel_size} is not supported on "
@@ -211,14 +228,7 @@ def _validate_platform_args(args) -> None:
             f"--titan-fp8-recipe is not supported on {platform.device_type}; "
             "use the megatron backend's --fp8-recipe on CUDA or run on TPU"
         )
-    # colocate syncs through CUDA IPC, outside the transfer modes
-    modes = platform.weight_transfer_modes
-    if modes is not None and (args.colocate or args.update_weight_transfer_mode not in modes):
-        raise ValueError(
-            f"on {platform.device_type} the trainer syncs weights with --update-weight-transfer-mode "
-            f"{' or '.join(sorted(modes))} to disaggregated engines; got "
-            f"{args.update_weight_transfer_mode!r}{' with --colocate' if args.colocate else ''}"
-        )
+    validate_platform_args(args)
     if platform.dynamic_shapes:
         return
     # without dynamic shapes, every packed microbatch is padded to --seq-length, the one compiled shape
@@ -239,12 +249,17 @@ def _validate_platform_args(args) -> None:
             f"({args.seq_length} / {args.context_parallel_size} = "
             f"{args.seq_length // args.context_parallel_size}) to be a multiple of 16 for torch._scaled_mm"
         )
+    # ICI weight sync sends engine EP rank i % k the whole experts of trainer rank i, k = one replica's ranks (all of
+    # them without HSDP). torchtitan's sparse mesh (pp, dp_replicate, efsdp, ep) keeps ep innermost, so EP over the k
+    # ranks (efsdp = 1) puts EP shard i % k, whole, on rank i; a smaller EP group splits each shard over efsdp
     num_trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
-    if args.expert_model_parallel_size not in (1, num_trainer_ranks):
+    replica_ranks = num_trainer_ranks // args.dp_replicate_size
+    if args.expert_model_parallel_size not in (1, replica_ranks):
         raise ValueError(
-            f"--expert-model-parallel-size {args.expert_model_parallel_size} must be 1 or the trainer's "
-            f"{num_trainer_ranks} ranks on {platform.device_type}: ICI weight sync sends each engine EP rank the "
-            "whole experts of one trainer rank, which a smaller EP group splits further over FSDP"
+            f"--expert-model-parallel-size {args.expert_model_parallel_size} must be 1 or {replica_ranks} (the "
+            f"trainer's {num_trainer_ranks} ranks / --dp-replicate-size {args.dp_replicate_size}) on "
+            f"{platform.device_type}: ICI weight sync sends each engine EP rank the whole experts of one trainer rank, "
+            "which an EP group smaller than one replica's ranks splits further over FSDP"
         )
     if args.use_dynamic_batch_size and args.max_tokens_per_gpu > args.seq_length:
         raise ValueError(
@@ -293,6 +308,5 @@ def _validate_true_on_policy_args(args) -> None:
         raise ValueError("--true-on-policy-mode does not cover --titan-fp8-recipe")
     if args.use_routing_replay or args.use_rollout_routing_replay:
         raise ValueError(
-            "--true-on-policy-mode reruns the engine's routing for the MoE value, so routing replay would reach only "
-            "the gradient; drop the routing replay flags"
+            "--true-on-policy-mode uses the engine's routing for both MoE passes. Drop the routing replay flags"
         )

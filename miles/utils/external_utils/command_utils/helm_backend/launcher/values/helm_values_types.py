@@ -138,6 +138,8 @@ class RunValues(ValuesModel):
     inference_engines: list[PoolEntry] | None = None
     trainer_engines: list[PoolEntry] | None = None
     env: _EnvVars | None = None
+    # put ahead of the chart's own code paths on every pod's PYTHONPATH, which the chart alone sets
+    extra_python_paths: list[_AbsolutePath] | None = None
     mooncake: MooncakeSection | None = None
     colocate: PairingConfig | None = None
     auto_uninstall: AutoUninstallSection | None = None

@@ -1,22 +1,25 @@
 import atexit
+import gc
 import logging
 import os
 import shutil
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 
 import torch
 import torch.distributed as dist
-from megatron.training.async_utils import maybe_finalize_async_save
+from megatron.training.async_utils import is_empty_async_queue, maybe_finalize_async_save
 from torch_memory_saver import torch_memory_saver
 
+from miles.backends.megatron_utils.checkpoint import fsync_save_metadata
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.megatron_utils.hf_export import save_hf_model
 from miles.backends.megatron_utils.lora.bridge_adapter_slots import BridgeAdapterSlots
 from miles.backends.megatron_utils.lora.checkpoint import build_adapter_slots
 from miles.backends.megatron_utils.lora.native.checkpoint import NativeAdapterSlots
-from miles.backends.megatron_utils.lora.utils import is_lora_enabled, lora_rollout_enabled
+from miles.backends.megatron_utils.lora.utils import is_lora_enabled, is_lora_model, lora_rollout_enabled
 from miles.backends.megatron_utils.megatron_config import has_megatron_checkpoint
 from miles.backends.megatron_utils.megatron_to_hf import converter_model_name
+from miles.backends.megatron_utils.megatron_to_hf.inkling2 import inkling2_quantization_config
 from miles.backends.megatron_utils.rematerialize_utils import build_main_cast_context
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator import get_hf_weight_iterator
 from miles.backends.training_utils.data.rollout import (
@@ -32,7 +35,12 @@ from miles.backends.training_utils.loss.objective import (
     log_train_advantage_computation_event,
 )
 from miles.backends.training_utils.metrics import train_dump, train_token_reporter
-from miles.backends.training_utils.metrics.log_utils import log_cpu_memory, log_perf_data, log_rollout_data
+from miles.backends.training_utils.metrics.log_utils import (
+    log_cpu_memory,
+    log_perf_data,
+    log_rollout_data,
+    train_rollout_logprob_abs_diffs,
+)
 from miles.backends.training_utils.model_companion import (
     ModelCompanionInstallationUtils,
     ModelCompanionWeightVersionUtils,
@@ -41,6 +49,7 @@ from miles.backends.training_utils.replay.data import (
     attach_replay_data,
     register_replay_list_sequential,
     stream_blocks,
+    validate_zigzag_cp_replays,
 )
 from miles.backends.training_utils.types import TrainStepOutput
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
@@ -67,7 +76,7 @@ from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.misc import partition
 from miles.utils.object_store import StoreObjectRef, ValueSpec
 from miles.utils.reloadable_process_group import destroy_process_groups, monkey_patch_torch_dist, reload_process_groups
-from miles.utils.replay_base import all_replay_managers, routing_replay_manager
+from miles.utils.replay_base import all_replay_managers, indexer_replay_manager, routing_replay_manager
 from miles.utils.test_utils.fault_injector.actions.base import FaultHookContext, FaultHookResources
 from miles.utils.test_utils.fault_injector.controller import fault_hook_controller
 from miles.utils.test_utils.fault_injector.models import FaultHookOwner
@@ -97,7 +106,7 @@ from .model import (
     train,
 )
 from .named_weights import named_params_and_buffers
-from .optimizer_utils import reset_optimizer_state
+from .optimizer_utils import is_chunked_optimizer_state_offload_enabled, reset_optimizer_state
 from .parallel import verify_megatron_parallel_state
 from .replay_utils import assign_routed_experts_streams
 
@@ -205,6 +214,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 torch_memory_saver.memory_margin_bytes = x
             if args.offload_train_target == "disk":
                 _setup_disk_offload_reclaim(os.environ.get("TMS_DISK_BACKUP_DIR"))
+            elif args.offload_train_retain_host_backup:
+                torch_memory_saver.retain_cpu_backup = True
 
         if self.args.debug_rollout_only:
             return 0
@@ -237,6 +248,8 @@ class MegatronTrainRayActor(TrainRayActor):
         self._post_init_random_state = RandomState.capture()
 
         parallel_state = get_parallel_state()
+        if indexer_replay_manager.enabled and args.use_rollout_indexer_replay:
+            validate_zigzag_cp_replays(indexer_replay_manager)
         if parallel_state.cp.size > 1:
             from miles_plugins.models.hf_attention import detect_and_setup_hybrid_cp
 
@@ -249,6 +262,10 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self._asleep = False
         self._grad_buffer_paused = False
+        # where the pending async save writes; None: the save root
+        self._async_save_root: str | None = None
+        # (save root, rollout id) of the save whose Megatron metadata rank 0 has not fsynced yet
+        self._unsynced_save: tuple[str, int] | None = None
 
         if role == "critic":
             with ckpt_load_config.apply(args.backend):
@@ -258,6 +275,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     resume_from_ckpt=ckpt_load_config.resume_from_ckpt,
                     adapter_no_load_optim=ckpt_load_config.adapter_no_load_optim,
                 )
+            self._maybe_freeze_init_objects()
             if self.args.offload_train:
                 self.sleep()
             return load_output.start_rollout_id
@@ -303,12 +321,19 @@ class MegatronTrainRayActor(TrainRayActor):
 
             self.rollout_data_postprocess = load_function(x)
 
+        self._maybe_freeze_init_objects()
+
         if self.args.offload_train:
             self.sleep()
 
         self.prof.on_init_end()
 
         return load_output.start_rollout_id
+
+    def _maybe_freeze_init_objects(self) -> None:
+        if self.args.train_gc_freeze:
+            gc.collect()
+            gc.freeze()
 
     def _init_training_state(self) -> None:
         args = self.args
@@ -323,6 +348,9 @@ class MegatronTrainRayActor(TrainRayActor):
         quantization_config = getattr(
             self.hf_config, "quantization_config", None
         )  # config-access-exempt: model-family schemas differ in optional quantization_config metadata
+        if "inkling2" in model_name.lower():
+            # The engine serves the experts in the checkpoint's precision (hf_quant_config.json).
+            quantization_config = inkling2_quantization_config(args.hf_checkpoint)
         self.weight_updater = None
         self.snapshot_publisher = None
 
@@ -503,11 +531,41 @@ class MegatronTrainRayActor(TrainRayActor):
             if self.args.update_weights_interval == 1:
                 self.weights_backuper.backup("rollout_actor")
 
-    def _finalize_pending_async_save(self) -> None:
+    def finalize_save(self, wait: bool = False) -> bool:
+        if not self.args.backend.async_save:
+            return True
+        with self._awake_for_collectives():
+            self._finalize_pending_async_save(blocking=wait)
+            return is_empty_async_queue()
+
+    @contextmanager
+    def _awake_for_collectives(self):
+        # asleep, the process groups are destroyed and the allocator would hand out offloaded blocks
+        if not self._asleep:
+            yield
+            return
+        reload_process_groups()
+        try:
+            with torch_memory_saver.disable():
+                yield
+        finally:
+            destroy_process_groups()
+
+    def _finalize_pending_async_save(self, blocking: bool = True) -> None:
         if not self.args.backend.async_save:
             return
 
-        maybe_finalize_async_save(blocking=True)
+        # finalize reads args.save (progress log, --save-retain-interval)
+        with _megatron_saving_into(self.args.backend, self._async_save_root or self.args.backend.save):
+            maybe_finalize_async_save(blocking=blocking)
+        if is_empty_async_queue():
+            self._fsync_finished_save()
+
+    def _fsync_finished_save(self) -> None:
+        # a save reports finished only once durable; another node's commit cannot fsync this node's writes
+        if self._unsynced_save is not None and dist.get_rank() == 0:
+            fsync_save_metadata(*self._unsynced_save)
+        self._unsynced_save = None
 
     @with_logs
     @timer
@@ -518,6 +576,8 @@ class MegatronTrainRayActor(TrainRayActor):
             return
 
         self._clear_quantized_weight_workspaces()
+        if is_chunked_optimizer_state_offload_enabled(self.args) and self.optimizer is not None:
+            self.optimizer.synchronize_optimizer_state_for_checkpoint()
         clear_memory(clear_host_memory=True)
         print_memory("before offload model")
         should_log_cpu_memory = is_first_replica_megatron_main_rank() and self._last_rollout_id is not None
@@ -586,6 +646,8 @@ class MegatronTrainRayActor(TrainRayActor):
         return (
             self.args.colocate
             and is_lora_enabled(self.args)
+            # without --offload-train the trainer runs without the memory saver, so there is no backup
+            and self.args.offload_train
             and self.args.offload_train_target == "cpu"
             and not self._switches_models
         )
@@ -802,6 +864,10 @@ class MegatronTrainRayActor(TrainRayActor):
                     blocks=stream_blocks(m.replays),
                 )
 
+        # Rows the schedule left out of training are scored after the trained ones (--score-untrained-samples).
+        num_score_only_microbatches = rollout_data.get("num_score_only_microbatches", 0)
+        scored_microbatches = num_microbatches + ([num_score_only_microbatches] if num_score_only_microbatches else [])
+
         with inverse_timer("train_wait"), timer("train"):
             if self.args.compute_advantages_and_returns:
                 if "ref" in self.weights_backuper.backup_tags:
@@ -810,7 +876,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     rollout_data.update(
                         self._compute_log_prob(
                             data_iterator,
-                            num_microbatches,
+                            scored_microbatches,
                             rollout_id=rollout_id,
                             store_prefix="ref_",
                         )
@@ -822,7 +888,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     rollout_data.update(
                         self._compute_log_prob(
                             data_iterator,
-                            num_microbatches,
+                            scored_microbatches,
                             rollout_id=rollout_id,
                             store_prefix="teacher_",
                         )
@@ -840,7 +906,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     rollout_data.update(
                         self._compute_log_prob(
                             data_iterator,
-                            num_microbatches,
+                            scored_microbatches,
                             rollout_id=rollout_id,
                             store_prefix="",
                         )
@@ -848,6 +914,9 @@ class MegatronTrainRayActor(TrainRayActor):
                     for m in all_replay_managers:
                         if self._use_rollout_replay(m):
                             m.clear_all_forward()
+                    # rollout log-probs are optional (a custom generate may return none)
+                    if self.args.score_untrained_samples and "rollout_log_probs" in rollout_data:
+                        rollout_data["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diffs(rollout_data)
 
                 if self.args.use_critic:
                     if external_data is not None and get_parallel_state().is_pp_last_stage:
@@ -949,22 +1018,28 @@ class MegatronTrainRayActor(TrainRayActor):
         )
 
     @timer
-    def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
+    def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
         self._heartbeat.bump()
         if self.args.debug_rollout_only:
             return
 
         self._finalize_pending_async_save()
 
-        save(
-            self.args,
-            rollout_id,
-            self.model,
-            self.optimizer,
-            self.opt_param_scheduler,
-            adapter_slots=self.adapter_slots,
-            schedule_first_rollout=self._schedule_first_rollout,
-        )
+        save_root = self._async_save_root = self._save_root(save_subdir)
+        with _megatron_saving_into(self.args.backend, save_root):
+            save(
+                self.args,
+                rollout_id,
+                self.model,
+                self.optimizer,
+                self.opt_param_scheduler,
+                adapter_slots=self.adapter_slots,
+                schedule_first_rollout=self._schedule_first_rollout,
+            )
+        if not is_lora_model(self.model):
+            self._unsynced_save = (save_root, rollout_id)
+        if not self.args.backend.async_save:
+            self._fsync_finished_save()
 
         if self.args.save_hf is not None and self.role == "actor":
             assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
@@ -976,17 +1051,16 @@ class MegatronTrainRayActor(TrainRayActor):
                 adapter_slots=self.adapter_slots,
             )
 
-        if force_sync:
+        # Megatron's async-save finalize is collective, so every rank must call it before rank 0 runs the hook.
+        if force_sync or self.args.custom_megatron_post_save_hook_path is not None:
             self._finalize_pending_async_save()
 
         if (x := self.args.custom_megatron_post_save_hook_path) is not None and dist.get_rank() == 0:
-            self._finalize_pending_async_save()
-
             from megatron.training.checkpointing import get_checkpoint_name
 
             from miles.utils.function_registry import load_function
 
-            checkpoint_dir = get_checkpoint_name(self.args.backend.save, rollout_id, return_base_dir=True)
+            checkpoint_dir = get_checkpoint_name(save_root, rollout_id, return_base_dir=True)
             hf_checkpoint_dir = (
                 self.args.save_hf.format(rollout_id=rollout_id)
                 if self.args.save_hf is not None and self.role == "actor"
@@ -1049,7 +1123,11 @@ class MegatronTrainRayActor(TrainRayActor):
     @with_logs
     @timer
     def update_weights(
-        self, info: UpdatableEngines, debug_weight_update_id: str, rollout_id: int | None
+        self,
+        info: UpdatableEngines,
+        debug_weight_update_id: str,
+        rollout_id: int | None,
+        export_dir: str | None = None,
     ) -> WeightUpdateOutput:
         self._heartbeat.bump()
         if self.args.debug_train_only or self.args.debug_rollout_only:
@@ -1057,10 +1135,10 @@ class MegatronTrainRayActor(TrainRayActor):
 
         assert self.weight_updater is not None, "weight update requires a weight updater"
         with self.weight_updater.receiver_pool(info.receiver_pool):
-            return self._update_receiver_weights(info, debug_weight_update_id, rollout_id)
+            return self._update_receiver_weights(info, debug_weight_update_id, rollout_id, export_dir)
 
     def _update_receiver_weights(
-        self, info: UpdatableEngines, debug_weight_update_id: str, rollout_id: int | None
+        self, info: UpdatableEngines, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None
     ) -> WeightUpdateOutput:
         rollout_engines = info.rollout_engines
 
@@ -1095,7 +1173,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
                 )
             ):
-                self.weight_updater.update_weights(weight_version=weight_version)
+                self.weight_updater.update_weights(weight_version=weight_version, export_dir=export_dir)
             print_memory("after update_weights")
 
             cell_updaters = self.weight_updater.protocol.cell_updaters_of_cell_id
@@ -1184,3 +1262,17 @@ def _materialize_critic_values(
     values: list[list[float] | torch.Tensor], device: torch.device | int
 ) -> list[torch.Tensor]:
     return [torch.as_tensor(value, dtype=torch.float32, device=device).clone() for value in values]
+
+
+@contextmanager
+def _megatron_saving_into(backend_args, save_root: str):
+    """Megatron reads its save directory from its global args, which are ``backend_args``; point them at
+    ``save_root`` for one save, or for the finalize step of an async save into it."""
+    previous_save = backend_args.save
+    with backend_args.mutable():
+        backend_args.save = save_root
+    try:
+        yield
+    finally:
+        with backend_args.mutable():
+            backend_args.save = previous_save

@@ -41,8 +41,9 @@ engine-metric scraper, and forwards what every process of the run reports
 to it. Everything is appended under `{dump-details}/dashboard/` (append-only
 JSONL). Overhead on the training path is a few milliseconds per step; all
 pushes are fire-and-forget and a dead collector never affects training.
-The dashboard cannot serve a run without `--dump-details` or on
-`--cluster-backend kubernetes`, so such a run stops at startup.
+The dashboard cannot serve a run without `--dump-details` or on a cluster
+backend without a Ray cluster, such as `--cluster-backend kubernetes`, so such
+a run stops at startup.
 
 `--dump-details` alone (without `MILES_DASHBOARD`) still writes the rollout
 `.pt` and — for session / multi-turn runs — a raw-conversation sidecar

@@ -65,7 +65,9 @@ if [[ "${CI_SKIP_DEPENDENCY_INSTALL:-true}" != "true" ]]; then
       fi
     )
   fi
-  pip install -e python --no-deps --break-system-packages
+  # Keep the image's compiled rust extensions, as docker/Dockerfile.rocm does:
+  # rebuilding them fails in turbojpeg-sys (the image's cmake shim has no cmake module).
+  SGLANG_BUILD_RUST_EXTS=none pip install -e python --no-deps --break-system-packages
   pip install -e radix_transfer_plugins --no-deps --break-system-packages
 
   cd /root/Megatron-LM
@@ -76,7 +78,7 @@ if [[ "${CI_SKIP_DEPENDENCY_INSTALL:-true}" != "true" ]]; then
   git log --oneline -1
   pip install -e . --no-deps --break-system-packages
 fi
-cd "$GITHUB_WORKSPACE" && pip install -e . -e packages/miles-dashboard --no-deps --break-system-packages
+cd "$GITHUB_WORKSPACE" && pip install -e . -e packages/miles-dashboard -e packages/miles-gpu-delta --no-deps --break-system-packages
 pip install polars zstandard xxhash blake3 "numba==0.65.1" --break-system-packages
 echo "Install dependencies elapsed=$((SECONDS - dependency_install_started))s"
 echo "::endgroup::"

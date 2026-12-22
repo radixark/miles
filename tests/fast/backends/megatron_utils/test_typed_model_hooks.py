@@ -103,6 +103,7 @@ class TestTypedModelHooks:
         args = make_trainer_config(
             custom_megatron_init_path=hook,
             enable_experimental=False,
+            enable_msc=False,
             rank=0,
             rampup_batch_size=None,
             global_batch_size=1,
@@ -168,6 +169,7 @@ class TestTypedModelHooks:
         saved = []
         monkeypatch.setattr(model_module, "save_checkpoint", lambda *args, **kwargs: saved.append(args[0]))
         monkeypatch.setattr(actor_module.dist, "get_rank", lambda: rank)
+        monkeypatch.setattr(actor_module, "fsync_save_metadata", lambda root, rollout_id: None)
         seen = []
 
         def callback(
@@ -214,8 +216,6 @@ class TestTypedModelHooks:
         from miles.utils.timer import Timer
 
         clock = Timer()
-        monkeypatch.setattr(clock, "start_time", {})
-        monkeypatch.setattr(clock, "timers", {})
         clock.start("train_wait")
         with pytest.raises(_HookReached):
             worker._train_actor(7, rollout_data, witness_info=None, attempt=0)

@@ -3,11 +3,17 @@ import os
 from pathlib import Path
 
 from tests.ci.ci_register import register_cuda_ci
+from tests.utils.gpu_delta import check_gpu_delta_performance
 
 from miles.utils.external_utils import command_utils
 
 register_cuda_ci(
-    est_time=1000, suite="stage-c-8-gpu-b200", labels=["megatron", "model-scripts"], hardware=["blackwell"], num_gpus=8
+    # Conservative TP2/DCP2 bound; registered-runner timing is pending.
+    est_time=2400,
+    suite="stage-c-8-gpu-b200",
+    labels=["megatron", "model-scripts"],
+    hardware=["blackwell"],
+    num_gpus=8,
 )
 
 MODEL_ORG = "Pinaster"
@@ -57,6 +63,8 @@ GLM5_ENV = {
     "SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK": "large",
     "INDEXER_ROPE_NEOX_STYLE": "0",
     "NVSHMEM_DISABLE_NCCL": "1",
+    # Copy rank-local MoE slices into contiguous CPU buffers before H2D during weight loading.
+    "SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D": "1",
 }
 
 # Fake QDQ supplies NVFP4 expert weights; TE runs BF16 forward and backward GEMMs.
@@ -106,7 +114,6 @@ def _validate_glm_checkpoint():
 
 def prepare():
     U = command_utils.default_config().create_backend()
-    os.environ.update(NVFP4_ENV)
     U.exec_command_cpu(f"mkdir -p {MODEL_DIR} {DATA_DIR}")
     U.exec_command_cpu(f"hf download {MODEL_ORG}/{MODEL_NAME} --local-dir {MODEL_DIR}/{MODEL_NAME}")
     U.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=DATA_DIR)
@@ -118,6 +125,8 @@ def prepare():
         f"--save-dir {MODEL_DIR}/{NVFP4_MODEL_NAME} "
         f"{_extra_high_precision_layers_hf_args()}",
         f"{MODEL_DIR}/{NVFP4_MODEL_NAME}",
+        # the quantizer reads the NVFP4 recipe from its env
+        command_env_vars=NVFP4_ENV,
     )
 
     U.convert_checkpoint(
@@ -134,29 +143,33 @@ def prepare():
         dir_dst=MODEL_DIR,
         hf_checkpoint=f"{MODEL_DIR}/{MODEL_NAME}",
         megatron_path=MEGATRON_PATH,
+        command_env_vars=NVFP4_ENV,
     )
 
 
 def execute():
     U = command_utils.default_config().create_backend()
-    os.environ.update(NVFP4_ENV)
-    os.environ.update(BF16_SR_ENV)
-    os.environ.update(GLM5_ENV)
-    os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")
+    os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")  # backend-parity-exempt: ray start reads it
     te_precision_config_path = command_utils.encode_pseudo_file(TE_PRECISION_CONFIG)
 
     ckpt_args = (
-        f"--hf-checkpoint {MODEL_DIR}/{NVFP4_MODEL_NAME}/ " f"--ref-load {MODEL_DIR}/{MEGATRON_MODEL_NAME}_torch_dist "
+        f"--hf-checkpoint {MODEL_DIR}/{NVFP4_MODEL_NAME}/ "
+        f"--ref-load {MODEL_DIR}/{MEGATRON_MODEL_NAME}_torch_dist "
+        f"--save /root/shared_data/{RUN_ID}/checkpoints --save-interval 2 "
+        "--save-engine-weights-interval 2 "
+        "--save-engine-weights-format gpu-delta "
     )
 
+    # Exercise learned deltas despite this pruned model's zero math score.
     rollout_args = (
         f"--prompt-data {DATA_DIR}/dapo-math-17k/dapo-math-17k.jsonl "
         "--input-key prompt "
         "--label-key label "
         "--apply-chat-template "
         "--rollout-shuffle "
-        "--rm-type deepscaler "
-        "--num-rollout 2 "
+        "--rm-type deterministic_random "
+        # Three rollouts: v1 initial sync (no-op), v2 cold delta, v3 warm delta for the perf gate.
+        "--num-rollout 3 "
         "--rollout-batch-size 4 "
         "--n-samples-per-prompt 4 "
         "--rollout-max-response-len 100 "
@@ -165,9 +178,11 @@ def execute():
     )
 
     perf_args = (
-        "--tensor-model-parallel-size 1 "
+        "--tensor-model-parallel-size 2 "
+        # Native AbsorbedMLA requires sequence parallelism with tensor parallelism.
+        "--sequence-parallel "
         "--pipeline-model-parallel-size 1 "
-        f"--context-parallel-size {ACTOR_NUM_GPUS} "
+        "--context-parallel-size 2 "
         f"--expert-model-parallel-size {ACTOR_NUM_GPUS} "
         "--expert-tensor-parallel-size 1 "
         "--recompute-granularity full "
@@ -197,33 +212,40 @@ def execute():
         "--optimizer adam "
         "--lr 1e-6 "
         "--lr-decay-style constant "
-        "--weight-decay 0.1 "
+        "--weight-decay 0.0 "
         "--adam-beta1 0.9 "
         "--adam-beta2 0.98 "
-        "--optimizer-cpu-offload "
-        "--overlap-cpu-optimizer-d2h-h2d "
-        "--use-precision-aware-optimizer "
+        "--chunked-optimizer-state-offload "
+        "--optimizer-state-offload-chunk-size-mb 256 "
+        "--optimizer-state-offload-fraction 1.0 "
     )
 
     sglang_args = (
         "--sglang-mem-fraction-static 0.7 "
         "--sglang-attention-backend dsa "
-        "--sglang-dsa-decode-backend flashmla_kv "
-        "--sglang-dsa-prefill-backend flashmla_sparse "
+        "--sglang-dsa-decode-backend trtllm "
+        "--sglang-dsa-prefill-backend trtllm "
         "--sglang-dsa-topk-backend flashinfer "
         "--sglang-kv-cache-dtype fp8_e4m3 "
         "--sglang-page-size 64 "
         f"--rollout-num-gpus-per-engine {ROLLOUT_GPUS_PER_ENGINE} "
         "--sglang-moe-runner-backend flashinfer_cutedsl "
         "--sglang-moe-a2a-backend none "
-        f"--sglang-ep-size {ROLLOUT_GPUS_PER_ENGINE} "
-        f"--sglang-attn-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
-        "--sglang-moe-dense-tp-size 1 "
-        "--sglang-enable-dp-lm-head "
+        # Each engine shards attention, routed experts, and BF16 shared experts across TP2.
+        "--sglang-ep-size 1 "
+        "--sglang-attn-dp-size 1 "
+        f"--sglang-moe-dense-tp-size {ROLLOUT_GPUS_PER_ENGINE} "
+        f"--sglang-dcp-size {ROLLOUT_GPUS_PER_ENGINE} "
+        # Pin the default DCP Q replica so updates also cover its derived weights.
+        "--sglang-dcp-replicate-q-proj "
         "--sglang-enable-fp32-lm-head "
-        "--sglang-cuda-graph-max-bs-decode 256 "
-        "--sglang-max-running-requests 512 "
+        "--sglang-bf16-gemm-backend cutedsl "
+        "--sglang-disable-flashinfer-autotune "
+        "--sglang-max-running-requests 16 "
         f"--sglang-chunked-prefill-size {2048 * ROLLOUT_GPUS_PER_ENGINE} "
+        # Prefetch checkpoint shards once into shared OS page cache across ranks.
+        "--sglang-weight-loader-prefetch-checkpoints "
+        "--sglang-weight-loader-prefetch-num-threads 4 "
         "--sglang-watchdog-timeout 3600 "
     )
 
@@ -251,7 +273,10 @@ def execute():
         "--attention-backend flash "
         "--cp-comm-type allgather "
         "--miles-dsa-topk-backend flashinfer "
-        "--update-weight-transfer-mode broadcast_packed "
+        "--update-weight-transfer-mode custom "
+        "--custom-weight-transfer-protocol-path miles_gpu_delta.trainer.protocol.UpdateWeightFromGpuDelta "
+        f"--update-weight-disk-dir /root/delta-updates/{RUN_ID}/gpu_delta "
+        "--custom-update-weight-post-write-path tests.utils.gpu_delta.assert_gpu_delta_weights_changed "
         f"--update-weight-buffer-size {2 * 1024 ** 3} "
         "--actor-num-nodes 1 "
         f"--actor-num-gpus-per-node {ACTOR_NUM_GPUS} "
@@ -283,7 +308,23 @@ def execute():
         num_gpus_per_node=NUM_GPUS,
         megatron_model_type=MODEL_TYPE,
         megatron_path=MEGATRON_PATH,
-        extra_env_vars={**NVFP4_ENV, **BF16_SR_ENV, **GLM5_ENV},
+        extra_env_vars={
+            **NVFP4_ENV,
+            **BF16_SR_ENV,
+            **GLM5_ENV,
+            "SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN": "0",
+            # DCP2 doubles this to 1.5 GiB; FlashInfer autotune needs more than 1 GiB.
+            "SGLANG_FLASHINFER_WORKSPACE_SIZE": "805306368",
+        },
+    )
+    check_gpu_delta_performance(
+        U,
+        f"/root/delta-updates/{RUN_ID}/gpu_delta",
+        max_prepare_s=1.0,
+        max_pause_s=0.1,
+        max_apply_and_resume_s=0.15,
+        max_encoding_stage_wall_s=1.0,
+        checkpoint_dir=f"/root/shared_data/{RUN_ID}/checkpoints",
     )
 
 

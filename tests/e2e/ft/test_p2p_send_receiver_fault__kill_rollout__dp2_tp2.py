@@ -11,6 +11,9 @@ register_cuda_ci(
     suite="stage-c-8-gpu-h200",
     labels=["ft-short"],
     hardware=["hopper", "blackwell"],
+    # Ray only: the fault reaches a fault-hook API server that only the Ray backend serves on the trainer's
+    # host (conftest_ft/scenario_p2p_send_receiver_fault.py asserts it).
+    cluster_backends=["ray"],
 )
 
 _MODE: str = "kill_rollout__dp2_tp2"

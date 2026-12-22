@@ -117,6 +117,7 @@ convention:
 | `--num-gpus-per-node` | 8 | GPUs used on each node |
 | `--extra-args` | empty | Extra flags appended to the `train.py` command line |
 | `--extra-env-vars` | empty | Extra env vars added to the Ray runtime env |
+| `--extra-python-paths` | empty | Absolute source trees, `:`-separated, put ahead of the launcher's own, the repo and Megatron-LM on the job's `PYTHONPATH`; one missing where the job runs is skipped |
 
 ### execute() — assembling the train.py flags from grouped blocks
 
@@ -195,10 +196,10 @@ commands you see in the log, in order:
 3. Runs the launcher's `before_ray_job_submit` hook, if it has one (used for the ssh
    fan-out below).
 4. Builds the Ray runtime env for the job: `PYTHONUNBUFFERED`,
-   `CUDA_DEVICE_MAX_CONNECTIONS=1`, `NCCL_NVLS_ENABLE` (your exported value if set,
-   otherwise probed with `nvidia-smi`), `MASTER_ADDR`, `no_proxy`, and a `PYTHONPATH`
-   containing the repo root and `--megatron-path`, plus anything from
-   `--extra-env-vars`.
+   `CUDA_DEVICE_MAX_CONNECTIONS=1`, `NCCL_NVLS_ENABLE` (taken from `extra_env_vars` /
+   `--extra-env-vars` or your exported value if set, otherwise probed with `nvidia-smi`),
+   `MASTER_ADDR`, `no_proxy`, and a `PYTHONPATH` containing `--extra-python-paths`, the
+   repo root and `--megatron-path`, plus anything from `--extra-env-vars`.
 5. Submits the job: `ray job submit -- python3 train.py <architecture flags>
    <recipe flags>`.
 
@@ -211,6 +212,31 @@ Two environment variables skip parts of this sequence:
 
 The head-node address defaults to `127.0.0.1` and is taken from `MASTER_ADDR`; export
 it on multi-node runs so Ray and torch distributed bind to the right interface.
+
+### Ray token authentication
+
+By default Ray does not authenticate the clients that connect to its ports. On machines
+that share a network with other users, turn on Ray's token authentication. Ray reads the
+setting from the environment, and the launcher runs every `ray` command in its own
+environment, so a launch needs no flag for it:
+
+```bash
+ray get-auth-token --generate      # once: writes the token to ~/.ray/auth_token
+export RAY_AUTH_MODE=token
+python scripts/run_qwen3_dense.py --model-name Qwen3-4B
+```
+
+With `RAY_AUTH_MODE=token`, `ray start` does not start without a token, and a `ray`
+command in another shell reaches the cluster only with the same variable and the same
+token.
+
+On a multi-node run every node needs the same token. Write it to a file that every node
+can read and other users cannot, and set `RAY_AUTH_TOKEN_PATH` to that file wherever you
+set `RAY_AUTH_MODE`:
+in the shell of each `ray start`, and in the shell that runs the launcher. A launcher
+that starts the workers over ssh (`--join-ray-workers`, below) hands both variables to
+them. It stops with an error when `RAY_AUTH_TOKEN` is set, because that variable holds
+the token itself and would end up on the ssh command line.
 
 ### Ports on each node
 
@@ -274,6 +300,9 @@ Launchers express this in one of two ways:
   `scripts/run_qwen3_sft.py` sshes every host of an MPI-style hostfile into the
   cluster (`U.ssh_start_ray_workers` as the `before_ray_job_submit` hook), so the whole
   cluster comes up from a single command on the head node.
+
+On a network shared with other users, give the cluster a token before any node starts
+Ray: see [Ray token authentication](#ray-token-authentication).
 
 ## Model architecture definitions in scripts/models/
 

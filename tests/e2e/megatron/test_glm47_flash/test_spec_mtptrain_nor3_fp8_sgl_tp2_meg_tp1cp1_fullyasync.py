@@ -13,7 +13,7 @@ from tests.e2e.megatron.test_glm47_flash._common import CaseConfig, execute, pre
 
 register_cuda_ci(
     est_time=1000,
-    suite="stage-c-8-gpu-h200-k8s",
+    suite="stage-c-8-gpu-h200",
     labels=["megatron", "weight-update", "fully-async"],
     hardware=["hopper"],
     num_gpus=8,
@@ -24,6 +24,10 @@ register_ci_gate(metric_key="train/grad_norm")
 register_ci_gate(metric_key="train/ppo_kl")
 register_ci_gate(metric_key="train/train_rollout_logprob_abs_diff")
 register_ci_gate(metric_key="train/train_rollout_kl")
+register_ci_gate(metric_key="train/mtp_loss")
+register_ci_gate(metric_key="train/mtp_loss_depth_1")
+register_ci_gate(metric_key="train/mtp_loss_depth_2")
+register_ci_gate(metric_key="train/mtp_loss_depth_3")
 # Temporarily tolerate larger reward drops in this FP8 fully-async case to reduce flakiness.
 register_ci_gate(metric_key="rollout/raw_reward", constraint={"rel_down": 0.3, "abs_floor_down": 0.05})
 register_ci_gate(metric_key="perf/actor_train_mfu")

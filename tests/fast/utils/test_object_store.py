@@ -1,3 +1,4 @@
+import itertools
 import json
 import pickle
 import shutil
@@ -5,8 +6,10 @@ import socket
 import subprocess
 import time
 from argparse import Namespace
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -288,6 +291,84 @@ class TestMooncakeObjectStore:
             object_store.init_instance(args)
 
 
+class TestMooncakeSetupRetry:
+    def _make_store(self) -> object_store.MooncakeObjectStore:
+        return object_store.MooncakeObjectStore(
+            Namespace(mooncake_store_init_kwargs={"local_hostname": "127.0.0.1"}, mooncake_replica_num=1),
+            contribute_segment=False,
+        )
+
+    def _stores_whose_setup_returns(
+        self, monkeypatch: pytest.MonkeyPatch, setup_results: Iterable[int]
+    ) -> tuple[list[Mock], list[float]]:
+        """Every store the code under test creates, and every sleep it takes on a clock only sleeping advances."""
+        results = iter(setup_results)
+        stores: list[Mock] = []
+        sleeps: list[float] = []
+
+        def create_store() -> Mock:
+            stores.append(Mock(setup=Mock(side_effect=lambda config: next(results))))
+            return stores[-1]
+
+        monkeypatch.setattr(object_store, "MooncakeDistributedStore", create_store)
+        monkeypatch.setattr(time, "monotonic", lambda: sum(sleeps))
+        monkeypatch.setattr(time, "sleep", sleeps.append)
+        return stores, sleeps
+
+    def test_setup_outlasts_a_master_that_is_not_answering_yet(
+        self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A master whose pod is still starting must delay the run, not end it."""
+        stores, sleeps = self._stores_whose_setup_returns(monkeypatch, [-1, -1, -1, 0])
+
+        self._make_store()
+
+        assert [store.setup.call_count for store in stores] == [1, 1, 1, 1]
+        assert len(sleeps) == 3
+        assert object_store.MooncakeBundleTransfer.call_args.args == (stores[-1],)
+
+    def test_a_master_that_never_answers_fails_the_run_at_the_deadline(
+        self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The run still ends with the store's own error once the master has had its time to start."""
+        stores, sleeps = self._stores_whose_setup_returns(monkeypatch, itertools.repeat(-1))
+
+        with pytest.raises(RuntimeError, match="^Mooncake store setup failed: -1$"):
+            self._make_store()
+
+        assert sum(sleeps) == object_store._SETUP_RETRY_SECONDS
+        assert len(stores) == len(sleeps) + 1
+        object_store.MooncakeBundleTransfer.assert_not_called()
+
+    def test_bind_conflict_while_waiting_for_the_master_retries_on_a_fresh_store(
+        self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stores = [
+            Mock(setup=Mock(return_value=-1)),
+            Mock(setup=Mock(side_effect=RuntimeError("bind: Address already in use"))),
+            Mock(setup=Mock(return_value=0)),
+        ]
+        monkeypatch.setattr(object_store, "MooncakeDistributedStore", Mock(side_effect=stores))
+        monkeypatch.setattr(time, "sleep", lambda _: None)
+
+        self._make_store()
+
+        assert [store.setup.call_count for store in stores] == [1, 1, 1]
+        assert object_store.MooncakeBundleTransfer.call_args.args == (stores[-1],)
+
+    def test_setup_fails_fast_on_non_bind_errors(self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An invalid configuration still fails immediately."""
+        error = ValueError("unknown protocol")
+        create_store = Mock(return_value=Mock(setup=Mock(side_effect=error)))
+        monkeypatch.setattr(object_store, "MooncakeDistributedStore", create_store)
+
+        with pytest.raises(ValueError) as caught:
+            self._make_store()
+
+        assert caught.value is error
+        assert create_store.call_count == 1
+
+
 class TestMooncakeReplicaFailover:
     @pytest.mark.parametrize(
         "error",
@@ -438,36 +519,3 @@ class TestMooncakeReplicaFailover:
             store.put(value={"tokens": [1]})
         assert caught.value is error
         assert mooncake_reader.put.call_count == 1
-
-
-class TestMooncakeStoreSetupBindRetry:
-    def test_setup_retries_with_a_fresh_store_on_bind_conflict(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A Mooncake TCP port self-collision during store.setup retries on a fresh store instance."""
-        created: list[Any] = []
-        monkeypatch.setattr(object_store, "_MOONCAKE_AVAILABLE", True)
-        monkeypatch.setattr("miles.utils.object_store_config.time.sleep", lambda _s: None)
-
-        class _FlakyStore:
-            def __init__(self) -> None:
-                created.append(self)
-
-            def setup(self, _config: dict[str, Any]) -> int:
-                if len(created) == 1:
-                    raise RuntimeError("bind: Address already in use")
-                return 0
-
-        monkeypatch.setattr(object_store, "MooncakeDistributedStore", _FlakyStore, raising=False)
-        monkeypatch.setattr(
-            object_store,
-            "MooncakeBundleTransfer",
-            lambda store, key_prefix: Namespace(store=store, key_prefix=key_prefix),
-            raising=False,
-        )
-
-        store = object_store.MooncakeObjectStore(
-            Namespace(mooncake_store_init_kwargs={"local_hostname": "127.0.0.1"}, mooncake_replica_num=1),
-            contribute_segment=False,
-        )
-
-        assert len(created) == 2
-        assert store._transfer.store is created[1]

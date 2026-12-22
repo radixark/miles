@@ -22,6 +22,7 @@ _ConfigT = TypeVar("_ConfigT", AllConfig, TrainerConfig)
 # megatron's own parser adds these and miles' code reads them, but a unit test builds only the miles
 # extras, so nothing else would put them on the namespace
 _TRAIN_BACKEND_DEFAULTS: dict[str, Any] = dict(
+    chunked_optimizer_state_offload=False,
     disable_param_buffers_cpu_backup=False,
     fp16=False,
     lr_warmup_iters=None,
@@ -29,6 +30,8 @@ _TRAIN_BACKEND_DEFAULTS: dict[str, Any] = dict(
     ckpt_step=None,
     exit_on_missing_checkpoint=False,
     num_layers=None,
+    offload_optimizer_states=False,
+    optimizer_state_offload_fraction=1.0,
 )
 
 # declared with no default and resolved after parsing, so the raw parser value is one no production

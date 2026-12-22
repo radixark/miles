@@ -154,6 +154,7 @@ def _make_args(dump_dir: Path, *, num_prompts: int, n_samples_per_prompt: int) -
         save_debug_train_data=f"{dump_dir}/train_data/{{rollout_id}}_{{rank}}.pt",
         balance_data=True,
         use_dynamic_global_batch_size=False,
+        use_dynamic_batch_size=False,
         advantage_estimator="grpo",
         rewards_normalization=True,
         grpo_std_normalization=True,

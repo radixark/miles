@@ -60,6 +60,7 @@ def _make_args(**overrides):
         pause_generation_mode="retract",
         sglang=SglangConfig(models=[], base_args={"speculative_algorithm": None}),
         enable_mtp_training=False,
+        save_engine_weights_interval=None,
     )
     defaults.update(overrides)
     return Namespace(**defaults)

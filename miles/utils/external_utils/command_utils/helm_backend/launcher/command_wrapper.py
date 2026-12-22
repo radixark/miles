@@ -23,6 +23,11 @@ _GET_REQUEST_TIMEOUT_SECONDS = 30.0
 _CREATE_REQUEST_TIMEOUT_SECONDS = 60.0
 
 
+def ci_selector(ci_runner: str) -> str:
+    """The label a CI release carries, which is also the selector that finds that runner's releases."""
+    return f"{CI_LABEL}={ci_runner}"
+
+
 class Helm:
     @staticmethod
     def run_raw(*arguments: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
@@ -35,11 +40,11 @@ class Helm:
         namespace: str,
         chart: str | Path,
         values_files: list[str | Path],
-        ci_run: bool,
+        ci_runner: str,
         timeout: float | None = None,
     ) -> None:
         _run(
-            Helm.upgrade_command(release, namespace, chart, values_files, ci_run=ci_run),
+            Helm.upgrade_command(release, namespace, chart, values_files, ci_runner=ci_runner),
             capture_output=False,
             timeout=timeout,
         )
@@ -48,7 +53,7 @@ class Helm:
     def render_upgrade(*, release: str, namespace: str, chart: str | Path, values_files: list[str | Path]) -> Manifest:
         rendered = _run(
             [
-                *Helm.upgrade_command(release, namespace, chart, values_files, ci_run=False),
+                *Helm.upgrade_command(release, namespace, chart, values_files, ci_runner=""),
                 "--dry-run",
                 "--output",
                 "json",
@@ -134,11 +139,11 @@ class Helm:
 
     @staticmethod
     def upgrade_command(
-        release: str, namespace: str, chart: str | Path, values_files: list[str | Path], *, ci_run: bool
+        release: str, namespace: str, chart: str | Path, values_files: list[str | Path], *, ci_runner: str
     ) -> list[str]:
         command = ["helm", "upgrade", "--install", release, str(chart), "--namespace", namespace]
-        if ci_run:
-            command += ["--labels", f"{CI_LABEL}=true"]
+        if ci_runner:
+            command += ["--labels", ci_selector(ci_runner)]
         for values_file in values_files:
             command += ["--values", str(values_file)]
         return command

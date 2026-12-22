@@ -239,6 +239,8 @@ def _serve_session(*, backend_url: str, hf_checkpoint: str, version: str) -> Ite
         rollout_temperature=1.0,
         pause_generation_mode="retract",
         session_server_ip="127.0.0.1",
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         session_server_instances=[SessionServerInstance(addr=session_addr, instance_id=instance_id)],
         save_debug_trajectory_data=None,
         custom_agent_function_path="miles.utils.test_utils.session_verify_agent.run_agent",

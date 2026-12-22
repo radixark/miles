@@ -19,7 +19,7 @@ from miles.backends.training_utils.checkpoint.adapter.parametrization import (
 from miles.backends.training_utils.checkpoint.io import write_checkpoint_dir
 from miles.tinker.core.future import DONE, PENDING, RequestFuture
 from miles.tinker.core.service import TinkerService
-from miles.tinker.core.types import Command, CommandOp, GatewayConfig
+from miles.tinker.core.types import Command, CommandOp, GatewayConfig, UserInputError
 from miles.tinker.runtime import (
     classify_lora_groups,
     commit_adapter,
@@ -78,6 +78,8 @@ class FakeBackend:
         self.dead = False
         self.optim_outcomes: dict[int, dict] = {}
         self.fail_on: dict[str, Exception | dict] = {}
+        # engine key -> adapter name -> the path it was last loaded from
+        self.engine_adapters: dict[str, dict[str, str]] = {"engine-0": {}}
 
     def _record(self, name: str, **kwargs) -> dict | None:
         self.calls.append((name, kwargs))
@@ -194,8 +196,28 @@ class FakeBackend:
             )
         return written
 
-    async def sample(self, payload, lora_name, lora_path=None):
-        failure = self._record("sample", payload=payload, lora_name=lora_name, lora_path=lora_path)
+    async def engine_keys(self):
+        return frozenset(self.engine_adapters)
+
+    async def publish_adapter(self, lora_name, lora_path):
+        failure = self._record("publish_adapter", lora_name=lora_name, lora_path=lora_path)
+        if failure is not None:
+            return failure
+        for adapters in self.engine_adapters.values():
+            adapters[lora_name] = lora_path
+        return {"engine_keys": frozenset(self.engine_adapters)}
+
+    async def sample(self, payload, lora_name, lora_path=None, kv_namespace=None):
+        if kv_namespace is not None:
+            # published adapters carry no path; an engine that never loaded one refuses its name
+            loaded = [adapters.get(lora_name) for adapters in self.engine_adapters.values()]
+            if None in loaded:
+                self.calls.append(("refused_sample", {"lora_name": lora_name}))
+                raise UserInputError(f"Got LoRA adapter that has never been loaded: {lora_name}")
+            (lora_path,) = set(loaded)
+        failure = self._record(
+            "sample", payload=payload, lora_name=lora_name, lora_path=lora_path, kv_namespace=kv_namespace
+        )
         if failure is not None:
             return failure
         return {

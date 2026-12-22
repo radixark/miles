@@ -32,6 +32,8 @@ jobs:
     steps:
       - name: Checkout miles
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Resolve dependency refs
         id: resolve-refs
@@ -45,6 +47,7 @@ jobs:
           repository: sgl-project/sglang
           ref: ${{ steps.resolve-refs.outputs.ci_sglang_pr }}
           path: sglang
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5

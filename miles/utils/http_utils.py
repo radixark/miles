@@ -352,18 +352,21 @@ class PostStatusError(RuntimeError):
         self.body = body
 
 
-async def post_buffer_no_retry(url: str, payload: dict, *, timeout: float) -> np.ndarray:
+async def post_buffer_no_retry(
+    url: str, payload: dict, *, timeout: float, headers: dict[str, str] | None = None
+) -> np.ndarray:
     """POST once and return a writable buffer; bound the whole operation by timeout.
 
     Plain HTTP only. Transport failures remain httpx.TransportError for the rollout
     abort handler; non-2xx responses raise PostStatusError carrying the response body.
     """
-    return await asyncio.wait_for(_post_buffer(url, payload), timeout=timeout)
+    return await asyncio.wait_for(_post_buffer(url, payload, headers=headers), timeout=timeout)
 
 
-async def _post_buffer(url: str, payload: dict) -> np.ndarray:
+async def _post_buffer(url: str, payload: dict, *, headers: dict[str, str] | None = None) -> np.ndarray:
     if urllib.parse.urlsplit(url).scheme != "http":
         raise ValueError(f"post_buffer_no_retry supports http:// only, got {url}")
+    request_headers = {**(headers or {}), "Connection": "close"}
     try:
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=None),
@@ -371,9 +374,7 @@ async def _post_buffer(url: str, payload: dict) -> np.ndarray:
             skip_auto_headers={"Accept-Encoding"},
             cookie_jar=aiohttp.DummyCookieJar(),
         ) as client:
-            async with client.post(
-                url, json=payload, headers={"Connection": "close"}, allow_redirects=False
-            ) as response:
+            async with client.post(url, json=payload, headers=request_headers, allow_redirects=False) as response:
                 if not (200 <= response.status < 300):
                     body = (await response.read()).decode(errors="replace")
                     raise PostStatusError(url, response.status, body)

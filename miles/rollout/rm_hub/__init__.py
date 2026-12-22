@@ -58,18 +58,21 @@ def _resolve_spec_custom_rm_path(args, path: str) -> CustomFunctionConfig:
     return CustomFunctionConfig(path=path)
 
 
-def _resolve_reward_config(args, sample: Sample) -> tuple[CustomFunctionConfig | None, str]:
-    # Spec fields win when set; unset/empty fields fall back to sample metadata and process-wide args.
+def _resolve_rm_type(args, sample: Sample) -> str:
     spec = sample.reward_spec
     metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
+    return ((spec.rm_type if spec is not None else None) or metadata.get("rm_type") or args.rm_type or "").strip()
+
+
+def _resolve_reward_config(args, sample: Sample) -> tuple[CustomFunctionConfig | None, str]:
+    # Spec fields win when set; unset/empty fields fall back to sample metadata and process-wide args.
     if (spec_path := _spec_custom_rm_path(sample)) is not None:
         custom_rm_path = _resolve_spec_custom_rm_path(args, spec_path)
     else:
         custom_rm_path = args.custom_rm_path
     if isinstance(custom_rm_path, str):
         custom_rm_path = CustomFunctionConfig(path=custom_rm_path)
-    rm_type = ((spec.rm_type if spec is not None else None) or metadata.get("rm_type") or args.rm_type or "").strip()
-    return custom_rm_path, rm_type
+    return custom_rm_path, _resolve_rm_type(args, sample)
 
 
 async def async_rm(args, sample: Sample, **kwargs):
@@ -79,7 +82,12 @@ async def async_rm(args, sample: Sample, **kwargs):
         rm_function = load_function(custom_rm_path)
         fn_args = compute_custom_function_config(args, custom_rm_path)
         return await rm_function(fn_args, sample, **kwargs)
+    return await rule_based_rm(args, sample)
 
+
+async def rule_based_rm(args, sample: Sample, **kwargs):
+    """Grade by the sample's rm_type alone; a dataset's custom_rm_path can name it to opt out of --custom-rm-path."""
+    rm_type = _resolve_rm_type(args, sample)
     response = sample.response
     label = sample.label
     metadata = sample.metadata if isinstance(sample.metadata, dict) else {}

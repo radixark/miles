@@ -11,6 +11,7 @@ import shlex
 import socket
 import string
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -37,8 +38,10 @@ logger = logging.getLogger(__name__)
 repo_base_dir = Path(os.path.abspath(__file__)).resolve().parents[4]
 
 
-def _pythonpath_with_sources(megatron_path: str, *additional_pythonpaths: str | None) -> str:
-    entries = [str(repo_base_dir), megatron_path]
+def _pythonpath_with_sources(
+    megatron_path: str, *additional_pythonpaths: str | None, leading: Sequence[str] = ()
+) -> str:
+    entries = [*leading, str(repo_base_dir), megatron_path]
     for pythonpath in (*additional_pythonpaths, os.environ.get("PYTHONPATH")):
         if pythonpath:
             entries.extend(pythonpath.split(os.pathsep))

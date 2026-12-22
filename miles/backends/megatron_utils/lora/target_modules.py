@@ -1,17 +1,15 @@
 import re
 from collections import defaultdict
 
-from miles.utils.hf_utils.weight_mapping import HfWeightMapping
+from miles.utils.hf_utils.weight_mapping import HfWeightMapping, get_checkpoint_module_names
 from miles.utils.lora.hf_lora_targets import GDN_IN_PROJ_COMPONENTS_BY_MODULE
 from miles.utils.lora.utils import matches_lora_target
 
+# the adapters CanonicalLoRA gives each HF projection, by the module Bridge fuses it into
 _CANONICAL_PROJECTIONS = {
-    "q_proj": ("linear_q",),
-    "k_proj": ("linear_k",),
-    "v_proj": ("linear_v",),
-    "gate_proj": ("linear_fc1_gate",),
-    "up_proj": ("linear_fc1_up",),
-    **GDN_IN_PROJ_COMPONENTS_BY_MODULE,
+    "linear_qkv": {"q_proj": ("linear_q",), "k_proj": ("linear_k",), "v_proj": ("linear_v",)},
+    "linear_fc1": {"gate_proj": ("linear_fc1_gate",), "up_proj": ("linear_fc1_up",)},
+    "in_proj": GDN_IN_PROJ_COMPONENTS_BY_MODULE,
 }
 
 
@@ -31,9 +29,10 @@ def _splits_canonically(megatron_module, checkpoint_parameters):
 
 
 def _canonical_adapter_modules(module, checkpoint_parameter):
-    leaf = _hf_leaf(checkpoint_parameter)
-    assert leaf in _CANONICAL_PROJECTIONS, f"CanonicalLoRA has no split adapter for {checkpoint_parameter!r}"
-    return [f"{module.rsplit('.', 1)[0]}.{component}" for component in _CANONICAL_PROJECTIONS[leaf]]
+    parent, fused = module.rsplit(".", 1)
+    components = _CANONICAL_PROJECTIONS[fused].get(_hf_leaf(checkpoint_parameter))
+    assert components, f"CanonicalLoRA has no split adapter for {checkpoint_parameter!r} in {fused}"
+    return [f"{parent}.{component}" for component in components]
 
 
 def _checkpoint_parameters(mapping):
@@ -127,7 +126,10 @@ def check_fused_lora_selection(hf_checkpoint, hf_targets, *, canonical):
 
     bridge = load_auto_bridge(hf_checkpoint)
     hf_mapping = HfWeightMapping.from_config(bridge.hf_pretrained.config)
-    modules = sorted(name.removesuffix(".weight") for name in hf_mapping.parameter_names)
+    if hf_mapping.parameter_names:
+        modules = sorted(name.removesuffix(".weight") for name in hf_mapping.parameter_names)
+    else:
+        modules = sorted(get_checkpoint_module_names(hf_checkpoint))
     model_bridge = bridge._model_bridge
     model_bridge.hf_pretrained = bridge.hf_pretrained
     for mapping in model_bridge.mapping_registry().get_all_mappings():
@@ -150,13 +152,20 @@ def check_fused_lora_selection(hf_checkpoint, hf_targets, *, canonical):
                     fused[match.groups()].append(module)
         for names in fused.values():
             selected = [name for name in names if any(matches_lora_target(name, target) for target in hf_targets)]
-            missing = [name for name in names if name not in selected]
-            # a template adapts every layer alike, so the remedy names leaves, not this layer's modules
-            missing_leaves = sorted({name.rpartition(".")[2] for name in missing})
-            assert not (selected and missing), (
+            if not selected or len(selected) == len(names):
+                continue
+            if hf_mapping.parameter_names:
+                # A template adapts every layer alike, so name leaves, not this layer's modules.
+                missing_leaves = sorted({name.rpartition(".")[2] for name in names if name not in selected})
+                remedy = f"add {missing_leaves} to --target-modules"
+                if splittable:
+                    remedy += " or pass --lora-type canonical_lora"
+            else:
+                # Bridge-only models can reuse a leaf across blocks, e.g. Beam's attention and MLP gate_proj.
+                remedy = f"select the whole module with --target-modules {megatron_module!r}"
+            raise AssertionError(
                 f"Bridge fuses {names} into {megatron_module}, which shares one lora_A across them, so it cannot "
-                f"adapt only {selected}: add {missing_leaves} to --target-modules"
-                + (" or pass --lora-type canonical_lora" if splittable else "")
+                f"adapt only {selected}: {remedy}"
             )
 
 

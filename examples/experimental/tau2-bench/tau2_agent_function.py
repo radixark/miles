@@ -111,13 +111,14 @@ async def run(
     prompt: Any,
     request_kwargs: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    api_key: str | None = None,
     **kwargs,
 ) -> dict[str, Any]:
     domain, task_split, task_id = metadata["domain"], metadata["task_split"], metadata["task_id"]
     agent_llm_args = {
         **(request_kwargs or {}),
         "api_base": openai_session_url(base_url),
-        "api_key": "EMPTY",
+        "api_key": api_key or "EMPTY",
         "num_retries": 0,
     }
     timeout_s = float(os.getenv("TAU2_EPISODE_TIMEOUT_S", "1800"))
