@@ -108,6 +108,7 @@ _INFRASTRUCTURE_EXCEPTIONS = {
     "SandboxUnavailableError",
     "SandboxLostError",
     "SandboxStartError",
+    "SandboxProtocolError",
     "ProcessLostError",
     "PreflightError",
     "RpcError",
@@ -807,12 +808,14 @@ def _warm_ate_env_dataset(tasks_dir: Path, env_kwargs: dict[str, Any]) -> None:
     from ate_env_harbor.warm import main as warm_main
 
     argv = [str(tasks_dir)]
+    if api_url := env_kwargs.get("api_url"):
+        argv += ["--api", str(api_url)]
     if atespace := env_kwargs.get("atespace"):
         argv += ["--atespace", str(atespace)]
     if template := env_kwargs.get("template"):
         argv += ["--template", str(template)]
     if prefix := env_kwargs.get("template_prefix"):
-        argv += ["--prefix", str(prefix)]
+        argv += ["--template-prefix", str(prefix)]
     selector = os.getenv("HARBOR_ATE_ENV_WARM_SELECTOR", "").strip()
     if not selector and (ws := env_kwargs.get("worker_selector")):
         selector = ",".join(f"{k}={v}" for k, v in ws.items()) if isinstance(ws, dict) else str(ws)

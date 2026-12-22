@@ -405,6 +405,9 @@ def test_infrastructure_exceptions_leave_reward_none_for_resampling(exc_type):
     out = haf.trial_result_to_metadata(result)
     assert out["reward"] is None
     assert out["exit_status"] == "InfrastructureError"
+    # Matches examples/swe-agent-harbor-docker/generate.py reward_func:
+    # explicit None stays None (not 0.0) so apply_missing_reward_filter drops the group.
+    assert out.get("reward", 0.0) is None
 
 
 def test_external_import_path_provider_builds_environment_config_without_enum(tasks_dir, monkeypatch):
@@ -497,7 +500,10 @@ def test_run_reports_external_provider_name_and_env_id_in_telemetry(
 def test_preflight_invokes_external_provider_preflight_and_optional_warm(tasks_dir, fake_harbor, monkeypatch):
     monkeypatch.setenv("HARBOR_ENV_TYPE", "ate-env")
     monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "tok")
-    monkeypatch.setenv("HARBOR_ENV_KWARGS", '{"atespace": "rl", "worker_selector": "pool=harbor"}')
+    monkeypatch.setenv(
+        "HARBOR_ENV_KWARGS",
+        '{"api_url": "10.0.0.5:7777", "atespace": "rl", "template_prefix": "tb-", "worker_selector": "pool=harbor"}',
+    )
     preflight_seen: list[dict] = []
     warm_seen: list[list[str]] = []
 
@@ -514,7 +520,9 @@ def test_preflight_invokes_external_provider_preflight_and_optional_warm(tasks_d
     monkeypatch.setitem(sys.modules, "ate_env_harbor.warm", warm_mod)
 
     run_async(haf.preflight(None))
-    assert preflight_seen == [{"atespace": "rl", "worker_selector": "pool=harbor"}]
+    assert preflight_seen == [
+        {"api_url": "10.0.0.5:7777", "atespace": "rl", "template_prefix": "tb-", "worker_selector": "pool=harbor"}
+    ]
     assert warm_seen == []
 
     monkeypatch.setenv("HARBOR_ATE_ENV_WARM", "1")
@@ -522,7 +530,21 @@ def test_preflight_invokes_external_provider_preflight_and_optional_warm(tasks_d
     monkeypatch.setenv("HARBOR_ATE_ENV_WARM_PARALLEL", "8")
     run_async(haf.preflight(None))
     assert warm_seen == [
-        [str(tasks_dir), "--atespace", "rl", "--selector", "pool=harbor", "--nodes", "4", "--parallel", "8"]
+        [
+            str(tasks_dir),
+            "--api",
+            "10.0.0.5:7777",
+            "--atespace",
+            "rl",
+            "--template-prefix",
+            "tb-",
+            "--selector",
+            "pool=harbor",
+            "--nodes",
+            "4",
+            "--parallel",
+            "8",
+        ]
     ]
 
     # SystemExit from provider preflight becomes RuntimeError so the worker doesn't exit abruptly.
