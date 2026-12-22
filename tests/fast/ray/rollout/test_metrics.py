@@ -346,10 +346,12 @@ class TestComputeSpecMetrics:
             "spec_accept_length": pytest.approx(5 / 2),
         }
 
-    def test_a_batch_without_speculative_verification_reports_nothing(self):
-        """An engine without speculative decoding reports no counters, so there is no rate to log."""
+    @pytest.mark.parametrize("speculative_algorithm", [None, "EAGLE"])
+    def test_a_batch_without_speculative_verification_reports_nothing(self, speculative_algorithm):
+        """A batch with no verified drafts logs neither speculative metric, regardless of launch config."""
         zero_session = self._member("sid-1", {"spec_info": Sample.SpecInfo().to_dict()})
-        assert _compute_spec_metrics(make_args(), [Sample(), zero_session]) == {}
+        args = make_args(sglang_speculative_algorithm=speculative_algorithm)
+        assert _compute_spec_metrics(args, [Sample(), zero_session]) == {}
 
 
 class TestTitoMismatchMetrics:

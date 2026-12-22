@@ -93,7 +93,7 @@ def _make_args(**overrides) -> Namespace:
     moe_router_topk = values.pop("moe_router_topk")
     return Namespace(
         **values,
-        sglang=make_sglang_config(speculative_algorithm=None),
+        sglang=make_sglang_config(),
         raw_megatron=MegatronConfig(trainers=[], base_args={"moe_router_topk": moe_router_topk}),
     )
 

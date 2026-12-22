@@ -3,6 +3,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from tests.fast.utils.output_store.test_dropped import sample_owning
 
 import miles.rollout.generate_hub.agentic_tool_call as agentic_tool_call
 from miles.ray.rollout.rollout_data_conversion import validate_compact_rollout_ids
@@ -11,7 +12,10 @@ from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.rollout.session.samples.codec import SamplesReply
 from miles.rollout.session.types import SessionServerInstance
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
+from miles.utils.output_store import dropped
+from miles.utils.output_store.dropped import take_dropped_refs
 from miles.utils.output_store.plan import StorePlanError
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
 
 
@@ -255,33 +259,43 @@ async def test_v2_replaces_stale_metrics_with_shared_authoritative_carrier(monke
 
 @pytest.mark.asyncio
 async def test_v2_rejects_missing_server_session_metrics(monkeypatch):
-    tracer = _Tracer(SamplesReply(samples=[Sample()], session_metadata={}, empty_reason=None))
+    monkeypatch.setattr(dropped, "_dropped", {})
+    tracer = _Tracer(SamplesReply(samples=[sample_owning("ref-1")], session_metadata={}, empty_reason=None))
     _patch_agent(monkeypatch, tracer)
 
-    with pytest.raises(KeyError, match=SESSION_ROLLOUT_METRICS_KEY):
+    with pytest.raises(NonRetryableError, match=SESSION_ROLLOUT_METRICS_KEY):
         await agentic_tool_call.generate(_generate_input())
+    assert list(take_dropped_refs()) == ["ref-1"]
 
 
 @pytest.mark.asyncio
 async def test_v2_rejects_metrics_from_another_session(monkeypatch):
+    monkeypatch.setattr(dropped, "_dropped", {})
     session_metadata = _session_metadata()
     session_metadata[SESSION_ROLLOUT_METRICS_KEY]["session_id"] = "sid-2"
-    tracer = _Tracer(SamplesReply(samples=[Sample()], session_metadata=session_metadata, empty_reason=None))
+    tracer = _Tracer(
+        SamplesReply(samples=[sample_owning("ref-1")], session_metadata=session_metadata, empty_reason=None)
+    )
     _patch_agent(monkeypatch, tracer)
 
-    with pytest.raises(ValueError, match="does not match the collected session"):
+    with pytest.raises(NonRetryableError, match="does not match the collected session"):
         await agentic_tool_call.generate(_generate_input())
+    assert list(take_dropped_refs()) == ["ref-1"]
 
 
 @pytest.mark.asyncio
 async def test_v2_rejects_unavailable_metrics_from_successful_collect(monkeypatch):
+    monkeypatch.setattr(dropped, "_dropped", {})
     session_metadata = _session_metadata()
     session_metadata[SESSION_ROLLOUT_METRICS_KEY]["metrics"] = None
-    tracer = _Tracer(SamplesReply(samples=[Sample()], session_metadata=session_metadata, empty_reason=None))
+    tracer = _Tracer(
+        SamplesReply(samples=[sample_owning("ref-1")], session_metadata=session_metadata, empty_reason=None)
+    )
     _patch_agent(monkeypatch, tracer)
 
-    with pytest.raises(ValueError, match="successful session collect must carry metrics"):
+    with pytest.raises(NonRetryableError, match="successful session collect must carry metrics"):
         await agentic_tool_call.generate(_generate_input())
+    assert list(take_dropped_refs()) == ["ref-1"]
 
 
 def _empty_tracer() -> _Tracer:

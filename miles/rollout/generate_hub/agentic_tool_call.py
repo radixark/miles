@@ -48,6 +48,7 @@ from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils.function_registry import load_function
 from miles.utils.output_store.dropped import record_dropped_samples
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.rollout_data_config import lower_limit
 from miles.utils.types import Sample
 
@@ -160,14 +161,11 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
 
     samples = result.samples
     if use_v2:
-        session_rollout_metrics = result.session_metadata[SESSION_ROLLOUT_METRICS_KEY]
-        if session_rollout_metrics["session_id"] != tracer.session_id:
-            raise ValueError(
-                "session_rollout_metrics.session_id does not match the collected session: "
-                f"{session_rollout_metrics['session_id']!r} != {tracer.session_id!r}"
-            )
-        if session_rollout_metrics["metrics"] is None:
-            raise ValueError("a successful session collect must carry metrics")
+        try:
+            session_rollout_metrics = _validated_session_rollout_metrics(result.session_metadata, tracer.session_id)
+        except NonRetryableError:
+            record_dropped_samples(samples)
+            raise
         for sample in samples:
             sample.metadata[SESSION_ROLLOUT_METRICS_KEY] = session_rollout_metrics
     if use_v2 and len(samples) > 1:
@@ -201,6 +199,23 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     (sample,) = samples
     sample.metadata.update(result.session_metadata)
     return GenerateFnOutput(samples=sample)
+
+
+def _validated_session_rollout_metrics(session_metadata: dict[str, Any], session_id: str) -> dict[str, Any]:
+    session_rollout_metrics = session_metadata.get(SESSION_ROLLOUT_METRICS_KEY)
+    if not isinstance(session_rollout_metrics, dict):
+        raise NonRetryableError(
+            f"v2 session collect reply missing {SESSION_ROLLOUT_METRICS_KEY!r} dict "
+            f"(got {type(session_rollout_metrics).__name__})"
+        )
+    if session_rollout_metrics.get("session_id") != session_id:
+        raise NonRetryableError(
+            "session_rollout_metrics.session_id does not match the collected session: "
+            f"{session_rollout_metrics.get('session_id')!r} != {session_id!r}"
+        )
+    if session_rollout_metrics.get("metrics") is None:
+        raise NonRetryableError("a successful session collect must carry metrics")
+    return session_rollout_metrics
 
 
 @functools.cache
