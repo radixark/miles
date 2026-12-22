@@ -5657,13 +5657,14 @@ class TestPerEngineStartupChecks:
         config_path.write_text(json.dumps({"sglang": models}))
         return ["--sglang-config", str(config_path), "--rollout-num-gpus", "2", "--rollout-num-gpus-per-engine", "1"]
 
-    def test_a_replay_refuses_dummy_weights_in_any_group(self, monkeypatch):
+    @pytest.mark.parametrize("dummy", ["prefill", "decode"])
+    def test_a_replay_refuses_dummy_weights_in_any_group(self, monkeypatch, dummy):
         monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD", raising=False)
         args = argparse.Namespace(check_weight_update_replay_dir="/tmp/replay")
         check = arguments_module._check_weight_update_replay_load_format
         check(args, sglang=self._sglang(decode={"load_format": "safetensors"}, load_format="auto"))
         with pytest.raises(ValueError, match="dummy"):
-            check(args, sglang=self._sglang(decode={"load_format": "dummy"}, load_format="auto"))
+            check(args, sglang=self._sglang(**{dummy: {"load_format": "dummy"}}, load_format="auto"))
 
     def test_tpu_sync_refuses_a_group_that_speculates(self, monkeypatch, tmp_path):
         groups = [

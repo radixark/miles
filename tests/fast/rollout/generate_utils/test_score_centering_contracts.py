@@ -40,6 +40,8 @@ def test_score_centering_checks_dflash_thresholds_on_the_same_actor_group(worker
     low_threshold = with_dflash_group()
     with pytest.raises(ValueError, match="threshold-acc"):
         check(low_threshold)
+    with pytest.raises(ValueError, match="threshold-acc"):
+        check(actor, low_threshold.model_copy(update={"name": "second"}))
 
     frozen = low_threshold.model_copy(update={"name": "eval", "update_weights": False})
     check(actor, frozen)
