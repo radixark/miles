@@ -573,16 +573,12 @@ def p2p_protocol() -> ModuleType:
             "sglang.srt.configs.device_config": {"DeviceConfig": object},
             "sglang.srt.configs.load_config": {"LoadConfig": object},
             "sglang.srt.configs.model_config": {"ModelConfig": object},
+            "sglang.srt.configs.model_execution": {"draft_model_scope": nullcontext},
             "sglang.srt.distributed.parallel_state": {
                 "ParallelismContext": object,
                 "RankParallelismConfig": object,
             },
             "sglang.srt.layers.moe": {"initialize_moe_config": lambda *args, **kwargs: None},
-            "sglang.srt.layers.moe.utils": {
-                "draft_model_build_scope": nullcontext,
-                "speculative_moe_a2a_backend_context": nullcontext,
-                "speculative_moe_backend_context": nullcontext,
-            },
             "sglang.srt.layers.quantization.base_config": {
                 "QuantizeMethodBase": type(
                     "QuantizeMethodBase", (), {"restore_weights_before_loading": lambda self, layer: None}

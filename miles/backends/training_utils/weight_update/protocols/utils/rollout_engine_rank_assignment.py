@@ -52,7 +52,8 @@ def assign_rollout_engine_ranks_for_data_replica(
     Data replicas are the trainer ranks that hold the same weights. Every (rollout engine, rollout engine
     rank) gets exactly one sender. First each data replica gets one, so all of them send in parallel; the
     rest go to a data replica already sending the same (layout_key, rollout engine rank), which prepares
-    those weights once for several homogeneous rollout engines without merging heterogeneous layouts.
+    those weights once for several rollout engines of that layout, or to each data replica in turn when none
+    sends it yet.
     """
     for rollout_engine_ind, gpu_count in enumerate(engine_gpu_counts):
         assert gpu_count > 0, f"rollout engine {rollout_engine_ind} has {gpu_count} GPUs; it needs at least one"

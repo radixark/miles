@@ -73,7 +73,7 @@ async def test_legacy_rollout_passes_the_sample_budget(monkeypatch, limit, expec
         group_rm=True,
         custom_generate_function_path="recording",
     )
-    legacy_state = SimpleNamespace(aborted=False, semaphore=nullcontext(), dp_rank_context=nullcontext)
+    legacy_state = SimpleNamespace(aborted=False, semaphore=nullcontext())
     monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: legacy_state)
     monkeypatch.setattr(sglang_rollout, "load_generate_function", lambda _path: generate)
 

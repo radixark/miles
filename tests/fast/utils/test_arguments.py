@@ -4486,12 +4486,13 @@ class TestCheckWeightUpdateSelectorDefault:
     @pytest.mark.parametrize(
         ("extra", "selector"),
         [
-            ([], "all"),
+            ([], "target"),
+            (["--enable-mtp-training", "--mtp-num-layers", "1"], "all"),
             (["--sglang-speculative-algorithm", "EAGLE"], "target"),
             (["--sglang-speculative-algorithm", "EAGLE", "--enable-mtp-training", "--mtp-num-layers", "1"], "all"),
             (["--sglang-speculative-algorithm", "EAGLE", "--check-weight-update-selector", "draft"], "draft"),
         ],
-        ids=["no_draft", "frozen_draft", "trained_draft", "explicit"],
+        ids=["no_draft", "no_draft_with_mtp", "frozen_draft", "trained_draft", "explicit"],
     )
     def test_the_checker_covers_what_the_sync_rewrites_unless_narrowed(self, extra, selector):
         assert self._validate(extra).check_weight_update_selector == selector
@@ -5681,6 +5682,17 @@ class TestPdWeightUpdateValidation:
         engines = EXTERNAL_ARGS if topology == ["--rollout-external-router-pd"] else gpus
         with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
             parse_megatron_test_config(*engines, *topology)
+
+    def test_external_pd_engines_are_checked_unless_multi_lora_keeps_their_base_frozen(self):
+        args = self._args(
+            deploy_component="all", rollout_external_router_pd=True, pause_generation_mode="retract", multi_lora=True
+        )
+        sglang = SimpleNamespace(weight_receiver_types=set())
+        arguments_module._check_pd_weight_update_args(args, sglang=sglang)
+
+        args.multi_lora = False
+        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+            arguments_module._check_pd_weight_update_args(args, sglang=sglang)
 
     @staticmethod
     def _args(**overrides) -> argparse.Namespace:
