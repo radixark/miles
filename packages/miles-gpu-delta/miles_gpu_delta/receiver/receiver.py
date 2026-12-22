@@ -771,6 +771,7 @@ class PreparedDelta:
                 prepare_computed_images,
                 prepare_derived_transpose,
                 prepare_gated_copies,
+                prewarm_apply_kernels,
                 prewarm_receiver_kernels,
             )
 
@@ -786,6 +787,7 @@ class PreparedDelta:
                     backend.layout.derived_updates,
                     backend.binding_table.computed,
                 )
+                prewarm_apply_kernels(self.device.index)
                 backend._receiver_kernels_prewarmed = True
             if self.derived and is_cuda:
                 self.derived_transpose, self.derived, backend.derived_transpose_cache = prepare_derived_transpose(
