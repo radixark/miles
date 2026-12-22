@@ -76,6 +76,35 @@ def test_extra_engines_reuse_a_data_replica_already_on_their_rollout_engine_rank
     ]
 
 
+def test_heterogeneous_layout_keys_never_merge_engines_of_different_layouts():
+    """Prefill (TP4) and Decode (TP8) keep separate assignments even for overlapping rank indices 0..3,
+    while homogeneous replicas within each layout still share one assignment."""
+    assignments = [
+        assign_rollout_engine_ranks_for_data_replica(
+            data_replica_rank,
+            4,
+            [4, 4, 8, 8],
+            engine_layout_keys=["prefill-tp4", "prefill-tp4", "decode-tp8", "decode-tp8"],
+        )
+        for data_replica_rank in range(4)
+    ]
+    all_assignments = [a for per_rank in assignments for a in per_rank]
+    # Every (engine, rank) covered exactly once.
+    writers = Counter(_targets_of(all_assignments))
+    expected = {(i, r) for i, g in enumerate([4, 4, 8, 8]) for r in range(g)}
+    assert set(writers) == expected and set(writers.values()) == {1}
+    # No assignment mixes prefill engines (0, 1) with decode engines (2, 3).
+    for assignment in all_assignments:
+        if assignment.layout_key == "prefill-tp4":
+            assert set(assignment.rollout_engine_indices) <= {0, 1}
+        else:
+            assert assignment.layout_key == "decode-tp8"
+            assert set(assignment.rollout_engine_indices) <= {2, 3}
+    # Homogeneous engines within each layout still share assignments across replicas.
+    assert any(a.layout_key == "prefill-tp4" and len(a.rollout_engine_indices) == 2 for a in all_assignments)
+    assert any(a.layout_key == "decode-tp8" and len(a.rollout_engine_indices) == 2 for a in all_assignments)
+
+
 _WORLD_SIZE = 4
 _PP_SIZE = 2
 _ENGINE_GPU_COUNTS = [2, 2]
