@@ -25,7 +25,7 @@ from miles.ray.specs.entrypoint import compute_specs
 from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.arguments import parse_args
 from miles.utils.external_utils.command_utils.common import rsync_cmd
-from miles.utils.external_utils.command_utils.helm_backend.launcher.entrypoint import _compute_all_args
+from miles.utils.external_utils.command_utils.helm_backend.launcher.entrypoint import _dump_args_for_trainer_pod
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import LaunchPlan
 from miles.utils.external_utils.model_args_utils import load_model_args
 from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
@@ -209,7 +209,7 @@ def synthetic_run_values() -> dict[str, Any]:
             worker_argv=WORKER_ARGV,
             env={"PYTHONUNBUFFERED": "1", **PARSER_ENV},
             colocate_mode=KubernetesColocateMode.SAME_POD,
-            all_args=_compute_all_args(args),
+            all_args=_dump_args_for_trainer_pod(args),
             prepare_cmd=PREPARE_CMD,
         ),
         scaling=ScalingConfig.slice_from(args),

@@ -171,7 +171,7 @@ def execute_train(
             extra_python_paths=request.extra_python_paths,
             infra_env=infra.env or {},
             colocate_mode=colocate_mode,
-            all_args=_compute_all_args(args) if colocate_mode is KubernetesColocateMode.SAME_POD else {},
+            all_args=_dump_args_for_trainer_pod(args) if colocate_mode is KubernetesColocateMode.SAME_POD else {},
             mooncake_plan=_compute_mooncake_plan(args),
             prepare_cmd=request.prepare_cmd,
             extra_manifests=request.extra_manifests,
@@ -410,7 +410,8 @@ def _compute_orchestrator_command(train_script: str, *, args: Any, static_connec
     return ["python", train_script, ORCHESTRATOR_CONFIG_FLAG, config_json_for_argv(payload)]
 
 
-def _compute_all_args(args: Any) -> dict[str, Any]:
+def _dump_args_for_trainer_pod(args: Any) -> dict[str, Any]:
+    # env_report is a path on the launcher's side; the pod reads its own from the environment
     return args.model_dump(mode="json", exclude={"env_report"})
 
 

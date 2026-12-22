@@ -160,7 +160,7 @@ def _stub_launch_inputs(monkeypatch, *, specs, colocate_mode: KubernetesColocate
     )
     monkeypatch.setattr(MooncakeInfo, "plan_of_args", staticmethod(lambda args: None))
     monkeypatch.setattr(entrypoint, "_compute_orchestrator_command", launcher_args_orchestrator_command)
-    monkeypatch.setattr(entrypoint, "_compute_all_args", lambda args: {"seed": 1234})
+    monkeypatch.setattr(entrypoint, "_dump_args_for_trainer_pod", lambda args: {"seed": 1234})
     monkeypatch.setattr(entrypoint, "_follow_until_finished", lambda **kwargs: None)
 
 
