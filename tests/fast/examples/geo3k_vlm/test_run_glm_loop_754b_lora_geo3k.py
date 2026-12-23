@@ -17,7 +17,9 @@ def _commands(monkeypatch, tmp_path, entrypoint, overrides):
 
 
 def test_prepare_downloads_geo3k_imgurl(monkeypatch, tmp_path):
-    commands = "\n".join(_commands(monkeypatch, tmp_path, "prepare", {"data_dir": "/tmp/vlm_data"}))
+    commands = "\n".join(
+        _commands(monkeypatch, tmp_path, "prepare", {"data_dir": "/tmp/vlm_data", "model_dir": str(tmp_path)})
+    )
 
     assert "chenhegu/geo3k_imgurl" in commands
     assert "/tmp/vlm_data" in commands

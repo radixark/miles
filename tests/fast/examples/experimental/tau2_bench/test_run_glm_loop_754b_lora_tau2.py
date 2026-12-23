@@ -17,7 +17,9 @@ def _commands(monkeypatch, tmp_path, entrypoint, overrides):
 
 
 def test_prepare_writes_tau2_data(monkeypatch, tmp_path):
-    commands = "\n".join(_commands(monkeypatch, tmp_path, "prepare", {"data_dir": "/tmp/tau2"}))
+    commands = "\n".join(
+        _commands(monkeypatch, tmp_path, "prepare", {"data_dir": "/tmp/tau2", "model_dir": str(tmp_path)})
+    )
 
     assert "make_tau2_data.py --output-dir /tmp/tau2" in commands
 

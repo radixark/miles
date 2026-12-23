@@ -44,8 +44,10 @@ def test_the_fp8_train_base_gives_the_trainer_the_engines_checkpoint(monkeypatch
 
 
 def test_prepare_casts_to_bf16_only_for_the_bf16_train_base(monkeypatch, tmp_path):
-    bf16 = "\n".join(_commands(monkeypatch, tmp_path, "prepare", {}))
-    fp8 = "\n".join(_commands(monkeypatch, tmp_path, "prepare", {"train_base": "fp8"}))
+    # the cast takes a lock file beside its output, so the model directory must be writable
+    models = {"model_dir": str(tmp_path)}
+    bf16 = "\n".join(_commands(monkeypatch, tmp_path, "prepare", models))
+    fp8 = "\n".join(_commands(monkeypatch, tmp_path, "prepare", {**models, "train_base": "fp8"}))
 
     assert "fp8_cast_bf16.py" in bf16
     assert "fp8_cast_bf16.py" not in fp8
@@ -137,7 +139,7 @@ def test_the_bf16_engine_base_serves_the_cast_from_one_engine_over_every_gpu(mon
     for flag in ("--rollout-num-gpus-per-engine", "--sglang-attn-dp-size", "--sglang-ep-size"):
         assert f"{flag} 32 " in train
     assert "fp8_cast_bf16.py" in "\n".join(
-        _commands(monkeypatch, tmp_path, "prepare", {"engine_base": "bf16", **trainer})
+        _commands(monkeypatch, tmp_path, "prepare", {"engine_base": "bf16", "model_dir": str(tmp_path), **trainer})
     )
 
 
