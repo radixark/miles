@@ -594,12 +594,11 @@ def test_receiver_pause_modes_are_admitted_and_abort_is_rejected(tmp_path, mode,
 def test_unsupported_launch_configuration_fails_before_startup(tmp_path, monkeypatch):
     from miles_gpu_delta.utils.admission import validate_gpu_delta_args
 
+    validate_gpu_delta_args(_admission_args(tmp_path, colocate=True, offload_rollout=True))
     with pytest.raises(AssertionError, match="sender baseline loss"):
         validate_gpu_delta_args(_admission_args(tmp_path, ft_components=["train"]))
     with pytest.raises(AssertionError, match="static receiver MTP"):
         validate_gpu_delta_args(_admission_args(tmp_path, mtp_num_layers=1))
-    with pytest.raises(AssertionError, match="resident original rollout weight"):
-        validate_gpu_delta_args(_admission_args(tmp_path, offload_rollout=True))
     monkeypatch.setenv("GPU_DELTA_SKIP_PAYLOAD_HASH", "yes")
     with pytest.raises(ValueError, match="SKIP_PAYLOAD_HASH"):
         validate_gpu_delta_args(_admission_args(tmp_path))

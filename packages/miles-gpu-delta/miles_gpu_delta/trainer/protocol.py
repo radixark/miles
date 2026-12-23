@@ -119,6 +119,9 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
     supports_partial_target = True
     # The receivers' base is the GPU tensors patched in place, which a new sender's stream does not know.
     supports_sender_failover = False
+    supports_colocate = True
+    # Receivers patch live tensors in place via XOR, so memory-saver offload must retain weight bytes.
+    preserves_rollout_weights = True
     engine_weights_formats = (GPU_DELTA_FORMAT,)
 
     @classmethod
@@ -711,6 +714,12 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             self._writer.close()
             raise
         self._target_step = self._source_step
+        self._release_cached_cuda_memory()
+
+    def _release_cached_cuda_memory(self):
+        # Return temporary export/encoder allocator blocks to the driver before colocated receivers apply or onload KV.
+        if (self.args.colocate or self.args.offload_train) and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def _active_engine_ids(self):
         return [
@@ -821,6 +830,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         _on_root(lambda: gpu_delta_publication.write_checkpoint_ready(directory, descriptor), broadcast_value=False)
         # No rollout engine reads it, so the hook gets no readers.
         self._after_write(directory, ())
+        self._release_cached_cuda_memory()
 
     def _activate_subset(self, publication, engine_ids, weight_version, pause_mode=None):
         selected = set(engine_ids)
@@ -1044,6 +1054,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         }
 
     def after_engines_resumed(self):
+        self._release_cached_cuda_memory()
         # The updater has completed its existing final trainer barrier. This is
         # one logging trainer's interval, not an all-rank min/max or GPU-idle time.
         self.update_weight_metrics.update(
