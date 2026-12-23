@@ -669,11 +669,11 @@ def build_trainer_config(
 
     parallelism = _parallelism_config(args)
     model = build_model_config(args, parallelism=parallelism, hf_assets_path=hf_assets_path)
-    if args.update_weight_transfer_mode == "tpu-sync" and _tpu_sync_splits_experts(model):
+    if args.update_weight_transfer_mode in ("tpu-sync", "tpu-delta") and _tpu_sync_splits_experts(model):
         adapter_cls = type(model)._owner.state_dict_adapter_cls
         raise ValueError(
-            f"tpu-sync weight transfer does not support {adapter_cls.__name__}: its state_dict_adapter splits "
-            "MoE routed experts per rank, so trainer ranks emit different HF weight manifests."
+            f"{args.update_weight_transfer_mode} weight transfer does not support {adapter_cls.__name__}: "
+            "its state_dict_adapter splits MoE routed experts per rank, so trainer ranks emit different HF weight manifests."
         )
     model.enable_weight_tying = ties_embeddings
     if ties_embeddings:
