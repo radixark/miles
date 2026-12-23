@@ -113,6 +113,34 @@ def _require_non_bool_int(body: dict[str, Any], field: str, *, min_value: int = 
     return value
 
 
+def _parse_host_port(addr: str) -> tuple[str, int]:
+    """Parse ``host:port`` or ``[ipv6]:port`` with strict decimal port bounds."""
+    if not isinstance(addr, str) or ":" not in addr:
+        raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+    if addr.startswith("["):
+        end_bracket = addr.find("]:")
+        if end_bracket < 0:
+            raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+        host = addr[1:end_bracket]
+        port_s = addr[end_bracket + 2 :]
+    else:
+        host, port_s = addr.rsplit(":", 1)
+        if ":" in host:
+            raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+    if not host or host.strip() != host or any(ch.isspace() for ch in host):
+        raise ValueError(f"[tpu-delta] invalid host in data_addr={addr!r}")
+    if not port_s.isascii() or not port_s.isdigit():
+        raise ValueError(f"[tpu-delta] invalid port in data_addr={addr!r}")
+    port = int(port_s)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"[tpu-delta] invalid port in data_addr={addr!r}")
+    return host, port
+
+
+def _format_host_port(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 class _RegistrationServer:
     """Rank-0 HTTP registry where rollout TP/EP ranks advertise their TCP data endpoints."""
 
@@ -166,10 +194,15 @@ class _RegistrationServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-        self._server = ThreadingHTTPServer((bind_ip, 0), _Handler)
+        server_cls = (
+            type("_IPv6RegistryHTTPServer", (ThreadingHTTPServer,), {"address_family": socket.AF_INET6})
+            if ":" in bind_ip
+            else ThreadingHTTPServer
+        )
+        self._server = server_cls((bind_ip, 0), _Handler)
         self._server.daemon_threads = True
         host, port = self._server.server_address[:2]
-        self.address = f"{host}:{port}"
+        self.address = _format_host_port(host, port)
         self._thread = threading.Thread(target=self._server.serve_forever, name="tpu-delta-registry", daemon=True)
         self._thread.start()
 
@@ -191,12 +224,7 @@ class _RegistrationServer:
         data_addr = body.get("data_addr")
         if not isinstance(job_name, str) or not job_name:
             raise ValueError(f"[tpu-delta] invalid registration job_name={job_name!r}")
-        if not isinstance(data_addr, str) or ":" not in data_addr:
-            raise ValueError(f"[tpu-delta] invalid registration data_addr={data_addr!r}")
-        _host, port_s = data_addr.rsplit(":", 1)
-        port = int(port_s)
-        if not 1 <= port <= 65535:
-            raise ValueError(f"[tpu-delta] invalid registration port in data_addr={data_addr!r}")
+        _parse_host_port(data_addr)
         tp_size = _require_non_bool_int(body, "tp_size", min_value=1)
         tp_rank = _require_non_bool_int(body, "tp_rank", min_value=0)
         ep_size = _require_non_bool_int(body, "ep_size", min_value=1)
@@ -523,13 +551,14 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             if tensor.dtype in _UNSUPPORTED_QUANT_DTYPES:
                 raise ValueError(f"[tpu-delta] unsupported quantized tensor dtype {tensor.dtype} for {name!r}")
             block = _fsdp_shard_block(tensor)
+            global_shape = list(tensor.shape)
             # TP-sharded non-expert receivers slice on dim=0; gather non-zero-dim shards only
             # for tensors that qualify for TP sharding under at least one engine's tp_size.
             if (
                 block is not None
                 and block.dim != 0
                 and any(
-                    _is_tp_sharded_non_expert(name, list(tensor.shape), tensor.element_size(), tp)
+                    _is_tp_sharded_non_expert(name, global_shape, tensor.element_size(), tp)
                     for tp in self._engine_tp_sizes.values()
                 )
             ):
@@ -584,8 +613,8 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         sock = self._conns.get(data_addr)
         if sock is not None:
             return sock
-        host, port_s = data_addr.rsplit(":", 1)
-        sock = socket.create_connection((host, int(port_s)), timeout=self.args.update_weight_engine_request_timeout)
+        host, port = _parse_host_port(data_addr)
+        sock = socket.create_connection((host, port), timeout=self.args.update_weight_engine_request_timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.settimeout(self.args.update_weight_engine_request_timeout)
         self._conns[data_addr] = sock

@@ -254,6 +254,12 @@ def test_registration_server_validates_tp_size_and_rank() -> None:
         srv.drop_job("other_job")
         with pytest.raises(ValueError, match="bad reg"):
             srv.wait_for_engines({"bad_job": 1}, timeout_s=0.1)
+        srv.drop_job("bad_job")
+        assert srv._errors == {}
+        for bad_addr in (":1234", "127.0.0.1:+80", "127.0.0.1:1_0", "[::1:1234", "::1:1234"):
+            with pytest.raises(ValueError, match="data_addr"):
+                srv.record({**base, "job_name": "j_addr", "tp_rank": 0, "tp_size": 1, "data_addr": bad_addr})
+        srv.record({**base, "job_name": "j_ipv6", "tp_rank": 0, "tp_size": 1, "data_addr": "[::1]:1234"})
         # Wrong stream_id and non-numeric Content-Length return HTTP 400 without poisoning registration.
         for data, headers in (
             (
@@ -699,12 +705,14 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
             large = DTensor.from_local(torch.ones(256, 1024, dtype=torch.bfloat16), mesh, (Replicate(), Shard(1)))
             small = DTensor.from_local(torch.ones(64, 32, dtype=torch.bfloat16), mesh, (Replicate(), Shard(1)))
             indiv = DTensor.from_local(torch.ones(257, 1024, dtype=torch.bfloat16), mesh, (Replicate(), Shard(1)))
+            expert = DTensor.from_local(torch.ones(2, 512, 512, dtype=torch.bfloat16), mesh, (Replicate(), Shard(1)))
             with patch.object(proto_mod, "gather_full_param", side_effect=_counting_gather):
                 proto.send_bucket(
                     [
                         ("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", large),
                         ("model.language_model.layers.0.small_qkv.weight", small),
                         ("model.language_model.layers.0.indiv_qkv.weight", indiv),
+                        ("model.language_model.layers.0.mlp.experts.gate_up_proj", expert),
                     ]
                 )
             by_name = {n: (t, b) for n, t, b in proto._collected_weights}
@@ -716,9 +724,10 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
             assert (
                 by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"][0].device.type == "meta"
             ) == (rank != 0)
-            # Small (< 1 MiB) and dim-0-indivisible Shard(1) tensors keep block != None (no gather).
+            # Small (< 1 MiB), dim-0-indivisible, and grouped-expert Shard(1) tensors keep block != None (no gather).
             assert by_name["model.language_model.layers.0.small_qkv.weight"][1].dim == 1
             assert by_name["model.language_model.layers.0.indiv_qkv.weight"][1].dim == 1
+            assert by_name["model.language_model.layers.0.mlp.experts.gate_up_proj"][1].dim == 1
             routes.extend(
                 _route_shard(
                     name="model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
@@ -745,5 +754,34 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
         with patch.object(proto_mod, "gather_full_param") as mock_gather:
             proto.send_bucket([("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", large)])
         mock_gather.assert_not_called()
+    finally:
+        dist.destroy_process_group()
+
+    # Mixed tp_size engines (1 and 2) gather Shard(1) non-expert and route full vs dim-0 slices.
+    dist.init_process_group("fake", rank=0, world_size=2, store=FakeStore())
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        proto = UpdateWeightTpuDelta(_args())
+        proto._engine_tp_sizes = {"c0": 1, "c1": 2}
+        assert proto.begin_sync(1, lambda **_: iter(()))
+        large = DTensor.from_local(torch.ones(256, 1024, dtype=torch.bfloat16), mesh, (Shard(1),))
+        with patch.object(proto_mod, "gather_full_param", side_effect=_cpu_gather):
+            proto.send_bucket([("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", large)])
+        mixed_eps = [
+            {
+                "data_addr": "c0:1",
+                "tp_size": 1,
+                "tp_rank": 0,
+                "ep_size": 1,
+                "ep_rank": 0,
+                "tp_shard_non_expert": False,
+            },
+            *eps,
+        ]
+        name, collected, block = proto._collected_weights[0]
+        assert block is None
+        assert _route_shard(
+            name=name, local_tensor=collected, block=None, global_shape=[256, 2048], rank=0, endpoints=mixed_eps
+        ) == [("c0:1", None, None), ("tp0:1", (0, 0, 128), None), ("tp1:2", (0, 128, 128), None)]
     finally:
         dist.destroy_process_group()
