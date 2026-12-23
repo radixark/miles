@@ -31,6 +31,13 @@ def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = 128) -> t
     assert x.is_contiguous() and s.is_contiguous()
     assert x.dim() == 2 and s.dim() == 2
     M, N = x.size()
+    # an MXFP8 checkpoint has the same tensor names, and its scales would be read out of place without an error
+    expected = (triton.cdiv(M, block_size), triton.cdiv(N, block_size))
+    if tuple(s.shape) != expected:
+        raise ValueError(
+            f"this tool reads FP8 with one scale per {block_size} x {block_size} block: a {M} x {N} weight needs "
+            f"scales of shape {expected}, got {tuple(s.shape)}"
+        )
     y = torch.empty_like(x, dtype=torch.get_default_dtype())
 
     def grid(meta):

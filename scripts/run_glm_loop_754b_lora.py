@@ -10,8 +10,10 @@ Megatron-Bridge with Megatron-Core's DSA; see ``docs/models/glm/glm5-4.md``.
 
 Requires:
   * the checkpoint at ``{model_dir}/{model_name}`` on every node, FP8 for the full models and bf16 for the
-    15-layer cut; for the bf16 train base ``prepare`` casts the FP8 one to ``{model_dir}/{model_name}-bf16``
-    (1.5 TB), once per node when ``model_dir`` is node-local;
+    15-layer cut. The FP8 one is ``zai-org/GLM-5.4-FP8``, with one scale per 128 x 128 block; ``zai-org/GLM-5.4`` is
+    MXFP8, which H200 cannot serve. ``prepare --bf16-source`` makes the same checkpoint from ``zai-org/GLM-5.4-BF16``;
+  * for the bf16 train base, the bf16 cast that ``prepare`` writes to ``{model_dir}/{model_name}-bf16`` (1.5 TB), once
+    per node when ``model_dir`` is node-local;
   * H200 nodes. The full model was run on 4 nodes x 8 GPUs with 1.95 TB of host memory each: 108-111 GB per GPU
     and 1.62 TB of host memory per node at 32 samples of up to 1024 response tokens;
   * for more than one node, a Ray cluster that already spans the nodes (``MILES_SCRIPT_EXTERNAL_RAY=1``), with
@@ -21,6 +23,7 @@ Args:
     --model-name: ``GLM-5.4`` (754B, 4 nodes) or its 15-layer cut
         ``GLM-5.4-15layer-16experts-bf16`` (1 node, plumbing only; not published).
     --model-dir / --data-dir: where the checkpoints and the dataset live.
+    --bf16-source: ``prepare`` first quantizes this copy of ``zai-org/GLM-5.4-BF16`` to ``{model_dir}/{model_name}``.
     --reward: ``deepscaler`` scores the answers; ``random`` only exercises the rollout / training alignment.
     --num-rollout, --rollout-batch-size, --n-samples-per-prompt, --global-batch-size, --rollout-max-response-len,
     --seq-length: the size of a rollout and of a training step.
@@ -47,6 +50,7 @@ Args:
 
 Example:
     python scripts/run_glm_loop_754b_lora.py prepare
+    python scripts/run_glm_loop_754b_lora.py prepare --bf16-source /root/models/GLM-5.4-BF16-release
     export MILES_SCRIPT_EXTERNAL_RAY=1 MASTER_ADDR=<head ip>
     python scripts/run_glm_loop_754b_lora.py train --object-store-host <head ip>
     python scripts/run_glm_loop_754b_lora.py train --object-store-host <head ip> \
@@ -165,6 +169,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     model_dir: str = "/root/models"
     data_dir: str = "/root/datasets"
+    bf16_source: str | None = None
     object_store_host: str = "127.0.0.1"
 
     reward: Literal["deepscaler", "random"] = "deepscaler"
@@ -206,6 +211,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
             self.train_base == "bf16" or self.recipe.engine_is_fp8
         ), f"--train-base fp8 needs an FP8 checkpoint, and {self.model_name} is bf16"
         assert (
+            self.bf16_source is None or self.recipe.engine_is_fp8
+        ), f"--bf16-source makes an FP8 checkpoint, and {self.model_name} is bf16"
+        assert (
             self.train_base == "bf16" or self.engine_base == "fp8"
         ), "--train-base fp8 keeps the engines' checkpoint as its base, so it needs --engine-base fp8"
         # Megatron's raw conversion loads the base without dequantizing it
@@ -240,14 +248,36 @@ class ScriptArgs(U.ExecuteTrainConfig):
         return self.checkpoint if self.train_base == "fp8" else self.bf16_checkpoint
 
 
-def _drop_quantization_config(args: ScriptArgs) -> None:
-    """The cast copies config.json, which still declares the FP8 layers."""
-    config_path = Path(args.bf16_checkpoint) / "config.json"
+def _edit_config(args: ScriptArgs, checkpoint: str, edit: str) -> None:
     code = (
         "import json, sys; path = sys.argv[1]; config = json.load(open(path)); "
-        "config.pop('quantization_config', None); json.dump(config, open(path, 'w'), indent=2)"
+        f"{edit}; json.dump(config, open(path, 'w'), indent=2)"
     )
-    args.create_backend().exec_command_cpu(f"python3 -c {shlex.quote(code)} {config_path}")
+    args.create_backend().exec_command_cpu(f"python3 -c {shlex.quote(code)} {Path(checkpoint) / 'config.json'}")
+
+
+def _quantize_bf16_source(args: ScriptArgs) -> None:
+    """Write the engines' FP8 checkpoint from the released bf16 one."""
+    # the conversion clears its target first, which may hold another download
+    assert Path(f"{args.checkpoint}.done").exists() or not Path(args.checkpoint).exists(), (
+        f"--bf16-source writes {args.checkpoint}, which exists and is not a finished conversion; "
+        "delete it, or drop --bf16-source to use it as it is"
+    )
+    args.create_backend().exec_command_gpu_once(
+        f"python {U.repo_base_dir}/tools/convert_hf_to_fp8.py --model-dir {args.bf16_source} "
+        # the release keeps the vision tower and the loop gates in bf16
+        f"--save-dir {args.checkpoint} --block-size 128 128 --extra-high-precision-layers-hf visual. loop_region_gate",
+        path_dst=args.checkpoint,
+    )
+    # Match the quantization_config of the FP8 release. The converter declares power-of-two scales for a model with an
+    # indexer, though it writes fp32 ones, and the engines would round their activation scales to them. It lists the
+    # vision layers by their checkpoint names only, while the engines fuse some under other names.
+    _edit_config(
+        args,
+        args.checkpoint,
+        "fp8 = config['quantization_config']; fp8.pop('scale_fmt', None); "
+        "fp8['modules_to_not_convert'] = sorted({*fp8['modules_to_not_convert'], 'visual'})",
+    )
 
 
 def _copy_serving_files(args: ScriptArgs) -> None:
@@ -263,9 +293,12 @@ def _prepare(args: ScriptArgs) -> None:
     backend.exec_command_cpu(f"mkdir -p {args.data_dir}")
     backend.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
     backend.hf_download_dataset("zhuzilin/aime-2024", data_dir=args.data_dir)
+    if args.bf16_source is not None:
+        _quantize_bf16_source(args)
     if args.recipe.engine_is_fp8 and args.train_base == "bf16":
         backend.fp8_cast_bf16(args.checkpoint, args.bf16_checkpoint)
-        _drop_quantization_config(args)
+        # the cast copies config.json, which still declares the FP8 layers
+        _edit_config(args, args.bf16_checkpoint, "config.pop('quantization_config', None)")
         _copy_serving_files(args)
 
 
@@ -449,7 +482,7 @@ app = typer.Typer()
 @app.command()
 @U.dataclass_cli
 def prepare(args: ScriptArgs):
-    """Download the dataset and, for the bf16 train base, cast the FP8 checkpoint. Run once per node."""
+    """Download the datasets and write the checkpoints the run needs. Run once per node."""
     _prepare(args)
 
 

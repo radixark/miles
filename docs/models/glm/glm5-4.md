@@ -33,13 +33,24 @@ Use the GLM-5.4 image on every node. It carries this recipe and the SGLang and M
 docker pull radixark/miles:glm-5.4
 ```
 
-Download the FP8 checkpoint to the same path on every node, then let `prepare` fetch the training and evaluation sets:
+Put the FP8 checkpoint at the same path on every node, then let `prepare` fetch the training and evaluation sets. H200 needs `GLM-5.4-FP8`, which has one scale per 128 x 128 block. `zai-org/GLM-5.4` itself is MXFP8, which H200 cannot serve and which `prepare` refuses to cast.
 
 ```bash
-hf download zai-org/GLM-5.4 --local-dir /scratch/GLM-5.4
+hf download zai-org/GLM-5.4-FP8 --local-dir /scratch/GLM-5.4
 
 python scripts/run_glm_loop_754b_lora.py prepare --model-dir /scratch --train-base fp8
 ```
+
+`prepare` can also make it from the BF16 release:
+
+```bash
+hf download zai-org/GLM-5.4-BF16 --local-dir /scratch/GLM-5.4-BF16-release
+
+python scripts/run_glm_loop_754b_lora.py prepare --model-dir /scratch --train-base fp8 \
+  --bf16-source /scratch/GLM-5.4-BF16-release
+```
+
+Against the FP8 checkpoint used for the results on this page, 99.96% of the quantized values are identical and the rest are one rounding step apart.
 
 The torchtitan trainer can keep the frozen base in FP8 (`--train-base fp8`), so it needs nothing else. The Megatron trainer loads BF16. For it, run `prepare` without `--train-base fp8` once per node: it casts the checkpoint to `/scratch/GLM-5.4-bf16`, which takes 1.5 TB and about half an hour.
 

@@ -1,3 +1,4 @@
+import json
 import subprocess
 
 import pytest
@@ -68,6 +69,38 @@ def test_prepare_completes_the_cast_with_the_files_the_engines_read(monkeypatch,
 
     assert {path.name for path in cast.iterdir()} == served | {"config.json"}
     assert (cast / "config.json").read_text() == "cast"
+
+
+def test_prepare_makes_the_fp8_checkpoint_from_the_bf16_release_before_the_cast(monkeypatch, tmp_path):
+    fp8, release = tmp_path / "GLM-5.4", tmp_path / "release"
+    commands = _commands(monkeypatch, tmp_path, "prepare", {"model_dir": str(tmp_path), "bf16_source": str(release)})
+
+    (convert,) = [i for i, command in enumerate(commands) if "convert_hf_to_fp8.py" in command]
+    (cast,) = [i for i, command in enumerate(commands) if "fp8_cast_bf16.py" in command]
+    assert convert < cast
+    assert f"--model-dir {release} --save-dir {fp8} --block-size 128 128 " in commands[convert]
+    assert f"--input-fp8-hf-path {fp8} " in commands[cast]
+
+    # the engines must not take the fp32 scales for power-of-two ones, nor quantize the vision tower
+    fp8.mkdir(exist_ok=True)
+    written = {"quant_method": "fp8", "scale_fmt": "ue8m0", "modules_to_not_convert": ["lm_head"]}
+    (fp8 / "config.json").write_text(json.dumps({"quantization_config": written}))
+    (edit,) = [command for command in commands[convert:cast] if "config.json" in command]
+    subprocess.run(edit, shell=True, check=True)
+    assert json.loads((fp8 / "config.json").read_text())["quantization_config"] == {
+        "quant_method": "fp8",
+        "modules_to_not_convert": ["lm_head", "visual"],
+    }
+
+
+def test_prepare_does_not_overwrite_a_downloaded_checkpoint(monkeypatch, tmp_path):
+    downloaded = tmp_path / "GLM-5.4" / "config.json"
+    downloaded.parent.mkdir()
+    downloaded.write_text("{}")
+
+    with pytest.raises(AssertionError, match="is not a finished conversion"):
+        _commands(monkeypatch, tmp_path, "prepare", {"model_dir": str(tmp_path), "bf16_source": "/release"})
+    assert downloaded.exists()
 
 
 def test_the_fp8_train_base_is_refused_for_a_bf16_checkpoint(monkeypatch, tmp_path):
