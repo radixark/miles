@@ -259,9 +259,10 @@ def _send_to_colocated_engine(
 
 @contextmanager
 def _ipc_shareable_allocations() -> Iterator[None]:
-    """Allocate from ordinary segments inside: torch shares an expandable segment through `pidfd_open` on
-    this process's pid, which an engine in another PID namespace (another Kubernetes pod) cannot resolve,
-    while an ordinary segment shares through a CUDA IPC handle that names no process."""
+    """Allocate from ordinary segments inside: torch shares an expandable segment by copying this process's
+    fds through `pidfd_open` and `pidfd_getfd`, which need ptrace access to this process that an engine in
+    another Kubernetes pod is not guaranteed, while an ordinary segment shares through a CUDA IPC handle that
+    names no process."""
     # torch before 2.12, as in the ROCm image, has no settings getter, so the bucket keeps the process's settings
     get_settings = getattr(torch._C, "_accelerator_getAllocatorSettings", None)  # config-access-exempt: older torch
     settings = get_settings() if get_settings is not None else ""

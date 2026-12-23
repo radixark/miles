@@ -6,7 +6,7 @@ import sys
 import time
 from contextlib import ExitStack
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from pydantic import Field
@@ -51,16 +51,21 @@ class ProcessSignalReceipt(FrozenStrictBaseModel):
 def observe_processes(*, pod_uid: str, pattern: str) -> ProcessTarget:
     assert os.environ[POD_UID_ENV_VAR] == pod_uid, "Pod identity changed"
     matcher = re.compile(pattern)
+    own_cgroup = _cgroup("self")
     processes = []
     for path in Path("/proc").iterdir():
         if not path.name.isdigit() or int(path.name) in {1, os.getpid(), os.getppid()}:
             continue
         try:
+            # A colocated pod shares the host pid namespace, so /proc also lists other pods' processes
+            if not _is_within(_cgroup(path.name), own_cgroup):
+                continue
             start_ticks = _start_ticks(int(path.name))
             command = (path / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
             if matcher.search(command) and _start_ticks(int(path.name)) == start_ticks:
                 processes.append(ProcessIdentity(pid=int(path.name), start_ticks=start_ticks))
-        except FileNotFoundError:
+        # A process reaped mid-scan: ENOENT before its /proc files open, ESRCH after
+        except (FileNotFoundError, ProcessLookupError):
             continue
     _log(f"Observed pids {sorted(process.pid for process in processes)} matching {pattern!r} in pod {pod_uid}")
     return ProcessTarget(
@@ -167,6 +172,18 @@ def _wait_process_stopped(*, pid: int, pidfd: int, timeout_seconds: float) -> No
         time.sleep(0.01)
     _log(f"Timed out waiting for pid {pid} to stop")
     raise TimeoutError("Fault target did not stop after witness initialization")
+
+
+def _cgroup(pid: str) -> PurePosixPath:
+    for line in (Path("/proc") / pid / "cgroup").read_text().splitlines():
+        if line.startswith("0::"):
+            return PurePosixPath(line.removeprefix("0::"))
+    raise AssertionError("No cgroup v2 membership")
+
+
+def _is_within(cgroup: PurePosixPath, root: PurePosixPath) -> bool:
+    # In a private cgroup namespace, cgroups outside it read as /../...
+    return ".." not in cgroup.parts and cgroup.is_relative_to(root)
 
 
 def _start_ticks(pid: int) -> int:

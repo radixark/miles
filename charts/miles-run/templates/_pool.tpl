@@ -44,6 +44,8 @@ spec:
         {{- include "miles-run.podDefaultsFor" (dict "context" $context "gated" $gated) | nindent 8 }}
         {{- if $role }}
         hostIPC: true
+        {{- /* A CUDA IPC event handle carries its creator's pid; a same-pid opener in another pod gets CUDA_ERROR_INVALID_CONTEXT. */}}
+        hostPID: true
         {{- end }}
         {{- if $gated }}
         schedulingGates:

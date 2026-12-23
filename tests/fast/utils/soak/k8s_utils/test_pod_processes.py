@@ -1,10 +1,11 @@
 import signal
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from pydantic import ValidationError
 from tests.fast.utils.soak.k8s_utils.pod_fakes import _FakeProcKernel
+from tests.utils.soak.k8s_utils import pod_processes
 from tests.utils.soak.k8s_utils.pod_processes import (
     ProcessIdentity,
     ProcessSignal,
@@ -128,6 +129,52 @@ class TestObserveProcesses:
         (kernel.root / "proc" / "60").mkdir()
 
         assert [process.pid for process in observe_processes(pod_uid="uid-pod-a", pattern=_PATTERN).processes] == [50]
+
+    def test_a_process_reaped_between_open_and_read_is_skipped(
+        self, kernel: _FakeProcKernel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Under hostPID the scan covers every process on the node, so a read hitting a reaped task is routine."""
+        kernel.add(50, cmdline="sglang::scheduler")
+        kernel.add(60, cmdline="sglang::scheduler")
+        read_cgroup = pod_processes._cgroup
+
+        def reaped_after_open(pid: str) -> PurePosixPath:
+            if pid == "60":
+                raise ProcessLookupError(3, "No such process")
+            return read_cgroup(pid)
+
+        monkeypatch.setattr(pod_processes, "_cgroup", reaped_after_open)
+
+        assert [process.pid for process in observe_processes(pod_uid="uid-pod-a", pattern=_PATTERN).processes] == [50]
+
+    @pytest.mark.parametrize(
+        ("own_cgroup", "own_children", "other_pods"),
+        [
+            pytest.param(
+                "/", ["/ray-worker"], ["/../kubepods-pod-b.slice/cri-b.scope", "/.."], id="private_cgroup_namespace"
+            ),
+            pytest.param(
+                "/kubepods/pod-a/c1",
+                ["/kubepods/pod-a/c1/ray-worker"],
+                ["/kubepods/pod-b/c2", "/kubepods/pod-a/c10", "/kubepods"],
+                id="host_cgroup_namespace",
+            ),
+        ],
+    )
+    def test_only_processes_in_its_own_cgroup_are_targets(
+        self, kernel: _FakeProcKernel, own_cgroup: str, own_children: list[str], other_pods: list[str]
+    ) -> None:
+        """A colocated pod sees every process on the node, and another pod's engines must never be signalled."""
+        kernel.set_own_cgroup(own_cgroup)
+        kernel.add(50, cmdline="sglang::scheduler", cgroup=own_cgroup)
+        for offset, cgroup in enumerate(own_children):
+            kernel.add(60 + offset, cmdline="sglang::scheduler", cgroup=cgroup)
+        for offset, cgroup in enumerate(other_pods):
+            kernel.add(70 + offset, cmdline="sglang::scheduler", cgroup=cgroup)
+
+        observed = observe_processes(pod_uid="uid-pod-a", pattern=_PATTERN).processes
+
+        assert [process.pid for process in observed] == [50, *range(60, 60 + len(own_children))]
 
     def test_a_different_pod_uid_is_refused(self, kernel: _FakeProcKernel) -> None:
         """Observing from inside another pod incarnation would target the wrong processes."""

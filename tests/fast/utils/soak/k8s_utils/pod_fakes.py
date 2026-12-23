@@ -34,6 +34,7 @@ class _FakeProcess:
     start_ticks: int
     cmdline: str
     thread_states: dict[int, str]
+    cgroup: str = "/"
     exited: bool = False
     exits_on_stop: bool = False
     survives_kill: bool = False
@@ -54,6 +55,7 @@ class _FakeProcKernel:
         self._next_fd = _FIRST_FD
 
         self.set_boot_id(_BOOT_ID)
+        self.set_own_cgroup("/")
         self.add(1, cmdline="/sbin/init", start_ticks=_INIT_START_TICKS)
 
     def add(
@@ -75,6 +77,7 @@ class _FakeProcKernel:
         (directory / "task").mkdir(parents=True, exist_ok=True)
         (directory / "cmdline").write_bytes(process.cmdline.replace(" ", "\0").encode() + b"\0")
         (directory / "stat").write_text(_stat_line(process, state=process.thread_states[process.pid]))
+        (directory / "cgroup").write_text(f"0::{process.cgroup}\n")
         for tid, state in process.thread_states.items():
             (directory / "task" / str(tid)).mkdir(exist_ok=True)
             (directory / "task" / str(tid) / "stat").write_text(_stat_line(process, state=state))
@@ -83,6 +86,11 @@ class _FakeProcKernel:
         path = self.root / "proc" / "sys" / "kernel" / "random" / "boot_id"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"{boot_id}\n")
+
+    def set_own_cgroup(self, cgroup: str) -> None:
+        path = self.root / "proc" / "self" / "cgroup"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"0::{cgroup}\n")
 
     def restart_init(self, start_ticks: int) -> None:
         self.processes[1].start_ticks = start_ticks
