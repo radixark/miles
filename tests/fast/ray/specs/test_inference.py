@@ -718,6 +718,8 @@ class TestInferenceEngineEnvVars:
         assert envs["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] == "false"
         assert envs["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"
         assert int(envs["SGLANG_TIMEOUT_KEEP_ALIVE"]) > GeneralHttpClientProvider._LIMITS.keepalive_expiry
+        # Also stay above sgl-router/reqwest's default 90s idle pool timeout so uvicorn does not close pooled sockets first.
+        assert int(envs["SGLANG_TIMEOUT_KEEP_ALIVE"]) > 90
 
 
 class TestSpecsInferenceEngine:

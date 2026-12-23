@@ -491,10 +491,11 @@ def compute_inference_engine_env_vars(args, *, pp_size: int, health_check_timeou
             "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
             "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
             "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
-            # Keep server-side idle closure well after the HTTP client's default 5s expiry. Engines Miles does not
-            # launch (--rollout-external-engine-addrs, custom providers) keep SGLang's 5s and can still race the
-            # client: https://github.com/radixark/miles/pull/3982
-            "SGLANG_TIMEOUT_KEEP_ALIVE": "60",
+            # Keep server-side idle closure well after both httpx's 5s expiry and sgl-router/reqwest's default
+            # 90s idle pool timeout so uvicorn does not race pooled connections. Engines Miles does not launch
+            # (--rollout-external-engine-addrs, custom providers) keep SGLang's 5s and can still race the client:
+            # https://github.com/radixark/miles/pull/3987
+            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
             "SGLANG_EXPOSE_OWN_ENV_VARS": "1",
         }.items()
     }
