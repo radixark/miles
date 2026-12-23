@@ -16,6 +16,8 @@ DRIVEN_METHODS = (
     "finalize_weights_export",
     "export_hf",
     "update_weights",
+    "stage_weights",
+    "release_staged_weights",
     "get_deployment_identity",
     "get_train_parallel_config",
     "get_cell_statuses",
