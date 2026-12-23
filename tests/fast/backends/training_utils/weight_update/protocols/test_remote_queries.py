@@ -79,12 +79,8 @@ class TestQueriesGiveUpOnBrokenCells:
 
         assert server_args_by_engine_ind == {0: None}
         assert (
-            model_replica_module.query_runner_roles(
-                {cell.cell_id: cell},
-                [cell.cell_id],
-                assignments,
-                "all",
-                server_args_by_engine_ind=server_args_by_engine_ind,
+            model_replica_module.resolve_runner_roles(
+                assignments, "all", server_args_by_engine_ind=server_args_by_engine_ind
             )
             == ()
         )

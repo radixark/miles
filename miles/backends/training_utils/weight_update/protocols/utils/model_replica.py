@@ -75,6 +75,7 @@ def _get_shard_layout_server_args(server_args: ServerArgs) -> dict[str, object]:
         "dtype",
         # sharding that RankParallelismConfig does not carry
         "enable_dp_lm_head",
+        "enable_dense_mlp_attn_tp",
         "moe_dense_tp_size",
         "dcp_size",
         "dcp_replicate_q_proj",
@@ -156,7 +157,7 @@ def query_engine_server_info(
 def parse_engine_server_args(raw_server_info_by_ind: Mapping[int, dict | None]) -> dict[int, ServerArgs | None]:
     """Build local ServerArgs from the filtered layout inputs. Errored engines stay None."""
     return {
-        rollout_engine_ind: None if data is None else ServerArgs(**data)
+        rollout_engine_ind: None if data is None else create_server_args_from_dict(data)
         for rollout_engine_ind, data in raw_server_info_by_ind.items()
     }
 
@@ -218,7 +219,7 @@ def _query_config(
 
 
 def _replica_server_args(data: dict) -> dict:
-    # Filter before the Gloo broadcast. Replicas never serve requests or use engine credentials.
+    # /server_info reports credentials and watermark secrets as "<redacted>", and a replica uses none of them
     fields = set(_record_field_names(ServerArgs)) - {
         "api_key",
         "admin_api_key",
@@ -256,15 +257,13 @@ def _assert_expert_placement_reproducible(server_args: ServerArgs, rollout_engin
     )
 
 
-def query_runner_roles(
-    cell_updaters_of_cell_id: dict[str, _RolloutCellUpdater],
-    engine_cell_ids: Sequence[str],
+def resolve_runner_roles(
     assignments: Sequence[RolloutEngineRankAssignment],
     selector: str,
     *,
     server_args_by_engine_ind: Mapping[int, ServerArgs | None],
 ) -> tuple[str, ...]:
-    """Return target-first update roles, requiring the same roles on every assigned engine."""
+    """Return the target-first update roles of one engine layout, () if none of its engines can be queried."""
     distinct_runner_roles = {
         _select_runner_roles(server_args, selector)
         for assignment in assignments
@@ -274,8 +273,8 @@ def query_runner_roles(
     if not distinct_runner_roles:
         return ()
     assert len(distinct_runner_roles) == 1, (
-        f"the rollout engines run different model runners {sorted(distinct_runner_roles)}, but one update writes the "
-        "same runners on each; a draft would go unwritten on some engines or be queried on engines without one"
+        f"rollout engines of one layout run different model runners {sorted(distinct_runner_roles)}; a draft would go "
+        "unwritten on some engines or be queried on engines without one"
     )
     (runner_roles,) = distinct_runner_roles
     return runner_roles

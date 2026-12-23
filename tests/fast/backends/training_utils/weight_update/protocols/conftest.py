@@ -10,7 +10,7 @@ from argparse import Namespace
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -26,6 +26,7 @@ from miles.backends.training_utils.weight_update.protocols.utils.loader_probe im
 from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_rank_assignment import (
     assign_rollout_engine_ranks_for_data_replica,
 )
+from miles.utils import distributed_utils
 
 _FAILURE_BOUND = 10.0
 _WEIGHT_NUMEL = 4
@@ -47,6 +48,7 @@ class _FakeServerArgs:
     json_model_override_args: str = "{}"
     speculative_draft_model_quantization: str | None = None
     enable_shared_experts_attn_tp: bool = False
+    enable_dense_mlp_attn_tp: bool = False
     shared_experts_tp_size: int | None = None
     api_key: str | None = None
     admin_api_key: str | None = None
@@ -65,6 +67,8 @@ class _FakeServerArgs:
     ep_join_mode: str | None = None
     elastic_ep_initial_size: int | None = None
     dwdp_size: int = 1
+    ep_size: int = 1
+    attn_dp_size: int = 1
     attn_cp_size: int = 1
     moe_dp_size: int = 1
     mm_enable_dp_encoder: bool = False
@@ -388,9 +392,52 @@ class _ProtocolCall:
             raise self.error
 
 
+class _FakeGloo:
+    """The Gloo group of trainer ranks that run as threads. A collective returns once every rank has joined it, so a
+    rank that skips one or runs another in its place fails the test instead of passing alone."""
+
+    def __init__(self, num_ranks: int) -> None:
+        self.num_ranks = num_ranks
+        self.broadcasts: list[Any] = []
+        self._local = threading.local()
+        self._barrier = threading.Barrier(num_ranks, timeout=_FAILURE_BOUND)
+        self._joined: list[Any] = [None] * num_ranks
+
+    def run_as(self, rank: int, target: Callable[[int], Any]) -> Any:
+        self._local.rank = rank
+        return target(rank)
+
+    def is_initialized(self) -> bool:
+        return True
+
+    def get_rank(self, group: Any = None) -> int:
+        # the test's own thread acts as rank 0
+        return getattr(self._local, "rank", 0)
+
+    def get_world_size(self, group: Any = None) -> int:
+        return self.num_ranks
+
+    def broadcast_object_list(self, objects: list[Any], *, src: int, group: Any) -> None:
+        objects[:] = self._join("broadcast", list(objects))[src]
+        if self.get_rank() == src:
+            self.broadcasts.append(list(objects))
+
+    def all_gather_object(self, gathered: list[Any], value: Any, *, group: Any) -> None:
+        gathered[:] = self._join("all_gather", value)
+
+    def _join(self, collective: str, value: Any) -> list[Any]:
+        self._joined[self.get_rank()] = (collective, value)
+        self._barrier.wait()
+        joined = list(self._joined)
+        self._barrier.wait()
+        assert {name for name, _ in joined} == {collective}, f"the ranks joined different collectives: {joined}"
+        return [value for _, value in joined]
+
+
 class _P2PSenderHarness:
     def __init__(self, p2p_protocol: ModuleType, monkeypatch: pytest.MonkeyPatch, p2p_transport: str) -> None:
         self._p2p_protocol = p2p_protocol
+        self._monkeypatch = monkeypatch
         self.p2p_transport = p2p_transport
         self.log: list[tuple] = []
         self.transfer_engine = _FakeTransferEngine(self.log)
@@ -402,8 +449,6 @@ class _P2PSenderHarness:
         self._protocols: list[Any] = []
         self.assignment_inputs: list[tuple[Any, list[int]]] = []
         self.first_passes = 0
-        self.data_replica_rank = 0
-        self.data_replica_size = 1
 
         mooncake_transport = sys.modules[p2p_protocol.MooncakeTransport.__module__]
         monkeypatch.setattr(mooncake_transport, "_create_transfer_engine", self._create_transfer_engine)
@@ -411,10 +456,7 @@ class _P2PSenderHarness:
             sys.modules[p2p_protocol.NixlTransport.__module__], "_create_nixl_agent", self._create_nixl_agent
         )
         monkeypatch.setattr(p2p_protocol, "assign_rollout_engine_ranks", self._assign_rollout_engine_ranks)
-        monkeypatch.setattr(p2p_protocol, "get_gloo_group", lambda: None)
-        monkeypatch.setattr(
-            p2p_protocol, "dist", SimpleNamespace(get_rank=lambda group=None: 0, is_initialized=lambda: False)
-        )
+        self._set_num_ranks(1)
         self._model_replica_module = sys.modules[p2p_protocol.query_rollout_engine_rank_configs.__module__]
         monkeypatch.setattr(self._model_replica_module, "RankParallelismConfig", _FakeRankParallelismConfig)
         monkeypatch.setattr(self._model_replica_module, "ServerArgs", _FakeServerArgs)
@@ -426,6 +468,27 @@ class _P2PSenderHarness:
             lambda buffer_nbytes, device: torch.empty(buffer_nbytes, dtype=torch.uint8, device=device),
         )
 
+    def _set_num_ranks(self, num_ranks: int) -> None:
+        self.gloo = _FakeGloo(num_ranks)
+        for module in (self._p2p_protocol, distributed_utils):
+            self._monkeypatch.setattr(module, "dist", self.gloo)
+            self._monkeypatch.setattr(module, "get_gloo_group", lambda: None)
+
+    def run_on_ranks(self, num_ranks: int, run_rank: Callable[[int], Any]) -> list[Any]:
+        """Runs `run_rank` on every trainer rank at once; returns what it returned on each, or the error it raised."""
+        self._set_num_ranks(num_ranks)
+        outcomes: list[Any] = [None] * num_ranks
+
+        def run(rank: int) -> None:
+            try:
+                outcomes[rank] = self.gloo.run_as(rank, run_rank)
+            except Exception as error:
+                outcomes[rank] = error
+
+        for call in [self.call_in_thread(functools.partial(run, rank)) for rank in range(num_ranks)]:
+            call.join()
+        return outcomes
+
     def loaded_event(self, tp_rank: int) -> threading.Event:
         return self._loaded_events.setdefault(tp_rank, threading.Event())
 
@@ -435,9 +498,10 @@ class _P2PSenderHarness:
         p2p_transfer_timeout: float = _FAILURE_BOUND,
         update_weight_buffer_size: int = 1024,
         check_weight_transfer_checksum: bool = False,
+        ft_components: tuple[str, ...] = ("weight_update",),
     ) -> Any:
         args = Namespace(
-            ft_components=["weight_update"],
+            ft_components=ft_components,
             hf_checkpoint="/model",
             p2p_transfer_timeout=p2p_transfer_timeout,
             update_weight_engine_request_timeout=_FAILURE_BOUND,
@@ -498,8 +562,8 @@ class _P2PSenderHarness:
     ) -> list[Any]:
         self.assignment_inputs.append((placement, list(engine_gpu_counts)))
         return assign_rollout_engine_ranks_for_data_replica(
-            data_replica_rank=self.data_replica_rank,
-            data_replica_size=self.data_replica_size,
+            data_replica_rank=self.gloo.get_rank(),
+            data_replica_size=self.gloo.get_world_size(),
             engine_gpu_counts=engine_gpu_counts,
             engine_layout_keys=engine_layout_keys,
         )
