@@ -275,6 +275,7 @@ class TestConnect:
         protocol.after_base_weights()
 
         assert len(protocol._runner_senders) == 2
+        assert len(p2p_sender.replicas_created) == 6
         expected_sessions = {prefill_api.session_id(r) for r in range(2)} | {
             decode_api.session_id(r) for r in range(4)
         }
@@ -714,6 +715,8 @@ class TestHeterogeneousPdP2PRegressions:
     @pytest.mark.parametrize(
         ("prefill_field", "decode_field"),
         [
+            ({"ep_size": 2}, {"ep_size": 1}),
+            ({"attn_dp_size": 2}, {"attn_dp_size": 1}),
             ({"attn_cp_size": 2}, {"attn_cp_size": 1}),
             ({"moe_dp_size": 2}, {"moe_dp_size": 1}),
             ({"mm_enable_dp_encoder": True}, {"mm_enable_dp_encoder": False}),
@@ -783,6 +786,27 @@ class TestHeterogeneousPdP2PRegressions:
         assert p2p_sender.transfer_engine.payload_of(decode_api.session_id(0)) == {
             decode_api.target_address(0, "w"): [2001.0, 2002.0, 2003.0, 2004.0]
         }
+
+    def test_the_transfer_buffers_fit_the_largest_param_group_of_every_layout(
+        self, p2p_sender: Any, make_rollout_api: Any, make_bucket: Any
+    ) -> None:
+        """A TP1 engine next to a TP2 engine has params twice as large; buffers sized for the TP2 engine alone would
+        fail every update."""
+        protocol = p2p_sender.make_protocol(update_weight_buffer_size=64)
+        small_api = make_rollout_api("small", gpu_count=1, moe_runner_backend="flashinfer_trtllm")
+        large_api = make_rollout_api("large", gpu_count=1, moe_runner_backend="triton")
+        p2p_sender.connect(protocol, [small_api, large_api])
+        p2p_sender.replicas_created[-1].map_hf_names = (
+            lambda hf_tensor_specs: HfNameMapping.from_hf_names_by_param_name(
+                {"w": frozenset({"hf.w", "hf.k"}), "qk": frozenset({"hf.q", "hf.k"})}
+            )
+        )
+
+        p2p_sender.begin_sync(protocol, weight_version=1)
+        protocol.send_bucket(make_bucket("hf.w", "hf.q", "hf.k"))
+        protocol.after_base_weights()
+
+        assert set(p2p_sender.transfer_engine.written_sessions()) == {small_api.session_id(0), large_api.session_id(0)}
 
     def test_pipeline_parallel_engine_is_rejected_before_replica_creation(self, p2p_sender, make_rollout_api):
         engine = make_rollout_api("external", gpu_count=2, speculative_args={"pp_size": 2})
