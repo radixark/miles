@@ -24,8 +24,13 @@ from unittest.mock import MagicMock
 
 import pytest
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.entrypoints.openai.serving_chat import (
+    OpenAIServingChat,
+    is_mistral_common_tokenizer,
+    jinja_template_reads_reasoning_content,
+)
 from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.runtime_context import get_context
 from tests.ci.ci_register import register_cpu_ci
 from transformers import AutoTokenizer
 
@@ -68,12 +73,15 @@ def _make_serving(tokenizer) -> OpenAIServingChat:
     # sglang v0.5.23 renders through a Python chat template when one is loaded; a
     # MagicMock attribute would select that path, while HF Jinja templates have None.
     serving.template_manager.python_chat_template = None
+    serving.template_manager.reasoning_config = None
     serving.use_dpsk_v32_encoding = False
     serving.chat_encoding_spec = None
     serving.is_gpt_oss = False
     serving.is_gemma4 = False
     serving.is_minimax_m3 = False
+    serving.is_gigachat4 = False
     serving.is_qwen4_tokenizer = any(cls.__name__.startswith("Qwen4Tokenizer") for cls in type(tokenizer).__mro__)
+    serving.uses_qwen4_thinking_kwargs = serving.is_qwen4_tokenizer
     # sglang v0.5.23 routes only adapter-backed specs (dsv4, dsv41, inkling)
     # through ``_encoding_adapter``; the Jinja and dsv32 paths tested here have none.
     serving._encoding_adapter = None
@@ -92,8 +100,13 @@ def _make_serving(tokenizer) -> OpenAIServingChat:
     # encode site. __init__ always sets this; mirror it here so _process_messages
     # takes the real production path instead of hitting AttributeError.
     serving._tokenizer_auto_adds_specials = len(tokenizer.encode("")) > 0
-    serving._prompt_text_round_trip_is_lossy = serving._probe_prompt_text_round_trip()
-    serving._template_reads_reasoning_content = serving._chat_template_reads_reasoning_content()
+    serving._prompt_text_round_trip_is_lossy = serving.is_qwen4_tokenizer or serving._probe_prompt_text_round_trip()
+    serving._uses_mistral_common_tokenizer = is_mistral_common_tokenizer(tokenizer)
+    serving._template_reads_reasoning_content = jinja_template_reads_reasoning_content(
+        serving._default_chat_template()
+    )
+    serving._template_states_response_format = False
+    serving._answer_frame_off = False
     serving._chat_template_cache = OrderedDict()
     return serving
 
@@ -113,7 +126,8 @@ def sglang_prompt_ids(
     request = ChatCompletionRequest(**request_data)
 
     serving = _make_serving(tokenizer)
-    result = serving._process_messages(request, is_multimodal=False)
+    with get_context().override_server_args(trust_request_chat_template=True):
+        result = serving._process_messages(request, is_multimodal=False)
     return result.prompt_ids
 
 
