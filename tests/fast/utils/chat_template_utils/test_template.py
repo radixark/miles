@@ -103,6 +103,8 @@ def _make_serving(tokenizer) -> OpenAIServingChat:
     serving._template_reads_reasoning_content = jinja_template_reads_reasoning_content(
         serving._default_chat_template()
     )
+    serving._template_states_response_format = False
+    serving._answer_frame_off = False
     serving._chat_template_cache = OrderedDict()
     return serving
 
