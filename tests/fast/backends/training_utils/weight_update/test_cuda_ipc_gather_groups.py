@@ -67,6 +67,8 @@ def _update_every_layout(rank: int, world_size: int, port: int) -> None:
             for engine, (offset, count) in zip(engines, layout, strict=True):
                 expected = [[f"rank{r}" for r in range(offset, offset + count)]] if rank == offset else []
                 assert engine.payloads == expected, f"{layout=} {rank=}"
+            # The world group, plus this rank's gather group if an engine covers it.
+            assert len(dist.distributed_c10d._world.pg_map) == 1 + protocol.is_sender, f"{layout=} {rank=}"
     dist.destroy_process_group()
 
 

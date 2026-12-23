@@ -140,6 +140,8 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
     def _create_ipc_gather_groups(self, layout: list[tuple[int, int]]) -> None:
         """One gather group per colocated engine, given as (GPU offset, GPU count). ``new_group`` is collective over
         the trainer world, so every rank creates every group; a rank that no engine covers keeps none."""
+        if self._ipc_gather_group is not None:
+            dist.destroy_process_group(self._ipc_gather_group)
         self._ipc_gather_group = None
         self._ipc_gather_src = None
         for offset, count in layout:
