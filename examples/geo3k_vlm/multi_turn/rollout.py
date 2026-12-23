@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-import importlib
-import importlib.util
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from examples.geo3k_vlm.multi_turn.base_env import BaseInteractionEnv
+from examples.geo3k_vlm.multi_turn.base_env import (
+    DEFAULT_ENV_MODULE,
+    BaseInteractionEnv,
+    build_env,
+    load_env_module,
+)
 
 # When executed as a module: python -m examples.geo3k_vlm.multi_turn.rollout
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
@@ -25,8 +26,6 @@ from miles.utils.media_refs import collect_media_refs
 from miles.utils.processing_utils import encode_image_for_rollout_engine
 from miles.utils.types import Sample
 
-DEFAULT_ENV_MODULE = "examples.geo3k_vlm.multi_turn.env_geo3k"
-
 
 class Geo3kConfig(BaseConfig):
     max_turns: A[int, Arg()]
@@ -38,33 +37,6 @@ DUMMY_MESSAGES = [
     {"role": "system", "content": "You are a helpful assistant."},
     {"role": "user", "content": "I am a user."},
 ]
-
-
-def _load_env_module(env_path: str | None):
-    """Load the interaction environment module from a module path or a file path."""
-    target = env_path or DEFAULT_ENV_MODULE
-    module_path = Path(target)
-    if module_path.suffix == ".py" and module_path.exists():
-        spec = importlib.util.spec_from_file_location(f"rollout_env_{module_path.stem}", module_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot import environment module from {module_path}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        return module
-    return importlib.import_module(target)
-
-
-def _build_env(env_module, sample: Sample, args: Any):
-    """Instantiate the interaction environment using the provided module."""
-    build_fn = env_module.build_env
-    if not callable(build_fn):
-        raise ValueError("Environment module must expose a callable `build_env(sample, args)`.")
-    try:
-        return build_fn(sample=sample, args=args)
-    except TypeError:
-        # Fallback to positional signature
-        return build_fn(sample, args)
 
 
 def _encode_observation_for_generation(
@@ -166,13 +138,13 @@ def _merge_multimodal_train_inputs(chunks: list[dict | None]) -> dict | None:
 
 
 def _initialize_resources(args: Any, sample: Sample):
-    env_module = _load_env_module(args.rollout_interaction_env_path)
+    env_module = load_env_module(args.rollout_interaction_env_path)
     max_turns = args.max_turns
     if max_turns is None:
         raise ValueError("max_turns must be set with --max-turns.")
     url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
     sample.metadata = sample.metadata or {}
-    env = _build_env(env_module, sample, args)
+    env = build_env(env_module, sample, args)
     config = {"max_turns": max_turns}
     return env, env_module, config, url
 
