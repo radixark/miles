@@ -30,6 +30,7 @@ from sglang.srt.entrypoints.openai.serving_chat import (
     jinja_template_reads_reasoning_content,
 )
 from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.runtime_context import get_context
 from tests.ci.ci_register import register_cpu_ci
 from transformers import AutoTokenizer
 
@@ -124,7 +125,8 @@ def sglang_prompt_ids(
     request = ChatCompletionRequest(**request_data)
 
     serving = _make_serving(tokenizer)
-    result = serving._process_messages(request, is_multimodal=False)
+    with get_context().override_server_args(trust_request_chat_template=True):
+        result = serving._process_messages(request, is_multimodal=False)
     return result.prompt_ids
 
 
