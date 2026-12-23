@@ -32,12 +32,16 @@ from miles.ray.rollout.eval_fleet import EvalFleetInfo
 from miles.ray.rollout.inference_controller import InferenceController, UpdatableEngines
 from miles.ray.rollout.server_cell import ServerCellMetadata
 from miles.ray.train.init_request import TrainerControllerInitRequest
-from miles.ray.train_actor import WeightUpdateOutput
+from miles.ray.train_actor import StagedWeights, WeightUpdateOutput
 from miles.rollout.session.types import SessionServerInstance
 from miles.utils.args.runtime import AllConfig
 from miles.utils.audit_utils.checksum_utils import ChecksumCollectionFailure
+from miles.utils.audit_utils.event_logger.logger import EventLogger, read_events, set_event_logger
+from miles.utils.audit_utils.event_logger.models import WeightUpdateResultEvent
+from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.context_lock import ContextLock
 from miles.utils.init_once import InitState
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.workers.types import DeployComponent, DeploymentIdentity
 from miles.utils.workers.worker_spec import HostAndPort
@@ -1889,3 +1893,164 @@ class TestNodeSortKeys:
     def test_a_node_rank_that_is_not_a_non_negative_integer_is_refused(self, rank):
         with pytest.raises(RuntimeError, match="must be one non-negative integer on every Ray node"):
             placement_group_module._node_sort_keys([("10.0.0.1", "0"), ("10.0.0.2", rank)])
+
+
+class TestCoordinatedWeightUpdate:
+    @staticmethod
+    def _args(**overrides):
+        defaults = dict(
+            update_weight_transfer_mode="tpu-sync",
+            debug_train_only=False,
+            debug_rollout_only=False,
+            log_inference_engine_weight_checksums=False,
+            ci_test=False,
+        )
+        defaults.update(overrides)
+        return resolve_parse_boundary_configs(Namespace(**{**parser_defaults(), **defaults}))
+
+    @staticmethod
+    def _info(cell_ids=("cell-0", "cell-1")):
+        engines = [SimpleNamespace(get_weight_version=AsyncMock(return_value="4")) for _ in cell_ids]
+        return UpdatableEngines(
+            rollout_engines=engines,
+            engine_gpu_counts=[2] * len(cell_ids),
+            engine_gpu_offsets=[2 * i for i in range(len(cell_ids))],
+            engine_cell_ids=list(cell_ids),
+            snapshot_cell_id_to_hashes={cid: f"h-{cid}" for cid in cell_ids},
+        )
+
+    @staticmethod
+    def _staged_output(*, version: int = 4, weights_bound: bool = True) -> WeightUpdateOutput:
+        return WeightUpdateOutput(
+            weight_version=version,
+            failed_cell_ids=(),
+            debug_trainer_load_state_timestamp=42.5,
+            debug_weight_update_id="upd-4",
+            staged_weights=StagedWeights(
+                manifest=(("model.layers.0.weight", (4, 8), "bfloat16"),),
+                num_trainer_ranks=2,
+                weights_bound=weights_bound,
+            ),
+        )
+
+    async def test_mode_and_coordinator_presence_must_match(self) -> None:
+        from miles.ray.placement_group import update_weights
+
+        with pytest.raises(RuntimeError, match="requires a TpuSyncCoordinator"):
+            await update_weights(self._args(), MagicMock(), MagicMock(), MagicMock())
+        with pytest.raises(ValueError, match="only be passed"):
+            await update_weights(
+                self._args(update_weight_transfer_mode="broadcast"),
+                MagicMock(),
+                MagicMock(),
+                MagicMock(),
+                tpu_sync_coordinator=MagicMock(),
+            )
+
+    async def test_blocking_update_commits_once_and_emits_result_event(self, tmp_path) -> None:
+        from miles.ray.placement_group import update_weights
+
+        events: list[str] = []
+        info = self._info()
+        info.rollout_engines[0].get_weight_version = AsyncMock(return_value="0")
+
+        actor = MagicMock()
+        actor.stage_weights = AsyncMock(
+            side_effect=lambda **_kw: events.append("stage") or self._staged_output(version=4)
+        )
+        actor.release_staged_weights = AsyncMock(side_effect=lambda: events.append("release"))
+
+        coordinator = MagicMock()
+        coordinator.controller_address = "10.0.0.1:5000"
+        coordinator.publish = AsyncMock(
+            side_effect=lambda *_a, **_kw: events.append("publish")
+            or WeightUpdateOutput(weight_version=4, failed_cell_ids=("cell-0",))
+        )
+
+        inference = MagicMock()
+        inference.start_update_weights = AsyncMock(side_effect=lambda **_kw: events.append("start") or info)
+        inference.end_update_weights = AsyncMock(side_effect=lambda **_kw: events.append("end") or [])
+        inference.abort_update_weights = AsyncMock()
+
+        executor = MagicMock()
+        executor.set_weight_version = AsyncMock(side_effect=lambda v, **_kw: events.append(f"exec_ver:{v}"))
+
+        set_event_logger(EventLogger(log_dir=tmp_path, source=SimpleProcessIdentity(component="main")))
+        try:
+            await update_weights(
+                self._args(ci_test=True),
+                actor,
+                executor,
+                inference,
+                rollout_id=3,
+                tpu_sync_coordinator=coordinator,
+            )
+            [event] = [e for e in read_events(tmp_path) if isinstance(e, WeightUpdateResultEvent)]
+        finally:
+            set_event_logger(None)
+
+        assert events == ["start", "stage", "publish", "release", "end", "exec_ver:4"]
+        assert event.candidate_version == 4
+        assert event.published_version == 4
+        assert event.updated_cell_ids == ["cell-1"]
+        assert event.failed_cell_ids == ["cell-0"]
+        assert event.debug_weight_update_id == "upd-4"
+        assert event.debug_trainer_load_state_timestamp == 42.5
+        inference.abort_update_weights.assert_not_awaited()
+
+    async def test_all_cells_failed_aborts_without_committing_or_logging_event(self, tmp_path) -> None:
+        from miles.ray.placement_group import update_weights
+
+        info = self._info()
+        actor = MagicMock(
+            stage_weights=AsyncMock(return_value=self._staged_output()),
+            release_staged_weights=AsyncMock(),
+        )
+        coordinator = MagicMock(
+            controller_address="10.0.0.1:5000",
+            publish=AsyncMock(return_value=WeightUpdateOutput(weight_version=4, failed_cell_ids=("cell-0", "cell-1"))),
+        )
+        inference = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(),
+            abort_update_weights=AsyncMock(),
+        )
+        executor = MagicMock(set_weight_version=AsyncMock())
+
+        set_event_logger(EventLogger(log_dir=tmp_path, source=SimpleProcessIdentity(component="main")))
+        try:
+            with pytest.raises(NonRetryableError, match="No inference cell received"):
+                await update_weights(
+                    self._args(), actor, executor, inference, rollout_id=3, tpu_sync_coordinator=coordinator
+                )
+            assert [e for e in read_events(tmp_path) if isinstance(e, WeightUpdateResultEvent)] == []
+        finally:
+            set_event_logger(None)
+
+        actor.release_staged_weights.assert_awaited_once()
+        inference.abort_update_weights.assert_awaited_once()
+        inference.end_update_weights.assert_not_awaited()
+        executor.set_weight_version.assert_not_awaited()
+
+    async def test_publish_timeout_releases_weights_and_preserves_primary_error_on_cleanup_failure(self) -> None:
+        from miles.ray.placement_group import update_weights
+
+        info = self._info()
+        actor = MagicMock(
+            stage_weights=AsyncMock(return_value=self._staged_output()),
+            release_staged_weights=AsyncMock(side_effect=RuntimeError("unbind boom")),
+        )
+        coordinator = MagicMock(
+            controller_address="10.0.0.1:5000",
+            publish=AsyncMock(side_effect=TimeoutError("transfer timed out")),
+        )
+        inference = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            abort_update_weights=AsyncMock(),
+        )
+
+        with pytest.raises(TimeoutError, match="transfer timed out") as exc_info:
+            await update_weights(self._args(), actor, MagicMock(), inference, tpu_sync_coordinator=coordinator)
+
+        assert any("unbind boom" in note for note in exc_info.value.__notes__)
+        inference.abort_update_weights.assert_awaited_once()

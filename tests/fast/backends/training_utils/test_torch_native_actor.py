@@ -19,7 +19,10 @@ from miles.backends.training_utils.torch_native import actor as base_module
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
 from miles.backends.training_utils.torch_native.offload import _map_optimizer_state
 from miles.backends.training_utils.torch_native.step_runner import LinearStepRunner, StepMetrics
+from miles.backends.training_utils.weight_update.protocols.tpu_sync import UpdateWeightTpuSync
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
+from miles.ray.rollout.inference_controller import UpdatableEngines
+from miles.ray.train_actor import StagedWeights
 from miles.utils.timer import Timer
 
 register_cpu_ci(est_time=25, suite="stage-a-cpu", labels=[])
@@ -662,3 +665,50 @@ def test_train_forwards_weight_updater_pop_metrics_to_perf_log(monkeypatch: pyte
     actor.weight_updater = None
     actor.train(rollout_id=8, rollout_data_ref=None)
     assert recorded[1]["extra_metrics"] == {}
+
+
+def test_stage_weights_bumps_version_on_success_and_unbinds_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    actor = _Provider()
+    actor.args = SimpleNamespace(debug_train_only=False, debug_rollout_only=False, colocate=False)
+    actor._published_weight_version = 3
+    protocol = MagicMock(spec=UpdateWeightTpuSync)
+    staged = StagedWeights(manifest=(("w", (2, 2), "bfloat16"),), num_trainer_ranks=1, weights_bound=True)
+    protocol.pop_staged_weights.return_value = staged
+    actor.weight_updater = MagicMock(protocol=protocol)
+    actor.weight_updater.update_weights.return_value = True
+    info = UpdatableEngines([], [], [], [], {})
+
+    monkeypatch.setattr(base_module, "print_memory", lambda _msg: None)
+    monkeypatch.setattr(base_module, "get_gloo_group", lambda: None)
+    barrier = MagicMock()
+    monkeypatch.setattr(base_module.dist, "barrier", barrier)
+
+    out = actor.stage_weights(info, "10.0.0.1:5000", export_dir="/tmp/exp")
+    assert out.weight_version == 4
+    assert out.staged_weights == staged
+    assert actor._published_weight_version == 4
+    protocol.configure_stage.assert_called_once_with(controller_address="10.0.0.1:5000")
+    actor.weight_updater.update_weights.assert_called_once_with(weight_version=4, export_dir="/tmp/exp")
+
+    actor.release_staged_weights()
+    protocol.unbind_weights.assert_called_once_with()
+    barrier.assert_called_once_with(group=None)
+
+    actor.weight_updater.update_weights.return_value = False
+    protocol.pop_staged_weights.return_value = None
+    skipped = actor.stage_weights(info, "10.0.0.1:5000")
+    assert skipped.weight_version is None
+    assert actor._published_weight_version == 4
+
+    protocol.unbind_weights.reset_mock()
+    actor.weight_updater.update_weights.side_effect = RuntimeError("stream boom")
+    with pytest.raises(RuntimeError, match="stream boom"):
+        actor.stage_weights(info, "10.0.0.1:5000")
+    protocol.unbind_weights.assert_called_once_with()
+    assert actor._published_weight_version == 4
+
+    actor.weight_updater.protocol = object()
+    with pytest.raises(TypeError, match="UpdateWeightTpuSync"):
+        actor.stage_weights(info, "10.0.0.1:5000")
+    with pytest.raises(TypeError, match="UpdateWeightTpuSync"):
+        actor.release_staged_weights()

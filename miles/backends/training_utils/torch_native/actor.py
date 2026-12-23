@@ -41,10 +41,11 @@ from miles.backends.training_utils.replay import routing_replay
 from miles.backends.training_utils.torch_native.offload import move_train_state
 from miles.backends.training_utils.torch_native.step_runner import StepRunner
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
+from miles.backends.training_utils.weight_update.protocols.tpu_sync import UpdateWeightTpuSync
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.rollout.train_data_conversion import process_rollout_data_shard
-from miles.ray.train_actor import TrainRayActor, WeightUpdateOutput
+from miles.ray.train_actor import StagedWeights, TrainRayActor, WeightUpdateOutput
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.dp_schedule import TrainParallelConfig
@@ -466,6 +467,54 @@ class TorchNativeTrainRayActor(TrainRayActor):
         if self.args.colocate:
             clear_memory()
         return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
+
+    @timer
+    def stage_weights(
+        self,
+        info: UpdatableEngines,
+        controller_address: str,
+        *,
+        export_dir: str | None = None,
+    ) -> WeightUpdateOutput:
+        if self.args.debug_train_only or self.args.debug_rollout_only:
+            return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
+        protocol = self.weight_updater.protocol
+        if not isinstance(protocol, UpdateWeightTpuSync):
+            raise TypeError(f"stage_weights requires UpdateWeightTpuSync, got {type(protocol).__name__}")
+        self.weight_updater.reconnect_if_needed(info)
+        print_memory("before stage_weights")
+        next_version = self._published_weight_version + 1
+        protocol.configure_stage(controller_address=controller_address)
+        try:
+            staged = self.weight_updater.update_weights(weight_version=next_version, export_dir=export_dir)
+            staged_weights: StagedWeights | None = protocol.pop_staged_weights()
+        except BaseException:
+            protocol.unbind_weights()
+            raise
+        print_memory("after stage_weights")
+        if not staged:
+            return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
+        if staged_weights is None:
+            raise RuntimeError("[tpu-sync] weight staging completed without producing StagedWeights metadata")
+        # Keep _published_weight_version on the trainer so save_model() stays unchanged: saves only run
+        # after publish settles, and a failed publish stops the run without saving.
+        self._published_weight_version = next_version
+        if self.args.colocate and not staged_weights.weights_bound:
+            clear_memory()
+        return WeightUpdateOutput(
+            weight_version=self._published_weight_version,
+            failed_cell_ids=(),
+            staged_weights=staged_weights,
+        )
+
+    def release_staged_weights(self) -> None:
+        protocol = self.weight_updater.protocol
+        if not isinstance(protocol, UpdateWeightTpuSync):
+            raise TypeError(f"release_staged_weights requires UpdateWeightTpuSync, got {type(protocol).__name__}")
+        protocol.unbind_weights()
+        dist.barrier(group=get_gloo_group())
+        if self.args.colocate:
+            clear_memory()
 
 
 def _published_weight_version_path(directory: str, *, rollout_id: int) -> Path:
