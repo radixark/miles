@@ -624,8 +624,11 @@ async def start_coordinated_weight_update(
             replay_checkpoint_dir = os.path.join(
                 args.check_weight_update_replay_dir, f"weight_v{staged_output.weight_version}"
             )
+            # export_hf is unbounded on the non-coordinated path; exclude it from the sync deadline.
+            export_t0 = time.monotonic()
             # the id only names a default export path, which `path` overrides
             await actor_model.export_hf(0 if rollout_id is None else rollout_id, replay_checkpoint_dir)
+            deadline += time.monotonic() - export_t0
     except BaseException as error:
         if replay_checkpoint_dir is not None:
             # a failed export may have written part of the checkpoint, or nothing
