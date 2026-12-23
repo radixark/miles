@@ -122,14 +122,25 @@ class TestWhatATrainStepSendsAndReturns:
         staged = StagedWeights(
             manifest=(("model.layers.0.weight", (8, 16), "bfloat16"),),
             num_trainer_ranks=4,
-            weights_bound=True,
         )
-        output = WeightUpdateOutput(weight_version=3, failed_cell_ids=(), staged_weights=staged)
+        output = WeightUpdateOutput(
+            weight_version=3,
+            failed_cell_ids=(),
+            staged_weights=staged,
+            metrics=(("tpu_sync/d2h_net_s", 1.25),),
+        )
 
         restored = spec.serializer.decode_result(spec.serializer.encode_result(output))
 
         assert restored == output
         assert len({output, restored}) == 1
+
+    def test_release_staged_weights_accepts_optional_metrics_over_rpc(self):
+        spec = collect_rpc_method_specs(TrainRayActor)["release_staged_weights"]
+        metrics = {"tpu_sync/d2h_net_s": 1.25, "tpu_sync/engine_install_s": 0.5}
+
+        assert spec.serializer.decode_query(spec.serializer.encode_query({"metrics": metrics})) == {"metrics": metrics}
+        assert spec.serializer.decode_query(spec.serializer.encode_query({"metrics": None})) == {"metrics": None}
 
 
 def _init_query(**overrides: object) -> dict[str, object]:

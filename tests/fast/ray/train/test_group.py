@@ -2107,7 +2107,7 @@ class TestWeightUpdateResultEvent:
         """Coordinated staging stamps update metadata without emitting the commit event."""
         from miles.ray.train_actor import StagedWeights
 
-        staged = StagedWeights(manifest=(("w", (2, 2), "bfloat16"),), num_trainer_ranks=2, weights_bound=True)
+        staged = StagedWeights(manifest=(("w", (2, 2), "bfloat16"),), num_trainer_ranks=2)
         group = TrainerController.__new__(TrainerController)
         group.args = _make_broadcast_args()
         group._trainer_id = "trainer-0"
@@ -2128,9 +2128,11 @@ class TestWeightUpdateResultEvent:
         assert out.debug_weight_update_id is not None
         assert group._staged_cell is cell
 
-        await group.release_staged_weights()
+        publish_metrics = {"tpu_sync/d2h_net_s": 2.5}
+        await group.release_staged_weights(metrics=publish_metrics)
         assert group._staged_cell is None
         assert group._execute_on.await_args_list[1].args == (cell, "release_staged_weights")
+        assert group._execute_on.await_args_list[1].kwargs["metrics"] == publish_metrics
 
     async def test_a_skipped_broadcast_logs_no_published_version(self, _event_log_dir: Path):
         """Workers that skipped the broadcast answer no version, which must not be recorded as published."""

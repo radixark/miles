@@ -667,16 +667,19 @@ def test_train_forwards_weight_updater_pop_metrics_to_perf_log(monkeypatch: pyte
     assert recorded[1]["extra_metrics"] == {}
 
 
-def test_stage_weights_bumps_version_on_success_and_unbinds_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stage_weights_bumps_version_records_timers_and_unbinds_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
     actor = _Provider()
-    actor.args = SimpleNamespace(debug_train_only=False, debug_rollout_only=False, colocate=False)
+    actor.args = SimpleNamespace()
     actor._published_weight_version = 3
     protocol = MagicMock(spec=UpdateWeightTpuSync)
-    staged = StagedWeights(manifest=(("w", (2, 2), "bfloat16"),), num_trainer_ranks=1, weights_bound=True)
+    staged = StagedWeights(manifest=(("w", (2, 2), "bfloat16"),), num_trainer_ranks=1)
     protocol.pop_staged_weights.return_value = staged
     actor.weight_updater = MagicMock(protocol=protocol)
     actor.weight_updater.update_weights.return_value = True
     info = UpdatableEngines([], [], [], [], {})
+    timer_inst = base_module.Timer()
+    timer_inst.reset()
+    timer_inst.start_time.pop("update_weights", None)
 
     monkeypatch.setattr(base_module, "print_memory", lambda _msg: None)
     monkeypatch.setattr(base_module, "get_gloo_group", lambda: None)
@@ -687,24 +690,51 @@ def test_stage_weights_bumps_version_on_success_and_unbinds_on_error(monkeypatch
     assert out.weight_version == 4
     assert out.staged_weights == staged
     assert actor._published_weight_version == 4
+    assert "update_weights" in timer_inst.start_time
     protocol.configure_stage.assert_called_once_with(controller_address="10.0.0.1:5000")
     actor.weight_updater.update_weights.assert_called_once_with(weight_version=4, export_dir="/tmp/exp")
 
-    actor.release_staged_weights()
+    publish_metrics = {
+        "tpu_sync/pause_s": 0.1,
+        "tpu_sync/init_receiver_s": 0.2,
+        "tpu_sync/prepare_receive_s": 0.0,
+        "tpu_sync/registration_s": 0.3,
+        "tpu_sync/d2h_net_s": 1.5,
+        "tpu_sync/engine_install_s": 0.4,
+        "tpu_sync/finalize_s": 0.05,
+    }
+    actor.release_staged_weights(metrics=publish_metrics)
     protocol.unbind_weights.assert_called_once_with()
     barrier.assert_called_once_with(group=None)
+    protocol.record_publish_metrics.assert_called_once()
+    assert protocol.record_publish_metrics.call_args.args == (publish_metrics,)
+    unbind_s = protocol.record_publish_metrics.call_args.kwargs["unbind_s"]
+    assert "update_weights" not in timer_inst.start_time
+    assert "update_weights" in timer_inst.log_dict()
+    assert "stage_weights" not in timer_inst.log_dict()
+    assert timer_inst.log_dict()["update_weights_implementation"] == pytest.approx(2.4 + unbind_s)
+    assert timer_inst.log_dict()["finalize_and_resume_engines"] == pytest.approx(0.05)
 
+    # Second release without an active stage stays idempotent.
+    actor.release_staged_weights(metrics=None)
+    assert "update_weights" not in timer_inst.start_time
+
+    protocol.unbind_weights.reset_mock()
     actor.weight_updater.update_weights.return_value = False
     protocol.pop_staged_weights.return_value = None
-    skipped = actor.stage_weights(info, "10.0.0.1:5000")
-    assert skipped.weight_version is None
+    with pytest.raises(RuntimeError, match="skipped unexpectedly"):
+        actor.stage_weights(info, "10.0.0.1:5000")
+    protocol.unbind_weights.assert_called_once_with()
+    assert "update_weights" not in timer_inst.start_time
     assert actor._published_weight_version == 4
 
     protocol.unbind_weights.reset_mock()
+    actor.weight_updater.update_weights.return_value = True
     actor.weight_updater.update_weights.side_effect = RuntimeError("stream boom")
     with pytest.raises(RuntimeError, match="stream boom"):
         actor.stage_weights(info, "10.0.0.1:5000")
     protocol.unbind_weights.assert_called_once_with()
+    assert "update_weights" not in timer_inst.start_time
     assert actor._published_weight_version == 4
 
     actor.weight_updater.protocol = object()

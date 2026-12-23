@@ -14,7 +14,7 @@ import pytest
 from miles.ray import tpu_sync_coordinator as coord_mod
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.tpu_sync_coordinator import TpuSyncCoordinator, create_tpu_sync_coordinator, verify_engine_version
-from miles.ray.train_actor import StagedWeights, WeightUpdateOutput
+from miles.ray.train_actor import StagedWeights
 from miles.utils import async_utils
 
 
@@ -75,6 +75,7 @@ class _FakeEngine:
         self.weight_version: str | None = None
         self.fail_handlers: set[str] = set()
         self.reject_handlers: set[str] = set()
+        self.handler_delays: dict[str, float] = {}
 
     async def pause_generation(self, mode: str) -> dict:
         self.events.append(f"pause:{self.cell_id}:{mode}")
@@ -91,6 +92,9 @@ class _FakeEngine:
     async def plugin_weight_update(self, handler: str, payload: dict, flush_cache: bool = False) -> dict:
         self.events.append(f"{handler}:{self.cell_id}")
         self.calls.append((handler, payload))
+        delay_s = self.handler_delays.get(handler, 0.0)
+        if delay_s > 0:
+            await asyncio.sleep(delay_s)
         if handler in self.fail_handlers:
             raise ConnectionError(f"{self.cell_id} failed during {handler}")
         if handler in self.reject_handlers:
@@ -128,6 +132,7 @@ def _args(**overrides) -> Namespace:
         enable_mtp_training=False,
         pause_generation_mode="in_place",
         update_weight_engine_request_timeout=30.0,
+        update_weights_timeout=120.0,
         ft_components=(),
         tpu_sync_parallelism=8,
         tpu_sync_group_size=16,
@@ -142,7 +147,6 @@ def _staged(version_tag: str = "a", *, num_ranks: int = 1) -> StagedWeights:
     return StagedWeights(
         manifest=((f"model.layers.0.weight_{version_tag}", (4, 8), "bfloat16"),),
         num_trainer_ranks=num_ranks,
-        weights_bound=True,
     )
 
 
@@ -221,7 +225,16 @@ async def test_lazy_start_dedicated_thread_and_blocking_session_order() -> None:
         assert len(servers) == 1 and servers[0].started == 1
 
         out1 = await coord.publish(_info([eng]), _staged(), weight_version=1)
-        assert out1 == WeightUpdateOutput(weight_version=1, failed_cell_ids=())
+        assert (out1.weight_version, out1.failed_cell_ids) == (1, ())
+        assert set(dict(out1.metrics)) == {
+            "tpu_sync/pause_s",
+            "tpu_sync/init_receiver_s",
+            "tpu_sync/prepare_receive_s",
+            "tpu_sync/registration_s",
+            "tpu_sync/d2h_net_s",
+            "tpu_sync/engine_install_s",
+            "tpu_sync/finalize_s",
+        }
         assert events == [
             "pause:cell-0:in_place",
             "begin:cell-0:target:True",
@@ -240,7 +253,7 @@ async def test_lazy_start_dedicated_thread_and_blocking_session_order() -> None:
 
         events.clear()
         out2 = await coord.publish(_info([eng]), _staged(), weight_version=2)
-        assert out2 == WeightUpdateOutput(weight_version=2, failed_cell_ids=())
+        assert (out2.weight_version, out2.failed_cell_ids) == (2, ())
         assert events == [
             "pause:cell-0:in_place",
             "begin:cell-0:target:True",
@@ -319,14 +332,16 @@ async def test_fault_tolerance_excludes_errored_engine_and_reports_failed_cell()
             eng1.calls.clear()
             eng1.fail_handlers.add("tpu_sync.prepare_receive")
             out2 = await coord.publish(_info([eng0, eng1]), _staged(), weight_version=2)
-            assert out2 == WeightUpdateOutput(weight_version=2, failed_cell_ids=("cell-1",))
+            assert (out2.weight_version, out2.failed_cell_ids) == (2, ("cell-1",))
             assert ctrl.transfers[-1]["dst_units"] == [f"engine-cell-0/{r}" for r in range(4)]
             assert [h for h, _ in eng0.calls] == ["tpu_sync.prepare_receive", "tpu_sync.install"]
             assert [h for h, _ in eng1.calls] == ["tpu_sync.prepare_receive"]
 
+            eng0.events.clear()
             eng0.fail_handlers.add("tpu_sync.prepare_receive")
             with pytest.raises(RuntimeError, match="failed on all rollout engines"):
                 await coord.publish(_info([eng0]), _staged(), weight_version=3)
+            assert "resume:cell-0" not in eng0.events
     finally:
         coord.close()
 
@@ -344,22 +359,82 @@ async def test_fault_tolerance_keeps_existing_cells_when_new_cell_init_fails() -
             out2 = await coord.publish(
                 _info([eng0, eng1], hashes={"cell-0": "h0", "cell-1": "h1"}), _staged(), weight_version=2
             )
-            assert out2 == WeightUpdateOutput(weight_version=2, failed_cell_ids=("cell-1",))
+            assert (out2.weight_version, out2.failed_cell_ids) == (2, ("cell-1",))
             assert [h for h, _ in eng0.calls] == ["tpu_sync.prepare_receive", "tpu_sync.install"]
     finally:
         coord.close()
 
 
-async def test_fail_fast_raises_on_single_engine_rejection_without_ft() -> None:
+async def test_fail_fast_raises_and_leaves_healthy_engines_paused() -> None:
     ctrl = _FakeController()
     eng0 = _FakeEngine(ctrl, cell_id="cell-0")
     eng1 = _FakeEngine(ctrl, cell_id="cell-1")
-    eng1.reject_handlers.add("tpu_sync.init_receiver")
     coord = TpuSyncCoordinator(_args())
     try:
         with _patch_coordinator_runtime(ctrl):
+            await coord.publish(_info([eng0, eng1]), _staged(), weight_version=1)
+            eng0.events.clear()
+            eng1.events.clear()
+            eng1.reject_handlers.add("tpu_sync.prepare_receive")
             with pytest.raises(RuntimeError, match="rejected by cell cell-1"):
+                await coord.publish(_info([eng0, eng1]), _staged(), weight_version=2)
+        assert "end:cell-0" not in eng0.events
+        assert "resume:cell-0" not in eng0.events
+        assert "resume:cell-1" not in eng1.events
+    finally:
+        coord.close()
+
+
+@pytest.mark.parametrize("enable_ft", [False, True])
+async def test_overall_deadline_stops_before_install_and_resume(enable_ft: bool) -> None:
+    ctrl = _FakeController()
+    eng0 = _FakeEngine(ctrl, cell_id="cell-0")
+    eng1 = _FakeEngine(ctrl, cell_id="cell-1")
+    ft = ("weight_update",) if enable_ft else ()
+    coord = TpuSyncCoordinator(
+        _args(update_weight_engine_request_timeout=30.0, update_weights_timeout=0.08, ft_components=ft)
+    )
+    try:
+        with _patch_coordinator_runtime(ctrl):
+            eng1.handler_delays["tpu_sync.init_receiver"] = 2.0
+            with pytest.raises(TimeoutError):
                 await coord.publish(_info([eng0, eng1]), _staged(), weight_version=1)
+            assert not coord._in_flight
+            assert ctrl.transfers == []
+            assert "tpu_sync.install:cell-0" not in eng0.events
+            assert "resume:cell-0" not in eng0.events
+            with pytest.raises(RuntimeError, match="poisoned"):
+                await coord.publish(_info([eng0, eng1]), _staged(), weight_version=2)
+    finally:
+        coord.close()
+
+
+async def test_overall_deadline_clamps_transfer_after_slow_init() -> None:
+    ctrl = _FakeController(transfer_factory=lambda _kw: _FakeTransfer(delay_s=2.0))
+    eng = _FakeEngine(ctrl, cell_id="cell-0")
+    coord = TpuSyncCoordinator(_args(update_weight_engine_request_timeout=30.0, update_weights_timeout=0.08))
+    try:
+        with _patch_coordinator_runtime(ctrl):
+            with pytest.raises(TimeoutError):
+                await coord.publish(_info([eng]), _staged(), weight_version=1)
+            assert len(ctrl.transfers) == 1
+            assert "tpu_sync.install:cell-0" not in eng.events
+            assert "resume:cell-0" not in eng.events
+            with pytest.raises(RuntimeError, match="poisoned"):
+                _ = coord.controller_address
+    finally:
+        coord.close()
+
+
+async def test_exhausted_timeout_budget_stops_before_pausing() -> None:
+    ctrl = _FakeController()
+    eng = _FakeEngine(ctrl, cell_id="cell-0")
+    coord = TpuSyncCoordinator(_args())
+    try:
+        with _patch_coordinator_runtime(ctrl):
+            with pytest.raises(TimeoutError, match="before pause_generation"):
+                await coord.publish(_info([eng]), _staged(), weight_version=1, timeout_s=0.0)
+        assert eng.events == []
     finally:
         coord.close()
 

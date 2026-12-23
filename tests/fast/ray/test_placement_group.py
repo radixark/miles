@@ -1920,7 +1920,7 @@ class TestCoordinatedWeightUpdate:
         )
 
     @staticmethod
-    def _staged_output(*, version: int = 4, weights_bound: bool = True) -> WeightUpdateOutput:
+    def _staged_output(*, version: int = 4) -> WeightUpdateOutput:
         return WeightUpdateOutput(
             weight_version=version,
             failed_cell_ids=(),
@@ -1929,7 +1929,6 @@ class TestCoordinatedWeightUpdate:
             staged_weights=StagedWeights(
                 manifest=(("model.layers.0.weight", (4, 8), "bfloat16"),),
                 num_trainer_ranks=2,
-                weights_bound=weights_bound,
             ),
         )
 
@@ -1958,13 +1957,14 @@ class TestCoordinatedWeightUpdate:
         actor.stage_weights = AsyncMock(
             side_effect=lambda **_kw: events.append("stage") or self._staged_output(version=4)
         )
-        actor.release_staged_weights = AsyncMock(side_effect=lambda: events.append("release"))
+        actor.release_staged_weights = AsyncMock(side_effect=lambda **_kw: events.append("release"))
 
+        published_metrics = (("tpu_sync/d2h_net_s", 1.25), ("tpu_sync/engine_install_s", 0.5))
         coordinator = MagicMock()
         coordinator.controller_address = "10.0.0.1:5000"
         coordinator.publish = AsyncMock(
             side_effect=lambda *_a, **_kw: events.append("publish")
-            or WeightUpdateOutput(weight_version=4, failed_cell_ids=("cell-0",))
+            or WeightUpdateOutput(weight_version=4, failed_cell_ids=("cell-0",), metrics=published_metrics)
         )
 
         inference = MagicMock()
@@ -1990,6 +1990,8 @@ class TestCoordinatedWeightUpdate:
             set_event_logger(None)
 
         assert events == ["start", "stage", "publish", "release", "end", "exec_ver:4"]
+        assert 0.0 < coordinator.publish.await_args.kwargs["timeout_s"] <= 600.0
+        actor.release_staged_weights.assert_awaited_once_with(metrics=dict(published_metrics))
         assert event.candidate_version == 4
         assert event.published_version == 4
         assert event.updated_cell_ids == ["cell-1"]
@@ -2053,4 +2055,23 @@ class TestCoordinatedWeightUpdate:
             await update_weights(self._args(), actor, MagicMock(), inference, tpu_sync_coordinator=coordinator)
 
         assert any("unbind boom" in note for note in exc_info.value.__notes__)
+        actor.release_staged_weights.assert_awaited_once_with(metrics=None)
+        inference.abort_update_weights.assert_awaited_once()
+
+    async def test_missing_stage_metadata_aborts_without_publishing(self) -> None:
+        from miles.ray.placement_group import update_weights
+
+        info = self._info()
+        actor = MagicMock(
+            stage_weights=AsyncMock(return_value=WeightUpdateOutput(weight_version=None, failed_cell_ids=())),
+            release_staged_weights=AsyncMock(),
+        )
+        coordinator = MagicMock(controller_address="10.0.0.1:5000", publish=AsyncMock())
+        inference = MagicMock(start_update_weights=AsyncMock(return_value=info), abort_update_weights=AsyncMock())
+
+        with pytest.raises(RuntimeError, match="both a candidate weight version and StagedWeights"):
+            await update_weights(self._args(), actor, MagicMock(), inference, tpu_sync_coordinator=coordinator)
+
+        coordinator.publish.assert_not_awaited()
+        actor.release_staged_weights.assert_not_awaited()
         inference.abort_update_weights.assert_awaited_once()

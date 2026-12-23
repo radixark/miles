@@ -585,20 +585,20 @@ class TrainerController:
             export_dir=export_dir,
         )
         output = _unique(outputs)
-        self._staged_cell = (
-            cell if (output.staged_weights is not None and output.staged_weights.weights_bound) else None
-        )
+        self._staged_cell = cell if output.staged_weights is not None else None
         return replace(
             output,
             debug_trainer_load_state_timestamp=self._debug_trainer_load_state_timestamp,
             debug_weight_update_id=debug_weight_update_id,
         )
 
-    async def release_staged_weights(self) -> None:
+    async def release_staged_weights(self, *, metrics: dict[str, float] | None = None) -> None:
         """Release device buffers left bound on the cell that ran the preceding ``stage_weights``."""
         cell, self._staged_cell = self._staged_cell, None
         target = cell if cell is not None else self._first_alive_cell()
-        await self._execute_on(target, "release_staged_weights", timeout=self.args.update_weights_timeout)
+        await self._execute_on(
+            target, "release_staged_weights", timeout=self.args.update_weights_timeout, metrics=metrics
+        )
 
     async def _update_weights_on_first_alive_cell(
         self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None
