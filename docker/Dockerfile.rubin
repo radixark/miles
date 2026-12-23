@@ -32,10 +32,11 @@ ENV CUDA_HOME=/usr/local/cuda \
 
 # ======================================== Apt dependencies =============================================
 
+# wget for older Ray/KubeRay exec readiness probes
 RUN test "$(uname -m)" = aarch64 && \
     apt-get update && apt-get install -y --no-install-recommends \
       build-essential cmake ninja-build git ca-certificates patch \
-      python3.12-dev libnuma-dev libopenmpi-dev libibverbs-dev libzstd-dev rsync && \
+      python3.12-dev libnuma-dev libopenmpi-dev libibverbs-dev libzstd-dev rsync wget && \
     rm -rf /var/lib/apt/lists/*
 
 # ====================================== Python dependencies ============================================
