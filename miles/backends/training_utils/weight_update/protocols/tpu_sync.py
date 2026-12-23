@@ -10,8 +10,11 @@ resharded transfer to all connected SGLang-TorchTPU engines via /plugin_weight_u
 from __future__ import annotations
 
 import asyncio
+import collections
+import dataclasses
 import logging
 import math
+import re
 import time
 from collections.abc import Callable, Iterator, Sequence
 from typing import NamedTuple
@@ -20,6 +23,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+from torch.distributed.tensor.placement_types import _StridedShard
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
@@ -53,19 +57,33 @@ def _fsdp_shard_block(param: torch.Tensor) -> _ShardBlock | None:
     if not isinstance(param, DTensor) or param.ndim < 2:
         return None
     shard_dims: set[int] = set()
+    has_strided = False
     for p in param.placements:
         if isinstance(p, Replicate):
             continue
-        if type(p) is not Shard:
-            return None
-        dim = p.dim if p.dim >= 0 else param.ndim + p.dim
-        if not 0 <= dim < param.ndim:
+        if isinstance(p, _StridedShard):
+            # FSDP over EP-sharded experts shards dim 0 again as _StridedShard(0) on a 2D/ND mesh.
+            if param.device_mesh.ndim == 1 or p.dim != 0:
+                return None
+            has_strided = True
+            dim = 0
+        elif type(p) is Shard:
+            dim = p.dim if p.dim >= 0 else param.ndim + p.dim
+            if not 0 <= dim < param.ndim:
+                return None
+        else:
             return None
         shard_dims.add(dim)
     if len(shard_dims) != 1:
         return None
     dim = next(iter(shard_dims))
-    count = math.prod(param.device_mesh.size(d) for d, p in enumerate(param.placements) if type(p) is Shard)
+    if has_strided and not any(type(p) is Shard for p in param.placements):
+        return None
+    count = math.prod(
+        param.device_mesh.size(d)
+        for d, p in enumerate(param.placements)
+        if type(p) is Shard or (isinstance(p, _StridedShard) and p.dim == 0)
+    )
     if count <= 1 or param.shape[dim] % count != 0:
         return None
     if param.device_mesh.ndim == 1:
@@ -111,14 +129,12 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._group_size = args.tpu_sync_group_size
         self._registration_timeout_s = args.tpu_sync_registration_timeout
         self._release_staging_hbm = args.tpu_sync_release_staging_hbm
+        self._num_groups = args.tpu_sync_num_groups
 
-        self._synchronizer = None
-        self._weights_bound = False
-        self._signature: list[tuple] | None = None
+        self._groups: dict[int, _TransferGroup] = {}
         self._controller_address: str | None = None
         self._controller = None
         self._controller_server = None
-        self._receivers_registered = False
         self._sync_counter = 0
         self._collected_weights: list[_LocalWeight] = []
         self._iter_t0: float | None = None
@@ -138,7 +154,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self.group_name = "miles-tpu-sync"
         self.is_sender = True
         self._engine_tp_sizes = dict(zip(engine_cell_ids, engine_gpu_counts or (), strict=True))
-        self._receivers_registered = False
+        for group in self._groups.values():
+            group.receivers_registered = False
 
     def begin_sync(
         self,
@@ -185,31 +202,19 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             t_iter = time.perf_counter()
 
             weight_shapes, weight_dtypes = _gather_and_validate_manifest(local_weights)
-
             self._ensure_controller()
-            with agree_on_failure_context(context="[tpu-sync] bind weights"):
-                self._bind(local_weights)
-            # Ensure every trainer rank has finished bind_weights() before rank 0 triggers start_transfer().
-            dist.barrier(group=get_gloo_group())
-            t_bind = time.perf_counter()
-
             self._sync_counter += 1
-            sync_uuid = self._sync_counter
-            transfer_timings: dict[str, float] = {}
-            with agree_on_failure_context(context="[tpu-sync] transfer"):
-                if dist.get_rank() == 0:
-                    transfer_timings = self._push(
-                        weight_shapes=weight_shapes,
-                        weight_dtypes=weight_dtypes,
-                        sync_uuid=sync_uuid,
-                    )
-            dist.barrier(group=get_gloo_group())
-            t_push = time.perf_counter()
+            timings: dict[str, float] = collections.defaultdict(float)
+            # Every rank holds the same ordered manifest, so every rank splits it into the same groups.
+            for index, weights in enumerate(_split_into_layer_groups(local_weights, self._num_groups)):
+                self._transfer_group(
+                    self._group(index),
+                    weights,
+                    weight_shapes={name: weight_shapes[name] for name, _, _ in weights},
+                    weight_dtypes={name: weight_dtypes[name] for name, _, _ in weights},
+                    timings=timings,
+                )
         finally:
-            # Release trainer HBM holds immediately after the transfer completes (or fails).
-            if self._weights_bound and self._synchronizer is not None:
-                self._synchronizer.unbind_weights()
-                self._weights_bound = False
             self._collected_weights.clear()
             self._iter_t0 = None
         t_end = time.perf_counter()
@@ -217,26 +222,52 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         if dist.get_rank() == 0:
             total_s = t_end - t0
             self.update_weight_metrics.update(
-                {
-                    "tpu_sync/iter_local_s": t_iter - t0,
-                    "tpu_sync/bind_s": t_bind - t_iter,
-                    "tpu_sync/total_transfer_s": total_s,
-                    **transfer_timings,
-                }
+                {"tpu_sync/iter_local_s": t_iter - t0, "tpu_sync/total_transfer_s": total_s, **timings}
             )
             logger.info(
                 "[tpu-sync] sync#%d total=%.3fs (iter=%.3fs bind=%.3fs init=%.3fs prep=%.3fs "
-                "xfer=%.3fs install=%.3fs unbind=%.3fs)",
-                sync_uuid,
+                "xfer=%.3fs install=%.3fs, %d groups)",
+                self._sync_counter,
                 total_s,
                 t_iter - t0,
-                t_bind - t_iter,
-                transfer_timings.get("tpu_sync/init_receiver_s", 0.0),
-                transfer_timings.get("tpu_sync/prepare_receive_s", 0.0),
-                transfer_timings.get("tpu_sync/d2h_net_s", 0.0),
-                transfer_timings.get("tpu_sync/engine_install_s", 0.0),
-                t_end - t_push,
+                timings["tpu_sync/bind_s"],
+                timings["tpu_sync/init_receiver_s"],
+                timings["tpu_sync/prepare_receive_s"],
+                timings["tpu_sync/d2h_net_s"],
+                timings["tpu_sync/engine_install_s"],
+                len(self._groups),
             )
+
+    def _group(self, index: int) -> _TransferGroup:
+        if index not in self._groups:
+            self._groups[index] = _TransferGroup(index=index)
+        return self._groups[index]
+
+    def _transfer_group(
+        self,
+        group: _TransferGroup,
+        weights: list[_LocalWeight],
+        *,
+        weight_shapes: dict[str, list[int]],
+        weight_dtypes: dict[str, str],
+        timings: dict[str, float],
+    ) -> None:
+        t0 = time.perf_counter()
+        try:
+            with agree_on_failure_context(context="[tpu-sync] bind weights"):
+                self._bind(group, weights)
+            # Ensure every trainer rank has finished bind_weights() before rank 0 triggers start_transfer().
+            dist.barrier(group=get_gloo_group())
+            timings["tpu_sync/bind_s"] += time.perf_counter() - t0
+            with agree_on_failure_context(context="[tpu-sync] transfer"):
+                if dist.get_rank() == 0:
+                    self._push(group, weight_shapes=weight_shapes, weight_dtypes=weight_dtypes, timings=timings)
+            dist.barrier(group=get_gloo_group())
+        finally:
+            # Release trainer HBM holds immediately after the transfer completes (or fails).
+            if group.weights_bound:
+                group.synchronizer.unbind_weights()
+                group.weights_bound = False
 
     def _ensure_controller(self) -> None:
         if self._controller_address is not None:
@@ -253,50 +284,51 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         dist.broadcast_object_list(address, src=0, group=get_gloo_group())
         self._controller_address = address[0]
 
-    def _bind(self, local_weights: list[_LocalWeight]) -> None:
-        signature = [(name, tuple(t.shape), t.dtype, block) for name, t, block in local_weights]
-        tensors = [[t] for _, t, _ in local_weights]
-        if signature == self._signature:
-            self._synchronizer.bind_weights(tensors)
-            self._weights_bound = True
+    def _bind(self, group: _TransferGroup, weights: list[_LocalWeight]) -> None:
+        signature = [(name, tuple(t.shape), t.dtype, block) for name, t, block in weights]
+        tensors = [[t] for _, t, _ in weights]
+        if signature == group.signature:
+            group.synchronizer.bind_weights(tensors)
+            group.weights_bound = True
             return
         bind_ip = NodeProbeMixin._get_node_ip()
-        self._synchronizer = _new_weight_synchronizer(tensors, parallelism=self._parallelism, bind_ip=bind_ip)
-        self._weights_bound = True
-        fsdp_size = max([1] + [block.count for _, _, block in local_weights if block is not None])
-        data_addr = _pick_data_endpoint(self._synchronizer, bind_ip, dist.get_rank())
+        group.synchronizer = _new_weight_synchronizer(tensors, parallelism=self._parallelism, bind_ip=bind_ip)
+        group.weights_bound = True
+        fsdp_size = max([1] + [block.count for _, _, block in weights if block is not None])
+        data_addr = _pick_data_endpoint(group.synchronizer, bind_ip, dist.get_rank())
         _controller_module().RaidenControllerClientFacade(
             self._controller_address, name_resolver=None
         ).register_work_unit(
-            _unit_id("trainer", dist.get_rank()),
+            _unit_id(group.trainer_job, dist.get_rank()),
             [data_addr],
-            f"{bind_ip}:{self._synchronizer.listener_port}",
+            f"{bind_ip}:{group.synchronizer.listener_port}",
             mesh_shape=[fsdp_size, 1],
-            variables=[_trainer_variable(i, name, t, block) for i, (name, t, block) in enumerate(local_weights)],
+            variables=[_trainer_variable(i, name, t, block) for i, (name, t, block) in enumerate(weights)],
             mesh_axes=["fsdp", "tp"],
         )
-        self._signature = signature
+        group.signature = signature
 
     def _push(
         self,
+        group: _TransferGroup,
         *,
         weight_shapes: dict[str, list[int]],
         weight_dtypes: dict[str, str],
-        sync_uuid: int,
-    ) -> dict[str, float]:
-        timings: dict[str, float] = {}
+        timings: dict[str, float],
+    ) -> None:
+        sync_uuid = self._sync_counter
         updaters = [u for u in self.cell_updaters_of_cell_id.values() if not u.is_errored]
         if not updaters:
             raise RuntimeError("[tpu-sync] no healthy rollout engines available for weight sync")
         t_init0 = time.perf_counter()
         just_initialized = False
-        if not self._receivers_registered:
+        if not group.receivers_registered:
             updaters = _call_engines(
                 updaters,
                 "tpu_sync.init_receiver",
                 lambda updater: dict(
                     controller_address=self._controller_address,
-                    job_name=_engine_job_name(updater.cell_id),
+                    job_name=group.engine_job(updater.cell_id),
                     weight_shapes=weight_shapes,
                     weight_dtypes=weight_dtypes,
                     parallelism=self._parallelism,
@@ -305,23 +337,23 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 ),
                 flush_cache=False,
             )
-            self._receivers_registered = True
+            group.receivers_registered = True
             just_initialized = True
-        timings["tpu_sync/init_receiver_s"] = time.perf_counter() - t_init0
+        timings["tpu_sync/init_receiver_s"] += time.perf_counter() - t_init0
 
         t_prep0 = time.perf_counter()
         if self._release_staging_hbm and not just_initialized:
             updaters = _call_engines(
                 updaters,
                 "tpu_sync.prepare_receive",
-                lambda updater: {"sync_uuid": sync_uuid},
+                lambda updater: {"job_name": group.engine_job(updater.cell_id), "sync_uuid": sync_uuid},
                 flush_cache=False,
             )
-        timings["tpu_sync/prepare_receive_s"] = time.perf_counter() - t_prep0
+        timings["tpu_sync/prepare_receive_s"] += time.perf_counter() - t_prep0
 
-        src_units = [_unit_id("trainer", rank) for rank in range(dist.get_world_size())]
+        src_units = [_unit_id(group.trainer_job, rank) for rank in range(dist.get_world_size())]
         dst_units = [
-            _unit_id(_engine_job_name(u.cell_id), rank)
+            _unit_id(group.engine_job(u.cell_id), rank)
             for u in updaters
             for rank in range(self._engine_tp_sizes[u.cell_id])
         ]
@@ -352,22 +384,53 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             for updater in updaters:
                 if not updater.is_errored:
                     updater.mark_errored(err)
-            timings["tpu_sync/d2h_net_s"] = time.perf_counter() - t_xfer0
-            return timings
-        timings["tpu_sync/d2h_net_s"] = time.perf_counter() - t_xfer0
+            timings["tpu_sync/d2h_net_s"] += time.perf_counter() - t_xfer0
+            return
+        timings["tpu_sync/d2h_net_s"] += time.perf_counter() - t_xfer0
 
         t_inst0 = time.perf_counter()
-        updaters = _call_engines(
+        _call_engines(
             updaters,
             "tpu_sync.install",
             lambda updater: {
+                "job_name": group.engine_job(updater.cell_id),
                 "sync_uuid": sync_uuid,
                 "timeout_s": self.args.update_weight_engine_request_timeout,
             },
             flush_cache=False,
         )
-        timings["tpu_sync/engine_install_s"] = time.perf_counter() - t_inst0
-        return timings
+        timings["tpu_sync/engine_install_s"] += time.perf_counter() - t_inst0
+
+
+@dataclasses.dataclass
+class _TransferGroup:
+    """One transfer round of a sync: its own trainer synchronizer, units and engine receivers."""
+
+    index: int
+    synchronizer: object = None
+    signature: list[tuple] | None = None
+    weights_bound: bool = False
+    receivers_registered: bool = False
+
+    @property
+    def trainer_job(self) -> str:
+        return f"trainer-g{self.index}"
+
+    def engine_job(self, cell_id: str) -> str:
+        return f"engine-{cell_id}-g{self.index}"
+
+
+_LAYER_INDEX = re.compile(r"\.layers\.(\d+)\.")
+
+
+def _split_into_layer_groups(weights: list[_LocalWeight], num_groups: int) -> list[list[_LocalWeight]]:
+    """Contiguous layer ranges, so a layer's fused projections and experts arrive in one group; the rest go first."""
+    layers = [int(m.group(1)) if (m := _LAYER_INDEX.search(name)) else -1 for name, _, _ in weights]
+    num_layers = max(layers) + 1
+    groups: list[list[_LocalWeight]] = [[] for _ in range(num_groups)]
+    for weight, layer in zip(weights, layers, strict=True):
+        groups[max(layer, 0) * num_groups // max(num_layers, 1)].append(weight)
+    return [group for group in groups if group]
 
 
 def _call_engines(updaters, handler: str, payload_of, *, flush_cache: bool) -> list:

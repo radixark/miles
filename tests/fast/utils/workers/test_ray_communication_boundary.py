@@ -36,6 +36,7 @@ RAY_USING_MODULES = {
     "miles/utils/debug_utils/replay_reward_fn.py": "tooling: a standalone debugging script",
     "miles/utils/test_utils/mock_sglang_engine.py": "tooling: a test double that stands in for a ray-launched engine",
     "tools/convert_torch_dist_to_hf_ray.py": "tooling: a standalone conversion script that fans out over a ray cluster",
+    "scripts/tpu/run_multislice_tpu_sync_large.py": "tooling: a standalone TPU launcher waiting for its own ray cluster's nodes",
     "examples/experimental/formal_math/single_round/kimina_wrapper.py": "user example: a verifier pool of its own, outside the worker layer",
     "examples/experimental/formal_math/single_round/reward_fn.py": "user example: a verifier pool of its own, outside the worker layer",
 }

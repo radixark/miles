@@ -103,6 +103,7 @@ def _tpu_sync_args(**overrides) -> Namespace:
         ft_components=(),
         tpu_sync_parallelism=8,
         tpu_sync_group_size=16,
+        tpu_sync_num_groups=1,
         tpu_sync_registration_timeout=120.0,
         tpu_sync_release_staging_hbm=True,
     )
@@ -220,9 +221,13 @@ def test_fsdp_shard_block(rank_1_of_4_mesh) -> None:
     assert _fsdp_shard_block(_dtensor((8, 16), (4, 16), [Shard(0), Replicate()], mesh_2d)) == _ShardBlock(0, 2, 0)
     assert _fsdp_shard_block(_dtensor((8, 16), (8, 8), [Replicate(), Shard(1)], mesh_2d)) == _ShardBlock(1, 2, 1)
     assert _fsdp_shard_block(_dtensor((8, 16), (8, 8), [Shard(1), Replicate()], mesh_2d)) == _ShardBlock(1, 2, 0)
-    # Multi-axis sharding and FSDP2+TP strided sharding are not contiguous single-axis blocks -> None.
+    # FSDP over EP-sharded experts: ep rank 1 holds rows 4-7, its edp_shard rank 0 the first half -> block 2 of 4.
+    assert _fsdp_shard_block(_dtensor((8, 16), (2, 16), [_StridedShard(0, split_factor=2), Shard(0)], mesh_2d)) == (
+        _ShardBlock(0, 4, 2)
+    )
+    # Multi-axis sharding and strided non-dim-0 sharding fall back to None.
     assert _fsdp_shard_block(_dtensor((8, 16), (4, 8), [Shard(0), Shard(1)], mesh_2d)) is None
-    assert _fsdp_shard_block(_dtensor((8, 16), (2, 16), [_StridedShard(0, split_factor=2), Shard(0)], mesh_2d)) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (4, 8), [_StridedShard(0, split_factor=2), Shard(1)], mesh_2d)) is None
 
 
 def test_full_shape_and_manifest_preserve_mixed_dtypes() -> None:
@@ -480,7 +485,7 @@ def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units() -> N
         _run_sync(protocol, buckets, version=2)
         assert not protocol.cell_updaters_of_cell_id["cell-0"].is_errored
         assert protocol.cell_updaters_of_cell_id["cell-1"].is_errored
-        assert ctrl.transfers[-1]["dst_units"] == [f"engine-cell-0/{r}" for r in range(4)]
+        assert ctrl.transfers[-1]["dst_units"] == [f"engine-cell-0-g0/{r}" for r in range(4)]
         assert [h for h, _ in eng0.calls] == ["tpu_sync.prepare_receive", "tpu_sync.install"]
         assert eng1.calls == []
 
@@ -645,5 +650,57 @@ def test_bind_registration_failure_unbinds_and_does_not_cache_signature() -> Non
             _run_sync(protocol, buckets)
 
     assert created_ws[0].events == ["unbind"]
-    assert protocol._signature is None
+    assert protocol._groups[0].signature is None
     assert protocol._collected_weights == []
+
+
+def test_layer_groups_keep_a_layer_together_and_put_unlayered_weights_first() -> None:
+    names = ["lm_head.weight", "model.layers.0.a", "model.layers.0.b", "model.layers.1.a", "model.layers.3.a"]
+    weights = [(name, torch.empty(1), None) for name in names]
+    groups = proto_mod._split_into_layer_groups(weights, 2)
+    assert [[name for name, _, _ in group] for group in groups] == [
+        ["lm_head.weight", "model.layers.0.a", "model.layers.0.b", "model.layers.1.a"],
+        ["model.layers.3.a"],
+    ]
+    # More groups than layers leaves no empty transfer round.
+    assert len(proto_mod._split_into_layer_groups(weights, 8)) == 3
+
+
+@pytest.mark.parametrize("release", [True, False])
+def test_each_layer_group_is_its_own_transfer_to_its_own_receivers(release: bool) -> None:
+    """An engine stages one group at a time: each group registers, transfers and installs on its own job."""
+    ctrl = _FakeController()
+    eng = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(_tpu_sync_args(tpu_sync_num_groups=2, tpu_sync_release_staging_hbm=release))
+    protocol.connect(
+        rollout_engines=[eng],
+        engine_gpu_counts=[4],
+        engine_gpu_offsets=[0],
+        engine_cell_ids=["cell-0"],
+        parallel_state=None,
+        placement=None,
+        selector="all",
+    )
+    buckets = [[(f"model.layers.{i}.weight", torch.ones(4, 8, dtype=torch.bfloat16)) for i in range(2)]]
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+        _run_sync(protocol, buckets, version=1)
+        _run_sync(protocol, buckets, version=2)
+
+    inits = [payload for handler, payload in eng.calls if handler == "tpu_sync.init_receiver"]
+    assert [(p["job_name"], list(p["weight_shapes"])) for p in inits] == [
+        ("engine-cell-0-g0", ["model.layers.0.weight"]),
+        ("engine-cell-0-g1", ["model.layers.1.weight"]),
+    ]
+    assert [t["dst_units"] for t in ctrl.transfers] == [
+        [f"engine-cell-0-g{i}/{r}" for r in range(4)] for _ in range(2) for i in range(2)
+    ]
+    assert [t["src_units"] for t in ctrl.transfers] == [[f"trainer-g{i}/0"] for _ in range(2) for i in range(2)]
+    installs = [payload["job_name"] for handler, payload in eng.calls if handler == "tpu_sync.install"]
+    assert installs == ["engine-cell-0-g0", "engine-cell-0-g1"] * 2
+    preps = [payload["job_name"] for handler, payload in eng.calls if handler == "tpu_sync.prepare_receive"]
+    assert preps == (["engine-cell-0-g0", "engine-cell-0-g1"] if release else [])
+    assert [ws.events for ws in created_ws] == [["unbind", "bind", "unbind"]] * 2

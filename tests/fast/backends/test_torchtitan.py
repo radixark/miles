@@ -219,6 +219,8 @@ def test_tpu_expert_parallelism_spans_every_trainer_rank(monkeypatch, on_tpu):
     validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4))
     with pytest.raises(ValueError, match=r"expert-model-parallel-size 2 must be 1 or 4 \(the trainer's 4 ranks / "):
         validate_torchtitan_args(_tpu_args(expert_model_parallel_size=2))
+    # tpu-sync sends each rank's dim-0 expert block, whatever splits it: EP smaller than a replica is fine
+    validate_torchtitan_args(_args(expert_model_parallel_size=2, update_weight_transfer_mode="tpu-sync"))
     # a platform whose routed experts run on its own MoE kernels (neuron) takes every expert on each rank
     monkeypatch.setattr(platforms.current_platform, "grouped_mm", False)
     with pytest.raises(NotImplementedError, match="own MoE kernels"):
@@ -651,6 +653,7 @@ def test_adapter_splits_experts_per_rank():
     [
         ("--tpu-sync-parallelism", "0"),
         ("--tpu-sync-group-size", "-1"),
+        ("--tpu-sync-num-groups", "0"),
         ("--tpu-sync-registration-timeout", "0"),
     ],
 )

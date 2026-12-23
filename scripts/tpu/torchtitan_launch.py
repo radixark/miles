@@ -115,7 +115,7 @@ _RECIPES: dict[str, _Recipe] = {
 
 @dataclass
 class ScriptArgs(command_utils.ExecuteTrainConfig):
-    run_id: str = command_utils.create_run_id()
+    run_id: str = dataclasses.field(default_factory=lambda: command_utils.create_run_id())
     recipe: Literal["two_step", "smoke", "bench", "full", "epoch"] = "full"
     model_dir: str = "/root/models"
     data_dir: str = "/root/datasets"
