@@ -2185,9 +2185,10 @@ class TestCustomConfigAppliedBeforeDerivedArgs:
         )
 
     def test_score_centering_config_is_validated_at_startup(self, tmp_path: Path) -> None:
-        args = self._parse(tmp_path, [], "loss_type: score_centering\nrollout_top_logprobs_num: 0\n")
+        config_path = tmp_path / "custom.yaml"
+        config_path.write_text("loss_type: score_centering\nrollout_top_logprobs_num: 0\n")
         with pytest.raises(ValueError, match="--rollout-top-logprobs-num"):
-            miles_validate_args(args)
+            parse_megatron_test_config("--custom-config-path", str(config_path))
 
     def test_filtered_score_centering_enables_replay_at_startup(self, tmp_path: Path) -> None:
         args = self._parse(
@@ -5627,3 +5628,98 @@ class TestNonGpuWholeHostArgValidation:
         )
         ici_config, _ = parse_args_and_get_parser()
         assert ici_config.update_weight_transfer_mode == "ici"
+
+
+class TestPerEngineStartupChecks:
+    """Server groups may override a setting, so a startup check looks at every group that receives the weights."""
+
+    @pytest.fixture(autouse=True)
+    def _platform_reports_prefill_versions(self, monkeypatch):
+        monkeypatch.setattr(arguments_module.current_platform, "prefill_weight_versions", True)
+
+    @staticmethod
+    def _sglang(prefill: dict | None = None, decode: dict | None = None, **base: object) -> SglangConfig:
+        groups = [
+            ServerGroupConfig(
+                worker_type=worker_type,
+                num_gpus_per_engine=1,
+                pp_size=1,
+                needs_offload=False,
+                overrides=overrides or {},
+            )
+            for worker_type, overrides in [(WorkerType.PREFILL, prefill), (WorkerType.DECODE, decode)]
+        ]
+        model = ModelConfig(name="default", model_path=None, server_groups=groups, update_weights=True)
+        return SglangConfig(models=[model], base_args=base)
+
+    @staticmethod
+    def _two_engine_argv(tmp_path: Path, models: list[dict]) -> list[str]:
+        config_path = tmp_path / "sglang.yaml"
+        config_path.write_text(json.dumps({"sglang": models}))
+        return ["--sglang-config", str(config_path), "--rollout-num-gpus", "2", "--rollout-num-gpus-per-engine", "1"]
+
+    @pytest.mark.parametrize("dummy", ["prefill", "decode"])
+    def test_a_replay_refuses_dummy_weights_in_any_group(self, monkeypatch, dummy):
+        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD", raising=False)
+        args = argparse.Namespace(check_weight_update_replay_dir="/tmp/replay")
+        check = arguments_module._check_weight_update_replay_load_format
+        check(args, sglang=self._sglang(decode={"load_format": "safetensors"}, load_format="auto"))
+        with pytest.raises(ValueError, match="dummy"):
+            check(args, sglang=self._sglang(**{dummy: {"load_format": "dummy"}}, load_format="auto"))
+
+    def test_tpu_sync_refuses_a_group_that_speculates(self, monkeypatch, tmp_path):
+        groups = [
+            {"worker_type": "regular", "num_gpus": 1},
+            {"worker_type": "regular", "num_gpus": 1, "overrides": {"speculative_algorithm": "EAGLE"}},
+        ]
+        argv = self._two_engine_argv(tmp_path, [{"name": "default", "server_groups": groups}])
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(
+            sys, "argv", TestNonGpuWholeHostArgValidation._torchtitan_argv(tmp_path, *argv, mode="tpu-sync")
+        )
+        with pytest.raises(ValueError, match="does not support speculative decoding"):
+            parse_args_and_get_parser()
+
+    @staticmethod
+    def _require_prefill_versions(sglang: SglangConfig, **overrides: object) -> bool:
+        values = dict(debug_rollout_only=False, debug_skip_weight_update=False, lora_rank=0, lora_adapter_path=None)
+        args = argparse.Namespace(**(values | overrides))
+        return arguments_module._resolve_require_prefill_weight_versions(args, sglang=sglang)
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_only_the_engines_that_run_prompts_decide_the_prefill_version_requirement(self, enabled):
+        name = "enable_prefill_weight_versions"
+        sglang = self._sglang(prefill={name: enabled}, decode={name: not enabled}, **{name: False})
+        assert self._require_prefill_versions(sglang) is enabled
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_a_frozen_model_does_not_decide_the_prefill_version_requirement(self, tmp_path, enabled):
+        def model(name: str, *, update_weights: bool, value: bool) -> dict:
+            group = {"worker_type": "regular", "num_gpus": 1, "overrides": {"enable_prefill_weight_versions": value}}
+            return {"name": name, "update_weights": update_weights, "server_groups": [group]}
+
+        models = [
+            model("default", update_weights=True, value=enabled),
+            model("ref", update_weights=False, value=not enabled),
+        ]
+        config = parse_megatron_test_config(*self._two_engine_argv(tmp_path, models))
+        assert config.require_prefill_weight_versions is enabled
+
+    def test_prompt_engines_that_disagree_are_refused_unless_versions_are_not_checked(self):
+        name = "enable_prefill_weight_versions"
+        sglang = self._sglang(prefill={name: True}, **{name: False})
+        [model] = sglang.models
+        regular = model.server_groups[1].model_copy(update={"worker_type": WorkerType.REGULAR})
+        groups = [model.server_groups[0], regular]
+        mixed = sglang.model_copy(update={"models": [model.model_copy(update={"server_groups": groups})]})
+        with pytest.raises(ValueError, match="must be the same for every engine that runs prompts"):
+            self._require_prefill_versions(mixed)
+        assert self._require_prefill_versions(mixed, lora_rank=8) is False
+
+    def test_an_sglang_without_the_option_never_requires_prefill_versions(self):
+        assert self._require_prefill_versions(self._sglang()) is False
+
+    def test_a_platform_that_does_not_report_prefill_versions_never_requires_them(self, monkeypatch):
+        monkeypatch.setattr(arguments_module.current_platform, "prefill_weight_versions", False)
+        sglang = self._sglang(prefill={"enable_prefill_weight_versions": True}, enable_prefill_weight_versions=False)
+        assert self._require_prefill_versions(sglang) is False
