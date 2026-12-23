@@ -127,9 +127,7 @@ class _RegistrationServer:
                     body = json.loads(self.rfile.read(length).decode("utf-8"))
                     if not isinstance(body, dict):
                         raise ValueError("[tpu-delta] registration body must be a JSON object")
-                    raw_sid = body.get("stream_id")
-                    if not isinstance(raw_sid, str) or not hmac.compare_digest(raw_sid, registry._stream_id):
-                        raise ValueError("[tpu-delta] registration stream_id mismatch")
+                    registry._verify_stream_id(body)
                     authenticated = True
                     raw_job = body.get("job_name")
                     if isinstance(raw_job, str) and raw_job:
@@ -156,14 +154,20 @@ class _RegistrationServer:
         self._thread = threading.Thread(target=self._server.serve_forever, name="tpu-delta-registry", daemon=True)
         self._thread.start()
 
+    def _verify_stream_id(self, body: dict[str, Any]) -> None:
+        raw_sid = body.get("stream_id")
+        if not isinstance(raw_sid, str) or not hmac.compare_digest(
+            raw_sid.encode("utf-8", "surrogatepass"),
+            self._stream_id.encode("utf-8", "surrogatepass"),
+        ):
+            raise ValueError("[tpu-delta] registration stream_id mismatch")
+
     def _set_error(self, job_name: str, exc: ValueError) -> None:
         with self._lock:
             self._errors.setdefault(job_name, exc)
 
     def record(self, body: dict[str, Any]) -> None:
-        raw_sid = body.get("stream_id")
-        if not isinstance(raw_sid, str) or not hmac.compare_digest(raw_sid, self._stream_id):
-            raise ValueError("[tpu-delta] registration stream_id mismatch")
+        self._verify_stream_id(body)
         job_name = body.get("job_name")
         data_addr = body.get("data_addr")
         if not isinstance(job_name, str) or not job_name:
@@ -194,7 +198,7 @@ class _RegistrationServer:
             if existing is not None and existing != entry:
                 raise ValueError(
                     f"[tpu-delta] conflicting re-registration for {job_name} tp_rank={tp_rank}: "
-                    f"existing={existing['data_addr']} new={data_addr}"
+                    f"existing={existing} new={entry}"
                 )
             if ep_size > 1:
                 for other_tp, other in self._endpoints[job_name].items():
