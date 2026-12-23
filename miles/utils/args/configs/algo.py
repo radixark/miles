@@ -264,14 +264,8 @@ class AlgoConfig(BaseConfig):
         Arg(
             action=argparse.BooleanOptionalAction,
             help=(
-                "Skip the standalone Megatron actor forward-only pass. With --use-rollout-logprobs, those log-"
-                "probs remain the old-policy baseline; otherwise detached training log-probs are reused and the"
-                " actor importance log-ratio is exactly 0. This requires a single optimizer step. The skipped "
-                "pass's rollout/log_probs metric is not emitted. Custom model providers and the before-train-"
-                "step hook must not make the training forward differ from the skipped forward. Left unset, the "
-                "pass is skipped exactly when the arguments show it is redundant (one optimizer step per rollout "
-                "and no option that reads the pass or makes the two forwards differ); "
-                "--no-skip-actor-forward-only always runs it."
+                "Skip separate actor scoring for one optimizer step per rollout. Megatron and TorchTitan "
+                "on TPU skip automatically when safe. Use --no-skip-actor-forward-only to keep scoring."
             ),
         ),
     ] = None

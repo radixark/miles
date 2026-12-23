@@ -45,6 +45,7 @@ def make_args(**overrides: Any) -> Namespace:
         # batch / training
         global_batch_size=8,
         use_dynamic_global_batch_size=False,
+        dynamic_global_batch_steps=1,
         wandb_always_use_train_step=False,
         disable_rollout_trim_samples=False,
         balance_data=False,
@@ -133,6 +134,7 @@ def make_args(**overrides: Any) -> Namespace:
         inference_controller_addr=None,
         # external rollout
         rollout_external=False,
+        require_prefill_weight_versions=False,
         rollout_external_engine_addrs=None,
         rollout_external_router_pd=False,
         rollout_external_engine_discovery_timeout=600.0,

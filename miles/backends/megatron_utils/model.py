@@ -7,7 +7,6 @@ import math
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from functools import partial
-from pathlib import Path
 
 import torch
 from megatron.core import mpu
@@ -39,6 +38,7 @@ from miles.backends.training_utils.metrics.checks import check_grad_norm, check_
 from miles.backends.training_utils.metrics.log_utils import (
     aggregate_forward_results,
     aggregate_train_losses,
+    compute_accumulated_step_id,
     log_train_step,
 )
 from miles.backends.training_utils.model_companion import (
@@ -54,9 +54,11 @@ from miles.utils.bf16_stochastic_rounding import (
     is_bf16_stochastic_rounding_enabled,
     validate_bf16_stochastic_rounding_optimizer,
 )
+from miles.utils.dp_schedule import compute_dynamic_global_batch
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
 from miles.utils.lora.utils import is_multi_lora_enabled, lora_rollout_enabled
 from miles.utils.memory_utils import clear_memory
+from miles.utils.msc_utils import is_msc_path
 from miles.utils.nvfp4_fake_qat import nvfp4_fake_qat_amax_cache
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
@@ -65,7 +67,7 @@ from miles.utils.types import SampleLineage
 
 from ...utils.misc import filter_keys
 from ..training_utils.parallel import get_parallel_state
-from .checkpoint import load_checkpoint, save_checkpoint
+from .checkpoint import has_checkpoint_files, load_checkpoint, save_checkpoint
 from .ci_utils import (
     check_model_hashes,
     check_peak_gpu_memory_after_load,
@@ -88,11 +90,6 @@ from .optimizer_utils import is_chunked_optimizer_state_offload_enabled
 from .parallel import get_packed_seq_params
 
 logger = logging.getLogger(__name__)
-
-
-def _has_loadable_ckpt(load_dir: str | None) -> bool:
-    """Whether ``--load`` holds anything; ``load_checkpoint`` dispatches dist vs HF itself."""
-    return bool(load_dir) and Path(load_dir).is_dir() and any(Path(load_dir).iterdir())
 
 
 from .fp32_param_utils import enforce_marked_param_dtypes
@@ -974,7 +971,9 @@ def train(
 
         # per train step log.
         if (train_step_outcome == TrainStepOutcome.NORMAL) and is_first_replica_megatron_main_rank():
-            accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
+            accumulated_step_id = compute_accumulated_step_id(
+                args, rollout_id=rollout_id, step_id=step_id, num_steps_per_rollout=num_steps_per_rollout
+            )
             role = getattr(
                 model[0], "role", "actor"
             )  # config-access-exempt: upstream model wrappers do not carry Miles actor/critic roles
@@ -1190,7 +1189,8 @@ def load_model_state(
         or "local_checkpoint_manager" in (checkpointing_context or {})
     )
     explicit_selection = args.backend.ckpt_step is not None or args.backend.exit_on_missing_checkpoint
-    if load_dir is None or explicit_selection or _has_loadable_ckpt(load_dir):
+    # An empty local resume directory can mean a fresh run. An MSC reference is always required.
+    if load_dir is None or explicit_selection or is_msc_path(load_dir) or has_checkpoint_files(load_dir):
         with load_ctx:
             iteration, restored_trained_iteration = load_checkpoint(
                 model,
@@ -1240,12 +1240,17 @@ def load_model_state(
             # the scheduler counts trained samples: a rollout trains whole global batches and trims the rest
             rollout_samples = args.rollout_batch_size * args.n_samples_per_prompt
             if args.use_dynamic_global_batch_size:
-                # one step on the rollout rounded down to the DP size
-                batch_size = get_parallel_state().effective_dp.size
+                # the batch and step count the rollout side trimmed each rollout to
+                batch_size, num_steps = compute_dynamic_global_batch(
+                    num_samples=rollout_samples,
+                    dp_size=get_parallel_state().effective_dp.size,
+                    steps=args.dynamic_global_batch_steps,
+                )
             else:
                 batch_size = args.backend.global_batch_size
+                num_steps = rollout_samples // batch_size
             # an adapter's iteration is its last completed rollout; its run trained from its first rollout on
-            increment = (adapter_iteration + 1 - adapter_first_rollout) * (rollout_samples // batch_size * batch_size)
+            increment = (adapter_iteration + 1 - adapter_first_rollout) * (num_steps * batch_size)
         else:
             increment = iteration * args.backend.global_batch_size
         opt_param_scheduler.step(increment=increment)

@@ -105,10 +105,13 @@ class TensorboardBackend(TrackingBackend):
 
 
 class MlflowBackend(TrackingBackend):
+    def __init__(self) -> None:
+        self._primary = True
 
     def init(self, args, *, primary: bool = True, **kwargs) -> None:
         from . import mlflow_utils
 
+        self._primary = primary
         mlflow_utils.init_mlflow(args, primary=primary, **kwargs)
 
     def log(self, metrics: dict[str, Any], step: int | None = None, **kwargs) -> None:
@@ -117,6 +120,9 @@ class MlflowBackend(TrackingBackend):
         mlflow_utils.log_metrics(metrics, step=step)
 
     def finish(self) -> None:
+        # A secondary attached to the primary's run, and end_run would mark that shared run finished on the server.
+        if not self._primary:
+            return
         from . import mlflow_utils
 
         mlflow_utils.finish()

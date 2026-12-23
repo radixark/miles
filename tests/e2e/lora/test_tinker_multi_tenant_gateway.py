@@ -15,7 +15,7 @@ def execute():
         U.exec_command_cpu(
             "python examples/multi_lora/run_multi_tenant_example.py "
             f"--base-url {base_url} --base-model {BASE_MODEL} "
-            "--mode multi --clients 4 --lora-rank 8 --steps 12 --lr 1e-3 --max-tokens 24"
+            "--mode multi --clients 4 --lora-rank 8 --max-tokens 24"
         )
 
 

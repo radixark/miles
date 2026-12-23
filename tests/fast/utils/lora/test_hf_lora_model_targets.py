@@ -134,6 +134,7 @@ def test_native_model_coverage():
         "inkling_text",
         "inkling2",
         "inkling2_mm_model",
+        "qwen4_moe",
     }
     assert set(_NATIVE_MODELS) == set(_HF_LORA_MODELS) - non_native
 

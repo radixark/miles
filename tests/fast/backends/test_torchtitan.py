@@ -23,6 +23,7 @@ from miles.backends.torchtitan_utils import parallel as tp
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement, checkpoint_towers
+from miles.platforms.xpu import XpuPlatform
 from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora import arguments as lora_arguments
@@ -130,7 +131,7 @@ def test_an_async_save_of_lora_adapters_is_refused(monkeypatch):
     validate_torchtitan_args(_args(async_save=True))
 
 
-_TPU_FACTS = (
+_PLATFORM_FACTS = (
     "dynamic_shapes",
     "compile_backend",
     "triton_kernels",
@@ -141,6 +142,7 @@ _TPU_FACTS = (
     "weight_transfer_modes",
     "titan_fp8_rowwise",
     "titan_params_on_device",
+    "titan_auto_skip_actor_forward_only",
 )
 
 
@@ -151,7 +153,7 @@ def on_tpu(monkeypatch):
     spec = importlib.util.spec_from_file_location("_test_tpu_platform", Path(platforms.__file__).with_name("tpu.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    for fact in _TPU_FACTS:
+    for fact in _PLATFORM_FACTS:
         monkeypatch.setattr(platforms.current_platform, fact, getattr(module.TpuPlatform, fact))
     # the inner-attention swap still picks the TPU kernels by IS_TPU
     monkeypatch.setattr(platforms, "IS_TPU", True)
@@ -278,6 +280,54 @@ def test_tpu_weights_reach_disaggregated_engines_over_supported_modes(monkeypatc
     monkeypatch.delenv("MILES_TPU_SHARED_SLICE", raising=False)
     validate_torchtitan_args(_args(update_weight_transfer_mode="tpu-sync"))
     validate_torchtitan_args(_args(update_weight_transfer_mode="disk-delta"))
+
+
+@pytest.fixture
+def on_xpu(monkeypatch):
+    """The process platform takes XpuPlatform's facts."""
+    for fact in _PLATFORM_FACTS:
+        monkeypatch.setattr(platforms.current_platform, fact, getattr(XpuPlatform, fact))
+
+
+def test_the_triton_log_prob_kernel_is_refused_on_xpu(monkeypatch, on_xpu):
+    """miles.kernels' Triton kernels are CUDA Triton; XPU fails at startup, not at the first loss."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="Triton"):
+        validate_torchtitan_args(_args(log_probs_backend="fused"))
+    validate_torchtitan_args(_args(log_probs_backend="torch"))
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        dict(update_weight_transfer_mode="p2p"),
+        dict(update_weight_transfer_mode="disk-delta"),
+        dict(update_weight_transfer_mode="ici"),
+        dict(colocate=True),
+    ],
+)
+def test_xpu_weights_reach_disaggregated_engines_by_broadcast_or_http_lora_only(monkeypatch, on_xpu, unsupported):
+    """Every other mode has a CUDA call on its path: a CUDA replica, a CUDA stream, CUDA IPC."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or http-lora"):
+        validate_torchtitan_args(_args(**unsupported))
+    validate_torchtitan_args(_args(update_weight_transfer_mode="broadcast"))
+    validate_torchtitan_args(_args(update_weight_transfer_mode="http-lora"))
+
+
+def test_xpu_validation_ignores_the_static_shape_limits(monkeypatch, on_xpu):
+    """XPU compiles dynamic shapes as CUDA does, so no microbatch pads to --seq-length."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    validate_torchtitan_args(
+        _args(
+            use_dynamic_batch_size=True,
+            max_tokens_per_gpu=16384,
+            seq_length=3000,
+            max_seq_len=None,
+            rollout_max_response_len=2048,
+            expert_model_parallel_size=2,
+        )
+    )
 
 
 def test_gpu_validation_ignores_the_tpu_limits(monkeypatch):
@@ -525,7 +575,19 @@ def test_ici_sends_moe_experts_only_to_engines_of_one_expert_shard_group(
         parse_args_and_get_parser()
 
 
-def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("flags", "skip"),
+    [
+        ([], True),
+        (["--fully-async", "--use-tis", "--max-weight-staleness", "4"], True),
+        (["--no-skip-actor-forward-only"], False),
+        (["--global-batch-size", "4"], False),
+        (["--use-opd", "--opd-type", "sglang"], False),
+        (["--ci-test", "--no-enable-sample-ownership-checker"], False),
+        (["--use-pytorch-profiler", "--profile-target", "train_log_probs"], False),
+    ],
+)
+def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch, on_tpu, flags, skip):
     from transformers import Qwen3Config
 
     Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
@@ -548,16 +610,20 @@ def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch):
             "--rollout-num-gpus-per-engine",
             "4",
             "--rollout-batch-size",
-            "2",
+            "8",
             "--num-rollout",
             "1",
             "--micro-batch-size",
             "1",
             "--rollout-max-response-len",
             "1024",
+            "--global-batch-size",
+            "8",
+            *flags,
         ],
     )
     args, _ = parse_args_and_get_parser()
+    assert args.skip_actor_forward_only is skip
     assert args.tpu_sync_parallelism == 8
     assert args.tpu_sync_group_size == 16
     assert args.tpu_sync_registration_timeout == 120.0
