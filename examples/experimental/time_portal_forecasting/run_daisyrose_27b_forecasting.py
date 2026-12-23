@@ -37,6 +37,7 @@ _MEGATRON_MODEL_TYPE = "qwen3.8-27B"
 
 @dataclass
 class ScriptArgs(command_utils.ExecuteTrainConfig):
+    run_id: str = command_utils.create_run_id()
     questions: str = str(_HERE / "example_questions.jsonl")
     model_dir: str = "/root/models"
     data_dir: str = "/root/datasets"
