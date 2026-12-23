@@ -45,6 +45,9 @@ def _args(**overrides) -> Namespace:
         update_weight_engine_request_timeout=30.0,
         ft_components=(),
         tpu_sync_registration_timeout=10.0,
+        tpu_sync_return_after_d2h=False,
+        fully_async=False,
+        log_inference_engine_weight_checksums=False,
     )
     defaults.update(overrides)
     return Namespace(**defaults)
@@ -594,3 +597,164 @@ def test_send_bucket_skips_d2h_for_replicated_weights_on_nonzero_rank() -> None:
         assert encoded == []
         assert meta_by_key == {}
         assert routes == {}
+
+
+def test_send_bucket_gathers_dim1_non_expert_when_tp_gt_1() -> None:
+    proto = UpdateWeightTpuDelta(_args())
+    proto._engine_tp_sizes = {"c0": 8}
+    dim1_tensor = torch.zeros(64, 32, dtype=torch.bfloat16)
+    gathered = torch.ones(64, 64, dtype=torch.bfloat16)
+    with (
+        _single_rank_dist(rank=0, world_size=2),
+        patch.object(proto_mod, "_fsdp_shard_block", return_value=_ShardBlock(dim=1, count=2, index=0)),
+        patch.object(proto_mod, "gather_full_param", return_value=gathered) as mock_gather,
+    ):
+        assert proto.begin_sync(1, lambda **_: iter(()))
+        proto.send_bucket([("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", dim1_tensor)])
+    mock_gather.assert_called_once()
+    assert len(proto._collected_weights) == 1
+    assert proto._collected_weights[0][2] is None
+    assert tuple(proto._collected_weights[0][1].shape) == (64, 64)
+
+
+def test_background_delta_sync_lifecycle_and_failure_reset() -> None:
+    tcp, fake_engine_cls, received_syncs, server_state = _start_loopback_receiver()
+    try:
+        args = _args(tpu_sync_return_after_d2h=True, fully_async=False)
+        proto = UpdateWeightTpuDelta(args)
+        assert proto.use_weight_update_session is False
+        events: list[str] = []
+        with (
+            _single_rank_dist(),
+            patch.object(proto_mod, "maybe_pause_engines", side_effect=lambda *_: events.append("pause")),
+            patch.object(proto_mod, "begin_weight_update", side_effect=lambda *_, **__: events.append("begin")),
+            patch.object(proto_mod, "end_weight_update", side_effect=lambda *_: events.append("end")),
+            patch.object(proto_mod, "set_weight_version", side_effect=lambda *_: events.append("version")),
+            patch.object(proto_mod, "maybe_resume_engines", side_effect=lambda *_: events.append("resume")),
+        ):
+            proto.connect([fake_engine_cls()], [1], [0], ["c0"], None, proto.required_placement, "all")
+            w0 = torch.zeros(1024, 64, dtype=torch.bfloat16)
+
+            # Sync 1 (full) runs synchronously inside the protocol-owned session.
+            assert proto.begin_sync(1, lambda **_: iter(()))
+            proto.send_bucket([("w", w0)])
+            proto.after_base_weights()
+            assert not proto.has_pending_sync
+            assert events == ["pause", "begin", "end", "version", "resume"]
+            assert proto._committed_version == 1
+
+            # Sync 2 (delta) returns after D2H with engine paused and runs encode/send/install in background.
+            events.clear()
+            w1 = w0.clone()
+            w1[1, 2] = 3.0
+            assert proto.begin_sync(2, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert proto.has_pending_sync
+            assert events[:2] == ["pause", "begin"]
+            proto.wait_pending_sync()
+            assert not proto.has_pending_sync
+            assert events == ["pause", "begin", "end", "version", "resume"]
+            assert proto._committed_version == 2
+            assert proto.update_weight_metrics["tpu_delta/bg_total_s"] >= 0.0
+            assert received_syncs[1][2]["w"] == w1.view(torch.uint8).numpy().tobytes()
+
+            # Sync 3 background install failure resets state on wait_pending_sync().
+            server_state["fail_next_install"] = True
+            assert proto.begin_sync(3, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert proto.has_pending_sync
+            with pytest.raises(RanksFailedError, match="background transfer"):
+                proto.wait_pending_sync()
+            assert not proto.has_pending_sync
+            assert proto._committed_version is None
+            assert proto._registered_cells == set()
+            proto.shutdown()
+    finally:
+        tcp.shutdown()
+        tcp.server_close()
+
+
+def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
+    seen_begin: dict[str, dict] = {}
+    sent_to: dict[str, int] = {"e0": 0, "e1": 0}
+    servers: list[socketserver.TCPServer] = []
+    addrs: dict[str, str] = {}
+
+    def _make_engine(tag: str):
+        class _Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        class _H(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                while (frame := gap_byteplane.read_frame(self.request)) is not None:
+                    mtype, _sid, _bv, _tv, payload = frame
+                    if mtype == gap_byteplane.MSG_RELAY_SHARD:
+                        hops = gap_byteplane.RELAY_HOPS_STRUCT.unpack_from(payload, 0)[0]
+                        assert hops == 1
+                        sent_to[tag] += 1
+                    elif mtype == gap_byteplane.MSG_RELAY_DONE:
+                        hops = gap_byteplane.RELAY_HOPS_STRUCT.unpack_from(payload, 0)[0]
+                        assert hops == 1
+
+        srv = _Srv(("127.0.0.1", 0), _H)
+        addrs[tag] = f"127.0.0.1:{srv.server_address[1]}"
+        servers.append(srv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        class _FakeEngine:
+            async def get_server_info(self):
+                return {"quantization": None}
+
+            async def plugin_weight_update(self, handler: str, payload: dict, flush_cache: bool = False):
+                if handler == "tpu_delta.init_receiver":
+                    req = urllib.request.Request(
+                        f"http://{payload['controller_address']}/register",
+                        data=json.dumps(
+                            {
+                                "job_name": payload["job_name"],
+                                "stream_id": payload["stream_id"],
+                                "tp_rank": 0,
+                                "tp_size": 1,
+                                "ep_rank": 0,
+                                "ep_size": 1,
+                                "supports_relay": True,
+                                "data_addr": addrs[tag],
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        assert resp.status == 200
+                elif handler == "tpu_delta.begin_receive":
+                    seen_begin[tag] = dict(payload)
+                return {"success": True}
+
+        return _FakeEngine()
+
+    try:
+        proto = UpdateWeightTpuDelta(_args())
+        with _single_rank_dist():
+            proto.connect(
+                [_make_engine("e0"), _make_engine("e1")],
+                [1, 1],
+                [0, 1],
+                ["e0", "e1"],
+                None,
+                proto.required_placement,
+                "all",
+            )
+            assert proto.begin_sync(1, lambda **_: iter(()))
+            proto.send_bucket([("w", torch.ones(8, 8, dtype=torch.bfloat16))])
+            proto.after_base_weights()
+            proto.shutdown()
+        assert sent_to == {"e0": 1, "e1": 0}
+        assert seen_begin["e0"]["relay_next_by_tp"] == [addrs["e1"]]
+        assert seen_begin["e1"]["relay_next_by_tp"] == [addrs["e0"]]
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()

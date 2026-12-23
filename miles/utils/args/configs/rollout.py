@@ -450,6 +450,17 @@ class RolloutRelatedConfig(BaseConfig):
             ),
         ),
     ] = True
+    tpu_sync_return_after_d2h: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "With train_async.py (with or without --fully-async), return from steady-state tpu-delta weight "
+                "updates right after trainer D2H and HBM release, running encode/send/install in background threads "
+                "overlapped with the next training step. Sync #1 and full re-anchors always run synchronously."
+            ),
+        ),
+    ] = False
 
 
 class RolloutRelatedRolloutOnlyConfig(BaseConfig):

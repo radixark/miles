@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     args = startup_info.args
     assert not args.fully_async, "--fully-async requires the async driver: run train_async.py"
+    assert (
+        not args.tpu_sync_return_after_d2h
+    ), "--tpu-sync-return-after-d2h requires the async driver, which drains the transfer: run train_async.py"
     capability = init_orchestration_script(startup_info, disposer=disposer)
     trainer_handles = create_trainer_handles(
         args, trainer_configs=compute_trainer_configs(args), capability=capability

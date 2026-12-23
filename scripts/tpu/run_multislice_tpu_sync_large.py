@@ -690,6 +690,7 @@ def main() -> None:
     max_reqs = int(os.environ.get("MILES_MAX_REQS", str(spec.default_max_reqs)))
     fp8_runtime = os.environ.get("MILES_TPU_FP8_RUNTIME", "channelwise").strip()
     fully_async = os.environ.get("MILES_FULLY_ASYNC", "0").strip() == "1"
+    async_loop = fully_async or os.environ.get("MILES_ASYNC_LOOP", "0").strip() == "1"
     routing_replay = os.environ.get("MILES_ROUTING_REPLAY", "1" if spec.default_routing_replay else "0") == "1"
     lr = os.environ.get("MILES_LR", "1e-6" if spec.key == "4b" else "2.5e-6")
     weight_decay = os.environ.get("MILES_WEIGHT_DECAY", "0.1" if spec.key == "4b" else "0.01")
@@ -832,7 +833,7 @@ def main() -> None:
             t_cache.mkdir(parents=True, exist_ok=True)
             runtime_env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = str(t_cache)
 
-        train_script = "train_async.py" if fully_async else "train.py"
+        train_script = "train_async.py" if async_loop else "train.py"
         cmd = [
             "ray",
             "job",
