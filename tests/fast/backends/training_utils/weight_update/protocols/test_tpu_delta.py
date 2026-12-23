@@ -49,6 +49,9 @@ def _args(**overrides) -> Namespace:
         update_weight_engine_request_timeout=30.0,
         ft_components=(),
         tpu_sync_registration_timeout=10.0,
+        tpu_sync_return_after_d2h=False,
+        fully_async=False,
+        log_inference_engine_weight_checksums=False,
     )
     defaults.update(overrides)
     return Namespace(**defaults)
@@ -730,3 +733,62 @@ def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
         for srv in servers:
             srv.shutdown()
             srv.server_close()
+
+
+def test_background_delta_sync_lifecycle_and_failure_reset() -> None:
+    tcp, fake_engine_cls, received_syncs, server_state = _start_loopback_receiver()
+    try:
+        args = _args(tpu_sync_return_after_d2h=True, fully_async=False)
+        proto = UpdateWeightTpuDelta(args)
+        assert proto.use_weight_update_session is False
+        events: list[str] = []
+        with (
+            _single_rank_dist(),
+            patch.object(proto_mod, "maybe_pause_engines", side_effect=lambda *_: events.append("pause")),
+            patch.object(proto_mod, "begin_weight_update", side_effect=lambda *_, **__: events.append("begin")),
+            patch.object(proto_mod, "end_weight_update", side_effect=lambda *_: events.append("end")),
+            patch.object(proto_mod, "set_weight_version", side_effect=lambda *_: events.append("version")),
+            patch.object(proto_mod, "maybe_resume_engines", side_effect=lambda *_: events.append("resume")),
+        ):
+            proto.connect([fake_engine_cls()], [1], [0], ["c0"], None, proto.required_placement, "all")
+            w0 = torch.zeros(1024, 64, dtype=torch.bfloat16)
+
+            # Sync 1 (full) runs synchronously inside the protocol-owned session.
+            assert proto.begin_sync(1, lambda **_: iter(()))
+            proto.send_bucket([("w", w0)])
+            proto.after_base_weights()
+            assert not proto.has_pending_sync
+            assert events == ["pause", "begin", "end", "version", "resume"]
+            assert proto._committed_version == 1
+
+            # Sync 2 (delta) returns after D2H with engine paused and runs encode/send/install in background.
+            events.clear()
+            w1 = w0.clone()
+            w1[1, 2] = 3.0
+            assert proto.begin_sync(2, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert proto.has_pending_sync
+            assert events[:2] == ["pause", "begin"]
+            proto.wait_pending_sync()
+            assert not proto.has_pending_sync
+            assert events == ["pause", "begin", "end", "version", "resume"]
+            assert proto._committed_version == 2
+            assert proto.update_weight_metrics["tpu_delta/bg_total_s"] >= 0.0
+            assert received_syncs[1][2]["w"] == w1.view(torch.uint8).numpy().tobytes()
+
+            # Sync 3 background install failure resets state on wait_pending_sync().
+            server_state["fail_next_install"] = True
+            assert proto.begin_sync(3, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert proto.has_pending_sync
+            with pytest.raises(RanksFailedError, match="background transfer"):
+                proto.wait_pending_sync()
+            assert not proto.has_pending_sync
+            assert proto._committed_version is None
+            assert proto._registered_cells == set()
+            proto.shutdown()
+    finally:
+        tcp.shutdown()
+        tcp.server_close()
