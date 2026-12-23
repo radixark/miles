@@ -224,13 +224,11 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
             self._lora_checkpoint.save(rollout_id, save_root=save_root, weight_version=self._published_weight_version)
             return None
         if self.args.save_hf is not None:
-            # --save-hf exports the servable weights only; the DCP checkpoint (params + optimizer state) is skipped
             save_hf_checkpoint(
                 self.trainer,
                 hf_checkpoint=self.args.hf_checkpoint,
                 path=self.args.save_hf.format(rollout_id=rollout_id),
             )
-            return None
         checkpointer = self.trainer.engine.checkpointer
         # save_root holds the layout --save would: <root>/torchtitan/<role>/checkpoint/step-N
         folder = os.path.join(save_root, os.path.relpath(checkpointer.folder, self.args.backend.save))

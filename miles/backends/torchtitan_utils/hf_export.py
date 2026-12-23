@@ -4,7 +4,9 @@ import json
 import logging
 import os
 import shutil
+from collections import deque
 from collections.abc import Iterator
+from pathlib import Path
 
 import safetensors
 import torch
@@ -12,6 +14,7 @@ import torch.distributed as dist
 from safetensors.torch import save_file
 
 from miles.backends.torchtitan_utils.hf_weight_iterator import checkpoint_dtypes, checkpoint_shard_files, hf_weights
+from miles.utils.distributed_utils import agree_on_failure_context
 
 logger = logging.getLogger(__name__)
 
@@ -24,21 +27,27 @@ def save_hf_checkpoint(trainer, *, hf_checkpoint: str, path: str) -> None:
     Trained tensors keep the source checkpoint's dtypes; tensors the trainer does not hold (frozen towers,
     MTP) and the non-weight files are copied from ``hf_checkpoint``.
     """
+    if Path(path).resolve().is_relative_to(Path(hf_checkpoint).resolve()):
+        raise ValueError("HF export directory must be outside the source checkpoint")
     weights = hf_weights(trainer, complete_across_pp=True)
-    if dist.get_rank() != 0:
-        for _ in weights:
-            pass
-        dist.barrier()
-        return
+    with agree_on_failure_context(context="HF checkpoint export"):
+        try:
+            if dist.get_rank() == 0:
+                _write_hf_checkpoint(weights, hf_checkpoint=hf_checkpoint, path=path)
+        finally:
+            # Finish the same gathers on every rank even if the writer runs out of disk space.
+            deque(weights, maxlen=0)
+
+
+def _write_hf_checkpoint(weights: Iterator[tuple[str, torch.Tensor]], *, hf_checkpoint: str, path: str) -> None:
     os.makedirs(path, exist_ok=True)
     weight_map = _write_trained_shards(weights, dtypes=checkpoint_dtypes(hf_checkpoint), path=path)
     num_trained = len(weight_map)
     weight_map.update(_copy_untouched_tensors(hf_checkpoint, trained=set(weight_map), path=path))
+    _copy_files_outside_the_index(hf_checkpoint, path=path)
     with open(os.path.join(path, "model.safetensors.index.json"), "w") as f:
         json.dump({"metadata": {}, "weight_map": weight_map}, f, indent=1)
-    _copy_files_outside_the_index(hf_checkpoint, path=path)
     logger.info(f"saved HF checkpoint to {path}: {num_trained} trained, {len(weight_map) - num_trained} copied")
-    dist.barrier()
 
 
 def _write_trained_shards(

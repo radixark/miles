@@ -1,6 +1,7 @@
 import json
 import sys
 
+import pytest
 import torch
 from safetensors.torch import load_file, save_file
 from tools.convert_inkling2_to_bf16 import E2M1_TABLE, main
@@ -80,3 +81,19 @@ def test_the_release_checkpoint_dequantizes_to_bf16_with_its_side_files(tmp_path
     assert sorted(groups[0]["tensors"]) == sorted(expected)
     assert (dst / "mtp.safetensors").read_bytes() == (tmp_path / "src" / "mtp.safetensors").read_bytes()
     assert (dst / "config.json").exists()
+
+
+def test_a_failed_side_file_copy_does_not_publish_the_index(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    _write_release_checkpoint(source)
+    monkeypatch.setattr(
+        sys, "argv", ["convert", "--model-dir", str(source), "--save-dir", str(target), "--device", "cpu"]
+    )
+
+    def fail_copy(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("tools.convert_inkling2_to_bf16.shutil.copy2", fail_copy)
+    with pytest.raises(OSError, match="disk full"):
+        main()
+    assert not (target / "model.safetensors.index.json").exists()

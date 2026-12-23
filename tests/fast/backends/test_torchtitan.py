@@ -34,6 +34,7 @@ register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 def _args(**overrides) -> Namespace:
     base = dict(
         titan_model_name="qwen3",
+        titan_row_norm_projection=False,
         seq_length=8192,
         micro_batch_size=1,
         use_dynamic_batch_size=False,
@@ -2105,3 +2106,8 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
         fake_trainer.parallelism = SimpleNamespace(get_optional_mesh=lambda axis: object() if axis == "pp" else None)
         with pytest.raises(NotImplementedError, match="does not support PP"):
             list(iterator.iter_hf_weights(None))
+
+
+def test_row_norm_projection_requires_inkling2():
+    with pytest.raises(ValueError, match="--titan-row-norm-projection"):
+        validate_torchtitan_args(_args(titan_row_norm_projection=True))

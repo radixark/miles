@@ -3,6 +3,11 @@
 DAPO-Math-17k, 32 prompts x 8 samples, 4k responses. The trainer is FSDP8 x EP8 on BF16 weights dequantized
 from the release checkpoint; the colocated TP1 SGLang engines serve the same BF16 weights.
 
+Args:
+    --model-dir and --data-dir specify the shared model and dataset directories.
+    --num-rollout sets the number of training rollouts.
+    --num-gpus-per-node sets the local GPU count and expert parallelism.
+
 Usage:
     python scripts/run_inkling2_mini.py
     python scripts/run_inkling2_mini.py --num-rollout 3
@@ -10,14 +15,15 @@ Usage:
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+from shlex import quote
 
 import typer
 
-import miles.utils.external_utils.command_utils.legacy as U
+import miles.utils.external_utils.command_utils as U
 
 HF_REPO = "thinkingmachines/Inkling-2-Mini"
 MODEL_NAME = "Inkling-2-Mini"
-WANDB_GROUP = "inkling2-mini-dapo4k"
 
 MAX_RESPONSE_LEN = 4096
 # covers the longest DAPO prompt plus the whole response
@@ -33,23 +39,29 @@ class ScriptArgs(U.ExecuteTrainConfig):
     wandb_project: str = "miles-inkling2-mini"
     extra_args: str = ""
 
+    @property
+    def training_checkpoint(self) -> str:
+        return f"{self.model_dir}/{MODEL_NAME}-bf16"
+
 
 def prepare(args: ScriptArgs):
-    U.exec_command_cpu(f"mkdir -p {args.model_dir} {args.data_dir}")
-    U.exec_command_cpu(f"hf download {HF_REPO} --local-dir {args.model_dir}/{MODEL_NAME}")
-    if not os.path.exists(f"{args.model_dir}/{MODEL_NAME}-bf16/model.safetensors.index.json"):
-        U.exec_command_cpu(
-            "python tools/convert_inkling2_to_bf16.py "
-            f"--model-dir {args.model_dir}/{MODEL_NAME} --save-dir {args.model_dir}/{MODEL_NAME}-bf16"
-        )
-    U.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
+    backend = args.create_backend()
+    source = f"{args.model_dir}/{MODEL_NAME}"
+    target = args.training_checkpoint
+    backend.exec_command_cpu(f"mkdir -p {quote(args.model_dir)} {quote(args.data_dir)}")
+    backend.exec_command_cpu(f"hf download {HF_REPO} --local-dir {quote(source)}")
+    with U.exclusive_path_lock(target):
+        if not (Path(target) / "model.safetensors.index.json").exists():
+            backend.exec_command_gpu(
+                f"python {U.repo_base_dir}/tools/convert_inkling2_to_bf16.py "
+                f"--model-dir {quote(source)} --save-dir {quote(target)}"
+            )
+    backend.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
 
 
 def execute(args: ScriptArgs):
-    model_path = f"{args.model_dir}/{MODEL_NAME}-bf16"
-
     rollout_args = (
-        f"--prompt-data {args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl "
+        f"--prompt-data {quote(args.data_dir)}/dapo-math-17k/dapo-math-17k.jsonl "
         "--input-key prompt "
         "--label-key label "
         "--apply-chat-template "
@@ -84,7 +96,7 @@ def execute(args: ScriptArgs):
 
     # WANDB_API_KEY comes from the inherited environment so the printed command line never carries it
     wandb_args = (
-        f"--use-wandb --wandb-project {args.wandb_project} --wandb-group {WANDB_GROUP} "
+        f"--use-wandb --wandb-project {args.wandb_project} --wandb-group {U.create_run_id()} "
         if os.environ.get("WANDB_API_KEY")
         else ""
     )
@@ -110,14 +122,14 @@ def execute(args: ScriptArgs):
     )
 
     misc_args = (
-        f"--hf-checkpoint {model_path} "
+        f"--hf-checkpoint {quote(args.training_checkpoint)} "
         "--model-name inkling2 "
         f"--actor-num-nodes {args.num_nodes} "
         f"--actor-num-gpus-per-node {args.num_gpus_per_node} "
         "--colocate "
     )
 
-    U.execute_train(
+    args.create_backend().execute_train(
         train_args=(
             f"{rollout_args} "
             f"{grpo_args} "

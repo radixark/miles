@@ -44,7 +44,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --adam-beta2 0.98 
   --use-wandb
   --wandb-project miles-inkling2-mini
-  --wandb-group inkling2-mini-dapo4k 
+  --wandb-group 260101-000000-000 
   --rollout-num-gpus-per-engine 1
   --sglang-mem-fraction-static 0.55
   --sglang-attention-backend fa4
@@ -59,7 +59,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --expert-model-parallel-size 8
   --micro-batch-size 1
   --update-weight-buffer-size 536870912 
-  --hf-checkpoint /root/models/Inkling-2-Mini-bf16
+  --hf-checkpoint <SANDBOX>/models/Inkling-2-Mini-bf16
   --model-name inkling2
   --actor-num-nodes 1
   --actor-num-gpus-per-node 8

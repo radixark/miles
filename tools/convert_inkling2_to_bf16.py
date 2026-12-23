@@ -53,6 +53,8 @@ def main():
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     src, dst = args.model_dir, args.save_dir
+    if dst.resolve().is_relative_to(src.resolve()):
+        raise ValueError("BF16 output directory must be outside the source checkpoint")
     dst.mkdir(parents=True, exist_ok=True)
 
     quant = json.loads((src / "hf_quant_config.json").read_text())
@@ -96,9 +98,6 @@ def main():
         save_file(shards[shard], dst / filename, metadata={"format": "pt"})
         weight_map |= {key: filename for key in shards[shard]}
     total = sum(t.numel() * t.element_size() for s in shards.values() for t in s.values())
-    (dst / "model.safetensors.index.json").write_text(
-        json.dumps({"metadata": {"total_size": total}, "weight_map": weight_map}, indent=2)
-    )
     (dst / "hf_quant_config.json").write_text(json.dumps(quant, indent=1))
     for path in src.iterdir():
         if path.name in (*source_files, "model.safetensors.index.json", "hf_quant_config.json", ".cache"):
@@ -107,6 +106,10 @@ def main():
             shutil.copytree(path, dst / path.name, dirs_exist_ok=True)
         else:
             shutil.copy2(path, dst / path.name)
+    # The launcher treats the index as the completion marker, including the MTP and tokenizer files.
+    pending_index = dst / "model.safetensors.index.json.tmp"
+    pending_index.write_text(json.dumps({"metadata": {"total_size": total}, "weight_map": weight_map}, indent=2))
+    pending_index.replace(dst / "model.safetensors.index.json")
     print(f"wrote {len(names)} shards, {total / 1e9:.1f} GB to {dst}")
 
 

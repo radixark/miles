@@ -152,7 +152,7 @@ class ShortConv(Module):
             static = self.weight.squeeze(1).to(x.dtype).float()
         acc = x_f
         for lag in range(width):
-            shifted = x_f if lag == 0 else F.pad(x_f[:-lag], (0, 0, lag, 0))
+            shifted = x_f if lag == 0 else F.pad(x_f, (0, 0, lag, 0))[: x.shape[0]]
             shifted = shifted * (positions >= lag).unsqueeze(-1)
             if self.dynamic:
                 kernel = static[lag] + dynamic[:, :, lag].repeat_interleave(head_dim, dim=-1)

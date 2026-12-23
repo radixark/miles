@@ -205,3 +205,13 @@ def test_long_block_attn_res_keeps_each_stack_within_int32(monkeypatch):
     monkeypatch.setattr(layers, "_mix_residuals", checked_mix)
     assert layers.block_attn_res(sources, None, query).shape == sources[0].shape
     assert len(sizes) == 2 and max(sizes) < 2**31
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_short_conv_accepts_sequences_shorter_than_the_kernel(dynamic):
+    conv = layers.ShortConv(
+        layers.ShortConv.Config(channels=4, kernel_size=4, dynamic=dynamic, n_heads=2, dynamic_input_dim=4)
+    )
+    conv.reset_parameters()
+    x = torch.ones(2, 4)
+    torch.testing.assert_close(conv(x, torch.arange(2), dynamic_input=x), x * conv.scale)
