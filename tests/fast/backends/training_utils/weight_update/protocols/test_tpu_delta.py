@@ -646,3 +646,87 @@ def test_send_bucket_gathers_dim1_non_expert_when_tp_gt_1() -> None:
     assert len(proto._collected_weights) == 1
     assert proto._collected_weights[0][2] is None
     assert tuple(proto._collected_weights[0][1].shape) == (64, 64)
+
+
+def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
+    seen_begin: dict[str, dict] = {}
+    sent_to: dict[str, int] = {"e0": 0, "e1": 0}
+    servers: list[socketserver.TCPServer] = []
+    addrs: dict[str, str] = {}
+
+    def _make_engine(tag: str):
+        class _Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        class _H(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                while (frame := gap_byteplane.read_frame(self.request)) is not None:
+                    mtype, _sid, _bv, _tv, payload = frame
+                    if mtype == gap_byteplane.MSG_RELAY_SHARD:
+                        hops = gap_byteplane.RELAY_HOPS_STRUCT.unpack_from(payload, 0)[0]
+                        assert hops == 1
+                        sent_to[tag] += 1
+                    elif mtype == gap_byteplane.MSG_RELAY_DONE:
+                        hops = gap_byteplane.RELAY_HOPS_STRUCT.unpack_from(payload, 0)[0]
+                        assert hops == 1
+
+        srv = _Srv(("127.0.0.1", 0), _H)
+        addrs[tag] = f"127.0.0.1:{srv.server_address[1]}"
+        servers.append(srv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        class _FakeEngine:
+            async def get_server_info(self):
+                return {"quantization": None}
+
+            async def plugin_weight_update(self, handler: str, payload: dict, flush_cache: bool = False):
+                if handler == "tpu_delta.init_receiver":
+                    req = urllib.request.Request(
+                        f"http://{payload['controller_address']}/register",
+                        data=json.dumps(
+                            {
+                                "job_name": payload["job_name"],
+                                "stream_id": payload["stream_id"],
+                                "tp_rank": 0,
+                                "tp_size": 1,
+                                "ep_rank": 0,
+                                "ep_size": 1,
+                                "supports_relay": True,
+                                "data_addr": addrs[tag],
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        assert resp.status == 200
+                elif handler == "tpu_delta.begin_receive":
+                    seen_begin[tag] = dict(payload)
+                return {"success": True}
+
+        return _FakeEngine()
+
+    try:
+        proto = UpdateWeightTpuDelta(_args())
+        with _single_rank_dist():
+            proto.connect(
+                [_make_engine("e0"), _make_engine("e1")],
+                [1, 1],
+                [0, 1],
+                ["e0", "e1"],
+                None,
+                proto.required_placement,
+                "all",
+            )
+            assert proto.begin_sync(1, lambda **_: iter(()))
+            proto.send_bucket([("w", torch.ones(8, 8, dtype=torch.bfloat16))])
+            proto.after_base_weights()
+            proto.shutdown()
+        assert sent_to == {"e0": 1, "e1": 0}
+        assert seen_begin["e0"]["relay_next_by_tp"] == [addrs["e1"]]
+        assert seen_begin["e1"]["relay_next_by_tp"] == [addrs["e0"]]
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
