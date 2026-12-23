@@ -121,6 +121,9 @@ def validate_multi_policy_args(args, *, megatron_config: MegatronConfig) -> None
         f"mode drives one policy per rollout round"
     )
     assert not args.use_critic, "multi policy training does not support --use-critic"
+    assert (
+        args.update_weight_transfer_mode != "tpu-sync"
+    ), "multi policy training does not support --update-weight-transfer-mode tpu-sync"
     assert args.keep_recent_checkpoints is None, "multi policy training does not support --keep-recent-checkpoints"
     assert args.custom_checkpointer_path is None, (
         "multi policy training does not support --custom-checkpointer-path: train_multi_policy.py saves through its "

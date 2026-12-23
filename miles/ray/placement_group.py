@@ -592,7 +592,6 @@ async def _commit_weight_update(
 async def start_coordinated_weight_update(
     args,
     actor_model,
-    rollout_executor,
     inference_controller: BaseWorkerHandle,
     *,
     coordinator: TpuSyncCoordinator,
@@ -738,7 +737,6 @@ async def update_weights(
         pending = await start_coordinated_weight_update(
             args,
             actor_model,
-            rollout_executor,
             inference_controller,
             coordinator=tpu_sync_coordinator,
             rollout_id=rollout_id,
