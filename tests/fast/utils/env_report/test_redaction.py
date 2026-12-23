@@ -1,8 +1,16 @@
 import json
+import shlex
 
 import pytest
 
-from miles.utils.env_report.redaction import _redact, redact_arg, redact_argv, redact_env_vars, redact_server_info
+from miles.utils.env_report.redaction import (
+    _redact,
+    redact_arg,
+    redact_argv,
+    redact_command,
+    redact_env_vars,
+    redact_server_info,
+)
 from miles.utils.workers.env_vars import WORKER_METADATA_ENV_VAR
 
 
@@ -53,6 +61,118 @@ class TestRedactArgv:
             "train.py",
             "--http-proxy=http://proxy:7897",
         ]
+
+
+class TestRedactCommand:
+    @pytest.mark.parametrize(
+        "command, redacted",
+        [
+            ("python train.py --wandb-key 's3cret' --lr 1e-4", "python train.py --wandb-key {} --lr 1e-4"),
+            ('python train.py --wandb-key="s3cret" --lr 1', "python train.py --wandb-key={} --lr 1"),
+            (
+                "cd /w && python train.py --wandb-key s3cret; echo done",
+                "cd /w && python train.py --wandb-key {}; echo done",
+            ),
+            (
+                "train.py --router-control-plane-api-keys s3cret s3cret --lr 1",
+                "train.py --router-control-plane-api-keys {} {} --lr 1",
+            ),
+            (
+                "python train.py --wandb-key s3cret 2>&1 | tee log",
+                "python train.py --wandb-key {} 2>&1 | tee log",
+            ),
+            (
+                "python train.py --wandb-key s3cret\npython eval.py --lr 1",
+                "python train.py --wandb-key {}\npython eval.py --lr 1",
+            ),
+        ],
+    )
+    def test_hides_only_the_values_of_secret_flags(self, command: str, redacted: str) -> None:
+        digest = _redact("s3cret")
+        assert redact_command(command) == redacted.format(digest, digest)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            shlex.quote("s3cret'tail"),
+            '"s3cret\\"tail"',
+            "$'s3cret'",
+            '$"s3cret"',
+            "s3cret'tail'",
+            "'s3cret'tail",
+            "'s3cret'\"tail\"",
+            "s3cret\\;tail",
+            "s3cret\\&tail",
+            "s3cret\\(tail",
+            "s3cret\\'tail",
+            "\\\ns3cret",
+        ],
+    )
+    @pytest.mark.parametrize("separator", [" ", "="])
+    def test_hides_what_redact_argv_hides_however_the_shell_quotes_the_value(self, separator: str, value: str) -> None:
+        """One value can be several quoted and escaped pieces, and hiding only the first of them leaks the rest."""
+        command = f"python train.py --router-oracle-password{separator}{value} --lr 1"
+
+        redacted = redact_command(command)
+
+        assert "s3cret" not in redacted and "tail" not in redacted
+        assert shlex.split(redacted) == redact_argv(shlex.split(command))
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "bash -c " + shlex.quote("python train.py --wandb-key 's3cret' --lr 1"),
+            'bash -c "python train.py --wandb-key \\"s3cret\\" --lr 1"',
+        ],
+    )
+    def test_hides_a_secret_inside_a_command_quoted_as_one_argument(self, command: str) -> None:
+        assert "s3cret" not in redact_command(command)
+
+    def test_hides_the_secrets_inside_an_environment_valued_flag(self) -> None:
+        command = """python train.py --train-env-vars '{"WANDB_API_KEY": "hunter2", "NCCL_DEBUG": "INFO"}' --lr 1"""
+
+        redacted = redact_command(command)
+
+        assert "hunter2" not in redacted
+        assert "NCCL_DEBUG" in redacted and redacted.endswith(" --lr 1")
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            shlex.quote(json.dumps({"NOTE": "don't", "WANDB_API_KEY": "s3cret"})),
+            '"{\\"NOTE\\": \\"kept\\", \\"WANDB_API_KEY\\": \\"s3cret\\"}"',
+        ],
+    )
+    def test_hides_the_secrets_inside_an_environment_valued_flag_however_its_json_is_quoted(
+        self, payload: str
+    ) -> None:
+        command = f"python train.py --train-env-vars {payload} --lr 1"
+
+        redacted = redact_command(command)
+
+        assert "s3cret" not in redacted
+        assert shlex.split(redacted) == redact_argv(shlex.split(command))
+
+    def test_hides_the_secrets_in_the_runtime_environment_of_a_ray_job(self) -> None:
+        """A launcher's extra_env_vars reach ``ray job submit`` in this flag, and some carry WANDB_API_KEY."""
+        runtime_env = json.dumps({"env_vars": {"WANDB_API_KEY": "s3cret", "NCCL_DEBUG": "INFO"}})
+        command = f"ray job submit --runtime-env-json={shlex.quote(runtime_env)} -- python3 train.py --lr 1"
+
+        redacted = redact_command(command)
+
+        assert "s3cret" not in redacted
+        assert "INFO" in redacted and redacted.endswith(" -- python3 train.py --lr 1")
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "python train.py --reward-key reward --lr=1e-4",
+            "python train.py --wandb-key-file /keys/wandb",
+            "train.py --wandb-key",
+        ],
+    )
+    def test_keeps_a_command_without_secret_values_unchanged(self, command: str) -> None:
+        assert redact_command(command) == command
 
 
 class TestRedactArg:

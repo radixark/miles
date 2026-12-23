@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import shlex
 from collections.abc import Callable
 from typing import Any
 
@@ -59,6 +60,17 @@ def redact_argv(argv: list[str]) -> list[str]:
     return redacted
 
 
+def redact_command(command: str) -> str:
+    """``redact_argv`` for a shell command held as one string: the values it hides change, the rest stays as it is."""
+
+    def hide_values(flag: re.Match[str]) -> str:
+        rewrite = _ARGV_VALUE_REDACTORS[flag["flag"]]
+        values = _SHELL_WORD.sub(lambda word: shlex.quote(rewrite(*shlex.split(word[0]))), flag["values"][1:])
+        return flag["flag"] + flag["values"][0] + values
+
+    return _REDACTED_FLAG_VALUES.sub(hide_values, command)
+
+
 def redact_server_info(server_info: dict[str, Any]) -> dict[str, Any]:
     redacted = _redact_server_args(server_info)
 
@@ -107,6 +119,7 @@ def _argv_value_redactors() -> dict[str, Callable[[str], str]]:
         "--config": _redact_config_json,
         CONFIG_JSON_FLAG: _redact_config_json,
         ORCHESTRATOR_CONFIG_FLAG: _redact_config_json,
+        "--runtime-env-json": _redact_config_json,
         **{flag(name): _redact for name in _SECRET_ARG_NAMES},
         **{flag(name): _redact_env_var_json for name in _ENV_VAR_ARG_NAMES},
         **{flag(name): _redact_url_userinfo for name in _URL_ARG_NAMES},
@@ -171,3 +184,13 @@ def _redact_secret_value(value: Any) -> Any:
 
 
 _ARGV_VALUE_REDACTORS = _argv_value_redactors()
+# One shell word: quoted, escaped and bare pieces written with nothing between them are a single value.
+_SHELL_WORD_PATTERN = r"""(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^\s'";&|()<>\\])+"""
+_SHELL_WORD = re.compile(_SHELL_WORD_PATTERN, re.DOTALL)
+# A word on the flag's line is one of its values unless it starts another flag or a redirection such as 2>&1.
+_FOLLOWING_VALUE_PATTERN = rf"[^\S\n]+(?!-|\d+[<>]){_SHELL_WORD_PATTERN}"
+_REDACTED_FLAGS = "|".join(re.escape(flag) for flag in sorted(_ARGV_VALUE_REDACTORS, key=len, reverse=True))
+_REDACTED_FLAG_VALUES = re.compile(
+    rf"(?<![\w-])(?P<flag>{_REDACTED_FLAGS})(?P<values>={_SHELL_WORD_PATTERN}|(?:{_FOLLOWING_VALUE_PATTERN})+)",
+    re.DOTALL,
+)

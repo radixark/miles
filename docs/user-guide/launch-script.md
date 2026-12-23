@@ -34,7 +34,8 @@ as a Ray job. The pieces involved:
    Annotate: everything left of "ray job submit" runs in the head-node shell. */}
 
 When the script starts, it prints its resolved options as a table, then every shell
-command it issues with an `EXEC:` prefix — the log is a complete record of what ran.
+command it issues with an `EXEC:` prefix — the log is a complete record of what ran,
+with secret values such as `--wandb-key` shown hashed.
 
 ### Running a v1 launch script
 
