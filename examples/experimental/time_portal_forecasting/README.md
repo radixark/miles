@@ -58,8 +58,9 @@ agree and pushes them towards 0% and 100%.
 
 ## Details
 
-- **Prediction markets are hidden.** Their sites are blocked, and lines that name them are removed from everything the
-  model reads. Otherwise the model can copy the crowd's odds.
+- **Prediction markets are hidden.** Market sites and pages that mirror their odds are blocked, and text about them is
+  removed from what the model reads. Otherwise the model can copy the crowd's odds. The filter works by pattern, so
+  check a few traces for odds that get through.
 - **A reply that hits the token limit gets one more turn** to give its answer.
 - **A sandbox that never starts drops its question** from the step. It is not scored 0.
 - **Watch `forecast/confident_wrong_frac`.** Overconfidence shows there first. `forecast/answered_frac` should stay

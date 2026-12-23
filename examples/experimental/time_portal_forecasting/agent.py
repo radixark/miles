@@ -25,6 +25,23 @@ RESERVE_TOKENS = 14000
 MODEL_TIMEOUT_S = 1800.0
 # The crowd's odds are a ready-made answer, so the policy must not read them.
 MARKET_SITES = ("polymarket", "kalshi", "manifold.markets", "metaculus", "predictit")
+# Pages that list or resell those markets, often without naming them.
+MARKET_MIRRORS = re.compile(
+    r"prediction-?markets?|predictmarket|predictionhero|defirate\.com|octagonai|//(www\.)?prediction\.com"
+    r"|coinbase\.com/[^\s]*predict|robinhood\.com/[^\s]*(event|predict)|public\.com/[^\s]*predict"
+    r"|lines\.com/[^\s]*predict|coinstats\.app/[^\s]*predict|predict\.",
+    re.IGNORECASE,
+)
+MARKET_TALK = re.compile(
+    r"prediction[- ]?markets?\b|event contracts?\b|market[- ]probability|odds by site|\d\s?¢", re.IGNORECASE
+)
+# the layout of a market page: Yes 96% / No 4% / Volume: $15.7K
+MARKET_LISTING = re.compile(
+    r"\byes\b\W{0,12}\d{1,3}(\.\d+)?\s?%\W{0,20}(\d{1,3}%\W{0,9})?\bno\b|\d%\s?yes\b|\$[\d.,]+[km]?\s?vol\b|volume:?\s?\$[\d.,]+[km]\b",
+    re.IGNORECASE,
+)
+# odds usually follow the line that introduces them
+LINES_AFTER_MARKET_TALK = 2
 # not part of the archived web
 OTHER_BLOCKED = ("cdn-cgi",)
 
@@ -83,9 +100,25 @@ def _mentions(text: str, words: tuple[str, ...]) -> bool:
     return any(word in lowered for word in words)
 
 
+def _is_market_talk(text: str) -> bool:
+    return _mentions(text, MARKET_SITES) or MARKET_TALK.search(text) is not None
+
+
 def drop_market_lines(text: str) -> str:
-    """Remove every line that names a prediction market: news and poll pages quote the odds too."""
-    return "\n".join(line for line in text.splitlines() if not _mentions(line, MARKET_SITES))
+    """Remove every line about prediction markets and the next two: news and poll pages quote the odds too. A text
+    laid out like a market page is removed as a whole."""
+    if MARKET_LISTING.search(text):
+        return ""
+    kept = []
+    skip = 0
+    for line in text.splitlines():
+        if _is_market_talk(line):
+            skip = LINES_AFTER_MARKET_TALK
+        elif skip:
+            skip -= 1
+        else:
+            kept.append(line)
+    return "\n".join(kept)
 
 
 def format_results(results: list[dict[str, Any]]) -> str:
@@ -93,10 +126,13 @@ def format_results(results: list[dict[str, Any]]) -> str:
     for result in results:
         url = result.get("url") or ""
         title = result.get("title") or "(no title)"
-        if _mentions(f"{url} {title}", MARKET_SITES):
+        if _is_market_talk(f"{url} {title}") or MARKET_MIRRORS.search(url):
+            continue
+        snippet = drop_market_lines(result.get("snippet") or "")
+        if not snippet and result.get("snippet"):
             continue
         date = result.get("published_at") or "date unknown"
-        text = clip(drop_market_lines(result.get("snippet") or ""), RESULT_CHARS)
+        text = clip(snippet, RESULT_CHARS)
         blocks.append(f"{title}\n{url} ({date})\n{text}")
     return "\n\n".join(blocks) or "No results."
 
@@ -111,7 +147,7 @@ async def call_tool(portal: TimePortal, call: dict[str, Any], counts: dict[str, 
     except (KeyError, TypeError, ValueError):
         counts["bad_calls"] += 1
         return "Error: unknown tool or bad arguments."
-    if name == "bash" and _mentions(argument, MARKET_SITES + OTHER_BLOCKED):
+    if name == "bash" and (_mentions(argument, MARKET_SITES + OTHER_BLOCKED) or MARKET_MIRRORS.search(argument)):
         counts["blocked"] += 1
         return "Error: this site is not available."
     try:

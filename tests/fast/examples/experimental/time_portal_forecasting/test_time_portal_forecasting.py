@@ -190,19 +190,26 @@ class TestTools:
 
     def test_market_odds_are_removed_from_both_tools(self, epochal: FakeEpochal):
         epochal.results = [
+            {"title": "Odds", "url": "https://odds.example/a", "snippet": "Yes\n96%\nNo\n4%\nVolume: $15.7K"},
+            {"title": "Pot", "url": "https://odds.example/b", "snippet": "YES 52% 48% NO"},
             {"title": "Market", "url": "https://polymarket.com/x", "snippet": "91%"},
             {"title": "Polymarket odds hit 91%", "url": "https://news.example/a", "snippet": "A race."},
-            {"title": "Poll", "url": "https://polls.example/x", "snippet": "Lead: 4 points\nPolymarket odds: 91%"},
+            {
+                "title": "Poll",
+                "url": "https://polls.example/x",
+                "snippet": "Lead: 4 points\nPrediction markets agree:\nSand\n91%",
+            },
         ]
         output, _ = self._call("web_search", '{"query": "q"}')
-        assert "Lead: 4 points" in output and "91%" not in output
+        assert "Lead: 4 points" in output and "91%" not in output and "odds.example" not in output
 
-        epochal.output = b"Lead: 4 points\nKalshi: 89%\n"
+        epochal.output = b"Lead: 4 points\nKalshi:\n89%\n"
         output, _ = self._call("bash", '{"command": "curl x"}')
         assert output == "Lead: 4 points"
 
-    def test_market_sites_are_blocked(self, epochal: FakeEpochal):
-        _, counts = self._call("bash", '{"command": "curl https://Kalshi.com/m"}')
+    @pytest.mark.parametrize("site", ["Kalshi.com/m", "www.coinbase.com/predictions/x", "predictionmarketodds.com"])
+    def test_market_sites_are_blocked(self, epochal: FakeEpochal, site: str):
+        _, counts = self._call("bash", json.dumps({"command": f"curl https://{site}"}))
         assert counts["blocked"] == 1 and epochal.scripts == []
 
     @pytest.mark.parametrize("name, arguments", [("fly", "{}"), ("bash", "{"), ("bash", "[]"), ("bash", "{}")])
