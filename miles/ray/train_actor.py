@@ -59,11 +59,22 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class StagedWeights:
+    """Immutable metadata for weights staged on the trainer for an orchestrator-coordinated transfer."""
+
+    manifest: tuple[tuple[str, tuple[int, ...], str], ...]
+    num_trainer_ranks: int
+    skip_d2h: bool = False
+
+
+@dataclass(frozen=True)
 class WeightUpdateOutput:
     weight_version: int | None
     failed_cell_ids: tuple[str, ...]
     debug_trainer_load_state_timestamp: float | None = None
     debug_weight_update_id: str | None = None
+    staged_weights: StagedWeights | None = None
+    metrics: tuple[tuple[str, float], ...] = ()
 
     @classmethod
     def merge(cls, outputs: list["WeightUpdateOutput"]) -> "WeightUpdateOutput":
@@ -75,8 +86,13 @@ class WeightUpdateOutput:
         assert len(failed_cell_ids) == len(
             set(failed_cell_ids)
         ), f"a cell failed under more than one trainer cell: {failed_cell_ids}"
+        staged_set = {output.staged_weights for output in outputs if output.staged_weights is not None}
+        assert len(staged_set) <= 1, f"trainer cells disagree on staged weights: {len(staged_set)} distinct payloads"
         [weight_version] = weight_versions or {None}
-        return cls(weight_version=weight_version, failed_cell_ids=tuple(failed_cell_ids))
+        [staged_weights] = staged_set or {None}
+        return cls(
+            weight_version=weight_version, failed_cell_ids=tuple(failed_cell_ids), staged_weights=staged_weights
+        )
 
 
 def _held_gpu_ids(gpu_ids: list[int]) -> list[int]:
@@ -368,6 +384,21 @@ class TrainRayActor(NodeProbeMixin):
         """Push the weights to the rollout engines; with ``export_dir``, also write them there as an HF checkpoint
         in the background (finalize_weights_export)."""
         raise NotImplementedError
+
+    def stage_weights(
+        self,
+        info: UpdatableEngines,
+        controller_address: str,
+        *,
+        export_dir: str | None = None,
+        d2h_and_unbind: bool = False,
+    ) -> WeightUpdateOutput:
+        """Stage trainer weights for an orchestrator-coordinated transfer."""
+        raise NotImplementedError(f"{type(self).__name__} does not support coordinated weight staging")
+
+    def release_staged_weights(self, *, metrics: dict[str, float] | None = None) -> None:
+        """Release trainer-side device buffers kept bound by the preceding ``stage_weights`` call."""
+        raise NotImplementedError(f"{type(self).__name__} does not support coordinated weight staging")
 
     def finalize_weights_export(self, export_dir: str, *, wait: bool = False) -> WeightsExport | None:
         """This rank's share of the weights export into ``export_dir``; None when it did not run here."""

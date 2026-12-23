@@ -498,7 +498,9 @@ class TestOutputSnapshotReplay:
         executor = _make_executor(tmp_path, _CountingRolloutFn())
         generated = asyncio.Event()
 
-        async def generate_rollout_data(*, rollout_id: int, trainer_model_id: str | None):
+        async def generate_rollout_data(
+            *, rollout_id: int, trainer_model_id: str | None, refresh_inference_state: bool = True
+        ):
             generated.set()
             return [Sample(index=7)], {}
 
@@ -527,7 +529,7 @@ class TestOutputSnapshotReplay:
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def generate_rollout_data(
-            *, rollout_id: int, trainer_model_id: str | None
+            *, rollout_id: int, trainer_model_id: str | None, refresh_inference_state: bool = True
         ) -> tuple[list[Sample], dict[str, object]]:
             entered.set()
             await release.wait()
@@ -559,7 +561,9 @@ class TestTrainDataPut:
                 assert threading.current_thread() is not loop_thread
                 return _MooncakeStoreObjectRef(payload=value)
 
-        async def generate_rollout_data(*, rollout_id: int, trainer_model_id: str | None):
+        async def generate_rollout_data(
+            *, rollout_id: int, trainer_model_id: str | None, refresh_inference_state: bool = True
+        ):
             return [Sample(index=7)], {}
 
         monkeypatch.setattr(executor, "_generate_rollout_data", generate_rollout_data)
@@ -595,7 +599,9 @@ class TestSampleOwnershipRolloutId:
             ),
         )
 
-        async def generate_rollout_data(*, rollout_id: int, trainer_model_id: str | None):
+        async def generate_rollout_data(
+            *, rollout_id: int, trainer_model_id: str | None, refresh_inference_state: bool = True
+        ):
             executor.data_source.get_samples(1)
             return [Sample(index=10)], {}
 
@@ -625,7 +631,9 @@ class TestGetPhaseTimers:
         executor.args = _make_runtime_args(load=str(tmp_path), save=str(tmp_path))
         phases: list[tuple[str, float, float]] = []
 
-        async def generate_rollout_data(*, rollout_id: int, trainer_model_id: str | None):
+        async def generate_rollout_data(
+            *, rollout_id: int, trainer_model_id: str | None, refresh_inference_state: bool = True
+        ):
             return [Sample(index=10)], {}
 
         monkeypatch.setattr(executor, "_generate_rollout_data", generate_rollout_data)
@@ -664,7 +672,9 @@ class TestGetPhaseTimers:
                 both_putting.wait()
                 return value
 
-        async def generate_rollout_data(*, rollout_id: int, trainer_model_id: str | None):
+        async def generate_rollout_data(
+            *, rollout_id: int, trainer_model_id: str | None, refresh_inference_state: bool = True
+        ):
             return [Sample(index=10)], {}
 
         monkeypatch.setattr(executor, "_generate_rollout_data", generate_rollout_data)

@@ -1,10 +1,19 @@
 import asyncio
 import logging
+import time
 
 from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
-from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
+from miles.ray.placement_group import (
+    create_components,
+    create_trainer_handles,
+    finish_coordinated_weight_update,
+    maybe_start_api_server,
+    start_coordinated_weight_update,
+    update_weights,
+)
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.ray.specs.train import compute_trainer_configs
+from miles.ray.tpu_sync_coordinator import create_tpu_sync_coordinator
 from miles.utils.arguments import validate_async_off_policy_correction
 from miles.utils.async_utils import Disposer, eager_create_task, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
@@ -44,10 +53,14 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         )
     )
     disposer.add(rollout_executor)
+    tpu_sync_coordinator = create_tpu_sync_coordinator(args)
+    if tpu_sync_coordinator is not None:
+        disposer.add(tpu_sync_coordinator.close)
+    update_kwargs = {"tpu_sync_coordinator": tpu_sync_coordinator} if tpu_sync_coordinator is not None else {}
     maybe_start_mini_ft_controller(args)
 
     # always update weight first so that sglang has the loaded weights from training.
-    await update_weights(args, actor_model, rollout_executor, inference_controller)
+    await update_weights(args, actor_model, rollout_executor, inference_controller, **update_kwargs)
 
     if args.check_weight_update_equal:
         await inference_controller.check_weights(
@@ -88,6 +101,25 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     # on every exit path the outstanding release lands before the executor's final audit and disposal
     disposer.add(settle_release)
 
+    # At most one coordinated tpu-sync publish runs in the background while training advances.
+    # Settling mirrors pending_release and lands before coordinator.close() and executor disposal.
+    pending_update: asyncio.Task[int | None] | None = None
+
+    async def settle_weight_update() -> None:
+        nonlocal pending_update
+        if pending_update is not None:
+            t_wait0 = time.perf_counter()
+            try:
+                await asyncio.shield(pending_update)
+            finally:
+                if pending_update.done():
+                    pending_update = None
+                    wait_s = time.perf_counter() - t_wait0
+                    if wait_s >= 0.001:
+                        logger.info("[tpu-sync] settled pending weight update in %.3fs", wait_s)
+
+    disposer.add(settle_weight_update)
+
     async def save_training_model(model, rollout_id, force_sync, save_subdir):
         if args.use_critic and args.offload_train:
             await model.onload()
@@ -96,6 +128,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await model.offload()
 
     async def save(rollout_id, force_sync, save_subdir):
+        # ensure any overlapped publish commits before recording executor state and trainer weights
+        await settle_weight_update()
         # the executor's save records what it still holds: the trained rollout must be gone by then
         await settle_release()
         # Persist data progress before model saving publishes the latest checkpoint.
@@ -129,12 +163,80 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await inference_controller.prepare_rollout(rollout_id)
         return await rollout_executor.get(rollout_id)
 
+    async def await_next_rollout(future: asyncio.Task):
+        nonlocal pending_update
+        # Surface a background publish failure immediately so get() cannot hang on paused engines.
+        while not future.done() and pending_update is not None:
+            done, _ = await asyncio.wait({future, pending_update}, return_when=asyncio.FIRST_COMPLETED)
+            if pending_update in done:
+                task, pending_update = pending_update, None
+                if task.cancelled() or task.exception() is not None:
+                    future.cancel()
+                    await asyncio.gather(future, return_exceptions=True)
+                    await task
+        return await future
+
+    async def dispatch_overlapped_update(rollout_id: int, *, export_dir: str | None, defer_next_drain: bool):
+        nonlocal pending_update
+        assert tpu_sync_coordinator is not None
+        pending = await start_coordinated_weight_update(
+            args,
+            actor_model,
+            inference_controller,
+            coordinator=tpu_sync_coordinator,
+            rollout_id=rollout_id,
+            export_dir=export_dir,
+            allow_overlap=True,
+        )
+        if not pending.staged_weights.skip_d2h:
+            await finish_coordinated_weight_update(
+                args,
+                actor_model,
+                rollout_executor,
+                inference_controller,
+                coordinator=tpu_sync_coordinator,
+                pending=pending,
+            )
+            return await eager_create_task(prepare_and_generate(rollout_id + 1)) if defer_next_drain else None
+
+        prepare_next_id = rollout_id + 1 if defer_next_drain else None
+
+        async def finish_and_prepare() -> int | None:
+            version = await finish_coordinated_weight_update(
+                args,
+                actor_model,
+                rollout_executor,
+                inference_controller,
+                coordinator=tpu_sync_coordinator,
+                pending=pending,
+                notify_rollout_version=False,
+            )
+            if prepare_next_id is not None:
+                await inference_controller.prepare_rollout(prepare_next_id)
+            return version
+
+        # Assign pending_update synchronously before yielding so cancellation during startup cannot orphan
+        # the task or release context_lock early, and start publish immediately without waiting on
+        # rollout_executor's event loop (which can lag tens of seconds when busy).
+        pending_update = asyncio.create_task(finish_and_prepare())
+        await asyncio.sleep(0)
+        # Notify rollout_executor of trainer version k before draining so --max-weight-staleness
+        # compares against the weights that will train on the batch. Lock release, health checks,
+        # failed cells, and WeightUpdateResultEvent stay committed after install.
+        await rollout_executor.set_weight_version(pending.staged_output.weight_version)
+
+        if not defer_next_drain:
+            return None
+        # context_lock is held by pending_update; reuse cached inference state and let finish_and_prepare
+        # call prepare_rollout() right after install releases the lock.
+        return await eager_create_task(rollout_executor.get(rollout_id + 1, refresh_inference_state=False))
+
     # async train loop.
     rollout_data_next_future = await eager_create_task(prepare_and_generate(args.start_rollout_id))
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         # Sync the last generation
         if rollout_data_next_future is not None:
-            rollout_data_curr_ref = await rollout_data_next_future
+            rollout_data_curr_ref = await await_next_rollout(rollout_data_next_future)
             rollout_data_next_future = None
 
         has_next_rollout = rollout_id + 1 < args.num_rollout
@@ -189,20 +291,33 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             if args.offload_rollout:
                 await inference_controller.onload_weights()
         if weight_update_due:
+            await settle_weight_update()
             if not args.fully_async and rollout_data_next_future is not None:
                 # sync generate before update weights to prevent update weight in the middle of generation
                 rollout_data_curr_ref = await rollout_data_next_future
                 rollout_data_next_future = None
-            await update_weights(
-                args,
-                actor_model,
-                rollout_executor,
-                inference_controller,
-                rollout_id=rollout_id,
-                export_dir=await checkpointer.engine_weights_export_dir(rollout_id),
-            )
-            if defer_next_drain and not args.colocate:
-                rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
+            export_dir = await checkpointer.engine_weights_export_dir(rollout_id)
+            if (
+                tpu_sync_coordinator is not None
+                and args.tpu_sync_return_after_d2h
+                and args.fully_async
+                and not args.colocate
+            ):
+                rollout_data_next_future = await dispatch_overlapped_update(
+                    rollout_id, export_dir=export_dir, defer_next_drain=defer_next_drain
+                )
+            else:
+                await update_weights(
+                    args,
+                    actor_model,
+                    rollout_executor,
+                    inference_controller,
+                    rollout_id=rollout_id,
+                    export_dir=export_dir,
+                    **update_kwargs,
+                )
+                if defer_next_drain and not args.colocate:
+                    rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
         if args.colocate:
             if args.offload_rollout:
                 await inference_controller.onload_kv()
@@ -213,6 +328,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await checkpointer.after_update_weights(rollout_id)
 
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout):
+            await settle_weight_update()
             await inference_controller.prepare_eval()
             await eval_dispatcher.dispatch(rollout_id, force=rollout_id == args.num_rollout - 1)
 
@@ -226,6 +342,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_id,
             )
             break
+    await settle_weight_update()
     await settle_release()
 
 

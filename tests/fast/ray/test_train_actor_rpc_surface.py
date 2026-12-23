@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.ray.specs.train import TRAINER_CONCURRENCY_GROUPS
-from miles.ray.train_actor import TrainRayActor
+from miles.ray.train_actor import StagedWeights, TrainRayActor, WeightUpdateOutput
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.object_store import _MooncakeStoreObjectRef
 from miles.utils.workers.rpc.common.metadata import collect_rpc_method_specs, declared_concurrency_groups
@@ -24,6 +24,8 @@ DRIVEN_METHODS = (
     "finalize_weights_export",
     "export_hf",
     "update_weights",
+    "stage_weights",
+    "release_staged_weights",
     "get_train_parallel_config",
     "get_heartbeat_status",
     "control_fault_hook",
@@ -113,6 +115,40 @@ class TestWhatATrainStepSendsAndReturns:
         )
 
         assert decoded["external_data"] == output
+
+    def test_staged_weights_cross_the_wire_and_stay_hashable(self):
+        """Every trainer rank returns an identical StagedWeights payload that TrainerController deduplicates."""
+        spec = collect_rpc_method_specs(TrainRayActor)["stage_weights"]
+        staged = StagedWeights(
+            manifest=(("model.layers.0.weight", (8, 16), "bfloat16"),),
+            num_trainer_ranks=4,
+        )
+        output = WeightUpdateOutput(
+            weight_version=3,
+            failed_cell_ids=(),
+            staged_weights=staged,
+            metrics=(("tpu_sync/d2h_net_s", 1.25),),
+        )
+
+        restored = spec.serializer.decode_result(spec.serializer.encode_result(output))
+
+        assert restored == output
+        assert len({output, restored}) == 1
+
+        staged_skip = StagedWeights(
+            manifest=(("model.layers.0.weight", (8, 16), "bfloat16"),),
+            num_trainer_ranks=4,
+            skip_d2h=True,
+        )
+        output_skip = WeightUpdateOutput(weight_version=4, failed_cell_ids=(), staged_weights=staged_skip)
+        assert spec.serializer.decode_result(spec.serializer.encode_result(output_skip)) == output_skip
+
+    def test_release_staged_weights_accepts_optional_metrics_over_rpc(self):
+        spec = collect_rpc_method_specs(TrainRayActor)["release_staged_weights"]
+        metrics = {"tpu_sync/d2h_net_s": 1.25, "tpu_sync/engine_install_s": 0.5}
+
+        assert spec.serializer.decode_query(spec.serializer.encode_query({"metrics": metrics})) == {"metrics": metrics}
+        assert spec.serializer.decode_query(spec.serializer.encode_query({"metrics": None})) == {"metrics": None}
 
 
 def _init_query(**overrides: object) -> dict[str, object]:

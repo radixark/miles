@@ -432,10 +432,24 @@ class RolloutRelatedConfig(BaseConfig):
             action=argparse.BooleanOptionalAction,
             help=(
                 "Unbind tpu-sync staging HBM buffers on rollout engines right after H2D so zero staging HBM stays "
-                "resident during generation."
+                "resident during generation. When paired with --tpu-sync-return-after-d2h, disabling this flag also "
+                "uses transfer-first ordering so engines stay serving during the DCN transfer and pause only for "
+                "install and finalize."
             ),
         ),
     ] = True
+    tpu_sync_return_after_d2h: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "In --fully-async mode, overlap steady-state tpu-sync weight updates with the next training step: "
+                "stage weights into host DRAM (d2h) and unbind trainer HBM before returning, while the orchestrator "
+                "publishes the transfer (skip_d2h=True) and rollout install in the background. Sync #1 and topology "
+                "or manifest changes stay inline."
+            ),
+        ),
+    ] = False
 
 
 class RolloutRelatedRolloutOnlyConfig(BaseConfig):
@@ -600,7 +614,7 @@ class RolloutRelatedRolloutOnlyConfig(BaseConfig):
         Arg(
             help=(
                 "Maximum allowed gap between a group's oldest generated-token weight version and the current "
-                "engine weight version. Prompt KV weight staleness is not considered. "
+                "trainer weight version. Prompt KV weight staleness is not considered. "
                 "Groups exceeding this threshold are recycled back to "
                 "the data buffer instead of being sent to training. Only effective in fully "
                 "async mode. None (default) disables staleness filtering."

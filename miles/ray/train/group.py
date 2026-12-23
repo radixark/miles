@@ -69,6 +69,30 @@ def compute_trainer_health_checker_config(args: TrainerConfig) -> SimpleHealthCh
     return SimpleHealthCheckerConfig.from_args(args, prefix="trainer_heartbeat_checker")
 
 
+def _log_weight_update_result_event(
+    *,
+    info: UpdatableEngines,
+    output: WeightUpdateOutput,
+    rollout_id: int | None,
+) -> None:
+    """Emit the single audit event recording which inference cells received a weight version."""
+    updated_cell_ids = [cell_id for cell_id in info.engine_cell_ids if cell_id not in set(output.failed_cell_ids)]
+    if is_event_logger_initialized():
+        get_event_logger().log(
+            WeightUpdateResultEvent,
+            dict(
+                debug_weight_update_id=output.debug_weight_update_id,
+                debug_trainer_load_state_timestamp=output.debug_trainer_load_state_timestamp,
+                rollout_id=rollout_id,
+                candidate_version=output.weight_version,
+                published_version=output.weight_version if updated_cell_ids else None,
+                snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
+                updated_cell_ids=updated_cell_ids,
+                failed_cell_ids=list(output.failed_cell_ids),
+            ),
+        )
+
+
 class TrainerController:
     def __init__(
         self,
@@ -94,6 +118,7 @@ class TrainerController:
         self._indep_dp_quorum_id = 0
         # the cells whose ranks still write the last save / weights export in the background
         self._pending_save_cell: TrainerCell | None = None
+        self._staged_cell: TrainerCell | None = None
         self._weights_export: tuple[TrainerCell, str] | None = None
         self._indep_dp_store: Any | None = None
         self._indep_dp_store_addr: str | None = None
@@ -529,23 +554,60 @@ class TrainerController:
             debug_weight_update_id=debug_weight_update_id,
         )
 
-        updated_cell_ids = [cell_id for cell_id in info.engine_cell_ids if cell_id not in set(output.failed_cell_ids)]
-        if is_event_logger_initialized():
-            get_event_logger().log(
-                WeightUpdateResultEvent,
-                dict(
-                    debug_weight_update_id=debug_weight_update_id,
-                    debug_trainer_load_state_timestamp=self._debug_trainer_load_state_timestamp,
-                    rollout_id=rollout_id,
-                    candidate_version=output.weight_version,
-                    published_version=output.weight_version if updated_cell_ids else None,
-                    snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
-                    updated_cell_ids=updated_cell_ids,
-                    failed_cell_ids=list(output.failed_cell_ids),
-                ),
-            )
+        _log_weight_update_result_event(info=info, output=output, rollout_id=rollout_id)
 
         return output
+
+    async def stage_weights(
+        self,
+        info: UpdatableEngines,
+        controller_address: str,
+        *,
+        rollout_id: int | None = None,
+        export_dir: str | None = None,
+        d2h_and_unbind: bool = False,
+    ) -> WeightUpdateOutput:
+        """Stage weights on the first alive trainer cell for an orchestrator-coordinated publish.
+
+        Unlike ``update_weights``, this runs at most once (no sender failover) and does not emit
+        ``WeightUpdateResultEvent``; the orchestrator calls ``log_weight_update_result`` once the
+        transfer is committed so the event carries the trainer controller's process identity.
+        """
+        log_structured(logger.info, tag="ft", op="stage_weights", phase="start", rollout=rollout_id)
+        debug_weight_update_id = uuid4().hex
+        cell = self._first_alive_cell()
+        if export_dir is not None:
+            self._weights_export = (cell, export_dir)
+        outputs = await self._execute_on(
+            cell,
+            "stage_weights",
+            timeout=self.args.update_weights_timeout,
+            info=info,
+            controller_address=controller_address,
+            export_dir=export_dir,
+            d2h_and_unbind=d2h_and_unbind,
+        )
+        output = _unique(outputs)
+        self._staged_cell = cell if output.staged_weights is not None and not output.staged_weights.skip_d2h else None
+        return replace(
+            output,
+            debug_trainer_load_state_timestamp=self._debug_trainer_load_state_timestamp,
+            debug_weight_update_id=debug_weight_update_id,
+        )
+
+    async def release_staged_weights(self, *, metrics: dict[str, float] | None = None) -> None:
+        """Release device buffers left bound on the cell that ran the preceding ``stage_weights``."""
+        cell, self._staged_cell = self._staged_cell, None
+        target = cell if cell is not None else self._first_alive_cell()
+        await self._execute_on(
+            target, "release_staged_weights", timeout=self.args.update_weights_timeout, metrics=metrics
+        )
+
+    async def log_weight_update_result(
+        self, *, info: UpdatableEngines, output: WeightUpdateOutput, rollout_id: int | None = None
+    ) -> None:
+        """Record a coordinated update's result under the trainer controller, as ``update_weights`` does for its own."""
+        _log_weight_update_result_event(info=info, output=output, rollout_id=rollout_id)
 
     async def _update_weights_on_first_alive_cell(
         self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None

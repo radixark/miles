@@ -452,3 +452,23 @@ class TestOutputStoreRelease:
         await with_disposer(train_driver.train, _startup_info(args))
 
         assert trained_at_release == [(0, [0]), (1, [0, 1]), (2, [0, 1, 2])]
+
+
+async def test_tpu_sync_coordinator_is_passed_and_closed_on_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    args = _make_args(num_rollout=0)
+    _install_driver_fakes(monkeypatch, args, events)
+    fake_coord = SimpleNamespace(close=lambda: events.append("coord_close"))
+    seen: list[Any] = []
+
+    async def capture_update(_args, _model, _executor, _ic, *, tpu_sync_coordinator=None, **_kw) -> None:
+        seen.append(tpu_sync_coordinator)
+        events.append("update")
+
+    monkeypatch.setattr(train_driver, "create_tpu_sync_coordinator", lambda _args: fake_coord)
+    monkeypatch.setattr(train_driver, "update_weights", capture_update)
+
+    await with_disposer(train_driver.train, _startup_info(args))
+
+    assert seen == [fake_coord]
+    assert events.index("update") < events.index("coord_close") < events.index("executor_dispose")

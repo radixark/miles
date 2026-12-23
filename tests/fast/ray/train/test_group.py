@@ -2103,6 +2103,37 @@ class TestWeightUpdateResultEvent:
         assert event.updated_cell_ids == [] and event.failed_cell_ids == []
         assert event.published_version is None
 
+    async def test_stage_weights_skips_result_event_and_releases_staged_cell(self, _event_log_dir: Path):
+        """Coordinated staging stamps update metadata without emitting the commit event."""
+        from miles.ray.train_actor import StagedWeights
+
+        staged = StagedWeights(manifest=(("w", (2, 2), "bfloat16"),), num_trainer_ranks=2)
+        group = TrainerController.__new__(TrainerController)
+        group.args = _make_broadcast_args()
+        group._trainer_id = "trainer-0"
+        group._debug_trainer_load_state_timestamp = 19.5
+        group._staged_cell = None
+        group._weights_export = None
+        group._cells_by_id = _one_alive_cell()
+        cell = group._first_alive_cell()
+        worker_out = WeightUpdateOutput(weight_version=6, failed_cell_ids=(), staged_weights=staged)
+        group._execute_on = AsyncMock(side_effect=[[worker_out, worker_out], None])
+
+        out = await group.stage_weights(info=_make_engines(1), controller_address="10.0.0.1:5000", rollout_id=4)
+
+        assert self._results(_event_log_dir) == []
+        assert out.weight_version == 6
+        assert out.staged_weights == staged
+        assert out.debug_trainer_load_state_timestamp == 19.5
+        assert out.debug_weight_update_id is not None
+        assert group._staged_cell is cell
+
+        publish_metrics = {"tpu_sync/d2h_net_s": 2.5}
+        await group.release_staged_weights(metrics=publish_metrics)
+        assert group._staged_cell is None
+        assert group._execute_on.await_args_list[1].args == (cell, "release_staged_weights")
+        assert group._execute_on.await_args_list[1].kwargs["metrics"] == publish_metrics
+
     async def test_a_skipped_broadcast_logs_no_published_version(self, _event_log_dir: Path):
         """Workers that skipped the broadcast answer no version, which must not be recorded as published."""
         cells = [_FakeTrainerCell(cell_index=0, output=_output(None))]

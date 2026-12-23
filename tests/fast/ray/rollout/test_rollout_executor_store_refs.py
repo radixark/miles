@@ -38,7 +38,7 @@ def make_executor(batches: dict[int, list[Sample]], *, during_get=None) -> tuple
     executor._unreleased_store_refs = {}
     executor._delete_store_refs = lambda refs: deleted.append(sorted(ref.key for ref in refs))
 
-    async def generate(*, rollout_id, trainer_model_id):
+    async def generate(*, rollout_id, trainer_model_id, refresh_inference_state=True):
         if during_get is not None:
             during_get(rollout_id)
         return batches[rollout_id], {}

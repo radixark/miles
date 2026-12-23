@@ -103,6 +103,9 @@ class _Recorder:
 
 def _args(replay_dir):
     return SimpleNamespace(
+        update_weight_transfer_mode="broadcast",
+        debug_train_only=False,
+        debug_rollout_only=False,
         check_weight_update_replay_dir=None if replay_dir is None else str(replay_dir),
         log_inference_engine_weight_checksums=False,
     )

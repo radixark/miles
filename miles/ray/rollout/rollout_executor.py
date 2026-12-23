@@ -256,14 +256,24 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     # -------------------------- data generation -----------------------------
 
-    @event_logger_context(lambda _self, rollout_id, trainer_model_id=None: dict(rollout_id=rollout_id))
-    async def get(self, rollout_id: int, trainer_model_id: str | None = None) -> RolloutDataPack:
+    @event_logger_context(lambda _self, rollout_id, trainer_model_id=None, **_kwargs: dict(rollout_id=rollout_id))
+    async def get(
+        self,
+        rollout_id: int,
+        trainer_model_id: str | None = None,
+        *,
+        refresh_inference_state: bool = True,
+    ) -> RolloutDataPack:
         self.last_get_rollout_id_of_model_id[trainer_model_id] = rollout_id
         self._unreleased_store_refs[rollout_id] = {}
         event_analyzer.run_sample_ownership_analysis(args=self.args)
         replay = self._output_snapshotter.get(trainer_model_id=trainer_model_id, rollout_id=rollout_id)
         if replay is None:
-            generated = await self._generate_rollout_data(rollout_id=rollout_id, trainer_model_id=trainer_model_id)
+            generated = await self._generate_rollout_data(
+                rollout_id=rollout_id,
+                trainer_model_id=trainer_model_id,
+                refresh_inference_state=refresh_inference_state,
+            )
             if generated is None:
                 return RolloutDataPack(empty_batch_timeout=True)
             data, metadata = generated
@@ -319,9 +329,10 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             logger.exception(f"Failed to delete {len(refs)} output store refs; their objects stay in Mooncake")
 
     async def _generate_rollout_data(
-        self, *, rollout_id: int, trainer_model_id: str | None
+        self, *, rollout_id: int, trainer_model_id: str | None, refresh_inference_state: bool = True
     ) -> tuple[list[Group], dict[str, Any]] | None:
-        await self._refresh_inference_runtime_mut_state()
+        if refresh_inference_state:
+            await self._refresh_inference_runtime_mut_state()
         start_time = time.time()
         self._rollouts_since_publish_of_model_id[trainer_model_id] += 1
         assert_weight_version_is_published(

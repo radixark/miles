@@ -135,6 +135,7 @@ async def test_start_update_weights_initializes_colocated_cells_before_snapshott
 
 def _orchestration_args(**overrides) -> Namespace:
     values = dict(
+        update_weight_transfer_mode="broadcast",
         debug_train_only=False,
         debug_rollout_only=False,
         start_rollout_id=0,
