@@ -135,6 +135,7 @@ def _start_loopback_receiver():
                     data=json.dumps(
                         {
                             "job_name": payload["job_name"],
+                            "stream_id": payload["stream_id"],
                             "tp_rank": 0,
                             "tp_size": 1,
                             "ep_rank": 0,
@@ -225,33 +226,49 @@ def test_assert_engines_serve_bf16_rejects_none_and_quantized() -> None:
 
 
 def test_registration_server_validates_tp_size_and_rank() -> None:
-    srv = _RegistrationServer("127.0.0.1")
+    srv = _RegistrationServer("127.0.0.1", stream_id="secret-stream")
     try:
-        srv.record({"job_name": "j0", "tp_rank": 0, "tp_size": 2, "ep_rank": 0, "ep_size": 1, "data_addr": "h:1"})
-        srv.record({"job_name": "j0", "tp_rank": 1, "tp_size": 2, "ep_rank": 0, "ep_size": 1, "data_addr": "h:2"})
+        base = {"stream_id": "secret-stream", "ep_rank": 0, "ep_size": 1}
+        srv.record({**base, "job_name": "j0", "tp_rank": 0, "tp_size": 2, "data_addr": "h:1"})
+        # Idempotent identical re-registration is allowed; conflicting overwrite is rejected.
+        srv.record({**base, "job_name": "j0", "tp_rank": 0, "tp_size": 2, "data_addr": "h:1"})
+        with pytest.raises(ValueError, match="conflicting re-registration"):
+            srv.record({**base, "job_name": "j0", "tp_rank": 0, "tp_size": 2, "data_addr": "evil:9999"})
+        srv.record({**base, "job_name": "j0", "tp_rank": 1, "tp_size": 2, "data_addr": "h:2"})
         with pytest.raises(ValueError, match="tp_size=2, expected 4"):
             srv.wait_for_engines({"j0": 4}, timeout_s=0.1)
         with pytest.raises(ValueError, match="tp_rank=2"):
-            srv.record({"job_name": "j1", "tp_rank": 2, "tp_size": 2, "ep_rank": 0, "ep_size": 1, "data_addr": "h:3"})
+            srv.record({**base, "job_name": "j1", "tp_rank": 2, "tp_size": 2, "data_addr": "h:3"})
         with pytest.raises(ValueError, match="port"):
-            srv.record(
-                {"job_name": "j2", "tp_rank": 0, "tp_size": 1, "ep_rank": 0, "ep_size": 1, "data_addr": "h:99999"}
-            )
+            srv.record({**base, "job_name": "j2", "tp_rank": 0, "tp_size": 1, "data_addr": "h:99999"})
         # Per-job errors stay isolated when another job is dropped.
         srv._set_error("bad_job", ValueError("bad reg"))
         srv.drop_job("other_job")
         with pytest.raises(ValueError, match="bad reg"):
             srv.wait_for_engines({"bad_job": 1}, timeout_s=0.1)
-        # Non-numeric Content-Length returns HTTP 400 cleanly instead of unhandled 500.
-        req = urllib.request.Request(
-            f"http://{srv.address}/register",
-            data=b"{}",
-            headers={"Content-Length": "abc", "Content-Type": "application/json"},
-            method="POST",
-        )
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            urllib.request.urlopen(req, timeout=2.0)
-        assert exc_info.value.code == 400
+        # Wrong stream_id and non-numeric Content-Length return HTTP 400 without poisoning registration.
+        for data, headers in (
+            (
+                json.dumps(
+                    {
+                        "job_name": "j0",
+                        "stream_id": "wrong",
+                        "tp_rank": 0,
+                        "tp_size": 2,
+                        "ep_rank": 0,
+                        "ep_size": 1,
+                        "data_addr": "evil:9999",
+                    }
+                ).encode("utf-8"),
+                {"Content-Type": "application/json"},
+            ),
+            (b"{}", {"Content-Length": "abc", "Content-Type": "application/json"}),
+        ):
+            req = urllib.request.Request(f"http://{srv.address}/register", data=data, headers=headers, method="POST")
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2.0)
+            assert exc_info.value.code == 400
+        assert srv.wait_for_engines({"j0": 2}, timeout_s=0.1)["j0"][0]["data_addr"] == "h:1"
     finally:
         srv.shutdown()
 

@@ -10,6 +10,7 @@ engine rank whose mirror holds an overlapping slice. Control orchestration reuse
 
 from __future__ import annotations
 
+import hmac
 import importlib.util
 import json
 import logging
@@ -96,9 +97,10 @@ def _require_non_bool_int(body: dict[str, Any], field: str, *, min_value: int = 
 class _RegistrationServer:
     """Rank-0 HTTP registry where rollout TP/EP ranks advertise their TCP data endpoints."""
 
-    def __init__(self, bind_ip: str) -> None:
+    def __init__(self, bind_ip: str, *, stream_id: str) -> None:
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._stream_id = stream_id
         self._lock = threading.Lock()
         self._endpoints: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
         self._errors: dict[str, ValueError] = {}
@@ -115,6 +117,7 @@ class _RegistrationServer:
                     self.send_response(503)
                     self.end_headers()
                     return
+                authenticated = False
                 job_key = "__unknown__"
                 try:
                     raw_len = self.headers.get("Content-Length", "")
@@ -124,12 +127,18 @@ class _RegistrationServer:
                     body = json.loads(self.rfile.read(length).decode("utf-8"))
                     if not isinstance(body, dict):
                         raise ValueError("[tpu-delta] registration body must be a JSON object")
+                    raw_sid = body.get("stream_id")
+                    if not isinstance(raw_sid, str) or not hmac.compare_digest(raw_sid, registry._stream_id):
+                        raise ValueError("[tpu-delta] registration stream_id mismatch")
+                    authenticated = True
                     raw_job = body.get("job_name")
                     if isinstance(raw_job, str) and raw_job:
                         job_key = raw_job
                     registry.record(body)
                 except ValueError as exc:
-                    registry._set_error(job_key, exc)
+                    # Only authenticated receiver errors abort wait_for_engines(); stray POSTs return 400.
+                    if authenticated:
+                        registry._set_error(job_key, exc)
                     self.send_response(400)
                     self.end_headers()
                     self.wfile.write(str(exc).encode("utf-8"))
@@ -152,6 +161,9 @@ class _RegistrationServer:
             self._errors.setdefault(job_name, exc)
 
     def record(self, body: dict[str, Any]) -> None:
+        raw_sid = body.get("stream_id")
+        if not isinstance(raw_sid, str) or not hmac.compare_digest(raw_sid, self._stream_id):
+            raise ValueError("[tpu-delta] registration stream_id mismatch")
         job_name = body.get("job_name")
         data_addr = body.get("data_addr")
         if not isinstance(job_name, str) or not job_name:
@@ -178,6 +190,12 @@ class _RegistrationServer:
             "ep_size": ep_size,
         }
         with self._lock:
+            existing = self._endpoints[job_name].get(tp_rank)
+            if existing is not None and existing != entry:
+                raise ValueError(
+                    f"[tpu-delta] conflicting re-registration for {job_name} tp_rank={tp_rank}: "
+                    f"existing={existing['data_addr']} new={data_addr}"
+                )
             if ep_size > 1:
                 for other_tp, other in self._endpoints[job_name].items():
                     if other_tp != tp_rank and other["ep_rank"] == ep_rank:
@@ -199,7 +217,7 @@ class _RegistrationServer:
                     if job in self._errors:
                         raise self._errors[job]
                 if "__unknown__" in self._errors:
-                    raise self._errors["__unknown__"]
+                    raise self._errors.pop("__unknown__")
                 for job, expected_tp in expected_tp_sizes.items():
                     entries = self._endpoints.get(job, {})
                     for tp_rank, entry in entries.items():
@@ -445,7 +463,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
 
     def _ensure_registrar(self) -> str:
         if self._registrar is None:
-            self._registrar = _RegistrationServer(NodeProbeMixin._get_node_ip())
+            self._registrar = _RegistrationServer(NodeProbeMixin._get_node_ip(), stream_id=self._stream_id)
         return self._registrar.address
 
     def _close_conns(self) -> None:
