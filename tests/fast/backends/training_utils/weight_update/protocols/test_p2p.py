@@ -790,8 +790,8 @@ class TestHeterogeneousPdP2PRegressions:
     def test_the_transfer_buffers_fit_the_largest_param_group_of_every_layout(
         self, p2p_sender: Any, make_rollout_api: Any, make_bucket: Any
     ) -> None:
-        """A TP1 engine next to a TP2 engine has params twice as large; buffers sized for the TP2 engine alone would
-        fail every update."""
+        """The layouts share the buffers. Sized for the first one alone, they would fail every update of an engine whose
+        loader takes more params together."""
         protocol = p2p_sender.make_protocol(update_weight_buffer_size=64)
         small_api = make_rollout_api("small", gpu_count=1, moe_runner_backend="flashinfer_trtllm")
         large_api = make_rollout_api("large", gpu_count=1, moe_runner_backend="triton")
@@ -806,7 +806,11 @@ class TestHeterogeneousPdP2PRegressions:
         protocol.send_bucket(make_bucket("hf.w", "hf.q", "hf.k"))
         protocol.after_base_weights()
 
-        assert set(p2p_sender.transfer_engine.written_sessions()) == {small_api.session_id(0), large_api.session_id(0)}
+        assert small_api.session_id(0) in p2p_sender.transfer_engine.written_sessions()
+        assert p2p_sender.transfer_engine.payload_of(large_api.session_id(0)) == {
+            large_api.target_address(0, "w"): [1.0, 2.0, 3.0, 4.0],
+            large_api.target_address(0, "qk"): [5.0, 6.0, 7.0, 8.0],
+        }
 
     def test_pipeline_parallel_engine_is_rejected_before_replica_creation(self, p2p_sender, make_rollout_api):
         engine = make_rollout_api("external", gpu_count=2, speculative_args={"pp_size": 2})
