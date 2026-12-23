@@ -69,7 +69,7 @@ def compute_trainer_health_checker_config(args: TrainerConfig) -> SimpleHealthCh
     return SimpleHealthCheckerConfig.from_args(args, prefix="trainer_heartbeat_checker")
 
 
-def log_weight_update_result_event(
+def _log_weight_update_result_event(
     *,
     info: UpdatableEngines,
     output: WeightUpdateOutput,
@@ -554,7 +554,7 @@ class TrainerController:
             debug_weight_update_id=debug_weight_update_id,
         )
 
-        log_weight_update_result_event(info=info, output=output, rollout_id=rollout_id)
+        _log_weight_update_result_event(info=info, output=output, rollout_id=rollout_id)
 
         return output
 
@@ -569,7 +569,8 @@ class TrainerController:
         """Stage weights on the first alive trainer cell for an orchestrator-coordinated publish.
 
         Unlike ``update_weights``, this runs at most once (no sender failover) and does not emit
-        ``WeightUpdateResultEvent``; the orchestrator emits it once the transfer is committed.
+        ``WeightUpdateResultEvent``; the orchestrator calls ``log_weight_update_result`` once the
+        transfer is committed so the event carries the trainer controller's process identity.
         """
         log_structured(logger.info, tag="ft", op="stage_weights", phase="start", rollout=rollout_id)
         debug_weight_update_id = uuid4().hex
@@ -599,6 +600,12 @@ class TrainerController:
         await self._execute_on(
             target, "release_staged_weights", timeout=self.args.update_weights_timeout, metrics=metrics
         )
+
+    async def log_weight_update_result(
+        self, *, info: UpdatableEngines, output: WeightUpdateOutput, rollout_id: int | None = None
+    ) -> None:
+        """Record a coordinated update's result under the trainer controller, as ``update_weights`` does for its own."""
+        _log_weight_update_result_event(info=info, output=output, rollout_id=rollout_id)
 
     async def _update_weights_on_first_alive_cell(
         self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None
