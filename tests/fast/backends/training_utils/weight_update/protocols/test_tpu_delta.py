@@ -359,10 +359,15 @@ def test_gap_byteplane_fallbacks_and_bounds() -> None:
 
     dst = np.zeros(32, dtype=np.uint8)
     packed_big = gap_byteplane.GAP_HEADER_STRUCT.pack(200, 4) + b"\x01" * (200 * 6)
-    for write_size in (True, False):
+    for write_size, pattern in ((True, "exceeds limit"), (False, "content size")):
         comp_big = zstandard.ZstdCompressor(level=1, write_content_size=write_size).compress(packed_big)
-        with pytest.raises(ValueError, match="exceeds limit"):
+        with pytest.raises(ValueError, match=pattern):
             gap_byteplane.apply_gap_byteplane_zstd(dst, comp_big, dtype_name="bfloat16")
+    packed_ok = gap_byteplane.GAP_HEADER_STRUCT.pack(1, 1) + bytes([0, 1, 0])
+    with pytest.raises(zstandard.ZstdError):
+        gap_byteplane.apply_gap_byteplane_zstd(
+            dst, zstandard.ZstdCompressor(level=1).compress(packed_ok) + b"junk", dtype_name="bfloat16"
+        )
     with pytest.raises(ValueError, match="1D C-contiguous uint8"):
         gap_byteplane.encode_gap_byteplane_zstd(
             np.zeros((2, 4), dtype=np.uint8), np.zeros((2, 4), dtype=np.uint8), dtype_name="bfloat16"
