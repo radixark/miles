@@ -1,6 +1,6 @@
 ---
 title: GLM-5.4
-description: LoRA RL for GLM-5.4 (754 B, looped MoE) on 32 H200 GPUs — FP8 rollout in SGLang, torchtitan or Megatron trainer, adapter-only weight sync.
+description: LoRA RL for GLM-5.4 (754 B, looped MoE) on 32 H200 GPUs — FP8 or BF16 rollout in SGLang, torchtitan or Megatron trainer, adapter-only weight sync.
 ---
 ## 1. Model Introduction
 
@@ -119,13 +119,13 @@ The attention targets are `q_a_proj`, `q_b_proj`, `kv_a_proj_with_mqa` and `o_pr
 Four settings are easy to lose when adapting the recipe:
 
 - **`--sglang-kv-cache-dtype bfloat16`.** On H200 the engine otherwise chooses an FP8 KV cache for this checkpoint. Every result on this page used BF16.
-- **`--engine-base bf16`** loads the rollout engine from the same BF16 cast the trainer uses instead of the FP8 checkpoint, on one 32-GPU engine instead of two 16-GPU ones. It removes most of the gap between rollout and training log-probs and makes rollouts 10–20% longer; see [section 5](#rollout-and-training-agreement).
+- **`--engine-base bf16`** loads the rollout engine from the same BF16 cast the trainer uses instead of the FP8 checkpoint, on one 32-GPU engine instead of two 16-GPU ones. It removes most of the gap between rollout and training log-probs and makes rollouts about 30% longer; see [BF16 rollout](#bf16-rollout).
 - **`--rotary-base 8000000`** on Megatron, set by `scripts/models/glm5.4-754B.py`. The torchtitan trainer reads it from `config.json`.
 - **`NCCL_PXN_DISABLE=1`** on multi-node trainers, set by the launcher. Without it the first cross-node `all_to_all` can deadlock.
 
 ## 5. Results
 
-Both runs started from the released weights and trained for 50 steps on DAPO-Math-17k with the settings of section 3.3: 16 prompts x 16 samples per step, responses up to 4,096 tokens, FP8 rollout weights. The torchtitan run used CP 1; the launcher now defaults to CP 2.
+Two runs, one per trainer, started from the released weights and trained for 50 steps on DAPO-Math-17k with the settings of section 3.3: 16 prompts x 16 samples per step, responses up to 4,096 tokens, FP8 rollout weights. The torchtitan run used CP 1; the launcher now defaults to CP 2. A third run repeats the Megatron one with [BF16 rollout](#bf16-rollout).
 
 | Steps | torchtitan reward | Megatron reward | torchtitan response length | Megatron response length |
 |---|---|---|---|---|
@@ -157,7 +157,30 @@ The two trainers adapt different modules and store the base at different precisi
 | Median, steps 40–49 | 0.0292 | 0.0339 |
 | Maximum | 0.0318 | 0.0390 |
 
-Most of this gap comes from the FP8 rollout: its kernels also quantize the activations, which the trainer computes in BF16, and the effect grows as the policy trains. With the Megatron adapter of step 40, serving BF16 weights (`--engine-base bf16`) lowers the difference from 0.031 to 0.012. Routing replay stayed exact in both runs: every replayed route came from the matching pass, and the trainer's own top-8 shared no expert with the replayed one for about 0.01% of tokens.
+Most of this gap comes from the FP8 rollout: its kernels also quantize the activations, which the trainer computes in BF16, and the effect grows as the policy trains. Routing replay stayed exact in both runs: every replayed route came from the matching pass, and the trainer's own top-8 shared no expert with the replayed one for about 0.01% of tokens.
+
+### BF16 rollout
+
+To serve BF16 weights, add `--engine-base bf16` to the Megatron command of section 3.3. On torchtitan also drop `--train-base fp8`, which the launcher refuses beside it. Both trainers then need the BF16 cast of section 3.1.
+
+The BF16 run below is on Megatron and was stopped after 26 steps. The FP8 columns are the Megatron run above over the same steps.
+
+| Steps | Reward, FP8 | Reward, BF16 | Response length, FP8 | Response length, BF16 | Log-prob difference, FP8 | Log-prob difference, BF16 |
+|---|---|---|---|---|---|---|
+| 0–9 | 0.685 | 0.703 | 2,141 | 2,072 | 0.0213 | 0.0095 |
+| 10–19 | 0.801 | 0.790 | 1,679 | 1,683 | 0.0216 | 0.0078 |
+| 20–25 | 0.865 | 0.825 | 1,365 | 1,459 | 0.0231 | 0.0066 |
+
+| Per step, median of steps 1–25 | FP8 | BF16 |
+|---|---|---|
+| Step time | 563 s | 629 s |
+| Rollout | 246 s | 313 s |
+| Training, including the scoring pass | 227 s | 228 s |
+| Peak GPU memory over the run (of 140 GiB) | 91 GiB | 99 GiB |
+
+With BF16 the log-prob difference was 0.013 at step 0, its maximum, and at most about half of the FP8 one at every step. Part of its fall comes from the policy growing more certain. The run ends before steps 30–49, where the FP8 difference grew most. For that range there is one step with each trainer's step-40 adapter: BF16 lowers the difference from 0.031 to 0.012 on Megatron and from 0.032 to 0.014 on torchtitan.
+
+On torchtitan, BF16 rollout has run for three training steps, with a difference of 0.009–0.014. The BF16 base leaves less than 1 GiB free on the fullest GPU, so use Megatron for long runs with BF16 rollout.
 
 ## 6. Long Sequences
 
