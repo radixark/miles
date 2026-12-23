@@ -254,6 +254,12 @@ def test_registration_server_validates_tp_size_and_rank() -> None:
         srv.drop_job("other_job")
         with pytest.raises(ValueError, match="bad reg"):
             srv.wait_for_engines({"bad_job": 1}, timeout_s=0.1)
+        srv.drop_job("bad_job")
+        assert srv._errors == {}
+        for bad_addr in (":1234", "127.0.0.1:+80", "127.0.0.1:1_0", "[::1:1234", "::1:1234"):
+            with pytest.raises(ValueError, match="data_addr"):
+                srv.record({**base, "job_name": "j_addr", "tp_rank": 0, "tp_size": 1, "data_addr": bad_addr})
+        srv.record({**base, "job_name": "j_ipv6", "tp_rank": 0, "tp_size": 1, "data_addr": "[::1]:1234"})
         # Wrong stream_id and non-numeric Content-Length return HTTP 400 without poisoning registration.
         for data, headers in (
             (
@@ -315,6 +321,34 @@ def test_registration_server_validates_tp_size_and_rank() -> None:
             {**base, "job_name": "j4", "tp_rank": 0, "tp_size": 2, "data_addr": "h:5", "tp_shard_non_expert": True}
         )
         assert srv._endpoints["j4"][0]["tp_shard_non_expert"] is True
+        assert srv._endpoints["j_default"][0]["supports_relay"] is False
+        for bad_val in ("yes", 1, None):
+            with pytest.raises(ValueError, match="supports_relay"):
+                srv.record(
+                    {
+                        **base,
+                        "job_name": "j_relay_bad",
+                        "tp_rank": 0,
+                        "tp_size": 2,
+                        "data_addr": "h:7",
+                        "supports_relay": bad_val,
+                    }
+                )
+        srv.record(
+            {**base, "job_name": "j_relay", "tp_rank": 0, "tp_size": 2, "data_addr": "h:8", "supports_relay": True}
+        )
+        assert srv._endpoints["j_relay"][0]["supports_relay"] is True
+        with pytest.raises(ValueError, match="conflicting re-registration"):
+            srv.record(
+                {
+                    **base,
+                    "job_name": "j_relay",
+                    "tp_rank": 0,
+                    "tp_size": 2,
+                    "data_addr": "h:8",
+                    "supports_relay": False,
+                }
+            )
         assert srv.wait_for_engines({"j0": 2}, timeout_s=0.1)["j0"][0]["data_addr"] == "h:1"
     finally:
         srv.shutdown()
@@ -699,12 +733,14 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
             large = DTensor.from_local(torch.ones(256, 1024, dtype=torch.bfloat16), mesh, (Replicate(), Shard(1)))
             small = DTensor.from_local(torch.ones(64, 32, dtype=torch.bfloat16), mesh, (Replicate(), Shard(1)))
             indiv = DTensor.from_local(torch.ones(257, 1024, dtype=torch.bfloat16), mesh, (Replicate(), Shard(1)))
+            expert = DTensor.from_local(torch.ones(2, 512, 512, dtype=torch.bfloat16), mesh, (Replicate(), Shard(1)))
             with patch.object(proto_mod, "gather_full_param", side_effect=_counting_gather):
                 proto.send_bucket(
                     [
                         ("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", large),
                         ("model.language_model.layers.0.small_qkv.weight", small),
                         ("model.language_model.layers.0.indiv_qkv.weight", indiv),
+                        ("model.language_model.layers.0.mlp.experts.gate_up_proj", expert),
                     ]
                 )
             by_name = {n: (t, b) for n, t, b in proto._collected_weights}
@@ -716,9 +752,10 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
             assert (
                 by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"][0].device.type == "meta"
             ) == (rank != 0)
-            # Small (< 1 MiB) and dim-0-indivisible Shard(1) tensors keep block != None (no gather).
+            # Small (< 1 MiB), dim-0-indivisible, and grouped-expert Shard(1) tensors keep block != None (no gather).
             assert by_name["model.language_model.layers.0.small_qkv.weight"][1].dim == 1
             assert by_name["model.language_model.layers.0.indiv_qkv.weight"][1].dim == 1
+            assert by_name["model.language_model.layers.0.mlp.experts.gate_up_proj"][1].dim == 1
             routes.extend(
                 _route_shard(
                     name="model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
@@ -748,16 +785,67 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
     finally:
         dist.destroy_process_group()
 
+    # Mixed tp_size engines (1 and 2) gather Shard(1) non-expert and route full vs dim-0 slices.
+    dist.init_process_group("fake", rank=0, world_size=2, store=FakeStore())
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        proto = UpdateWeightTpuDelta(_args())
+        proto._engine_tp_sizes = {"c0": 1, "c1": 2}
+        assert proto.begin_sync(1, lambda **_: iter(()))
+        large = DTensor.from_local(torch.ones(256, 1024, dtype=torch.bfloat16), mesh, (Shard(1),))
+        with patch.object(proto_mod, "gather_full_param", side_effect=_cpu_gather):
+            proto.send_bucket([("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", large)])
+        mixed_eps = [
+            {
+                "data_addr": "c0:1",
+                "tp_size": 1,
+                "tp_rank": 0,
+                "ep_size": 1,
+                "ep_rank": 0,
+                "tp_shard_non_expert": False,
+            },
+            *eps,
+        ]
+        name, collected, block = proto._collected_weights[0]
+        assert block is None
+        assert _route_shard(
+            name=name, local_tensor=collected, block=None, global_shape=[256, 2048], rank=0, endpoints=mixed_eps
+        ) == [("c0:1", None, None), ("tp0:1", (0, 0, 128), None), ("tp1:2", (0, 128, 128), None)]
+    finally:
+        dist.destroy_process_group()
+
 
 def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
     seen_begin: dict[str, dict] = {}
+    wait_expected: dict[str, int] = {}
     received_lock = threading.Condition()
     received: dict[str, list[tuple[int, int | None, bytes]]] = {"e0": [], "e1": []}
     handler_errors: list[BaseException] = []
     servers: list[socketserver.TCPServer] = []
     addrs: dict[str, str] = {}
 
-    def _make_engine(tag: str, *, supports_relay: bool = True, ep_rank: int = 0, ep_size: int = 1):
+    def _reset_received(expected: dict[str, int]) -> None:
+        seen_begin.clear()
+        handler_errors.clear()
+        wait_expected.clear()
+        wait_expected.update(expected)
+        with received_lock:
+            received["e0"].clear()
+            received["e1"].clear()
+
+    def _snapshot(tag: str) -> list[tuple[int, int | None, bytes]]:
+        with received_lock:
+            return list(received[tag])
+
+    def _make_engine(
+        tag: str,
+        *,
+        supports_relay: bool = True,
+        ep_rank: int = 0,
+        ep_size: int = 1,
+        fail_init: bool = False,
+        fail_begin: bool = False,
+    ):
         class _Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):
             allow_reuse_address = True
             daemon_threads = True
@@ -790,6 +878,8 @@ def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
 
             async def plugin_weight_update(self, handler: str, payload: dict, flush_cache: bool = False):
                 if handler == "tpu_delta.init_receiver":
+                    if fail_init:
+                        return {"success": False, "message": "init failed"}
                     req = urllib.request.Request(
                         f"http://{payload['controller_address']}/register",
                         data=json.dumps(
@@ -810,12 +900,15 @@ def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
                     with urllib.request.urlopen(req, timeout=5.0) as resp:
                         assert resp.status == 200
                 elif handler == "tpu_delta.begin_receive":
+                    if fail_begin:
+                        return {"success": False, "message": "begin failed"}
                     seen_begin[tag] = dict(payload)
                 elif handler == "tpu_delta.install":
-                    if payload["target_version"] == 1 and tag == "e0":
+                    need = wait_expected.get(tag, 0)
+                    if need > 0:
                         deadline = time.monotonic() + 5.0
                         with received_lock:
-                            while len(received["e0"]) < 2 and time.monotonic() < deadline:
+                            while len(received[tag]) < need and time.monotonic() < deadline:
                                 received_lock.wait(timeout=0.1)
                 return {"success": True}
 
@@ -824,6 +917,8 @@ def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
     try:
         proto = UpdateWeightTpuDelta(_args())
         with _single_rank_dist():
+            # Full sync 1 relays to root engine e0 with MSG_RELAY_SHARD/MSG_RELAY_DONE.
+            _reset_received({"e0": 2})
             proto.connect(
                 [_make_engine("e0"), _make_engine("e1")],
                 [1, 1],
@@ -840,64 +935,64 @@ def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
             assert handler_errors == []
             assert seen_begin["e0"]["relay_next_by_tp"] == [addrs["e1"]]
             assert seen_begin["e1"]["relay_next_by_tp"] == [addrs["e0"]]
-            assert len(received["e0"]) == 2
-            assert len(received["e1"]) == 0
-            assert received["e0"][0][0] == gap_byteplane.MSG_RELAY_SHARD
-            assert received["e0"][0][1] == 1
-            meta, body = gap_byteplane.decode_shard_payload(received["e0"][0][2])
+            e0_msgs, e1_msgs = _snapshot("e0"), _snapshot("e1")
+            assert len(e0_msgs) == 2 and len(e1_msgs) == 0
+            assert e0_msgs[0][0] == gap_byteplane.MSG_RELAY_SHARD and e0_msgs[0][1] == 1
+            meta, body = gap_byteplane.decode_shard_payload(e0_msgs[0][2])
             assert meta["name"] == "w"
             assert body.tobytes() == w0.view(torch.uint8).numpy().tobytes()
-            assert received["e0"][1][0] == gap_byteplane.MSG_RELAY_DONE
-            assert received["e0"][1][1] == 1
-            assert gap_byteplane.SYNC_DONE_STRUCT.unpack(received["e0"][1][2]) == (0, 1)
+            assert e0_msgs[1][0] == gap_byteplane.MSG_RELAY_DONE and e0_msgs[1][1] == 1
+            assert gap_byteplane.SYNC_DONE_STRUCT.unpack(e0_msgs[1][2]) == (0, 1)
 
             # Delta sync after a relayed full sync sends directly to both engines without relay_next_by_tp.
-            seen_begin.clear()
-            received["e0"].clear()
-            received["e1"].clear()
+            _reset_received({"e0": 2, "e1": 2})
             w1 = w0.clone()
             w1[0, 0] = 2.0
             assert proto.begin_sync(2, lambda **_: iter(()))
             proto.send_bucket([("w", w1)])
             proto.after_base_weights()
-            deadline = time.monotonic() + 5.0
-            with received_lock:
-                while (len(received["e0"]) < 2 or len(received["e1"]) < 2) and time.monotonic() < deadline:
-                    received_lock.wait(timeout=0.1)
+            assert handler_errors == []
             assert "relay_next_by_tp" not in seen_begin["e0"]
             assert "relay_next_by_tp" not in seen_begin["e1"]
-            assert received["e0"][0][0] == gap_byteplane.MSG_SHARD
-            assert received["e1"][0][0] == gap_byteplane.MSG_SHARD
-            assert received["e0"][1][0] == gap_byteplane.MSG_SYNC_DONE
-            assert received["e1"][1][0] == gap_byteplane.MSG_SYNC_DONE
+            e0_msgs, e1_msgs = _snapshot("e0"), _snapshot("e1")
+            assert [m[0] for m in e0_msgs] == [gap_byteplane.MSG_SHARD, gap_byteplane.MSG_SYNC_DONE]
+            assert [m[0] for m in e1_msgs] == [gap_byteplane.MSG_SHARD, gap_byteplane.MSG_SYNC_DONE]
 
             # Fallback to direct fanout when any engine lacks supports_relay or lane layouts differ.
-            proto.connect(
+            for engines in (
                 [_make_engine("e0", supports_relay=True), _make_engine("e1", supports_relay=False)],
-                [1, 1],
-                [0, 1],
-                ["e0", "e1"],
-                None,
-                proto.required_placement,
-                "all",
-            )
-            seen_begin.clear()
-            assert proto.begin_sync(3, lambda **_: iter(()))
-            proto.send_bucket([("w", w1)])
-            proto.after_base_weights()
-            assert "relay_next_by_tp" not in seen_begin["e0"]
-            assert "relay_next_by_tp" not in seen_begin["e1"]
+                [_make_engine("e0", ep_rank=0, ep_size=1), _make_engine("e1", ep_rank=0, ep_size=2)],
+            ):
+                _reset_received({"e0": 2, "e1": 2})
+                proto.connect(engines, [1, 1], [0, 1], ["e0", "e1"], None, proto.required_placement, "all")
+                assert proto.begin_sync(3, lambda **_: iter(()))
+                proto.send_bucket([("w", w1)])
+                proto.after_base_weights()
+                assert handler_errors == []
+                assert "relay_next_by_tp" not in seen_begin["e0"]
+                assert "relay_next_by_tp" not in seen_begin["e1"]
+                e0_msgs, e1_msgs = _snapshot("e0"), _snapshot("e1")
+                assert [m[0] for m in e0_msgs] == [gap_byteplane.MSG_SHARD, gap_byteplane.MSG_SYNC_DONE]
+                assert [m[0] for m in e1_msgs] == [gap_byteplane.MSG_SHARD, gap_byteplane.MSG_SYNC_DONE]
 
-            # Errored updaters are filtered out before _can_relay_full reads _endpoint_table.
-            e0 = _make_engine("e0")
-            e1 = _make_engine("e1")
-            proto.connect([e0, e1], [1, 1], [0, 1], ["e0", "e1"], None, proto.required_placement, "all")
-            proto.cell_updaters_of_cell_id["e1"]._error = RuntimeError("down")
-            seen_begin.clear()
-            assert proto.begin_sync(4, lambda **_: iter(()))
-            proto.send_bucket([("w", w1)])
-            proto.after_base_weights()
-            assert "relay_next_by_tp" not in seen_begin["e0"]
+            # Under FT, partial init_receiver and begin_receive failures drop the bad engine and send directly.
+            ft_proto = UpdateWeightTpuDelta(_args(ft_components=("weight_update",)))
+            for label, engines in (
+                ("init", [_make_engine("e0"), _make_engine("e1", fail_init=True)]),
+                ("begin", [_make_engine("e0"), _make_engine("e1", fail_begin=True)]),
+            ):
+                _reset_received({"e0": 2})
+                ft_proto.connect(engines, [1, 1], [0, 1], ["e0", "e1"], None, ft_proto.required_placement, "all")
+                assert ft_proto.begin_sync(4, lambda **_: iter(()))
+                ft_proto.send_bucket([("w", w1)])
+                ft_proto.after_base_weights()
+                assert handler_errors == [], label
+                if label == "init":
+                    assert "relay_next_by_tp" not in seen_begin["e0"]
+                e0_msgs, e1_msgs = _snapshot("e0"), _snapshot("e1")
+                assert [m[0] for m in e0_msgs] == [gap_byteplane.MSG_SHARD, gap_byteplane.MSG_SYNC_DONE]
+                assert e1_msgs == []
+            ft_proto.shutdown()
             proto.shutdown()
     finally:
         for srv in servers:

@@ -233,7 +233,9 @@ def write_frame(
     payload: bytes | bytearray | memoryview,
     body: bytes | bytearray | memoryview = b"",
 ) -> None:
-    total_len = len(payload) + len(body)
+    payload_len = payload.nbytes if isinstance(payload, memoryview) else len(payload)
+    body_len = body.nbytes if isinstance(body, memoryview) else len(body)
+    total_len = payload_len + body_len
     header = HEADER_STRUCT.pack(MAGIC, msg_type, stream_id_bytes, base_version, target_version, total_len)
     sock.sendall(header)
     if payload:
