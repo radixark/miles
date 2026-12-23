@@ -137,7 +137,7 @@ class _RecordingServer:
 
     @property
     def engine_worker_types(self) -> list[WorkerType]:
-        return [WorkerType.REGULAR for _ in self.engine_cells]
+        return [cell.meta.worker_type for cell in self.engine_cells]
 
     async def offload(self, tags=None):
         self.calls.append(("offload",))
@@ -224,12 +224,14 @@ class _FakeUpdatableCell:
         api_client: object | None = None,
         num_gpus_per_engine: int = 1,
         gpu_offset: int = 0,
+        worker_type: WorkerType = WorkerType.REGULAR,
     ):
         self.meta = SimpleNamespace(
             workers_hash=workers_hash,
             cell_id=cell_id,
             num_gpus_per_engine=num_gpus_per_engine,
             gpu_offset=gpu_offset,
+            worker_type=worker_type,
         )
         self.api_client = api_client
         self.marked_ready = 0
@@ -1242,10 +1244,20 @@ class TestUpdatableEnginesPayload:
         srv = _RecordingServer(
             {
                 "engine-0": _FakeUpdatableCell(
-                    "hash-a", cell_id="engine-0", api_client="client-0", num_gpus_per_engine=2, gpu_offset=0
+                    "hash-a",
+                    cell_id="engine-0",
+                    api_client="client-0",
+                    num_gpus_per_engine=2,
+                    gpu_offset=0,
+                    worker_type=WorkerType.PREFILL,
                 ),
                 "engine-1": _FakeUpdatableCell(
-                    "hash-b", cell_id="engine-1", api_client="client-1", num_gpus_per_engine=4, gpu_offset=2
+                    "hash-b",
+                    cell_id="engine-1",
+                    api_client="client-1",
+                    num_gpus_per_engine=4,
+                    gpu_offset=2,
+                    worker_type=WorkerType.DECODE,
                 ),
             },
             model_name="actor",
@@ -1265,7 +1277,7 @@ class TestUpdatableEnginesPayload:
             engine_cell_ids=["engine-0", "engine-1"],
             snapshot_cell_id_to_hashes={"engine-0": "hash-a", "engine-1": "hash-b"},
             publish_groups=[frozenset({"engine-0", "engine-1"})],
-            engine_worker_types=[WorkerType.REGULAR, WorkerType.REGULAR],
+            engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE],
         )
 
     @pytest.mark.asyncio
