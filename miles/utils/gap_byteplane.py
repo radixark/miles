@@ -12,6 +12,7 @@ Wire format matches ``sglang_tpu/rl/weight_sync/gap_byteplane.py`` byte for byte
 
 from __future__ import annotations
 
+import io
 import json
 import socket
 import struct
@@ -58,7 +59,7 @@ class _ZstdContextCache(threading.local):
         self.decompressor: Any = None
 
 
-# reuse zstd C contexts per threadpool worker
+# reuse zstd C contexts per thread
 _TLS = _ZstdContextCache()
 
 
@@ -158,7 +159,19 @@ def apply_gap_byteplane_zstd(
         raise ValueError(f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}")
 
     max_output_size = GAP_HEADER_STRUCT.size + nelems * 6
-    raw = _get_decompressor().decompress(body, max_output_size=max_output_size)
+    zstd = _require_zstandard()
+    params = zstd.get_frame_parameters(body)
+    dctx = _get_decompressor()
+    # python-zstandard ignores max_output_size when the frame header embeds content size.
+    if params.content_size != zstd.CONTENTSIZE_UNKNOWN:
+        if params.content_size > max_output_size:
+            raise ValueError(f"GAP_BP_ZSTD1 decompressed size {params.content_size} exceeds limit {max_output_size}")
+        raw = dctx.decompress(body)
+    else:
+        with dctx.stream_reader(io.BytesIO(body), read_across_frames=False) as reader:
+            raw = reader.read(max_output_size + 1)
+        if len(raw) > max_output_size:
+            raise ValueError(f"GAP_BP_ZSTD1 decompressed stream exceeds limit {max_output_size}")
     if len(raw) < GAP_HEADER_STRUCT.size:
         raise ValueError(f"Truncated GAP_BP_ZSTD1 header: {len(raw)} bytes")
     count, gap_bytes = GAP_HEADER_STRUCT.unpack_from(raw, 0)
