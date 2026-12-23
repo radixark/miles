@@ -257,7 +257,10 @@ There is no auto-detection. Pick the family matching your model. Each named
 family resolves a maintainer-verified `FIXED_TEMPLATE` registration from
 `--tito-model` alone. The registration owns the bundled Jinja or
 HuggingFace-native template, fixed template arguments, and the bundled SGLang
-reasoning and tool-call parsers.
+reasoning and tool-call parsers. Miles passes those parsers to the engines, so
+`--sglang-reasoning-parser` and `--sglang-tool-call-parser` can be omitted; a
+value that disagrees with the family's is an error. `default` has no parsers:
+set both flags yourself if the agent uses reasoning or tool calls.
 
 A named family rejects `--chat-template-path` overrides and conflicting fixed
 arguments. Use `--tito-model default` for a custom or checkpoint-native renderer,
