@@ -587,6 +587,7 @@ class TestTpuSyncOverlap:
         finish_gates: dict[int, asyncio.Event] | None = None,
         finish_errors: dict[int, BaseException] | None = None,
         set_version_error: BaseException | None = None,
+        set_version_gate: asyncio.Event | None = None,
     ) -> SimpleNamespace:
         from miles.ray.placement_group import PendingWeightUpdate
         from miles.ray.rollout.inference_controller import UpdatableEngines
@@ -602,6 +603,8 @@ class TestTpuSyncOverlap:
 
         async def _set_weight_version(version: int) -> None:
             events.append(f"set_version:{version}")
+            if set_version_gate is not None:
+                await set_version_gate.wait()
             if set_version_error is not None:
                 raise set_version_error
 
@@ -647,12 +650,8 @@ class TestTpuSyncOverlap:
             events.append(f"publish_done:{rid}")
             return pending.staged_output.weight_version
 
-        async def _abort(_ic, pending) -> None:
-            events.append(f"abort:{pending.rollout_id}")
-
         monkeypatch.setattr(train_async_driver, "start_coordinated_weight_update", _start)
         monkeypatch.setattr(train_async_driver, "finish_coordinated_weight_update", _finish)
-        monkeypatch.setattr(train_async_driver, "abort_coordinated_weight_update", _abort)
         return components
 
     async def test_overlaps_train_notifies_version_before_drain_and_settles_before_next_update(
@@ -666,9 +665,14 @@ class TestTpuSyncOverlap:
         driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
         await asyncio.wait_for(components.actor_model.train_started[1].wait(), timeout=10)
 
-        # rollout 0's publish is still blocked, yet version was notified before get(1) and train(1) started.
+        # rollout 0's publish starts before set_weight_version, version is notified before get(1), and train(1) starts.
         assert "publish_done:0" not in events
-        assert events.index("stage:0") < events.index("set_version:2") < events.index("generate_start:1")
+        assert (
+            events.index("stage:0")
+            < events.index("publish_start:0:False")
+            < events.index("set_version:2")
+            < events.index("generate_start:1")
+        )
         assert events.index("publish_start:0:False") < events.index("actor_train:1")
         assert "prepare_rollout:1" not in events
         assert (1, False) in components.get_refresh_flags
@@ -746,10 +750,37 @@ class TestTpuSyncOverlap:
             await asyncio.wait_for(driver, timeout=5)
         assert "coord_close" in events
 
-    async def test_set_weight_version_failure_aborts_pending_update(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_set_weight_version_failure_settles_started_publish(self, monkeypatch: pytest.MonkeyPatch) -> None:
         events: list[str] = []
         args = _make_args(num_rollout=2, fully_async=True, tpu_sync_return_after_d2h=True)
-        self._patch_overlap(monkeypatch, args, events, set_version_error=RuntimeError("rpc down"))
+        gate = asyncio.Event()
+        self._patch_overlap(
+            monkeypatch, args, events, finish_gates={0: gate}, set_version_error=RuntimeError("rpc down")
+        )
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.sleep(0.05)
+        assert "publish_start:0:False" in events
+        assert "coord_close" not in events
+        gate.set()
         with pytest.raises(RuntimeError, match="rpc down"):
-            await with_disposer(train_async_driver.train, _startup_info(args))
-        assert "abort:0" in events
+            await asyncio.wait_for(driver, timeout=5)
+        assert events.index("publish_done:0") < events.index("coord_close") < events.index("executor_dispose")
+
+    async def test_cancellation_while_notifying_version_settles_publish_before_close(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[str] = []
+        args = _make_args(num_rollout=2, fully_async=True, tpu_sync_return_after_d2h=True)
+        finish_gate = asyncio.Event()
+        version_gate = asyncio.Event()
+        self._patch_overlap(monkeypatch, args, events, finish_gates={0: finish_gate}, set_version_gate=version_gate)
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.sleep(0.05)
+        assert "publish_start:0:False" in events and "set_version:2" in events
+        driver.cancel()
+        await asyncio.sleep(0.05)
+        assert "coord_close" not in events
+        finish_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(driver, timeout=5)
+        assert events.index("publish_done:0") < events.index("coord_close") < events.index("executor_dispose")

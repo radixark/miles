@@ -4,7 +4,6 @@ import time
 
 from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
 from miles.ray.placement_group import (
-    abort_coordinated_weight_update,
     create_components,
     create_trainer_handles,
     finish_coordinated_weight_update,
@@ -216,16 +215,15 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 await inference_controller.prepare_rollout(prepare_next_id)
             return version
 
-        try:
-            # Notify rollout_executor of trainer version k before draining so --max-weight-staleness
-            # compares against the weights that will train on the batch. Lock release, health checks,
-            # failed cells, and WeightUpdateResultEvent stay committed after install.
-            await rollout_executor.set_weight_version(pending.staged_output.weight_version)
-            pending_update = await eager_create_task(finish_and_prepare())
-        except BaseException:
-            if pending_update is None:
-                await abort_coordinated_weight_update(inference_controller, pending)
-            raise
+        # Assign pending_update synchronously before yielding so cancellation during startup cannot orphan
+        # the task or release context_lock early, and start publish immediately without waiting on
+        # rollout_executor's event loop (which can lag tens of seconds when busy).
+        pending_update = asyncio.create_task(finish_and_prepare())
+        await asyncio.sleep(0)
+        # Notify rollout_executor of trainer version k before draining so --max-weight-staleness
+        # compares against the weights that will train on the batch. Lock release, health checks,
+        # failed cells, and WeightUpdateResultEvent stay committed after install.
+        await rollout_executor.set_weight_version(pending.staged_output.weight_version)
 
         if not defer_next_drain:
             return None
