@@ -589,15 +589,6 @@ async def _commit_weight_update(
     return output.weight_version
 
 
-async def abort_coordinated_weight_update(
-    inference_controller: BaseWorkerHandle, pending: PendingWeightUpdate
-) -> None:
-    """Release the inference update lock and temporary replay directory for an unstarted pending update."""
-    if pending.replay_checkpoint_dir is not None:
-        shutil.rmtree(pending.replay_checkpoint_dir, ignore_errors=True)
-    await inference_controller.abort_update_weights()
-
-
 async def start_coordinated_weight_update(
     args,
     actor_model,

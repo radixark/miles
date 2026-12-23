@@ -272,7 +272,6 @@ class TpuSyncCoordinator:
         plan_matches = (
             self._registered_manifest == staged.manifest
             and self._last_completed_cell_hashes == info.snapshot_cell_id_to_hashes
-            and self._initialized_cell_hashes == info.snapshot_cell_id_to_hashes
         )
         if skip_d2h and not plan_matches:
             raise RuntimeError(
@@ -301,10 +300,6 @@ class TpuSyncCoordinator:
                 t_pause_wall0 = time.perf_counter()
                 pause_s = self._pause_and_begin(all_updaters, sync_uuid=sync_uuid, deadline=deadline)
                 updaters = _require_alive(all_updaters, stage="begin_weight_update")
-                inst_s, fin_s = self._install_and_finalize(
-                    all_updaters, updaters, sync_uuid=sync_uuid, weight_version=weight_version, deadline=deadline
-                )
-                paused_wall_s = time.perf_counter() - t_pause_wall0
             else:
                 t_pause_wall0 = time.perf_counter()
                 pause_s = self._pause_and_begin(all_updaters, sync_uuid=sync_uuid, deadline=deadline)
@@ -319,10 +314,10 @@ class TpuSyncCoordinator:
                     deadline=deadline,
                     skip_d2h=skip_d2h,
                 )
-                inst_s, fin_s = self._install_and_finalize(
-                    all_updaters, updaters, sync_uuid=sync_uuid, weight_version=weight_version, deadline=deadline
-                )
-                paused_wall_s = time.perf_counter() - t_pause_wall0
+            inst_s, fin_s = self._install_and_finalize(
+                all_updaters, updaters, sync_uuid=sync_uuid, weight_version=weight_version, deadline=deadline
+            )
+            paused_wall_s = time.perf_counter() - t_pause_wall0
             succeeded = True
         except TimeoutError:
             # Fail-stop even when "weight_update" FT is enabled: once a transfer or overall deadline expires,
@@ -391,6 +386,9 @@ class TpuSyncCoordinator:
             self._initialized_cell_hashes.clear()
             with self._lock:
                 self._last_completed_cell_hashes = None
+        else:
+            for stale_cell_id in set(self._initialized_cell_hashes) - set(info.snapshot_cell_id_to_hashes):
+                self._initialized_cell_hashes.pop(stale_cell_id, None)
 
         need_init = [
             updater

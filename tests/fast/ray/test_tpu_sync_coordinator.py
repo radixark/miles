@@ -596,3 +596,35 @@ async def test_transfer_first_failure_before_pause_leaves_engines_unpaused_and_p
                 _ = coord.controller_address
     finally:
         coord.close()
+
+
+async def test_engine_removal_falls_back_once_then_resumes_overlap_and_reinits_on_return() -> None:
+    events: list[str] = []
+    ctrl = _FakeController()
+    eng0 = _FakeEngine(ctrl, cell_id="cell-0", events=events)
+    eng1 = _FakeEngine(ctrl, cell_id="cell-1", events=events)
+    both = _info([eng0, eng1], hashes={"cell-0": "h0", "cell-1": "h1"})
+    only0 = _info([eng0], hashes={"cell-0": "h0"})
+    coord = TpuSyncCoordinator(_args())
+    try:
+        with _patch_coordinator_runtime(ctrl):
+            await coord.publish(both, _staged(), weight_version=1)
+            assert coord.can_overlap(both)
+            assert not coord.can_overlap(only0)
+
+            # cell-1 disappears cleanly: one blocking sync re-establishes the plan for cell-0 only.
+            await coord.publish(only0, _staged(skip_d2h=False), weight_version=2)
+            assert coord.can_overlap(only0)
+
+            # Next sync resumes overlap without tripping over cell-1 in _initialized_cell_hashes.
+            await coord.publish(only0, _staged(skip_d2h=True), weight_version=3)
+            assert ctrl.transfers[-1]["skip_d2h"] is True
+
+            # If cell-1 later returns with the same hash, it was pruned and is re-initialized.
+            assert not coord.can_overlap(both)
+            events.clear()
+            await coord.publish(both, _staged(skip_d2h=False), weight_version=4)
+            assert "tpu_sync.init_receiver:cell-1" in events
+            assert "tpu_sync.init_receiver:cell-0" not in events
+    finally:
+        coord.close()
