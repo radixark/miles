@@ -1,4 +1,8 @@
+import asyncio
+import logging
 import math
+import time
+import urllib.parse
 from argparse import Namespace
 from collections.abc import Iterable
 from typing import Any
@@ -6,7 +10,13 @@ from typing import Any
 import aiohttp
 import torch
 
+from miles.rollout.generate_utils.input_logprob_temperature import (
+    set_input_logprob_temperature,
+    validate_input_logprob_temperature,
+)
 from miles.utils.types import Sample
+
+logger = logging.getLogger(__name__)
 
 TopLogprobs = list[list[Any]]
 LogprobMaps = list[dict[int, float]]
@@ -21,6 +31,10 @@ STUDENT_ON_TEACHER_STRATEGIES = {"only-teacher", "union", "xor"}
 
 # Reserved teacher name in --opd-teacher-urls used as the fallback route.
 DEFAULT_TEACHER_NAME = "default"
+
+# a teacher in a TPU shared slice loads only once every job of the slice has joined, which may take this long
+_TEACHER_READY_TIMEOUT_SECS = 1800
+_TEACHER_READY_POLL_SECS = 5
 
 
 def parse_teacher_urls(values: Iterable[str] | None) -> dict[str, str]:
@@ -52,12 +66,12 @@ def _teacher_url_for_sample(args: Namespace, sample: Sample) -> str:
     and raise if no default is configured — silently distilling from the
     wrong teacher is worse than failing the rollout.
     """
-    url_map = parse_teacher_urls(getattr(args, "opd_teacher_urls", None))
+    url_map = parse_teacher_urls(args.opd_teacher_urls)
     if not url_map:
         return args.rm_url
 
     metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
-    key = getattr(args, "opd_teacher_key", "opd_teacher")
+    key = args.opd_teacher_key
     name = metadata.get(key)
     if name is not None:
         url = url_map.get(str(name))
@@ -66,8 +80,7 @@ def _teacher_url_for_sample(args: Namespace, sample: Sample) -> str:
         if DEFAULT_TEACHER_NAME in url_map:
             return url_map[DEFAULT_TEACHER_NAME]
         raise ValueError(
-            f"Sample metadata[{key!r}]={name!r} matches no --opd-teacher-urls name "
-            f"(known: {sorted(url_map)}) and no 'default' entry is configured."
+            f"Sample metadata[{key!r}]={name!r} matches no --opd-teacher-urls name (known: {sorted(url_map)}) and no 'default' entry is configured."
         )
     if DEFAULT_TEACHER_NAME in url_map:
         return url_map[DEFAULT_TEACHER_NAME]
@@ -75,18 +88,18 @@ def _teacher_url_for_sample(args: Namespace, sample: Sample) -> str:
 
 
 def _get_opd_top_k(args: Namespace) -> int:
-    return max(0, int(getattr(args, "opd_log_prob_top_k", 0) or 0))
+    return max(0, int(args.opd_log_prob_top_k or 0))
 
 
 def _get_top_k_strategy(args: Namespace) -> str:
-    strategy = getattr(args, "opd_top_k_strategy", "only-student")
+    strategy = args.opd_top_k_strategy
     if strategy not in TOP_K_STRATEGIES:
         raise ValueError(f"Unknown OPD top-k strategy: {strategy}")
     return strategy
 
 
 def _get_reward_weight_mode(args: Namespace) -> str:
-    mode = getattr(args, "opd_reward_weight_mode", "student_p")
+    mode = args.opd_reward_weight_mode
     if mode not in REWARD_WEIGHT_MODES:
         raise ValueError(f"Unknown OPD reward weight mode: {mode}")
     return mode
@@ -97,13 +110,13 @@ def _score_payload(
     top_k: int = 0,
     token_ids: list[int] | None = None,
     token_ids_positions: list[list[int]] | None = None,
-    *,
-    temperature: float,
+    extra_key: str | None = None,
+    priority: int | None = None,
 ) -> dict[str, Any]:
     payload = {
         "input_ids": input_ids,
         "sampling_params": {
-            "temperature": temperature,
+            "temperature": 0,
             "max_new_tokens": 0,
             "skip_special_tokens": False,
         },
@@ -119,6 +132,10 @@ def _score_payload(
         payload["token_ids_logprob_positions"] = token_ids_positions
     elif token_ids:
         payload["token_ids_logprob"] = token_ids
+    if extra_key is not None:
+        payload["extra_key"] = extra_key
+    if priority is not None:
+        payload["priority"] = priority
     return payload
 
 
@@ -147,6 +164,41 @@ async def _post_json(url: str, payload: dict[str, Any], timeout_secs: int | floa
         async with session.post(url, json=payload) as resp:
             resp.raise_for_status()
             return await resp.json()
+
+
+def _health_url(url: str) -> str:
+    """The /health endpoint next to a scoring URL, keeping any path prefix and query (e.g. a gateway token)."""
+    parts = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit(parts._replace(path=parts.path.rstrip("/").rpartition("/")[0] + "/health"))
+
+
+async def wait_teachers_ready(args: Namespace) -> None:
+    """Block until every OPD teacher's server answers, so no scoring call reaches a teacher that is still loading.
+
+    Any answer below 500 counts: a teacher behind a custom reward server may serve no /health route.
+    """
+    # a run that reaches its teacher through its own reward function may name no URL here
+    teacher_urls = set(parse_teacher_urls(args.opd_teacher_urls).values()) or {args.rm_url} - {None, ""}
+    if not teacher_urls:
+        return
+    deadline = time.monotonic() + _TEACHER_READY_TIMEOUT_SECS
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_TEACHER_READY_POLL_SECS)) as session:
+        for health_url in sorted(_health_url(url) for url in teacher_urls):
+            logger.info(f"Waiting up to {_TEACHER_READY_TIMEOUT_SECS} s for the OPD teacher at {health_url}")
+            last_error = "no response"
+            while True:
+                try:
+                    async with session.get(health_url) as resp:
+                        if resp.status < 500:
+                            break
+                        last_error = f"HTTP {resp.status}"
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    last_error = f"{type(exc).__name__}: {exc}"
+                if time.monotonic() > deadline:
+                    raise RuntimeError(
+                        f"OPD teacher {health_url} not healthy after {_TEACHER_READY_TIMEOUT_SECS} s ({last_error})"
+                    )
+                await asyncio.sleep(_TEACHER_READY_POLL_SECS)
 
 
 def _top_entry_token_id(entry: list[Any]) -> int:
@@ -186,8 +238,7 @@ def _student_top_logprobs(sample: Sample, response_length: int) -> TopLogprobs:
     top_logprobs = sample.metadata.get("opd_student_top_logprobs")
     if top_logprobs is None:
         raise ValueError(
-            "Top-k OPD requires student output_top_logprobs. "
-            "Ensure --opd-log-prob-top-k is set before rollout generation starts."
+            "Top-k OPD requires student output_top_logprobs. Ensure --opd-log-prob-top-k is set before rollout generation starts."
         )
     top_logprobs = top_logprobs[-response_length:] if response_length > 0 else []
     if len(top_logprobs) != response_length:
@@ -351,24 +402,33 @@ def _compute_topk_reverse_kl(
     return torch.tensor(reverse_kls, dtype=torch.float32)
 
 
+async def _post_score(
+    url: str, payload: dict[str, Any], *, temperature: float, timeout_secs: int | float | None
+) -> dict[str, Any]:
+    set_input_logprob_temperature(payload, temperature)
+    response = await _post_json(url, payload, timeout_secs=timeout_secs)
+    validate_input_logprob_temperature(payload, response)
+    return response
+
+
 async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[str, Any]:
+    temperature = getattr(args, "rollout_temperature", 1.0)
     top_k = _get_opd_top_k(args)
-    temperature = args.rollout_temperature
     # Optional per-request timeout so a hung teacher/student scoring call cannot stall
     # the whole rollout (no-op when unset).
-    request_timeout = getattr(args, "sglang_router_request_timeout_secs", None)
+    request_timeout = args.sglang_router_request_timeout_secs
     # Multi-teacher routing: pick this sample's teacher endpoint (falls back to
     # --rm-url when --opd-teacher-urls is unset).
     teacher_url = _teacher_url_for_sample(args, sample)
     if top_k == 0:
-        return await _post_json(
-            teacher_url, _score_payload(sample.tokens, temperature=temperature), timeout_secs=request_timeout
+        return await _post_score(
+            teacher_url, _score_payload(sample.tokens), temperature=temperature, timeout_secs=request_timeout
         )
 
     strategy = _get_top_k_strategy(args)
     # Per-position scoring requires a patched teacher/student server that understands
     # token_ids_logprob_positions; default off so an unpatched server keeps working.
-    per_position = getattr(args, "opd_topk_per_position", False)
+    per_position = args.opd_topk_per_position
     prompt_len = len(sample.tokens) - sample.response_length
 
     teacher_top_k = top_k if strategy in TEACHER_TOP_STRATEGIES else 0
@@ -381,34 +441,36 @@ async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[st
 
     if student_top is not None and per_position:
         teacher_payload = _score_payload(
-            sample.tokens,
-            top_k=teacher_top_k,
-            token_ids_positions=_per_position_ids(student_top, prompt_len),
-            temperature=temperature,
+            sample.tokens, top_k=teacher_top_k, token_ids_positions=_per_position_ids(student_top, prompt_len)
         )
     elif teacher_token_ids is not None:
-        teacher_payload = _score_payload(
-            sample.tokens, top_k=teacher_top_k, token_ids=teacher_token_ids, temperature=temperature
-        )
+        teacher_payload = _score_payload(sample.tokens, top_k=teacher_top_k, token_ids=teacher_token_ids)
     else:
-        teacher_payload = _score_payload(sample.tokens, top_k=teacher_top_k, temperature=temperature)
-    teacher_response = await _post_json(teacher_url, teacher_payload, timeout_secs=request_timeout)
+        teacher_payload = _score_payload(sample.tokens, top_k=teacher_top_k)
+    teacher_response = await _post_score(
+        teacher_url, teacher_payload, temperature=temperature, timeout_secs=request_timeout
+    )
 
     reward_payload = {"teacher": teacher_response}
     if strategy in STUDENT_ON_TEACHER_STRATEGIES:
         teacher_top = _trim_input_field(teacher_response["meta_info"], "input_top_logprobs", sample.response_length)
+        student_extra_key = sample.kv_cache_namespace
         if per_position:
             student_payload = _score_payload(
                 sample.tokens,
                 token_ids_positions=_per_position_ids(teacher_top, prompt_len),
-                temperature=temperature,
+                extra_key=student_extra_key,
+                priority=sample.request_priority,
             )
         else:
             student_payload = _score_payload(
-                sample.tokens, token_ids=_unique_ids(teacher_top), temperature=temperature
+                sample.tokens,
+                token_ids=_unique_ids(teacher_top),
+                extra_key=student_extra_key,
+                priority=sample.request_priority,
             )
-        reward_payload["student_on_teacher"] = await _post_json(
-            _student_score_url(args), student_payload, timeout_secs=request_timeout
+        reward_payload["student_on_teacher"] = await _post_score(
+            _student_score_url(args), student_payload, temperature=temperature, timeout_secs=request_timeout
         )
 
     return reward_payload

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "miles-gpu-delta"
+version = "0.1.0"
+description = "GPU-delta weight transfer for miles: XOR deltas encoded on the trainer GPU and applied in place in SGLang"
+requires-python = ">=3.11"
+# miles, sglang, torch and triton are not listed: the plugin runs inside a miles environment
+dependencies = [
+    "numpy",
+    "orjson",
+    "zstandard",
+    # the CUDA 13 nvCOMP C library; nvcomp.py loads it from this distribution
+    "nvidia-libnvcomp-cu13==6.0.0.12",
+]
+
+[project.entry-points."sglang.srt.plugins"]
+miles_gpu_delta = "miles_gpu_delta.receiver.integration:register"
+
+[tool.setuptools.packages.find]
+include = ["miles_gpu_delta*"]
+
+[tool.setuptools.package-data]
+"miles_gpu_delta.receiver" = ["README.md"]

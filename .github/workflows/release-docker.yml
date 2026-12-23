@@ -1,11 +1,10 @@
-# doc-dev: docs/ci/04-release.md
+# doc-dev: docs/developer/ci/04-release.md
 name: Release Docker Images
 #
 # release-tag.yml dispatches this workflow explicitly after its GITHUB_TOKEN
 # tag push; independently pushed matching tags and manual retries also run it.
 # Builds and publishes:
 #   - radixark/miles:v{version}        (cu13, amd64+arm64)
-#   - radixark/miles:v{version}-cu12   (cu12.9, amd64)
 # SGLANG_COMMIT and MEGATRON_COMMIT come from release-lock.json; MILES_COMMIT
 # is the checked-out SHA. Wheel release tags remain rolling inputs whose
 # lockfile fingerprints are audit records, not restored build inputs.
@@ -21,7 +20,7 @@ on:
         required: true
         type: string
       ref:
-        description: 'Tag or branch to build from (defaults to v{version})'
+        description: 'Release tag (omit or specify v{version})'
         required: false
         type: string
         default: ''
@@ -34,31 +33,41 @@ jobs:
   build-and-publish:
     if: github.repository == 'radixark/miles'
     runs-on: ["docker-build"]
+    environment: release
     timeout-minutes: 240
     steps:
       - name: Resolve version and ref
         id: resolve
         shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-            REF="${{ github.event.inputs.ref }}"
-            [ -z "$REF" ] && REF="v${VERSION}"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
+            REF="${INPUT_REF:-v${VERSION}}"
           else
             VERSION="${GITHUB_REF_NAME#v}"
             REF="${GITHUB_REF_NAME}"
           fi
-          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+((rc|\.post)[0-9]+)?$ ]]; then
             echo "::error::Invalid version: $VERSION"
             exit 1
           fi
+          # The approval prompt shows the dispatch ref, not this input; publish only the version's own tag.
+          if [[ "$REF" != "v${VERSION}" ]]; then
+            echo "::error::ref must be the release tag v${VERSION}, got: $REF"
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          # Qualify the tag so checkout cannot select a branch with the same name.
+          echo "ref=refs/tags/$REF" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.resolve.outputs.ref }}
+          persist-credentials: false
 
       - name: Read release lockfile
         id: lock
@@ -102,18 +111,10 @@ jobs:
 
       - name: Build and push cu13 (v${{ steps.resolve.outputs.version }})
         shell: bash
+        env:
+          BUILD_GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 docker/build.py --variant cu13 --image-tag custom \
-            --custom-tag "v${{ steps.resolve.outputs.version }}" \
-            --build-arg "SGLANG_COMMIT=${{ steps.lock.outputs.sglang_commit }}" \
-            --build-arg "MEGATRON_COMMIT=${{ steps.lock.outputs.megatron_commit }}" \
-            --build-arg "MILES_COMMIT=${{ steps.lock.outputs.miles_commit }}" \
-            --push
-
-      - name: Build and push cu12-x86 (v${{ steps.resolve.outputs.version }}-cu12)
-        shell: bash
-        run: |
-          python3 docker/build.py --variant cu12-x86 --image-tag custom \
             --custom-tag "v${{ steps.resolve.outputs.version }}" \
             --build-arg "SGLANG_COMMIT=${{ steps.lock.outputs.sglang_commit }}" \
             --build-arg "MEGATRON_COMMIT=${{ steps.lock.outputs.megatron_commit }}" \
@@ -126,7 +127,6 @@ jobs:
           {
             echo "## Released radixark/miles v${{ steps.resolve.outputs.version }}"
             echo "- \`radixark/miles:v${{ steps.resolve.outputs.version }}\` (cu13, amd64+arm64)"
-            echo "- \`radixark/miles:v${{ steps.resolve.outputs.version }}-cu12\` (cu12.9, amd64)"
             echo "- sglang: \`${{ steps.lock.outputs.sglang_commit }}\`"
             echo "- Megatron-LM: \`${{ steps.lock.outputs.megatron_commit }}\`"
             echo "- miles: \`${{ steps.lock.outputs.miles_commit }}\`"

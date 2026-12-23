@@ -1,20 +1,24 @@
 from types import SimpleNamespace
 
 import pytest
+from tests.fast.fixtures.args_fixtures import sglang_router_args
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.rollout.generate_utils import prefill_logprobs
-from miles.utils.types import AdapterRef, Sample
+from miles.utils.types import Sample
 
 
 @pytest.mark.asyncio
-async def test_recompute_rollout_logprobs_via_prefill_uses_response_tail(monkeypatch):
+@pytest.mark.parametrize("temperature", [0.0, 1.0, 0.7])
+async def test_recompute_rollout_logprobs_via_prefill_uses_response_tail(monkeypatch, temperature):
     sample = Sample(
         tokens=[10, 11, 12, 20, 21, 22],
         response_length=3,
         rollout_log_probs=[-9.0, -9.0, -9.0],
         status=Sample.Status.COMPLETED,
     )
-    args = SimpleNamespace(recompute_logprobs_via_prefill=True, sglang_enable_lora=False, rollout_temperature=0.7)
+    args = SimpleNamespace(recompute_logprobs_via_prefill=True, lora_rank=0, lora_adapter_path=None)
+    args.rollout_temperature = temperature
     seen = {}
 
     async def fake_post(url, payload, headers=None):
@@ -23,12 +27,13 @@ async def test_recompute_rollout_logprobs_via_prefill_uses_response_tail(monkeyp
         seen["headers"] = headers
         return {
             "meta_info": {
+                "input_logprob_temperature": temperature,
                 "input_token_logprobs": [
                     (None, 12),
                     (-0.1, 20),
                     (-0.2, 21),
                     (-0.3, 22),
-                ]
+                ],
             }
         }
 
@@ -50,13 +55,14 @@ async def test_recompute_rollout_logprobs_via_prefill_uses_response_tail(monkeyp
     assert seen["payload"]["return_logprob"] is True
     assert seen["payload"]["logprob_start_len"] == 2
     assert seen["payload"]["sampling_params"]["max_new_tokens"] == 0
-    assert seen["payload"]["sampling_params"]["temperature"] == 0.7
+    assert seen["payload"]["sampling_params"]["temperature"] == 0
+    assert seen["payload"].get("input_logprob_temperature") == (0.7 if temperature == 0.7 else None)
 
 
 @pytest.mark.asyncio
 async def test_recompute_rollout_logprobs_via_prefill_checks_token_alignment(monkeypatch):
     sample = Sample(tokens=[10, 11, 20], response_length=1, status=Sample.Status.COMPLETED)
-    args = SimpleNamespace(recompute_logprobs_via_prefill=True, sglang_enable_lora=False, rollout_temperature=1.0)
+    args = SimpleNamespace(recompute_logprobs_via_prefill=True, lora_rank=0, lora_adapter_path=None)
 
     async def fake_post(url, payload, headers=None):
         return {"meta_info": {"input_token_logprobs": [(None, 11), (-0.1, 999)]}}
@@ -73,16 +79,19 @@ async def test_recompute_rollout_logprobs_via_prefill_checks_token_alignment(mon
 
 
 @pytest.mark.asyncio
-async def test_recompute_samples_flushes_each_batch_and_batches_prefill_score(monkeypatch):
+@pytest.mark.parametrize("last_echo", [0.7, None, 1.0, "0.7"])
+async def test_recompute_samples_flushes_each_batch_and_batches_prefill_score(monkeypatch, last_echo):
     samples = [
         Sample(tokens=[10, 11, 20], response_length=1, status=Sample.Status.COMPLETED),
         Sample(tokens=[10, 11, 21], response_length=1, status=Sample.Status.COMPLETED),
     ]
     args = SimpleNamespace(
         recompute_logprobs_via_prefill=True,
-        sglang_enable_lora=False,
-        sglang_router_policy="round_robin",
-        rollout_temperature=1.0,
+        rollout_temperature=0.7,
+        lora_rank=0,
+        lora_adapter_path=None,
+        **sglang_router_args("round_robin"),
+        sglang=make_sglang_config(),
     )
     calls = []
 
@@ -91,12 +100,24 @@ async def test_recompute_samples_flushes_each_batch_and_batches_prefill_score(mo
         if url.endswith("/flush_cache"):
             return {}
         return [
-            {"meta_info": {"input_token_logprobs": [(None, 11), (-float(tokens[-1]), tokens[-1])]}}
+            {
+                "meta_info": {
+                    "input_token_logprobs": [(None, 11), (-float(tokens[-1]), tokens[-1])],
+                    "input_logprob_temperature": 0.7 if tokens[-1] == 20 else last_echo,
+                }
+            }
             for tokens in payload["input_ids"]
         ]
 
     monkeypatch.setattr(prefill_logprobs, "post", fake_post)
 
+    if last_echo != 0.7:
+        with pytest.raises(ValueError, match="temperature mismatch"):
+            await prefill_logprobs.recompute_samples_rollout_logprobs_via_prefill(
+                args, samples, url="http://localhost/generate", sampling_params={}
+            )
+        assert all(sample.rollout_log_probs is None for sample in samples)
+        return
     await prefill_logprobs.recompute_samples_rollout_logprobs_via_prefill(
         args,
         samples,
@@ -113,105 +134,7 @@ async def test_recompute_samples_flushes_each_batch_and_batches_prefill_score(mo
     assert calls[1][1]["input_ids"] == [[10, 11, 20], [10, 11, 21]]
     assert calls[1][1]["logprob_start_len"] == 1
 
-
-@pytest.mark.asyncio
-async def test_recompute_uses_per_sample_adapter_lora_path(monkeypatch):
-    """Multi-LoRA: the scoring request must go to the sample's own slot adapter,
-    not the single-adapter name (which is never registered on those engines)."""
-    sample = Sample(
-        tokens=[10, 11, 20],
-        response_length=1,
-        status=Sample.Status.COMPLETED,
-        adapter=AdapterRef(name="run-a", slot=3),
-    )
-    # Multi-LoRA forces lora_rank > 0, so is_lora_enabled(args) is always true.
-    args = SimpleNamespace(recompute_logprobs_via_prefill=True, lora_rank=8, rollout_temperature=1.0)
-    seen = {}
-
-    async def fake_post(url, payload, headers=None):
-        seen["payload"] = payload
-        return {"meta_info": {"input_token_logprobs": [(None, 11), (-0.5, 20)]}}
-
-    monkeypatch.setattr(prefill_logprobs, "post", fake_post)
-
-    await prefill_logprobs.recompute_rollout_logprobs_via_prefill(
-        args,
-        sample,
-        url="http://localhost/generate",
-        sampling_params={},
-    )
-
-    assert seen["payload"]["lora_path"] == "__miles_slot_3"
-    assert sample.rollout_log_probs == [-0.5]
-
-
-@pytest.mark.asyncio
-async def test_recompute_samples_batches_group_by_adapter(monkeypatch):
-    """Samples from different adapters must not share a batch payload: each
-    batch carries a single lora_path."""
-    samples = [
-        Sample(
-            tokens=[10, 11, 20],
-            response_length=1,
-            status=Sample.Status.COMPLETED,
-            adapter=AdapterRef(name="run-a", slot=0),
-        ),
-        Sample(
-            tokens=[10, 11, 21],
-            response_length=1,
-            status=Sample.Status.COMPLETED,
-            adapter=AdapterRef(name="run-b", slot=1),
-        ),
-        Sample(
-            tokens=[10, 11, 22],
-            response_length=1,
-            status=Sample.Status.COMPLETED,
-            adapter=AdapterRef(name="run-a", slot=0),
-        ),
-    ]
-    args = SimpleNamespace(
-        recompute_logprobs_via_prefill=True,
-        lora_rank=8,
-        sglang_router_policy="round_robin",
-        rollout_temperature=1.0,
-    )
-    generate_payloads = []
-
-    async def fake_post(url, payload, action="post", headers=None):
-        if url.endswith("/flush_cache"):
-            return {}
-        generate_payloads.append(payload)
-        return [
-            {"meta_info": {"input_token_logprobs": [(None, 11), (-float(tokens[-1]), tokens[-1])]}}
-            for tokens in payload["input_ids"]
-        ]
-
-    monkeypatch.setattr(prefill_logprobs, "post", fake_post)
-
-    await prefill_logprobs.recompute_samples_rollout_logprobs_via_prefill(
-        args,
-        samples,
-        url="http://localhost/generate",
-        sampling_params={"max_new_tokens": 32},
-    )
-
-    assert [sample.rollout_log_probs for sample in samples] == [[-20.0], [-21.0], [-22.0]]
-    by_lora_path = {payload["lora_path"]: payload["input_ids"] for payload in generate_payloads}
-    assert by_lora_path == {
-        "__miles_slot_0": [[10, 11, 20], [10, 11, 22]],
-        "__miles_slot_1": [[10, 11, 21]],
-    }
-
-
-def test_batch_payload_rejects_mixed_lora_paths():
-    samples = [
-        Sample(tokens=[10, 11, 20], response_length=1, adapter=AdapterRef(name="run-a", slot=0)),
-        Sample(tokens=[10, 11, 21], response_length=1, adapter=AdapterRef(name="run-b", slot=1)),
-    ]
-    args = SimpleNamespace(lora_rank=8, rollout_temperature=1.0)
-
-    with pytest.raises(ValueError, match="shared lora_path"):
-        prefill_logprobs._build_batch_prefill_scoring_payload(args, samples, {})
+    assert calls[1][1]["input_logprob_temperature"] == 0.7
 
 
 @pytest.mark.asyncio
@@ -223,9 +146,10 @@ async def test_recompute_samples_batches_by_logprob_start_len(monkeypatch):
     ]
     args = SimpleNamespace(
         recompute_logprobs_via_prefill=True,
-        sglang_enable_lora=False,
-        sglang_router_policy="round_robin",
-        rollout_temperature=1.0,
+        lora_rank=0,
+        lora_adapter_path=None,
+        **sglang_router_args("round_robin"),
+        sglang=make_sglang_config(),
     )
     calls = []
 

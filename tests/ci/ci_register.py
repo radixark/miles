@@ -4,25 +4,34 @@ import warnings
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
-from tests.ci.labels import KNOWN_LABELS
+from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES, KNOWN_ARCHES, auto_arch
+from tests.ci.labels import KNOWN_LABELS, PERF_LABEL
 
 __all__ = [
+    "CPU_FAST_EST_TIME_LIMIT_S",
     "HWBackend",
     "CIRegistry",
     "collect_tests",
     "discover_ci_files",
+    "file_timeout",
     "register_cpu_ci",
     "register_cuda_ci",
     "register_rocm_ci",
     "ut_parse_one_file",
 ]
 
+CPU_FAST_EST_TIME_LIMIT_S = 30
+
 # Only these two parameters may be passed positionally; everything else
 # (labels, nightly, disabled) is keyword-only.
 _POSITIONAL_PARAMS = ("est_time", "suite")
 
 # All accepted keyword arguments (in addition to the positional pair above).
-_VALID_KWARGS = frozenset({"est_time", "suite", "labels", "nightly", "disabled"})
+# `hardware` is CUDA-only; CPU has no GPU generation and ROCm is a separate
+# backend rather than a CUDA arch.
+_VALID_KWARGS = frozenset(
+    {"est_time", "suite", "labels", "nightly", "disabled", "hardware", "num_gpus", "cluster_backends"}
+)
 
 _REGISTER_NAMES = frozenset({"register_cpu_ci", "register_cuda_ci", "register_rocm_ci"})
 
@@ -42,12 +51,28 @@ class CIRegistry:
     est_time: float
     suite: str
     labels: list[str] = field(default_factory=list)
+    # GPU generations this test supports; CUDA only, always non-empty there.
+    hardware: list[str] = field(default_factory=list)
     nightly: bool = False
     disabled: str | None = None  # None = enabled, string = disabled reason
     # True only when collect_tests synthesized this entry by directory
     # convention (currently for tests/fast/ files that declare no register
     # call); False for every entry parsed from a register_*_ci() call.
     implicit: bool = False
+    num_gpus: int | None = None
+    # Cluster backends this test runs on; CUDA only, every backend unless the registration narrows it.
+    cluster_backends: tuple[str, ...] = CLUSTER_BACKENDS
+
+    @property
+    def required_gpus(self):
+        # Older source snapshots declare their GPU budget through the home suite.
+        return self.num_gpus if self.num_gpus is not None else CUDA_STAGES[self.suite].num_gpus
+
+
+def file_timeout(est_time: float, labels, timeout_per_file: float):
+    """Time limit of one test file: 1.25 x est_time, at least `timeout_per_file` unless labeled `perf`."""
+    estimate_limit = int(est_time * 1.25)
+    return estimate_limit if PERF_LABEL in labels else max(timeout_per_file, estimate_limit)
 
 
 def register_cpu_ci(
@@ -60,9 +85,10 @@ def register_cpu_ci(
 ):
     """Marker for CPU CI registration (parsed via AST; runtime no-op).
 
-    `labels=None` and `labels=[]` are equivalent for CPU tests: the test is
-    always-on within every cadence that admits it. A non-empty `labels` list
-    gates the test on the resolved domain scope; a PR can include `<x>` with
+    Estimates above 30 seconds require `stage-b-cpu` and at least one domain
+    label; `perf` is not one. A shorter test without a domain label is
+    always-on within every cadence that admits it. A domain label gates the
+    test on the resolved domain scope; a PR can include `<x>` with
     `run-ci-<x>`, while broad scopes include many domain labels at once.
     `nightly=True` adds a cadence gate: regular runs exclude the test, while
     nightly and weekly runs include it alongside regular registrations.
@@ -75,6 +101,9 @@ def register_cuda_ci(
     suite: str,
     *,
     labels: list[str],
+    hardware: list[str],
+    num_gpus: int | None = None,
+    cluster_backends: list[str] | None = None,
     nightly: bool = False,
     disabled: str | None = None,
 ):
@@ -82,6 +111,18 @@ def register_cuda_ci(
 
     `labels` must contain at least one domain label so GPU tests run only when
     an explicit or broad scope selects them.
+
+    `hardware` lists the GPU generations whose kernels and precision paths this
+    test supports, e.g. `["hopper", "blackwell"]`. It is required: a default
+    would silently claim a capability nobody decided. `suite` must name a stage
+    on the first supported arch, so a test's home stage is where it runs when
+    nothing asks for a different one. `num_gpus` is the smallest allocation that
+    preserves all cases; B200 jobs allocate this count independently of the stage.
+
+    `cluster_backends` narrows the cluster backends the test runs on, e.g.
+    `["kubernetes"]` for a test that needs the cluster itself. Omitted, the test
+    runs on every backend, and a run selects it in a stage only when the backend
+    that stage runs is one of these.
     """
     return None
 
@@ -146,8 +187,9 @@ def _extract_list_constant(node: ast.AST, *, context: str = "value") -> list:
 
 
 class RegistryVisitor(ast.NodeVisitor):
-    def __init__(self, filename: str):
+    def __init__(self, filename: str, *, known_labels=KNOWN_LABELS):
         self.filename = filename
+        self.known_labels = known_labels
         self.registries: list[CIRegistry] = []
 
     def _parse_call_args(self, func_call: ast.Call, func_name: str) -> CIRegistry:
@@ -176,9 +218,9 @@ class RegistryVisitor(ast.NodeVisitor):
                 raise ValueError(f"{self.filename}: duplicated argument '{kw.arg}' in {func_name}()")
             if kw.arg not in _VALID_KWARGS:
                 raise ValueError(f"{self.filename}: unknown argument '{kw.arg}' in {func_name}()")
-            if kw.arg == "labels":
-                parsed["labels"] = _extract_list_constant(
-                    kw.value, context=f"{self.filename}: labels in {func_name}()"
+            if kw.arg in ("labels", "hardware", "cluster_backends"):
+                parsed[kw.arg] = _extract_list_constant(
+                    kw.value, context=f"{self.filename}: {kw.arg} in {func_name}()"
                 )
             else:
                 v = _extract_constant(kw.value)
@@ -196,13 +238,17 @@ class RegistryVisitor(ast.NodeVisitor):
         if not isinstance(parsed["suite"], str):
             raise ValueError(f"{self.filename}: suite must be a string in {func_name}()")
 
-        # CPU labels remain optional; GPU registrations require an explicit
-        # non-empty domain so they cannot consume runners on every PR.
         labels = parsed.get("labels", [])
         if not isinstance(labels, list):
             raise ValueError(f"{self.filename}: labels must be a list or None in {func_name}()")
         backend = _REGISTER_BACKEND_MAP[func_name]
-        if backend != HWBackend.CPU and not labels:
+        slow_cpu = backend == HWBackend.CPU and parsed["est_time"] > CPU_FAST_EST_TIME_LIMIT_S
+        if slow_cpu and parsed["suite"] != "stage-b-cpu":
+            raise ValueError(
+                f"{self.filename}: CPU est_time > {CPU_FAST_EST_TIME_LIMIT_S} seconds requires suite='stage-b-cpu'"
+            )
+        domain_labels = [label for label in labels if label != PERF_LABEL]
+        if (backend != HWBackend.CPU or slow_cpu) and not domain_labels:
             raise ValueError(f"{self.filename}: labels in {func_name}() must contain at least one domain label")
 
         nightly = parsed.get("nightly", False)
@@ -213,9 +259,33 @@ class RegistryVisitor(ast.NodeVisitor):
         if disabled is not None and not isinstance(disabled, str):
             raise ValueError(f"{self.filename}: disabled must be a string or None in {func_name}()")
 
-        unknown = [label for label in labels if label not in KNOWN_LABELS]
+        hardware = parsed.get("hardware", [])
+        if backend is HWBackend.CUDA:
+            self._check_cuda_hardware(func_name, parsed["suite"], hardware)
+        elif hardware:
+            raise ValueError(
+                f"{self.filename}: hardware in {func_name}() is CUDA-only; "
+                f"CPU has no GPU generation and ROCm is a separate backend"
+            )
+
+        num_gpus = parsed.get("num_gpus")
+        if "num_gpus" in parsed:
+            if backend is not HWBackend.CUDA:
+                raise ValueError(f"{self.filename}: num_gpus is CUDA-only")
+            if type(num_gpus) is not int or not 1 <= num_gpus <= 8:
+                raise ValueError(f"{self.filename}: num_gpus must be an integer from 1 to 8")
+            if num_gpus > CUDA_STAGES[parsed["suite"]].num_gpus:
+                raise ValueError(f"{self.filename}: num_gpus exceeds the home suite's capacity")
+
+        cluster_backends = CLUSTER_BACKENDS
+        if "cluster_backends" in parsed:
+            if backend is not HWBackend.CUDA:
+                raise ValueError(f"{self.filename}: cluster_backends is CUDA-only")
+            cluster_backends = self._check_cluster_backends(func_name, parsed["suite"], parsed["cluster_backends"])
+
+        unknown = [label for label in domain_labels if label not in self.known_labels]
         if unknown:
-            valid_list = ", ".join(sorted(KNOWN_LABELS))
+            valid_list = ", ".join(sorted(self.known_labels))
             raise ValueError(
                 f"{self.filename}: unknown labels {unknown} in {func_name}(); "
                 f"valid labels: [{valid_list}]. "
@@ -229,10 +299,58 @@ class RegistryVisitor(ast.NodeVisitor):
             est_time=float(parsed["est_time"]),
             suite=parsed["suite"],
             labels=list(labels),
+            hardware=list(hardware),
             nightly=nightly,
             disabled=disabled,
             implicit=False,
+            num_gpus=num_gpus,
+            cluster_backends=cluster_backends,
         )
+
+    def _check_cluster_backends(self, func_name: str, suite: str, cluster_backends: list) -> tuple[str, ...]:
+        """A declared subset of the backends, at least one of which the home stage can run."""
+        unknown = [name for name in cluster_backends if name not in CLUSTER_BACKENDS]
+        if not cluster_backends or unknown or len(set(cluster_backends)) != len(cluster_backends):
+            raise ValueError(
+                f"{self.filename}: cluster_backends in {func_name}() must list distinct backends "
+                f"from {list(CLUSTER_BACKENDS)} (got {cluster_backends})"
+            )
+        if not set(cluster_backends) & set(CUDA_STAGES[suite].cluster_backends):
+            raise ValueError(
+                f"{self.filename}: suite {suite!r} runs only {list(CUDA_STAGES[suite].cluster_backends)}, "
+                f"none of cluster_backends={cluster_backends}"
+            )
+        return tuple(name for name in CLUSTER_BACKENDS if name in cluster_backends)
+
+    def _check_cuda_hardware(self, func_name: str, suite: str, hardware: list) -> None:
+        """Validate `hardware` and tie it to the declared home stage.
+
+        The home stage must sit on the test's first supported arch, so "where
+        this test lives" and "where it runs by default" cannot disagree.
+        """
+        if not hardware:
+            raise ValueError(
+                f"{self.filename}: hardware in {func_name}() must list at least one arch " f"from {list(KNOWN_ARCHES)}"
+            )
+        unknown = [arch for arch in hardware if arch not in KNOWN_ARCHES]
+        if unknown:
+            raise ValueError(
+                f"{self.filename}: unknown arches {unknown} in {func_name}(); " f"valid arches: {list(KNOWN_ARCHES)}"
+            )
+        if len(set(hardware)) != len(hardware):
+            raise ValueError(f"{self.filename}: duplicated arch in {func_name}() hardware={hardware}")
+        if suite not in CUDA_STAGES:
+            raise ValueError(
+                f"{self.filename}: unknown CUDA suite {suite!r} in {func_name}(); "
+                f"valid suites: {sorted(CUDA_STAGES)}"
+            )
+        home_arch, first = CUDA_STAGES[suite].arch, auto_arch(hardware)
+        if home_arch != first:
+            raise ValueError(
+                f"{self.filename}: suite {suite!r} is {home_arch} but hardware={hardware} "
+                f"runs on {first} by default; a test's home stage must be on its first "
+                f"supported arch"
+            )
 
     def _collect_ci_registry(self, func_call: ast.Call):
         if not isinstance(func_call.func, ast.Name):
@@ -250,11 +368,11 @@ class RegistryVisitor(ast.NodeVisitor):
                 self.registries.append(cr)
 
 
-def ut_parse_one_file(filename: str) -> list[CIRegistry]:
+def ut_parse_one_file(filename: str, *, known_labels=KNOWN_LABELS) -> list[CIRegistry]:
     with open(filename) as f:
         file_content = f.read()
     tree = ast.parse(file_content, filename=filename)
-    visitor = RegistryVisitor(filename=filename)
+    visitor = RegistryVisitor(filename=filename, known_labels=known_labels)
     visitor.visit(tree)
     return visitor.registries
 
@@ -311,10 +429,10 @@ def _make_implicit_cpu_registry(filename: str) -> CIRegistry:
     )
 
 
-def collect_tests(files: list[str], sanity_check: bool = True) -> list[CIRegistry]:
+def collect_tests(files: list[str], sanity_check: bool = True, *, known_labels=KNOWN_LABELS) -> list[CIRegistry]:
     ci_tests: list[CIRegistry] = []
     for file in files:
-        registries = ut_parse_one_file(file)
+        registries = ut_parse_one_file(file, known_labels=known_labels)
         if _is_implicit_fast_cpu_path(file):
             # tests/fast/ is CPU-only by location;
             for r in registries:
