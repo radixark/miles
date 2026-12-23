@@ -3154,8 +3154,9 @@ class TestTitoFixedTemplateConfiguration:
         with pytest.raises(ValueError, match=f"{flag}='{value}' disagrees with the parser"):
             miles_validate_args(args)
 
-    def test_default_model_keeps_the_launch_parsers(self):
-        args = self._parse(["--use-session-server", "--sglang-tool-call-parser", "qwen"])
+    @pytest.mark.parametrize("family", ["default", "kimi25", "inkling"])
+    def test_family_without_parsers_keeps_the_launch_values(self, family):
+        args = self._parse(["--use-session-server", "--tito-model", family, "--sglang-tool-call-parser", "qwen"])
         miles_validate_args(args)
         assert (args.sglang_reasoning_parser, args.sglang_tool_call_parser) == (None, "qwen")
 

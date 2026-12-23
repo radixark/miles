@@ -256,11 +256,21 @@ its episode at the limit instead of looping on replies SGLang auto-truncated.
 There is no auto-detection. Pick the family matching your model. Each named
 family resolves a maintainer-verified `FIXED_TEMPLATE` registration from
 `--tito-model` alone. The registration owns the bundled Jinja or
-HuggingFace-native template, fixed template arguments, and the bundled SGLang
-reasoning and tool-call parsers. Miles passes those parsers to the engines, so
-`--sglang-reasoning-parser` and `--sglang-tool-call-parser` can be omitted; a
-value that disagrees with the family's is an error. `default` has no parsers:
-set both flags yourself if the agent uses reasoning or tool calls.
+HuggingFace-native template and the fixed template arguments.
+
+Most named families also register their SGLang reasoning and tool-call parsers.
+On the engines it launches, Miles then sets `--sglang-reasoning-parser` and
+`--sglang-tool-call-parser` for you: you can omit the flags, and a value that
+disagrees with the registered one is an error. In these cases Miles sets nothing
+and checks nothing, so set the parsers yourself. Without them the agent receives
+no `tool_calls`, and its episode can end after the first reply:
+
+| Case | What to set |
+|---|---|
+| `kimi25` | `--sglang-reasoning-parser kimi_k2 --sglang-tool-call-parser kimi_k2_raw_id` |
+| `inkling` | `--sglang-reasoning-parser inkling --sglang-tool-call-parser inkling` |
+| `default` | Both flags, with the parsers your model needs |
+| Engines Miles does not launch, such as `--rollout-external-engine-addrs` | `--reasoning-parser` and `--tool-call-parser` where you start the engines |
 
 A named family rejects `--chat-template-path` overrides and conflicting fixed
 arguments. Use `--tito-model default` for a custom or checkpoint-native renderer,
