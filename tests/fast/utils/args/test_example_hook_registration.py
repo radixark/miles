@@ -43,6 +43,19 @@ class TestExampleHookRegistration:
                 "custom.env",
             ),
             (
+                "examples.geo3k_vlm.multi_turn.session_rollout.generate",
+                [
+                    "--max-turns",
+                    "7",
+                    "--rollout-interaction-env-path",
+                    "custom.env",
+                    "--custom-agent-function-mode",
+                    "inline",
+                ],
+                "custom_agent_function_mode",
+                "inline",
+            ),
+            (
                 "examples.infra_features.train_infer_mismatch_helper.mis.compute_mis_weights_with_cp",
                 ["--tis-level", "sequence", "--use-rs"],
                 "tis_level",
