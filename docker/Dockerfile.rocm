@@ -172,6 +172,9 @@ RUN pip install "numba==0.65.1" "tml-renderers==0.1.0"
 # (ResponseFunctionShellToolCall); requirements.txt leaves openai unpinned, so it would keep 2.6.1.
 RUN pip install "openai==2.8.0"
 
+# SGLang v1.0.1 replaced orjson with meteorjson; v1.0.0 ROCm bases lack it. Drop once bumped to >= v1.0.1.
+RUN pip install "meteorjson>=3.13.0,<4"
+
 RUN pip install uv
 
 RUN python -c "import sglang; import sgl_kernel; print('SGLang + sgl_kernel: OK')"
