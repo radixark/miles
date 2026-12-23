@@ -1,11 +1,9 @@
 """DaisyRose-27B forecasting RL: the policy researches a question in an Epochal Time Portal sandbox.
 
 DaisyRose-27B keeps the architecture, tokenizer and chat template of Qwen3.8-27B, so it uses that model definition.
-The default is one 8-GPU node with the trainer and the engines sharing GPUs. With ``--num-nodes N`` the first node
-trains and the other N-1 serve the policy.
+It runs on one node of eight H200s: the trainer and the engines share the GPUs.
 
-Requires: an Epochal API key in the file named by EPOCHAL_API_KEY_FILE (default ~/.config/epochal/api_key), readable
-at the same path on every node.
+Requires: an Epochal API key in the file named by EPOCHAL_API_KEY_FILE (default ~/.config/epochal/api_key).
 
 Args:
     --questions                      JSONL of resolved questions (see make_forecast_data.py); default: made-up ones
@@ -154,12 +152,9 @@ def train(args: ScriptArgs):
         "--accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --attention-backend flash "
         f"--num-gpus-per-node {args.num_gpus_per_node} "
         f"--actor-num-nodes 1 --actor-num-gpus-per-node {args.num_gpus_per_node} "
+        "--colocate "
         f"--dump-details {args.run_dir}/dump "
     )
-    if args.num_nodes == 1:
-        misc_args += "--colocate "
-    else:
-        misc_args += f"--rollout-num-gpus {(args.num_nodes - 1) * args.num_gpus_per_node} "
 
     train_args = (
         f"{ckpt_args} {rollout_args} {algo_args} {optimizer_args} {perf_args} {sglang_args} {misc_args} "

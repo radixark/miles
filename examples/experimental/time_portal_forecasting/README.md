@@ -20,8 +20,9 @@ to a chosen instant. Without that gate the model would look the answer up instea
 
 ## Run
 
-Put an Epochal API key in `~/.config/epochal/api_key`, or name another file in `EPOCHAL_API_KEY_FILE`. Every node needs
-it at the same path. Check that your agreement with Epochal allows training on its results; the
+The example runs on one node with eight H200 GPUs.
+
+Put an Epochal API key in `~/.config/epochal/api_key`, or name another file in `EPOCHAL_API_KEY_FILE`. Check that your agreement with Epochal allows training on its results; the
 [default terms](https://epochal.com/legal/terms-of-service) do not.
 
 ```bash
@@ -65,4 +66,16 @@ agree and pushes them towards 0% and 100%.
 
 ## Status
 
-RESULT_PLACEHOLDER
+This checks that the pipeline runs. It does not show that the model gets better at forecasting. Two steps with the
+defaults and the made-up questions, on one node of eight H200s:
+
+| | Step 0 | Step 1 |
+|---|---|---|
+| Episodes that gave a probability | 64 of 64 | 64 of 64 |
+| Tool errors | 0 | 0 |
+| `rollout/raw_reward` | 0.52 | 0.54 |
+| `train/train_rollout_logprob_abs_diff` | 0.015 | 0.015 |
+| Step time | 15.6 min | 13.9 min |
+
+A reward near 0.5 and a high `forecast/confident_wrong_frac` are expected here: the model finds no trace of the made-up
+places and mostly answers close to 0%, while half of the made-up outcomes are Yes.
