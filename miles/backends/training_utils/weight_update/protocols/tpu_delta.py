@@ -30,6 +30,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.distributed as dist
+from torch.distributed.tensor import DTensor, Replicate
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
@@ -264,6 +265,17 @@ class _RegistrationServer:
             pass
 
 
+def _owns_shard(tensor: DTensor) -> bool:
+    """Select one copy of each shard, independent of mesh dimension order and global rank order."""
+    coordinate = tensor.device_mesh.get_coordinate()
+    assert coordinate is not None
+    return all(
+        index == 0
+        for index, placement in zip(coordinate, tensor.placements, strict=True)
+        if isinstance(placement, Replicate)
+    )
+
+
 def _route_shard(
     *,
     name: str,
@@ -274,7 +286,7 @@ def _route_shard(
     endpoints: Sequence[dict[str, Any]],
 ) -> list[tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None]]:
     """Return ``(data_addr, src_dim0_slice, dst_slice)`` targets for this rank's shard."""
-    if (block is None and rank != 0) or local_tensor.numel() == 0:
+    if local_tensor.is_meta or (block is None and rank != 0) or local_tensor.numel() == 0:
         return []
     grouped = _is_grouped_expert(name, global_shape)
     if grouped and any(ep["ep_size"] > 1 for ep in endpoints):
@@ -448,9 +460,10 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             block = _fsdp_shard_block(tensor)
             raw = tensor.to_local() if block is not None else gather_full_param(tensor)
             src = raw.detach()
-            # Only rank 0 sends replicated tensors; peer ranks keep shape/dtype metadata for manifest checks.
-            if block is None and rank != 0:
-                self._collected_weights.append((name, torch.empty(src.shape, dtype=src.dtype, device="meta"), None))
+            # All ranks participate in manifest validation and send DONE, including replicas with no data.
+            owns_data = _owns_shard(tensor) if block is not None else rank == 0
+            if not owns_data:
+                self._collected_weights.append((name, torch.empty_like(src, device="meta"), block))
                 continue
             if block is None or _has_oversized_base(raw) or src.storage_offset() != 0:
                 src = src.contiguous()
@@ -854,3 +867,7 @@ def _assert_engines_serve_bf16(cell_updaters_of_cell_id: dict) -> None:
                 f"tpu-delta requires unquantized BF16 rollout engines, but cell {cell_id} serves "
                 f"--quantization {quantization!r}"
             )
+        # The receiver checks the resolved model dtype when the server reports "auto".
+        dtype = server_info.get("dtype")
+        if dtype not in (None, "auto", "bfloat16", "bf16", "torch.bfloat16"):
+            raise ValueError(f"tpu-delta requires a BF16 rollout model, but cell {cell_id} serves --dtype {dtype!r}")

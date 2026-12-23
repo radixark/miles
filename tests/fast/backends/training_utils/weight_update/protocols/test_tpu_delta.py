@@ -15,6 +15,10 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
@@ -223,6 +227,10 @@ def test_assert_engines_serve_bf16_rejects_none_and_quantized() -> None:
         _assert_engines_serve_bf16({"c0": _FakeUpdater(None)})
     with pytest.raises(ValueError, match="--quantization 'fp8'"):
         _assert_engines_serve_bf16({"c0": _FakeUpdater({"quantization": "fp8"})})
+    with pytest.raises(ValueError, match="--dtype 'float16'"):
+        _assert_engines_serve_bf16({"c0": _FakeUpdater({"quantization": None, "dtype": "float16"})})
+    for dtype in ("bfloat16", "auto"):
+        _assert_engines_serve_bf16({"c0": _FakeUpdater({"quantization": None, "dtype": dtype})})
 
 
 def test_registration_server_validates_tp_size_and_rank() -> None:
@@ -476,3 +484,29 @@ def test_send_bucket_skips_d2h_for_replicated_weights_on_nonzero_rank() -> None:
         assert encoded == []
         assert meta_by_key == {}
         assert routes == {}
+
+
+@pytest.mark.parametrize("placements", [(Replicate(), Shard(0)), (Shard(0), Replicate())])
+def test_hsdp_sends_each_shard_once_and_preserves_the_manifest(placements):
+    routes = []
+    for rank in range(4):
+        dist.init_process_group("fake", rank=rank, world_size=4, store=FakeStore())
+        try:
+            mesh = init_device_mesh("cpu", (2, 2))
+            weight = DTensor.from_local(torch.ones(2, 2, dtype=torch.bfloat16), mesh, placements)
+            proto = UpdateWeightTpuDelta(_args())
+            assert proto.begin_sync(1, lambda **_: iter(()))
+            proto.send_bucket([("w", weight)])
+            [(_, local, block)] = proto._collected_weights
+            assert proto_mod._full_shape(local, block) == [4, 2]
+            encoded, _, destinations = proto._build_routes_and_encode(
+                proto._collected_weights,
+                rank=rank,
+                all_endpoints=[{"data_addr": "h:1", "ep_size": 1, "ep_rank": 0}],
+                is_full=True,
+            )
+            assert len(encoded) == len(proto._d2h_buffers) == len(destinations)
+            routes.extend(dst for _, _, dst in destinations)
+        finally:
+            dist.destroy_process_group()
+    assert sorted(routes) == [(0, 0, 2), (0, 2, 2)]
