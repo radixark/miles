@@ -267,7 +267,9 @@ class Sandbox:
         """Run the unittest files matching pattern in cwd."""
         nonce = secrets.token_hex(16)
         result = await self.run(
-            [sys.executable, "-I", "-c", _TEST_RUNNER, pattern],
+            # -B: -I ignores PYTHONDONTWRITEBYTECODE, and a cached .pyc hides an edit of the same size made within
+            # the second of the file it replaces
+            [sys.executable, "-I", "-B", "-c", _TEST_RUNNER, pattern],
             timeout_s=self.test_timeout_s,
             cwd=cwd,
             stdin=f"{nonce}\n".encode(),

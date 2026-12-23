@@ -194,6 +194,20 @@ def test_run_tests_reports_the_visible_tests(sandbox):
     assert text.endswith("[2 of 3 tests passed]")
 
 
+def test_run_tests_sees_a_same_size_fix_written_right_after_a_run(sandbox):
+    """A .pyc cached by the first run would hide the fix: same size, and a modification time in the same second."""
+    task = load(sandbox, "fix-is_even")
+    source = sandbox.workspace / "is_even.py"
+    first_write = os.stat(source)
+    assert tool(sandbox, "run_tests")[0].endswith("[0 of 3 tests passed]")
+    fixed = task["solution"]["is_even.py"]
+    assert len(fixed) == len(task["files"]["is_even.py"])
+    tool(sandbox, "write_file", path="is_even.py", content=fixed)
+    os.utime(source, ns=(first_write.st_atime_ns, first_write.st_mtime_ns))  # "within the same second", every time
+    assert tool(sandbox, "run_tests")[0].endswith("[3 of 3 tests passed]")
+    assert not (sandbox.workspace / "__pycache__").exists()
+
+
 def test_grade_follows_the_source_files_only(sandbox):
     task = load(sandbox, "fix-sum_list")
     baseline = (task["baseline_passed"], task["hidden_total"])

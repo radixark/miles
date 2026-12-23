@@ -72,7 +72,7 @@ recipe's dataset and reward flags (`--prompt-data`, `--input-key`, `--label-key`
 --custom-generate-function-path coding_generate.generate
 --custom-agent-function-path coding_agent.run_agent
 --custom-rm-path coding_generate.reward_func
---dynamic-sampling-filter-path miles.rollout.filter_hub.dynamic_sampling_filters.check_no_aborted
+--dynamic-sampling-filter-path miles.rollout.filter_hub.common_filters.apply_aborted_filter
 --use-session-server v1 --tito-model <family of the model>
 --max-seq-len 16384 --rollout-max-response-len 512
 ```
