@@ -86,7 +86,7 @@ MILES_SCRIPT_EXTERNAL_RAY=1 MASTER_ADDR=<head ip> python scripts/run_glm_loop_75
 FP8 rollout is optional. Rollouts are about 20% shorter, and the gap between rollout and training log-probs is 2.2 to 3.5 times as large; see [BF16 against FP8 rollout](#bf16-against-fp8-rollout). Convert the FP8 checkpoint from the BF16 one, once per node:
 
 ```bash
-# torchtitan, with the frozen base in FP8 too: writes /scratch/GLM-5.4-FP8 (0.76 TB)
+# torchtitan, with the frozen base in FP8 too: writes /scratch/GLM-5.4-FP8 (0.76 TB, 13 minutes on one H200)
 python scripts/run_glm_loop_754b_lora.py prepare --model-dir /scratch \
   --engine-base fp8 --train-backend torchtitan --train-base fp8
 
@@ -139,7 +139,7 @@ Three settings are easy to lose when adapting the recipe:
 
 Three runs on DAPO-Math-17k with the settings of section 3.3: 16 prompts x 16 samples per step, responses up to 4,096 tokens. Two use [FP8 rollout](#34-fp8-rollout) for 50 steps, one per trainer. The third uses [BF16 rollout](#bf16-against-fp8-rollout), the default, on Megatron and was stopped after 26 steps. The torchtitan run used CP 1; the launcher now defaults to CP 2.
 
-The runs predate the public weights. They used an FP8 checkpoint and its BF16 cast; against that checkpoint, 99.96% of the values that `prepare` converts are identical and the rest are one rounding step apart. The cast has the same tensors, shapes and config as `GLM-5.4-BF16`, and its quantized tensors differ from the release by the FP8 rounding, about 2.6%.
+The runs predate the public release. The FP8 ones used the same weights, bit for bit, that `prepare` converts from `GLM-5.4-BF16`. The BF16 run loaded a BF16 cast of them, which has the tensors and shapes of the release and differs from it by the FP8 rounding, about 2.6% per quantized tensor.
 
 With FP8 rollout:
 
