@@ -7,8 +7,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from miles.backends.sglang_utils.sglang_api_client import WorkerType
-from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
@@ -122,7 +120,6 @@ def _make_updater(
     args = TrainerConfig.model_construct(
         pause_generation_mode=pause_generation_mode,
         check_lora_weight_equal=False,
-        sglang=SglangConfig(models=[], base_args={"speculative_algorithm": None}),
         enable_mtp_training=False,
         fully_async=False,
         colocate=True,
@@ -224,7 +221,7 @@ class TestWeightUpdateSessionFrame:
         for method in phases:
             assert _engines_called(calls, method) == list(range(_ENGINE_COUNT))
         assert _kwargs_of(calls, "pause_generation") == [{"mode": pause_generation_mode}] * _ENGINE_COUNT
-        assert _kwargs_of(calls, "begin_weight_update") == [{"selector": "all", "sync_base": True}] * _ENGINE_COUNT
+        assert _kwargs_of(calls, "begin_weight_update") == [{"selector": "target", "sync_base": True}] * _ENGINE_COUNT
         assert _kwargs_of(calls, "update_weight_version") == [{"weight_version": "1"}] * _ENGINE_COUNT
 
     def test_in_place_pause_mode_skips_the_flush(self):
@@ -355,43 +352,19 @@ class TestFinalizationFailure:
         updater.protocol.after_engines_resumed.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "base_algorithm, group_algorithm, selector", [("EAGLE", None, "target"), (None, "EAGLE", "all")]
-)
-def test_weight_sync_keeps_the_global_selector_with_group_overrides(
-    base_algorithm: str | None, group_algorithm: str | None, selector: str
+@pytest.mark.parametrize(("enable_mtp_training", "selector"), [(False, "target"), (True, "all")])
+def test_connect_and_the_weight_update_session_cover_the_same_runners(
+    enable_mtp_training: bool, selector: str
 ) -> None:
-    """Per-group overrides do not change the existing global weight-update selection."""
     calls: list[tuple[int, str, dict]] = []
     updater = _make_updater(_make_engines(calls))
-    sglang = SglangConfig(
-        base_args={"speculative_algorithm": base_algorithm},
-        models=[
-            ModelConfig(
-                name="eval",
-                model_path="/model",
-                update_weights=False,
-                server_groups=[
-                    ServerGroupConfig(
-                        worker_type=WorkerType.REGULAR,
-                        num_gpus_per_engine=1,
-                        pp_size=1,
-                        overrides={"speculative_algorithm": group_algorithm},
-                        needs_offload=False,
-                    )
-                ],
-            )
-        ],
-    )
-    updater.args = updater.args.model_copy(update={"sglang": sglang})
+    updater.args = updater.args.model_copy(update={"enable_mtp_training": enable_mtp_training})
     updater.protocol.connect = MagicMock()
     updater.connect_rollout_engines([], None, None, [])
     assert updater.protocol.connect.call_args.kwargs["selector"] == selector
 
     _run(updater)
-    begins = [kwargs for _, name, kwargs in calls if name == "begin_weight_update"]
-    assert len(begins) == _ENGINE_COUNT
-    assert all(kwargs["selector"] == selector for kwargs in begins)
+    assert [kwargs["selector"] for kwargs in _kwargs_of(calls, "begin_weight_update")] == [selector] * _ENGINE_COUNT
 
 
 @pytest.mark.parametrize("gather_ep,buckets_sent", [(True, 0), (False, 1)])

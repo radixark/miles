@@ -23,6 +23,7 @@ from miles.backends.megatron_utils.megatron_config import (
 from miles.backends.megatron_utils.msc import require_enable_msc, validate_msc_checkpoint_args
 from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides
 from miles.backends.sglang_utils.arguments import validate_args as sglang_validate_args
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
@@ -77,10 +78,12 @@ from miles.utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_arg
 from miles.utils.run_uuid import generate_run_uuid, validate_run_uuid
 from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
+from miles.utils.weight_version import samples_must_carry_published_versions
 from miles.utils.workers.argv_utils import with_relax_parser_required_args, with_suppressed_parser_help
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH, DNS_LABEL_PATTERN
 from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend, resolve_worker_comm_backend
 from miles.utils.workers.worker_provider.static import parse_host_and_port
+from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
 logger = logging.getLogger(__name__)
 
@@ -419,6 +422,8 @@ def parse_args_and_get_parser(
         validate_kernel_backend_args(args)
         validate_platform_args(args)
 
+    current_platform.validate_profiler_args(args)
+
     if backend != "megatron":
         training_backend_arg_names.update(
             {
@@ -463,6 +468,9 @@ def parse_args_and_get_parser(
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
+    _check_tpu_sync_speculation(args, sglang=sglang)
+    validate_score_centering_args(args, sglang=sglang)
+    args.require_prefill_weight_versions = _resolve_require_prefill_weight_versions(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
@@ -1307,11 +1315,31 @@ def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> No
     """The replay reload reads with the engines' launch load format; a dummy one would load random weights."""
     if args.check_weight_update_replay_dir is None:
         return
-    if sglang.actor_value("load_format") == "dummy" or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
+    if "dummy" in sglang.actor_values("load_format") or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
         raise ValueError(
             "--check-weight-update-replay-dir reloads the exported checkpoint with the engines' load format, "
             "which is dummy here (--sglang-load-format dummy or MILES_SGLANG_DUMMY_LOAD=1)"
         )
+
+
+def _check_tpu_sync_speculation(args, *, sglang: SglangConfig) -> None:
+    if args.update_weight_transfer_mode == "tpu-sync" and any(sglang.actor_values("speculative_algorithm")):
+        raise ValueError("tpu-sync weight transfer does not support speculative decoding yet.")
+
+
+def _resolve_require_prefill_weight_versions(args, *, sglang: SglangConfig) -> bool:
+    """Whether every sample must say which weights computed its prompt KV. Only the engines that run prompts report it."""
+    if not current_platform.prefill_weight_versions or "enable_prefill_weight_versions" not in sglang.base_args:
+        return False  # the platform's engines do not report them, or the image's SGLang predates the option
+    enabled = sglang.actor_values(
+        "enable_prefill_weight_versions", worker_types=(WorkerType.PREFILL, WorkerType.REGULAR)
+    )
+    if any(enabled) and not all(enabled) and samples_must_carry_published_versions(args):
+        raise ValueError(
+            "enable_prefill_weight_versions must be the same for every engine that runs prompts: a sample does not "
+            "say which of them served it, so a missing version could not be told from one that was never reported"
+        )
+    return all(enabled)
 
 
 def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig) -> None:
@@ -1887,9 +1915,7 @@ def miles_validate_args(args):
 
     if args.check_weight_update_selector is None:
         # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites
-        args.check_weight_update_selector = weight_update_selector(
-            speculative_algorithm=args.sglang_speculative_algorithm, enable_mtp_training=args.enable_mtp_training
-        )
+        args.check_weight_update_selector = weight_update_selector(enable_mtp_training=args.enable_mtp_training)
 
     if args.check_weight_update_replay_dir is not None:
         assert args.train_backend == "megatron", (
@@ -1971,9 +1997,7 @@ def miles_validate_args(args):
         assert (
             args.pipeline_model_parallel_size == 1
         ), "tpu-sync weight transfer does not support pipeline parallelism yet."
-        assert (
-            not args.sglang_speculative_algorithm and not args.enable_mtp_training
-        ), "tpu-sync weight transfer does not support speculative decoding / MTP yet."
+        assert not args.enable_mtp_training, "tpu-sync weight transfer does not support MTP training yet."
 
     if args.update_weight_transfer_mode == "ici":
         assert (
@@ -2348,6 +2372,12 @@ def miles_validate_args(args):
         assert args.context_parallel_size == 1 or (
             args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp
         ), "rollout indexer replay under context parallelism needs Megatron zigzag CP (no --allgather-cp) on THD"
+        if args.train_backend == "megatron" and any(t.spec and t.spec[0] == DSV4_SPEC_MODULE for t in trainer_args):
+            # THD rebases rollout picks by token count, but V4 picks index compressed keys.
+            assert args.qkv_format != "thd" or (not args.use_dynamic_batch_size and args.micro_batch_size == 1), (
+                "DeepSeek-V4 rollout indexer replay needs --micro-batch-size 1 without --use-dynamic-batch-size "
+                "under --qkv-format thd, or use --qkv-format bshd."
+            )
 
     if args.max_seq_len is not None:
         if args.rollout_max_prompt_len is None:
@@ -2391,8 +2421,6 @@ def miles_validate_args(args):
 
     if args.compile_warmup:
         validate_compile_warmup(args)
-
-    validate_score_centering_args(args)
 
     _maybe_apply_dumper_overrides(args)
     _validate_store_survives_a_lost_trainer(args)
