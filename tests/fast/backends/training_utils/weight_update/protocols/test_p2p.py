@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from miles.backends.training_utils.weight_update.protocols.utils.loader_probe import HfNameMapping
+from miles.utils.distributed_utils import RanksFailedError
 
 _WAIT_BOUND = 10.0
 _STILL_BLOCKED_SECONDS = 0.2
@@ -50,15 +51,19 @@ class TestConnectFiltersPeersWithoutMetadata:
         self, p2p_sender: Any, make_rollout_api: Any
     ) -> None:
         """Querying engines this rank never writes to only spends the metadata deadline of every other rank."""
-        p2p_sender.data_replica_rank = 1
-        p2p_sender.data_replica_size = 2
-        protocol = p2p_sender.make_protocol()
         api = make_rollout_api("cell-a", gpu_count=1)
 
-        p2p_sender.connect(protocol, [api])
+        def connect(rank: int) -> bool:
+            protocol = p2p_sender.make_protocol()
+            p2p_sender.connect(protocol, [api])
+            return protocol.is_sender
 
-        assert protocol.is_sender is False
-        assert api.calls == []
+        assert p2p_sender.run_on_ranks(2, connect) == [True, False]
+        assert sorted(api.calls) == [
+            "get_parallelism_info target",
+            "get_remote_instance_transfer_engine_info target",
+            "get_server_info",
+        ]
 
 
 class TestSendBucket:
@@ -780,89 +785,83 @@ class TestHeterogeneousPdP2PRegressions:
 
     def test_pipeline_parallel_engine_is_rejected_before_replica_creation(self, p2p_sender, make_rollout_api):
         engine = make_rollout_api("external", gpu_count=2, speculative_args={"pp_size": 2})
-        with pytest.raises(NotImplementedError, match="pipeline parallelism"):
+        with pytest.raises(RanksFailedError, match="NotImplementedError: Rollout pipeline parallelism"):
             p2p_sender.connect(p2p_sender.make_protocol(), [engine])
         assert not p2p_sender.replicas_created
 
-    def test_distributed_layout_discovery_broadcasts_server_info_and_errors_without_deadlock(
+
+class TestTrainerRanksPlanTogether:
+    def test_each_rank_sends_one_layout_and_prepares_it_once_for_equal_engines(
+        self, p2p_sender: Any, make_rollout_api: Any, make_bucket: Any
+    ) -> None:
+        """A rank that merges two layouts writes one engine the other's bytes; one that splits equal engines loads the
+        same weights once more for each."""
+        trtllm_api = make_rollout_api("trtllm", gpu_count=1, moe_runner_backend="flashinfer_trtllm")
+        triton_apis = [make_rollout_api(f"triton-{i}", gpu_count=1, moe_runner_backend="triton") for i in range(2)]
+        apis = [trtllm_api, *triton_apis]
+
+        def sync(rank: int) -> list[str]:
+            protocol = p2p_sender.make_protocol()
+            p2p_sender.connect(protocol, apis)
+            p2p_sender.begin_sync(protocol, weight_version=1)
+            protocol.send_bucket(make_bucket("hf.w"))
+            protocol.after_base_weights()
+            return [
+                shard.cell_id
+                for runner_sender in protocol._runner_senders
+                for target in runner_sender.replica_targets
+                for shard in target.remote_shards
+            ]
+
+        assert p2p_sender.run_on_ranks(2, sync) == [["trtllm"], ["triton-0", "triton-1"]]
+        assert sorted(p2p_sender.transfer_engine.written_sessions()) == sorted(api.session_id(0) for api in apis)
+        assert len(p2p_sender.replicas_created) == 2
+        assert [entry[0] for entry in p2p_sender.log].count("load") == 2
+        assert [api.calls.count("get_server_info") for api in apis] == [1, 1, 1]
+
+    def test_every_rank_drops_an_engine_rank_0_cannot_query(self, p2p_sender: Any, make_rollout_api: Any) -> None:
+        """A rank that keeps the lost engine plans other targets than rank 0. The broadcast carries no credentials."""
+        secrets = {"api_key": "placeholder", "admin_api_key": "placeholder", "internal_states": [{}]}
+        healthy_api = make_rollout_api("healthy", gpu_count=2, speculative_args=secrets)
+        lost_api = make_rollout_api("lost", gpu_count=2, unreachable=True)
+
+        def connect(rank: int) -> list[str]:
+            protocol = p2p_sender.make_protocol()
+            p2p_sender.connect(protocol, [healthy_api, lost_api])
+            return [cell_id for cell_id, updater in protocol.cell_updaters_of_cell_id.items() if updater.is_errored]
+
+        assert p2p_sender.run_on_ranks(2, connect) == [["lost"], ["lost"]]
+        assert lost_api.calls == ["get_server_info"]
+        server_info_by_engine_ind = p2p_sender.gloo.broadcasts[0][0]
+        assert not secrets.keys() & server_info_by_engine_ind[0].keys()
+
+    def test_a_failed_query_without_fault_tolerance_stops_every_rank(
+        self, p2p_sender: Any, make_rollout_api: Any
+    ) -> None:
+        """Only rank 0 queries, so the other ranks would wait forever for a plan it never sends."""
+        apis = [make_rollout_api("healthy", gpu_count=1), make_rollout_api("lost", gpu_count=1, unreachable=True)]
+
+        def connect(rank: int) -> None:
+            p2p_sender.connect(p2p_sender.make_protocol(ft_components=()), apis)
+
+        for error in p2p_sender.run_on_ranks(2, connect):
+            assert isinstance(error, RanksFailedError)
+            assert "rank 0: ConnectionError: engine unreachable" in str(error)
+
+    def test_a_rank_that_cannot_build_the_server_args_stops_every_rank(
         self, p2p_sender: Any, make_rollout_api: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Rank 0 broadcasts replica settings and errored indices so non-zero ranks make zero /server_info calls,
-        and a non-FT rank 0 exception is broadcast so non-zero ranks fail fast instead of deadlocking."""
-        from types import SimpleNamespace
+        """If only that rank stopped, the others would wait for it in the next collective."""
+        parse_engine_server_args = p2p_sender._p2p_protocol.parse_engine_server_args
 
-        p2p_module = p2p_sender._p2p_protocol
-        broadcast_box: list[Any] = []
-
-        def _fake_broadcast(payload: list[Any], *, src: int, group: Any) -> None:
-            assert src == 0
-            if not broadcast_box:
-                broadcast_box.append(list(payload))
-            else:
-                payload[:] = list(broadcast_box[0])
-
-        # 1. Healthy + FT-errored engine broadcast from rank 0 to rank 1.
-        monkeypatch.setattr(
-            p2p_module,
-            "dist",
-            SimpleNamespace(
-                is_initialized=lambda: True,
-                get_world_size=lambda group=None: 2,
-                get_rank=lambda group=None: 0,
-                broadcast_object_list=_fake_broadcast,
-                all_gather_object=lambda errors, local, group: errors.__setitem__(1, local),
-            ),
-        )
-        p0 = p2p_sender.make_protocol()
-        p0.global_rank = 0
-        ok_api_r0 = make_rollout_api(
-            "cell-ok",
-            gpu_count=2,
-            moe_runner_backend="triton",
-            speculative_args={
-                "api_key": "worker-placeholder",
-                "admin_api_key": "admin-placeholder",
-                "internal_states": [{}],
-            },
-        )
-        bad_api_r0 = make_rollout_api("cell-bad", gpu_count=2, unreachable=True)
-        p2p_sender.connect(p0, [ok_api_r0, bad_api_r0])
-        assert not {"api_key", "admin_api_key", "internal_states"} & broadcast_box[0][0][0].keys()
-
-        p1 = p2p_sender.make_protocol()
-        p1.global_rank = 1
-        ok_api_r1 = make_rollout_api("cell-ok", gpu_count=2, moe_runner_backend="triton")
-        bad_api_r1 = make_rollout_api("cell-bad", gpu_count=2, unreachable=True)
-        p2p_sender.connect(p1, [ok_api_r1, bad_api_r1])
-
-        assert "get_server_info" not in ok_api_r1.calls
-        assert "get_server_info" not in bad_api_r1.calls
-        assert p1.cell_updaters_of_cell_id["cell-bad"].is_errored
-
-        with monkeypatch.context() as mp:
-
-            def reject_server_args(_settings):
+        def fail_on_rank_1(server_info_by_engine_ind: dict) -> dict:
+            if p2p_sender.gloo.get_rank() == 1:
                 raise ValueError("invalid local settings")
+            return parse_engine_server_args(server_info_by_engine_ind)
 
-            mp.setattr(p2p_module, "parse_engine_server_args", reject_server_args)
-            with pytest.raises(RuntimeError, match="rank 1 failed to resolve"):
-                p2p_sender.connect(p1, [ok_api_r1, bad_api_r1])
+        monkeypatch.setattr(p2p_sender._p2p_protocol, "parse_engine_server_args", fail_on_rank_1)
+        api = make_rollout_api("cell-a", gpu_count=1)
 
-        # 2. Non-FT rank 0 exception is broadcast so rank 1 raises instead of hanging.
-        broadcast_box.clear()
-        p0_nonft = p2p_sender.make_protocol()
-        p0_nonft.args.ft_components = []
-        p0_nonft.global_rank = 0
-        with pytest.raises(ConnectionError, match="engine unreachable"):
-            p2p_sender.connect(
-                p0_nonft, [make_rollout_api("c0", gpu_count=1), make_rollout_api("c1", gpu_count=1, unreachable=True)]
-            )
-        assert broadcast_box and broadcast_box[0][2] is not None
-
-        p1_nonft = p2p_sender.make_protocol()
-        p1_nonft.args.ft_components = []
-        p1_nonft.global_rank = 1
-        with pytest.raises(RuntimeError, match="rank 0 failed while querying rollout engine layouts"):
-            p2p_sender.connect(
-                p1_nonft, [make_rollout_api("c0", gpu_count=1), make_rollout_api("c1", gpu_count=1, unreachable=True)]
-            )
+        for error in p2p_sender.run_on_ranks(2, lambda rank: p2p_sender.connect(p2p_sender.make_protocol(), [api])):
+            assert isinstance(error, RanksFailedError)
+            assert "rank 1: ValueError: invalid local settings" in str(error)

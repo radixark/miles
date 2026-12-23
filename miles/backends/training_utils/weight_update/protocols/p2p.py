@@ -2,11 +2,12 @@ import logging
 from argparse import Namespace
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterator, Sequence
-from dataclasses import dataclass, replace
-from typing import NamedTuple
+from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 import torch
 import torch.distributed as dist
+from sglang.srt.server_args import ServerArgs
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
@@ -38,7 +39,7 @@ from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_
     assign_rollout_engine_ranks,
 )
 from miles.backends.training_utils.weight_update.protocols.utils.transfer_buffers import PendingWrite, TransferBuffers
-from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.distributed_utils import agree_on_failure_context, get_gloo_group
 
 logger = logging.getLogger(__name__)
 
@@ -264,120 +265,55 @@ class UpdateWeightP2P(WeightTransferProtocol):
                         self._runner_senders.append(runner_sender)
             self.is_sender = bool(self._runner_senders)
 
-    @staticmethod
-    def _build_engine_layout_keys(
-        server_args_by_ind: dict[int, object],
-        engine_gpu_counts: Sequence[int],
-    ) -> list[Hashable]:
-        return [
-            (
-                compute_engine_layout_key(server_args, gpu_count)
-                if (server_args := server_args_by_ind[ind]) is not None
-                else (("errored_engine_ind", ind),)
-            )
-            for ind, gpu_count in enumerate(engine_gpu_counts)
-        ]
-
-    def _broadcast_engine_layout_keys(
-        self,
-        engine_cell_ids: Sequence[str],
-        engine_gpu_counts: Sequence[int],
-    ) -> tuple[dict[int, object], list[Hashable]]:
-        """Query /server_info once on rank 0 and broadcast filtered settings and errors over Gloo."""
-        gloo_group = get_gloo_group()
-        rank0_error: BaseException | None = None
-        replica_settings: dict[int, dict | None] = {}
-        layout_keys: list[Hashable] = []
-        errored_engine_inds: list[int] = []
-        error_message: str | None = None
-        if self.global_rank == 0:
-            try:
-                replica_settings = query_engine_server_info(self.cell_updaters_of_cell_id, engine_cell_ids)
-                server_args_by_ind = parse_engine_server_args(replica_settings)
-                layout_keys = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
-                errored_engine_inds = [
-                    ind
-                    for ind, cell_id in enumerate(engine_cell_ids)
-                    if self.cell_updaters_of_cell_id[cell_id].is_errored
-                ]
-            except BaseException as error:
-                rank0_error = error
-                replica_settings = {}
-                errored_engine_inds = []
-                error_message = f"{type(error).__name__}: {error}"
-        payload: list[object] = [replica_settings, errored_engine_inds, error_message, layout_keys]
-        dist.broadcast_object_list(payload, src=0, group=gloo_group)
-        broadcast_settings, broadcast_errored_inds, broadcast_error, expected_keys = payload
-        if broadcast_error is not None:
-            if rank0_error is not None:
-                raise rank0_error
-            raise RuntimeError(f"rank 0 failed while querying rollout engine layouts: {broadcast_error}")
-        # ServerArgs resolves local settings. All ranks must agree to continue before assignment collectives.
-        local_error = None
-        if self.global_rank != 0:
-            try:
-                for ind in broadcast_errored_inds:
-                    cell_updater = self.cell_updaters_of_cell_id[engine_cell_ids[ind]]
-                    if not cell_updater.is_errored:
-                        cell_updater.mark_errored(
-                            RuntimeError(f"rank 0 failed to query layout for rollout cell {cell_updater.cell_id}")
-                        )
-                server_args_by_ind = parse_engine_server_args(broadcast_settings)
-                layout_keys = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
-                if layout_keys != expected_keys:
-                    raise ValueError("local shard layouts differ from rank 0")
-            except Exception as error:
-                local_error = error
-        errors = [None] * dist.get_world_size(group=gloo_group)
-        dist.all_gather_object(errors, type(local_error).__name__ if local_error else None, group=gloo_group)
-        for rank, failure in enumerate(errors):
-            if failure:
-                raise RuntimeError(
-                    f"rank {rank} failed to resolve rollout engine layouts ({failure})"
-                ) from local_error
-        return server_args_by_ind, layout_keys
-
     def _plan_assignments(
         self,
         engine_cell_ids: Sequence[str],
         engine_gpu_counts: Sequence[int] | None,
         parallel_state: ParallelState,
         placement: WeightUpdatePlacement,
-    ) -> tuple[dict[int, object], list[RolloutEngineRankAssignment]]:
-        """Discover per-engine layout keys and compute rank assignments so heterogeneous PD engines
-        never merge into one ModelReplica. In multi-rank runs, rank 0 queries once concurrently and
-        broadcasts replica settings and errored indices so every trainer rank plans identically."""
+    ) -> tuple[dict[int, ServerArgs | None], list[RolloutEngineRankAssignment]]:
+        """Return the server args of every engine, None for one that cannot be queried, and the engine ranks this
+        trainer rank writes to. They are assigned within each shard layout, so engines of different layouts never
+        share a model replica."""
         if not engine_cell_ids:
             return {}, []
-        is_distributed = dist.is_initialized() and dist.get_world_size(group=get_gloo_group()) > 1
-        if is_distributed:
-            server_args_by_ind, layout_keys = self._broadcast_engine_layout_keys(engine_cell_ids, engine_gpu_counts)
-            assignments = assign_rollout_engine_ranks(
-                parallel_state, placement, engine_gpu_counts, engine_layout_keys=layout_keys
-            )
-            return server_args_by_ind, assignments
-
-        # Single-rank / unit-test path: avoid querying engines if this rank receives no targets.
-        if len(engine_cell_ids) == 1:
-            assignments = assign_rollout_engine_ranks(parallel_state, placement, engine_gpu_counts)
-            if not assignments:
-                return {}, []
-            server_args_by_ind = parse_engine_server_args(
-                query_engine_server_info(self.cell_updaters_of_cell_id, engine_cell_ids)
-            )
-            (layout_key,) = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
-            return server_args_by_ind, [replace(assignment, layout_key=layout_key) for assignment in assignments]
-
-        if not assign_rollout_engine_ranks(parallel_state, placement, engine_gpu_counts):
-            return {}, []
-        server_args_by_ind = parse_engine_server_args(
-            query_engine_server_info(self.cell_updaters_of_cell_id, engine_cell_ids)
-        )
-        layout_keys = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
+        server_info_by_engine_ind, layout_keys = self._read_engine_layouts(engine_cell_ids, engine_gpu_counts)
+        with agree_on_failure_context(context="[p2p] build the server args of the rollout engines"):
+            for engine_ind, server_info in server_info_by_engine_ind.items():
+                cell_updater = self.cell_updaters_of_cell_id[engine_cell_ids[engine_ind]]
+                if server_info is None and not cell_updater.is_errored:
+                    cell_updater.mark_errored(RuntimeError("rank 0 could not query the server info of this cell"))
+            server_args_by_engine_ind = parse_engine_server_args(server_info_by_engine_ind)
         assignments = assign_rollout_engine_ranks(
             parallel_state, placement, engine_gpu_counts, engine_layout_keys=layout_keys
         )
-        return server_args_by_ind, assignments
+        return server_args_by_engine_ind, assignments
+
+    def _read_engine_layouts(
+        self, engine_cell_ids: Sequence[str], engine_gpu_counts: Sequence[int]
+    ) -> tuple[dict[int, dict | None], list[Hashable]]:
+        """Rank 0 queries every engine once and sends the other ranks what it read and the layout key of each engine,
+        so that every rank plans by the same layouts."""
+        layouts: list[Any] = [None, None]
+        with agree_on_failure_context(context="[p2p] read the layouts of the rollout engines"):
+            if self.global_rank == 0:
+                server_info_by_engine_ind = query_engine_server_info(self.cell_updaters_of_cell_id, engine_cell_ids)
+                server_args_by_engine_ind = parse_engine_server_args(server_info_by_engine_ind)
+                layout_keys = [
+                    # an engine that cannot be queried shares its replica with none
+                    (
+                        ("unreachable", engine_ind)
+                        if server_args is None
+                        else compute_engine_layout_key(server_args, gpu_count)
+                    )
+                    for (engine_ind, server_args), gpu_count in zip(
+                        server_args_by_engine_ind.items(), engine_gpu_counts, strict=True
+                    )
+                ]
+                layouts = [server_info_by_engine_ind, layout_keys]
+        dist.broadcast_object_list(layouts, src=0, group=get_gloo_group())
+        server_info_by_engine_ind, layout_keys = layouts
+        return server_info_by_engine_ind, layout_keys
 
     def _connect_runner(
         self,
