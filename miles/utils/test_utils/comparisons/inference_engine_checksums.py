@@ -59,24 +59,25 @@ def assert_engine_count(*, side: str, dump_dir: str, expected: int) -> None:
 
 def assert_engine_weights_moved(*, side: str, dump_dir: str) -> None:
     by_key = _checksums_by_publication_and_layout(_read_inference_engine_checksum_events(Path(dump_dir)))
-    publications = {(model_id, weight_version) for model_id, weight_version, _ in by_key}
-    assert len(publications) > 1, (
-        f"{side}: engine weight checksums cover {sorted(publications)}, so there is no pair to compare "
+    published_by_layout: dict[str, list[dict[str, str]]] = {}
+    for (_, _, layout), checksums in by_key.items():
+        published_by_layout.setdefault(layout, []).append(checksums)
+
+    comparable = {layout: published for layout, published in published_by_layout.items() if len(published) > 1}
+    assert comparable, (
+        f"{side}: engine weight checksums cover {sorted(by_key)}, so there is no pair to compare "
         f"and nothing proves the run pushed an update at all"
     )
 
-    # engines of two layouts always differ, so only a second value within one layout proves movement
-    layouts = {layout for _, _, layout in by_key}
-    distinct = {(layout, tuple(sorted(checksums.items()))) for (_, _, layout), checksums in by_key.items()}
-    assert len(distinct) > len(layouts), (
-        f"{side}: every one of {len(publications)} versions pushed byte-identical engine weights, so the "
-        f"optimizer moved nothing and a bitwise comparison against another such run would prove nothing"
+    still = sorted(
+        layout for layout, (first, *others) in comparable.items() if all(checksums == first for checksums in others)
+    )
+    assert not still, (
+        f"{side}: every version pushed byte-identical engine weights to the engines of layout {still}, so the "
+        f"optimizer moved nothing there and a bitwise comparison against another such run would prove nothing"
     )
 
-    print(
-        f"{side}: engine weights moved across {len(publications)} version(s), "
-        f"{len(distinct)} distinct checksum(s) on {len(layouts)} engine layout(s)"
-    )
+    print(f"{side}: engine weights moved on every one of {len(comparable)} engine layout(s)")
 
 
 def _checksums_by_publication_and_layout(

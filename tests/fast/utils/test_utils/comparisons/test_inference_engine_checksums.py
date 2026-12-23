@@ -327,15 +327,18 @@ class TestMixedEngineLayouts:
         with pytest.raises(AssertionError, match="key rank1/w: b != z"):
             compare_inference_engine_checksums(str(tmp_path / "baseline"), str(tmp_path / "other"))
 
-    def test_two_layouts_alone_do_not_prove_movement(self, tmp_path: Path) -> None:
-        """Their checksums differ in every run, moved or not."""
-        still = [{"rank0/w": "whole"}, {"rank0/w": "a", "rank1/w": "b"}]
-        self._write(tmp_path / "still", still, still)
-        self._write(tmp_path / "moved", still, [{"rank0/w": "new"}, {"rank0/w": "c", "rank1/w": "d"}])
+    @pytest.mark.parametrize("moved", [set(), {0}, {1}, {0, 1}], ids=["neither", "tp1", "tp2", "both"])
+    def test_the_engines_of_every_layout_have_to_move(self, tmp_path: Path, moved: set[int]) -> None:
+        """Two layouts differ in every run, and one that moves must not hide one that does not."""
+        before = [{"rank0/w": "whole"}, {"rank0/w": "a", "rank1/w": "b"}]
+        after = [{"rank0/w": "new"}, {"rank0/w": "c", "rank1/w": "d"}]
+        self._write(tmp_path / "run", before, [(after if index in moved else before)[index] for index in range(2)])
 
-        with pytest.raises(AssertionError, match="byte-identical engine weights"):
-            assert_engine_weights_moved(side="target", dump_dir=str(tmp_path / "still"))
-        assert_engine_weights_moved(side="target", dump_dir=str(tmp_path / "moved"))
+        if moved == {0, 1}:
+            assert_engine_weights_moved(side="target", dump_dir=str(tmp_path / "run"))
+        else:
+            with pytest.raises(AssertionError, match="byte-identical engine weights"):
+                assert_engine_weights_moved(side="target", dump_dir=str(tmp_path / "run"))
 
 
 class TestAssertEngineWeightsMoved:
