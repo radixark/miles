@@ -32,7 +32,7 @@ from miles.backends.training_utils.weight_update.protocols.utils.model_replica i
     parse_engine_server_args,
     query_engine_server_info,
     query_rollout_engine_rank_configs,
-    query_runner_roles,
+    resolve_runner_roles,
 )
 from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_rank_assignment import (
     RolloutEngineRankAssignment,
@@ -218,12 +218,8 @@ class UpdateWeightP2P(WeightTransferProtocol):
             runner_roles_by_layout_key: dict[Hashable, tuple[str, ...]] = {}
             configs_by_layout_and_role: dict[tuple[Hashable, str], dict[int, RolloutEngineRankConfig]] = {}
             for layout_key, layout_assignments in assignments_by_layout_key.items():
-                runner_roles = query_runner_roles(
-                    self.cell_updaters_of_cell_id,
-                    engine_cell_ids,
-                    layout_assignments,
-                    selector,
-                    server_args_by_engine_ind=server_args_by_engine_ind,
+                runner_roles = resolve_runner_roles(
+                    layout_assignments, selector, server_args_by_engine_ind=server_args_by_engine_ind
                 )
                 runner_roles_by_layout_key[layout_key] = runner_roles
                 for runner_role in runner_roles:
