@@ -107,19 +107,28 @@ The tokenization was checked on CPU. A multi-turn run on this checkpoint has not
 
 | Setting | torchtitan | Megatron |
 |---|---|---|
-| Frozen base | FP8, dequantized where it is used | BF16 cast |
+| Frozen base | FP8 with `--train-base fp8`, dequantized where it is used; otherwise the BF16 cast | BF16 cast |
 | Layout | FSDP over 32 GPUs, CP 2, EP 32 | TP 2 with sequence parallelism, CP 4, EP 32 |
 | LoRA | rank 16, alpha 32 on attention, dense MLPs, shared experts and routed experts | the same without routed experts |
 | Adapter per sync | 1,542 tensors, 15.3 GB | 1,092 tensors, 0.2 GB |
-| Engines | two of 16 GPUs, FP8 weights, BF16 KV cache, DP-attention 16 + EP 16; one of 32 GPUs, BF16 weights with `--engine-base bf16` | same |
 | Placement | colocated; the trainer and the engines take turns on the GPUs | same |
 
 The attention targets are `q_a_proj`, `q_b_proj`, `kv_a_proj_with_mqa` and `o_proj`. Both passes of a core layer share one adapter. `kv_b_proj`, the indexer, the routers and the loop gates stay frozen.
 
+Both trainers use the same rollout engines, in FP8 or BF16:
+
+| Rollout engine | FP8 (default) | BF16 (`--engine-base bf16`) |
+|---|---|---|
+| Weights | FP8 checkpoint | BF16 cast |
+| Engines | two of 16 GPUs | one of 32 GPUs |
+| Layout | DP-attention 16, EP 16 | DP-attention 32, EP 32 |
+| KV cache | BF16 | BF16 |
+| Trainer's frozen base | BF16, or FP8 on torchtitan | BF16 |
+
 Three settings are easy to lose when adapting the recipe:
 
 - **`--sglang-kv-cache-dtype bfloat16`.** On H200 the engine otherwise chooses an FP8 KV cache for this checkpoint. Every result on this page used BF16.
-- **`--engine-base bf16`** loads the rollout engine from the same BF16 cast the trainer uses instead of the FP8 checkpoint, on one 32-GPU engine instead of two 16-GPU ones. It removes most of the gap between rollout and training log-probs and makes rollouts about 30% longer; see [BF16 rollout](#bf16-rollout).
+- **`--engine-base bf16`** switches the rollout to the BF16 column above. It removes most of the gap between rollout and training log-probs and makes rollouts about 30% longer; see [BF16 rollout](#bf16-rollout).
 - **`NCCL_PXN_DISABLE=1`** on multi-node trainers, set by the launcher. Without it the first cross-node `all_to_all` can deadlock.
 
 ## 5. Results
