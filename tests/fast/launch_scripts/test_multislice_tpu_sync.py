@@ -91,3 +91,21 @@ def test_35b_precision_matches_the_engine_budget(monkeypatch, quant, expected):
     monkeypatch.setenv("MILES_MEM_FRACTION_STATIC", "0.50")
     with pytest.raises(ValueError, match="TP2/EP2"):
         launch._engine_settings(spec, quant)
+
+
+def test_weight_sync_and_libtpu_extra_overrides(monkeypatch):
+    assert launch._weight_sync_args("tpu-sync", "8") == [
+        "--update-weight-transfer-mode",
+        "tpu-sync",
+        "--tpu-sync-num-groups",
+        "8",
+    ]
+    assert launch._weight_sync_args("tpu-delta", "8") == ["--update-weight-transfer-mode", "tpu-delta"]
+    with pytest.raises(ValueError, match="MILES_UPDATE_WEIGHT_TRANSFER_MODE"):
+        launch._weight_sync_args("invalid", "1")
+
+    spec = launch.MODEL_PRESETS["397b"]
+    monkeypatch.delenv("MILES_TRAINER_LIBTPU_EXTRA", raising=False)
+    assert "xla_tpu_scoped_vmem_limit_kib=65472" in launch._trainer_libtpu_args(spec)
+    monkeypatch.setenv("MILES_TRAINER_LIBTPU_EXTRA", "")
+    assert "xla_tpu_scoped_vmem_limit_kib=65472" not in launch._trainer_libtpu_args(spec)

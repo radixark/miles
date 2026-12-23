@@ -14,6 +14,7 @@ import hmac
 import importlib.util
 import json
 import logging
+import math
 import re
 import socket
 import threading
@@ -68,6 +69,8 @@ logger = logging.getLogger(__name__)
 
 _GROUPED_EXPERT_RE = re.compile(r"\.experts\.(gate_up_proj|down_proj)$")
 _GROUPED_EXPERT_BIAS_RE = re.compile(r"\.experts\.(gate_up_proj_bias|down_proj_bias)$")
+# Must match sglang_tpu.rl.weight_sync.tpu_sync_receiver._MIN_TP_SHARD_BYTES.
+_MIN_TP_SHARD_BYTES = 1024 * 1024
 _UNSUPPORTED_QUANT_DTYPES = tuple(
     dt
     for name in ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz")
@@ -84,6 +87,21 @@ def _is_grouped_expert(name: str, global_shape: list[int]) -> bool:
     ndim = len(global_shape)
     return (ndim == 3 and _GROUPED_EXPERT_RE.search(name) is not None) or (
         ndim == 2 and _GROUPED_EXPERT_BIAS_RE.search(name) is not None
+    )
+
+
+def _is_tp_sharded_non_expert(
+    name: str,
+    global_shape: list[int],
+    dtype_nbytes: int,
+    tp_size: int,
+) -> bool:
+    return (
+        not _is_grouped_expert(name, global_shape)
+        and tp_size > 1
+        and len(global_shape) >= 1
+        and global_shape[0] % tp_size == 0
+        and math.prod(global_shape) * dtype_nbytes >= _MIN_TP_SHARD_BYTES
     )
 
 
@@ -182,6 +200,11 @@ class _RegistrationServer:
         tp_rank = _require_non_bool_int(body, "tp_rank", min_value=0)
         ep_size = _require_non_bool_int(body, "ep_size", min_value=1)
         ep_rank = _require_non_bool_int(body, "ep_rank", min_value=0)
+        tp_shard_non_expert = body.get("tp_shard_non_expert", False)
+        if not isinstance(tp_shard_non_expert, bool):
+            raise ValueError(
+                f"[tpu-delta] registration field 'tp_shard_non_expert' must be a bool, got {tp_shard_non_expert!r}"
+            )
         if tp_rank >= tp_size:
             raise ValueError(f"[tpu-delta] invalid tp_rank={tp_rank} for tp_size={tp_size} in {job_name}")
         if ep_rank >= ep_size:
@@ -192,6 +215,7 @@ class _RegistrationServer:
             "tp_size": tp_size,
             "ep_rank": ep_rank,
             "ep_size": ep_size,
+            "tp_shard_non_expert": tp_shard_non_expert,
         }
         with self._lock:
             existing = self._endpoints[job_name].get(tp_rank)
@@ -264,6 +288,44 @@ class _RegistrationServer:
             pass
 
 
+def _route_dim0_target(
+    *,
+    name: str,
+    local_tensor: torch.Tensor,
+    block: _ShardBlock | None,
+    global_shape: list[int],
+    ep: dict[str, Any],
+    size_key: str,
+    rank_key: str,
+    label: str,
+) -> tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None] | None:
+    if block is not None and block.dim != 0:
+        raise ValueError(
+            f"[tpu-delta] {label} {name!r} is sharded on dim={block.dim}, "
+            f"but {size_key} rollout receivers require dim=0 sharding"
+        )
+    group_size = int(ep[size_key])
+    group_rank = int(ep[rank_key])
+    if global_shape[0] % group_size != 0:
+        raise ValueError(
+            f"[tpu-delta] {label} {name!r} dim 0 = {global_shape[0]} not divisible by {size_key} = {group_size}"
+        )
+    src_len = int(local_tensor.shape[0])
+    src_lo = 0 if block is None else block.index * src_len
+    src_hi = src_lo + src_len
+    dst_len = global_shape[0] // group_size
+    dst_lo = group_rank * dst_len
+    dst_hi = dst_lo + dst_len
+    ov_lo = max(src_lo, dst_lo)
+    ov_hi = min(src_hi, dst_hi)
+    if ov_lo >= ov_hi:
+        return None
+    ov_len = ov_hi - ov_lo
+    src_slice = None if (ov_lo == src_lo and ov_len == src_len) else (0, ov_lo - src_lo, ov_len)
+    dst_slice = None if (ov_lo == dst_lo and ov_len == dst_len) else (0, ov_lo - dst_lo, ov_len)
+    return (ep["data_addr"], src_slice, dst_slice)
+
+
 def _route_shard(
     *,
     name: str,
@@ -277,43 +339,45 @@ def _route_shard(
     if (block is None and rank != 0) or local_tensor.numel() == 0:
         return []
     grouped = _is_grouped_expert(name, global_shape)
-    if grouped and any(ep["ep_size"] > 1 for ep in endpoints):
-        if block is not None and block.dim != 0:
-            raise ValueError(
-                f"[tpu-delta] grouped expert tensor {name!r} is sharded on dim={block.dim}, "
-                "but EP rollout receivers require dim=0 sharding"
-            )
-        src_len = int(local_tensor.shape[0])
-        src_lo = 0 if block is None else block.index * src_len
-        src_hi = src_lo + src_len
-        routes = []
-        for ep in endpoints:
-            ep_size = int(ep["ep_size"])
-            ep_rank = int(ep["ep_rank"])
-            if global_shape[0] % ep_size != 0:
-                raise ValueError(
-                    f"[tpu-delta] grouped expert tensor {name!r} dim 0 = {global_shape[0]} "
-                    f"not divisible by ep_size = {ep_size}"
-                )
-            dst_len = global_shape[0] // ep_size
-            dst_lo = ep_rank * dst_len
-            dst_hi = dst_lo + dst_len
-            ov_lo = max(src_lo, dst_lo)
-            ov_hi = min(src_hi, dst_hi)
-            if ov_lo >= ov_hi:
-                continue
-            ov_len = ov_hi - ov_lo
-            src_slice = None if (ov_lo == src_lo and ov_len == src_len) else (0, ov_lo - src_lo, ov_len)
-            dst_slice = None if (ov_lo == dst_lo and ov_len == dst_len) else (0, ov_lo - dst_lo, ov_len)
-            routes.append((ep["data_addr"], src_slice, dst_slice))
-        return routes
-
-    dst_slice = (
+    replicated_dst = (
         None
         if block is None
         else (block.dim, block.index * int(local_tensor.shape[block.dim]), int(local_tensor.shape[block.dim]))
     )
-    return [(ep["data_addr"], None, dst_slice) for ep in endpoints]
+    dtype_nbytes = local_tensor.element_size()
+    routes = []
+    for ep in endpoints:
+        if grouped and int(ep["ep_size"]) > 1:
+            target = _route_dim0_target(
+                name=name,
+                local_tensor=local_tensor,
+                block=block,
+                global_shape=global_shape,
+                ep=ep,
+                size_key="ep_size",
+                rank_key="ep_rank",
+                label="grouped expert tensor",
+            )
+            if target is not None:
+                routes.append(target)
+        elif ep.get("tp_shard_non_expert", False) and _is_tp_sharded_non_expert(
+            name, global_shape, dtype_nbytes, int(ep["tp_size"])
+        ):
+            target = _route_dim0_target(
+                name=name,
+                local_tensor=local_tensor,
+                block=block,
+                global_shape=global_shape,
+                ep=ep,
+                size_key="tp_size",
+                rank_key="tp_rank",
+                label="TP-sharded non-expert tensor",
+            )
+            if target is not None:
+                routes.append(target)
+        else:
+            routes.append((ep["data_addr"], None, replicated_dst))
+    return routes
 
 
 def _slice_to_u8(tensor: torch.Tensor, src_slice: tuple[int, int, int] | None) -> np.ndarray:
@@ -513,6 +577,11 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         ep_sizes = {int(ep["ep_size"]) for ep in all_endpoints}
         if len(ep_sizes) > 1:
             raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(ep_sizes)}")
+        tp_shard_modes = {bool(ep.get("tp_shard_non_expert", False)) for ep in all_endpoints if int(ep["tp_size"]) > 1}
+        if len(tp_shard_modes) > 1:
+            raise ValueError(
+                f"[tpu-delta] mixed rollout tp_shard_non_expert values are not supported: {sorted(tp_shard_modes)}"
+            )
         encode_jobs: dict[
             _EncodeKey,
             tuple[str, str, list[int], torch.Tensor, tuple[int, int, int] | None, tuple[int, int, int] | None],
@@ -801,17 +870,25 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                     "stream_id": self._stream_id,
                     "weight_shapes": weight_shapes,
                     "weight_dtypes": weight_dtypes,
+                    "tp_shard_non_expert": True,
                     "transfer_timeout_s": self.args.update_weight_engine_request_timeout,
                 },
                 flush_cache=False,
             )
             expected = {_engine_job_name(u.cell_id): self._engine_tp_sizes[u.cell_id] for u in need_init}
             registered = self._registrar.wait_for_engines(expected, timeout_s=self._registration_timeout_s)
-            all_ep_sizes = {
-                int(ep["ep_size"]) for eps in (*self._endpoint_table.values(), *registered.values()) for ep in eps
-            }
+            all_eps = [*self._endpoint_table.values(), *registered.values()]
+            all_ep_sizes = {int(ep["ep_size"]) for eps in all_eps for ep in eps}
             if len(all_ep_sizes) > 1:
                 raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(all_ep_sizes)}")
+            all_tp_shard_modes = {
+                bool(ep.get("tp_shard_non_expert", False)) for eps in all_eps for ep in eps if int(ep["tp_size"]) > 1
+            }
+            if len(all_tp_shard_modes) > 1:
+                raise ValueError(
+                    "[tpu-delta] mixed rollout tp_shard_non_expert values are not supported: "
+                    f"{sorted(all_tp_shard_modes)}"
+                )
             for u in need_init:
                 self._endpoint_table[u.cell_id] = registered[_engine_job_name(u.cell_id)]
                 self._registered_cells.add(u.cell_id)

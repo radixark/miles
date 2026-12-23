@@ -195,6 +195,24 @@ _GDN_ENGINE_ENV = {"SGLANG_TPU_VIT_PRECOMPILE_SIZES": ""}
 _GDN_REWARD_ARGS = ("--rm-type", "dapo", "--reward-key", "score", "--eval-reward-key", "acc")
 
 
+def _weight_sync_args(mode: str, tpu_sync_groups: str) -> list[str]:
+    if mode not in ("tpu-sync", "tpu-delta"):
+        raise ValueError(f"Unsupported MILES_UPDATE_WEIGHT_TRANSFER_MODE={mode!r}; expected 'tpu-sync' or 'tpu-delta'")
+    args = ["--update-weight-transfer-mode", mode]
+    if mode == "tpu-sync":
+        args.extend(["--tpu-sync-num-groups", tpu_sync_groups])
+    return args
+
+
+def _trainer_libtpu_args(spec: ModelPreset) -> str:
+    extra = (
+        os.environ["MILES_TRAINER_LIBTPU_EXTRA"].strip()
+        if "MILES_TRAINER_LIBTPU_EXTRA" in os.environ
+        else spec.trainer_libtpu_extra
+    )
+    return f"{_TRAINER_LIBTPU_ARGS} {extra}" if extra else _TRAINER_LIBTPU_ARGS
+
+
 def _engine_topology(tp_size: int) -> str:
     if tp_size not in _ENGINE_TOPOLOGIES:
         raise ValueError(f"Unsupported tp_size={tp_size}; expected one of {sorted(_ENGINE_TOPOLOGIES)}")
@@ -686,7 +704,9 @@ def main() -> None:
     # Keep TCPStore wait above per-engine cold-compile health timeout so trainer host 0 never times out first.
     store_timeout_s = float(os.environ.get("MILES_STORE_TIMEOUT_S", str(max(3600.0, health_timeout_s * 2))))
     sync_timeout_s = os.environ.get("MILES_WEIGHT_SYNC_TIMEOUT_S", str(spec.sync_timeout_s))
+    transfer_mode = os.environ.get("MILES_UPDATE_WEIGHT_TRANSFER_MODE", "tpu-sync").strip()
     tpu_sync_groups = os.environ.get("MILES_TPU_SYNC_GROUPS", str(spec.tpu_sync_groups))
+    weight_sync_args = _weight_sync_args(transfer_mode, tpu_sync_groups)
     enable_thinking = os.environ.get("MILES_ENABLE_THINKING", "0") == "1"
     max_prompt_len = os.environ.get("MILES_MAX_PROMPT_LEN", "1024")
     _validate_engine_layout(tp_size=tp_size, num_rollout_hosts=num_rollout_hosts)
@@ -793,9 +813,7 @@ def main() -> None:
             data_src, pathlib.Path("/data/dapo"), evaluate=bool(eval_interval), is_gdn=spec.is_gdn
         )
         sb_addrs = ",".join(f"{ip}:{30100 + c}" for ip in trainer_ips for c in range(8))
-        trainer_libtpu = _TRAINER_LIBTPU_ARGS
-        if spec.trainer_libtpu_extra:
-            trainer_libtpu = f"{trainer_libtpu} {spec.trainer_libtpu_extra}"
+        trainer_libtpu = _trainer_libtpu_args(spec)
 
         runtime_env = {
             "MILES_ACCELERATOR": "tpu",
@@ -879,10 +897,7 @@ def main() -> None:
             str(num_rollout_hosts * 8),
             "--rollout-num-gpus-per-engine",
             str(tp_size),
-            "--update-weight-transfer-mode",
-            "tpu-sync",
-            "--tpu-sync-num-groups",
-            tpu_sync_groups,
+            *weight_sync_args,
             "--update-weights-timeout",
             sync_timeout_s,
             "--update-weight-engine-request-timeout",
