@@ -464,6 +464,10 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             self._registered_cells.clear()
             self._endpoint_table.clear()
             self._stream_id = uuid.uuid4().hex
+            # Recycle the registrar on re-init so stray bad POSTs cannot poison retries.
+            registrar, self._registrar = self._registrar, None
+            if registrar is not None:
+                registrar.shutdown()
 
     def _get_conn(self, data_addr: str) -> socket.socket:
         sock = self._conns.get(data_addr)
