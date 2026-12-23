@@ -436,7 +436,9 @@ class RolloutRelatedConfig(BaseConfig):
     ] = 1
     tpu_sync_registration_timeout: A[
         float,
-        Arg(help="Seconds to wait for trainer and rollout units to register with the tpu-sync controller."),
+        Arg(
+            help="Seconds to wait for trainer and rollout units to register with the tpu-sync / tpu-delta controller."
+        ),
     ] = 120.0
     tpu_sync_release_staging_hbm: A[
         bool,
