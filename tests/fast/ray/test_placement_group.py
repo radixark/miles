@@ -32,14 +32,19 @@ from miles.ray.placement_group_layout import get_placement_group_layout, resolve
 from miles.ray.rollout.eval_fleet import EvalFleetInfo
 from miles.ray.rollout.inference_controller import InferenceController, UpdatableEngines
 from miles.ray.rollout.server_cell import ServerCellMetadata
+from miles.ray.train.group import TrainerController
 from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.ray.train_actor import StagedWeights, WeightUpdateOutput
 from miles.rollout.session.types import SessionServerInstance
 from miles.utils.args.runtime import AllConfig
 from miles.utils.audit_utils.checksum_utils import ChecksumCollectionFailure
+from miles.utils.audit_utils.event_analyzer.analyzer import run_analysis
+from miles.utils.audit_utils.event_analyzer.rules.inference_engine_weight_checksum_coverage import (
+    settled_published_updates,
+)
 from miles.utils.audit_utils.event_logger.logger import EventLogger, read_events, set_event_logger
 from miles.utils.audit_utils.event_logger.models import WeightUpdateResultEvent
-from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
+from miles.utils.audit_utils.process_identity import SimpleProcessIdentity, TrainerControllerProcessIdentity
 from miles.utils.context_lock import ContextLock
 from miles.utils.init_once import InitState
 from miles.utils.retry_utils import NonRetryableError
@@ -1926,7 +1931,7 @@ class TestCoordinatedWeightUpdate:
             weight_version=version,
             failed_cell_ids=(),
             debug_trainer_load_state_timestamp=42.5,
-            debug_weight_update_id="upd-4",
+            debug_weight_update_id=f"upd-{version}",
             staged_weights=StagedWeights(
                 manifest=(("model.layers.0.weight", (4, 8), "bfloat16"),),
                 num_trainer_ranks=2,
@@ -1954,11 +1959,29 @@ class TestCoordinatedWeightUpdate:
         info = self._info()
         info.rollout_engines[0].get_weight_version = AsyncMock(return_value="0")
 
+        main_logger = EventLogger(
+            log_dir=tmp_path, file_name="main.jsonl", source=SimpleProcessIdentity(component="main")
+        )
+        tc_logger = EventLogger(
+            log_dir=tmp_path,
+            file_name="trainer_controller_actor.jsonl",
+            source=TrainerControllerProcessIdentity(trainer_id="actor", model_id=None),
+        )
+
+        async def _log_result(**kw):
+            events.append("log_result")
+            set_event_logger(tc_logger)
+            try:
+                await TrainerController.log_weight_update_result(actor, **kw)
+            finally:
+                set_event_logger(main_logger)
+
         actor = MagicMock()
         actor.stage_weights = AsyncMock(
             side_effect=lambda **_kw: events.append("stage") or self._staged_output(version=4)
         )
         actor.release_staged_weights = AsyncMock(side_effect=lambda **_kw: events.append("release"))
+        actor.log_weight_update_result = AsyncMock(side_effect=_log_result)
 
         published_metrics = (("tpu_sync/d2h_net_s", 1.25), ("tpu_sync/engine_install_s", 0.5))
         coordinator = MagicMock()
@@ -1976,7 +1999,7 @@ class TestCoordinatedWeightUpdate:
         executor = MagicMock()
         executor.set_weight_version = AsyncMock(side_effect=lambda v, **_kw: events.append(f"exec_ver:{v}"))
 
-        set_event_logger(EventLogger(log_dir=tmp_path, source=SimpleProcessIdentity(component="main")))
+        set_event_logger(main_logger)
         try:
             await update_weights(
                 self._args(ci_test=True),
@@ -1990,9 +2013,11 @@ class TestCoordinatedWeightUpdate:
         finally:
             set_event_logger(None)
 
-        assert events == ["start", "stage", "publish", "release", "end", "exec_ver:4"]
+        assert events == ["start", "stage", "publish", "release", "log_result", "end", "exec_ver:4"]
         assert 0.0 < coordinator.publish.await_args.kwargs["timeout_s"] <= 600.0
         actor.release_staged_weights.assert_awaited_once_with(metrics=dict(published_metrics))
+        assert isinstance(event.source, TrainerControllerProcessIdentity)
+        assert event.source.trainer_id == "actor"
         assert event.candidate_version == 4
         assert event.published_version == 4
         assert event.updated_cell_ids == ["cell-1"]
@@ -2008,6 +2033,7 @@ class TestCoordinatedWeightUpdate:
         actor = MagicMock(
             stage_weights=AsyncMock(return_value=self._staged_output()),
             release_staged_weights=AsyncMock(),
+            log_weight_update_result=AsyncMock(),
         )
         coordinator = MagicMock(
             controller_address="10.0.0.1:5000",
@@ -2031,6 +2057,7 @@ class TestCoordinatedWeightUpdate:
             set_event_logger(None)
 
         actor.release_staged_weights.assert_awaited_once()
+        actor.log_weight_update_result.assert_not_awaited()
         inference.abort_update_weights.assert_awaited_once()
         inference.end_update_weights.assert_not_awaited()
         executor.set_weight_version.assert_not_awaited()
@@ -2090,6 +2117,7 @@ class TestCoordinatedWeightUpdate:
             stage_weights=AsyncMock(return_value=self._staged_output()),
             export_hf=AsyncMock(side_effect=_slow_export),
             release_staged_weights=AsyncMock(),
+            log_weight_update_result=AsyncMock(),
         )
         coordinator = MagicMock(
             controller_address="10.0.0.1:5000",
@@ -2114,3 +2142,94 @@ class TestCoordinatedWeightUpdate:
         actor.export_hf.assert_awaited_once()
         timeout_s = coordinator.publish.await_args.kwargs["timeout_s"]
         assert 0.04 <= timeout_s <= 0.08
+
+    async def test_two_coordinated_updates_pass_real_event_analyzer(self, tmp_path) -> None:
+        from miles.ray.placement_group import update_weights
+
+        info = self._info()
+        main_logger = EventLogger(
+            log_dir=tmp_path, file_name="main.jsonl", source=SimpleProcessIdentity(component="main")
+        )
+        tc_logger = EventLogger(
+            log_dir=tmp_path,
+            file_name="trainer_controller_actor.jsonl",
+            source=TrainerControllerProcessIdentity(trainer_id="actor", model_id=None),
+        )
+        versions = iter((1, 2))
+        current_version = 0
+
+        def _stage(**_kw):
+            nonlocal current_version
+            current_version = next(versions)
+            return self._staged_output(version=current_version)
+
+        async def _log_result(**kw):
+            set_event_logger(tc_logger)
+            try:
+                await TrainerController.log_weight_update_result(actor, **kw)
+            finally:
+                set_event_logger(main_logger)
+
+        def _end_update(**_kw):
+            return [
+                (
+                    SimpleNamespace(cell_id=cid, workers_hash=info.snapshot_cell_id_to_hashes[cid]),
+                    {
+                        "success": True,
+                        "ranks": [
+                            {"parallelism_info": [{"rank": 0}], "checksums": {"w": f"sha-v{current_version}"}},
+                        ],
+                    },
+                )
+                for cid in info.engine_cell_ids
+            ]
+
+        actor = MagicMock(
+            stage_weights=AsyncMock(side_effect=_stage),
+            release_staged_weights=AsyncMock(),
+            log_weight_update_result=AsyncMock(side_effect=_log_result),
+        )
+        coordinator = MagicMock(
+            controller_address="10.0.0.1:5000",
+            publish=AsyncMock(
+                side_effect=lambda *_a, weight_version, **_kw: WeightUpdateOutput(
+                    weight_version=weight_version, failed_cell_ids=()
+                )
+            ),
+        )
+        inference = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(side_effect=_end_update),
+            abort_update_weights=AsyncMock(),
+        )
+        executor = MagicMock(set_weight_version=AsyncMock())
+
+        args = self._args(log_inference_engine_weight_checksums=True, start_rollout_id=0)
+        set_event_logger(main_logger)
+        try:
+            await update_weights(
+                args,
+                actor,
+                executor,
+                inference,
+                rollout_id=None,
+                tpu_sync_coordinator=coordinator,
+            )
+            await asyncio.sleep(0.002)
+            await update_weights(
+                args,
+                actor,
+                executor,
+                inference,
+                rollout_id=0,
+                tpu_sync_coordinator=coordinator,
+            )
+        finally:
+            set_event_logger(None)
+
+        logged = read_events(tmp_path)
+        result_events = [e for e in logged if isinstance(e, WeightUpdateResultEvent)]
+        assert len(result_events) == 2
+        assert all(isinstance(e.source, TrainerControllerProcessIdentity) for e in result_events)
+        assert len(settled_published_updates(logged)) == 1
+        assert run_analysis(tmp_path) == []

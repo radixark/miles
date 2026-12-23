@@ -38,7 +38,6 @@ from miles.ray.specs.train import (
     external_trainer_controller_addrs,
 )
 from miles.ray.tpu_sync_coordinator import TpuSyncCoordinator, verify_engine_version
-from miles.ray.train.group import log_weight_update_result_event
 from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.ray.train_actor import StagedWeights, WeightUpdateOutput
 from miles.utils.args.runtime import OrchestratorConfig
@@ -692,7 +691,7 @@ async def finish_coordinated_weight_update(
             await verify_engine_version(
                 info, failed_cell_ids=output.failed_cell_ids, weight_version=output.weight_version
             )
-        log_weight_update_result_event(info=info, output=output, rollout_id=pending.rollout_id)
+        await actor_model.log_weight_update_result(info=info, output=output, rollout_id=pending.rollout_id)
     except BaseException:
         if pending.replay_checkpoint_dir is not None:
             shutil.rmtree(pending.replay_checkpoint_dir, ignore_errors=True)
