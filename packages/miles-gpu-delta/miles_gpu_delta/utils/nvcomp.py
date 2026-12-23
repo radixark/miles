@@ -149,7 +149,7 @@ class NvcompCompressor(_NvcompApi):
         return cached
 
     def compress(
-        self, frames: list[torch.Tensor], stream: torch.cuda.Stream, compact_outputs=False
+        self, frames: list[torch.Tensor], stream: torch.cuda.Stream, compact_outputs=False, alloc_pinned=None
     ) -> CompressionBatch:
         if stream.device != self.device:
             raise ValueError("Compression stream/device mismatch")
@@ -163,7 +163,7 @@ class NvcompCompressor(_NvcompApi):
             ):
                 raise ValueError("nvCOMP frames must be aligned contiguous CUDA uint8, with 1..16 MiB bytes")
         with torch.cuda.device(self.device), torch.cuda.stream(stream):
-            return self._enqueue(frames, stream, compact_outputs=compact_outputs)
+            return self._enqueue(frames, stream, compact_outputs=compact_outputs, alloc_pinned=alloc_pinned)
 
     def _compact_outputs(self, lengths):
         offsets, total = [], 0
@@ -175,7 +175,7 @@ class NvcompCompressor(_NvcompApi):
         arena = torch.empty(total, dtype=torch.uint8, device=self.device)
         return arena, [arena[offset : offset + size] for offset, size in offsets]
 
-    def _enqueue(self, frames, stream, compact_outputs=False):
+    def _enqueue(self, frames, stream, compact_outputs=False, alloc_pinned=None):
         count = len(frames)
         sizes = torch.empty(count, dtype=torch.int64, device=self.device)
         statuses = torch.empty(count, dtype=torch.int32, device=self.device)
@@ -198,7 +198,11 @@ class NvcompCompressor(_NvcompApi):
         temporary = torch.empty(temporary_bytes, dtype=torch.uint8, device=self.device)
         if output.data_ptr() % self.alignments.output or temporary.data_ptr() % self.alignments.temp:
             raise RuntimeError("CUDA allocator does not satisfy nvCOMP compression alignment")
-        parameters = torch.empty((3, count), dtype=torch.int64, device="cpu", pin_memory=True)
+        parameters = (
+            alloc_pinned((3, count))
+            if alloc_pinned is not None
+            else torch.empty((3, count), dtype=torch.int64, device="cpu", pin_memory=True)
+        )
         parameters.numpy()[:] = [[frame.data_ptr() for frame in frames], lengths, [out.data_ptr() for out in outputs]]
         device_parameters = parameters.to(self.device, non_blocking=True)
         try:
