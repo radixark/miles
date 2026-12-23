@@ -540,12 +540,9 @@ class PendingWeightUpdate:
         self._rollout_id = rollout_id
         self._trainer_model_id = trainer_model_id
         self._replay_checkpoint_dir = replay_checkpoint_dir
-        self._settled = False
+        self._settle_task: asyncio.Task[None] | None = None
 
-    async def settle(self) -> None:
-        if self._settled:
-            return
-        self._settled = True
+    async def _run_settle(self) -> None:
         try:
             await self._actor_model.wait_pending_weight_update()
         except BaseException:
@@ -563,6 +560,14 @@ class PendingWeightUpdate:
             trainer_model_id=self._trainer_model_id,
             replay_checkpoint_dir=self._replay_checkpoint_dir,
         )
+
+    async def settle(self) -> None:
+        if self._settle_task is None:
+            self._settle_task = asyncio.create_task(self._run_settle())
+        if self._settle_task.done():
+            self._settle_task.result()
+            return
+        await asyncio.shield(self._settle_task)
 
 
 async def _finalize_update_weights(

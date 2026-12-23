@@ -76,6 +76,9 @@ class WeightUpdateOutput:
         assert len(failed_cell_ids) == len(
             set(failed_cell_ids)
         ), f"a cell failed under more than one trainer cell: {failed_cell_ids}"
+        assert not any(
+            output.pending_weight_update for output in outputs
+        ), "cannot merge pending background weight updates across trainer cells"
         [weight_version] = weight_versions or {None}
         return cls(weight_version=weight_version, failed_cell_ids=tuple(failed_cell_ids))
 

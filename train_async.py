@@ -48,6 +48,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
     # always update weight first so that sglang has the loaded weights from training.
     pending_weight_update = await update_weights(args, actor_model, rollout_executor, inference_controller)
+    assert pending_weight_update is None, "initial weight update must complete synchronously"
 
     if args.check_weight_update_equal:
         await inference_controller.check_weights(
@@ -91,8 +92,12 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     async def settle_weight_update() -> None:
         nonlocal pending_weight_update
         if pending_weight_update is not None:
-            pending, pending_weight_update = pending_weight_update, None
-            await pending.settle()
+            pending = pending_weight_update
+            try:
+                await pending.settle()
+            finally:
+                if pending_weight_update is pending:
+                    pending_weight_update = None
 
     async def settle_weight_update_on_exit(succeeded: bool) -> None:
         try:

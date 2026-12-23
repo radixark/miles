@@ -145,6 +145,34 @@ class _RegistryHTTPServer(ThreadingHTTPServer):
     request_queue_size = max(socket.SOMAXCONN, 1024)
 
 
+def _parse_host_port(addr: str) -> tuple[str, int]:
+    """Parse ``host:port`` or ``[ipv6]:port`` with strict decimal port bounds."""
+    if not isinstance(addr, str) or ":" not in addr:
+        raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+    if addr.startswith("["):
+        end_bracket = addr.find("]:")
+        if end_bracket < 0:
+            raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+        host = addr[1:end_bracket]
+        port_s = addr[end_bracket + 2 :]
+    else:
+        host, port_s = addr.rsplit(":", 1)
+        if ":" in host:
+            raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+    if not host or host.strip() != host or any(ch.isspace() for ch in host):
+        raise ValueError(f"[tpu-delta] invalid host in data_addr={addr!r}")
+    if not port_s.isascii() or not port_s.isdigit():
+        raise ValueError(f"[tpu-delta] invalid port in data_addr={addr!r}")
+    port = int(port_s)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"[tpu-delta] invalid port in data_addr={addr!r}")
+    return host, port
+
+
+def _format_host_port(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def _post_bg_json(
     controller_address: str,
     path: str,
@@ -155,11 +183,15 @@ def _post_bg_json(
 ) -> dict[str, Any]:
     url = f"http://{controller_address}{path}"
     data = json.dumps(payload).encode("utf-8")
+    deadline = time.monotonic() + timeout_s
     last_exc: BaseException | None = None
     for attempt in range(max_attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            with urllib.request.urlopen(req, timeout=remaining) as resp:
                 raw = resp.read()
                 if resp.status != 200:
                     raise RuntimeError(f"[tpu-delta] POST {url} returned HTTP {resp.status}")
@@ -168,11 +200,14 @@ def _post_bg_json(
             raise
         except (OSError, TimeoutError, urllib.error.URLError) as exc:
             last_exc = exc
-            if attempt + 1 >= max_attempts:
+            remaining = deadline - time.monotonic()
+            if attempt + 1 >= max_attempts or remaining <= 0:
                 break
-            time.sleep(min(2.0, 0.1 * (2**attempt)) + random.uniform(0.0, 0.1))
-    assert last_exc is not None
-    raise last_exc
+            delay = min(2.0, 0.1 * (2**attempt)) + random.uniform(0.0, 0.1)
+            time.sleep(min(delay, remaining))
+    if last_exc is not None:
+        raise last_exc
+    raise TimeoutError(f"[tpu-delta] POST {url} timed out after {timeout_s}s")
 
 
 class _RegistrationServer:
@@ -234,9 +269,14 @@ class _RegistrationServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-        self._server = _RegistryHTTPServer((bind_ip, 0), _Handler)
+        server_cls = (
+            type("_IPv6RegistryHTTPServer", (_RegistryHTTPServer,), {"address_family": socket.AF_INET6})
+            if ":" in bind_ip
+            else _RegistryHTTPServer
+        )
+        self._server = server_cls((bind_ip, 0), _Handler)
         host, port = self._server.server_address[:2]
-        self.address = f"{host}:{port}"
+        self.address = _format_host_port(host, port)
         self._thread = threading.Thread(target=self._server.serve_forever, name="tpu-delta-registry", daemon=True)
         self._thread.start()
 
@@ -258,12 +298,7 @@ class _RegistrationServer:
         data_addr = body.get("data_addr")
         if not isinstance(job_name, str) or not job_name:
             raise ValueError(f"[tpu-delta] invalid registration job_name={job_name!r}")
-        if not isinstance(data_addr, str) or ":" not in data_addr:
-            raise ValueError(f"[tpu-delta] invalid registration data_addr={data_addr!r}")
-        _host, port_s = data_addr.rsplit(":", 1)
-        port = int(port_s)
-        if not 1 <= port <= 65535:
-            raise ValueError(f"[tpu-delta] invalid registration port in data_addr={data_addr!r}")
+        _parse_host_port(data_addr)
         tp_size = _require_non_bool_int(body, "tp_size", min_value=1)
         tp_rank = _require_non_bool_int(body, "tp_rank", min_value=0)
         ep_size = _require_non_bool_int(body, "ep_size", min_value=1)
@@ -342,7 +377,8 @@ class _RegistrationServer:
 
     def record_bg_done(self, body: dict[str, Any]) -> None:
         self._verify_stream_id(body)
-        target_version = _require_non_bool_int(body, "target_version", min_value=1)
+        bg_sync_id = _require_non_bool_int(body, "bg_sync_id", min_value=1)
+        _require_non_bool_int(body, "target_version", min_value=1)
         rank = _require_non_bool_int(body, "rank", min_value=0)
         ok = body.get("ok")
         if not isinstance(ok, bool):
@@ -350,36 +386,49 @@ class _RegistrationServer:
         error = body.get("error")
         if error is not None and not isinstance(error, str):
             raise ValueError(f"[tpu-delta] bg_done field 'error' must be str or None, got {error!r}")
+        entry = (ok, error)
         with self._lock:
-            self._bg_done[target_version][rank] = (ok, error)
+            existing = self._bg_done[bg_sync_id].get(rank)
+            if existing is not None and existing != entry:
+                raise ValueError(
+                    f"[tpu-delta] conflicting bg_done for bg_sync_id={bg_sync_id} rank={rank}: "
+                    f"existing={existing} new={entry}"
+                )
+            self._bg_done[bg_sync_id][rank] = entry
             self._bg_cond.notify_all()
 
-    def wait_for_bg_done(self, target_version: int, expected_ranks: set[int], *, timeout_s: float) -> None:
+    def wait_for_bg_done(
+        self,
+        bg_sync_id: int,
+        expected_ranks: set[int],
+        *,
+        timeout_s: float,
+        target_version: int | None = None,
+    ) -> None:
+        label = f"v={target_version}" if target_version is not None else f"bg_sync_id={bg_sync_id}"
         deadline = time.monotonic() + timeout_s
         with self._lock:
             while True:
-                reports = self._bg_done.get(target_version, {})
+                reports = self._bg_done.get(bg_sync_id, {})
                 for r, (ok, err) in reports.items():
                     if not ok:
-                        raise RuntimeError(
-                            f"[tpu-delta] background sender rank {r} failed for v={target_version}: {err}"
-                        )
+                        raise RuntimeError(f"[tpu-delta] background sender rank {r} failed for {label}: {err}")
                 if reports.keys() >= expected_ranks:
                     return
                 if self._closing:
-                    raise RuntimeError(f"[tpu-delta] registry closed while waiting for bg_done v={target_version}")
+                    raise RuntimeError(f"[tpu-delta] registry closed while waiting for bg_done {label}")
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     missing = sorted(expected_ranks - reports.keys())
                     raise TimeoutError(
-                        f"[tpu-delta] timed out after {timeout_s}s waiting for bg_done v={target_version} "
+                        f"[tpu-delta] timed out after {timeout_s}s waiting for bg_done {label} "
                         f"from ranks {missing[:8]}"
                     )
                 self._bg_cond.wait(timeout=rem)
 
-    def clear_bg_version(self, target_version: int) -> None:
+    def clear_bg_sync(self, bg_sync_id: int) -> None:
         with self._lock:
-            self._bg_done.pop(target_version, None)
+            self._bg_done.pop(bg_sync_id, None)
 
     def drop_job(self, job_name: str) -> None:
         with self._lock:
@@ -568,9 +617,12 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         self._iter_t0: float | None = None
         self._has_pending_sync = False
         self._bg_thread: threading.Thread | None = None
+        self._bg_cancel_event: threading.Event | None = None
         self._bg_error: BaseException | None = None
         self._bg_new_snapshots: dict[_SliceKey, np.ndarray] | None = None
         self._bg_target_version: int | None = None
+        self._bg_sync_id: int | None = None
+        self._bg_sync_seq = 0
         self._bg_counts: tuple[int, int, int] = (0, 0, 0)
         self._bg_timings: dict[str, float] = {}
         self._last_wait_prev_s = 0.0
@@ -602,10 +654,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                 "tpu-delta supports BF16-to-BF16 weight sync only; disable --titan-fp8-recipe or use tpu-sync"
             )
         if args.tpu_sync_return_after_d2h:
-            assert not args.log_inference_engine_weight_checksums, (
-                "--tpu-sync-return-after-d2h is incompatible with --log-inference-engine-weight-checksums "
-                "(checksum collection reads rollout engine weights immediately after update_weights returns)."
-            )
+            assert (
+                not args.log_inference_engine_weight_checksums
+            ), "--tpu-sync-return-after-d2h is not yet supported with --log-inference-engine-weight-checksums."
         if importlib.util.find_spec("zstandard") is None:
             raise ImportError("tpu-delta requires the 'zstandard' package to be installed")
 
@@ -666,11 +717,13 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         t_wait0 = time.perf_counter()
         rank = dist.get_rank()
         thread, self._bg_thread = self._bg_thread, None
+        self._bg_cancel_event = None
         if thread is not None:
             thread.join()
         err, self._bg_error = self._bg_error, None
         new_snapshots, self._bg_new_snapshots = self._bg_new_snapshots, None
         target_version, self._bg_target_version = self._bg_target_version, None
+        bg_sync_id, self._bg_sync_id = self._bg_sync_id, None
         raw_bytes, wire_bytes, dirty_shards = self._bg_counts
         self._bg_counts = (0, 0, 0)
         timings, self._bg_timings = self._bg_timings, {}
@@ -690,8 +743,8 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             raise
         finally:
             self._has_pending_sync = False
-            if rank == 0 and self._registrar is not None and target_version is not None:
-                self._registrar.clear_bg_version(target_version)
+            if rank == 0 and self._registrar is not None and bg_sync_id is not None:
+                self._registrar.clear_bg_sync(bg_sync_id)
 
         wait_s = time.perf_counter() - t_wait0
         self._last_wait_prev_s = wait_s
@@ -732,13 +785,14 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             if tensor.dtype in _UNSUPPORTED_QUANT_DTYPES:
                 raise ValueError(f"[tpu-delta] unsupported quantized tensor dtype {tensor.dtype} for {name!r}")
             block = _fsdp_shard_block(tensor)
+            global_shape = list(tensor.shape)
             # TP-sharded non-expert receivers slice on dim=0; gather non-zero-dim shards only
             # for tensors that qualify for TP sharding under at least one engine's tp_size.
             if (
                 block is not None
                 and block.dim != 0
                 and any(
-                    _is_tp_sharded_non_expert(name, list(tensor.shape), tensor.element_size(), tp)
+                    _is_tp_sharded_non_expert(name, global_shape, tensor.element_size(), tp)
                     for tp in self._engine_tp_sizes.values()
                 )
             ):
@@ -793,8 +847,8 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         sock = self._conns.get(data_addr)
         if sock is not None:
             return sock
-        host, port_s = data_addr.rsplit(":", 1)
-        sock = socket.create_connection((host, int(port_s)), timeout=self.args.update_weight_engine_request_timeout)
+        host, port = _parse_host_port(data_addr)
+        sock = socket.create_connection((host, port), timeout=self.args.update_weight_engine_request_timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.settimeout(self.args.update_weight_engine_request_timeout)
         self._conns[data_addr] = sock
@@ -1130,6 +1184,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         stream_bytes = stream_id_to_bytes(stream_id)
         base_version: int = sync_meta["base_version"]
         target_version: int = sync_meta["target_version"]
+        bg_sync_id: int = sync_meta["bg_sync_id"]
         endpoint_table: dict[str, list[dict[str, Any]]] = sync_meta["endpoints"]
         controller_address: str = sync_meta["controller_address"]
         all_endpoints = [ep for eps in endpoint_table.values() for ep in eps]
@@ -1137,10 +1192,13 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         world_size = dist.get_world_size()
         timeout_s = float(self.args.update_weight_engine_request_timeout)
         weight_version = self._current_weight_version or target_version
+        registrar = self._registrar if rank == 0 else None
+        cancel_event = threading.Event()
 
         self._bg_error = None
         self._bg_new_snapshots = None
         self._bg_target_version = target_version
+        self._bg_sync_id = bg_sync_id
         self._bg_counts = (0, 0, 0)
         self._bg_timings = {}
 
@@ -1152,6 +1210,8 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                 encoded_list, meta_by_key, routes_by_key = self._build_routes_and_encode(
                     local_weights, rank=rank, all_endpoints=all_endpoints, is_full=False
                 )
+                if cancel_event.is_set():
+                    return
                 t_enc = time.perf_counter()
                 new_snapshots, raw_bytes, wire_bytes, dirty_shards = self._send_shards_no_gloo(
                     encoded_list,
@@ -1163,41 +1223,37 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                     base_version=base_version,
                     target_version=target_version,
                 )
+                if cancel_event.is_set():
+                    return
                 t_send = time.perf_counter()
+                bg_payload = {
+                    "stream_id": stream_id,
+                    "bg_sync_id": bg_sync_id,
+                    "target_version": target_version,
+                    "rank": rank,
+                    "ok": True,
+                    "error": None,
+                }
                 if rank == 0:
-                    assert self._registrar is not None
-                    self._registrar.record_bg_done(
-                        {
-                            "stream_id": stream_id,
-                            "target_version": target_version,
-                            "rank": 0,
-                            "ok": True,
-                            "error": None,
-                        }
-                    )
+                    assert registrar is not None
+                    registrar.record_bg_done(bg_payload)
                 else:
-                    _post_bg_json(
-                        controller_address,
-                        "/bg_done",
-                        {
-                            "stream_id": stream_id,
-                            "target_version": target_version,
-                            "rank": rank,
-                            "ok": True,
-                            "error": None,
-                        },
-                        timeout_s=timeout_s,
-                    )
+                    _post_bg_json(controller_address, "/bg_done", bg_payload, timeout_s=timeout_s)
                 reported = True
 
                 t_inst = t_send
                 t_fin = t_send
                 if rank == 0:
-                    assert session is not None and self._registrar is not None
-                    self._registrar.wait_for_bg_done(target_version, set(range(world_size)), timeout_s=timeout_s)
+                    assert session is not None and registrar is not None
+                    registrar.wait_for_bg_done(
+                        bg_sync_id, set(range(world_size)), timeout_s=timeout_s, target_version=target_version
+                    )
+                    if cancel_event.is_set():
+                        return
                     session.install_issued = True
+                    install_updaters = [self.cell_updaters_of_cell_id[cid] for cid in endpoint_table]
                     _call_engines(
-                        session.cells,
+                        install_updaters,
                         "tpu_delta.install",
                         lambda _u: {"target_version": target_version, "timeout_s": timeout_s},
                         flush_cache=False,
@@ -1217,32 +1273,23 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                         "tpu_delta/bg_total_s": t_fin - t_bg0,
                     }
             except BaseException as exc:  # noqa: BLE001 — surfaced on every rank in wait_pending_sync
+                if cancel_event.is_set():
+                    return
                 self._bg_error = exc
                 if not reported:
+                    err_payload = {
+                        "stream_id": stream_id,
+                        "bg_sync_id": bg_sync_id,
+                        "target_version": target_version,
+                        "rank": rank,
+                        "ok": False,
+                        "error": str(exc),
+                    }
                     try:
-                        if rank == 0 and self._registrar is not None:
-                            self._registrar.record_bg_done(
-                                {
-                                    "stream_id": stream_id,
-                                    "target_version": target_version,
-                                    "rank": 0,
-                                    "ok": False,
-                                    "error": str(exc),
-                                }
-                            )
+                        if rank == 0 and registrar is not None:
+                            registrar.record_bg_done(err_payload)
                         elif rank != 0:
-                            _post_bg_json(
-                                controller_address,
-                                "/bg_done",
-                                {
-                                    "stream_id": stream_id,
-                                    "target_version": target_version,
-                                    "rank": rank,
-                                    "ok": False,
-                                    "error": str(exc),
-                                },
-                                timeout_s=min(10.0, timeout_s),
-                            )
+                            _post_bg_json(controller_address, "/bg_done", err_payload, timeout_s=min(10.0, timeout_s))
                     except Exception:
                         pass
                 if rank == 0 and session is not None:
@@ -1257,6 +1304,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                 self._abandon_engine_session(session)
             raise
         self._bg_thread = thread
+        self._bg_cancel_event = cancel_event
         self._has_pending_sync = True
         if rank == 0:
             t_end = time.perf_counter()
@@ -1381,6 +1429,22 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             self._prev_slices = new_snapshots
             self._committed_version = target_version
         except BaseException:
+            # Stop any background worker launched on this rank before unwinding session/state on partial failure.
+            if self._bg_cancel_event is not None:
+                self._bg_cancel_event.set()
+                if rank == 0 and self._registrar is not None:
+                    self._registrar.shutdown()
+            if self._bg_thread is not None:
+                self._bg_thread.join()
+                self._bg_thread = None
+            self._bg_cancel_event = None
+            self._bg_error = None
+            self._bg_new_snapshots = None
+            self._bg_target_version = None
+            self._bg_sync_id = None
+            self._bg_counts = (0, 0, 0)
+            self._bg_timings = {}
+            self._has_pending_sync = False
             if session is not None:
                 self._abandon_engine_session(session)
             if begun:
@@ -1444,6 +1508,10 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             for u in need_init:
                 self._endpoint_table[u.cell_id] = registered[_engine_job_name(u.cell_id)]
                 self._registered_cells.add(u.cell_id)
+            # Drop any engine marked errored by init_receiver before _can_relay_full reads _endpoint_table.
+            updaters = [u for u in updaters if not u.is_errored]
+            if not updaters:
+                raise RuntimeError("[tpu-delta] no rollout engines available for weight sync")
             # Re-anchor all participating engines together when a fresh receiver joins.
             self._committed_version = None
 
@@ -1462,9 +1530,11 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         # If begin_receive dropped an engine, fall back to direct fanout (receivers ignore relay_next_addr on MSG_SHARD).
         if relay_enabled and len(updaters) != initial_count:
             relay_enabled = False
+        self._bg_sync_seq += 1
         return {
             "controller_address": controller_address,
             "stream_id": self._stream_id,
+            "bg_sync_id": self._bg_sync_seq,
             "base_version": base_version,
             "target_version": target_version,
             "is_full": is_full,
