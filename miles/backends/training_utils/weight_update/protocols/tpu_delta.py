@@ -66,7 +66,7 @@ from miles.utils.gap_byteplane import (
     SYNC_DONE_STRUCT,
     adler32_u32,
     encode_gap_byteplane_zstd,
-    encode_shard_payload,
+    encode_shard_header,
     stream_id_to_bytes,
     write_frame,
 )
@@ -382,7 +382,7 @@ def _route_shard(
             )
             if target is not None:
                 routes.append(target)
-        elif ep.get("tp_shard_non_expert", False) and _is_tp_sharded_non_expert(
+        elif ep["tp_shard_non_expert"] and _is_tp_sharded_non_expert(
             name, global_shape, dtype_nbytes, int(ep["tp_size"])
         ):
             target = _route_dim0_target(
@@ -533,13 +533,15 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             if tensor.dtype in _UNSUPPORTED_QUANT_DTYPES:
                 raise ValueError(f"[tpu-delta] unsupported quantized tensor dtype {tensor.dtype} for {name!r}")
             block = _fsdp_shard_block(tensor)
-            # TP-sharded non-expert receivers expect dim=0 slices; gather non-zero-dim non-expert
-            # shards (e.g. Qwen3.5 linear_attn.in_proj_qkv Shard(1)) when any engine has tp_size > 1.
+            # TP-sharded non-expert receivers slice on dim=0; gather non-zero-dim shards only
+            # for tensors that qualify for TP sharding under at least one engine's tp_size.
             if (
                 block is not None
                 and block.dim != 0
-                and not _is_grouped_expert(name, list(tensor.shape))
-                and any(tp > 1 for tp in self._engine_tp_sizes.values())
+                and any(
+                    _is_tp_sharded_non_expert(name, list(tensor.shape), tensor.element_size(), tp)
+                    for tp in self._engine_tp_sizes.values()
+                )
             ):
                 block = None
             raw = tensor.to_local() if block is not None else gather_full_param(tensor)
@@ -599,6 +601,16 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         self._conns[data_addr] = sock
         return sock
 
+    def _validate_endpoint_modes(self, endpoints: Sequence[dict[str, Any]]) -> None:
+        ep_sizes = {int(ep["ep_size"]) for ep in endpoints}
+        if len(ep_sizes) > 1:
+            raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(ep_sizes)}")
+        tp_shard_modes = {ep["tp_shard_non_expert"] for ep in endpoints if int(ep["tp_size"]) > 1}
+        if len(tp_shard_modes) > 1:
+            raise ValueError(
+                f"[tpu-delta] mixed rollout tp_shard_non_expert values are not supported: {sorted(tp_shard_modes)}"
+            )
+
     def _build_routes_and_encode(
         self,
         local_weights: list[_LocalWeight],
@@ -607,14 +619,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         all_endpoints: Sequence[dict[str, Any]],
         is_full: bool,
     ) -> tuple[list[_EncodedShard], dict[_EncodeKey, tuple[str, list[int]]], dict[_EncodeKey, list[str]]]:
-        ep_sizes = {int(ep["ep_size"]) for ep in all_endpoints}
-        if len(ep_sizes) > 1:
-            raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(ep_sizes)}")
-        tp_shard_modes = {bool(ep.get("tp_shard_non_expert", False)) for ep in all_endpoints if int(ep["tp_size"]) > 1}
-        if len(tp_shard_modes) > 1:
-            raise ValueError(
-                f"[tpu-delta] mixed rollout tp_shard_non_expert values are not supported: {sorted(tp_shard_modes)}"
-            )
+        self._validate_endpoint_modes(all_endpoints)
         encode_jobs: dict[
             _EncodeKey,
             tuple[str, str, list[int], torch.Tensor, tuple[int, int, int] | None, tuple[int, int, int] | None],
@@ -699,10 +704,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                     "adler32": checksum,
                 }
                 shard_body = new_u8.tobytes() if body is None else body
-                payload = encode_shard_payload(meta, shard_body)
-                frame_payload = hops_prefix + payload if hops_prefix else payload
+                shard_header = encode_shard_header(meta, prefix=hops_prefix)
                 dirty_shards += 1
-                wire_bytes += len(payload)
+                wire_bytes += len(shard_header) + len(shard_body)
                 for addr in routes_by_key[key]:
                     sock = self._get_conn(addr)
                     write_frame(
@@ -711,10 +715,11 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                         stream_id_bytes=stream_bytes,
                         base_version=base_version,
                         target_version=target_version,
-                        payload=frame_payload,
+                        payload=shard_header,
+                        body=shard_body,
                     )
                     sent_counts[addr] += 1
-                del payload, frame_payload, shard_body
+                del shard_header, shard_body
             for addr, count in sent_counts.items():
                 done_payload = SYNC_DONE_STRUCT.pack(rank, count)
                 write_frame(
@@ -820,23 +825,19 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             flush_cache=False,
         )
 
+    def _engine_lanes(self, cell_id: str) -> list[tuple[int, int, int, int]]:
+        return [
+            (int(ep["tp_rank"]), int(ep["tp_size"]), int(ep["ep_rank"]), int(ep["ep_size"]))
+            for ep in self._endpoint_table[cell_id]
+        ]
+
     def _can_relay_full(self, updaters: list[_RolloutCellUpdater]) -> bool:
         if len(updaters) < 2:
             return False
-        if not all(ep.get("supports_relay", False) for u in updaters for ep in self._endpoint_table[u.cell_id]):
+        if not all(ep["supports_relay"] for u in updaters for ep in self._endpoint_table[u.cell_id]):
             return False
-        ref_lanes = [
-            (int(ep["tp_rank"]), int(ep["tp_size"]), int(ep["ep_rank"]), int(ep["ep_size"]))
-            for ep in self._endpoint_table[updaters[0].cell_id]
-        ]
-        return all(
-            [
-                (int(ep["tp_rank"]), int(ep["tp_size"]), int(ep["ep_rank"]), int(ep["ep_size"]))
-                for ep in self._endpoint_table[u.cell_id]
-            ]
-            == ref_lanes
-            for u in updaters[1:]
-        )
+        ref_lanes = self._engine_lanes(updaters[0].cell_id)
+        return all(self._engine_lanes(u.cell_id) == ref_lanes for u in updaters[1:])
 
     def after_base_weights(self) -> None:
         t0 = self._iter_t0 if self._iter_t0 is not None else time.perf_counter()
@@ -865,7 +866,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             is_full: bool = sync_meta["is_full"]
             endpoint_table: dict[str, list[dict[str, Any]]] = sync_meta["endpoints"]
             relay_root_cell_ids: list[str] | None = sync_meta["relay_root_cell_ids"]
-            relay_hops: int = sync_meta["relay_hops"]
+            relay_hops = len(relay_root_cell_ids) - 1 if relay_root_cell_ids is not None else 0
             if relay_root_cell_ids is not None:
                 root_cell = relay_root_cell_ids[rank % len(relay_root_cell_ids)]
                 target_endpoints = endpoint_table[root_cell]
@@ -946,7 +947,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         weight_shapes: dict[str, list[int]],
         weight_dtypes: dict[str, str],
     ) -> dict[str, Any]:
-        updaters = list(self.cell_updaters_of_cell_id.values())
+        updaters = [u for u in self.cell_updaters_of_cell_id.values() if not u.is_errored]
         if not updaters:
             raise RuntimeError("[tpu-delta] no rollout engines available for weight sync")
         need_init = [u for u in updaters if u.cell_id not in self._registered_cells]
@@ -971,18 +972,8 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             )
             expected = {_engine_job_name(u.cell_id): self._engine_tp_sizes[u.cell_id] for u in need_init}
             registered = self._registrar.wait_for_engines(expected, timeout_s=self._registration_timeout_s)
-            all_eps = [*self._endpoint_table.values(), *registered.values()]
-            all_ep_sizes = {int(ep["ep_size"]) for eps in all_eps for ep in eps}
-            if len(all_ep_sizes) > 1:
-                raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(all_ep_sizes)}")
-            all_tp_shard_modes = {
-                bool(ep.get("tp_shard_non_expert", False)) for eps in all_eps for ep in eps if int(ep["tp_size"]) > 1
-            }
-            if len(all_tp_shard_modes) > 1:
-                raise ValueError(
-                    "[tpu-delta] mixed rollout tp_shard_non_expert values are not supported: "
-                    f"{sorted(all_tp_shard_modes)}"
-                )
+            all_eps = [ep for eps in (*self._endpoint_table.values(), *registered.values()) for ep in eps]
+            self._validate_endpoint_modes(all_eps)
             for u in need_init:
                 self._endpoint_table[u.cell_id] = registered[_engine_job_name(u.cell_id)]
                 self._registered_cells.add(u.cell_id)
@@ -993,6 +984,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         base_version = FULL_BASE_VERSION if is_full else self._committed_version
         target_version = 1 if is_full else self._committed_version + 1
         relay_enabled = is_full and self._can_relay_full(updaters)
+        initial_count = len(updaters)
         updaters = self._begin_receive_on_engines(
             updaters,
             base_version=base_version,
@@ -1000,6 +992,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             is_full=is_full,
             relay_enabled=relay_enabled,
         )
+        # If begin_receive dropped an engine, fall back to direct fanout (receivers ignore relay_next_addr on MSG_SHARD).
+        if relay_enabled and len(updaters) != initial_count:
+            relay_enabled = False
         return {
             "stream_id": self._stream_id,
             "base_version": base_version,
@@ -1007,7 +1002,6 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             "is_full": is_full,
             "endpoints": {u.cell_id: self._endpoint_table[u.cell_id] for u in updaters},
             "relay_root_cell_ids": [u.cell_id for u in updaters] if relay_enabled else None,
-            "relay_hops": len(updaters) - 1 if relay_enabled else 0,
         }
 
 

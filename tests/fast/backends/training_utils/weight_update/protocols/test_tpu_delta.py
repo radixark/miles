@@ -276,17 +276,41 @@ def test_registration_server_validates_tp_size_and_rank() -> None:
             with pytest.raises(urllib.error.HTTPError) as exc_info:
                 urllib.request.urlopen(req, timeout=2.0)
             assert exc_info.value.code == 400
-        with pytest.raises(ValueError, match="tp_shard_non_expert"):
-            srv.record(
+        for bad_val in ("yes", 1, None):
+            with pytest.raises(ValueError, match="tp_shard_non_expert"):
+                srv.record(
+                    {
+                        **base,
+                        "job_name": "j3",
+                        "tp_rank": 0,
+                        "tp_size": 2,
+                        "data_addr": "h:4",
+                        "tp_shard_non_expert": bad_val,
+                    }
+                )
+        # Unauthenticated HTTP POST with invalid tp_shard_non_expert returns 400 without poisoning _errors.
+        bad_req = urllib.request.Request(
+            f"http://{srv.address}/register",
+            data=json.dumps(
                 {
                     **base,
-                    "job_name": "j3",
-                    "tp_rank": 0,
+                    "stream_id": "wrong-stream-id",
+                    "job_name": "j0",
+                    "tp_rank": 1,
                     "tp_size": 2,
-                    "data_addr": "h:4",
+                    "data_addr": "h:9",
                     "tp_shard_non_expert": "yes",
                 }
-            )
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_req, timeout=2.0)
+        assert exc_info.value.code == 400
+        assert srv._errors == {}
+        srv.record({**base, "job_name": "j_default", "tp_rank": 0, "tp_size": 2, "data_addr": "h:6"})
+        assert srv._endpoints["j_default"][0]["tp_shard_non_expert"] is False
         srv.record(
             {**base, "job_name": "j4", "tp_rank": 0, "tp_size": 2, "data_addr": "h:5", "tp_shard_non_expert": True}
         )
@@ -298,8 +322,8 @@ def test_registration_server_validates_tp_size_and_rank() -> None:
 
 def test_route_shard_handles_replicated_dim1_and_grouped_ep_overlap() -> None:
     eps = [
-        {"data_addr": "h0:1", "ep_size": 2, "ep_rank": 0},
-        {"data_addr": "h1:2", "ep_size": 2, "ep_rank": 1},
+        {"data_addr": "h0:1", "tp_size": 2, "tp_rank": 0, "ep_size": 2, "ep_rank": 0, "tp_shard_non_expert": False},
+        {"data_addr": "h1:2", "tp_size": 2, "tp_rank": 1, "ep_size": 2, "ep_rank": 1, "tp_shard_non_expert": False},
     ]
     assert _route_shard(
         name="model.layers.0.input_layernorm.weight",
@@ -418,6 +442,20 @@ def test_route_shard_tp_shards_large_non_expert_tensors() -> None:
                 local_tensor=torch.zeros(258, 2048, dtype=torch.bfloat16),
                 block=None,
                 global_shape=[258, 2048],
+                rank=0,
+                endpoints=eps,
+            )
+        )
+        == 4
+    )
+    # Grouped expert >= 1 MiB with ep_size=1, tp_size>1 stays replicated (never TP-sharded).
+    assert (
+        len(
+            _route_shard(
+                name="model.layers.0.mlp.experts.gate_up_proj",
+                local_tensor=torch.zeros(16, 256, 256, dtype=torch.bfloat16),
+                block=None,
+                global_shape=[16, 256, 256],
                 rank=0,
                 endpoints=eps,
             )
@@ -596,7 +634,9 @@ def test_send_bucket_skips_d2h_for_replicated_weights_on_nonzero_rank() -> None:
         encoded, meta_by_key, routes = proto._build_routes_and_encode(
             proto._collected_weights,
             rank=1,
-            all_endpoints=[{"data_addr": "h:1", "tp_size": 1, "ep_size": 1, "ep_rank": 0}],
+            all_endpoints=[
+                {"data_addr": "h:1", "tp_size": 1, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": False}
+            ],
             is_full=True,
         )
         assert encoded == []
@@ -620,7 +660,9 @@ def test_hsdp_sends_each_shard_once_and_preserves_the_manifest(placements):
             encoded, _, destinations = proto._build_routes_and_encode(
                 proto._collected_weights,
                 rank=rank,
-                all_endpoints=[{"data_addr": "h:1", "tp_size": 1, "ep_size": 1, "ep_rank": 0}],
+                all_endpoints=[
+                    {"data_addr": "h:1", "tp_size": 1, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": False}
+                ],
                 is_full=True,
             )
             assert len(encoded) == len(proto._d2h_buffers) == len(destinations)
@@ -630,46 +672,112 @@ def test_hsdp_sends_each_shard_once_and_preserves_the_manifest(placements):
     assert sorted(routes) == [(0, 0, 2), (0, 2, 2)]
 
 
-def test_send_bucket_gathers_dim1_non_expert_when_tp_gt_1() -> None:
-    proto = UpdateWeightTpuDelta(_args())
-    proto._engine_tp_sizes = {"c0": 8}
-    dim1_tensor = torch.zeros(64, 32, dtype=torch.bfloat16)
-    gathered = torch.ones(64, 64, dtype=torch.bfloat16)
-    with (
-        _single_rank_dist(rank=0, world_size=2),
-        patch.object(proto_mod, "_fsdp_shard_block", return_value=_ShardBlock(dim=1, count=2, index=0)),
-        patch.object(proto_mod, "gather_full_param", return_value=gathered) as mock_gather,
-    ):
+def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
+    def _cpu_gather(t: torch.Tensor) -> torch.Tensor:
+        return t.redistribute(placements=[Replicate()] * t.device_mesh.ndim).to_local()
+
+    # Large dim-0-divisible Shard(1) non-expert is gathered and routed as TP dim-0 slices.
+    gather_calls = 0
+    routes = []
+    eps = [
+        {"data_addr": "tp0:1", "tp_size": 2, "tp_rank": 0, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": True},
+        {"data_addr": "tp1:2", "tp_size": 2, "tp_rank": 1, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": True},
+    ]
+
+    def _counting_gather(t: torch.Tensor) -> torch.Tensor:
+        nonlocal gather_calls
+        gather_calls += 1
+        return _cpu_gather(t)
+
+    for rank in range(4):
+        dist.init_process_group("fake", rank=rank, world_size=4, store=FakeStore())
+        try:
+            mesh = init_device_mesh("cpu", (2, 2))
+            proto = UpdateWeightTpuDelta(_args())
+            proto._engine_tp_sizes = {"c0": 2}
+            assert proto.begin_sync(1, lambda **_: iter(()))
+            large = DTensor.from_local(torch.ones(256, 1024, dtype=torch.bfloat16), mesh, (Replicate(), Shard(1)))
+            small = DTensor.from_local(torch.ones(64, 32, dtype=torch.bfloat16), mesh, (Replicate(), Shard(1)))
+            indiv = DTensor.from_local(torch.ones(257, 1024, dtype=torch.bfloat16), mesh, (Replicate(), Shard(1)))
+            with patch.object(proto_mod, "gather_full_param", side_effect=_counting_gather):
+                proto.send_bucket(
+                    [
+                        ("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", large),
+                        ("model.language_model.layers.0.small_qkv.weight", small),
+                        ("model.language_model.layers.0.indiv_qkv.weight", indiv),
+                    ]
+                )
+            by_name = {n: (t, b) for n, t, b in proto._collected_weights}
+            assert by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"][1] is None
+            assert tuple(by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"][0].shape) == (
+                256,
+                2048,
+            )
+            assert (
+                by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"][0].device.type == "meta"
+            ) == (rank != 0)
+            # Small (< 1 MiB) and dim-0-indivisible Shard(1) tensors keep block != None (no gather).
+            assert by_name["model.language_model.layers.0.small_qkv.weight"][1].dim == 1
+            assert by_name["model.language_model.layers.0.indiv_qkv.weight"][1].dim == 1
+            routes.extend(
+                _route_shard(
+                    name="model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                    local_tensor=by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"][0],
+                    block=None,
+                    global_shape=[256, 2048],
+                    rank=rank,
+                    endpoints=eps,
+                )
+            )
+        finally:
+            dist.destroy_process_group()
+    assert gather_calls == 4
+    assert routes == [("tp0:1", (0, 0, 128), None), ("tp1:2", (0, 128, 128), None)]
+
+    # tp_size == 1 never gathers Shard(1) non-experts.
+    dist.init_process_group("fake", rank=0, world_size=2, store=FakeStore())
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        proto = UpdateWeightTpuDelta(_args())
+        proto._engine_tp_sizes = {"c0": 1}
         assert proto.begin_sync(1, lambda **_: iter(()))
-        proto.send_bucket([("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", dim1_tensor)])
-    mock_gather.assert_called_once()
-    assert len(proto._collected_weights) == 1
-    assert proto._collected_weights[0][2] is None
-    assert tuple(proto._collected_weights[0][1].shape) == (64, 64)
+        large = DTensor.from_local(torch.ones(256, 1024, dtype=torch.bfloat16), mesh, (Shard(1),))
+        with patch.object(proto_mod, "gather_full_param") as mock_gather:
+            proto.send_bucket([("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", large)])
+        mock_gather.assert_not_called()
+    finally:
+        dist.destroy_process_group()
 
 
 def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
     seen_begin: dict[str, dict] = {}
-    sent_to: dict[str, int] = {"e0": 0, "e1": 0}
+    received_lock = threading.Condition()
+    received: dict[str, list[tuple[int, int | None, bytes]]] = {"e0": [], "e1": []}
+    handler_errors: list[BaseException] = []
     servers: list[socketserver.TCPServer] = []
     addrs: dict[str, str] = {}
 
-    def _make_engine(tag: str):
+    def _make_engine(tag: str, *, supports_relay: bool = True, ep_rank: int = 0, ep_size: int = 1):
         class _Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):
             allow_reuse_address = True
             daemon_threads = True
 
         class _H(socketserver.BaseRequestHandler):
             def handle(self) -> None:
-                while (frame := gap_byteplane.read_frame(self.request)) is not None:
-                    mtype, _sid, _bv, _tv, payload = frame
-                    if mtype == gap_byteplane.MSG_RELAY_SHARD:
-                        hops = gap_byteplane.RELAY_HOPS_STRUCT.unpack_from(payload, 0)[0]
-                        assert hops == 1
-                        sent_to[tag] += 1
-                    elif mtype == gap_byteplane.MSG_RELAY_DONE:
-                        hops = gap_byteplane.RELAY_HOPS_STRUCT.unpack_from(payload, 0)[0]
-                        assert hops == 1
+                try:
+                    while (frame := gap_byteplane.read_frame(self.request)) is not None:
+                        mtype, _sid, _bv, _tv, payload = frame
+                        if mtype in (gap_byteplane.MSG_RELAY_SHARD, gap_byteplane.MSG_RELAY_DONE):
+                            hops = gap_byteplane.RELAY_HOPS_STRUCT.unpack_from(payload, 0)[0]
+                            inner = bytes(payload[gap_byteplane.RELAY_HOPS_STRUCT.size :])
+                        else:
+                            hops = None
+                            inner = bytes(payload)
+                        with received_lock:
+                            received[tag].append((mtype, hops, inner))
+                            received_lock.notify_all()
+                except BaseException as exc:  # noqa: BLE001
+                    handler_errors.append(exc)
 
         srv = _Srv(("127.0.0.1", 0), _H)
         addrs[tag] = f"127.0.0.1:{srv.server_address[1]}"
@@ -690,9 +798,9 @@ def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
                                 "stream_id": payload["stream_id"],
                                 "tp_rank": 0,
                                 "tp_size": 1,
-                                "ep_rank": 0,
-                                "ep_size": 1,
-                                "supports_relay": True,
+                                "ep_rank": ep_rank,
+                                "ep_size": ep_size,
+                                "supports_relay": supports_relay,
                                 "data_addr": addrs[tag],
                             }
                         ).encode("utf-8"),
@@ -703,6 +811,12 @@ def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
                         assert resp.status == 200
                 elif handler == "tpu_delta.begin_receive":
                     seen_begin[tag] = dict(payload)
+                elif handler == "tpu_delta.install":
+                    if payload["target_version"] == 1 and tag == "e0":
+                        deadline = time.monotonic() + 5.0
+                        with received_lock:
+                            while len(received["e0"]) < 2 and time.monotonic() < deadline:
+                                received_lock.wait(timeout=0.1)
                 return {"success": True}
 
         return _FakeEngine()
@@ -719,13 +833,72 @@ def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
                 proto.required_placement,
                 "all",
             )
+            w0 = torch.ones(8, 8, dtype=torch.bfloat16)
             assert proto.begin_sync(1, lambda **_: iter(()))
-            proto.send_bucket([("w", torch.ones(8, 8, dtype=torch.bfloat16))])
+            proto.send_bucket([("w", w0)])
             proto.after_base_weights()
+            assert handler_errors == []
+            assert seen_begin["e0"]["relay_next_by_tp"] == [addrs["e1"]]
+            assert seen_begin["e1"]["relay_next_by_tp"] == [addrs["e0"]]
+            assert len(received["e0"]) == 2
+            assert len(received["e1"]) == 0
+            assert received["e0"][0][0] == gap_byteplane.MSG_RELAY_SHARD
+            assert received["e0"][0][1] == 1
+            meta, body = gap_byteplane.decode_shard_payload(received["e0"][0][2])
+            assert meta["name"] == "w"
+            assert body.tobytes() == w0.view(torch.uint8).numpy().tobytes()
+            assert received["e0"][1][0] == gap_byteplane.MSG_RELAY_DONE
+            assert received["e0"][1][1] == 1
+            assert gap_byteplane.SYNC_DONE_STRUCT.unpack(received["e0"][1][2]) == (0, 1)
+
+            # Delta sync after a relayed full sync sends directly to both engines without relay_next_by_tp.
+            seen_begin.clear()
+            received["e0"].clear()
+            received["e1"].clear()
+            w1 = w0.clone()
+            w1[0, 0] = 2.0
+            assert proto.begin_sync(2, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            deadline = time.monotonic() + 5.0
+            with received_lock:
+                while (len(received["e0"]) < 2 or len(received["e1"]) < 2) and time.monotonic() < deadline:
+                    received_lock.wait(timeout=0.1)
+            assert "relay_next_by_tp" not in seen_begin["e0"]
+            assert "relay_next_by_tp" not in seen_begin["e1"]
+            assert received["e0"][0][0] == gap_byteplane.MSG_SHARD
+            assert received["e1"][0][0] == gap_byteplane.MSG_SHARD
+            assert received["e0"][1][0] == gap_byteplane.MSG_SYNC_DONE
+            assert received["e1"][1][0] == gap_byteplane.MSG_SYNC_DONE
+
+            # Fallback to direct fanout when any engine lacks supports_relay or lane layouts differ.
+            proto.connect(
+                [_make_engine("e0", supports_relay=True), _make_engine("e1", supports_relay=False)],
+                [1, 1],
+                [0, 1],
+                ["e0", "e1"],
+                None,
+                proto.required_placement,
+                "all",
+            )
+            seen_begin.clear()
+            assert proto.begin_sync(3, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert "relay_next_by_tp" not in seen_begin["e0"]
+            assert "relay_next_by_tp" not in seen_begin["e1"]
+
+            # Errored updaters are filtered out before _can_relay_full reads _endpoint_table.
+            e0 = _make_engine("e0")
+            e1 = _make_engine("e1")
+            proto.connect([e0, e1], [1, 1], [0, 1], ["e0", "e1"], None, proto.required_placement, "all")
+            proto.cell_updaters_of_cell_id["e1"]._error = RuntimeError("down")
+            seen_begin.clear()
+            assert proto.begin_sync(4, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert "relay_next_by_tp" not in seen_begin["e0"]
             proto.shutdown()
-        assert sent_to == {"e0": 1, "e1": 0}
-        assert seen_begin["e0"]["relay_next_by_tp"] == [addrs["e1"]]
-        assert seen_begin["e1"]["relay_next_by_tp"] == [addrs["e0"]]
     finally:
         for srv in servers:
             srv.shutdown()
