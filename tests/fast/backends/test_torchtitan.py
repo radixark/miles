@@ -125,6 +125,13 @@ def test_the_sequence_must_cover_the_rotary_tables(monkeypatch):
     validate_torchtitan_args(_args(seq_length=16384, max_seq_len=None, rollout_max_response_len=8192))
 
 
+def test_row_norm_projection_requires_inkling2(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="--titan-row-norm-projection"):
+        validate_torchtitan_args(_args(titan_row_norm_projection=True))
+    validate_torchtitan_args(_args(titan_model_name="inkling2", titan_row_norm_projection=True))
+
+
 def test_an_async_save_of_lora_adapters_is_refused(monkeypatch):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     with pytest.raises(ValueError, match="drop --async-save"):
@@ -2106,8 +2113,3 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
         fake_trainer.parallelism = SimpleNamespace(get_optional_mesh=lambda axis: object() if axis == "pp" else None)
         with pytest.raises(NotImplementedError, match="does not support PP"):
             list(iterator.iter_hf_weights(None))
-
-
-def test_row_norm_projection_requires_inkling2():
-    with pytest.raises(ValueError, match="--titan-row-norm-projection"):
-        validate_torchtitan_args(_args(titan_row_norm_projection=True))
