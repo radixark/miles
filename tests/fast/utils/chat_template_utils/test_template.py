@@ -73,6 +73,7 @@ def _make_serving(tokenizer) -> OpenAIServingChat:
     # sglang v0.5.23 renders through a Python chat template when one is loaded; a
     # MagicMock attribute would select that path, while HF Jinja templates have None.
     serving.template_manager.python_chat_template = None
+    serving.template_manager.reasoning_config = None
     serving.use_dpsk_v32_encoding = False
     serving.chat_encoding_spec = None
     serving.is_gpt_oss = False
