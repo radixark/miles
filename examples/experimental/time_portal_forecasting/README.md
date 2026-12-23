@@ -22,7 +22,8 @@ to a chosen instant. Without that gate the model would look the answer up instea
 
 The example runs on one node with eight H200 GPUs.
 
-Put an Epochal API key in `~/.config/epochal/api_key`, or name another file in `EPOCHAL_API_KEY_FILE`. Check that your agreement with Epochal allows training on its results; the
+Put an Epochal API key in `~/.config/epochal/api_key`, or name another file in `EPOCHAL_API_KEY_FILE`. Check that your
+agreement with Epochal allows training on its results; the
 [default terms](https://epochal.com/legal/terms-of-service) do not.
 
 ```bash
