@@ -24,7 +24,11 @@ from unittest.mock import MagicMock
 
 import pytest
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.entrypoints.openai.serving_chat import (
+    OpenAIServingChat,
+    is_mistral_common_tokenizer,
+    jinja_template_reads_reasoning_content,
+)
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from tests.ci.ci_register import register_cpu_ci
 from transformers import AutoTokenizer
@@ -73,7 +77,9 @@ def _make_serving(tokenizer) -> OpenAIServingChat:
     serving.is_gpt_oss = False
     serving.is_gemma4 = False
     serving.is_minimax_m3 = False
+    serving.is_gigachat4 = False
     serving.is_qwen4_tokenizer = any(cls.__name__.startswith("Qwen4Tokenizer") for cls in type(tokenizer).__mro__)
+    serving.uses_qwen4_thinking_kwargs = serving.is_qwen4_tokenizer
     # sglang v0.5.23 routes only adapter-backed specs (dsv4, dsv41, inkling)
     # through ``_encoding_adapter``; the Jinja and dsv32 paths tested here have none.
     serving._encoding_adapter = None
@@ -92,8 +98,11 @@ def _make_serving(tokenizer) -> OpenAIServingChat:
     # encode site. __init__ always sets this; mirror it here so _process_messages
     # takes the real production path instead of hitting AttributeError.
     serving._tokenizer_auto_adds_specials = len(tokenizer.encode("")) > 0
-    serving._prompt_text_round_trip_is_lossy = serving._probe_prompt_text_round_trip()
-    serving._template_reads_reasoning_content = serving._chat_template_reads_reasoning_content()
+    serving._prompt_text_round_trip_is_lossy = serving.is_qwen4_tokenizer or serving._probe_prompt_text_round_trip()
+    serving._uses_mistral_common_tokenizer = is_mistral_common_tokenizer(tokenizer)
+    serving._template_reads_reasoning_content = jinja_template_reads_reasoning_content(
+        serving._default_chat_template()
+    )
     serving._chat_template_cache = OrderedDict()
     return serving
 

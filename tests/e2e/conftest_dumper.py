@@ -155,12 +155,16 @@ patches:
           dumper.dump('mlp_output', hidden_states, dims=mlp_output_dims)
 
   # --- attention internals ---
-  - target: sglang.srt.models.qwen3_moe.Qwen3MoeAttention.forward_core
+  # Dump attn_q/attn_v in RadixAttention.forward after deferred RoPE (positions is not None)
+  # so attn_q is post-RoPE on both fused and non-fused QK-norm+RoPE paths.
+  - target: sglang.srt.layers.radix_attention.RadixAttention.forward
     edits:
-      - match: "attn_output = self.attn(q, k, v, fb, positions=positions)"
+      - match: "if k is not None:"
         prepend: |
           dumper.dump('attn_q', q, dims='t (num_heads*head_dim)[tp]')
           dumper.dump('attn_v', v, dims='t (num_kv_heads*head_dim)[tp]')
+  - target: sglang.srt.models.qwen3_moe.Qwen3MoeAttention.forward_core
+    edits:
       - match: "output, _ = self.o_proj(attn_output)"
         prepend: "dumper.dump('attn_pre_o_proj', attn_output, dims='t (num_heads*head_dim)[tp]')"
 
