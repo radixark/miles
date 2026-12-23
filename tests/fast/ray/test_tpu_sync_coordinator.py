@@ -143,10 +143,11 @@ def _args(**overrides) -> Namespace:
     return Namespace(**defaults)
 
 
-def _staged(version_tag: str = "a", *, num_ranks: int = 1) -> StagedWeights:
+def _staged(version_tag: str = "a", *, num_ranks: int = 1, skip_d2h: bool = False) -> StagedWeights:
     return StagedWeights(
         manifest=((f"model.layers.0.weight_{version_tag}", (4, 8), "bfloat16"),),
         num_trainer_ranks=num_ranks,
+        skip_d2h=skip_d2h,
     )
 
 
@@ -185,7 +186,7 @@ def _patch_coordinator_runtime(ctrl: _FakeController):
 
 def test_public_api_is_minimal() -> None:
     public_attrs = {name for name in vars(TpuSyncCoordinator) if not name.startswith("_")}
-    assert public_attrs == {"controller_address", "publish", "close"}
+    assert public_attrs == {"controller_address", "can_overlap", "publish", "close"}
 
 
 @pytest.mark.parametrize(
@@ -498,3 +499,100 @@ async def test_verify_engine_version_skips_failed_cells() -> None:
     await verify_engine_version(info, failed_cell_ids=("cell-0",), weight_version=5)
     with pytest.raises(RuntimeError, match="Weight version mismatch"):
         await verify_engine_version(info, failed_cell_ids=("cell-0",), weight_version=6)
+
+
+async def test_can_overlap_lifecycle_and_skip_d2h_contract() -> None:
+    ctrl = _FakeController()
+    eng = _FakeEngine(ctrl, cell_id="cell-0")
+    info = _info([eng], hashes={"cell-0": "h1"})
+    coord = TpuSyncCoordinator(_args())
+    try:
+        with _patch_coordinator_runtime(ctrl):
+            assert not coord.can_overlap(info)
+            with pytest.raises(RuntimeError, match="skip_d2h requires a prior completed transfer"):
+                await coord.publish(info, _staged(skip_d2h=True), weight_version=1)
+
+            await coord.publish(info, _staged("a"), weight_version=1)
+            assert ctrl.transfers[-1]["skip_d2h"] is False
+            assert coord.can_overlap(info)
+            assert not coord.can_overlap(_info([eng], hashes={"cell-0": "h2"}))
+
+            with pytest.raises(RuntimeError, match="skip_d2h requires a prior completed transfer"):
+                await coord.publish(info, _staged("b", skip_d2h=True), weight_version=2)
+
+            out = await coord.publish(info, _staged("a", skip_d2h=True), weight_version=2)
+            assert ctrl.transfers[-1]["skip_d2h"] is True
+            assert "tpu_sync/rollout_paused_wall_s" in dict(out.metrics)
+
+            # A failed publish clears overlap eligibility even without timeout.
+            eng.fail_handlers.add("tpu_sync.install")
+            with pytest.raises(ConnectionError):
+                await coord.publish(info, _staged("a", skip_d2h=True), weight_version=3)
+            assert not coord.can_overlap(info)
+    finally:
+        coord.close()
+    assert not coord.can_overlap(info)
+
+
+async def test_skip_d2h_transfer_first_ordering_when_keeping_staging_hbm() -> None:
+    events: list[str] = []
+
+    def _make_transfer(_kw):
+        events.append("transfer_start")
+        return _FakeTransfer()
+
+    ctrl = _FakeController(transfer_factory=_make_transfer)
+    eng = _FakeEngine(ctrl, cell_id="cell-0", events=events)
+    info = _info([eng])
+    coord = TpuSyncCoordinator(_args(tpu_sync_release_staging_hbm=False))
+    try:
+        with _patch_coordinator_runtime(ctrl):
+            await coord.publish(info, _staged(), weight_version=1)
+
+            # Blocking sync #2 stays pause-first even when release_staging_hbm=False.
+            events.clear()
+            await coord.publish(info, _staged(skip_d2h=False), weight_version=2)
+            assert events.index("pause:cell-0:in_place") < events.index("transfer_start")
+
+            # Overlapped sync #3 transfers before pausing engines.
+            events.clear()
+            await coord.publish(info, _staged(skip_d2h=True), weight_version=3)
+            assert events == [
+                "transfer_start",
+                "pause:cell-0:in_place",
+                "begin:cell-0:target:True",
+                "tpu_sync.install:cell-0",
+                "end:cell-0",
+                "set_version:cell-0:3",
+                "resume:cell-0",
+            ]
+            assert ctrl.transfers[-1]["skip_d2h"] is True
+    finally:
+        coord.close()
+
+
+async def test_transfer_first_failure_before_pause_leaves_engines_unpaused_and_poisons_on_timeout() -> None:
+    call_count = 0
+
+    def _make_transfer(_kw):
+        nonlocal call_count
+        call_count += 1
+        return _FakeTransfer(delay_s=0.0 if call_count == 1 else 5.0)
+
+    events: list[str] = []
+    ctrl = _FakeController(transfer_factory=_make_transfer)
+    eng = _FakeEngine(ctrl, cell_id="cell-0", events=events)
+    info = _info([eng])
+    coord = TpuSyncCoordinator(_args(tpu_sync_release_staging_hbm=False, update_weight_engine_request_timeout=0.05))
+    try:
+        with _patch_coordinator_runtime(ctrl):
+            await coord.publish(info, _staged(), weight_version=1)
+            events.clear()
+            with pytest.raises(TimeoutError, match="timed out after 0.05s"):
+                await coord.publish(info, _staged(skip_d2h=True), weight_version=2)
+            assert events == []
+            assert not coord.can_overlap(info)
+            with pytest.raises(RuntimeError, match="poisoned"):
+                _ = coord.controller_address
+    finally:
+        coord.close()

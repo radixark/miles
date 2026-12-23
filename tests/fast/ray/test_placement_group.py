@@ -1926,7 +1926,7 @@ class TestCoordinatedWeightUpdate:
         )
 
     @staticmethod
-    def _staged_output(*, version: int = 4) -> WeightUpdateOutput:
+    def _staged_output(*, version: int = 4, skip_d2h: bool = False) -> WeightUpdateOutput:
         return WeightUpdateOutput(
             weight_version=version,
             failed_cell_ids=(),
@@ -1935,6 +1935,7 @@ class TestCoordinatedWeightUpdate:
             staged_weights=StagedWeights(
                 manifest=(("model.layers.0.weight", (4, 8), "bfloat16"),),
                 num_trainer_ranks=2,
+                skip_d2h=skip_d2h,
             ),
         )
 
@@ -2233,3 +2234,58 @@ class TestCoordinatedWeightUpdate:
         assert all(isinstance(e.source, TrainerControllerProcessIdentity) for e in result_events)
         assert len(settled_published_updates(logged)) == 1
         assert run_analysis(tmp_path) == []
+
+    async def test_overlapped_update_skips_release_and_duplicate_version_notify(self) -> None:
+        from miles.ray.placement_group import finish_coordinated_weight_update, start_coordinated_weight_update
+
+        info = self._info()
+        actor = MagicMock(
+            stage_weights=AsyncMock(return_value=self._staged_output(version=2, skip_d2h=True)),
+            release_staged_weights=AsyncMock(),
+            log_weight_update_result=AsyncMock(),
+        )
+        coordinator = MagicMock()
+        coordinator.controller_address = "10.0.0.1:5000"
+        coordinator.can_overlap.return_value = True
+        coordinator.publish = AsyncMock(return_value=WeightUpdateOutput(weight_version=2, failed_cell_ids=()))
+        inference = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(return_value=[]),
+            abort_update_weights=AsyncMock(),
+        )
+        executor = MagicMock(set_weight_version=AsyncMock())
+
+        pending = await start_coordinated_weight_update(
+            self._args(), actor, inference, coordinator=coordinator, rollout_id=0, allow_overlap=True
+        )
+        assert actor.stage_weights.await_args.kwargs["d2h_and_unbind"] is True
+
+        await finish_coordinated_weight_update(
+            self._args(),
+            actor,
+            executor,
+            inference,
+            coordinator=coordinator,
+            pending=pending,
+            notify_rollout_version=False,
+        )
+        actor.release_staged_weights.assert_not_awaited()
+        executor.set_weight_version.assert_not_awaited()
+        actor.log_weight_update_result.assert_awaited_once()
+        inference.end_update_weights.assert_awaited_once()
+
+    async def test_start_coordinated_passes_false_when_coordinator_cannot_overlap(self) -> None:
+        from miles.ray.placement_group import start_coordinated_weight_update
+
+        info = self._info()
+        actor = MagicMock(stage_weights=AsyncMock(return_value=self._staged_output(version=1, skip_d2h=False)))
+        coordinator = MagicMock()
+        coordinator.controller_address = "10.0.0.1:5000"
+        coordinator.can_overlap.return_value = False
+        inference = MagicMock(start_update_weights=AsyncMock(return_value=info), abort_update_weights=AsyncMock())
+
+        pending = await start_coordinated_weight_update(
+            self._args(), actor, inference, coordinator=coordinator, rollout_id=0, allow_overlap=True
+        )
+        assert actor.stage_weights.await_args.kwargs["d2h_and_unbind"] is False
+        assert pending.staged_weights.skip_d2h is False

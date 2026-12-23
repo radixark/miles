@@ -33,6 +33,13 @@ class TestWhatARolloutHandsToTheDriver:
         assert isinstance(restored.data_ref, _MooncakeStoreObjectRef)
         assert restored == pack
 
+    def test_get_accepts_refresh_inference_state_over_rpc(self):
+        spec = collect_rpc_method_specs(RolloutExecutor)["get"]
+        decoded = spec.serializer.decode_query(
+            spec.serializer.encode_query({"rollout_id": 2, "refresh_inference_state": False})
+        )
+        assert decoded == {"rollout_id": 2, "trainer_model_id": None, "refresh_inference_state": False}
+
     def test_a_sharded_rollout_arrives_as_a_list_of_store_references(self):
         """With --delay-split-train-data-by-dp off the driver receives one reference per dp rank."""
         refs = [_MooncakeStoreObjectRef(payload={"key": f"store/{index}"}) for index in range(3)]

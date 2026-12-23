@@ -479,6 +479,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
         controller_address: str,
         *,
         export_dir: str | None = None,
+        d2h_and_unbind: bool = False,
     ) -> WeightUpdateOutput:
         protocol = self.weight_updater.protocol
         if not isinstance(protocol, UpdateWeightTpuSync):
@@ -486,7 +487,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
         self.weight_updater.reconnect_if_needed(info)
         print_memory("before stage_weights")
         next_version = self._published_weight_version + 1
-        protocol.configure_stage(controller_address=controller_address)
+        protocol.configure_stage(controller_address=controller_address, d2h_and_unbind=d2h_and_unbind)
         Timer().start("update_weights")
         self._update_weights_timer_active = True
         try:
@@ -502,6 +503,11 @@ class TorchNativeTrainRayActor(TrainRayActor):
             Timer().end("update_weights")
             raise
         print_memory("after stage_weights")
+        if staged_weights.skip_d2h:
+            # Trainer already copied weights to host staging DRAM and unbound HBM; close the
+            # timer now so overlapped training is not billed to perf/update_weights_time.
+            self._update_weights_timer_active = False
+            Timer().end("update_weights")
         # Keep _published_weight_version on the trainer so save_model() stays unchanged: saves only run
         # after publish settles, and a failed publish stops the run without saving.
         self._published_weight_version = next_version

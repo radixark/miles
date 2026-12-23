@@ -39,6 +39,27 @@ def _sync_accelerator() -> None:
         torch.accelerator.synchronize()
 
 
+def _run_d2h(synchronizer) -> None:
+    future = synchronizer.d2h()
+    if future is None:
+        raise RuntimeError(
+            "[tpu-sync] WeightSynchronizer.d2h() returned None instead of a RaidenFuture; "
+            "upgrade tpu-sync-torch to use --tpu-sync-return-after-d2h"
+        )
+    future.wait()
+    if not future.ok():
+        raise RuntimeError(f"[tpu-sync] D2H failed: {future.error_message()}")
+
+
+def _all_ranks_true(flag: bool) -> bool:
+    world = dist.get_world_size()
+    if world <= 1:
+        return flag
+    flags: list[bool | None] = [None] * world
+    dist.all_gather_object(flags, flag, group=get_gloo_group())
+    return all(bool(item) for item in flags)
+
+
 class _ShardBlock(NamedTuple):
     """Single-axis even shard owned by this rank: slice ``index`` of ``count`` along ``dim``."""
 
@@ -122,6 +143,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._signature: list[tuple] | None = None
         self._controller_address: str | None = None
         self._stage_configured = False
+        self._d2h_and_unbind = False
         self._staged_weights: StagedWeights | None = None
         self._collected_weights: list[_LocalWeight] = []
         self._iter_t0: float | None = None
@@ -142,7 +164,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self.group_name = "miles-tpu-sync"
         self.is_sender = True
 
-    def configure_stage(self, *, controller_address: str) -> None:
+    def configure_stage(self, *, controller_address: str, d2h_and_unbind: bool = False) -> None:
         """Configure the upcoming staging pass against the orchestrator's controller."""
         if not controller_address:
             raise ValueError("[tpu-sync] controller_address must be non-empty")
@@ -152,6 +174,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             # Force re-registration of trainer work units when attached to a new controller instance.
             self._signature = None
         self._controller_address = controller_address
+        self._d2h_and_unbind = d2h_and_unbind
         self._staged_weights = None
         self._stage_configured = True
 
@@ -168,6 +191,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         finally:
             self._weights_bound = False
             self._stage_configured = False
+            self._d2h_and_unbind = False
             self._staged_weights = None
             self._collected_weights.clear()
             self._iter_t0 = None
@@ -241,46 +265,88 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             manifest = tuple((name, tuple(shape), weight_dtypes[name]) for name, shape in weight_shapes.items())
 
             with agree_on_failure_context(context="[tpu-sync] bind weights"):
-                self._bind(local_weights)
-            # Ensure every trainer rank has finished bind_weights() before the coordinator calls start_transfer().
-            dist.barrier(group=get_gloo_group())
+                reused_signature = self._bind(local_weights)
             t_bind = time.perf_counter()
 
-            # Keep Python references to the bound local tensors alive in ``self._collected_weights`` until
-            # ``unbind_weights()`` runs after the orchestrator finishes publishing this sync.
+            skip_d2h = False
+            t_d2h = t_bind
+            t_unbind = t_bind
+            if self._d2h_and_unbind and _all_ranks_true(reused_signature):
+                # Copy into host staging DRAM and release device HBM before returning so training
+                # can resume while the coordinator publishes from host memory with skip_d2h=True.
+                with agree_on_failure_context(context="[tpu-sync] d2h"):
+                    _run_d2h(self._synchronizer)
+                t_d2h = time.perf_counter()
+                self._synchronizer.unbind_weights()
+                self._weights_bound = False
+                self._collected_weights.clear()
+                dist.barrier(group=get_gloo_group())
+                t_unbind = time.perf_counter()
+                skip_d2h = True
+            else:
+                # Ensure every trainer rank has finished bind_weights() before the coordinator calls start_transfer().
+                dist.barrier(group=get_gloo_group())
+                t_bind = time.perf_counter()
+
+            # When skip_d2h is False, keep Python references to bound local tensors alive in
+            # ``self._collected_weights`` until ``unbind_weights()`` runs after publish.
             self._staged_weights = StagedWeights(
                 manifest=manifest,
                 num_trainer_ranks=dist.get_world_size(),
+                skip_d2h=skip_d2h,
             )
         except BaseException:
             self.unbind_weights()
             raise
         finally:
             self._stage_configured = False
+            self._d2h_and_unbind = False
             self._iter_t0 = None
 
         if dist.get_rank() == 0:
-            self._last_stage_s = t_bind - t0
-            self.update_weight_metrics.update(
-                {
-                    "tpu_sync/iter_local_s": t_iter - t0,
-                    "tpu_sync/bind_s": t_bind - t_iter,
-                }
-            )
-            logger.info(
-                "[tpu-sync] staged %d tensors (iter=%.3fs bind=%.3fs)",
-                len(manifest),
-                t_iter - t0,
-                t_bind - t_iter,
-            )
+            if skip_d2h:
+                exposed_s = t_unbind - t0
+                self.update_weight_metrics.update(
+                    {
+                        "tpu_sync/iter_local_s": t_iter - t0,
+                        "tpu_sync/bind_s": t_bind - t_iter,
+                        "tpu_sync/d2h_s": t_d2h - t_bind,
+                        "tpu_sync/unbind_s": t_unbind - t_d2h,
+                        "tpu_sync/exposed_s": exposed_s,
+                    }
+                )
+                logger.info(
+                    "[tpu-sync] staged %d tensors (skip_d2h=True exposed=%.3fs "
+                    "iter=%.3fs bind=%.3fs d2h=%.3fs unbind=%.3fs)",
+                    len(manifest),
+                    exposed_s,
+                    t_iter - t0,
+                    t_bind - t_iter,
+                    t_d2h - t_bind,
+                    t_unbind - t_d2h,
+                )
+            else:
+                self._last_stage_s = t_bind - t0
+                self.update_weight_metrics.update(
+                    {
+                        "tpu_sync/iter_local_s": t_iter - t0,
+                        "tpu_sync/bind_s": t_bind - t_iter,
+                    }
+                )
+                logger.info(
+                    "[tpu-sync] staged %d tensors (iter=%.3fs bind=%.3fs)",
+                    len(manifest),
+                    t_iter - t0,
+                    t_bind - t_iter,
+                )
 
-    def _bind(self, local_weights: list[_LocalWeight]) -> None:
+    def _bind(self, local_weights: list[_LocalWeight]) -> bool:
         signature = [(name, tuple(t.shape), t.dtype, block) for name, t, block in local_weights]
         tensors = [[t] for _, t, _ in local_weights]
         if signature == self._signature:
             self._synchronizer.bind_weights(tensors)
             self._weights_bound = True
-            return
+            return True
         bind_ip = NodeProbeMixin._get_node_ip()
         self._synchronizer = _new_weight_synchronizer(tensors, parallelism=self._parallelism, bind_ip=bind_ip)
         self._weights_bound = True
@@ -297,6 +363,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             mesh_axes=["fsdp", "tp"],
         )
         self._signature = signature
+        return False
 
 
 def _gather_and_validate_manifest(

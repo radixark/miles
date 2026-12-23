@@ -554,6 +554,7 @@ async def _commit_weight_update(
     rollout_id: int | None,
     trainer_model_id: str | None,
     replay_checkpoint_dir: str | None,
+    notify_rollout_version: bool = True,
 ) -> int | None:
     try:
         checksum_results = await inference_controller.end_update_weights(
@@ -583,9 +584,18 @@ async def _commit_weight_update(
         snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
     )
 
-    if output.weight_version is not None:
+    if notify_rollout_version and output.weight_version is not None:
         await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
     return output.weight_version
+
+
+async def abort_coordinated_weight_update(
+    inference_controller: BaseWorkerHandle, pending: PendingWeightUpdate
+) -> None:
+    """Release the inference update lock and temporary replay directory for an unstarted pending update."""
+    if pending.replay_checkpoint_dir is not None:
+        shutil.rmtree(pending.replay_checkpoint_dir, ignore_errors=True)
+    await inference_controller.abort_update_weights()
 
 
 async def start_coordinated_weight_update(
@@ -597,6 +607,7 @@ async def start_coordinated_weight_update(
     rollout_id: int | None = None,
     trainer_model_id: str | None = None,
     export_dir: str | None = None,
+    allow_overlap: bool = False,
 ) -> PendingWeightUpdate:
     """Acquire the inference update lock and stage weights on the trainer without committing a version."""
     controller_address = coordinator.controller_address
@@ -615,6 +626,7 @@ async def start_coordinated_weight_update(
             controller_address=controller_address,
             rollout_id=rollout_id,
             export_dir=export_dir,
+            d2h_and_unbind=allow_overlap and coordinator.can_overlap(info),
         )
         if staged_output.weight_version is None or staged_output.staged_weights is None:
             raise RuntimeError("stage_weights must return both a candidate weight version and StagedWeights metadata")
@@ -631,7 +643,11 @@ async def start_coordinated_weight_update(
         if replay_checkpoint_dir is not None:
             # a failed export may have written part of the checkpoint, or nothing
             shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
-        if staged_output is not None and staged_output.staged_weights is not None:
+        if (
+            staged_output is not None
+            and staged_output.staged_weights is not None
+            and not staged_output.staged_weights.skip_d2h
+        ):
             await _release_staged_weights_safe(actor_model, primary_error=error)
         await inference_controller.abort_update_weights()
         raise
@@ -655,6 +671,7 @@ async def finish_coordinated_weight_update(
     *,
     coordinator: TpuSyncCoordinator,
     pending: PendingWeightUpdate,
+    notify_rollout_version: bool = True,
 ) -> int | None:
     """Publish staged weights through ``coordinator`` and commit the resulting version."""
     info = pending.info
@@ -676,7 +693,8 @@ async def finish_coordinated_weight_update(
             primary_error = error
             raise
         finally:
-            await _release_staged_weights_safe(actor_model, primary_error=primary_error, metrics=publish_metrics)
+            if not pending.staged_weights.skip_d2h:
+                await _release_staged_weights_safe(actor_model, primary_error=primary_error, metrics=publish_metrics)
 
         if info.engine_cell_ids and set(published.failed_cell_ids) == set(info.engine_cell_ids):
             raise NonRetryableError("No inference cell received the weights")
@@ -707,6 +725,7 @@ async def finish_coordinated_weight_update(
         rollout_id=pending.rollout_id,
         trainer_model_id=pending.trainer_model_id,
         replay_checkpoint_dir=pending.replay_checkpoint_dir,
+        notify_rollout_version=notify_rollout_version,
     )
 
 

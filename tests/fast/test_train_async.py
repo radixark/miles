@@ -574,3 +574,182 @@ async def test_tpu_sync_coordinator_is_passed_and_closed_on_exit(monkeypatch: py
 
     assert seen == [fake_coord]
     assert events.index("update") < events.index("coord_close") < events.index("executor_dispose")
+
+
+class TestTpuSyncOverlap:
+    @staticmethod
+    def _patch_overlap(
+        monkeypatch: pytest.MonkeyPatch,
+        args: SimpleNamespace,
+        events: list[str],
+        *,
+        skip_d2h_by_rid: dict[int, bool] | None = None,
+        finish_gates: dict[int, asyncio.Event] | None = None,
+        finish_errors: dict[int, BaseException] | None = None,
+        set_version_error: BaseException | None = None,
+    ) -> SimpleNamespace:
+        from miles.ray.placement_group import PendingWeightUpdate
+        from miles.ray.rollout.inference_controller import UpdatableEngines
+        from miles.ray.train_actor import StagedWeights, WeightUpdateOutput
+
+        components = _install_driver_fakes(monkeypatch, args, events)
+        get_refresh_flags: list[tuple[int, bool]] = []
+        orig_get = components.rollout_executor._get
+
+        async def _get(rollout_id: int, *, refresh_inference_state: bool = True) -> RolloutDataPack:
+            get_refresh_flags.append((rollout_id, refresh_inference_state))
+            return await orig_get(rollout_id, refresh_inference_state=refresh_inference_state)
+
+        async def _set_weight_version(version: int) -> None:
+            events.append(f"set_version:{version}")
+            if set_version_error is not None:
+                raise set_version_error
+
+        components.rollout_executor.get = FakeRemoteMethod(_get)
+        components.rollout_executor.set_weight_version = FakeRemoteMethod(_set_weight_version)
+        components.get_refresh_flags = get_refresh_flags
+
+        fake_coord = SimpleNamespace(close=lambda: events.append("coord_close"))
+        monkeypatch.setattr(train_async_driver, "create_tpu_sync_coordinator", lambda _args: fake_coord)
+
+        async def _initial_update(_args, _model, _exec, _ic, *, tpu_sync_coordinator=None, **_kw) -> None:
+            assert tpu_sync_coordinator is fake_coord
+            events.append("initial_update")
+
+        monkeypatch.setattr(train_async_driver, "update_weights", _initial_update)
+
+        async def _start(_args, _actor, _ic, *, coordinator, rollout_id=None, export_dir=None, allow_overlap=False):
+            assert allow_overlap is True
+            events.append(f"stage:{rollout_id}")
+            skip = (skip_d2h_by_rid or {}).get(rollout_id, True)
+            version = (rollout_id or 0) + 2
+            staged = StagedWeights(manifest=(("w", (2, 2), "bfloat16"),), num_trainer_ranks=1, skip_d2h=skip)
+            return PendingWeightUpdate(
+                info=UpdatableEngines([], [], [], [], {}),
+                staged_output=WeightUpdateOutput(weight_version=version, failed_cell_ids=(), staged_weights=staged),
+                staged_weights=staged,
+                rollout_id=rollout_id,
+                trainer_model_id=None,
+                replay_checkpoint_dir=None,
+                deadline=1e18,
+            )
+
+        async def _finish(
+            _args, _actor, _exec, _ic, *, coordinator, pending, notify_rollout_version=True
+        ) -> int | None:
+            rid = pending.rollout_id
+            events.append(f"publish_start:{rid}:{notify_rollout_version}")
+            if finish_gates and rid in finish_gates:
+                await finish_gates[rid].wait()
+            if finish_errors and rid in finish_errors:
+                events.append(f"publish_fail:{rid}")
+                raise finish_errors[rid]
+            events.append(f"publish_done:{rid}")
+            return pending.staged_output.weight_version
+
+        async def _abort(_ic, pending) -> None:
+            events.append(f"abort:{pending.rollout_id}")
+
+        monkeypatch.setattr(train_async_driver, "start_coordinated_weight_update", _start)
+        monkeypatch.setattr(train_async_driver, "finish_coordinated_weight_update", _finish)
+        monkeypatch.setattr(train_async_driver, "abort_coordinated_weight_update", _abort)
+        return components
+
+    async def test_overlaps_train_notifies_version_before_drain_and_settles_before_next_update(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[str] = []
+        args = _make_args(num_rollout=3, fully_async=True, tpu_sync_return_after_d2h=True)
+        gates = {0: asyncio.Event(), 1: asyncio.Event()}
+        components = self._patch_overlap(monkeypatch, args, events, finish_gates=gates)
+
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.wait_for(components.actor_model.train_started[1].wait(), timeout=10)
+
+        # rollout 0's publish is still blocked, yet version was notified before get(1) and train(1) started.
+        assert "publish_done:0" not in events
+        assert events.index("stage:0") < events.index("set_version:2") < events.index("generate_start:1")
+        assert events.index("publish_start:0:False") < events.index("actor_train:1")
+        assert "prepare_rollout:1" not in events
+        assert (1, False) in components.get_refresh_flags
+
+        gates[0].set()
+        await asyncio.wait_for(components.actor_model.train_started[2].wait(), timeout=10)
+        assert events.index("publish_done:0") < events.index("prepare_rollout:1") < events.index("stage:1")
+
+        gates[1].set()
+        await asyncio.wait_for(driver, timeout=10)
+        assert events.index("publish_done:2") < events.index("coord_close") < events.index("executor_dispose")
+
+    async def test_inline_fallback_keeps_prepare_rollout_before_drain(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        events: list[str] = []
+        args = _make_args(num_rollout=2, fully_async=True, tpu_sync_return_after_d2h=True)
+        components = self._patch_overlap(monkeypatch, args, events, skip_d2h_by_rid={0: False, 1: True})
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+        assert events.index("publish_done:0") < events.index("prepare_rollout:1") < events.index("generate_start:1")
+        assert (1, True) in components.get_refresh_flags
+
+    async def test_settles_before_eval(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=1,
+            fully_async=True,
+            tpu_sync_return_after_d2h=True,
+            eval_interval=1,
+            skip_eval_before_train=True,
+            eval_uses_snapshots=False,
+        )
+        gate = asyncio.Event()
+        self._patch_overlap(monkeypatch, args, events, finish_gates={0: gate})
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.sleep(0.05)
+        assert "publish_start:0:False" in events and "prepare_eval" not in events
+        gate.set()
+        await asyncio.wait_for(driver, timeout=5)
+        assert events.index("publish_done:0") < events.index("prepare_eval")
+
+    async def test_settles_before_save(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=2, fully_async=True, tpu_sync_return_after_d2h=True, save_interval=2, save="/ckpt"
+        )
+        gate = asyncio.Event()
+        components = self._patch_overlap(monkeypatch, args, events, finish_gates={0: gate})
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.wait_for(components.actor_model.train_started[1].wait(), timeout=5)
+        await asyncio.sleep(0.05)
+        assert "executor_save:1" not in events
+        gate.set()
+        await asyncio.wait_for(driver, timeout=5)
+        assert events.index("publish_done:0") < events.index("executor_save:1")
+
+    async def test_publish_failure_during_blocked_get_surfaces_without_deadlock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[str] = []
+        args = _make_args(num_rollout=2, fully_async=True, tpu_sync_return_after_d2h=True)
+        gate = asyncio.Event()
+        components = self._patch_overlap(
+            monkeypatch,
+            args,
+            events,
+            finish_gates={0: gate},
+            finish_errors={0: TimeoutError("transfer boom")},
+        )
+        components.rollout_executor.generation_gates[1] = asyncio.Event()  # stays blocked forever
+
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.sleep(0.05)
+        gate.set()
+        with pytest.raises(TimeoutError, match="transfer boom"):
+            await asyncio.wait_for(driver, timeout=5)
+        assert "coord_close" in events
+
+    async def test_set_weight_version_failure_aborts_pending_update(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        events: list[str] = []
+        args = _make_args(num_rollout=2, fully_async=True, tpu_sync_return_after_d2h=True)
+        self._patch_overlap(monkeypatch, args, events, set_version_error=RuntimeError("rpc down"))
+        with pytest.raises(RuntimeError, match="rpc down"):
+            await with_disposer(train_async_driver.train, _startup_info(args))
+        assert "abort:0" in events

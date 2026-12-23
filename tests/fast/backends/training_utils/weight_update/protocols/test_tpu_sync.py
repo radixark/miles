@@ -52,6 +52,12 @@ class _FakeSynchronizer:
         self.bound = None
         self.events.append("unbind")
 
+    def d2h(self):
+        self.events.append("d2h")
+        if hasattr(self, "d2h_result"):
+            return self.d2h_result
+        return SimpleNamespace(wait=lambda: self.events.append("d2h_wait"), ok=lambda: True, error_message=lambda: "")
+
 
 def _tpu_sync_args(**overrides) -> Namespace:
     defaults = dict(
@@ -87,8 +93,9 @@ def _stage_sync(
     *,
     controller_address: str = "10.0.0.1:51234",
     version: int = 1,
+    d2h_and_unbind: bool = False,
 ) -> StagedWeights | None:
-    protocol.configure_stage(controller_address=controller_address)
+    protocol.configure_stage(controller_address=controller_address, d2h_and_unbind=d2h_and_unbind)
     assert protocol.begin_sync(version, lambda **_: iter(()))
     for bucket in buckets:
         protocol.send_bucket(bucket)
@@ -488,3 +495,65 @@ def test_bind_registration_failure_unbinds_and_does_not_cache_signature() -> Non
     assert protocol._signature is None
     assert protocol._collected_weights == []
     assert protocol.pop_staged_weights() is None
+
+
+def test_d2h_and_unbind_only_runs_when_signature_is_reused() -> None:
+    protocol = UpdateWeightTpuSync(_tpu_sync_args())
+    _connect_protocol(protocol)
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(created_ws):
+            stack.enter_context(ctx)
+
+        # First sync (cold signature) ignores d2h_and_unbind and leaves weights bound.
+        staged1 = _stage_sync(protocol, buckets, version=1, d2h_and_unbind=True)
+        assert staged1 is not None and staged1.skip_d2h is False
+        assert created_ws[0].events == []
+        assert protocol._weights_bound is True
+        protocol.unbind_weights()
+
+        # Reused signature runs d2h().wait() and unbinds immediately.
+        staged2 = _stage_sync(protocol, buckets, version=2, d2h_and_unbind=True)
+        assert staged2 is not None and staged2.skip_d2h is True
+        assert created_ws[0].events == ["unbind", "bind", "d2h", "d2h_wait", "unbind"]
+        assert protocol._weights_bound is False
+        assert protocol._collected_weights == []
+        assert {"tpu_sync/d2h_s", "tpu_sync/unbind_s", "tpu_sync/exposed_s"} <= set(protocol.update_weight_metrics)
+
+        # Changed signature falls back to keeping weights bound.
+        changed = [[("model.layers.0.weight", torch.ones(8, 8, dtype=torch.bfloat16))]]
+        staged3 = _stage_sync(protocol, changed, version=3, d2h_and_unbind=True)
+        assert staged3 is not None and staged3.skip_d2h is False
+        assert protocol._weights_bound is True
+        protocol.unbind_weights()
+
+
+@pytest.mark.parametrize(
+    "d2h_result,match",
+    [
+        (None, "returned None"),
+        (
+            SimpleNamespace(wait=lambda: None, ok=lambda: False, error_message=lambda: "dma fault"),
+            "D2H failed: dma fault",
+        ),
+    ],
+)
+def test_d2h_failure_raises_and_unbinds(d2h_result, match: str) -> None:
+    protocol = UpdateWeightTpuSync(_tpu_sync_args())
+    _connect_protocol(protocol)
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(created_ws):
+            stack.enter_context(ctx)
+        _stage_sync(protocol, buckets, version=1)
+        protocol.unbind_weights()
+        created_ws[0].d2h_result = d2h_result
+        with pytest.raises(RanksFailedError, match=match):
+            _stage_sync(protocol, buckets, version=2, d2h_and_unbind=True)
+
+    assert protocol._weights_bound is False
+    assert protocol._collected_weights == []

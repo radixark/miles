@@ -565,6 +565,7 @@ class TrainerController:
         *,
         rollout_id: int | None = None,
         export_dir: str | None = None,
+        d2h_and_unbind: bool = False,
     ) -> WeightUpdateOutput:
         """Stage weights on the first alive trainer cell for an orchestrator-coordinated publish.
 
@@ -584,9 +585,10 @@ class TrainerController:
             info=info,
             controller_address=controller_address,
             export_dir=export_dir,
+            d2h_and_unbind=d2h_and_unbind,
         )
         output = _unique(outputs)
-        self._staged_cell = cell if output.staged_weights is not None else None
+        self._staged_cell = cell if output.staged_weights is not None and not output.staged_weights.skip_d2h else None
         return replace(
             output,
             debug_trainer_load_state_timestamp=self._debug_trainer_load_state_timestamp,

@@ -691,7 +691,7 @@ def test_stage_weights_bumps_version_records_timers_and_unbinds_on_error(monkeyp
     assert out.staged_weights == staged
     assert actor._published_weight_version == 4
     assert "update_weights" in timer_inst.start_time
-    protocol.configure_stage.assert_called_once_with(controller_address="10.0.0.1:5000")
+    protocol.configure_stage.assert_called_once_with(controller_address="10.0.0.1:5000", d2h_and_unbind=False)
     actor.weight_updater.update_weights.assert_called_once_with(weight_version=4, export_dir="/tmp/exp")
 
     publish_metrics = {
@@ -742,3 +742,25 @@ def test_stage_weights_bumps_version_records_timers_and_unbinds_on_error(monkeyp
         actor.stage_weights(info, "10.0.0.1:5000")
     with pytest.raises(TypeError, match="UpdateWeightTpuSync"):
         actor.release_staged_weights()
+
+
+def test_stage_weights_closes_timer_when_skip_d2h(monkeypatch: pytest.MonkeyPatch) -> None:
+    actor = _Provider()
+    actor.args = SimpleNamespace()
+    actor._published_weight_version = 1
+    protocol = MagicMock(spec=UpdateWeightTpuSync)
+    staged = StagedWeights(manifest=(("w", (2, 2), "bfloat16"),), num_trainer_ranks=1, skip_d2h=True)
+    protocol.pop_staged_weights.return_value = staged
+    actor.weight_updater = MagicMock(protocol=protocol)
+    actor.weight_updater.update_weights.return_value = True
+    timer_inst = base_module.Timer()
+    timer_inst.reset()
+    timer_inst.start_time.pop("update_weights", None)
+    monkeypatch.setattr(base_module, "print_memory", lambda _msg: None)
+
+    out = actor.stage_weights(UpdatableEngines([], [], [], [], {}), "10.0.0.1:5000", d2h_and_unbind=True)
+    assert out.staged_weights == staged
+    protocol.configure_stage.assert_called_once_with(controller_address="10.0.0.1:5000", d2h_and_unbind=True)
+    assert not actor._update_weights_timer_active
+    assert "update_weights" not in timer_inst.start_time
+    assert "update_weights" in timer_inst.log_dict()
