@@ -24,7 +24,7 @@ from pathlib import Path
 
 import typer
 
-from examples.experimental.time_portal_forecasting.time_portal import DEFAULT_KEY_FILE, KEY_FILE_ENV, read_key
+from examples.experimental.time_portal_forecasting.time_portal import DEFAULT_KEY_FILE, KEY_FILE_ENV
 from miles.utils.external_utils import command_utils
 
 app = typer.Typer()
@@ -88,7 +88,6 @@ def prepare(args: ScriptArgs):
 @command_utils.dataclass_cli
 def train(args: ScriptArgs):
     """Run GRPO with the Brier reward."""
-    read_key()  # fail before any GPU is claimed
     U = args.create_backend()
 
     ckpt_args = f"--hf-checkpoint {args.hf_checkpoint} --ref-load {args.hf_checkpoint}_torch_dist "
@@ -169,7 +168,7 @@ def train(args: ScriptArgs):
         extra_env_vars={
             "MILES_DASHBOARD": "1",
             # the path only: the job's environment is echoed into logs
-            KEY_FILE_ENV: str(Path(os.environ.get(KEY_FILE_ENV) or DEFAULT_KEY_FILE).expanduser()),
+            KEY_FILE_ENV: os.environ.get(KEY_FILE_ENV) or DEFAULT_KEY_FILE,
         },
     )
 

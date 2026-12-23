@@ -92,11 +92,12 @@ def format_results(results: list[dict[str, Any]]) -> str:
     blocks = []
     for result in results:
         url = result.get("url") or ""
-        if _mentions(url, MARKET_SITES):
+        title = result.get("title") or "(no title)"
+        if _mentions(f"{url} {title}", MARKET_SITES):
             continue
         date = result.get("published_at") or "date unknown"
         text = clip(drop_market_lines(result.get("snippet") or ""), RESULT_CHARS)
-        blocks.append(f"{result.get('title') or '(no title)'}\n{url} ({date})\n{text}")
+        blocks.append(f"{title}\n{url} ({date})\n{text}")
     return "\n\n".join(blocks) or "No results."
 
 

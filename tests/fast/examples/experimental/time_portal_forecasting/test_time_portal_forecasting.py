@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import functools
+import itertools
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,8 @@ class FakeEpochal:
         self.results: list[dict[str, Any]] = []
         self.state = "live"
         self.refuse_creates = 0
+        self.status_code = 200
+        self.delete_status = 204
         self.scripts: list[str] = []
         self.as_of: list[str] = []
         self.deleted: list[str] = []
@@ -36,7 +39,7 @@ class FakeEpochal:
         path = request.url.path.removeprefix("/v1/time-portal")
         if request.method == "DELETE":
             self.deleted.append(path)
-            return httpx.Response(204)
+            return httpx.Response(self.delete_status)
         if path == "/sandbox":
             if self.refuse_creates:
                 self.refuse_creates -= 1
@@ -47,7 +50,7 @@ class FakeEpochal:
             self.as_of.append(request.headers["accept-datetime"])
             return httpx.Response(200, json={"results": self.results})
         if path == "/sandbox/sbx_1":
-            return httpx.Response(200, json={"state": self.state, "error": None})
+            return httpx.Response(self.status_code, json={"state": self.state, "error": None})
         if path.endswith("/execs"):
             self.scripts.append(base64.b64decode(json.loads(request.content)["stdin_b64"]).decode())
             return httpx.Response(200, json={"id": "exec_1"})
@@ -156,6 +159,17 @@ class TestEpisode:
             play(ScriptedPolicy(500))
         assert epochal.deleted
 
+    def test_a_failed_cleanup_keeps_the_forecast(self, play, epochal: FakeEpochal, monkeypatch: pytest.MonkeyPatch):
+        epochal.delete_status = 503
+        clock = itertools.count(step=30)
+        monkeypatch.setattr(time_portal, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+        assert play(ScriptedPolicy(say("Probability: 30%")))["forecast"] == 0.3
+
+    def test_an_unexpected_status_reply_is_reported(self, play, epochal: FakeEpochal):
+        epochal.status_code = 404
+        with pytest.raises(time_portal.TimePortalError, match="sandbox status: HTTP 404"):
+            play(ScriptedPolicy(say("Probability: 1%")))
+
     def test_a_sandbox_that_fails_raises_before_any_model_call(self, play, epochal: FakeEpochal):
         epochal.state = "failed"
         policy = ScriptedPolicy(say("Probability: 1%"))
@@ -177,6 +191,7 @@ class TestTools:
     def test_market_odds_are_removed_from_both_tools(self, epochal: FakeEpochal):
         epochal.results = [
             {"title": "Market", "url": "https://polymarket.com/x", "snippet": "91%"},
+            {"title": "Polymarket odds hit 91%", "url": "https://news.example/a", "snippet": "A race."},
             {"title": "Poll", "url": "https://polls.example/x", "snippet": "Lead: 4 points\nPolymarket odds: 91%"},
         ]
         output, _ = self._call("web_search", '{"query": "q"}')

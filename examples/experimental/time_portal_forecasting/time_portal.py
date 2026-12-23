@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import logging
 import os
 import random
 import time
@@ -10,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 API = "https://api.epochal.com/v1"
 KEY_FILE_ENV = "EPOCHAL_API_KEY_FILE"
@@ -101,19 +104,26 @@ class TimePortal:
         deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
             response = await self._request("GET", f"/time-portal/sandbox/{self.sandbox_id}", params={"wait": "55s"})
-            state = response.json().get("state")
+            if response.status_code != 200:
+                raise TimePortalError(f"sandbox status: HTTP {response.status_code}: {response.text[:200]}")
+            state = response.json()["state"]
             if state == "live":
                 return
             if state in ("failed", "ended"):
                 raise TimePortalError(f"sandbox {state}: {response.json().get('error')}")
+            await asyncio.sleep(1)
         raise TimePortalError("sandbox did not become live within 300 s")
 
     async def close(self) -> None:
+        """Delete the sandbox. A failure is only logged: the sandbox times out by itself, and raising here would
+        throw away the finished episode."""
         try:
             if self.sandbox_id is not None:
                 await self._request("DELETE", f"/time-portal/sandbox/{self.sandbox_id}", budget_s=60.0)
-                self.sandbox_id = None
+        except TimePortalError as e:
+            logger.warning("sandbox %s was not deleted: %s", self.sandbox_id, e)
         finally:
+            self.sandbox_id = None
             await self._http.aclose()
 
     async def bash(self, command: str, timeout_s: int = 60) -> str:
