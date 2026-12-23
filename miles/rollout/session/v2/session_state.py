@@ -8,7 +8,8 @@ is decided later by the sample_picker, not here.
 
 Concurrency contract: single lock on the whole tree. A commit only appends a new
 node under the parent the request attached to, so concurrent generations from
-the same spot become sibling nodes instead of a conflict.
+the same spot become sibling nodes instead of a conflict. Forcing additionally
+serializes requests to protect the engine's mutable held routes per root.
 
 The tree is the whole state. Serving a request is
 ``prepare_token_ids_and_request_args`` (``attach_point_for_request``, pure: which
@@ -26,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from miles.rollout.session.config import SessionServerConfig
-from miles.rollout.session.errors import MessageValidationError, TokenizationError
+from miles.rollout.session.errors import MessageValidationError, RoutingReplayForcingRefusedError, TokenizationError
 from miles.rollout.session.linear_trajectory import (
     SessionRegistry,
     assert_continuation_roles,
@@ -71,10 +72,30 @@ class SessionStateV2:
     priority: int | None = None
     # Each turn's prompt and reply must fit it. None = turns are not fitted.
     max_seq_len: int | None = None
+    forcing_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    # One mutable engine prefix per root. None means the last write was never confirmed.
+    forcing_tips: dict[str, TrajectoryNode | None] = field(default_factory=dict, repr=False, compare=False)
     # Turns whose routing replay forcing was refused or left unforced; /samples yields no sample.
     forcing_refused_turns: int = 0
     # Why a turn showed routing replay forcing is not wired; /samples fails with it too.
     forcing_contract_error: str | None = None
+
+    def reserve_forcing_key(self, session_id: str, parent: TrajectoryNode | None, start_len: int) -> str:
+        """Reserve the parent's held routes until the engine response and tree commit both succeed."""
+        if start_len == 0:
+            # A root retry can generate the same tokens with different routes, even on a different worker.
+            key = session_id if not self.forcing_tips else uuid.uuid4().hex
+        else:
+            assert parent is not None
+            key = parent.record.request["routed_experts_session_key"]
+            tip = self.forcing_tips[key]
+            if tip is None or not any(node is parent for node in tip.path_nodes()):
+                self.forcing_refused_turns += 1
+                raise RoutingReplayForcingRefusedError(
+                    f"session {session_id} cannot confirm held routes for generation {parent.seq}"
+                )
+        self.forcing_tips[key] = None
+        return key
 
     def snapshot(self) -> "SessionStateV2":
         """Capture the committed tree for collection. Caller holds the lock."""

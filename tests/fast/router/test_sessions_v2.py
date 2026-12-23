@@ -7,6 +7,7 @@ behavior stays byte-comparable.
 """
 
 import asyncio
+import base64
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import requests
 import safetensors.numpy
@@ -23,6 +25,7 @@ from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 from tests.fast.router.test_sessions import _create_session, _post_chat
 
 from miles.backends.megatron_utils.megatron_config import MegatronConfig
+from miles.ray.rollout.metrics import _compute_r3_metrics
 from miles.rollout.session.config import compute_session_server_config
 from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.rollout.session.samples.codec import decode_samples_and_merge_input_sample
@@ -843,6 +846,67 @@ class TestRoutingReplayForcingV2:
             bodies = env.backend.request_log[-3:]
             assert [body["routed_experts_session_key"] for body in bodies] == [session_id] * 3
             assert bodies[1]["routed_experts_start_len"] == bodies[2]["routed_experts_start_len"] > 0
+
+            samples = self._collect(env.url, session_id).samples
+            assert len(samples) == 2
+            metrics = _compute_r3_metrics(SimpleNamespace(**self.FORCING), samples)
+            assert metrics["r3/forced_turn_frac"] == pytest.approx(2 / 3)
+
+    def test_resuming_a_root_after_a_same_prompt_retry_uses_its_own_routes(self):
+        replies = iter(["yes", "yes, but ...", "done"])
+        original = MockSGLangServer._compute_chat_completions_response
+        held = {}
+        forced = []
+
+        def reply(server, payload):
+            response = original(server, payload)
+            meta = response["choices"][0]["meta_info"]
+            key = payload["routed_experts_session_key"]
+            start = payload["routed_experts_start_len"]
+            end = len(payload["input_ids"]) + meta["completion_tokens"] - 1
+            if start:
+                forced.append(held[key][:start])
+            # A and B share the token prefix but use different expert IDs.
+            rows = np.full(end - start, len(server.request_log), dtype=np.int32)
+            held[key] = np.concatenate([held[key][:start], rows]) if start else rows
+            meta["routed_experts"] = base64.b64encode(rows).decode()
+            return response
+
+        with (
+            _serve_router({**self.FORCING, "num_layers": 1}) as env,
+            patch.object(env.backend, "process_fn", new=lambda _: ProcessResult(text=next(replies))),
+            patch.object(MockSGLangServer, "_compute_chat_completions_response", new=reply),
+        ):
+            session_id = _create_session(env.url)
+            first = _post_chat(env.url, session_id, {"messages": self.MESSAGES})
+            retry = _post_chat(env.url, session_id, {"messages": self.MESSAGES})
+            assert first.status_code == retry.status_code == 200
+            messages = [*self.MESSAGES, first.json()["choices"][0]["message"], {"role": "user", "content": "go on"}]
+            assert _post_chat(env.url, session_id, {"messages": messages}).status_code == 200
+            a, b, resumed = env.backend.request_log[-3:]
+            key = a["routed_experts_session_key"]
+            assert key == resumed["routed_experts_session_key"] != b["routed_experts_session_key"]
+            assert len(forced) == 1 and len(forced[0]) > 0
+            assert forced[0][0] != held[b["routed_experts_session_key"]][0]
+            samples = self._collect(env.url, session_id).samples
+            sample = next(s for s in samples if len(s.metadata["leaf"]["path_node_ids"]) == 2)
+            np.testing.assert_array_equal(sample.rollout_routed_experts[: len(forced[0]), 0, 0], forced[0])
+
+    def test_overwritten_sibling_is_refused_before_dispatch(self):
+        with _serve_router(self.FORCING) as env:
+            session_id = _create_session(env.url)
+            first = _post_chat(env.url, session_id, {"messages": self.MESSAGES})
+            root = [*self.MESSAGES, first.json()["choices"][0]["message"]]
+            branch = [*root, {"role": "user", "content": "a"}]
+            a = _post_chat(env.url, session_id, {"messages": branch})
+            sibling = [*root, {"role": "user", "content": "b"}]
+            assert _post_chat(env.url, session_id, {"messages": sibling}).status_code == 200
+            resume = [*branch, a.json()["choices"][0]["message"], {"role": "user", "content": "continue"}]
+            assert _post_chat(env.url, session_id, {"messages": resume}).status_code == 503
+            assert len(env.backend.request_log) == 3
+            result = self._collect(env.url, session_id)
+            assert result.samples == []
+            assert result.session_metadata[FORCING_REFUSED_TURNS_KEY] == 1
 
     @staticmethod
     def _engine_reply(abort_message, counters):

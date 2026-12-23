@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
 
@@ -112,7 +113,7 @@ class SessionCoreV2(SessionCore):
         ``OutputStoreContractError``; unknown exceptions propagate.
         """
         session = self.registry.get_session(session_id)
-        async with session.lock:
+        async with self._forcing_guard(session), session.lock:
             if session.closing:
                 raise SessionNotFoundError(f"session not found: session_id={session_id}")
             if session.store_refs.contract_error is not None:
@@ -199,6 +200,10 @@ class SessionCoreV2(SessionCore):
         session.store_refs.hand_over(samples)
         return response
 
+    def _forcing_guard(self, session: SessionStateV2):
+        # Only forcing needs to serialize through the RPC. DELETE can still take session.lock.
+        return session.forcing_lock if self.config.use_rollout_routing_replay_forcing else nullcontext()
+
     async def chat_completions(
         self, session_id: str, *, method: str, query: str, headers: dict, body: bytes
     ) -> Response:
@@ -217,6 +222,19 @@ class SessionCoreV2(SessionCore):
         # Decoding, hashing and writing the media would block every other session; the writes need no lock.
         client_args = await asyncio.to_thread(lambda: self._store_message_media(parse_chat_request(body)))
 
+        async with self._forcing_guard(session):
+            return await self._chat_turn(session_id, session, request_timestamp, client_args, method, query, headers)
+
+    async def _chat_turn(
+        self,
+        session_id: str,
+        session: SessionStateV2,
+        request_timestamp: float,
+        client_args: dict,
+        method: str,
+        query: str,
+        headers: dict,
+    ) -> Response:
         # --- Phase 1: prepare request (lock held briefly) ---
         async with session.lock:
             if session.closing:
@@ -251,7 +269,9 @@ class SessionCoreV2(SessionCore):
             _add_session_extra_key(request_body, session)
             _add_session_priority(request_body, session)
             if self.config.use_rollout_routing_replay_forcing and "routed_experts_start_len" in request_body:
-                request_body["routed_experts_session_key"] = session_id
+                request_body["routed_experts_session_key"] = session.reserve_forcing_key(
+                    session_id, attach_parent, request_body["routed_experts_start_len"]
+                )
 
             # orjson: the body carries the whole prompt's input_ids on every turn.
             proxy_body = orjson.dumps(request_body)
@@ -311,7 +331,7 @@ class SessionCoreV2(SessionCore):
                 request=request_body,
                 response=response,
             )
-            commit_generation(
+            node = commit_generation(
                 session,
                 parent=attach_parent,
                 request_messages=request_messages,
@@ -324,6 +344,8 @@ class SessionCoreV2(SessionCore):
                 finish_reason=choice.get("finish_reason") or "",
                 turn_args=request_body,
             )
+            if "routed_experts_session_key" in request_body:
+                session.forcing_tips[request_body["routed_experts_session_key"]] = node
         # --- lock released ---
 
         return _chat_client_response(result, response, response_intent)

@@ -613,11 +613,11 @@ class SessionCore:
         request_body: dict,
         max_retries: int = _PROXY_TURN_MAX_RETRIES,
     ) -> dict:
-        # The session records a turn only after a 200, so a turn lost in transport is safe to retry.
-        # With the output store, a failure after connect may leave an unreferenced store object whose
-        # ref never arrived, so only pre-dispatch connect failures retry.
+        # A lost reply can leave an unreferenced store object or a late write to the held routes.
+        # Only pre-dispatch connect failures are safe to retry for these requests.
         request = ProxyRequest(method=method, query=query)
-        retryable = ("connect",) if request_body.get(OUTPUT_STORE_REQUEST_KEY) else ("connect", "other")
+        stateful = request_body.get(OUTPUT_STORE_REQUEST_KEY) or "routed_experts_session_key" in request_body
+        retryable = ("connect",) if stateful else ("connect", "other")
         for attempt in range(1, max_retries + 1):
             result = await self.backend.do_proxy(request, "v1/chat/completions", body=body, headers=headers)
             if "transport_error" not in result:
