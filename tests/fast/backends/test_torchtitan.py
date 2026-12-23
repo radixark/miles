@@ -1993,17 +1993,18 @@ def test_build_trainer_config_rejects_split_expert_adapter_for_tpu_sync(tmp_path
         dump_subdir="actor",
     )
     # DeepSeek-V3-style MoE adapter splits experts per rank -> rejected at startup.
-    with pytest.raises(ValueError, match="splits MoE routed experts per rank"):
-        build_trainer_config(
-            _config_args(
-                update_weight_transfer_mode="tpu-sync",
-                titan_model_name="glm4_moe_lite",
-                titan_model_flavor="4layer",
-            ),
-            hf_assets_path=hf,
-            lr_total_steps=1,
-            dump_subdir="actor",
-        )
+    for mode in ("tpu-sync", "tpu-delta"):
+        with pytest.raises(ValueError, match="splits MoE routed experts per rank"):
+            build_trainer_config(
+                _config_args(
+                    update_weight_transfer_mode=mode,
+                    titan_model_name="glm4_moe_lite",
+                    titan_model_flavor="4layer",
+                ),
+                hf_assets_path=hf,
+                lr_total_steps=1,
+                dump_subdir="actor",
+            )
 
 
 def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(tmp_path, rank_1_of_4_mesh):

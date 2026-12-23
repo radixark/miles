@@ -73,9 +73,10 @@ _UNSUPPORTED_QUANT_DTYPES = tuple(
     if (dt := getattr(torch, name, None)) is not None  # config-access-exempt: runtime torch dtype probe
 )
 
+_MAX_REG_BODY_BYTES = 1 << 20
 _SliceKey = tuple[str, tuple[int, int, int] | None]
 _EncodeKey = tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None]
-_EncodedShard = tuple[_EncodeKey, _SliceKey, np.ndarray, bytes | None, int]
+_EncodedShard = tuple[_EncodeKey, _SliceKey, np.ndarray, int, bytes | None, int, int]
 
 
 def _is_grouped_expert(name: str, global_shape: list[int]) -> bool:
@@ -100,7 +101,7 @@ class _RegistrationServer:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._endpoints: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
-        self._error: ValueError | None = None
+        self._errors: dict[str, ValueError] = {}
         registry_ref = weakref.ref(self)
 
         class _Handler(BaseHTTPRequestHandler):
@@ -114,14 +115,21 @@ class _RegistrationServer:
                     self.send_response(503)
                     self.end_headers()
                     return
-                length = int(self.headers.get("Content-Length", "0"))
+                job_key = "__unknown__"
                 try:
+                    raw_len = self.headers.get("Content-Length", "")
+                    length = int(raw_len)
+                    if not 0 <= length <= _MAX_REG_BODY_BYTES:
+                        raise ValueError(f"[tpu-delta] invalid Content-Length={length}")
                     body = json.loads(self.rfile.read(length).decode("utf-8"))
                     if not isinstance(body, dict):
                         raise ValueError("[tpu-delta] registration body must be a JSON object")
+                    raw_job = body.get("job_name")
+                    if isinstance(raw_job, str) and raw_job:
+                        job_key = raw_job
                     registry.record(body)
                 except ValueError as exc:
-                    registry._set_error(exc)
+                    registry._set_error(job_key, exc)
                     self.send_response(400)
                     self.end_headers()
                     self.wfile.write(str(exc).encode("utf-8"))
@@ -139,10 +147,9 @@ class _RegistrationServer:
         self._thread = threading.Thread(target=self._server.serve_forever, name="tpu-delta-registry", daemon=True)
         self._thread.start()
 
-    def _set_error(self, exc: ValueError) -> None:
+    def _set_error(self, job_name: str, exc: ValueError) -> None:
         with self._lock:
-            if self._error is None:
-                self._error = exc
+            self._errors.setdefault(job_name, exc)
 
     def record(self, body: dict[str, Any]) -> None:
         job_name = body.get("job_name")
@@ -151,6 +158,10 @@ class _RegistrationServer:
             raise ValueError(f"[tpu-delta] invalid registration job_name={job_name!r}")
         if not isinstance(data_addr, str) or ":" not in data_addr:
             raise ValueError(f"[tpu-delta] invalid registration data_addr={data_addr!r}")
+        _host, port_s = data_addr.rsplit(":", 1)
+        port = int(port_s)
+        if not 1 <= port <= 65535:
+            raise ValueError(f"[tpu-delta] invalid registration port in data_addr={data_addr!r}")
         tp_size = _require_non_bool_int(body, "tp_size", min_value=1)
         tp_rank = _require_non_bool_int(body, "tp_rank", min_value=0)
         ep_size = _require_non_bool_int(body, "ep_size", min_value=1)
@@ -167,6 +178,12 @@ class _RegistrationServer:
             "ep_size": ep_size,
         }
         with self._lock:
+            if ep_size > 1:
+                for other_tp, other in self._endpoints[job_name].items():
+                    if other_tp != tp_rank and other["ep_rank"] == ep_rank:
+                        raise ValueError(
+                            f"[tpu-delta] duplicate ep_rank={ep_rank} in {job_name} (tp_rank {other_tp} and {tp_rank})"
+                        )
             self._endpoints[job_name][tp_rank] = entry
 
     def wait_for_engines(
@@ -178,8 +195,11 @@ class _RegistrationServer:
         deadline = time.perf_counter() + timeout_s
         while True:
             with self._lock:
-                if self._error is not None:
-                    raise self._error
+                for job in expected_tp_sizes:
+                    if job in self._errors:
+                        raise self._errors[job]
+                if "__unknown__" in self._errors:
+                    raise self._errors["__unknown__"]
                 for job, expected_tp in expected_tp_sizes.items():
                     entries = self._endpoints.get(job, {})
                     for tp_rank, entry in entries.items():
@@ -187,11 +207,6 @@ class _RegistrationServer:
                             raise ValueError(
                                 f"[tpu-delta] job {job} tp_rank={tp_rank} registered tp_size={entry['tp_size']}, "
                                 f"expected {expected_tp}"
-                            )
-                        if not 0 <= tp_rank < expected_tp:
-                            raise ValueError(
-                                f"[tpu-delta] job {job} registered out-of-range tp_rank={tp_rank} "
-                                f"for expected tp_size={expected_tp}"
                             )
                 missing = [
                     job
@@ -210,7 +225,7 @@ class _RegistrationServer:
     def drop_job(self, job_name: str) -> None:
         with self._lock:
             self._endpoints.pop(job_name, None)
-            self._error = None
+            self._errors.pop(job_name, None)
 
     def shutdown(self) -> None:
         server, self._server = self._server, None
@@ -237,7 +252,7 @@ def _route_shard(
     endpoints: Sequence[dict[str, Any]],
 ) -> list[tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None]]:
     """Return ``(data_addr, src_dim0_slice, dst_slice)`` targets for this rank's shard."""
-    if block is None and rank != 0:
+    if (block is None and rank != 0) or local_tensor.numel() == 0:
         return []
     grouped = _is_grouped_expert(name, global_shape)
     if grouped and any(ep["ep_size"] > 1 for ep in endpoints):
@@ -296,25 +311,19 @@ def _encode_one_task(
     dst_slice: tuple[int, int, int] | None,
     old_u8: np.ndarray | None,
     is_full: bool,
-) -> tuple[_SliceKey, np.ndarray, bytes | None, int]:
-    """Encode one unique ``(name, src_slice)`` chunk; returns ``(prev_key, snapshot, payload_or_None, raw_bytes)``."""
+) -> tuple[_SliceKey, np.ndarray, int, bytes | None, int, int]:
+    """Encode one unique ``(name, src_slice)`` chunk without eagerly copying ``FULL_RAW`` payloads."""
     new_u8 = _slice_to_u8(local_tensor, src_slice)
     nbytes = int(new_u8.size)
     if is_full or old_u8 is None:
-        encoding, body = ENCODING_FULL_RAW, new_u8.tobytes()
-    else:
-        encoding, body = encode_gap_byteplane_zstd(old_u8, new_u8, dtype_name=dtype_name, zstd_level=1)
-        if encoding == ENCODING_UNCHANGED:
-            return (name, src_slice), old_u8, None, nbytes
-    meta = {
-        "name": name,
-        "dtype": dtype_name,
-        "global_shape": global_shape,
-        "slice": list(dst_slice) if dst_slice is not None else None,
-        "encoding": encoding,
-        "adler32": adler32_u32(body),
-    }
-    return (name, src_slice), new_u8, encode_shard_payload(meta, body), nbytes
+        # Defer FULL_RAW payload framing to _send_shards so peak DRAM avoids duplicating every shard.
+        return (name, src_slice), new_u8, ENCODING_FULL_RAW, None, adler32_u32(new_u8), nbytes
+    encoding, body = encode_gap_byteplane_zstd(old_u8, new_u8, dtype_name=dtype_name, zstd_level=1)
+    if encoding == ENCODING_UNCHANGED:
+        return (name, src_slice), old_u8, ENCODING_UNCHANGED, None, 0, nbytes
+    if encoding == ENCODING_FULL_RAW:
+        return (name, src_slice), new_u8, ENCODING_FULL_RAW, None, adler32_u32(new_u8), nbytes
+    return (name, src_slice), new_u8, encoding, body, adler32_u32(body), nbytes
 
 
 class UpdateWeightTpuDelta(WeightTransferProtocol):
@@ -398,6 +407,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         weight_version: int,
         iter_buckets: Callable[..., Iterator[list[tuple[str, torch.Tensor]]]],
     ) -> bool:
+        self._d2h_sources.clear()
         self._collected_weights = []
         self._seen_names.clear()
         self._iter_t0 = None
@@ -473,7 +483,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         rank: int,
         all_endpoints: Sequence[dict[str, Any]],
         is_full: bool,
-    ) -> tuple[list[_EncodedShard], dict[_EncodeKey, list[str]]]:
+    ) -> tuple[list[_EncodedShard], dict[_EncodeKey, tuple[str, list[int]]], dict[_EncodeKey, list[str]]]:
         ep_sizes = {int(ep["ep_size"]) for ep in all_endpoints}
         if len(ep_sizes) > 1:
             raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(ep_sizes)}")
@@ -481,6 +491,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             _EncodeKey,
             tuple[str, str, list[int], torch.Tensor, tuple[int, int, int] | None, tuple[int, int, int] | None],
         ] = {}
+        meta_by_key: dict[_EncodeKey, tuple[str, list[int]]] = {}
         routes_by_key: dict[_EncodeKey, list[str]] = defaultdict(list)
         for name, local_tensor, block in local_weights:
             gshape = _full_shape(local_tensor, block)
@@ -497,6 +508,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                 routes_by_key[key].append(addr)
                 if key not in encode_jobs:
                     encode_jobs[key] = (name, dtype_name, gshape, local_tensor, src_slice, dst_slice)
+                    meta_by_key[key] = (dtype_name, gshape)
 
         with ThreadPoolExecutor(max_workers=NUM_WORKERS) as pool:
             encoded_list = list(
@@ -517,11 +529,12 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                     encode_jobs.items(),
                 )
             )
-        return encoded_list, routes_by_key
+        return encoded_list, meta_by_key, routes_by_key
 
     def _send_shards(
         self,
         encoded_list: list[_EncodedShard],
+        meta_by_key: dict[_EncodeKey, tuple[str, list[int]]],
         routes_by_key: dict[_EncodeKey, list[str]],
         *,
         rank: int,
@@ -537,12 +550,24 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         dirty_shards = 0
         send_error: BaseException | None = None
         try:
-            for key, prev_key, new_u8, payload, nbytes in encoded_list:
+            for key, prev_key, new_u8, encoding, body, checksum, nbytes in encoded_list:
                 if prev_key not in new_snapshots:
                     new_snapshots[prev_key] = new_u8
                     raw_bytes += nbytes
-                if payload is None:
+                if encoding == ENCODING_UNCHANGED:
                     continue
+                name, _src_slice, dst_slice = key
+                dtype_name, gshape = meta_by_key[key]
+                meta = {
+                    "name": name,
+                    "dtype": dtype_name,
+                    "global_shape": gshape,
+                    "slice": list(dst_slice) if dst_slice is not None else None,
+                    "encoding": encoding,
+                    "adler32": checksum,
+                }
+                shard_body = new_u8.tobytes() if body is None else body
+                payload = encode_shard_payload(meta, shard_body)
                 dirty_shards += 1
                 wire_bytes += len(payload)
                 for addr in routes_by_key[key]:
@@ -556,6 +581,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                         payload=payload,
                     )
                     sent_counts[addr] += 1
+                del payload, shard_body
             for addr, count in sent_counts.items():
                 write_frame(
                     self._get_conn(addr),
@@ -635,8 +661,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         rank = dist.get_rank()
         begun = False
         try:
-            if self._d2h_sources and torch.accelerator.is_available():
-                torch.accelerator.synchronize()
+            with agree_on_failure_context(context="[tpu-delta] d2h sync"):
+                if self._d2h_sources and torch.accelerator.is_available():
+                    torch.accelerator.synchronize()
             self._d2h_sources.clear()
             local_weights = sorted(self._collected_weights, key=lambda item: item[0])
             t_iter = time.perf_counter()
@@ -659,8 +686,11 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             all_addrs = [ep["data_addr"] for ep in all_endpoints]
             t_prep = time.perf_counter()
 
+            if is_full:
+                # Drop previous snapshots before full-sync encoding to avoid 4x DRAM peak on re-anchor.
+                self._prev_slices.clear()
             with agree_on_failure_context(context="[tpu-delta] encode shards"):
-                encoded_list, routes_by_key = self._build_routes_and_encode(
+                encoded_list, meta_by_key, routes_by_key = self._build_routes_and_encode(
                     local_weights,
                     rank=rank,
                     all_endpoints=all_endpoints,
@@ -670,6 +700,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
 
             new_snapshots, raw_bytes, wire_bytes, dirty_shards = self._send_shards(
                 encoded_list,
+                meta_by_key,
                 routes_by_key,
                 rank=rank,
                 all_addrs=all_addrs,
@@ -750,6 +781,11 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             )
             expected = {_engine_job_name(u.cell_id): self._engine_tp_sizes[u.cell_id] for u in need_init}
             registered = self._registrar.wait_for_engines(expected, timeout_s=self._registration_timeout_s)
+            all_ep_sizes = {
+                int(ep["ep_size"]) for eps in (*self._endpoint_table.values(), *registered.values()) for ep in eps
+            }
+            if len(all_ep_sizes) > 1:
+                raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(all_ep_sizes)}")
             for u in need_init:
                 self._endpoint_table[u.cell_id] = registered[_engine_job_name(u.cell_id)]
                 self._registered_cells.add(u.cell_id)

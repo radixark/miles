@@ -6,6 +6,8 @@ import contextlib
 import json
 import socketserver
 import threading
+import time
+import urllib.error
 import urllib.request
 from argparse import Namespace
 from unittest.mock import patch
@@ -161,8 +163,12 @@ def _start_loopback_receiver():
             elif handler == "tpu_delta.install":
                 with cond:
                     a = server_state["active"]
+                    deadline = time.monotonic() + 5.0
                     while not (a["done"].keys() == a["expected"] and a["shards"] == sum(a["done"].values())):
-                        cond.wait(timeout=5.0)
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("loopback install timed out waiting for shards/done")
+                        cond.wait(timeout=remaining)
                     server_state["active"] = None
                     if server_state["fail_next_install"]:
                         server_state["fail_next_install"] = False
@@ -227,6 +233,25 @@ def test_registration_server_validates_tp_size_and_rank() -> None:
             srv.wait_for_engines({"j0": 4}, timeout_s=0.1)
         with pytest.raises(ValueError, match="tp_rank=2"):
             srv.record({"job_name": "j1", "tp_rank": 2, "tp_size": 2, "ep_rank": 0, "ep_size": 1, "data_addr": "h:3"})
+        with pytest.raises(ValueError, match="port"):
+            srv.record(
+                {"job_name": "j2", "tp_rank": 0, "tp_size": 1, "ep_rank": 0, "ep_size": 1, "data_addr": "h:99999"}
+            )
+        # Per-job errors stay isolated when another job is dropped.
+        srv._set_error("bad_job", ValueError("bad reg"))
+        srv.drop_job("other_job")
+        with pytest.raises(ValueError, match="bad reg"):
+            srv.wait_for_engines({"bad_job": 1}, timeout_s=0.1)
+        # Non-numeric Content-Length returns HTTP 400 cleanly instead of unhandled 500.
+        req = urllib.request.Request(
+            f"http://{srv.address}/register",
+            data=b"{}",
+            headers={"Content-Length": "abc", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=2.0)
+        assert exc_info.value.code == 400
     finally:
         srv.shutdown()
 
@@ -271,6 +296,17 @@ def test_route_shard_handles_replicated_dim1_and_grouped_ep_overlap() -> None:
         rank=1,
         endpoints=eps,
     ) == [("h0:1", None, (0, 2, 2))]
+    assert (
+        _route_shard(
+            name="model.layers.0.mlp.experts.down_proj",
+            local_tensor=torch.zeros(0, 4, 8),
+            block=_ShardBlock(dim=0, count=4, index=0),
+            global_shape=[0, 4, 8],
+            rank=0,
+            endpoints=eps,
+        )
+        == []
+    )
     with pytest.raises(ValueError, match="dim=0 sharding"):
         _route_shard(
             name="model.layers.0.mlp.experts.down_proj",
@@ -323,10 +359,10 @@ def test_gap_byteplane_fallbacks_and_bounds() -> None:
 
     dst = np.zeros(32, dtype=np.uint8)
     packed_big = gap_byteplane.GAP_HEADER_STRUCT.pack(200, 4) + b"\x01" * (200 * 6)
-    with pytest.raises(zstandard.ZstdError):
-        gap_byteplane.apply_gap_byteplane_zstd(
-            dst, zstandard.ZstdCompressor(level=1).compress(packed_big), dtype_name="bfloat16"
-        )
+    for write_size in (True, False):
+        comp_big = zstandard.ZstdCompressor(level=1, write_content_size=write_size).compress(packed_big)
+        with pytest.raises(ValueError, match="exceeds limit"):
+            gap_byteplane.apply_gap_byteplane_zstd(dst, comp_big, dtype_name="bfloat16")
     with pytest.raises(ValueError, match="1D C-contiguous uint8"):
         gap_byteplane.encode_gap_byteplane_zstd(
             np.zeros((2, 4), dtype=np.uint8), np.zeros((2, 4), dtype=np.uint8), dtype_name="bfloat16"
@@ -409,3 +445,12 @@ def test_send_bucket_skips_d2h_for_replicated_weights_on_nonzero_rank() -> None:
         assert len(proto._collected_weights) == 1
         assert proto._collected_weights[0][1].device.type == "meta"
         assert proto._d2h_buffers == {}
+        encoded, meta_by_key, routes = proto._build_routes_and_encode(
+            proto._collected_weights,
+            rank=1,
+            all_endpoints=[{"data_addr": "h:1", "ep_size": 1, "ep_rank": 0}],
+            is_full=True,
+        )
+        assert encoded == []
+        assert meta_by_key == {}
+        assert routes == {}
