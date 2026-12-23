@@ -252,7 +252,7 @@ def test_registration_server_validates_tp_size_and_rank() -> None:
                 json.dumps(
                     {
                         "job_name": "j0",
-                        "stream_id": "wrong",
+                        "stream_id": "wrong-\u00e9",
                         "tp_rank": 0,
                         "tp_size": 2,
                         "ep_rank": 0,
