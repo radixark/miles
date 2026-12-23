@@ -218,6 +218,9 @@ async def test_the_window_is_scoped_to_the_policy_the_script_is_publishing():
     assert calls["end_update_weights"]["collect_checksums"] is True
 
 
+_PARALLELISM = {"role": "target", "rank": 0, "tp_size": 1, "dp_size": 1, "pp_size": 1}
+
+
 def _checksum_response(engine_checksums: list[dict[str, str]]) -> list[tuple[ServerCellMetadata, dict[str, Any]]]:
     """Build a per-engine check_weights response with each cell incarnation."""
     return [
@@ -238,7 +241,7 @@ def _checksum_response(engine_checksums: list[dict[str, str]]) -> list[tuple[Ser
             {
                 "success": True,
                 "message": "ok",
-                "ranks": [{"checksums": cs, "parallelism_info": [{"role": "target", "rank": 0}]}],
+                "ranks": [{"checksums": cs, "parallelism_info": [_PARALLELISM]}],
             },
         )
         for index, cs in enumerate(engine_checksums)
@@ -325,10 +328,16 @@ class TestTheScriptLogsTheChecksumsTheEnginesNowServe:
             debug_weight_update_id="update-11",
             engine_snapshots=[
                 InferenceEngineChecksumSnapshot(
-                    cell_id="cell-0", workers_hash="incarnation-0", tensor_checksums={"rank0/w": "e0"}
+                    cell_id="cell-0",
+                    workers_hash="incarnation-0",
+                    tensor_checksums={"rank0/w": "e0"},
+                    layout="tp1-dp1-pp1",
                 ),
                 InferenceEngineChecksumSnapshot(
-                    cell_id="cell-1", workers_hash="incarnation-1", tensor_checksums={"rank0/w": "e1"}
+                    cell_id="cell-1",
+                    workers_hash="incarnation-1",
+                    tensor_checksums={"rank0/w": "e1"},
+                    layout="tp1-dp1-pp1",
                 ),
             ],
         )
@@ -350,7 +359,10 @@ class TestTheScriptLogsTheChecksumsTheEnginesNowServe:
             debug_weight_update_id="update-11",
             engine_snapshots=[
                 InferenceEngineChecksumSnapshot(
-                    cell_id="cell-0", workers_hash="incarnation-0", tensor_checksums={"rank0/w": "e0"}
+                    cell_id="cell-0",
+                    workers_hash="incarnation-0",
+                    tensor_checksums={"rank0/w": "e0"},
+                    layout="tp1-dp1-pp1",
                 ),
             ],
         )

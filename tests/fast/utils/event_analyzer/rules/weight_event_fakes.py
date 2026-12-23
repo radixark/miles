@@ -58,6 +58,7 @@ def make_checksum(
     snapshots: dict[str, tuple[str, dict[str, str]]],
     model_id: str | None = None,
     load_state_timestamp: float = 0.0,
+    layouts: dict[str, str] | None = None,
 ) -> InferenceEngineWeightChecksumEvent:
     return InferenceEngineWeightChecksumEvent(
         timestamp=at(second),
@@ -68,7 +69,12 @@ def make_checksum(
         debug_trainer_load_state_timestamp=load_state_timestamp,
         debug_weight_update_id=update_id,
         engine_snapshots=[
-            dict(cell_id=cell_id, workers_hash=workers_hash, tensor_checksums=checksums)
+            dict(
+                cell_id=cell_id,
+                workers_hash=workers_hash,
+                tensor_checksums=checksums,
+                layout=(layouts or {}).get(cell_id, ""),
+            )
             for cell_id, (workers_hash, checksums) in snapshots.items()
         ],
     )

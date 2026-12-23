@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-from miles.utils.audit_utils.checksum_utils import merge_inference_engine_ranks
+from miles.utils.audit_utils.checksum_utils import describe_inference_engine_layout, merge_inference_engine_ranks
 
 
 def _engine_body(*, success: bool, ranks: list[dict[str, Any]] | None) -> dict[str, Any]:
@@ -63,3 +63,13 @@ class TestMergeInferenceEngineRanks:
         result = _engine_body(success=True, ranks=[rank_info])
         with pytest.raises(AssertionError, match="one GPU rank"):
             merge_inference_engine_ranks(result)
+
+
+def test_the_layout_is_the_split_of_the_target_model() -> None:
+    """A draft may run on fewer ranks than its target, so its sizes do not describe the engine."""
+    sizes = {"rank": 0, "tp_rank": 0, "dp_rank": 0, "pp_rank": 0}
+    draft = {"role": "draft", **sizes, "tp_size": 4, "dp_size": 2, "pp_size": 1}
+    target = {"role": "target", **sizes, "tp_size": 4, "dp_size": 2, "pp_size": 2}
+    body = _engine_body(success=True, ranks=[{"checksums": {"w": "aaa"}, "parallelism_info": [draft, target]}])
+
+    assert describe_inference_engine_layout(body) == "tp4-dp2-pp2"
