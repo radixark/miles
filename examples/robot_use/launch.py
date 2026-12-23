@@ -109,7 +109,7 @@ class Recipe(command_utils.ExecuteTrainConfig):
         self._validate(extra)
 
     def _validate(self, extra):
-        if not self.libero_bundles.strip():
+        if self.interface != "fast-rua" and not self.libero_bundles.strip():
             raise ValueError("--libero-bundles must name the exported LIBERO tasks")
         if self.interface == "zap" and not self.sam3_endpoint.strip():
             raise ValueError("set --sam3-endpoint to the SAM3 service URL or sim")
@@ -274,7 +274,11 @@ def execute(args: Recipe, script: str):
             **({"ROBOT_USE_SAM3_ENDPOINT": args.sam3_endpoint} if args.sam3_endpoint else {}),
             "ROBOT_USE_THINKING": str(int(args.thinking)),
             "AGENT_ENV_MAX_GENERATED_TOKENS": str(args.episode_tokens),
-            "LIBERO_BUNDLES": args.libero_bundles,
+            **(
+                {"RUA_HARNESS_ROOT": f"{args.fast_rua_root}/harness", "RUA_HARNESS_LIBERO_ENV": args.libero_env}
+                if args.interface == "fast-rua"
+                else {"LIBERO_BUNDLES": args.libero_bundles}
+            ),
             **({"ROBOT_USE_MAX_PLACES": str(args.max_places)} if args.max_places is not None else {}),
         },
     )

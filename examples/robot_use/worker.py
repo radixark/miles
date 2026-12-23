@@ -22,7 +22,9 @@ def main():
             from pyrualean.hosts.libero_scene import configure_rendering
 
             configure_rendering("cpu")
-        if settings["interface"] == "pyrua-coder":
+        if settings["interface"] == "fast-rua":
+            from examples.robot_use.interfaces.fast_rua import run
+        elif settings["interface"] == "pyrua-coder":
             from examples.robot_use.interfaces.pyrua_coder.worker import run
         else:
             from examples.robot_use.interfaces.motion import run

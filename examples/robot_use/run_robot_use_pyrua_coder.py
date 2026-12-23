@@ -1,10 +1,12 @@
-"""Train or evaluate PyRUA-Coder 1.0 on exported LIBERO tasks using Miles sessions and CPU MuJoCo.
+"""Train or evaluate PyRUA-Coder or Fast-RUA on LIBERO using Miles sessions.
 
 Args:
     --worker-python: Python with the Coder branch installed (see README.md).
-    --libero-bundles: exported tasks, including task.bddl, states and MuJoCo assets.
+    --libero-bundles: exported tasks for PyRUA-Coder.
+    --fast-rua-root: select native Fast-RUA using this absolute repository path instead of bundles.
+    --libero-env: simulator environment file for Fast-RUA. Pass its SAM3 service via --sam3-endpoint.
     --max-places: optional CPU process cap per rollout executor, in addition to Miles concurrency.
-    --max-cells: Python calls per episode. --max-turns bounds all replies, including finish.
+    --max-cells: PyRUA-Coder Python calls per episode. --max-turns bounds all replies, including finish.
 
 Example:
     python examples/robot_use/run_robot_use_pyrua_coder.py --libero-bundles /scratch/bundles \
@@ -25,6 +27,7 @@ Reuse the same --run-id and --output-dir to resume from a training checkpoint.
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import typer
 
@@ -38,6 +41,17 @@ class ScriptArgs(launch.Recipe):
     max_cells: int = 24
     eval_max_cells: int = 24
     sam3_endpoint: str | None = None
+    fast_rua_root: str = ""
+    libero_env: str = ""
+
+    def __post_init__(self):
+        if self.fast_rua_root:
+            if not Path(self.fast_rua_root).is_absolute() or self.libero_bundles:
+                raise ValueError("pass an absolute --fast-rua-root without --libero-bundles")
+            self.interface = "fast-rua"
+            self.max_cells = self.eval_max_cells = None  # Fast-RUA budgets replies.
+            self.sam3_endpoint = self.sam3_endpoint or "http://127.0.0.1:18300"
+        super().__post_init__()
 
 
 def prepare(args: ScriptArgs):

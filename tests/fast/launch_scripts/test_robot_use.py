@@ -187,3 +187,14 @@ def test_bad_product_does_not_silently_change_a_custom_split(bad, tmp_path):
     path.write_text(json.dumps({"env": [first, {**first, **bad}]}))
     with pytest.raises(ValueError):
         make_episodes.read_episodes(path)
+
+
+def test_fast_rua_uses_the_native_libero_environment(commands, tmp_path):
+    options = dict(fast_rua_root="/fast", libero_env="/libero/env.sh", mode="eval", eval_episodes=1)
+    args = coder.ScriptArgs(**options)
+    assert args.interface == "fast-rua" and args.eval_max_cells is None
+    call_entrypoint(coder, "execute", options, tmp_path)
+    env = json.loads(ArgvManipulator.get_effective(shlex.split(commands[-1]), "--runtime-env-json"))["env_vars"]
+    assert env["RUA_HARNESS_ROOT"] == "/fast/harness"
+    assert env["RUA_HARNESS_LIBERO_ENV"] == "/libero/env.sh"
+    assert "LIBERO_BUNDLES" not in env

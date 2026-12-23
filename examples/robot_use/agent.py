@@ -24,26 +24,30 @@ _ROOT = Path(__file__).resolve().parents[2]
 def _settings(metadata: dict[str, Any]) -> dict:
     interface = metadata["interface"]
     if (
-        interface not in ("pyrua-coder", "zap", "pear")
+        interface not in ("pyrua-coder", "fast-rua", "zap", "pear")
         or metadata["backend"] != BACKEND
         or metadata["dataset"] != DATASET
     ):
-        raise ValueError("expected a LIBERO episode for pyrua-coder, zap or pear")
+        raise ValueError("expected a LIBERO episode for pyrua-coder, fast-rua, zap or pear")
     match = re.fullmatch(r"(libero_[a-z0-9_]+)/([0-9]+)", metadata["scene"])
     if not match or int(metadata["seed"]) < 0:
         raise ValueError("expected libero_<suite>/<task> and a nonnegative trial")
     suite, task = match[1], int(match[2])
-    directory = task_dir(os.environ["LIBERO_BUNDLES"], suite, task)
     endpoint = os.getenv("ROBOT_USE_SAM3_ENDPOINT", "").strip()
+    if interface == "fast-rua" and not endpoint.startswith(("http://", "https://")):
+        raise ValueError("Fast-RUA needs a SAM3 service URL")
     if interface == "zap" and not endpoint:
         raise ValueError("ZAP needs a SAM3 endpoint or an explicit 'sim' setting for offline tests")
+    directory = None
+    if interface != "fast-rua":
+        directory = str(Path(task_dir(os.environ["LIBERO_BUNDLES"], suite, task)).resolve())
     return dict(
         interface=interface,
         sam3_endpoint=endpoint if interface != "pear" and endpoint not in ("", "sim") else None,
         suite=suite,
         task=task,
         seed=int(metadata["seed"]),
-        directory=str(Path(directory).resolve()),
+        directory=directory,
         thinking=bool(int(os.getenv("ROBOT_USE_THINKING", "0"))),
         max_cells=metadata.get("max_cells"),
         max_turns=metadata["max_turns"],
@@ -102,7 +106,11 @@ async def _play(process, model: ChatModel, settings: dict) -> dict:
             if history:
                 raise ValueError("system prompt must come before the first observation")
             history.append({"role": "system", "content": event["system"]})
-        added = observations(event["observation"], history) if event["tools"] else [event["observation"]]
+        observation = event["observation"]
+        if isinstance(observation, list):
+            added = observation  # Fast-RUA already separates tool messages and captioned images.
+        else:
+            added = observations(observation, history) if event["tools"] else [observation]
         images += sum(p["type"] == "image_url" for m in added if isinstance(m["content"], list) for p in m["content"])
         history.extend(added)
         try:
@@ -130,6 +138,14 @@ async def _episode(model: ChatModel, settings: dict) -> dict:
         LP_NUM_THREADS=os.getenv("LP_NUM_THREADS", "2"),
         PYRUA_REUSE_RESPONSES="0",
     )
+    if settings["interface"] == "fast-rua":
+        root = Path(os.environ["RUA_HARNESS_ROOT"])
+        env.update(
+            PYTHONPATH=os.pathsep.join((str(_ROOT), str(root.parent / "src"), str(root / "src"))),
+            RUA_HARNESS_ROOT=str(root),
+            RUA_HARNESS_LIBERO_PYTHON=os.getenv("RUA_HARNESS_LIBERO_PYTHON", os.environ["ROBOT_USE_WORKER_PYTHON"]),
+            RUA_HARNESS_LIBERO_ENV=os.getenv("RUA_HARNESS_LIBERO_ENV", ""),
+        )
     if settings["interface"] in ("zap", "pear"):
         env["PYTHONPATH"] += os.pathsep + os.environ["ROBOT_USE_PEAR_ROOT"]
     with tempfile.TemporaryDirectory(prefix="robot-use-") as folder:

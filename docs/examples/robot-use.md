@@ -36,7 +36,7 @@ Pass its URL with `--sam3-endpoint`, or use `--sam3-endpoint sim` for a smoke te
 ## Export tasks once
 
 The exporter uses official LIBERO to bundle each MJCF scene with its assets, initial states and goal conditions.
-All three interfaces reuse these bundles on CPU MuJoCo with robosuite's controller, so workers need no LIBERO installation.
+PyRUA-Coder, ZAP and PEAR reuse these bundles on CPU MuJoCo with robosuite's controller, so workers need no LIBERO installation.
 
 Skip this step if you already have the bundles. Set `LIBERO_PYTHON` to the interpreter in a separate
 [LIBERO environment](https://github.com/Lifelong-Robot-Learning/LIBERO/tree/8f1084e3132a39270c3a13ebe37270a43ece2a01)
@@ -50,8 +50,23 @@ done
 
 ## Quick start
 
-Run both examples in the Miles environment. Put the Hugging Face checkpoint under
+Run the examples in the Miles environment. Put the Hugging Face checkpoint under
 `/scratch/models/<model-name>`. Use the launcher's `--help` to see the default model and GPU settings.
+
+### Use Fast-RUA's native LIBERO environment
+
+Pass `--fast-rua-root` to the same Python launcher to run [LiberoGsoEnv](https://github.com/roboterax/Fast-RUA/blob/5fcb7f31287f9276d87aa2b83fcdd54bbccd96e1/src/fast_rua/envs/rua_harness/libero_gso.py).
+Skip the bundle export. Use the upstream Linux LIBERO-PRO environment (robosuite 1.5) with the
+Fast-RUA harness dependencies and the PyRUA-Lean package pinned above for CPU rendering and Qwen tool parsing.
+Start the [Fast-RUA SAM3 service](https://github.com/roboterax/Fast-RUA/blob/5fcb7f31287f9276d87aa2b83fcdd54bbccd96e1/harness/scripts/sam3_service.sh)
+on each worker. The environment owns the Python kernel, robot and reward. Use the turn limits for reply budgets.
+
+```bash
+python -m examples.robot_use.run_robot_use_pyrua_coder \
+    --mode eval --run-id fast-rua --eval-episodes 1 --model-dir /scratch/models --output-dir /scratch/runs \
+    --fast-rua-root /scratch/Fast-RUA --worker-python /scratch/libero/bin/python \
+    --libero-env /scratch/libero/env.sh --sam3-endpoint http://127.0.0.1:18300
+```
 
 ### Evaluate PyRUA-Coder on eight episodes
 

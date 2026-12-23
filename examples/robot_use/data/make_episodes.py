@@ -56,7 +56,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("manifest", type=Path)
-    parser.add_argument("--interface", choices=("pyrua-coder", "zap", "pear"), required=True)
+    parser.add_argument("--interface", choices=("pyrua-coder", "fast-rua", "zap", "pear"), required=True)
     parser.add_argument("--max-turns", type=int, required=True)
     parser.add_argument("--episode-timeout-s", type=int, required=True)
     parser.add_argument("--max-cells", type=int)

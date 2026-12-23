@@ -193,3 +193,26 @@ def test_eval_rejects_incomplete_sessions(state, success):
     sample.status = "complete"
     sample.metadata["success"] = False
     agent.check_evaluation(metadata, [sample])
+
+
+def test_fast_rua_keeps_native_tool_feedback_before_images(monkeypatch):
+    monkeypatch.delenv("LIBERO_BUNDLES", raising=False)
+    monkeypatch.setenv("ROBOT_USE_SAM3_ENDPOINT", "http://localhost:18300")
+    row = dict(
+        interface="fast-rua",
+        backend="mujoco",
+        dataset="libero",
+        scene="libero_goal/8",
+        seed=40,
+        max_turns=3,
+        episode_timeout_s=60,
+    )
+    assert agent._settings(row)["directory"] is None
+    raw = {"role": "assistant", "content": "tool call"}
+    feedback = [{"role": "tool", "tool_call_id": "a", "content": "state"}, TASK]
+    result, requests = play(
+        [event([TASK]), event(feedback), {"result": {"success": True}}],
+        iter([completion(raw), completion(raw)]),
+    )
+    assert requests[1]["messages"] == [TASK, raw, *feedback]
+    assert result == {"success": True, "images": 2}
