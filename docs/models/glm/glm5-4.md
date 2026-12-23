@@ -116,11 +116,10 @@ The tokenization was checked on CPU. A multi-turn run on this checkpoint has not
 
 The attention targets are `q_a_proj`, `q_b_proj`, `kv_a_proj_with_mqa` and `o_proj`. Both passes of a core layer share one adapter. `kv_b_proj`, the indexer, the routers and the loop gates stay frozen.
 
-Four settings are easy to lose when adapting the recipe:
+Three settings are easy to lose when adapting the recipe:
 
 - **`--sglang-kv-cache-dtype bfloat16`.** On H200 the engine otherwise chooses an FP8 KV cache for this checkpoint. Every result on this page used BF16.
 - **`--engine-base bf16`** loads the rollout engine from the same BF16 cast the trainer uses instead of the FP8 checkpoint, on one 32-GPU engine instead of two 16-GPU ones. It removes most of the gap between rollout and training log-probs and makes rollouts about 30% longer; see [BF16 rollout](#bf16-rollout).
-- **`--rotary-base 8000000`** on Megatron, set by `scripts/models/glm5.4-754B.py`. The torchtitan trainer reads it from `config.json`.
 - **`NCCL_PXN_DISABLE=1`** on multi-node trainers, set by the launcher. Without it the first cross-node `all_to_all` can deadlock.
 
 ## 5. Results
