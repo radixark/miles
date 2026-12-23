@@ -415,7 +415,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     def effective_update_weights_timeout(self) -> float:
         if self.update_weights_timeout is not None:
             return self.update_weights_timeout
-        # Rank 0 runs init/prepare, registration wait, transfer, and install sequentially.
+        # The orchestrator's TpuSyncCoordinator runs init/prepare, registration wait, transfer, and install
+        # sequentially, sharing update_weights_timeout with trainer-side staging.
         return 3.0 * self.weight_update_timeout + self.tpu_sync_registration_timeout
 
     @property

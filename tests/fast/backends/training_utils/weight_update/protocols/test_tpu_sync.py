@@ -345,7 +345,6 @@ def test_send_bucket_keeps_single_axis_shards_local_and_sorts_for_layer_idx(rank
             ("visual.blocks.0.norm.weight", (4,), "float32"),
         ),
         num_trainer_ranks=1,
-        weights_bound=True,
     )
     assert protocol.pop_staged_weights() is None
     assert len(protocol._collected_weights) == 3
@@ -353,6 +352,32 @@ def test_send_bucket_keeps_single_axis_shards_local_and_sorts_for_layer_idx(rank
     protocol.unbind_weights()
     assert created_ws[0].events == ["unbind"]
     assert protocol._collected_weights == []
+    with patch.object(proto_mod.dist, "get_rank", return_value=0):
+        protocol.record_publish_metrics(
+            {
+                "tpu_sync/pause_s": 0.1,
+                "tpu_sync/init_receiver_s": 0.2,
+                "tpu_sync/prepare_receive_s": 0.0,
+                "tpu_sync/registration_s": 0.3,
+                "tpu_sync/d2h_net_s": 1.5,
+                "tpu_sync/engine_install_s": 0.4,
+                "tpu_sync/finalize_s": 0.05,
+            },
+            unbind_s=0.02,
+        )
+    assert protocol.update_weight_metrics["tpu_sync/d2h_net_s"] == 1.5
+    assert protocol.update_weight_metrics["tpu_sync/engine_install_s"] == 0.4
+    expected_total = (
+        protocol.update_weight_metrics["tpu_sync/iter_local_s"]
+        + protocol.update_weight_metrics["tpu_sync/bind_s"]
+        + 0.2
+        + 0.0
+        + 0.3
+        + 1.5
+        + 0.4
+        + 0.02
+    )
+    assert protocol.update_weight_metrics["tpu_sync/total_transfer_s"] == pytest.approx(expected_total)
 
 
 def test_stage_lifecycle_keeps_refs_until_unbind_and_reregisters_on_new_controller() -> None:
@@ -367,7 +392,7 @@ def test_stage_lifecycle_keeps_refs_until_unbind_and_reregisters_on_new_controll
             stack.enter_context(ctx)
 
         staged1 = _stage_sync(protocol, buckets, controller_address="10.0.0.1:5000", version=1)
-        assert staged1 is not None and staged1.weights_bound is True
+        assert staged1 is not None
         assert len(protocol._collected_weights) == 1
         assert created_ws[0].events == []
 

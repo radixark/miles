@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import socket
+import time
 from argparse import Namespace
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -529,11 +530,14 @@ class PendingWeightUpdate:
     rollout_id: int | None
     trainer_model_id: str | None
     replay_checkpoint_dir: str | None
+    deadline: float
 
 
-async def _release_staged_weights_safe(actor_model, *, primary_error: BaseException | None) -> None:
+async def _release_staged_weights_safe(
+    actor_model, *, primary_error: BaseException | None, metrics: dict[str, float] | None = None
+) -> None:
     try:
-        await actor_model.release_staged_weights()
+        await actor_model.release_staged_weights(metrics=metrics)
     except Exception as cleanup_error:
         if primary_error is None:
             raise
@@ -595,7 +599,7 @@ async def start_coordinated_weight_update(
     rollout_id: int | None = None,
     trainer_model_id: str | None = None,
     export_dir: str | None = None,
-) -> PendingWeightUpdate | None:
+) -> PendingWeightUpdate:
     """Acquire the inference update lock and stage weights on the trainer without committing a version."""
     controller_address = coordinator.controller_address
     if rollout_id is not None:
@@ -604,17 +608,19 @@ async def start_coordinated_weight_update(
         )
 
     info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
+    deadline = time.monotonic() + args.update_weights_timeout
     replay_checkpoint_dir = None
-    staged_bound = False
+    staged_output: WeightUpdateOutput | None = None
     try:
-        staged_output: WeightUpdateOutput = await actor_model.stage_weights(
+        staged_output = await actor_model.stage_weights(
             info=info,
             controller_address=controller_address,
             rollout_id=rollout_id,
             export_dir=export_dir,
         )
-        staged_bound = staged_output.staged_weights is not None and staged_output.staged_weights.weights_bound
-        if args.check_weight_update_replay_dir is not None and staged_output.weight_version is not None:
+        if staged_output.weight_version is None or staged_output.staged_weights is None:
+            raise RuntimeError("stage_weights must return both a candidate weight version and StagedWeights metadata")
+        if args.check_weight_update_replay_dir is not None:
             replay_checkpoint_dir = os.path.join(
                 args.check_weight_update_replay_dir, f"weight_v{staged_output.weight_version}"
             )
@@ -624,34 +630,10 @@ async def start_coordinated_weight_update(
         if replay_checkpoint_dir is not None:
             # a failed export may have written part of the checkpoint, or nothing
             shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
-        if staged_bound:
+        if staged_output is not None and staged_output.staged_weights is not None:
             await _release_staged_weights_safe(actor_model, primary_error=error)
         await inference_controller.abort_update_weights()
         raise
-
-    if staged_output.weight_version is None:
-        if staged_bound:
-            try:
-                await _release_staged_weights_safe(actor_model, primary_error=None)
-            except BaseException:
-                await inference_controller.abort_update_weights()
-                raise
-        await _commit_weight_update(
-            args,
-            rollout_executor,
-            inference_controller,
-            info=info,
-            output=replace(staged_output, staged_weights=None),
-            rollout_id=rollout_id,
-            trainer_model_id=trainer_model_id,
-            replay_checkpoint_dir=replay_checkpoint_dir,
-        )
-        return None
-    if staged_output.staged_weights is None:
-        if replay_checkpoint_dir is not None:
-            shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
-        await inference_controller.abort_update_weights()
-        raise RuntimeError("stage_weights returned a candidate weight version without StagedWeights metadata")
 
     return PendingWeightUpdate(
         info=info,
@@ -660,6 +642,7 @@ async def start_coordinated_weight_update(
         rollout_id=rollout_id,
         trainer_model_id=trainer_model_id,
         replay_checkpoint_dir=replay_checkpoint_dir,
+        deadline=deadline,
     )
 
 
@@ -678,14 +661,21 @@ async def finish_coordinated_weight_update(
     assert candidate_version is not None
     try:
         primary_error: BaseException | None = None
+        publish_metrics: dict[str, float] | None = None
+        remaining_timeout_s = max(0.0, pending.deadline - time.monotonic())
         try:
-            published = await coordinator.publish(info, pending.staged_weights, weight_version=candidate_version)
+            published = await coordinator.publish(
+                info,
+                pending.staged_weights,
+                weight_version=candidate_version,
+                timeout_s=remaining_timeout_s,
+            )
+            publish_metrics = dict(published.metrics) if published.metrics else None
         except BaseException as error:
             primary_error = error
             raise
         finally:
-            if pending.staged_weights.weights_bound:
-                await _release_staged_weights_safe(actor_model, primary_error=primary_error)
+            await _release_staged_weights_safe(actor_model, primary_error=primary_error, metrics=publish_metrics)
 
         if info.engine_cell_ids and set(published.failed_cell_ids) == set(info.engine_cell_ids):
             raise NonRetryableError("No inference cell received the weights")
@@ -752,15 +742,14 @@ async def update_weights(
             trainer_model_id=trainer_model_id,
             export_dir=export_dir,
         )
-        if pending is not None:
-            await finish_coordinated_weight_update(
-                args,
-                actor_model,
-                rollout_executor,
-                inference_controller,
-                coordinator=tpu_sync_coordinator,
-                pending=pending,
-            )
+        await finish_coordinated_weight_update(
+            args,
+            actor_model,
+            rollout_executor,
+            inference_controller,
+            coordinator=tpu_sync_coordinator,
+            pending=pending,
+        )
         return
 
     if rollout_id is not None:

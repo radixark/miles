@@ -64,7 +64,6 @@ class StagedWeights:
 
     manifest: tuple[tuple[str, tuple[int, ...], str], ...]
     num_trainer_ranks: int
-    weights_bound: bool
 
 
 @dataclass(frozen=True)
@@ -74,6 +73,7 @@ class WeightUpdateOutput:
     debug_trainer_load_state_timestamp: float | None = None
     debug_weight_update_id: str | None = None
     staged_weights: StagedWeights | None = None
+    metrics: tuple[tuple[str, float], ...] = ()
 
     @classmethod
     def merge(cls, outputs: list["WeightUpdateOutput"]) -> "WeightUpdateOutput":
@@ -394,7 +394,7 @@ class TrainRayActor(NodeProbeMixin):
         """Stage trainer weights for an orchestrator-coordinated transfer."""
         raise NotImplementedError(f"{type(self).__name__} does not support coordinated weight staging")
 
-    def release_staged_weights(self) -> None:
+    def release_staged_weights(self, *, metrics: dict[str, float] | None = None) -> None:
         """Release trainer-side device buffers kept bound by the preceding ``stage_weights`` call."""
         raise NotImplementedError(f"{type(self).__name__} does not support coordinated weight staging")
 

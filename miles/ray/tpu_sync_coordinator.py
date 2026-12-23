@@ -54,6 +54,7 @@ class TpuSyncCoordinator:
         self._registration_timeout_s = args.tpu_sync_registration_timeout
         self._release_staging_hbm = args.tpu_sync_release_staging_hbm
         self._request_timeout_s = args.update_weight_engine_request_timeout
+        self._update_weights_timeout_s = args.update_weights_timeout
 
         self._lock = threading.Lock()
         self._controller: Any = None
@@ -78,6 +79,7 @@ class TpuSyncCoordinator:
         staged: StagedWeights,
         *,
         weight_version: int,
+        timeout_s: float | None = None,
     ) -> WeightUpdateOutput:
         """Transfer previously staged trainer weights to ``info`` and apply ``weight_version``."""
         with self._lock:
@@ -87,8 +89,10 @@ class TpuSyncCoordinator:
             self._in_flight = True
         try:
             self._ensure_started()
+            budget_s = self._update_weights_timeout_s if timeout_s is None else timeout_s
+            deadline = time.monotonic() + budget_s
             loop = asyncio.get_running_loop()
-            future = loop.run_in_executor(self._executor, self._publish_sync, info, staged, weight_version)
+            future = loop.run_in_executor(self._executor, self._publish_sync, info, staged, weight_version, deadline)
         except BaseException:
             with self._lock:
                 self._in_flight = False
@@ -138,21 +142,39 @@ class TpuSyncCoordinator:
         info: UpdatableEngines,
         staged: StagedWeights,
         weight_version: int,
+        deadline: float,
     ) -> WeightUpdateOutput:
         try:
-            return self._run_blocking_session(info, staged, weight_version)
+            return self._run_blocking_session(info, staged, weight_version, deadline=deadline)
         finally:
             with self._lock:
                 self._in_flight = False
+
+    def _poison(self) -> None:
+        with self._lock:
+            self._poisoned = True
+
+    def _remaining_timeout(self, deadline: float, *, sync_uuid: int, stage: str) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"[tpu-sync] sync#{sync_uuid} exceeded update_weights_timeout before {stage}; "
+                "coordinator is poisoned and no further syncs are allowed"
+            )
+        return remaining
 
     def _run_blocking_session(
         self,
         info: UpdatableEngines,
         staged: StagedWeights,
         weight_version: int,
+        *,
+        deadline: float,
     ) -> WeightUpdateOutput:
         all_updaters = list(
-            create_rollout_cell_updaters(self._args, info.rollout_engines, info.engine_cell_ids).values()
+            create_rollout_cell_updaters(
+                self._args, info.rollout_engines, info.engine_cell_ids, deadline=deadline
+            ).values()
         )
         if not all_updaters:
             raise RuntimeError("[tpu-sync] no healthy rollout engines available for weight sync")
@@ -161,57 +183,82 @@ class TpuSyncCoordinator:
         sync_uuid = self._sync_counter
 
         t0 = time.perf_counter()
-        paused = False
-        install_started = False
         try:
+            self._remaining_timeout(deadline, sync_uuid=sync_uuid, stage="pause_generation")
             maybe_pause_engines(self._args, all_updaters)
-            paused = True
+            self._remaining_timeout(deadline, sync_uuid=sync_uuid, stage="begin_weight_update")
             begin_weight_update(
                 all_updaters,
                 weight_update_selector(enable_mtp_training=self._args.enable_mtp_training),
                 sync_base=True,
             )
-            t_pause = time.perf_counter()
+            pause_s = time.perf_counter() - t0
 
-            updaters, init_s, prep_s = self._prepare_receivers(all_updaters, info, staged, sync_uuid=sync_uuid)
+            updaters, init_s, prep_s = self._prepare_receivers(
+                all_updaters, info, staged, sync_uuid=sync_uuid, deadline=deadline
+            )
+            reg_timeout_s = min(
+                self._registration_timeout_s,
+                self._remaining_timeout(deadline, sync_uuid=sync_uuid, stage="wait_registered"),
+            )
             t_reg0 = time.perf_counter()
-            self._wait_registered(updaters, staged.num_trainer_ranks, engine_tp_sizes)
+            self._wait_registered(updaters, staged.num_trainer_ranks, engine_tp_sizes, timeout_s=reg_timeout_s)
             reg_s = time.perf_counter() - t_reg0
 
+            xfer_timeout_s = min(
+                self._request_timeout_s,
+                self._remaining_timeout(deadline, sync_uuid=sync_uuid, stage="start_transfer"),
+            )
             t_xfer0 = time.perf_counter()
-            self._execute_transfer(updaters, staged.num_trainer_ranks, engine_tp_sizes, sync_uuid=sync_uuid)
+            self._execute_transfer(
+                updaters, staged.num_trainer_ranks, engine_tp_sizes, sync_uuid=sync_uuid, timeout_s=xfer_timeout_s
+            )
             xfer_s = time.perf_counter() - t_xfer0
 
+            install_timeout_s = min(
+                self._request_timeout_s,
+                self._remaining_timeout(deadline, sync_uuid=sync_uuid, stage="tpu_sync.install"),
+            )
             t_inst0 = time.perf_counter()
-            install_started = True
             _call_engines(
                 updaters,
                 "tpu_sync.install",
-                lambda _updater: {"sync_uuid": sync_uuid, "timeout_s": self._request_timeout_s},
+                lambda _updater: {"sync_uuid": sync_uuid, "timeout_s": install_timeout_s},
                 flush_cache=False,
             )
             updaters = _require_alive(all_updaters, stage="tpu_sync.install")
             inst_s = time.perf_counter() - t_inst0
 
             t_fin0 = time.perf_counter()
+            self._remaining_timeout(deadline, sync_uuid=sync_uuid, stage="end_weight_update")
             end_weight_update(updaters)
+            self._remaining_timeout(deadline, sync_uuid=sync_uuid, stage="set_weight_version")
             set_weight_version(updaters, weight_version)
+            self._remaining_timeout(deadline, sync_uuid=sync_uuid, stage="resume_engines")
             maybe_resume_engines(self._args, all_updaters)
-            paused = False
             fin_s = time.perf_counter() - t_fin0
+        except TimeoutError:
+            # Fail-stop even when "weight_update" FT is enabled: once a transfer or overall deadline expires,
+            # an in-flight push could still read single-buffered host staging memory or leave receivers mixed.
+            self._poison()
+            raise
         finally:
+            # Leave engines paused on failure: once begin_weight_update() opens a session, quantized engine
+            # weights (e.g. FP8) may be invalidated until end_weight_update() succeeds.
             for updater in all_updaters:
                 if updater.is_errored:
                     self._initialized_cell_hashes.pop(updater.cell_id, None)
-            if paused and not self._poisoned and not install_started:
-                alive = [updater for updater in all_updaters if not updater.is_errored]
-                if alive:
-                    try:
-                        maybe_resume_engines(self._args, alive)
-                    except Exception:
-                        logger.warning("[tpu-sync] failed to resume rollout engines after sync error", exc_info=True)
 
         failed_cell_ids = tuple(updater.cell_id for updater in all_updaters if updater.is_errored)
+        metrics = (
+            ("tpu_sync/pause_s", pause_s),
+            ("tpu_sync/init_receiver_s", init_s),
+            ("tpu_sync/prepare_receive_s", prep_s),
+            ("tpu_sync/registration_s", reg_s),
+            ("tpu_sync/d2h_net_s", xfer_s),
+            ("tpu_sync/engine_install_s", inst_s),
+            ("tpu_sync/finalize_s", fin_s),
+        )
         logger.info(
             "[tpu-sync] sync#%d version=%d engines=%d/%d total=%.3fs "
             "(pause=%.3fs init=%.3fs prep=%.3fs reg=%.3fs xfer=%.3fs install=%.3fs finalize=%.3fs)",
@@ -220,7 +267,7 @@ class TpuSyncCoordinator:
             len(all_updaters) - len(failed_cell_ids),
             len(all_updaters),
             time.perf_counter() - t0,
-            t_pause - t0,
+            pause_s,
             init_s,
             prep_s,
             reg_s,
@@ -228,7 +275,7 @@ class TpuSyncCoordinator:
             inst_s,
             fin_s,
         )
-        return WeightUpdateOutput(weight_version=weight_version, failed_cell_ids=failed_cell_ids)
+        return WeightUpdateOutput(weight_version=weight_version, failed_cell_ids=failed_cell_ids, metrics=metrics)
 
     def _prepare_receivers(
         self,
@@ -237,6 +284,7 @@ class TpuSyncCoordinator:
         staged: StagedWeights,
         *,
         sync_uuid: int,
+        deadline: float,
     ) -> tuple[list[_RolloutCellUpdater], float, float]:
         updaters = _require_alive(all_updaters, stage="begin_weight_update")
         if self._registered_manifest != staged.manifest:
@@ -255,8 +303,10 @@ class TpuSyncCoordinator:
 
         t_init0 = time.perf_counter()
         if need_init:
+            self._remaining_timeout(deadline, sync_uuid=sync_uuid, stage="tpu_sync.init_receiver")
             weight_shapes = {name: list(shape) for name, shape, _ in staged.manifest}
             weight_dtypes = {name: dtype for name, _, dtype in staged.manifest}
+            receiver_transfer_timeout_s = min(self._request_timeout_s, self._update_weights_timeout_s)
             _call_engines(
                 need_init,
                 "tpu_sync.init_receiver",
@@ -267,7 +317,7 @@ class TpuSyncCoordinator:
                     weight_dtypes=weight_dtypes,
                     parallelism=self._parallelism,
                     release_staging_hbm=self._release_staging_hbm,
-                    transfer_timeout_s=self._request_timeout_s,
+                    transfer_timeout_s=receiver_transfer_timeout_s,
                 ),
                 flush_cache=False,
             )
@@ -280,6 +330,7 @@ class TpuSyncCoordinator:
 
         t_prep0 = time.perf_counter()
         if self._release_staging_hbm and already_init:
+            self._remaining_timeout(deadline, sync_uuid=sync_uuid, stage="tpu_sync.prepare_receive")
             _call_engines(
                 already_init,
                 "tpu_sync.prepare_receive",
@@ -295,9 +346,11 @@ class TpuSyncCoordinator:
         updaters: Sequence[_RolloutCellUpdater],
         num_trainer_ranks: int,
         engine_tp_sizes: dict[str, int],
+        *,
+        timeout_s: float,
     ) -> None:
         src_units, dst_units = _transfer_units(updaters, num_trainer_ranks, engine_tp_sizes)
-        _wait_for_registration(self._controller, src_units + dst_units, timeout_s=self._registration_timeout_s)
+        _wait_for_registration(self._controller, src_units + dst_units, timeout_s=timeout_s)
 
     def _execute_transfer(
         self,
@@ -306,6 +359,7 @@ class TpuSyncCoordinator:
         engine_tp_sizes: dict[str, int],
         *,
         sync_uuid: int,
+        timeout_s: float,
     ) -> None:
         src_units, dst_units = _transfer_units(updaters, num_trainer_ranks, engine_tp_sizes)
         transfer = self._controller.start_transfer(
@@ -323,15 +377,12 @@ class TpuSyncCoordinator:
         try:
             # Run on this dedicated worker thread's own loop so synchronous plan computation on a
             # cache miss blocks neither the orchestrator loop nor async_utils' shared loop thread.
-            asyncio.run(asyncio.wait_for(transfer.wait(), timeout=self._request_timeout_s))
+            asyncio.run(asyncio.wait_for(transfer.wait(), timeout=timeout_s))
         except TimeoutError as exc:
-            # Fail-stop even when "weight_update" FT is enabled: RaidenController returns one aggregate
-            # future without per-unit status, so an in-flight push could still read single-buffered host
-            # staging memory or leave receivers with mixed weight versions.
-            with self._lock:
-                self._poisoned = True
+            # RaidenController returns one aggregate future without per-unit status; the caller poisons the
+            # coordinator so no subsequent sync can touch staging memory or leave receivers mixed.
             raise TimeoutError(
-                f"[tpu-sync] transfer sync#{sync_uuid} timed out after {self._request_timeout_s}s; "
+                f"[tpu-sync] transfer sync#{sync_uuid} timed out after {timeout_s:.3g}s; "
                 "coordinator is poisoned and no further syncs are allowed"
             ) from exc
 

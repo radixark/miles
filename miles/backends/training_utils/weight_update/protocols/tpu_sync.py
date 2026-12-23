@@ -93,6 +93,14 @@ def _has_oversized_base(tensor: torch.Tensor) -> bool:
 # (HF name, local tensor, single-axis FSDP/EP shard descriptor or None for whole tensor)
 _LocalWeight = tuple[str, torch.Tensor, _ShardBlock | None]
 
+_PUBLISH_IMPL_METRIC_KEYS: tuple[str, ...] = (
+    "tpu_sync/init_receiver_s",
+    "tpu_sync/prepare_receive_s",
+    "tpu_sync/registration_s",
+    "tpu_sync/d2h_net_s",
+    "tpu_sync/engine_install_s",
+)
+
 
 class UpdateWeightTpuSync(WeightTransferProtocol):
     """Cross-slice DCN weight transfer protocol powered by google/tpu-sync."""
@@ -117,6 +125,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._staged_weights: StagedWeights | None = None
         self._collected_weights: list[_LocalWeight] = []
         self._iter_t0: float | None = None
+        self._last_stage_s: float | None = None
 
     def connect(
         self,
@@ -163,6 +172,19 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             self._collected_weights.clear()
             self._iter_t0 = None
 
+    def record_publish_metrics(self, metrics: dict[str, float], *, unbind_s: float) -> None:
+        """Record coordinator publish stage durations on rank 0 alongside the preceding stage timings."""
+        if dist.get_rank() != 0:
+            return
+        stage_s = self._last_stage_s
+        self._last_stage_s = None
+        if stage_s is None:
+            raise RuntimeError("[tpu-sync] record_publish_metrics() called without a preceding after_base_weights()")
+        self.update_weight_metrics.update(metrics)
+        self.update_weight_metrics["tpu_sync/total_transfer_s"] = (
+            stage_s + sum(metrics[key] for key in _PUBLISH_IMPL_METRIC_KEYS) + unbind_s
+        )
+
     def begin_sync(
         self,
         weight_version: int,
@@ -175,6 +197,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._collected_weights = []
         self._staged_weights = None
         self._iter_t0 = None
+        self._last_stage_s = None
         return True
 
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
@@ -228,7 +251,6 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             self._staged_weights = StagedWeights(
                 manifest=manifest,
                 num_trainer_ranks=dist.get_world_size(),
-                weights_bound=True,
             )
         except BaseException:
             self.unbind_weights()
@@ -238,6 +260,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             self._iter_t0 = None
 
         if dist.get_rank() == 0:
+            self._last_stage_s = t_bind - t0
             self.update_weight_metrics.update(
                 {
                     "tpu_sync/iter_local_s": t_iter - t0,
