@@ -718,6 +718,7 @@ class TestHeterogeneousPdP2PRegressions:
             ({"moe_dp_size": 2}, {"moe_dp_size": 1}),
             ({"mm_enable_dp_encoder": True}, {"mm_enable_dp_encoder": False}),
             ({"enable_shared_experts_attn_tp": True}, {"enable_shared_experts_attn_tp": False}),
+            ({"enable_dense_mlp_attn_tp": True}, {"enable_dense_mlp_attn_tp": False}),
             ({"language_model_only": True}, {"language_model_only": False}),
             ({"json_model_override_args": '{"num_hidden_layers": 4}'}, {"json_model_override_args": "{}"}),
             ({"speculative_draft_model_quantization": "fp8"}, {"speculative_draft_model_quantization": None}),

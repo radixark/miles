@@ -48,6 +48,7 @@ class _FakeServerArgs:
     json_model_override_args: str = "{}"
     speculative_draft_model_quantization: str | None = None
     enable_shared_experts_attn_tp: bool = False
+    enable_dense_mlp_attn_tp: bool = False
     shared_experts_tp_size: int | None = None
     api_key: str | None = None
     admin_api_key: str | None = None

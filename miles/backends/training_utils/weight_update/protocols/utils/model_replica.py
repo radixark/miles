@@ -75,6 +75,7 @@ def _get_shard_layout_server_args(server_args: ServerArgs) -> dict[str, object]:
         "dtype",
         # sharding that RankParallelismConfig does not carry
         "enable_dp_lm_head",
+        "enable_dense_mlp_attn_tp",
         "moe_dense_tp_size",
         "dcp_size",
         "dcp_replicate_q_proj",
