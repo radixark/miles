@@ -37,6 +37,7 @@ SYNC_DONE_STRUCT = struct.Struct("<II")
 GAP_HEADER_STRUCT = struct.Struct("<IB")
 _MAX_U32 = 0xFFFFFFFF
 _MAX_META_BYTES = 1 << 20
+DEFAULT_MAX_PAYLOAD_BYTES = 4 << 30
 
 
 def stream_id_to_bytes(stream_id: str) -> bytes:
@@ -57,6 +58,7 @@ class _ZstdContextCache(threading.local):
         self.decompressor: Any = None
 
 
+# reuse zstd C contexts per threadpool worker
 _TLS = _ZstdContextCache()
 
 
@@ -80,6 +82,11 @@ def _get_decompressor():
     return _TLS.decompressor
 
 
+def _check_u8_1d_contiguous(arr: np.ndarray, label: str) -> None:
+    if not isinstance(arr, np.ndarray) or arr.dtype != np.uint8 or arr.ndim != 1 or not arr.flags.c_contiguous:
+        raise ValueError(f"{label} must be a 1D C-contiguous uint8 numpy array")
+
+
 def encode_gap_byteplane_zstd(
     old_u8: np.ndarray,
     new_u8: np.ndarray,
@@ -92,6 +99,8 @@ def encode_gap_byteplane_zstd(
     Falls back to ``ENCODING_FULL_RAW`` for non-BF16 tensors or when compressed delta
     is not smaller than the raw bytes.
     """
+    _check_u8_1d_contiguous(old_u8, "old_u8")
+    _check_u8_1d_contiguous(new_u8, "new_u8")
     if old_u8.size != new_u8.size:
         raise ValueError(f"Mismatched shard byte sizes: old={old_u8.size} new={new_u8.size}")
     nbytes = new_u8.size
@@ -137,6 +146,7 @@ def apply_gap_byteplane_zstd(
     dtype_name: str,
 ) -> int:
     """Decompress ``GAP_BP_ZSTD1`` body and overwrite changed BF16 elements in ``dst_u8``."""
+    _check_u8_1d_contiguous(dst_u8, "dst_u8")
     norm_dtype = dtype_name.removeprefix("torch.")
     if norm_dtype != "bfloat16" or dst_u8.size % 2 != 0:
         raise ValueError(
@@ -144,8 +154,11 @@ def apply_gap_byteplane_zstd(
         )
     dst_u16 = dst_u8.view("<u2")
     nelems = dst_u16.size
+    if nelems > _MAX_U32:
+        raise ValueError(f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}")
 
-    raw = _get_decompressor().decompress(body)
+    max_output_size = GAP_HEADER_STRUCT.size + nelems * 6
+    raw = _get_decompressor().decompress(body, max_output_size=max_output_size)
     if len(raw) < GAP_HEADER_STRUCT.size:
         raise ValueError(f"Truncated GAP_BP_ZSTD1 header: {len(raw)} bytes")
     count, gap_bytes = GAP_HEADER_STRUCT.unpack_from(raw, 0)
@@ -224,13 +237,19 @@ def read_exact_into(sock: socket.socket, buf: bytearray) -> bool:
     return True
 
 
-def read_frame(sock: socket.socket) -> tuple[int, str, int, int, bytearray] | None:
+def read_frame(
+    sock: socket.socket,
+    *,
+    max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
+) -> tuple[int, str, int, int, bytearray] | None:
     header_buf = bytearray(HEADER_STRUCT.size)
     if not read_exact_into(sock, header_buf):
         return None
     magic, msg_type, stream_raw, base_version, target_version, payload_len = HEADER_STRUCT.unpack(header_buf)
     if magic != MAGIC:
         raise ValueError(f"Bad frame magic {magic!r}, expected {MAGIC!r}")
+    if payload_len > max_payload_bytes:
+        raise ValueError(f"TBD1 frame payload_len {payload_len} exceeds max_payload_bytes {max_payload_bytes}")
     payload = bytearray(payload_len)
     if payload_len and not read_exact_into(sock, payload):
         raise EOFError(f"Unexpected EOF reading payload of {payload_len} bytes")

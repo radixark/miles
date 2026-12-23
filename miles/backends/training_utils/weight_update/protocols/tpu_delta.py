@@ -18,6 +18,7 @@ import socket
 import threading
 import time
 import uuid
+import weakref
 from argparse import Namespace
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
@@ -72,6 +73,10 @@ _UNSUPPORTED_QUANT_DTYPES = tuple(
     if (dt := getattr(torch, name, None)) is not None  # config-access-exempt: runtime torch dtype probe
 )
 
+_SliceKey = tuple[str, tuple[int, int, int] | None]
+_EncodeKey = tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None]
+_EncodedShard = tuple[_EncodeKey, _SliceKey, np.ndarray, bytes | None, int]
+
 
 def _is_grouped_expert(name: str, global_shape: list[int]) -> bool:
     ndim = len(global_shape)
@@ -80,13 +85,23 @@ def _is_grouped_expert(name: str, global_shape: list[int]) -> bool:
     )
 
 
+def _require_non_bool_int(body: dict[str, Any], field: str, *, min_value: int = 0) -> int:
+    value = body.get(field)
+    if type(value) is not int or value < min_value:
+        raise ValueError(f"[tpu-delta] registration field {field!r} must be an int >= {min_value}, got {value!r}")
+    return value
+
+
 class _RegistrationServer:
     """Rank-0 HTTP registry where rollout TP/EP ranks advertise their TCP data endpoints."""
 
     def __init__(self, bind_ip: str) -> None:
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._endpoints: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
-        registry = self
+        self._error: ValueError | None = None
+        registry_ref = weakref.ref(self)
 
         class _Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802
@@ -94,9 +109,23 @@ class _RegistrationServer:
                     self.send_response(404)
                     self.end_headers()
                     return
+                registry = registry_ref()
+                if registry is None:
+                    self.send_response(503)
+                    self.end_headers()
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                registry.record(body)
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if not isinstance(body, dict):
+                        raise ValueError("[tpu-delta] registration body must be a JSON object")
+                    registry.record(body)
+                except ValueError as exc:
+                    registry._set_error(exc)
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(str(exc).encode("utf-8"))
+                    return
                 self.send_response(200)
                 self.end_headers()
 
@@ -110,15 +139,32 @@ class _RegistrationServer:
         self._thread = threading.Thread(target=self._server.serve_forever, name="tpu-delta-registry", daemon=True)
         self._thread.start()
 
+    def _set_error(self, exc: ValueError) -> None:
+        with self._lock:
+            if self._error is None:
+                self._error = exc
+
     def record(self, body: dict[str, Any]) -> None:
-        job_name = str(body["job_name"])
-        tp_rank = int(body["tp_rank"])
+        job_name = body.get("job_name")
+        data_addr = body.get("data_addr")
+        if not isinstance(job_name, str) or not job_name:
+            raise ValueError(f"[tpu-delta] invalid registration job_name={job_name!r}")
+        if not isinstance(data_addr, str) or ":" not in data_addr:
+            raise ValueError(f"[tpu-delta] invalid registration data_addr={data_addr!r}")
+        tp_size = _require_non_bool_int(body, "tp_size", min_value=1)
+        tp_rank = _require_non_bool_int(body, "tp_rank", min_value=0)
+        ep_size = _require_non_bool_int(body, "ep_size", min_value=1)
+        ep_rank = _require_non_bool_int(body, "ep_rank", min_value=0)
+        if tp_rank >= tp_size:
+            raise ValueError(f"[tpu-delta] invalid tp_rank={tp_rank} for tp_size={tp_size} in {job_name}")
+        if ep_rank >= ep_size:
+            raise ValueError(f"[tpu-delta] invalid ep_rank={ep_rank} for ep_size={ep_size} in {job_name}")
         entry = {
-            "data_addr": str(body["data_addr"]),
+            "data_addr": data_addr,
             "tp_rank": tp_rank,
-            "tp_size": int(body["tp_size"]),
-            "ep_rank": int(body["ep_rank"]),
-            "ep_size": int(body["ep_size"]),
+            "tp_size": tp_size,
+            "ep_rank": ep_rank,
+            "ep_size": ep_size,
         }
         with self._lock:
             self._endpoints[job_name][tp_rank] = entry
@@ -132,13 +178,30 @@ class _RegistrationServer:
         deadline = time.perf_counter() + timeout_s
         while True:
             with self._lock:
+                if self._error is not None:
+                    raise self._error
+                for job, expected_tp in expected_tp_sizes.items():
+                    entries = self._endpoints.get(job, {})
+                    for tp_rank, entry in entries.items():
+                        if entry["tp_size"] != expected_tp:
+                            raise ValueError(
+                                f"[tpu-delta] job {job} tp_rank={tp_rank} registered tp_size={entry['tp_size']}, "
+                                f"expected {expected_tp}"
+                            )
+                        if not 0 <= tp_rank < expected_tp:
+                            raise ValueError(
+                                f"[tpu-delta] job {job} registered out-of-range tp_rank={tp_rank} "
+                                f"for expected tp_size={expected_tp}"
+                            )
                 missing = [
-                    job for job, tp_size in expected_tp_sizes.items() if len(self._endpoints.get(job, {})) < tp_size
+                    job
+                    for job, expected_tp in expected_tp_sizes.items()
+                    if set(self._endpoints.get(job, {}).keys()) != set(range(expected_tp))
                 ]
                 if not missing:
                     return {
-                        job: [self._endpoints[job][r] for r in range(tp_size)]
-                        for job, tp_size in expected_tp_sizes.items()
+                        job: [self._endpoints[job][r] for r in range(expected_tp)]
+                        for job, expected_tp in expected_tp_sizes.items()
                     }
             if time.perf_counter() > deadline:
                 raise TimeoutError(f"[tpu-delta] rollout endpoints failed to register in {timeout_s}s: {missing}")
@@ -147,14 +210,19 @@ class _RegistrationServer:
     def drop_job(self, job_name: str) -> None:
         with self._lock:
             self._endpoints.pop(job_name, None)
+            self._error = None
 
     def shutdown(self) -> None:
+        server, self._server = self._server, None
+        if server is None:
+            return
+        if threading.current_thread() is not self._thread:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
         try:
-            self._server.shutdown()
-        except Exception:
-            pass
-        try:
-            self._server.server_close()
+            server.server_close()
         except Exception:
             pass
 
@@ -211,25 +279,33 @@ def _route_shard(
     return [(ep["data_addr"], None, dst_slice) for ep in endpoints]
 
 
+def _slice_to_u8(tensor: torch.Tensor, src_slice: tuple[int, int, int] | None) -> np.ndarray:
+    view = tensor if src_slice is None else tensor.narrow(*src_slice)
+    contig = view.contiguous()
+    # Keep an owned copy so previous-step snapshots never alias reusable staging buffers.
+    return contig.reshape(-1).view(torch.uint8).numpy().copy()
+
+
 def _encode_one_task(
     *,
     name: str,
     dtype_name: str,
     global_shape: list[int],
+    local_tensor: torch.Tensor,
     src_slice: tuple[int, int, int] | None,
     dst_slice: tuple[int, int, int] | None,
-    new_u8: np.ndarray,
     old_u8: np.ndarray | None,
     is_full: bool,
-) -> tuple[tuple[str, tuple[int, int, int] | None], np.ndarray, bytes | None, int]:
-    """Encode one unique ``(name, src_slice)`` chunk; returns ``(key, new_u8, payload_or_None, raw_bytes)``."""
+) -> tuple[_SliceKey, np.ndarray, bytes | None, int]:
+    """Encode one unique ``(name, src_slice)`` chunk; returns ``(prev_key, snapshot, payload_or_None, raw_bytes)``."""
+    new_u8 = _slice_to_u8(local_tensor, src_slice)
     nbytes = int(new_u8.size)
     if is_full or old_u8 is None:
         encoding, body = ENCODING_FULL_RAW, new_u8.tobytes()
     else:
         encoding, body = encode_gap_byteplane_zstd(old_u8, new_u8, dtype_name=dtype_name, zstd_level=1)
         if encoding == ENCODING_UNCHANGED:
-            return (name, src_slice), new_u8, None, nbytes
+            return (name, src_slice), old_u8, None, nbytes
     meta = {
         "name": name,
         "dtype": dtype_name,
@@ -239,13 +315,6 @@ def _encode_one_task(
         "adler32": adler32_u32(body),
     }
     return (name, src_slice), new_u8, encode_shard_payload(meta, body), nbytes
-
-
-def _slice_to_u8(tensor: torch.Tensor, src_slice: tuple[int, int, int] | None) -> np.ndarray:
-    view = tensor if src_slice is None else tensor.narrow(*src_slice)
-    contig = view.contiguous()
-    # Keep an owned copy so previous-step snapshots never alias reusable staging buffers.
-    return contig.reshape(-1).view(torch.uint8).numpy().copy()
 
 
 class UpdateWeightTpuDelta(WeightTransferProtocol):
@@ -262,12 +331,19 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         self._committed_version: int | None = None
         self._registered_cells: set[str] = set()
         self._endpoint_table: dict[str, list[dict[str, Any]]] = {}
-        self._prev_slices: dict[tuple[str, tuple[int, int, int] | None], np.ndarray] = {}
+        self._prev_slices: dict[_SliceKey, np.ndarray] = {}
         self._d2h_buffers: dict[str, torch.Tensor] = {}
         self._d2h_sources: list[torch.Tensor] = []
         self._conns: dict[str, socket.socket] = {}
         self._collected_weights: list[_LocalWeight] = []
+        self._seen_names: set[str] = set()
         self._iter_t0: float | None = None
+
+    def __del__(self) -> None:
+        try:
+            self.shutdown()
+        except Exception:
+            pass
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
@@ -280,9 +356,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         assert (
             args.pipeline_model_parallel_size == 1
         ), "tpu-delta weight transfer does not support pipeline parallelism yet."
-        assert (
-            not args.sglang_speculative_algorithm and not args.enable_mtp_training
-        ), "tpu-delta weight transfer does not support speculative decoding / MTP yet."
+        assert not args.enable_mtp_training, "tpu-delta weight transfer does not support MTP yet."
         if args.titan_fp8_recipe is not None:
             raise ValueError(
                 "tpu-delta supports BF16-to-BF16 weight sync only; disable --titan-fp8-recipe or use tpu-sync"
@@ -300,21 +374,24 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         placement: WeightUpdatePlacement,
         selector: str,
     ) -> None:
-        self._close_conns()
+        self._reset_sync_state(reinit_engines=True)
         self.rollout_engines = rollout_engines
         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, rollout_engines, engine_cell_ids)
         self.group_name = "miles-tpu-delta"
         self.is_sender = True
         self._engine_tp_sizes = dict(zip(engine_cell_ids, engine_gpu_counts or (), strict=True))
-        self._registered_cells.clear()
-        self._endpoint_table.clear()
-        # Re-anchor every connected engine with a full sync after connect/reconnect.
-        self._committed_version = None
-        self._prev_slices.clear()
         self._d2h_buffers.clear()
         self._d2h_sources.clear()
-        if dist.get_rank() == 0:
-            _assert_engines_serve_bf16(self.cell_updaters_of_cell_id)
+        self._seen_names.clear()
+        with agree_on_failure_context(context="[tpu-delta] check engine dtype"):
+            if dist.get_rank() == 0:
+                _assert_engines_serve_bf16(self.cell_updaters_of_cell_id)
+
+    def shutdown(self) -> None:
+        self._close_conns()
+        registrar, self._registrar = self._registrar, None
+        if registrar is not None:
+            registrar.shutdown()
 
     def begin_sync(
         self,
@@ -322,18 +399,27 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         iter_buckets: Callable[..., Iterator[list[tuple[str, torch.Tensor]]]],
     ) -> bool:
         self._collected_weights = []
+        self._seen_names.clear()
         self._iter_t0 = None
         return True
 
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         if self._iter_t0 is None:
             self._iter_t0 = time.perf_counter()
+        rank = dist.get_rank()
         for name, tensor in bucket:
+            if name in self._seen_names:
+                raise ValueError(f"[tpu-delta] duplicate weight name {name!r} emitted within one sync")
+            self._seen_names.add(name)
             if tensor.dtype in _UNSUPPORTED_QUANT_DTYPES:
                 raise ValueError(f"[tpu-delta] unsupported quantized tensor dtype {tensor.dtype} for {name!r}")
             block = _fsdp_shard_block(tensor)
             raw = tensor.to_local() if block is not None else gather_full_param(tensor)
             src = raw.detach()
+            # Only rank 0 sends replicated tensors; peer ranks keep shape/dtype metadata for manifest checks.
+            if block is None and rank != 0:
+                self._collected_weights.append((name, torch.empty(src.shape, dtype=src.dtype, device="meta"), None))
+                continue
             if block is None or _has_oversized_base(raw) or src.storage_offset() != 0:
                 src = src.contiguous()
             use_pinned = src.device.type != "cpu"
@@ -360,6 +446,15 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                 pass
         self._conns.clear()
 
+    def _reset_sync_state(self, *, reinit_engines: bool) -> None:
+        self._committed_version = None
+        self._prev_slices.clear()
+        self._close_conns()
+        if reinit_engines:
+            self._registered_cells.clear()
+            self._endpoint_table.clear()
+            self._stream_id = uuid.uuid4().hex
+
     def _get_conn(self, data_addr: str) -> socket.socket:
         sock = self._conns.get(data_addr)
         if sock is not None:
@@ -371,8 +466,174 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         self._conns[data_addr] = sock
         return sock
 
+    def _build_routes_and_encode(
+        self,
+        local_weights: list[_LocalWeight],
+        *,
+        rank: int,
+        all_endpoints: Sequence[dict[str, Any]],
+        is_full: bool,
+    ) -> tuple[list[_EncodedShard], dict[_EncodeKey, list[str]]]:
+        ep_sizes = {int(ep["ep_size"]) for ep in all_endpoints}
+        if len(ep_sizes) > 1:
+            raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(ep_sizes)}")
+        encode_jobs: dict[
+            _EncodeKey,
+            tuple[str, str, list[int], torch.Tensor, tuple[int, int, int] | None, tuple[int, int, int] | None],
+        ] = {}
+        routes_by_key: dict[_EncodeKey, list[str]] = defaultdict(list)
+        for name, local_tensor, block in local_weights:
+            gshape = _full_shape(local_tensor, block)
+            dtype_name = str(local_tensor.dtype).removeprefix("torch.")
+            for addr, src_slice, dst_slice in _route_shard(
+                name=name,
+                local_tensor=local_tensor,
+                block=block,
+                global_shape=gshape,
+                rank=rank,
+                endpoints=all_endpoints,
+            ):
+                key = (name, src_slice, dst_slice)
+                routes_by_key[key].append(addr)
+                if key not in encode_jobs:
+                    encode_jobs[key] = (name, dtype_name, gshape, local_tensor, src_slice, dst_slice)
+
+        with ThreadPoolExecutor(max_workers=NUM_WORKERS) as pool:
+            encoded_list = list(
+                pool.map(
+                    lambda item: (
+                        item[0],
+                        *_encode_one_task(
+                            name=item[1][0],
+                            dtype_name=item[1][1],
+                            global_shape=item[1][2],
+                            local_tensor=item[1][3],
+                            src_slice=item[1][4],
+                            dst_slice=item[1][5],
+                            old_u8=self._prev_slices.get((item[1][0], item[1][4])),
+                            is_full=is_full,
+                        ),
+                    ),
+                    encode_jobs.items(),
+                )
+            )
+        return encoded_list, routes_by_key
+
+    def _send_shards(
+        self,
+        encoded_list: list[_EncodedShard],
+        routes_by_key: dict[_EncodeKey, list[str]],
+        *,
+        rank: int,
+        all_addrs: Sequence[str],
+        stream_bytes: bytes,
+        base_version: int,
+        target_version: int,
+    ) -> tuple[dict[_SliceKey, np.ndarray], int, int, int]:
+        new_snapshots: dict[_SliceKey, np.ndarray] = {}
+        sent_counts = {addr: 0 for addr in all_addrs}
+        raw_bytes = 0
+        wire_bytes = 0
+        dirty_shards = 0
+        send_error: BaseException | None = None
+        try:
+            for key, prev_key, new_u8, payload, nbytes in encoded_list:
+                if prev_key not in new_snapshots:
+                    new_snapshots[prev_key] = new_u8
+                    raw_bytes += nbytes
+                if payload is None:
+                    continue
+                dirty_shards += 1
+                wire_bytes += len(payload)
+                for addr in routes_by_key[key]:
+                    sock = self._get_conn(addr)
+                    write_frame(
+                        sock,
+                        msg_type=MSG_SHARD,
+                        stream_id_bytes=stream_bytes,
+                        base_version=base_version,
+                        target_version=target_version,
+                        payload=payload,
+                    )
+                    sent_counts[addr] += 1
+            for addr, count in sent_counts.items():
+                write_frame(
+                    self._get_conn(addr),
+                    msg_type=MSG_SYNC_DONE,
+                    stream_id_bytes=stream_bytes,
+                    base_version=base_version,
+                    target_version=target_version,
+                    payload=SYNC_DONE_STRUCT.pack(rank, count),
+                )
+        except BaseException as exc:  # noqa: BLE001
+            send_error = exc
+            self._close_conns()
+
+        # Agree across all ranks before rank 0 triggers install().
+        send_ok = torch.tensor([int(send_error is None)], dtype=torch.int32)
+        dist.all_reduce(send_ok, op=dist.ReduceOp.MIN, group=get_gloo_group())
+        if not send_ok.item():
+            if send_error is not None:
+                raise send_error
+            raise RuntimeError("[tpu-delta] a peer trainer rank failed while sending TBD1 shards")
+        return new_snapshots, raw_bytes, wire_bytes, dirty_shards
+
+    def _record_metrics(
+        self,
+        *,
+        rank: int,
+        target_version: int,
+        is_full: bool,
+        t0: float,
+        t_iter: float,
+        t_prep: float,
+        t_enc: float,
+        t_send: float,
+        t_inst: float,
+        raw_bytes: int,
+        wire_bytes: int,
+        dirty_shards: int,
+    ) -> None:
+        counts = torch.tensor([raw_bytes, wire_bytes, dirty_shards], dtype=torch.int64)
+        dist.all_reduce(counts, group=get_gloo_group())
+        tot_raw, tot_wire, tot_dirty = counts.tolist()
+        if rank != 0:
+            return
+        total_s = t_inst - t0
+        self.update_weight_metrics.update(
+            {
+                "tpu_delta/is_full": float(is_full),
+                "tpu_delta/iter_d2h_s": t_iter - t0,
+                "tpu_delta/prep_s": t_prep - t_iter,
+                "tpu_delta/encode_s": t_enc - t_prep,
+                "tpu_delta/send_s": t_send - t_enc,
+                "tpu_delta/install_s": t_inst - t_send,
+                "tpu_delta/total_transfer_s": total_s,
+                "tpu_delta/raw_bytes": float(tot_raw),
+                "tpu_delta/wire_bytes": float(tot_wire),
+                "tpu_delta/dirty_shards": float(tot_dirty),
+            }
+        )
+        logger.info(
+            "[tpu-delta] v=%d full=%s total=%.3fs (d2h=%.3fs enc=%.3fs send=%.3fs inst=%.3fs) "
+            "wire=%.3fMB/%.3fMB (%.1fx) dirty=%d",
+            target_version,
+            is_full,
+            total_s,
+            t_iter - t0,
+            t_enc - t_prep,
+            t_send - t_enc,
+            t_inst - t_send,
+            tot_wire / 1e6,
+            tot_raw / 1e6,
+            tot_raw / max(tot_wire, 1),
+            tot_dirty,
+        )
+
     def after_base_weights(self) -> None:
         t0 = self._iter_t0 if self._iter_t0 is not None else time.perf_counter()
+        rank = dist.get_rank()
+        begun = False
         try:
             if self._d2h_sources and torch.accelerator.is_available():
                 torch.accelerator.synchronize()
@@ -381,145 +642,46 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             t_iter = time.perf_counter()
             weight_shapes, weight_dtypes = _gather_and_validate_manifest(local_weights)
 
-            rank = dist.get_rank()
             meta_obj: list[dict[str, Any] | None] = [None]
+            begun = True
             with agree_on_failure_context(context="[tpu-delta] prepare engines"):
                 if rank == 0:
                     meta_obj[0] = self._prepare_engines(weight_shapes=weight_shapes, weight_dtypes=weight_dtypes)
             dist.broadcast_object_list(meta_obj, src=0, group=get_gloo_group())
             sync_meta = meta_obj[0]
             assert sync_meta is not None
-            stream_id: str = sync_meta["stream_id"]
-            stream_bytes = stream_id_to_bytes(stream_id)
+            stream_bytes = stream_id_to_bytes(sync_meta["stream_id"])
             base_version: int = sync_meta["base_version"]
             target_version: int = sync_meta["target_version"]
             is_full: bool = sync_meta["is_full"]
             endpoint_table: dict[str, list[dict[str, Any]]] = sync_meta["endpoints"]
             all_endpoints = [ep for eps in endpoint_table.values() for ep in eps]
             all_addrs = [ep["data_addr"] for ep in all_endpoints]
-
             t_prep = time.perf_counter()
-            # Encode each unique (name, src_slice, dst_slice) frame once and fan out to target endpoints.
-            encode_jobs: dict[
-                tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None],
-                tuple[
-                    str,
-                    str,
-                    list[int],
-                    tuple[int, int, int] | None,
-                    tuple[int, int, int] | None,
-                    np.ndarray,
-                    np.ndarray | None,
-                ],
-            ] = {}
-            routes_by_key: dict[tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None], list[str]] = (
-                defaultdict(list)
-            )
-            for name, local_tensor, block in local_weights:
-                gshape = _full_shape(local_tensor, block)
-                dtype_name = str(local_tensor.dtype).removeprefix("torch.")
-                for addr, src_slice, dst_slice in _route_shard(
-                    name=name,
-                    local_tensor=local_tensor,
-                    block=block,
-                    global_shape=gshape,
-                    rank=rank,
-                    endpoints=all_endpoints,
-                ):
-                    key = (name, src_slice, dst_slice)
-                    routes_by_key[key].append(addr)
-                    if key not in encode_jobs:
-                        encode_jobs[key] = (
-                            name,
-                            dtype_name,
-                            gshape,
-                            src_slice,
-                            dst_slice,
-                            _slice_to_u8(local_tensor, src_slice),
-                            self._prev_slices.get((name, src_slice)),
-                        )
 
-            with ThreadPoolExecutor(max_workers=NUM_WORKERS) as pool:
-                encoded_list = list(
-                    pool.map(
-                        lambda item: (
-                            item[0],
-                            *_encode_one_task(
-                                name=item[1][0],
-                                dtype_name=item[1][1],
-                                global_shape=item[1][2],
-                                src_slice=item[1][3],
-                                dst_slice=item[1][4],
-                                new_u8=item[1][5],
-                                old_u8=item[1][6],
-                                is_full=is_full,
-                            ),
-                        ),
-                        encode_jobs.items(),
-                    )
+            with agree_on_failure_context(context="[tpu-delta] encode shards"):
+                encoded_list, routes_by_key = self._build_routes_and_encode(
+                    local_weights,
+                    rank=rank,
+                    all_endpoints=all_endpoints,
+                    is_full=is_full,
                 )
             t_enc = time.perf_counter()
 
-            new_snapshots: dict[tuple[str, tuple[int, int, int] | None], np.ndarray] = {}
-            sent_counts = {addr: 0 for addr in all_addrs}
-            raw_bytes = 0
-            wire_bytes = 0
-            dirty_shards = 0
-            send_error: BaseException | None = None
-            try:
-                for key, prev_key, new_u8, payload, nbytes in encoded_list:
-                    if prev_key not in new_snapshots:
-                        new_snapshots[prev_key] = new_u8
-                        raw_bytes += nbytes
-                    if payload is None:
-                        continue
-                    dirty_shards += 1
-                    wire_bytes += len(payload)
-                    for addr in routes_by_key[key]:
-                        sock = self._get_conn(addr)
-                        write_frame(
-                            sock,
-                            msg_type=MSG_SHARD,
-                            stream_id_bytes=stream_bytes,
-                            base_version=base_version,
-                            target_version=target_version,
-                            payload=payload,
-                        )
-                        sent_counts[addr] += 1
-                for addr, count in sent_counts.items():
-                    sock = self._get_conn(addr)
-                    write_frame(
-                        sock,
-                        msg_type=MSG_SYNC_DONE,
-                        stream_id_bytes=stream_bytes,
-                        base_version=base_version,
-                        target_version=target_version,
-                        payload=SYNC_DONE_STRUCT.pack(rank, count),
-                    )
-            except BaseException as exc:  # noqa: BLE001
-                send_error = exc
-                self._close_conns()
+            new_snapshots, raw_bytes, wire_bytes, dirty_shards = self._send_shards(
+                encoded_list,
+                routes_by_key,
+                rank=rank,
+                all_addrs=all_addrs,
+                stream_bytes=stream_bytes,
+                base_version=base_version,
+                target_version=target_version,
+            )
             t_send = time.perf_counter()
 
-            # Agree across all ranks before rank 0 triggers install().
-            send_ok = torch.tensor([int(send_error is None)], dtype=torch.int32)
-            dist.all_reduce(send_ok, op=dist.ReduceOp.MIN, group=get_gloo_group())
-            if not send_ok.item():
-                self._committed_version = None
-                self._prev_slices.clear()
-                self._close_conns()
-                if send_error is not None:
-                    raise send_error
-                raise RuntimeError("[tpu-delta] a peer trainer rank failed while sending TBD1 shards")
-
-            install_ok = [False]
             with agree_on_failure_context(context="[tpu-delta] install"):
                 if rank == 0:
-                    updaters = [
-                        self.cell_updaters_of_cell_id[cell_id]
-                        for cell_id in endpoint_table
-                        if not self.cell_updaters_of_cell_id[cell_id].is_errored
-                    ]
+                    updaters = [self.cell_updaters_of_cell_id[cell_id] for cell_id in endpoint_table]
                     _call_engines(
                         updaters,
                         "tpu_delta.install",
@@ -529,56 +691,34 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                         },
                         flush_cache=False,
                     )
-                    install_ok[0] = True
-            dist.broadcast_object_list(install_ok, src=0, group=get_gloo_group())
             t_inst = time.perf_counter()
-
-            if install_ok[0]:
-                self._prev_slices = new_snapshots
-                self._committed_version = target_version
-            else:
-                self._committed_version = None
-                self._prev_slices.clear()
-                self._close_conns()
+            self._prev_slices = new_snapshots
+            self._committed_version = target_version
+        except BaseException:
+            if begun:
+                # Re-init receivers on retry so any stuck _active_sync is discarded cleanly.
+                self._reset_sync_state(reinit_engines=True)
+            raise
         finally:
             self._d2h_sources.clear()
             self._collected_weights.clear()
+            self._seen_names.clear()
             self._iter_t0 = None
 
-        counts = torch.tensor([raw_bytes, wire_bytes, dirty_shards], dtype=torch.int64)
-        dist.all_reduce(counts, group=get_gloo_group())
-        tot_raw, tot_wire, tot_dirty = counts.tolist()
-        if rank == 0:
-            total_s = t_inst - t0
-            self.update_weight_metrics.update(
-                {
-                    "tpu_delta/is_full": float(is_full),
-                    "tpu_delta/iter_d2h_s": t_iter - t0,
-                    "tpu_delta/prep_s": t_prep - t_iter,
-                    "tpu_delta/encode_s": t_enc - t_prep,
-                    "tpu_delta/send_s": t_send - t_enc,
-                    "tpu_delta/install_s": t_inst - t_send,
-                    "tpu_delta/total_transfer_s": total_s,
-                    "tpu_delta/raw_bytes": float(tot_raw),
-                    "tpu_delta/wire_bytes": float(tot_wire),
-                    "tpu_delta/dirty_shards": float(tot_dirty),
-                }
-            )
-            logger.info(
-                "[tpu-delta] v=%d full=%s total=%.3fs (d2h=%.3fs enc=%.3fs send=%.3fs inst=%.3fs) "
-                "wire=%.3fMB/%.3fMB (%.1fx) dirty=%d",
-                target_version,
-                is_full,
-                total_s,
-                t_iter - t0,
-                t_enc - t_prep,
-                t_send - t_enc,
-                t_inst - t_send,
-                tot_wire / 1e6,
-                tot_raw / 1e6,
-                tot_raw / max(tot_wire, 1),
-                tot_dirty,
-            )
+        self._record_metrics(
+            rank=rank,
+            target_version=target_version,
+            is_full=is_full,
+            t0=t0,
+            t_iter=t_iter,
+            t_prep=t_prep,
+            t_enc=t_enc,
+            t_send=t_send,
+            t_inst=t_inst,
+            raw_bytes=raw_bytes,
+            wire_bytes=wire_bytes,
+            dirty_shards=dirty_shards,
+        )
 
     def _prepare_engines(
         self,
@@ -586,9 +726,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         weight_shapes: dict[str, list[int]],
         weight_dtypes: dict[str, str],
     ) -> dict[str, Any]:
-        updaters = [u for u in self.cell_updaters_of_cell_id.values() if not u.is_errored]
+        updaters = list(self.cell_updaters_of_cell_id.values())
         if not updaters:
-            raise RuntimeError("[tpu-delta] no healthy rollout engines available for weight sync")
+            raise RuntimeError("[tpu-delta] no rollout engines available for weight sync")
         need_init = [u for u in updaters if u.cell_id not in self._registered_cells]
         if need_init:
             controller_address = self._ensure_registrar()
@@ -613,9 +753,6 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             for u in need_init:
                 self._endpoint_table[u.cell_id] = registered[_engine_job_name(u.cell_id)]
                 self._registered_cells.add(u.cell_id)
-            updaters = [u for u in updaters if not u.is_errored]
-            if not updaters:
-                raise RuntimeError("[tpu-delta] no healthy rollout engines left after init_receiver")
             # Re-anchor all participating engines together when a fresh receiver joins.
             self._committed_version = None
 
@@ -647,7 +784,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
 def _assert_engines_serve_bf16(cell_updaters_of_cell_id: dict) -> None:
     for cell_id, updater in cell_updaters_of_cell_id.items():
         server_info = updater.submit_client_call("get_server_info").result()
-        quantization = None if server_info is None else server_info.get("quantization")
+        if server_info is None:
+            raise RuntimeError(f"tpu-delta could not read get_server_info() from cell {cell_id}")
+        quantization = server_info.get("quantization")
         if quantization is not None:
             raise ValueError(
                 f"tpu-delta requires unquantized BF16 rollout engines, but cell {cell_id} serves "

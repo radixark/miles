@@ -43,7 +43,7 @@ def test_default_platform_spmd_safe_is_identity():
 
 
 def test_tpu_platform_exposes_non_colocated_capabilities(monkeypatch):
-    """TpuPlatform declares TPU Ray resources and supports ICI, tpu-sync, and disk-delta weight sync."""
+    """TpuPlatform declares TPU Ray resources and supports ICI, tpu-sync, tpu-delta, and disk-delta weight sync."""
     monkeypatch.setitem(sys.modules, "torch_tpu", ModuleType("torch_tpu"))
     spec = importlib.util.spec_from_file_location(
         "_test_tpu_platform_caps", Path(platforms.__file__).with_name("tpu.py")
@@ -54,4 +54,4 @@ def test_tpu_platform_exposes_non_colocated_capabilities(monkeypatch):
 
     assert platforms.Platform.ray_accelerator_resource == "GPU"
     assert tpu.ray_accelerator_resource == "TPU"
-    assert tpu.weight_transfer_modes == frozenset({"ici", "tpu-sync", "disk-delta"})
+    assert tpu.weight_transfer_modes == frozenset({"ici", "tpu-sync", "tpu-delta", "disk-delta"})
