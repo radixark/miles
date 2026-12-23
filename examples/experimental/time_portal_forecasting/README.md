@@ -58,9 +58,9 @@ agree and pushes them towards 0% and 100%.
 
 ## Details
 
-- **Prediction markets are hidden.** Market sites and pages that mirror their odds are blocked, and text about them is
-  removed from what the model reads. Otherwise the model can copy the crowd's odds. The filter works by pattern, so
-  check a few traces for odds that get through.
+- **The model may read prediction-market odds.** They come from the question's moment, so they do not reveal the answer.
+  The prompt says that odds are not always accurate and asks for research beyond them. Check a few traces: a model that
+  only repeats the odds is not learning to forecast.
 - **A reply that hits the token limit gets one more turn** to give its answer.
 - **A sandbox that never starts drops its question** from the step. It is not scored 0.
 - **Watch `forecast/confident_wrong_frac`.** Overconfidence shows there first. `forecast/answered_frac` should stay

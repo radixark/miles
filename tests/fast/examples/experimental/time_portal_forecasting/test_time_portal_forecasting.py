@@ -188,44 +188,17 @@ class TestTools:
 
         return asyncio.run(main()), counts
 
-    def test_market_odds_are_removed_from_both_tools(self, epochal: FakeEpochal):
-        epochal.results = [
-            {"title": "Odds", "url": "https://odds.example/a", "snippet": "Yes\n96%\nNo\n4%\nVolume: $15.7K"},
-            {"title": "Pot", "url": "https://odds.example/b", "snippet": "YES 52% 48% NO\n8 bettors"},
-            {"title": "Market", "url": "https://polymarket.com/x", "snippet": "91%"},
-            {"title": "Polymarket odds hit 91%", "url": "https://news.example/a", "snippet": "A race."},
-            {
-                "title": "Poll",
-                "url": "https://polls.example/x",
-                "snippet": "Lead: 4 points\nPrediction markets agree:\nSand\n91%",
-            },
-        ]
+    def test_market_odds_reach_the_model(self, epochal: FakeEpochal):
+        epochal.results = [{"title": "Market", "url": "https://polymarket.com/x", "snippet": "Yes 91%"}]
         output, _ = self._call("web_search", '{"query": "q"}')
-        assert "Lead: 4 points" in output and "91%" not in output and "odds.example" not in output
+        assert "Yes 91%" in output
 
-        epochal.output = b"Lead: 4 points\nKalshi:\n89%\n"
-        output, _ = self._call("bash", '{"command": "curl x"}')
-        assert output == "Lead: 4 points"
+        epochal.output = b"Kalshi: 89%\n"
+        output, counts = self._call("bash", '{"command": "curl https://kalshi.com/x"}')
+        assert output == "Kalshi: 89%" and counts["blocked"] == 0
 
-    @pytest.mark.parametrize(
-        "text",
-        [
-            "Referendum poll: Yes 51.6% No 48.4%",
-            "Token price up 3%\nVolume: $15.7K",
-            "Core inflation rose, yes 3% in May",
-        ],
-    )
-    def test_polls_and_prices_are_kept(self, text: str):
-        assert agent.drop_market_lines(text) == text
-
-    def test_a_market_page_leaves_a_notice(self, epochal: FakeEpochal):
-        epochal.output = b"Yes 96%\nNo 4%\nVolume: $15.7K\n"
-        output, _ = self._call("bash", '{"command": "curl x"}')
-        assert output == agent.MARKET_PAGE_NOTICE
-
-    @pytest.mark.parametrize("site", ["Kalshi.com/m", "www.coinbase.com/predictions/x", "predictionmarketodds.com"])
-    def test_market_sites_are_blocked(self, epochal: FakeEpochal, site: str):
-        _, counts = self._call("bash", json.dumps({"command": f"curl https://{site}"}))
+    def test_the_page_with_the_real_date_is_blocked(self, epochal: FakeEpochal):
+        _, counts = self._call("bash", '{"command": "curl https://a.example/CDN-cgi/trace"}')
         assert counts["blocked"] == 1 and epochal.scripts == []
 
     @pytest.mark.parametrize("name, arguments", [("fly", "{}"), ("bash", "{"), ("bash", "[]"), ("bash", "{}")])

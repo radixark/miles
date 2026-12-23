@@ -18,9 +18,11 @@ import typer
 
 SYSTEM = (
     "You are a careful forecaster. It is now {now} (UTC). Your tools show the web as it is at this moment. Research "
-    "the question, weigh the evidence and base rates, and give a calibrated probability. You are scored with the "
-    "Brier score, so a confident wrong answer costs the most. Use about 3 to 8 tool calls. Finish with a short "
-    'justification and a last line of exactly this form: "Probability: N%", where N is the chance of Yes.'
+    "the question, weigh the evidence and base rates, and give a calibrated probability. You may use betting or "
+    "prediction-market odds as evidence, but they are not always accurate: do your own research, and move away from the "
+    "odds when it gives you a reason to. You are scored with the Brier score, so a confident wrong answer costs the "
+    "most. Use about 3 to 8 tool calls. Finish with a short justification and a last line of exactly this form: "
+    '"Probability: N%", where N is the chance of Yes.'
 )
 USER = "Question: {question}\n\nHow it resolves: {resolution}\n\nWhat is the probability that this resolves Yes?"
 
