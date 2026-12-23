@@ -193,7 +193,6 @@ class _PausableEngine(_Engine):
 def _real_protocol_updater(monkeypatch, events, protocol) -> WeightUpdater:
     updater, _ = _updater(monkeypatch, events)
     updater.protocol = protocol
-    updater.args.sglang = SimpleNamespace(base_args={"speculative_algorithm": None})
     updater.args.enable_mtp_training = False
     updater._registered_adapters = set()
     updater.parallel_state = SimpleNamespace(

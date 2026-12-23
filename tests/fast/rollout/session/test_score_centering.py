@@ -72,7 +72,7 @@ def test_session_producer_trims_candidates_with_tito_tokens() -> None:
             )
         )
     samples = compute_samples_from_openai_records(
-        _args(save_debug_trajectory_data=None, sglang_speculative_algorithm=None),
+        _args(save_debug_trajectory_data=None),
         records,
         _Tokenizer(),
         accumulated_token_ids=[0, 1, 2, 6, 4, 5],
@@ -97,7 +97,7 @@ def test_evaluation_client_top_logprobs_do_not_collect_training_candidates(evalu
         response={"choices": [{"meta_info": _meta([2], [0.5]), "finish_reason": "stop"}]},
     )
     samples = compute_samples_from_openai_records(
-        _args(save_debug_trajectory_data=None, sglang_speculative_algorithm=None),
+        _args(save_debug_trajectory_data=None),
         [record],
         _Tokenizer(),
         evaluation=evaluation,
@@ -141,7 +141,7 @@ def test_filtered_session_request_and_producer() -> None:
         response={"choices": [{"meta_info": meta, "finish_reason": "stop"}]},
     )
     samples = compute_samples_from_openai_records(
-        _args(save_debug_trajectory_data=None, sglang_speculative_algorithm=None),
+        _args(save_debug_trajectory_data=None),
         [record],
         _Tokenizer(),
         accumulated_token_ids=[0, 1, 2],
