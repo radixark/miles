@@ -2006,6 +2006,9 @@ def miles_validate_args(args):
         assert (
             args.update_weight_transfer_mode == "tpu-delta"
         ), "--tpu-sync-return-after-d2h currently requires --update-weight-transfer-mode tpu-delta."
+        assert (
+            not args.fully_async
+        ), "--tpu-sync-return-after-d2h is not supported with --fully-async yet; background install must complete before the next drain reads weight_version."
 
     if args.update_weight_transfer_mode == "ici":
         assert (

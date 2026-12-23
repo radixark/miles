@@ -549,7 +549,7 @@ class TrainerController:
 
     async def wait_pending_weight_update(self) -> None:
         """Wait until any background weight transfer launched by update_weights settles."""
-        if not self.args.tpu_sync_return_after_d2h:
+        if not get_weight_transfer_protocol_class(self.args).supports_background_sync:
             return
         await self._execute_first_alive("wait_pending_weight_update", timeout=self.args.update_weights_timeout)
 

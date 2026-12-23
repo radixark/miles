@@ -445,9 +445,9 @@ class RolloutRelatedConfig(BaseConfig):
         Arg(
             action=argparse.BooleanOptionalAction,
             help=(
-                "With train_async.py (with or without --fully-async), return from steady-state tpu-delta weight "
-                "updates right after trainer D2H and HBM release, running encode/send/install in background threads "
-                "overlapped with the next training step. Sync #1 and full re-anchors always run synchronously."
+                "With non-fully-async train_async.py, return from steady-state tpu-delta weight updates right after "
+                "trainer D2H and HBM release, running encode/send/install in background threads settled before the "
+                "next rollout, save, eval, update, or exit. Sync #1 and full re-anchors always run synchronously."
             ),
         ),
     ] = False

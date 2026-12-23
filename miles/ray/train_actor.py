@@ -64,6 +64,7 @@ class WeightUpdateOutput:
     failed_cell_ids: tuple[str, ...]
     debug_trainer_load_state_timestamp: float | None = None
     debug_weight_update_id: str | None = None
+    pending_weight_update: bool = False
 
     @classmethod
     def merge(cls, outputs: list["WeightUpdateOutput"]) -> "WeightUpdateOutput":

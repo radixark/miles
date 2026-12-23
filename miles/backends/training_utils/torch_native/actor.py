@@ -448,8 +448,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
     def wait_pending_weight_update(self) -> None:
         if self.weight_updater is None:
             return
-        self.weight_updater.wait_pending_sync()
         pending_verify, self._pending_verify_version = self._pending_verify_version, None
+        self.weight_updater.wait_pending_sync()
         if pending_verify is not None and self.args.ci_test:
             rollout_engines, weight_version = pending_verify
             self.weight_updater.verify_engine_version(rollout_engines, weight_version=weight_version)
@@ -483,7 +483,11 @@ class TorchNativeTrainRayActor(TrainRayActor):
         # only a colocated engine, which onloads its KV cache next, needs the memory the sync left cached
         if self.args.colocate:
             clear_memory()
-        return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
+        return WeightUpdateOutput(
+            weight_version=self._published_weight_version,
+            failed_cell_ids=(),
+            pending_weight_update=self.weight_updater.has_pending_sync,
+        )
 
 
 def _published_weight_version_path(directory: str, *, rollout_id: int) -> Path:

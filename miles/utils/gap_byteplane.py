@@ -5,6 +5,8 @@ Wire format matches ``sglang_tpu/rl/weight_sync/gap_byteplane.py`` byte for byte
     base_version(u32) target_version(u32) payload_len(u64).
   - MSG_SHARD payload: meta_len(u32) + UTF-8 JSON meta + raw body bytes.
   - MSG_SYNC_DONE payload: sender_rank(u32) + shard_count(u32).
+  - MSG_RELAY_SHARD payload: hops_left(u16) + MSG_SHARD payload (full syncs only).
+  - MSG_RELAY_DONE payload: hops_left(u16) + MSG_SYNC_DONE payload (full syncs only).
   - GAP_BP_ZSTD1 body: zstd-1(<IB(count, gap_bytes) + LE gap byte planes + <u2 new values).
     Carries new BF16 bit patterns (not XOR), so shard applies are idempotent and
     receivers never need a separate XOR reference snapshot.
@@ -198,9 +200,13 @@ def apply_gap_byteplane_zstd(
     return count
 
 
-def encode_shard_payload(meta: dict[str, Any], body: bytes) -> bytes:
+def encode_shard_header(meta: dict[str, Any], *, prefix: bytes = b"") -> bytes:
     meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
-    return META_LEN_STRUCT.pack(len(meta_bytes)) + meta_bytes + body
+    return prefix + META_LEN_STRUCT.pack(len(meta_bytes)) + meta_bytes
+
+
+def encode_shard_payload(meta: dict[str, Any], body: bytes, *, prefix: bytes = b"") -> bytes:
+    return encode_shard_header(meta, prefix=prefix) + body
 
 
 def decode_shard_payload(payload: memoryview | bytes) -> tuple[dict[str, Any], memoryview]:
@@ -224,12 +230,16 @@ def write_frame(
     stream_id_bytes: bytes,
     base_version: int,
     target_version: int,
-    payload: bytes | memoryview,
+    payload: bytes | bytearray | memoryview,
+    body: bytes | bytearray | memoryview = b"",
 ) -> None:
-    header = HEADER_STRUCT.pack(MAGIC, msg_type, stream_id_bytes, base_version, target_version, len(payload))
+    total_len = len(payload) + len(body)
+    header = HEADER_STRUCT.pack(MAGIC, msg_type, stream_id_bytes, base_version, target_version, total_len)
     sock.sendall(header)
     if payload:
         sock.sendall(payload)
+    if body:
+        sock.sendall(body)
 
 
 def read_exact_into(sock: socket.socket, buf: bytearray) -> bool:
