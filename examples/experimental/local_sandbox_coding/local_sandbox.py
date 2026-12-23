@@ -8,7 +8,7 @@ This contains a model's mistakes. It is not a security boundary: see the README'
 
 Env vars:
   CODING_SANDBOX_ISOLATION              auto (default) or one of ISOLATION_MODES
-  CODING_SANDBOX_WORK_ROOT              parent of the episode directories (default: the system temp directory)
+  CODING_SANDBOX_WORK_ROOT              where the episode directories go (default: the system temp directory)
   CODING_SANDBOX_UID_BASE               first of the 4096 uids the uid modes hand out (default: 200000)
   CODING_SANDBOX_COMMAND_TIMEOUT_S      wall-clock cap of one command (default: 20)
   CODING_SANDBOX_TEST_TIMEOUT_S         wall-clock cap of one test run (default: 30)
@@ -165,19 +165,23 @@ class Sandbox:
         self.exec_time = 0.0
         self.uid: int | None = None
         self._uid_lock: int | None = None
+        if self.isolation in ("uid+netns", "uid") and os.geteuid() != 0:
+            raise RuntimeError(f"{ISOLATION_ENV}={self.isolation} needs the agent to run as root")
         work_root = os.environ.get("CODING_SANDBOX_WORK_ROOT") or tempfile.gettempdir()
-        os.makedirs(work_root, exist_ok=True)
-        self.base = Path(tempfile.mkdtemp(prefix="coding-sandbox-", dir=work_root))
+        # Other users can pass through the parent of the episode directories (0711) but not list it, and enter no
+        # episode directory but their own: the agent's (0700), or in the uid modes the agent's with the episode's
+        # group (0750). What is inside, the hidden tests staged for grading included, is the episode's alone.
+        episodes = _own_directory(Path(work_root) / f"coding-sandboxes-{os.geteuid()}", 0o711)
+        self.base = Path(tempfile.mkdtemp(prefix="episode-", dir=episodes))
         self.workspace = self.base / "project"
         self._home = self.base / "home"  # HOME and TMPDIR of the commands
         try:
-            os.chmod(self.base, 0o755)
-            self.workspace.mkdir()
-            self._home.mkdir()
+            self.workspace.mkdir(mode=0o700)
+            self._home.mkdir(mode=0o700)
             if self.isolation in ("uid+netns", "uid"):
-                if os.geteuid() != 0:
-                    raise RuntimeError(f"{ISOLATION_ENV}={self.isolation} needs the agent to run as root")
                 self.uid, self._uid_lock = _acquire_uid()
+                os.chown(self.base, -1, self.uid)
+                os.chmod(self.base, 0o750)
                 for directory in (self.workspace, self._home):
                     os.chown(directory, self.uid, self.uid)
         except BaseException:
@@ -207,16 +211,33 @@ class Sandbox:
             f.write(content.encode())
 
     def make_dir(self) -> Path:
-        """A directory beside the workspace that belongs to the agent: commands can read it, and in the uid modes
-        cannot change it."""
+        """A directory beside the workspace that belongs to the agent: this episode's commands can read it, and in
+        the uid modes cannot change it."""
         directory = Path(tempfile.mkdtemp(prefix="dir-", dir=self.base))
         os.chmod(directory, 0o755)
         return directory
 
     # -- commands
 
+    async def run_shell(self, command: str, *, timeout_s: int) -> CommandResult:
+        """Run a bash command. bash reads it from a descriptor: the arguments of a process are readable by every
+        user of the host, another episode's commands included."""
+        fd = os.memfd_create("command")
+        try:
+            with open(fd, "wb", closefd=False) as f:
+                f.write(command.encode())
+            return await self.run(["bash", f"/dev/fd/{fd}"], timeout_s=timeout_s, pass_fds=(fd,))
+        finally:
+            os.close(fd)
+
     async def run(
-        self, argv: list[str], *, timeout_s: int, cwd: Path | None = None, stdin: bytes = b""
+        self,
+        argv: list[str],
+        *,
+        timeout_s: int,
+        cwd: Path | None = None,
+        stdin: bytes = b"",
+        pass_fds: tuple[int, ...] = (),
     ) -> CommandResult:
         """Run argv in the sandbox. A command that fails, cannot start or times out is a result, not an exception."""
         spec = {
@@ -241,6 +262,7 @@ class Sandbox:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                     start_new_session=True,
+                    pass_fds=pass_fds,
                 )
             except OSError as exc:
                 return CommandResult(exit_code=127, output=f"could not start the command: {exc}", timed_out=False)
@@ -299,13 +321,17 @@ class Sandbox:
             "PYTHONNOUSERSITE": "1",
         }
 
-    def close(self) -> None:
-        """End the episode: kill what its commands left running, where the mode can find it, and remove its files.
+    def end_commands(self) -> bool:
+        """Kill what the commands left running, where the mode can find it; False if something survived.
 
         A process that left its command's session dies with the command under `userns` (pid namespace) and here
         under the uid modes; under `none` it is not found."""
+        return self.uid is None or _kill_uid(self.uid)
+
+    def close(self) -> None:
+        """End the episode: kill what its commands left running and remove its files."""
         if self._uid_lock is not None:
-            if not _kill_uid(self.uid):
+            if not self.end_commands():
                 logger.warning(
                     f"processes of sandbox uid {self.uid} survived SIGKILL; the uid is skipped until they end"
                 )
@@ -357,16 +383,22 @@ def _require_plain_file(fd: int, rel: str) -> None:
         raise ValueError(f"{rel!r} is not a regular file with a single link")
 
 
+def _own_directory(directory: Path, mode: int) -> Path:
+    """Create a directory of the agent's with this mode, or check that an existing one is that."""
+    directory.mkdir(mode=mode, parents=True, exist_ok=True)
+    status = os.lstat(directory)
+    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.geteuid():
+        raise RuntimeError(f"{directory} is not a directory of uid {os.geteuid()}")
+    os.chmod(directory, mode)
+    return directory
+
+
 def _acquire_uid() -> tuple[int, int]:
     """A uid no live sandbox on this host holds and no process runs under, with the lock descriptor that holds it.
 
     The kernel drops the lock when its holder exits, so a killed agent frees its uid."""
     base = int(os.environ.get("CODING_SANDBOX_UID_BASE", 200000))
-    lock_dir = Path(tempfile.gettempdir()) / "coding-sandbox-uids"
-    lock_dir.mkdir(mode=0o700, exist_ok=True)
-    status = os.lstat(lock_dir)
-    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.geteuid():
-        raise RuntimeError(f"{lock_dir} is not a directory of uid {os.geteuid()}")
+    lock_dir = _own_directory(Path(tempfile.gettempdir()) / "coding-sandbox-uids", 0o700)
     for uid in random.sample(range(base, base + _UID_SLOTS), _UID_SLOTS):
         fd = os.open(lock_dir / str(uid), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
         try:

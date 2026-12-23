@@ -14,6 +14,7 @@ Each line is {"messages": [system, user], "metadata": {"coding_task": {...}}} fo
 
 import argparse
 import json
+import os
 
 # (function name, what it should do, reference source, (reference text, its buggy replacement), argument tuples)
 SPECS = [
@@ -243,7 +244,7 @@ VISIBLE_CASES = 3
 SYSTEM_PROMPT = (
     "You are a software engineer working in a Linux shell inside a small Python project. "
     "Solve the task the user describes by calling tools. Work in small steps: look at the files, change the code, "
-    "run the tests, and call submit when the tests pass. Use python3. Call exactly one tool per reply."
+    "run the tests, and call submit when the tests pass. Use python3. Call one tool at a time: if a reply holds several calls, they run in order."
 )
 
 
@@ -336,7 +337,9 @@ def main() -> None:
     if unknown := set(kinds) - set(KINDS):
         parser.error(f"--kinds: unknown {sorted(unknown)}")
     tasks = build_tasks(kinds)
-    with open(args.out, "w") as f:
+    # the hidden tests are for the agent's user only: an unprivileged sandbox uid must not be able to read them
+    with open(os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        os.fchmod(f.fileno(), 0o600)
         for task in tasks:
             f.write(json.dumps(prompt_record(task)) + "\n")
     print(f"{len(tasks)} tasks ({', '.join(kinds)}) -> {args.out}")

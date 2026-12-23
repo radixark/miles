@@ -97,7 +97,7 @@ def _parse_arguments(name: str, raw: Any) -> dict[str, str]:
 async def _run_tool(sandbox: Sandbox, name: str, args: dict[str, str]) -> str:
     match name:
         case "bash":
-            result = await sandbox.run(["bash", "-c", args["command"]], timeout_s=sandbox.command_timeout_s)
+            result = await sandbox.run_shell(args["command"], timeout_s=sandbox.command_timeout_s)
             status = (
                 f"timed out after {sandbox.command_timeout_s} s"
                 if result.timed_out
@@ -136,6 +136,8 @@ async def grade(sandbox: Sandbox, task: dict) -> tuple[int, int]:
 
     The tests run in a directory of their own: the visible tests the model may have edited, and any other file it
     wrote, are not copied there."""
+    # nothing the episode left running may watch the staging of the hidden tests or touch the test process
+    sandbox.end_commands()
     grade_dir = sandbox.make_dir()
     for rel in task["files"]:
         if rel in task["visible_tests"]:
@@ -274,15 +276,24 @@ async def preflight(args) -> None:
             "import unittest\nfrom one import one\n\n\nclass T(unittest.TestCase):\n"
             "    def test_one(self):\n        self.assertEqual(one(), 1)\n",
         )
-        result = await sandbox.run(["bash", "-c", "python3 -c 'print(6 * 7)'"], timeout_s=30)
+        result = await sandbox.run_shell("python3 -c 'print(6 * 7)'", timeout_s=30)
         if result.exit_code != 0 or result.output.strip() != "42":
             raise RuntimeError(f"bash and python3 do not run in the {isolation} sandbox: {result}")
         report = await sandbox.run_tests(sandbox.workspace, VISIBLE_TEST_PATTERN)
         if (report.passed, report.total) != (1, 1):
             raise RuntimeError(f"the test runner does not run in the {isolation} sandbox: {report}")
+        prompt_data = getattr(args, "prompt_data", None)
+        exposed = prompt_data and (await sandbox.run(["head", "-c", "1", prompt_data], timeout_s=30)).exit_code == 0
     finally:
         sandbox.close()
+    if exposed and sandbox.uid is not None:
+        raise RuntimeError(
+            f"the sandbox uid can read {prompt_data}, which holds the hidden tests of every task: chmod 600 it "
+            "(make_tasks.py writes it that way), or keep it in a directory other users cannot enter"
+        )
     line = f"coding sandbox isolation: {isolation} ({ISOLATION_MODES[isolation]})"
+    if exposed:
+        line += f"; commands can read the hidden tests of every task in {prompt_data}"
     if isolation == next(iter(ISOLATION_MODES)):
         logger.info(line)
     else:

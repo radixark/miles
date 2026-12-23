@@ -25,7 +25,9 @@ def sandbox_env(monkeypatch):
     monkeypatch.setenv("CODING_SANDBOX_COMMAND_TIMEOUT_S", "1")
     monkeypatch.delenv(local_sandbox.ISOLATION_ENV, raising=False)
     yield
-    leftover = os.listdir(work_root)
+    leftover = [
+        episode for episodes in os.listdir(work_root) for episode in os.listdir(os.path.join(work_root, episodes))
+    ]
     shutil.rmtree(work_root)
     assert not leftover, f"sandbox directories left behind: {leftover}"
 

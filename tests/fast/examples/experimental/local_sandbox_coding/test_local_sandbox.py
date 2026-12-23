@@ -8,8 +8,11 @@ the reason. Locally:
 
 import asyncio
 import os
+import pathlib
+import secrets
 import subprocess
 import time
+import types
 
 import coding_agent
 import local_sandbox
@@ -31,7 +34,7 @@ def sandbox(isolation):
 
 
 def bash(sandbox, command: str, timeout_s: int = 10) -> local_sandbox.CommandResult:
-    return asyncio.run(sandbox.run(["bash", "-c", command], timeout_s=timeout_s))
+    return asyncio.run(sandbox.run_shell(command, timeout_s=timeout_s))
 
 
 def gone(command_line: str) -> bool:
@@ -94,6 +97,77 @@ def test_uid_modes_need_root(monkeypatch):
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
     with pytest.raises(RuntimeError, match="needs the agent to run as root"):
         local_sandbox.Sandbox("uid")
+
+
+# --- what an episode's commands cannot read -----------------------------------------------------------------------
+
+
+@pytest.fixture
+def sibling(isolation):
+    sandbox = local_sandbox.Sandbox(isolation)
+    yield sandbox
+    sandbox.close()
+
+
+def separate_uids(sandbox) -> None:
+    if sandbox.uid is None:
+        pytest.skip(f"{sandbox.isolation}: every command has the agent's own uid, so permissions separate nothing")
+
+
+def test_command_cannot_read_a_sibling_episode(sandbox, sibling):
+    separate_uids(sandbox)
+    task = load(sibling, "fix-sum_list")
+    staged = sibling.make_dir()
+    for rel, content in task["hidden_tests"].items():
+        sibling.write_text(rel, content, root=staged)
+    assert bash(sibling, f"cat sum_list.py {staged}/hidden_test_sum_list.py && ls {sibling.base}").exit_code == 0
+    for target in (sibling.workspace / "sum_list.py", sibling.workspace, staged / "hidden_test_sum_list.py", staged):
+        result = bash(sandbox, f"cat {target} || ls {target}")
+        assert result.exit_code != 0 and result.output.count("Permission denied") == 2, (target, result)
+    # nor find it: the directory of the episode directories cannot be listed
+    assert "Permission denied" in bash(sandbox, f"ls {sibling.base.parent}").output
+
+
+def test_command_cannot_read_the_prompt_data(sandbox, tmp_path, monkeypatch, caplog):
+    prompt_data = pathlib.Path(os.environ["CODING_SANDBOX_WORK_ROOT"]) / "coding_tasks.jsonl"
+    try:
+        monkeypatch.setattr("sys.argv", ["make_tasks.py", "--out", str(prompt_data)])
+        make_tasks.main()
+        assert prompt_data.stat().st_mode & 0o777 == 0o600
+        readable = bash(sandbox, f"head -c 20 {prompt_data}").exit_code == 0
+        assert readable == (sandbox.uid is None)
+        args = types.SimpleNamespace(prompt_data=str(prompt_data))
+        asyncio.run(coding_agent.preflight(args))
+        assert ("commands can read the hidden tests" in caplog.text) == (sandbox.uid is None)
+        os.chmod(prompt_data, 0o644)
+        if sandbox.uid is not None:
+            with pytest.raises(RuntimeError, match="the sandbox uid can read .*coding_tasks.jsonl"):
+                asyncio.run(coding_agent.preflight(args))
+    finally:
+        prompt_data.unlink()
+
+
+def test_command_text_is_not_in_any_process_arguments(sandbox, sibling):
+    marker = secrets.token_hex(8)
+
+    async def run_both():
+        running = asyncio.create_task(sibling.run_shell(f"sleep 1; echo {marker}", timeout_s=10))
+        await asyncio.sleep(0.5)
+        seen = await sandbox.run_shell("cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' '", timeout_s=10)
+        return await running, seen
+
+    done, seen = asyncio.run(run_both())
+    assert done.output == f"{marker}\n"
+    assert "sleep 1" in seen.output and marker not in seen.output
+
+
+def test_nothing_the_episode_started_is_running_when_it_is_graded(sandbox):
+    if sandbox.isolation == "none":
+        pytest.skip("`none` cannot find a process that left its command's session")
+    task = load(sandbox, "fix-sum_list")
+    bash(sandbox, "setsid sleep 33 > /dev/null 2>&1 &")
+    grade(sandbox, task)
+    assert gone("sleep 33")
 
 
 # --- isolation mode ----------------------------------------------------------------------------------------------

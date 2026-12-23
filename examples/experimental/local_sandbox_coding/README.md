@@ -5,7 +5,8 @@ cloud sandbox account, no dataset download. It is meant for checking an agentic 
 session recording, rewards, training on multi-turn samples) on any machine that can run miles.
 
 Each episode gets a temp directory holding one small Python task. The policy works on it through six tools
-(`bash`, `read_file`, `write_file`, `edit_file`, `run_tests`, `submit`) served by the miles session server. When
+(`bash`, `read_file`, `write_file`, `edit_file`, `run_tests`, `submit`) served by the miles session server. Every
+tool call of a reply runs, in order (the prompt asks for one at a time; `submit` ends the episode at once). When
 the episode ends, hidden unit tests grade the workspace: reward 1 when all pass, else 0.3 x the share of the
 initially failing tests that pass now.
 
@@ -22,8 +23,9 @@ initially failing tests that pass now.
 host. Use a container or VM sandbox (the other agentic examples) for untrusted tasks.
 
 Always: each command runs in its own session with a wall-clock timeout that kills its process group, rlimits (CPU
-time, address space, 16 MiB per file, open files) and an environment without the agent's variables. The file tools
-open paths inside the workspace component by component and refuse symlinks, hard links and special files.
+time, address space, 16 MiB per file, open files) and an environment without the agent's variables. bash reads the
+command from a descriptor, so it is not in any process's arguments. The file tools open paths inside the workspace
+component by component and refuse symlinks, hard links and special files.
 
 `CODING_SANDBOX_ISOLATION` adds one of:
 
@@ -40,10 +42,28 @@ access); name those to accept them. Naming a mode also turns a host that cannot 
 instead of a weaker mode. The startup check logs the mode, and each sample records it in
 `metadata["sandbox_isolation"]`.
 
+What the uid modes keep from an episode's commands, and `userns` and `none` do not (there every command has the
+agent's own uid, so file permissions separate nothing; hiding paths would take a mount namespace per command, which
+this example does not set up):
+
+- **Other episodes.** An episode's directory (workspace, home, the hidden tests staged for grading) can be entered
+  only by the agent and that episode's uid, and the directory that holds them cannot be listed. Processes the
+  episode left running are killed before its hidden tests are staged.
+- **The prompt data**, which holds every task's hidden tests: `make_tasks.py` writes it with mode 0600, and the
+  startup check fails the run if the sandbox uid can read it. In `userns` and `none` the startup line says that
+  commands can read it.
+
 What no mode does:
 
-- **Hide the host's files.** Commands read whatever their uid can read: world-readable files in the uid modes,
-  everything the agent's user can read (credentials, the prompt data with its hidden tests) in `userns` and `none`.
+- **Hide the host's other files.** Commands read whatever their uid can read: world-readable files in the uid
+  modes, everything the agent's user can read (credentials included) in `userns` and `none`. That covers a
+  world-readable checkout of this directory: `make_tasks.py` contains the reference solutions of its tasks, and
+  they are public anyway.
+- **Stop episodes from leaving each other files.** World-writable directories (`/tmp`, `/dev/shm`) are shared.
+- **Protect what the run itself writes.** Logs, rollout dumps and checkpoints of samples hold tasks and other
+  episodes' conversations, and are as readable as the run leaves them.
+- **Isolate the run's own services in the modes with network** (`uid`, `none`): commands can reach the session
+  server and the engines on the host.
 - **Bound total disk or memory.** The limits are per file and per process; only the uid modes bound the number of
   processes (128).
 - **Protect the grader from the code it grades.** The hidden tests import the submitted module into the test
@@ -53,7 +73,7 @@ What no mode does:
 The uid modes need the Python interpreter and `CODING_SANDBOX_WORK_ROOT` to be reachable by other users (not
 under a private home directory), take uids from `CODING_SANDBOX_UID_BASE` (4096 of them; one that already has
 processes is skipped) and keep their locks in `<tmp>/coding-sandbox-uids`. An agent process that is killed
-outright leaves its episode directory behind under the work root.
+outright leaves its episode directory behind in `coding-sandboxes-<agent uid>/` under the work root.
 
 ## Run
 
