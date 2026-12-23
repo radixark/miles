@@ -11,7 +11,7 @@ register_cuda_ci(
     labels=["torchtitan", "replay", "lora"],
     hardware=["hopper"],
     num_gpus=8,
-    disabled="needs a CI image with the GLM LoopLM engine and the unpublished checkpoint under /root/models",
+    disabled="needs a CI image that serves GLM-5.4 and the 15-layer checkpoint (#5634)",
 )
 
 # The full-parameter 15-layer GLM LoopLM case with rank-16 adapters instead: on the four attention projections

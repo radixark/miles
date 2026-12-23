@@ -16,6 +16,7 @@ from tests.fast.utils.command_recorder import record_commands
 
 from miles.utils.external_utils import command_utils
 from miles.utils.external_utils.command_utils import base_backend, legacy
+from miles.utils.external_utils.command_utils.ray_backend import command as ray_command
 from miles.utils.external_utils.model_args_utils import _import_module_from_path
 
 FROZEN_RUN_ID = "260101-000000-000"
@@ -163,6 +164,9 @@ def install_command_recorder(monkeypatch) -> Recording:
     # A launcher on the legacy API reads the name bound there.
     monkeypatch.setattr(legacy, "create_run_id", lambda: FROZEN_RUN_ID)
     monkeypatch.setattr(command_utils, "encode_pseudo_file", fake_encode_pseudo_file)
+    # the recorded `mooncake_master` never starts, and one already running on this host must not hide the command
+    monkeypatch.setattr(ray_command, "_is_tcp_server_ready", lambda host, port: False)
+    monkeypatch.setattr(ray_command, "wait_for_server_ready", lambda *args, **kwargs: None)
 
     return recording
 

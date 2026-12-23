@@ -11,7 +11,7 @@ register_cuda_ci(
     labels=["torchtitan", "replay"],
     hardware=["hopper"],
     num_gpus=8,
-    disabled="needs a CI image with the GLM LoopLM engine and the unpublished checkpoint under /root/models",
+    disabled="needs a CI image that serves GLM-5.4 and the 15-layer checkpoint (#5634)",
 )
 
 # A 15-layer cut of GLM LoopLM (7 prelude + 4 loop + 4 coda layers, 16 routed experts, the loop run twice) on
