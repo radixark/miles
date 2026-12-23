@@ -48,7 +48,7 @@ def main(
     questions: Annotated[Path, typer.Option(help="JSONL file of resolved questions")],
     out: Annotated[Path, typer.Option(help="prompt file to write")],
 ) -> None:
-    rows = [to_row(json.loads(line)) for line in questions.read_text().splitlines() if line.strip()]
+    rows = [to_row(json.loads(line)) for line in questions.read_text().split("\n") if line.strip()]
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
     print(f"wrote {len(rows)} questions to {out}")
