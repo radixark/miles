@@ -59,9 +59,34 @@ python examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn_token_space.py
 
 ![rollout/raw_reward_unfiltered](https://raw.githubusercontent.com/radixark/miles/main/examples/geo3k_vlm/multi_turn/geo3k_qwen3_5_35b_a3b_reward.png)
 
+## Session Server rollout (token space)
+
+For new token-space multi-turn VLM recipes, [`session_rollout.py`](https://github.com/radixark/miles/blob/main/examples/geo3k_vlm/multi_turn/session_rollout.py) drives `env_geo3k` over OpenAI `/v1/chat/completions` through Miles's TITO session server (`--use-session-server v2`) instead of a custom `/generate` loop. The session server renders the chat template from message dicts, preserves expanded media checkpoints across turns, fits each turn to `--max-seq-len`, and records incremental routing replay (R3).
+
+To wire a token-space launcher onto `session_rollout.py`, omit `--apply-chat-template` and pass:
+
+```bash
+--use-session-server v2 \
+--session-fit-max-seq-len \
+--tito-model <family> \
+--max-seq-len 4096 \
+--rollout-max-response-len 4096 \
+--multimodal-token-space-processing \
+--sglang-enable-token-space-processor \
+--shared-media-dir <shared_dir> \
+--custom-generate-function-path examples.geo3k_vlm.multi_turn.session_rollout.generate \
+--custom-agent-function-path examples.geo3k_vlm.multi_turn.session_rollout.run_agent \
+--custom-agent-function-mode inline \
+--max-turns 3 \
+--rollout-interaction-env-path examples.geo3k_vlm.multi_turn.env_geo3k
+```
+
+This requires an SGLang build with the token-space processor and `--shared-media-dir` mounted by every SGLang engine and trainer rank (or `--inline-media` without a shared directory). Existing Qwen launchers above remain on `rollout.py`.
+
 ## What each file does
 - `examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn.py`: downloads model, sets training/rollout args, and launches the run.
 - `examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn_token_space.py`: the same run for Qwen3.5-35B-A3B in token space.
 - `examples/geo3k_vlm/multi_turn/geo3k_vlm_multi_turn_config.yaml`: specifies `max_turns` and `rollout_interaction_env_path` for the multi-turn rollout.
+- `examples/geo3k_vlm/multi_turn/session_rollout.py`: TITO session-server generate wrapper and OpenAI chat agent bridging `env_geo3k` onto `/v1/chat/completions` in token space.
 - `examples/geo3k_vlm/multi_turn/rollout.py`: custom multi-turn rollout that calls SGLang for token generation, builds loss masks/log_probs, enforces max_turns, and early-stops on max_new_tokens.
 - `examples/geo3k_vlm/multi_turn/env_geo3k.py`: geo3k tool-calling env that parses &lt;tool_call>\{...\}&lt;/tool_call>, scores math answers, and returns tool feedback per turn.
