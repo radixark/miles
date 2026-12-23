@@ -262,7 +262,16 @@ def test_registration_server_validates_tp_size_and_rank() -> None:
             srv.wait_for_engines({"bad_job": 1}, timeout_s=0.1)
         srv.drop_job("bad_job")
         assert srv._errors == {}
-        for bad_addr in (":1234", "127.0.0.1:+80", "127.0.0.1:1_0", "[::1:1234", "::1:1234"):
+        for bad_addr in (
+            ":1234",
+            "127.0.0.1:+80",
+            "127.0.0.1:1_0",
+            "[::1:1234",
+            "::1:1234",
+            "[[::1]]:1234",
+            "[::1]]:1234",
+            "foo]:1234",
+        ):
             with pytest.raises(ValueError, match="data_addr"):
                 srv.record({**base, "job_name": "j_addr", "tp_rank": 0, "tp_size": 1, "data_addr": bad_addr})
         srv.record({**base, "job_name": "j_ipv6", "tp_rank": 0, "tp_size": 1, "data_addr": "[::1]:1234"})
