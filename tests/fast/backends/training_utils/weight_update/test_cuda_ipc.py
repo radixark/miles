@@ -60,22 +60,18 @@ def _gather_object_onto_source(obj, object_gather_list=None, dst=None, group=Non
 class TestConnect:
     @staticmethod
     def _make_protocol() -> UpdateWeightFromTensor:
-        protocol = UpdateWeightFromTensor.__new__(UpdateWeightFromTensor)
-        protocol.args = Namespace(
-            train_backend="megatron",
-            rollout_num_gpus_per_engine=2,
-            actor_num_nodes=1,
-            actor_num_gpus_per_node=8,
-            check_weight_update_equal=False,
-            colocate=True,
-            offload_rollout=True,
-            lora_sync_sends_base=True,
+        return UpdateWeightFromTensor(
+            Namespace(
+                train_backend="megatron",
+                rollout_num_gpus_per_engine=2,
+                actor_num_nodes=1,
+                actor_num_gpus_per_node=8,
+                check_weight_update_equal=False,
+                colocate=True,
+                offload_rollout=True,
+                lora_sync_sends_base=True,
+            )
         )
-        protocol.rollout_engines = None
-        protocol._model_update_groups = None
-        protocol._ipc_gather_group = MagicMock(name="gather_group_from_init")
-        protocol._ipc_gather_src = 0
-        return protocol
 
     @staticmethod
     def _connect(
@@ -116,8 +112,6 @@ class TestConnect:
         """Only remote engines use NCCL, while ranks on either side of a sparse gap map to their covered colocated engine."""
         engines = [MagicMock(name=f"engine{i}") for i in range(4)]
         protocol = self._make_protocol()
-        protocol._ipc_gather_src = expected_gather_src
-        gather_group_from_init = protocol._ipc_gather_group
 
         dist_mock, connect, disconnect = self._connect(protocol, engines, rank=rank, tp_rank=0)
 
@@ -128,13 +122,24 @@ class TestConnect:
         disconnect.assert_not_called()
         assert protocol._model_update_groups is connect.return_value
         assert protocol._ipc_engine is engines[expected_engine_index]
-        assert protocol._ipc_gather_group is gather_group_from_init
+        assert protocol._ipc_gather_group is dist_mock.new_group.return_value
         assert protocol._ipc_gather_src == expected_gather_src
         assert protocol.is_sender is True
-        dist_mock.new_group.assert_not_called()
 
-    def test_connect_clears_ipc_state_for_a_placeholder_rank(self) -> None:
-        """A reserved GPU slot that no engine covers drops its stale gather group, or it would enter a collective nobody else joins."""
+    @pytest.mark.parametrize("rank", [0, 4, 6], ids=["first_engine", "placeholder", "engine_after_sparse_gap"])
+    def test_every_rank_creates_the_gather_group_of_every_colocated_engine_once(self, rank: int) -> None:
+        """``new_group`` is collective over the trainer world, so a rank that skips one leaves the others waiting."""
+        engines = [MagicMock(name=f"engine{i}") for i in range(4)]
+        protocol = self._make_protocol()
+
+        first, _, _ = self._connect(protocol, engines, rank=rank, tp_rank=0)
+        again, _, _ = self._connect(protocol, engines, rank=rank, tp_rank=0)
+
+        assert [call.kwargs["ranks"] for call in first.new_group.call_args_list] == [[0, 1], [2, 3], [6, 7]]
+        again.new_group.assert_not_called()
+
+    def test_connect_leaves_a_placeholder_rank_without_a_gather_group(self) -> None:
+        """A reserved GPU slot that no engine covers must not enter a collective nobody else joins."""
         engines = [MagicMock(name=f"engine{i}") for i in range(4)]
         protocol = self._make_protocol()
 

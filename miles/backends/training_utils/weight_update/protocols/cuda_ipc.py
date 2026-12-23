@@ -49,21 +49,14 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
     supports_lora = True
 
     def __init__(self, args: Namespace) -> None:
-        """
-        Create IPC Gloo groups (rollout_num_gpus_per_engine ranks/group).
-        """
         super().__init__(args)
         self._model_update_groups = None
         # Overwritten with "miles" when connect finds a distributed engine tail.
         self.group_name = "miles-colocate"
-
-        for start_rank in range(0, dist.get_world_size(), self.args.rollout_num_gpus_per_engine):
-            end_rank = min(start_rank + self.args.rollout_num_gpus_per_engine, dist.get_world_size())
-            group_ranks = list(range(start_rank, end_rank))
-            new_group = dist.new_group(ranks=group_ranks, backend="gloo")
-            if dist.get_rank() in group_ranks:
-                self._ipc_gather_group = new_group
-                self._ipc_gather_src = start_rank
+        # connect fills these in, once it knows which GPUs each engine uses.
+        self._ipc_layout: list[tuple[int, int]] | None = None
+        self._ipc_gather_group = None
+        self._ipc_gather_src: int | None = None
 
     def connect(
         self,
@@ -122,29 +115,9 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
         colocate_gpu_offsets = engine_gpu_offsets[:colocate_engine_nums]
         colocate_gpu_counts = engine_gpu_counts[:colocate_engine_nums]
 
-        # Determine whether this rank is covered by any colocated engine.
-        all_colocated_ranks = set()
-        for offset, count in zip(colocate_gpu_offsets, colocate_gpu_counts, strict=True):
-            all_colocated_ranks.update(range(offset, offset + count))
-        rank_has_engine = dist.get_rank() in all_colocated_ranks
-
-        # Create IPC Gloo gather groups matching actual engine layout.
-        # Re-create on first call or when engine layout changes (placeholder ranks
-        # that had a group from __init__ but no actual engine need to be reset).
-        if rank_has_engine:
-            if self._ipc_gather_group is None:
-                for i in range(colocate_engine_nums):
-                    group_ranks = list(
-                        range(colocate_gpu_offsets[i], colocate_gpu_offsets[i] + colocate_gpu_counts[i])
-                    )
-                    new_group = dist.new_group(ranks=group_ranks, backend="gloo")
-                    if dist.get_rank() in group_ranks:
-                        self._ipc_gather_group = new_group
-                        self._ipc_gather_src = colocate_gpu_offsets[i]
-        else:
-            # Ranks not covered by any engine (e.g. placeholder GPU slots)
-            self._ipc_gather_group = None
-            self._ipc_gather_src = None
+        ipc_layout = list(zip(colocate_gpu_offsets, colocate_gpu_counts, strict=True))
+        if ipc_layout != self._ipc_layout:
+            self._create_ipc_gather_groups(ipc_layout)
 
         # Map training ranks to colocated engine actors.
         self._ipc_engine = None
@@ -163,6 +136,19 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
         self.needs_base_resync_for_lora = self.args.lora_sync_sends_base and (
             self.args.check_weight_update_equal or not self.use_distribute
         )
+
+    def _create_ipc_gather_groups(self, layout: list[tuple[int, int]]) -> None:
+        """One gather group per colocated engine, given as (GPU offset, GPU count). ``new_group`` is collective over
+        the trainer world, so every rank creates every group; a rank that no engine covers keeps none."""
+        self._ipc_gather_group = None
+        self._ipc_gather_src = None
+        for offset, count in layout:
+            engine_ranks = range(offset, offset + count)
+            group = dist.new_group(ranks=list(engine_ranks), backend="gloo")
+            if dist.get_rank() in engine_ranks:
+                self._ipc_gather_group = group
+                self._ipc_gather_src = offset
+        self._ipc_layout = layout
 
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         futures, long_lived_tensors = _send_to_colocated_engine(
