@@ -286,6 +286,88 @@ class TestReceiverPreparation(unittest.TestCase):
         self.assertEqual(empty.shape, (4, 0))
         self.assertEqual((counts, gaps), ([], []))
 
+    def test_direct_gap_planning_covers_all_modes_filtering_and_multi_piece_targets(self):
+        from miles_gpu_delta.utils import gap
+
+        # 5 modes: 1D->1D (1), 1D->2D inner-contig (2), 2D-strided->1D (3), 1D->ND affine (4),
+        # and ND nested strided->ND affine (0), plus multi-piece CUDA targets.
+        p_1d = (((16, (16,), (1,), (16,), (1,)), 8, 4096, None),)
+        p_2d_dst = (((32, (32,), (1,), (2, 16), (32, 1)), 0, 8192, None),)
+        p_2d_src = (((32, (4, 8), (16, 1), (32,), (1,)), 8, 12288, None),)
+        p_nd_dst = (((64, (64,), (1,), (2, 2, 4, 4), (64, 16, 4, 1)), 0, 16384, None),)
+        p_3d_src = (((16, (2, 2, 4), (16, 8, 1), (16,), (1,)), 0, 20480, None),)
+        p_multi = (
+            ((16, (16,), (1,), (16,), (1,)), 0, 24576, None),
+            ((16, (16,), (1,), (16,), (1,)), 0, 28672, None),
+        )
+        p_cpu = (((16, (16,), (1,), (16,), (1,)), 0, 4096, ("cpu", 0, None)),)
+        p_non_unit_src = (((16, (4, 4), (8, 2), (16,), (1,)), 0, 4096, None),)
+        eligible, descs, pieces = gap.pack_direct_descriptors(
+            [p_1d, p_2d_dst, p_2d_src, p_nd_dst, p_3d_src, p_multi, (), p_cpu, p_non_unit_src]
+        )
+        self.assertEqual(eligible.tolist(), [True, True, True, True, True, True, False, False, False])
+        self.assertEqual(int(descs[pieces[0][0][2]]), gap.DESC_MODE_CONTIGUOUS)
+        self.assertEqual(int(descs[pieces[1][0][2]]), gap.DESC_MODE_CONTIG_TO_2D_INNER)
+        self.assertEqual(int(descs[pieces[2][0][2]]), gap.DESC_MODE_2D_STRIDED_TO_CONTIG)
+        self.assertEqual(int(descs[pieces[3][0][2]]), gap.DESC_MODE_CONTIGUOUS_SRC)
+        self.assertEqual(int(descs[pieces[4][0][2]]), gap.DESC_MODE_AFFINE)
+        self.assertEqual(len(pieces[5]), 2)
+        # Same contract across both pieces of p_multi and p_1d shares one deduplicated descriptor.
+        self.assertEqual(pieces[0][0][2], pieces[5][0][2])
+        self.assertEqual(pieces[5][0][2], pieces[5][1][2])
+
+        # Local-slice overlap filtering:
+        # Batch 0: fallback ordinal 0 + direct row-sliced ordinal 1 (slice [24, 56), only frames 1..3 of 4 overlap)
+        #          + multi-piece direct ordinal 3 (2 destinations covering [0, 16)).
+        # Batch 1: direct ordinal 2 (slice [0, 16)) whose only frame [32, 48) does NOT overlap -> filtered out!
+        p_row_slice = (((32, (32,), (1,), (32,), (1,)), 24, 4096, None),)
+        p_miss = (((16, (16,), (1,), (16,), (1,)), 0, 8192, None),)
+        _, _, bp = gap.pack_direct_descriptors([p_cpu, p_row_slice, p_miss, p_multi])
+        table = SimpleNamespace(ordinals=np.array([0, 1, 2, 3], dtype=np.int64), direct_pieces=bp)
+        direct_plan = receiver._build_direct_gap_plan(
+            table, [np.array([1, 3], dtype=np.int64), np.array([2], dtype=np.int64)]
+        )
+        self.assertFalse(direct_plan.all_single_piece)
+        plans = [
+            (np.array([[0], [0]], dtype="<i8"), 32, None),
+            (np.empty((2, 0), dtype="<i8"), 0, None),
+        ]
+        tensors = np.zeros(4, dtype=TENSOR_DTYPE)
+        tensors["frame_start"] = [0, 1, 5, 6]
+        tensors["frame_count"] = [1, 4, 1, 1]
+        tensors["gap_start"] = [0, 1, 1, 1]
+        tensors["gap_count"] = [1, 0, 0, 0]
+        publication = SimpleNamespace(
+            tensors=tensors,
+            frames=np.array(
+                [
+                    [0, 0, 16, 32, 48, 0, 0],
+                    [4, 4, 8, 4, 8, 4, 4],
+                    [16, 16, 16, 16, 16, 16, 16],
+                    [16, 0, 16, 32, 48, 32, 0],
+                ],
+                dtype="<i8",
+            ),
+            gaps=np.array([[0, 16]], dtype="<i8"),
+        )
+        offsets = np.array([100, 200, 300, 400], dtype="<i8")
+        frame_table, counts, direct_counts, gaps, direct_jobs, job_counts = receiver._plan_direct_gap(
+            plans, direct_plan, publication, offsets
+        )
+        # Batch 0 keeps 1 fallback + 3 overlapping frames of ordinal 1 (frame 0 [0,16) dropped!) + 1 of ordinal 3 = 5.
+        # Batch 1 drops ordinal 2's non-overlapping frame [32,48) completely -> 0 frames transferred/validated.
+        self.assertEqual(counts, [5, 0])
+        self.assertEqual(direct_counts, [4, 0])
+        self.assertEqual(job_counts, [5, 0])
+        # Direct frame inputs must contain only the overlapping frames (216, 232, 248, 400), never 200 or 300.
+        self.assertEqual(frame_table[0].tolist(), [100, 216, 232, 248, 400])
+        self.assertEqual(frame_table[3].tolist(), [16, 0, 0, 0, 0])
+        # Jobs: frames 0,1,2 -> ordinal 1 rel_bases (-8, 8, 24); frame 3 -> 2 pieces of ordinal 3 rel_base 0.
+        self.assertEqual(direct_jobs[0].tolist(), [0, 1, 2, 3, 3])
+        self.assertEqual(direct_jobs[1].tolist(), [-8, 8, 24, 0, 0])
+        self.assertEqual(direct_jobs[3].tolist(), [4096, 4096, 4096, 24576, 28672])
+        np.testing.assert_array_equal(gaps[0], [[0, 16]])
+
     def test_prepare_uses_shared_publication_and_only_local_ordinals(self):
         backend, catalog = TestCanonicalPlanCache().publication()
         backend.device = torch.device("cpu")

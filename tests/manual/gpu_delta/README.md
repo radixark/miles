@@ -14,10 +14,11 @@ These `GPU_DELTA_*` variables are development/debug controls, not a stable confi
 
 | Development variable | Meaning |
 | --- | --- |
-| `GPU_DELTA_CODEC=bitcomp-zstd` | Trainer codec for ordinary learned updates, one of the [user guide's codecs](../../../docs/advanced/gpu-delta-weight-transfer.md#usage). Read once at launch; receivers take the codec from each authenticated publication. |
-| `GPU_DELTA_INITIAL_SYNC_CODEC=bitcomp-zstd` | Trainer codec for initial sync, engine recovery, checkpoint companions and eval snapshots. |
-| `GPU_DELTA_FRAME_BYTES=1048576` | Trainer inner frame size in bytes (integer in `(0, 4 MiB]`, default 1 MiB). Receivers read the publication's `frame_bytes` from each authenticated manifest. |
+| `GPU_DELTA_CODEC=gap-zstd` | Trainer codec for ordinary learned updates, one of the [user guide's codecs](../../../docs/advanced/gpu-delta-weight-transfer.md#usage). Read once at launch; receivers take the codec from each authenticated publication. |
+| `GPU_DELTA_INITIAL_SYNC_CODEC=gap-zstd` | Trainer codec for initial sync, engine recovery, checkpoint companions and eval snapshots. Set `bitcomp-zstd` if cumulative diffs against `--hf-checkpoint` are dense (~30–100% changed bytes on resumed runs, late-stage recovery, or engine weights export), where `gap` expands inner bytes up to `gap_bytes + 1`× before outer Zstd. |
+| `GPU_DELTA_FRAME_BYTES=1048576` | Trainer inner frame size in bytes (integer in `(0, 4 MiB]`, default 1 MiB). Receivers read the publication's `frame_bytes` from each authenticated manifest and derive the gap width automatically. |
 | `GPU_DELTA_SKIP_PAYLOAD_HASH=0` | `1` makes the trainer write publications without owner-file SHA256 (`payload_checksum_format="none"`), which [requesters follow](../../../docs/advanced/gpu-delta-weight-transfer.md#activation-and-failures). A trainer-only variable: launch validation and each trainer reject values other than `0` and `1`. See the receiver's [payload verification](../../../packages/miles-gpu-delta/miles_gpu_delta/receiver/README.md#configuration-and-observations). |
+| `GPU_DELTA_KEEP_HF_BASE=1` | `0` makes the trainer drop its pinned copy of the HF base after the first commit, so it keeps two pinned canonical copies instead of three; engine-weights exports and engine recovery then read the base from `--hf-checkpoint` when they encode. A trainer-only variable, validated like `GPU_DELTA_SKIP_PAYLOAD_HASH`. |
 
 Receiver variables are in the receiver's
 [configuration table](../../../packages/miles-gpu-delta/miles_gpu_delta/receiver/README.md#configuration-and-observations).
@@ -43,7 +44,7 @@ prerequisites; without CUDA the layout and apply tests skip, and any other missi
 From the Miles checkout, run each command in a fresh process:
 
 ```bash
-for test in test_gpu_delta_encoder test_gpu_delta_layout_cuda test_host_cuda test_apply_cuda; do
+for test in test_gap test_gpu_delta_encoder test_gpu_delta_layout_cuda test_host_cuda test_apply_cuda; do
   python -m pytest -q "tests/manual/gpu_delta/$test.py"
 done
 # DE allocation and decoding, once per ambient allocator mode.
@@ -84,7 +85,7 @@ python tests/manual/gpu_delta/bench_gpu_delta.py \
   --changed-density 0.008 \
   --repeat-single-delta \
   --versions 3 \
-  --codecs bitcomp-zstd \
+  --codecs gap-zstd \
   --hashing on \
   --output /data/gpu-delta/k31-run
 ```
@@ -93,7 +94,7 @@ python tests/manual/gpu_delta/bench_gpu_delta.py \
   the inventory and cumulative versions; three versions take two canonical copies plus one
   full checkpoint (or only `inventory.json` with `--changed-density`). Codec, hashing,
   frame size and sender GPUs can change without a rebuild.
-- Defaults: two serial `bitcomp-zstd` arms with payload hashing on and off, 1 MiB frames,
+- Defaults: two serial `gap-zstd` arms with payload hashing on and off, 1 MiB frames,
   and three versions, controlled by `--codecs`, `--hashing`, `--frame-bytes`, `--versions`
   and `--ports`. Versions are deterministic mantissa/packed-FP4 mutations calibrated by
   `--ratio`, or exact sparse XOR masks at a target changed-byte density via
@@ -116,7 +117,7 @@ on fresh receivers; fresh encoding remains the mode for sender performance:
 python tests/manual/gpu_delta/bench_gpu_delta.py --config glm5.2 --model /models/GLM5.2-NVFP4 \
   --prepared-inputs /data/gpu-delta/prepared-inputs --output /data/gpu-delta/new-replay \
   --reuse-fixtures /data/gpu-delta/original-run --reuse-producer-spec-sha256 REVIEWED_SHA256 \
-  --reuse-producer-spec /data/gpu-delta/original-run/producer-spec.json --codecs bitcomp-zstd --hashing on
+  --reuse-producer-spec /data/gpu-delta/original-run/producer-spec.json --codecs gap-zstd --hashing on
 ```
 
 Sealed publications must include the base stream and the content-bound checkpoint digest. Regenerate
@@ -142,7 +143,7 @@ python tests/manual/gpu_delta/bench_gpu_delta.py --config glm5.2 --model /models
   --prepared-inputs /data/gpu-delta/prepared-inputs --output /data/gpu-delta/new-profile \
   --reuse-fixtures /data/gpu-delta/original-run --reuse-producer-spec-sha256 REVIEWED_SHA256 \
   --reuse-producer-spec /data/gpu-delta/original-run/producer-spec.json \
-  --codecs bitcomp-zstd --hashing on --frame-bytes 1048576 --nsys
+  --codecs gap-zstd --hashing on --frame-bytes 1048576 --nsys
 ```
 
 The output includes `receiver-profile.nsys-rep`, the exact command in `nsys-command.json`, and

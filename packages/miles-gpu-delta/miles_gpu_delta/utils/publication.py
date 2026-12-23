@@ -1,6 +1,6 @@
 """Immutable, independently framed canonical publications for direct GPU apply.
 
-All mutable tensors carry XOR masks. Matrix masks use GPU Snappy/LZ4/Bitcomp
+All mutable tensors carry XOR masks. Matrix masks use GPU Snappy/LZ4/Bitcomp/gap
 frames with optional GPU Zstd wrapping; scalar and vector masks are uncompressed.
 These publications are not checkpoint patches for the disk-delta loader.
 """
@@ -37,6 +37,8 @@ CODECS = {
     "lz4": ("lz4", None),
     "bitcomp": ("bitcomp", None),
     "bitcomp-zstd": ("bitcomp", "zstd"),
+    "gap": ("gap", None),
+    "gap-zstd": ("gap", "zstd"),
 }
 DTYPE_BYTES = {
     "BOOL": 1,
@@ -139,9 +141,11 @@ class _CheckpointReader:
         self.close()
 
 
-def make_checkpoint_reader(checkpoint):
+def make_checkpoint_reader(checkpoint, locations=None):
     """Read bytes from the same indexed prior used by the canonical contract."""
-    return _CheckpointReader(read_safetensors_headers(_checkpoint_files(checkpoint)))
+    if locations is None:
+        locations = read_safetensors_headers(_checkpoint_files(checkpoint))
+    return _CheckpointReader(locations)
 
 
 STATIC_DRAFT = "static bundled draft"
@@ -341,8 +345,9 @@ def sha256(data) -> str:
 
 
 def configured_codec(initial_sync: bool = False) -> str:
+    """Learned updates and HF-relative publications both default to gap-zstd."""
     variable = "GPU_DELTA_INITIAL_SYNC_CODEC" if initial_sync else "GPU_DELTA_CODEC"
-    codec = os.environ.get(variable, "bitcomp-zstd")
+    codec = os.environ.get(variable, "gap-zstd")
     if codec not in CODECS:
         raise ValueError(f"Expected {variable} to be one of {tuple(CODECS)}")
     return codec
@@ -369,6 +374,16 @@ def configured_skip_payload_hash() -> bool:
         return True
     else:
         raise ValueError("GPU_DELTA_SKIP_PAYLOAD_HASH must be 0 or 1")
+
+
+def configured_keep_hf_base() -> bool:
+    value = os.environ.get("GPU_DELTA_KEEP_HF_BASE", "1")
+    if value == "0":
+        return False
+    elif value == "1":
+        return True
+    else:
+        raise ValueError("GPU_DELTA_KEEP_HF_BASE must be 0 or 1")
 
 
 def validate_frame_bytes(frame_bytes) -> None:

@@ -248,7 +248,7 @@ class TestAttentionDpLoRA:
 
         pinned = {"lora_name": "miles_lora", "lora_path": "/fake/adapter", "pinned": True}
         assert server_args["lora_paths"] == [pinned if attention_dp else "miles_lora=/fake/adapter"]
-        assert server_args["max_loras_per_batch"] == (2 if attention_dp else 1)
+        assert server_args["max_device_loras"] == (2 if attention_dp else 1)
 
 
 class TestPipelinedEngine:

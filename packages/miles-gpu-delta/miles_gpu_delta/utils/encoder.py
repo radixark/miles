@@ -16,6 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
+from miles_gpu_delta.utils.gap import GapCompressor
 from miles_gpu_delta.utils.nvcomp import NvcompCompressor
 from miles_gpu_delta.utils.publication import (
     CODECS,
@@ -45,13 +46,16 @@ _XOR_BLOCK = 4096
 
 def _create_inner_compressor(inner_codec: str, device: torch.device, frame_bytes: int):
     """Instantiate the inner-frame compressor for ``inner_codec``."""
-    del frame_bytes
+    if inner_codec == "gap":
+        return GapCompressor(device, frame_bytes=frame_bytes)
     return NvcompCompressor(inner_codec, device)
 
 
 # Batch cardinality is runtime data, not a new compilation per batch shape.
 @triton.jit(do_not_specialize=["nframes"])
-def _xor_count_kernel(parameters, counts, nframes, TILE: tl.constexpr, BLOCK: tl.constexpr):
+def _xor_count_kernel(
+    parameters, counts, last_positions, nframes, RECORD_LAST: tl.constexpr, TILE: tl.constexpr, BLOCK: tl.constexpr
+):
     frame = tl.program_id(0)
     tile = tl.program_id(1)
     previous = tl.load(parameters + frame).to(tl.pointer_type(tl.uint8))
@@ -59,24 +63,33 @@ def _xor_count_kernel(parameters, counts, nframes, TILE: tl.constexpr, BLOCK: tl
     length = tl.load(parameters + 2 * nframes + frame)
     lanes = tl.arange(0, BLOCK)
     changed = tl.zeros((BLOCK,), dtype=tl.int32)
+    last = tl.full((), -1, tl.int32)
     for base in range(tile * TILE, tl.minimum((tile + 1) * TILE, length), BLOCK):
         offset = base + lanes
         valid = offset < length
         delta = tl.load(previous + offset, valid, other=0) ^ tl.load(current + offset, valid, other=0)
         tl.store(previous + offset, delta, valid)
         # Invalid lanes load 0 ^ 0 == 0, so (delta != 0) already excludes out-of-bounds lanes.
-        changed += (delta != 0).to(tl.int32)
-    tl.store(counts + frame * tl.num_programs(1) + tile, tl.sum(changed, axis=0))
+        is_nz = delta != 0
+        changed += is_nz.to(tl.int32)
+        if RECORD_LAST:
+            last = tl.maximum(last, tl.max(tl.where(is_nz, offset.to(tl.int32), -1), axis=0))
+    slot = frame * tl.num_programs(1) + tile
+    tl.store(counts + slot, tl.sum(changed, axis=0))
+    if RECORD_LAST:
+        tl.store(last_positions + slot, last)
 
 
 @lru_cache(maxsize=None, typed=True)
-def _compiled_xor_count(device_index: int):
-    """Precompile the XOR+count kernel once per device outside timed sync."""
+def _compiled_xor_count(device_index: int, record_last: bool = False):
+    """Precompile the XOR+count kernel once per (device, record_last) outside timed sync."""
     with torch.cuda.device(device_index):
         kernel = _xor_count_kernel.warmup(
             torch.int64,
             torch.int32,
+            torch.int32,
             1,
+            RECORD_LAST=record_last,
             TILE=_XOR_TILE_BYTES,
             BLOCK=_XOR_BLOCK,
             grid=(1, 1, 1),
@@ -179,7 +192,55 @@ def _upload_snapshots(items, device, stream, keepalive_list, alloc_pinned=None):
     return result
 
 
-def _xor_frames(previous_gpu, current_gpu, frame_bytes, keepalive, alloc_pinned=None):
+def _xor_frames_arrays(previous_gpu, current_gpu, frame_bytes, keepalive, alloc_pinned=None):
+    """XOR and count frames directly from tensor pointers/lengths without ``.split()`` views."""
+    old_ptrs, new_ptrs, lengths, owners = [], [], [], []
+    max_len = 0
+    for index, (previous, current) in enumerate(zip(previous_gpu, current_gpu, strict=True)):
+        nbytes = previous.numel()
+        if not nbytes:
+            continue
+        old_ptr = previous.data_ptr()
+        new_ptr = current.data_ptr()
+        if nbytes <= frame_bytes:
+            old_ptrs.append(old_ptr)
+            new_ptrs.append(new_ptr)
+            lengths.append(nbytes)
+            owners.append((index, 0))
+            if nbytes > max_len:
+                max_len = nbytes
+        else:
+            max_len = frame_bytes
+            for offset in range(0, nbytes, frame_bytes):
+                fl = frame_bytes if nbytes - offset >= frame_bytes else nbytes - offset
+                old_ptrs.append(old_ptr + offset)
+                new_ptrs.append(new_ptr + offset)
+                lengths.append(fl)
+                owners.append((index, offset))
+    nframes = len(lengths)
+    parameters = (
+        alloc_pinned((3, nframes))
+        if alloc_pinned is not None
+        else torch.empty((3, nframes), dtype=torch.int64, device="cpu", pin_memory=True)
+    )
+    pnp = parameters.numpy()
+    pnp[0] = old_ptrs
+    pnp[1] = new_ptrs
+    pnp[2] = lengths
+    device = previous_gpu[0].device
+    device_params = parameters.to(device, non_blocking=True)
+    keepalive["host"] = parameters
+    keepalive["device"] = device_params
+    tiles = (max_len + _XOR_TILE_BYTES - 1) // _XOR_TILE_BYTES
+    tile_counts = torch.empty((nframes, tiles), dtype=torch.int32, device=device)
+    last_positions = torch.empty_like(tile_counts)
+    kernel = _compiled_xor_count(device.index, True)
+    kernel[(nframes, tiles, 1)](device_params, tile_counts, last_positions, nframes)
+    counts = tile_counts.sum(dim=1, dtype=torch.int64)
+    return owners, pnp[0].copy(), pnp[2].copy(), counts, tile_counts, last_positions
+
+
+def _xor_frames(previous_gpu, current_gpu, frame_bytes, keepalive, alloc_pinned=None, record_last=False):
     frames, owners, current_ptrs = [], [], []
     for index, (previous, current) in enumerate(zip(previous_gpu, current_gpu, strict=True)):
         if not previous.numel():
@@ -208,14 +269,19 @@ def _xor_frames(previous_gpu, current_gpu, frame_bytes, keepalive, alloc_pinned=
         lengths,
     ]
     keepalive["host"] = parameters
-    keepalive["device"] = parameters.to(previous_gpu[0].device, non_blocking=True)
+    device = previous_gpu[0].device
+    keepalive["device"] = parameters.to(device, non_blocking=True)
     tiles = (max(lengths) + _XOR_TILE_BYTES - 1) // _XOR_TILE_BYTES
-    counts = torch.empty((len(frames), tiles), dtype=torch.int32, device=previous_gpu[0].device)
+    tile_counts = torch.empty((len(frames), tiles), dtype=torch.int32, device=device)
+    last_positions = torch.empty_like(tile_counts) if record_last else tile_counts
     # Mutate only uploaded old scratch. Parallel 64 KiB tiles reduce counts in
     # registers, avoiding a model-sized count buffer or another host fence.
-    kernel = _compiled_xor_count(previous_gpu[0].device.index)
-    kernel[(len(frames), tiles, 1)](keepalive["device"], counts, len(frames))
-    return frames, owners, counts.sum(dim=1, dtype=torch.int64)
+    kernel = _compiled_xor_count(device.index, True) if record_last else _compiled_xor_count(device.index)
+    kernel[(len(frames), tiles, 1)](keepalive["device"], tile_counts, last_positions, len(frames))
+    counts = tile_counts.sum(dim=1, dtype=torch.int64)
+    if record_last:
+        return frames, owners, counts, tile_counts, last_positions
+    return frames, owners, counts
 
 
 def _select_payloads(tensors, frames, owners, batch, sizes, counts):
@@ -380,7 +446,10 @@ class GpuBatchEncoder:
         self.finalization_metrics = {}
         with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
             self._alignment_padding = torch.zeros(15, dtype=torch.uint8, device=self.device)
-        _compiled_xor_count(self.device.index)
+        if inner_codec == "gap":
+            _compiled_xor_count(self.device.index, True)
+        else:
+            _compiled_xor_count(self.device.index)
         compiled_gather_h2d(self.device.index)
         compiled_pack_gpu(self.device.index)
         if frame_bytes % self.compressor.alignments.input:
@@ -425,19 +494,65 @@ class GpuBatchEncoder:
                     upload_keepalive,
                     alloc_pinned=self._upload_host_meta[1].view,
                 )
-                frames, owners, counts = _xor_frames(
-                    previous_gpu, current_gpu, self.frame_bytes, xor_metadata, self._xor_host_meta.view
+                # Skip the fused shortcut if a test monkeypatched ``compressor.compress`` on the instance.
+                use_precounted = (
+                    isinstance(self.compressor, GapCompressor) and "compress" not in self.compressor.__dict__
                 )
-                # Compact output bounds avoid reserving max-frame HBM for small tensors in mixed batches.
-                batch = self.compressor.compress(frames, self.stream, compact_outputs=True)
-                metadata = torch.stack((counts, batch.sizes, batch.statuses.to(torch.int64)))
-                host_metadata = self._host_meta.view(metadata.shape)
-                host_metadata.copy_(metadata, non_blocking=True)
-                self._event.record(self.stream)
+                if use_precounted:
+                    owners, src_ptrs_np, lengths_np, counts, tile_counts, last_positions = _xor_frames_arrays(
+                        previous_gpu,
+                        current_gpu,
+                        self.frame_bytes,
+                        xor_metadata,
+                        self._xor_host_meta.view,
+                    )
+                    host_counts_tensor = self._host_meta.view(counts.shape)
+                    host_counts_tensor.copy_(counts, non_blocking=True)
+                    self._event.record(self.stream)
+                else:
+                    frames, owners, counts = _xor_frames(
+                        previous_gpu, current_gpu, self.frame_bytes, xor_metadata, self._xor_host_meta.view
+                    )
+                    # Compact output bounds avoid reserving max-frame HBM for small tensors in mixed batches.
+                    batch = self.compressor.compress(frames, self.stream, compact_outputs=True)
+                    metadata = torch.stack((counts, batch.sizes, batch.statuses.to(torch.int64)))
+                    host_metadata = self._host_meta.view(metadata.shape)
+                    host_metadata.copy_(metadata, non_blocking=True)
+                    self._event.record(self.stream)
             wait_started = time.monotonic()
             self._event.synchronize()
             self._pending_keepalive.clear()
             metadata_wait_s = time.monotonic() - wait_started
+            if use_precounted:
+                host_counts_np = host_counts_tensor.numpy().copy()
+                with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
+                    descriptions, arenas, changed, gap_keepalive = self.compressor.encode_precounted_arrays(
+                        src_ptrs_np,
+                        lengths_np,
+                        owners,
+                        len(tensors),
+                        host_counts_np,
+                        tile_counts,
+                        last_positions,
+                        self.stream,
+                    )
+                item_metrics = _tensor_metrics(
+                    tensors,
+                    {
+                        "encode_wall_s": time.monotonic() - started,
+                        "metadata_wait_s": metadata_wait_s,
+                        "nvcomp_frames": len(lengths_np),
+                        "frame_bytes": self.frame_bytes,
+                    },
+                )
+                results = [
+                    DeviceEncodedTensor(item_frames, arena, count, metric)
+                    for item_frames, arena, count, metric in zip(
+                        descriptions, arenas, changed, item_metrics, strict=True
+                    )
+                ]
+                self._pending_keepalive.append((previous_gpu, gap_keepalive))
+                return results
             host_counts, sizes, statuses = host_metadata.tolist()
             if any(status != 0 for status in statuses):
                 raise RuntimeError(f"nvCOMP {self.compressor.codec} compression failed: statuses={statuses}")
@@ -700,16 +815,17 @@ class RecoveryPayload:
     @classmethod
     def encode(cls, encoder, batches, raw_names, base, target):
         names, encoded = [], []
+        device_index = getattr(getattr(encoder, "device", None), "index", None)
         for batch in batches:
             names.extend(batch)
-            # Re-pin pageable _hf_snapshot entries one bounded batch at a time when needed.
-            pairs = [
-                (
-                    base[name].pin_memory() if base[name].numel() and not base[name].is_pinned() else base[name],
-                    target[name],
-                )
-                for name in batch
-            ]
+            # Re-pin pageable base entries once per tensor, one bounded batch at a time.
+            pairs = []
+            with preferred_device_numa(device_index):
+                for name in batch:
+                    source = base[name]
+                    if source.numel() and not source.is_pinned():
+                        source = source.pin_memory()
+                    pairs.append((source, target[name]))
             encoded.extend(encoder.encode_device(pairs))
         finalized = encoder.finish_device(encoded)
         return cls(

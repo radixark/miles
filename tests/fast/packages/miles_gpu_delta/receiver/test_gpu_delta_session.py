@@ -549,9 +549,12 @@ def describe_control(monkeypatch):
             "sglang.srt.model_executor.model_runner_components.weight_updater",
             SimpleNamespace(_unsupported_derived_weight_cache_error=check_derived),
         )
-        runner = SimpleNamespace(
-            weight_updater=SimpleNamespace(_assert_weight_cache_inactive=check_shared), model=model
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.weight_cache.utils",
+            SimpleNamespace(assert_weight_cache_inactive=check_shared),
         )
+        runner = SimpleNamespace(model=model)
         scheduler = SimpleNamespace(
             enable_lora=False,
             disaggregation_mode=SimpleNamespace(value="null"),
@@ -916,7 +919,6 @@ def test_update_owns_pause_fence_cache_and_resume_order(
 def test_describe_binds_published_scheduler_ranks(
     monkeypatch, tp_size, dp_size, attn_dp_size, dcp_size, world_rank, dp_rank
 ):
-    from sglang.srt.disaggregation.mode import DisaggregationMode
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
     from sglang.srt.server_args import ServerArgs
@@ -940,13 +942,9 @@ def test_describe_binds_published_scheduler_ranks(
     try:
         # Derive the serving identity from the published launch-time ranks.
         launch()
-        runner = SimpleNamespace(
-            model=object(),
-            weight_updater=SimpleNamespace(_assert_weight_cache_inactive=lambda _: None),
-        )
+        runner = SimpleNamespace(model=object())
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.enable_lora = False
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.rust_server = None
         scheduler.tp_worker = SimpleNamespace(model_runner=runner)
 
