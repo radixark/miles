@@ -276,6 +276,21 @@ def test_registration_server_validates_tp_size_and_rank() -> None:
             with pytest.raises(urllib.error.HTTPError) as exc_info:
                 urllib.request.urlopen(req, timeout=2.0)
             assert exc_info.value.code == 400
+        with pytest.raises(ValueError, match="tp_shard_non_expert"):
+            srv.record(
+                {
+                    **base,
+                    "job_name": "j3",
+                    "tp_rank": 0,
+                    "tp_size": 2,
+                    "data_addr": "h:4",
+                    "tp_shard_non_expert": "yes",
+                }
+            )
+        srv.record(
+            {**base, "job_name": "j4", "tp_rank": 0, "tp_size": 2, "data_addr": "h:5", "tp_shard_non_expert": True}
+        )
+        assert srv._endpoints["j4"][0]["tp_shard_non_expert"] is True
         assert srv.wait_for_engines({"j0": 2}, timeout_s=0.1)["j0"][0]["data_addr"] == "h:1"
     finally:
         srv.shutdown()
@@ -340,6 +355,109 @@ def test_route_shard_handles_replicated_dim1_and_grouped_ep_overlap() -> None:
             global_shape=[8, 4, 8],
             rank=0,
             endpoints=eps,
+        )
+
+
+def test_route_shard_tp_shards_large_non_expert_tensors() -> None:
+    eps = [
+        {"data_addr": "tp0:1", "tp_size": 4, "tp_rank": 0, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": True},
+        {"data_addr": "tp1:2", "tp_size": 4, "tp_rank": 1, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": True},
+        {"data_addr": "tp2:3", "tp_size": 4, "tp_rank": 2, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": True},
+        {"data_addr": "tp3:4", "tp_size": 4, "tp_rank": 3, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": True},
+    ]
+    # Replicated >= 1 MiB non-expert tensor splits across TP ranks from rank 0.
+    assert _route_shard(
+        name="model.embed_tokens.weight",
+        local_tensor=torch.zeros(256, 2048, dtype=torch.bfloat16),
+        block=None,
+        global_shape=[256, 2048],
+        rank=0,
+        endpoints=eps,
+    ) == [
+        ("tp0:1", (0, 0, 64), None),
+        ("tp1:2", (0, 64, 64), None),
+        ("tp2:3", (0, 128, 64), None),
+        ("tp3:4", (0, 192, 64), None),
+    ]
+    # FSDP count=8 > tp_size=4 maps rank 3 directly to TP rank 1's second half.
+    assert _route_shard(
+        name="model.embed_tokens.weight",
+        local_tensor=torch.zeros(32, 2048, dtype=torch.bfloat16),
+        block=_ShardBlock(dim=0, count=8, index=3),
+        global_shape=[256, 2048],
+        rank=3,
+        endpoints=eps,
+    ) == [("tp1:2", None, (0, 32, 32))]
+    # FSDP count=2 < tp_size=4 slices into TP ranks 0 and 1 only.
+    assert _route_shard(
+        name="model.embed_tokens.weight",
+        local_tensor=torch.zeros(128, 2048, dtype=torch.bfloat16),
+        block=_ShardBlock(dim=0, count=2, index=0),
+        global_shape=[256, 2048],
+        rank=0,
+        endpoints=eps,
+    ) == [("tp0:1", (0, 0, 64), None), ("tp1:2", (0, 64, 64), None)]
+    # Small (< 1 MiB) and dim0-indivisible tensors stay replicated.
+    assert (
+        len(
+            _route_shard(
+                name="model.layers.0.norm.weight",
+                local_tensor=torch.zeros(128, 128, dtype=torch.bfloat16),
+                block=None,
+                global_shape=[128, 128],
+                rank=0,
+                endpoints=eps,
+            )
+        )
+        == 4
+    )
+    assert (
+        len(
+            _route_shard(
+                name="model.embed_tokens.weight",
+                local_tensor=torch.zeros(258, 2048, dtype=torch.bfloat16),
+                block=None,
+                global_shape=[258, 2048],
+                rank=0,
+                endpoints=eps,
+            )
+        )
+        == 4
+    )
+    with pytest.raises(ValueError, match="dim=0 sharding"):
+        _route_shard(
+            name="model.embed_tokens.weight",
+            local_tensor=torch.zeros(256, 1024, dtype=torch.bfloat16),
+            block=_ShardBlock(dim=1, count=2, index=0),
+            global_shape=[256, 2048],
+            rank=0,
+            endpoints=eps,
+        )
+    # Mixed tp_shard_non_expert across tp_size > 1 endpoints is rejected loudly.
+    proto = UpdateWeightTpuDelta(_args())
+    with pytest.raises(ValueError, match="mixed rollout tp_shard_non_expert"):
+        proto._build_routes_and_encode(
+            [],
+            rank=0,
+            all_endpoints=[
+                {
+                    "data_addr": "a:1",
+                    "tp_size": 2,
+                    "tp_rank": 0,
+                    "ep_size": 1,
+                    "ep_rank": 0,
+                    "tp_shard_non_expert": True,
+                },
+                {
+                    "data_addr": "b:1",
+                    "tp_size": 2,
+                    "tp_rank": 0,
+                    "ep_size": 1,
+                    "ep_rank": 0,
+                    "tp_shard_non_expert": False,
+                },
+            ],
+            is_full=True,
         )
 
 
@@ -478,7 +596,7 @@ def test_send_bucket_skips_d2h_for_replicated_weights_on_nonzero_rank() -> None:
         encoded, meta_by_key, routes = proto._build_routes_and_encode(
             proto._collected_weights,
             rank=1,
-            all_endpoints=[{"data_addr": "h:1", "ep_size": 1, "ep_rank": 0}],
+            all_endpoints=[{"data_addr": "h:1", "tp_size": 1, "ep_size": 1, "ep_rank": 0}],
             is_full=True,
         )
         assert encoded == []
@@ -502,7 +620,7 @@ def test_hsdp_sends_each_shard_once_and_preserves_the_manifest(placements):
             encoded, _, destinations = proto._build_routes_and_encode(
                 proto._collected_weights,
                 rank=rank,
-                all_endpoints=[{"data_addr": "h:1", "ep_size": 1, "ep_rank": 0}],
+                all_endpoints=[{"data_addr": "h:1", "tp_size": 1, "ep_size": 1, "ep_rank": 0}],
                 is_full=True,
             )
             assert len(encoded) == len(proto._d2h_buffers) == len(destinations)
@@ -510,3 +628,21 @@ def test_hsdp_sends_each_shard_once_and_preserves_the_manifest(placements):
         finally:
             dist.destroy_process_group()
     assert sorted(routes) == [(0, 0, 2), (0, 2, 2)]
+
+
+def test_send_bucket_gathers_dim1_non_expert_when_tp_gt_1() -> None:
+    proto = UpdateWeightTpuDelta(_args())
+    proto._engine_tp_sizes = {"c0": 8}
+    dim1_tensor = torch.zeros(64, 32, dtype=torch.bfloat16)
+    gathered = torch.ones(64, 64, dtype=torch.bfloat16)
+    with (
+        _single_rank_dist(rank=0, world_size=2),
+        patch.object(proto_mod, "_fsdp_shard_block", return_value=_ShardBlock(dim=1, count=2, index=0)),
+        patch.object(proto_mod, "gather_full_param", return_value=gathered) as mock_gather,
+    ):
+        assert proto.begin_sync(1, lambda **_: iter(()))
+        proto.send_bucket([("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", dim1_tensor)])
+    mock_gather.assert_called_once()
+    assert len(proto._collected_weights) == 1
+    assert proto._collected_weights[0][2] is None
+    assert tuple(proto._collected_weights[0][1].shape) == (64, 64)
