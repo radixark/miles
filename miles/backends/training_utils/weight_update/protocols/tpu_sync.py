@@ -57,28 +57,35 @@ def _fsdp_shard_block(param: torch.Tensor) -> _ShardBlock | None:
     if not isinstance(param, DTensor) or param.ndim < 2:
         return None
     shard_dims: set[int] = set()
-    has_strided = False
-    for p in param.placements:
+    # Walk innermost-to-outermost: _StridedShard(0, sf=k) is only a contiguous dim-0 block when it wraps
+    # inner Shard(0) dims whose product size equals split_factor (e.g. FSDP2 over EP-sharded experts).
+    # Reversed [Shard(0), _StridedShard(0, ...)] produces interleaved rows, not a contiguous slice.
+    inner_dim0_size = 1
+    saw_strided = False
+    for d in range(param.device_mesh.ndim - 1, -1, -1):
+        p = param.placements[d]
         if isinstance(p, Replicate):
             continue
         if isinstance(p, _StridedShard):
-            # FSDP over EP-sharded experts shards dim 0 again as _StridedShard(0) on a 2D/ND mesh.
-            if param.device_mesh.ndim == 1 or p.dim != 0:
+            if p.dim != 0 or inner_dim0_size <= 1 or p.split_factor != inner_dim0_size:
                 return None
-            has_strided = True
-            dim = 0
+            saw_strided = True
+            inner_dim0_size *= param.device_mesh.size(d)
+            shard_dims.add(0)
         elif type(p) is Shard:
+            if saw_strided:
+                return None
             dim = p.dim if p.dim >= 0 else param.ndim + p.dim
             if not 0 <= dim < param.ndim:
                 return None
+            if dim == 0:
+                inner_dim0_size *= param.device_mesh.size(d)
+            shard_dims.add(dim)
         else:
             return None
-        shard_dims.add(dim)
     if len(shard_dims) != 1:
         return None
     dim = next(iter(shard_dims))
-    if has_strided and not any(type(p) is Shard for p in param.placements):
-        return None
     count = math.prod(
         param.device_mesh.size(d)
         for d, p in enumerate(param.placements)

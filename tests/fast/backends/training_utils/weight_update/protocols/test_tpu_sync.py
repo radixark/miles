@@ -225,6 +225,9 @@ def test_fsdp_shard_block(rank_1_of_4_mesh) -> None:
     assert _fsdp_shard_block(_dtensor((8, 16), (2, 16), [_StridedShard(0, split_factor=2), Shard(0)], mesh_2d)) == (
         _ShardBlock(0, 4, 2)
     )
+    # Reversed [Shard(0), _StridedShard(0)] or mismatched split_factor are interleaved, not contiguous -> None.
+    assert _fsdp_shard_block(_dtensor((8, 16), (2, 16), [Shard(0), _StridedShard(0, split_factor=2)], mesh_2d)) is None
+    assert _fsdp_shard_block(_dtensor((8, 16), (2, 16), [_StridedShard(0, split_factor=4), Shard(0)], mesh_2d)) is None
     # Multi-axis sharding and strided non-dim-0 sharding fall back to None.
     assert _fsdp_shard_block(_dtensor((8, 16), (4, 8), [Shard(0), Shard(1)], mesh_2d)) is None
     assert _fsdp_shard_block(_dtensor((8, 16), (4, 8), [_StridedShard(0, split_factor=2), Shard(1)], mesh_2d)) is None
