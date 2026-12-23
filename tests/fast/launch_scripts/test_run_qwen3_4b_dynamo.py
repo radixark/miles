@@ -64,4 +64,5 @@ def test_example_rejects_a_different_gpu_layout(overrides):
 def test_example_manifest_uses_the_existing_dynamo_config():
     config = load_dynamo_config(REPO_ROOT / "examples/dynamo_sidecar/dynamo.json")
     assert config.frontend.router_mode == "kv"
+    assert config.sidecar.env["SGLANG_RUST_SERVER"] == "1"
     assert config.pins.sglang_branch == "sglang-miles"
