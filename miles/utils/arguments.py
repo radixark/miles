@@ -269,33 +269,12 @@ def _resolve_dsa_indexer_args(args, hf_config) -> None:
     """Populate DSA indexer metadata from *hf_config* for replay stream sizing."""
     if not is_dsa(hf_config):
         return
-    getter = getattr(
-        hf_config, "get_text_config", None
-    )  # config-access-exempt: model-family schemas differ in optional get_text_config metadata
-    text_config = (
-        getter() if callable(getter) else getattr(hf_config, "text_config", None)
-    ) or hf_config  # config-access-exempt: HF configs may wrap text_config for multimodal checkpoints
+    text_config = _text_config(hf_config)
     args.indexer_rope_interleave = bool(
         getattr(text_config, "indexer_rope_interleave", False)
     )  # config-access-exempt: model-family schemas differ in optional indexer_rope_interleave metadata
     logger.info(f"Setting indexer_rope_interleave: {args.indexer_rope_interleave} into args")
-    dsa_config = getattr(
-        text_config, "dsa_config", None
-    )  # config-access-exempt: Kimi-K3.1 nests DSA metadata under text_config.dsa_config
-    if dsa_config is not None:
-        # Kimi-K3.1 lists 1-indexed DSA layer numbers (pruned checkpoints may keep the full 93-layer list).
-        args.rollout_indexer_topk_num_streams = sum(
-            layer <= text_config.num_hidden_layers for layer in dsa_config["dsa_layers"]
-        )
-        args.rollout_indexer_topk_width = dsa_config["index_topk"]
-    else:
-        # one indexer top-k stream per DSA layer; GLM-5.3-Flash's KDA layers have none
-        layer_types = (
-            getattr(text_config, "layer_types", None) or []
-        )  # config-access-exempt: HF model families may omit layer_types metadata
-        args.rollout_indexer_topk_num_streams = text_config.num_hidden_layers - layer_types.count("linear_attention")
-        # ids per stream and token; sizes the output store buffer
-        args.rollout_indexer_topk_width = text_config.index_topk
+    args.rollout_indexer_topk_num_streams, args.rollout_indexer_topk_width = _rollout_indexer_topk_shape(text_config)
 
 
 def parse_args_and_get_parser(
@@ -360,10 +339,17 @@ def parse_args_and_get_parser(
         args.rank = 0  # Primary process rank for wandb initialization
         args.world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
 
+        args.num_layers = None
+        args.rollout_indexer_topk_num_streams = None
+        args.rollout_indexer_topk_width = None
+        training_backend_arg_names.add("rollout_indexer_topk_width")
         if args.hf_checkpoint:
-            args.num_layers = resolve_fsdp_num_layers(load_hf_config(args.hf_checkpoint))
-        else:
-            args.num_layers = None
+            hf_config = load_hf_config(args.hf_checkpoint)
+            args.num_layers = resolve_fsdp_num_layers(hf_config)
+            if is_dsa(hf_config):
+                args.rollout_indexer_topk_num_streams, args.rollout_indexer_topk_width = _rollout_indexer_topk_shape(
+                    _text_config(hf_config)
+                )
         if args.routed_expert_qat is not None or args.rollout_routed_expert_format is not None:
             raise ValueError("--routed-expert-qat and --rollout-routed-expert-format require the Megatron backend.")
 
@@ -1352,9 +1338,9 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
         raise ValueError("--inline-media and --shared-media-dir are alternatives: pick one way to carry media")
     if not args.multimodal_token_space_processing:
         return
-    if args.train_backend != "megatron":
+    if args.train_backend not in ("megatron", "torchtitan"):
         raise ValueError(
-            f"--multimodal-token-space-processing supports the Megatron backend only, not {args.train_backend}: "
+            f"--multimodal-token-space-processing supports the Megatron and torchtitan backends only, not {args.train_backend}: "
             "the other trainers never consume the rebuilt media features."
         )
     if not sglang.actor_value("enable_token_space_processor"):
@@ -1375,7 +1361,7 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
     if args.trainer_mm_io_worker_num < 0:
         raise ValueError(f"--trainer-mm-io-worker-num must be at least 0, got {args.trainer_mm_io_worker_num}")
     for name in ("rl_on_policy_target", "true_on_policy_contract", "decrypted_config_file"):
-        if sglang.actor_value(name) is not None:
+        if name in sglang.base_args and sglang.actor_value(name) is not None:
             raise ValueError(
                 f"--multimodal-token-space-processing does not support --sglang-{name.replace('_', '-')}: the "
                 "trainer cannot yet build its processor the way the engines then do."
@@ -2367,10 +2353,16 @@ def miles_validate_args(args):
 
     if args.use_rollout_indexer_replay:
         args.use_indexer_replay = True
-        # indices are rebased onto the global packed stream only for Megatron zigzag-CP THD batches
-        assert args.context_parallel_size == 1 or (
-            args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp
-        ), "rollout indexer replay under context parallelism needs Megatron zigzag CP (no --allgather-cp) on THD"
+        # Megatron rebases the rollout's indices onto the global packed stream for zigzag-CP THD batches only. torchtitan
+        # shards the packed micro batch contiguously and its DSA gathers the keys of every rank, so they need no rebase.
+        assert (
+            args.context_parallel_size == 1
+            or args.train_backend == "torchtitan"
+            or (args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp)
+        ), (
+            "rollout indexer replay under context parallelism needs torchtitan, or Megatron zigzag CP "
+            "(no --allgather-cp) on THD"
+        )
         if args.train_backend == "megatron" and any(t.spec and t.spec[0] == DSV4_SPEC_MODULE for t in trainer_args):
             # THD rebases rollout picks by token count, but V4 picks index compressed keys.
             assert args.qkv_format != "thd" or (not args.use_dynamic_batch_size and args.micro_batch_size == 1), (
@@ -2492,8 +2484,8 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
     if args.train_backend not in ("megatron", "torchtitan"):
         return [f"{option} only supports --train-backend megatron or torchtitan"]
     blockers = []
-    if args.loss_type != "policy_loss":
-        blockers.append(f"{option} only supports --loss-type policy_loss")
+    if args.loss_type not in ("policy_loss", "score_centering"):
+        blockers.append(f"{option} only supports --loss-type policy_loss or score_centering")
     if not args.compute_advantages_and_returns:
         blockers.append(f"{option} requires actor advantage computation")
 
@@ -2657,6 +2649,33 @@ def _maybe_apply_dumper_overrides(args: argparse.Namespace) -> None:
         args.save_retain_interval = None
 
 
+def _text_config(hf_config):
+    """The text decoder's config: HF configs may wrap it for multimodal checkpoints."""
+    getter = getattr(
+        hf_config, "get_text_config", None
+    )  # config-access-exempt: model-family schemas differ in optional get_text_config metadata
+    return (
+        getter() if callable(getter) else getattr(hf_config, "text_config", None)
+    ) or hf_config  # config-access-exempt: model-family schemas differ in optional text_config metadata
+
+
+def _rollout_indexer_topk_shape(text_config) -> tuple[int, int]:
+    """A DSA model's indexer top-k as the rollout returns it: (streams, ids per stream and token). The width sizes
+    the output store buffer."""
+    dsa_config = getattr(
+        text_config, "dsa_config", None
+    )  # config-access-exempt: Kimi-K3.1 nests DSA metadata under text_config.dsa_config
+    if dsa_config is not None:
+        # Kimi-K3.1 lists 1-indexed DSA layer numbers (pruned checkpoints may keep the full 93-layer list).
+        num_streams = sum(layer <= text_config.num_hidden_layers for layer in dsa_config["dsa_layers"])
+        return num_streams, dsa_config["index_topk"]
+    # one indexer top-k stream per DSA layer; GLM-5.3-Flash's KDA layers have none
+    layer_types = (
+        getattr(text_config, "layer_types", None) or []
+    )  # config-access-exempt: HF model families may omit layer_types metadata
+    return text_config.num_hidden_layers - layer_types.count("linear_attention"), text_config.index_topk
+
+
 def resolve_fsdp_num_layers(hf_config) -> int | None:
     """Decoder-layer count for the FSDP path.
 
@@ -2665,12 +2684,7 @@ def resolve_fsdp_num_layers(hf_config) -> int | None:
     text config wins when present, since a top-level ``num_hidden_layers`` may describe a vision
     tower instead.
     """
-    getter = getattr(
-        hf_config, "get_text_config", None
-    )  # config-access-exempt: model-family schemas differ in optional get_text_config metadata
-    text_config = (
-        getter() if callable(getter) else getattr(hf_config, "text_config", None)
-    ) or hf_config  # config-access-exempt: model-family schemas differ in optional text_config metadata
+    text_config = _text_config(hf_config)
 
     num_layers = getattr(
         text_config, "num_hidden_layers", None

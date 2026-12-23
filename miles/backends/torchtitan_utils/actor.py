@@ -74,10 +74,11 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
 
         config = build_trainer_config(
             args,
-            hf_assets_path=args.hf_checkpoint,
+            hf_assets_path=args.backend.titan_train_hf_checkpoint or args.hf_checkpoint,
             lr_total_steps=args.num_rollout * _steps_per_rollout(args),
             dump_subdir="actor",
             with_lora=is_lora_enabled(args),
+            load_frozen_towers=args.multimodal_token_space_processing,
         )
 
         enable_routing_replay(args)
@@ -120,7 +121,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         if cp_rank0 and get_parallel_state().is_metrics_rank:
             init_tracking(args, primary=False)
 
-        _load_initial_checkpoint(self.trainer.engine, load=args.backend.load)
+        _load_initial_checkpoint(self.trainer, load=args.backend.load)
         iteration = None
         # only saves and --lora-adapter-path use it, and building it probes the layout collectively
         if is_lora_enabled(args) and (args.backend.save is not None or args.lora_adapter_path is not None):
@@ -151,6 +152,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
 
     def _move_train_state(self, *, to_host: bool) -> None:
         if not self.args.backend.optimizer_cpu_offload:
+            self.trainer.release_state_dict_cache()
             super()._move_train_state(to_host=to_host)
             return
         # the training state already lives on the host; moving it would pull it all onto the GPU on wake
@@ -179,10 +181,17 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
     def _build_ref_runner(self, args: TrainerConfig) -> StepRunner:
         if not args.ref_load:
             raise ValueError("--ref-load is required to build a torchtitan reference model")
-        ref_config = build_trainer_config(args, hf_assets_path=args.ref_load, lr_total_steps=1, dump_subdir="ref")
+        ref_config = build_trainer_config(
+            args,
+            hf_assets_path=args.ref_load,
+            lr_total_steps=1,
+            dump_subdir="ref",
+            load_frozen_towers=args.multimodal_token_space_processing,
+        )
         ref_trainer = TitanTrainer(ref_config, parallelism=self.trainer.parallelism)
         ref_trainer.configure_loss_reduction(gather_cp_logits=self._gather_cp_logits)
-        ref_trainer.engine.load_checkpoint()
+        ref_trainer.load_checkpoint()
+        ref_trainer.release_state_dict_cache()
         for part in ref_trainer.model_parts:
             part.eval()
             part.requires_grad_(False)
@@ -234,13 +243,13 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         return PendingSave(futures=[future], publish=lambda: None)
 
 
-def _load_initial_checkpoint(engine, *, load: str | None) -> None:
+def _load_initial_checkpoint(trainer, *, load: str | None) -> None:
     if load is None:
-        engine.load_checkpoint()
+        trainer.load_checkpoint()
         return
     # empty folder: torchtitan loads the step --load names, not the newest step under --save
-    with tempfile.TemporaryDirectory() as empty_folder, _checkpointer_folder(engine.checkpointer, empty_folder):
-        engine.load_checkpoint()
+    with tempfile.TemporaryDirectory() as empty_folder, _checkpointer_folder(trainer.checkpointer, empty_folder):
+        trainer.load_checkpoint()
 
 
 @contextmanager

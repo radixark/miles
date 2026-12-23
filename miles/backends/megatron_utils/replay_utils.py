@@ -5,8 +5,11 @@ from megatron.core.transformer.transformer_layer import get_transformer_layer_of
 def assign_routed_experts_streams(replays, models) -> None:
     """Give each of this rank's routing replays its stream, the decoder layer it replays.
 
-    Megatron's routers register in layer order without their layer, and MTP routers do not register.
+    Megatron's routers register in layer order without their layer, and MTP routers do not register. A model that runs
+    a layer more than once per forward numbers its replays itself, one stream per run, and keeps those numbers.
     """
+    if replays and all(replay.stream_idx is not None for replay in replays):
+        return
     layer_ids = _moe_layer_ids(models)
     if len(replays) != len(layer_ids):
         raise ValueError(

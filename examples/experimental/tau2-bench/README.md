@@ -17,6 +17,7 @@ tau-bench (`tau_bench` package, retail + airline only) and does not run tau2.
 | `tau2_generate.py` | generate wrapper that hands the router URL to the user simulator and aborts the samples of a failed episode, plus the reward hook |
 | `make_tau2_data.py` | writes `<domain>_<split>.jsonl` and `all_train.jsonl` (178 train tasks) |
 | `run_qwen3_6_35b_a3b_tau2.py` | full-parameter GRPO launcher, Qwen3.6-35B-A3B on 8x H200 |
+| `run_glm_loop_754b_lora_tau2.py` | W8A16 LoRA score-centering launcher, GLM LoopLM 754B on 4x 8 H200 (torchtitan) |
 
 Each sample is one unmodified tau2 text simulation (`tau2.run.run_single_task`):
 

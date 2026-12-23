@@ -144,3 +144,58 @@ class TestPortAllocator:
         await asyncio.gather(cursors.alloc(engine._get_free_port_block.remote, node_ip="10.0.0.1"), _tick())
 
         assert ticks == [0, 1, 2]
+
+
+class TestPortAllocatorPeers:
+    async def test_a_block_shared_with_a_peer_skips_ports_the_peer_already_handed_out(self):
+        """A two-node engine's master block must not reuse a number another worker on the peer node holds."""
+        cursors = PortAllocator()
+        head = fake_engine(host="10.0.0.1", port_seed=0)
+        peer = fake_engine(host="10.0.0.2", port_seed=0)
+        router_port = await cursors.alloc(peer._get_free_port_block.remote, node_ip="10.0.0.2", consecutive=2)
+
+        block = await cursors.alloc(
+            head._get_free_port_block.remote,
+            node_ip="10.0.0.1",
+            consecutive=4,
+            peers=((peer._get_free_port_block.remote, "10.0.0.2"),),
+        )
+
+        assert block >= router_port + 2
+
+    async def test_a_block_shared_with_a_peer_is_not_handed_out_on_the_peer_later(self):
+        """A later allocation on the peer node must land after the shared block."""
+        cursors = PortAllocator()
+        head = fake_engine(host="10.0.0.1", port_seed=0)
+        peer = fake_engine(host="10.0.0.2", port_seed=0)
+
+        block = await cursors.alloc(
+            head._get_free_port_block.remote,
+            node_ip="10.0.0.1",
+            consecutive=4,
+            peers=((peer._get_free_port_block.remote, "10.0.0.2"),),
+        )
+        later = await cursors.alloc(peer._get_free_port_block.remote, node_ip="10.0.0.2", consecutive=2)
+
+        assert later >= block + 4
+
+    async def test_a_block_shared_with_a_peer_moves_past_ports_occupied_on_the_peer(self):
+        """A port in use on the peer node only moves the whole block to where both nodes are free."""
+        cursors = PortAllocator()
+        head = fake_engine(host="10.0.0.1", port_seed=0)
+        peer = fake_engine(host="10.0.0.2", port_seed=0)
+
+        async def _free_from_25000(start_port: int | None = None, count: int = 1):
+            return max(25000, FAKE_SERVICE_PORT_START if start_port is None else start_port)
+
+        peer._get_free_port_block.remote.side_effect = _free_from_25000
+
+        block = await cursors.alloc(
+            head._get_free_port_block.remote,
+            node_ip="10.0.0.1",
+            consecutive=4,
+            peers=((peer._get_free_port_block.remote, "10.0.0.2"),),
+        )
+
+        assert block == 25000
+        assert cursors._next_port_of_ip == {"10.0.0.1": 25004, "10.0.0.2": 25004}

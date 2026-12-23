@@ -24,32 +24,15 @@ from megatron.core.transformer.moe.moe_utils import RouterGatingLinearFunction a
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
 from megatron.core.transformer.transformer_config import MLATransformerConfig
-from miles.kernels.attention.dsa import causal_ranges, get_dsa_topk_fn, indexer_logits, sparse_attention
+from miles.kernels.attention.dsa import causal_ranges, sparse_attention
 from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.replay_base import indexer_replay_manager
+from miles_plugins.models.glm5.ops.indexer_topk import is_skip_topk_layer, select_topk_blocked, source_compute_layer
 from miles_plugins.models.normalization import rms_norm
 
 # Names of the indexer submodules. On a DSA model with *cross-layer index
 # sharing* these only exist on "computing" layers; "skip" layers drop them.
 _INDEXER_SUBMODULE_NAMES = ("wq_b", "wk", "k_norm", "weights_proj")
-
-
-def is_skip_topk_layer(layer_number: int, skip_topk_offset: int, topk_freq: int) -> bool:
-    """Whether the (1-indexed) Megatron ``layer_number`` reuses a previous layer's top-k.
-
-    Mirrors ``glm-train-prod``'s ``_get_skip_topk_flags``: a layer *computes* its
-    own top-k when ``max(layer_number - offset, 0) % freq == 0``; otherwise it is a
-    skip layer that reuses the most recent computing layer's indices.
-    """
-    return (max(layer_number - skip_topk_offset, 0) % topk_freq) != 0
-
-
-def source_compute_layer(layer_number: int, skip_topk_offset: int, topk_freq: int) -> int:
-    """The computing layer whose ``topk_indices`` a skip layer reuses."""
-    layer = layer_number
-    while is_skip_topk_layer(layer, skip_topk_offset, topk_freq):
-        layer -= 1
-    return layer
 
 
 @dataclass
@@ -233,77 +216,8 @@ class DSAMultiLatentAttention(Attention):
             inference_context=inference_context,
         )
 
-        def fused_select_topk(index_q, index_k, w, starts, ends, block_size=8192):
-            seq_len = index_q.shape[0]
-            # replay records one topk tensor per layer-forward; don't split it
-            if indexer_replay_manager.enabled:
-                block_size = seq_len
-            topk_fn = indexer_replay_manager.get_topk_fn(get_dsa_topk_fn(self.topk_backend), return_probs=False)
-            topk_indices = []
-            for start in range(0, seq_len, block_size):
-                end = min(start + block_size, seq_len)
-                starts_block = starts[start:end].to(torch.int32)
-                ends_block = ends[start:end].to(torch.int32)
-                logits = indexer_logits(
-                    index_q[start:end],
-                    index_k,
-                    w[start:end],
-                    starts_block,
-                    ends_block,
-                    clean_logits=self.topk_backend != "canonical",
-                )
-                topk_indices.append(topk_fn(logits, self.index_topk, starts_block, ends_block))
-            return torch.cat(topk_indices, dim=0).unsqueeze(1)
-
-        if self.index_share:
-            # Cross-layer index sharing. The top-k holder lives on the per-microbatch
-            # ``packed_seq_params`` object: it is closure-captured by Megatron's
-            # activation-checkpoint ``custom_forward``, so the same instance is reused at
-            # recompute time. That gives per-microbatch isolation (no cross-microbatch
-            # clobber under PP 1F1B) AND recompute safety. A stage always starts on a
-            # computing layer (asserted in ``get_glm5_spec``), so a skip layer's source is
-            # always in-stage.
-            holder = getattr(
-                packed_seq_params, self._HOLDER_ATTR, None
-            )  # config-access-exempt: the packed-sequence cache is attached lazily under a dynamic key
-            if holder is None:
-                holder = {}
-                setattr(packed_seq_params, self._HOLDER_ATTR, holder)
-
-            if self.skip_topk:
-                if self._source_layer not in holder:
-                    raise AssertionError(
-                        "DSA index-share: skip layer "
-                        f"(layer_number={self.layer_number}) needs the top-k of its source "
-                        f"computing layer (layer_number={self._source_layer}), but that layer "
-                        "did not run in this pipeline stage's forward. Cross-PP top-k sharing "
-                        "is not supported; ensure every pipeline stage starts on a computing "
-                        f"layer (index_topk_freq={self.index_topk_freq}, "
-                        f"index_skip_topk_offset={self.skip_topk_offset}). "
-                        f"Holder has layers {sorted(holder)}."
-                    )
-                topk_indices = holder[self._source_layer]
-            else:
-                starts, ends = causal_ranges(packed_seq_params.cu_seqlens_q)
-                index_key = index_key.squeeze(1)
-                starts = scatter_to_sequence_parallel_region(starts, group=parallel_state.get_context_parallel_group())
-                ends = scatter_to_sequence_parallel_region(ends, group=parallel_state.get_context_parallel_group())
-                topk_indices = fused_select_topk(index_query, index_key, head_weights, starts, ends)
-                holder[self.layer_number] = topk_indices
-        else:
-            starts, ends = causal_ranges(packed_seq_params.cu_seqlens_q)
-            index_key = index_key.squeeze(1)
-            starts = scatter_to_sequence_parallel_region(starts, group=parallel_state.get_context_parallel_group())
-            ends = scatter_to_sequence_parallel_region(ends, group=parallel_state.get_context_parallel_group())
-            topk_indices = fused_select_topk(index_query, index_key, head_weights, starts, ends)
-
-        core_attn_out = sparse_attention(
-            q.unsqueeze(0),
-            kv.unsqueeze(0),
-            topk_indices.unsqueeze(0),
-            self.softmax_scale,
-            d_v=self.config.kv_lora_rank,
-        ).squeeze(0)
+        topk_indices = self._topk_indices(index_query, index_key, head_weights, packed_seq_params)
+        core_attn_out = self._sparse_attention(q, kv, topk_indices, packed_seq_params)
         core_attn_out = torch.einsum("thm,hdm->thd", core_attn_out, wv)
 
         core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
@@ -318,6 +232,63 @@ class DSAMultiLatentAttention(Attention):
         # =================
         output, bias = self.linear_proj(core_attn_out)
         return output, bias
+
+    def _select_topk(self, index_query, index_key, head_weights, packed_seq_params):
+        """Run the indexer top-k for this forward: [tokens, 1, index_topk] rows of the packed KV."""
+        starts, ends = causal_ranges(packed_seq_params.cu_seqlens_q)
+        index_key = index_key.squeeze(1)
+        starts = scatter_to_sequence_parallel_region(starts, group=parallel_state.get_context_parallel_group())
+        ends = scatter_to_sequence_parallel_region(ends, group=parallel_state.get_context_parallel_group())
+        return select_topk_blocked(
+            index_query, index_key, head_weights, starts, ends, self.index_topk, self.topk_backend
+        ).unsqueeze(1)
+
+    def _topk_indices(self, index_query, index_key, head_weights, packed_seq_params):
+        """The top-k this forward attends over: its own, or its source computing layer's."""
+        if not self.index_share:
+            return self._select_topk(index_query, index_key, head_weights, packed_seq_params)
+
+        # Cross-layer index sharing. The top-k holder lives on the per-microbatch
+        # ``packed_seq_params`` object: it is closure-captured by Megatron's
+        # activation-checkpoint ``custom_forward``, so the same instance is reused at
+        # recompute time. That gives per-microbatch isolation (no cross-microbatch
+        # clobber under PP 1F1B) AND recompute safety. A stage always starts on a
+        # computing layer (asserted in ``get_glm5_spec``), so a skip layer's source is
+        # always in-stage.
+        holder = getattr(
+            packed_seq_params, self._HOLDER_ATTR, None
+        )  # config-access-exempt: the packed-sequence cache is attached lazily under a dynamic key
+        if holder is None:
+            holder = {}
+            setattr(packed_seq_params, self._HOLDER_ATTR, holder)
+
+        if not self.skip_topk:
+            topk_indices = self._select_topk(index_query, index_key, head_weights, packed_seq_params)
+            holder[self.layer_number] = topk_indices
+            return topk_indices
+
+        if self._source_layer not in holder:
+            raise AssertionError(
+                "DSA index-share: skip layer "
+                f"(layer_number={self.layer_number}) needs the top-k of its source "
+                f"computing layer (layer_number={self._source_layer}), but that layer "
+                "did not run in this pipeline stage's forward. Cross-PP top-k sharing "
+                "is not supported; ensure every pipeline stage starts on a computing "
+                f"layer (index_topk_freq={self.index_topk_freq}, "
+                f"index_skip_topk_offset={self.skip_topk_offset}). "
+                f"Holder has layers {sorted(holder)}."
+            )
+        return holder[self._source_layer]
+
+    def _sparse_attention(self, q, kv, topk_indices, packed_seq_params):
+        """Attend q [tokens, heads, d] over the kv [tokens, 1, d] rows that topk_indices selects."""
+        return sparse_attention(
+            q.unsqueeze(0),
+            kv.unsqueeze(0),
+            topk_indices.unsqueeze(0),
+            self.softmax_scale,
+            d_v=self.config.kv_lora_rank,
+        ).squeeze(0)
 
 
 class DSAMLASelfAttention(DSAMultiLatentAttention):

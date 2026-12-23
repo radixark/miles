@@ -95,6 +95,18 @@ def get_checkpoint_weight_map(checkpoint_dir: str | Path) -> dict[str, str]:
     return weight_map
 
 
+FP8_SCALE_SUFFIX = "_scale_inv"
+
+
+def is_fp8_checkpoint(checkpoint_dir: str | Path) -> bool:
+    """A config alone cannot tell whether the checkpoint still has block-scaled FP8 weights."""
+    try:
+        weights = get_checkpoint_weight_map(checkpoint_dir)
+    except FileNotFoundError:
+        return False
+    return any(name.endswith(FP8_SCALE_SUFFIX) for name in weights)
+
+
 def get_param_name_remap(config_path: str, weight_map: dict[str, str]) -> Callable[[str], str]:
     """Return the checkpoint-to-HF name mapping for a supported checkpoint."""
     with open(config_path, encoding="utf-8") as config_file:

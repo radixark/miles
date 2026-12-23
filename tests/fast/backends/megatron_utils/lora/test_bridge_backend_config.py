@@ -36,6 +36,8 @@ class TestLoraBridgeBackendConfiguration:
             "attention_backend",
             "moe_router_dtype",
             "moe_router_use_torch_mm",
+            "moe_shared_expert_overlap",
+            "calculate_per_token_loss",
         ):
             assert vars(provider)[field] == vars(bridge_args.backend)[field]
         assert provider.bias_activation_fusion is True

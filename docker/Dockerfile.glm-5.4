@@ -1,0 +1,51 @@
+# GLM-5.4 on Miles: a dev image with the SGLang that serves GLM-5.4 and this repo's GLM-5.4 recipe
+# (docs/models/glm/glm5-4.md). amd64 and arm64.
+#
+#   python docker/build.py --variant cu13 --image-tag custom --custom-tag glm-5.4 \
+#       --dockerfile docker/Dockerfile.glm-5.4 --push
+
+ARG BASE_IMAGE=radixark/miles:dev-202612230124
+FROM ${BASE_IMAGE}
+
+# head of sgl-project/sglang:sglang-miles-glm-5.4
+ARG SGLANG_COMMIT=20323f5ad61347050f1b35404f34141ad7b77f72
+ARG MEGATRON_COMMIT=42fd63693b7d9012c0d0bb80f5ec85553f6f2ead
+ARG MILES_REF=jiajun/glm-5.4
+ARG FLASHINFER_VERSION=0.7.8
+
+# This SGLang pins a newer FlashInfer than the base. The kernels come prebuilt for the base's CUDA 13.4;
+# without the jit cache the first engine start compiles them for more than ten minutes.
+RUN pip install --no-cache-dir --no-deps "flashinfer-python==${FLASHINFER_VERSION}" "nvidia-cudnn-frontend>=1.34.0" \
+    && pip install --no-cache-dir --no-deps "flashinfer-cubin==${FLASHINFER_VERSION}" --index-url https://flashinfer.ai/whl \
+    && pip install --no-cache-dir --no-deps "flashinfer-jit-cache==${FLASHINFER_VERSION}" --index-url https://flashinfer.ai/whl/cu134
+ENV FLASHINFER_VERSION=${FLASHINFER_VERSION}
+
+# /sgl-workspace/sglang and radix_transfer_plugins are editable installs, so a checkout swaps the packages;
+# installing again refreshes their metadata. The base's Rust modules stay as they are.
+RUN cd /sgl-workspace/sglang \
+    && git fetch origin ${SGLANG_COMMIT} \
+    && git checkout -f ${SGLANG_COMMIT} \
+    && SGLANG_BUILD_RUST_EXTS=none pip install --no-cache-dir -e "python[all]" --no-deps \
+    && pip install --no-cache-dir -e radix_transfer_plugins --no-deps
+# The base's Rust radix-tree core is older than this SGLang's bindings to it.
+ENV SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python
+
+RUN cd /root/Megatron-LM \
+    && git fetch origin ${MEGATRON_COMMIT} \
+    && git checkout -f ${MEGATRON_COMMIT}
+
+RUN cd /root/miles \
+    && git fetch origin ${MILES_REF} \
+    && git checkout -f -B glm-5.4 FETCH_HEAD \
+    && pip install --no-cache-dir -e . --no-deps \
+    && pip install --no-cache-dir -e packages/miles-dashboard --no-deps \
+    && pip install --no-cache-dir -e packages/miles-gpu-delta --no-deps
+
+# The build host has no GPU driver, so this checks versions, commits and the imports that need none.
+RUN test "$(git -C /sgl-workspace/sglang rev-parse HEAD)" = "${SGLANG_COMMIT}" \
+    && test "$(git -C /root/Megatron-LM rev-parse HEAD)" = "${MEGATRON_COMMIT}" \
+    && python3 -c "from importlib.metadata import version as v; \
+got = {n: v(n).split('+')[0] for n in ('flashinfer-python', 'flashinfer-cubin', 'flashinfer-jit-cache')}; \
+assert set(got.values()) == {'${FLASHINFER_VERSION}'}, got" \
+    && python3 -c "import radix_transfer_plugins.stashes.token_output, opentelemetry.sdk.metrics, opentelemetry.sdk.trace" \
+    && python3 /root/miles/scripts/run_glm_loop_754b_lora.py train --help > /dev/null

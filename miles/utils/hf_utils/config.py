@@ -140,6 +140,15 @@ def register_hf_config_aliases() -> None:
     except ImportError:
         pass
 
+    try:
+        from sglang.srt.configs.glm_loop import GlmLoopConfig, GlmLoopTextConfig
+    except ImportError:
+        pass
+    else:
+        # The rollout engine owns this config: it expands the per-layer fields to effective slots.
+        for config_class in (GlmLoopConfig, GlmLoopTextConfig):
+            AutoConfig.register(config_class.model_type, config_class, exist_ok=True)
+
     # Ergo exports ship no config code; sglang's config class is the only definition of model_type "ergo"
     try:
         from sglang.srt.configs.ergo import ErgoConfig
@@ -187,6 +196,7 @@ def is_dsa(hf_config) -> bool:
         "deepseek_v32",
         "glm_moe_dsa",
         "glm5_next",
+        "glm_loop",
         "kimi_k31",
     )  # config-access-exempt: model-family schemas differ in optional model_type metadata
 

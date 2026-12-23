@@ -33,12 +33,18 @@ def _split_weight_name(name: str) -> tuple[str, str]:
     return module, factor
 
 
-def map_peft_keys_to_hf_keys(name: str) -> HfKey:
-    module, factor = _split_weight_name(name)
+def split_expert_index(module: str) -> tuple[str, int | None]:
+    """``...experts.3.gate_proj`` -> (``...experts.gate_proj``, 3); any other module comes back as it is, with None."""
     match = _PER_EXPERT.match(module)
     if match is None:
-        return HfKey(f"{module}.{factor}")
-    return HfKey(f"{match['head']}.{match['tail']}.{factor}", int(match["index"]))
+        return module, None
+    return f"{match['head']}.{match['tail']}", int(match["index"])
+
+
+def map_peft_keys_to_hf_keys(name: str) -> HfKey:
+    module, factor = _split_weight_name(name)
+    module, expert_index = split_expert_index(module)
+    return HfKey(f"{module}.{factor}", expert_index)
 
 
 # sglang's stacked-expert names, which sampler exports use (main's native export serves the same)
@@ -128,6 +134,22 @@ def is_tinker_only_name(name: str, targets: HfLoraTargets) -> bool:
 
 _PACKED_GATE_UP = "gate_up_proj"
 _GATE_UP_COMPONENTS = ("gate_proj", "up_proj")
+
+
+def packed_expert_modules(per_expert_modules: Iterable[str]) -> list[str]:
+    """Per-expert modules under the names LoRA targets give routed experts: no expert index, gate and up as one
+    ``gate_up_proj``. ``...experts.<e>.{gate_proj,up_proj,down_proj}`` -> ``...experts.gate_up_proj``,
+    ``...experts.down_proj``."""
+    modules = dict.fromkeys(split_expert_index(module)[0] for module in per_expert_modules)
+    packed = []
+    for module in modules:
+        parent, _, leaf = module.rpartition(".")
+        if leaf in _GATE_UP_COMPONENTS and all(
+            f"{parent}.{component}" in modules for component in _GATE_UP_COMPONENTS
+        ):
+            module = f"{parent}.{_PACKED_GATE_UP}"
+        packed.append(module)
+    return list(dict.fromkeys(packed))
 
 
 def fused_leaves(parent: str, targets: HfLoraTargets) -> dict[str, tuple[str, ...]]:

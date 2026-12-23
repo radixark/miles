@@ -11,7 +11,7 @@ import torch.nn as nn
 from miles.backends.fsdp_utils.adaptations import routing_replay
 from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
 from miles.utils.arguments import resolve_fsdp_num_layers
-from miles.utils.replay_base import routing_replay_manager
+from miles.utils.replay_base import indexer_replay_manager, routing_replay_manager
 
 
 class _FakeRouter(nn.Module):
@@ -46,10 +46,22 @@ def _reset_manager():
     routing_replay_manager.replays = []
     routing_replay_manager.current = None
     yield
-    routing_replay_manager.enabled = False
-    routing_replay_manager.replays = []
-    routing_replay_manager.current = None
-    routing_replay_manager.stage = routing_replay.FALLTHROUGH
+    for manager in (routing_replay_manager, indexer_replay_manager):
+        manager.enabled = False
+        manager.replays = []
+        manager.current = None
+        manager.stage = routing_replay.FALLTHROUGH
+
+
+def _replay_flags(**flags):
+    off = dict(
+        use_routing_replay=False,
+        use_rollout_routing_replay=False,
+        use_indexer_replay=False,
+        use_rollout_indexer_replay=False,
+        ci_test=False,
+    )
+    return Namespace(**{**off, **flags})
 
 
 def test_discover_returns_global_layer_index_skipping_dense():
@@ -137,39 +149,61 @@ def test_dense_archs_do_not_resolve_to_a_moe_adapter():
         assert resolve_arch_adapter(SimpleNamespace(model_type=model_type)).routing_replay is None
 
 
-def test_enable_follows_use_routing_replay():
-    assert routing_replay.enable(Namespace(use_routing_replay=True, ci_test=False)) is True
-    assert routing_replay.enable(Namespace(use_routing_replay=False, ci_test=False)) is False
+def test_enable_follows_each_managers_flag():
+    assert routing_replay.enable(_replay_flags(use_routing_replay=True)) is True
+    assert (routing_replay_manager.enabled, indexer_replay_manager.enabled) == (True, False)
+    assert routing_replay.enable(_replay_flags(use_indexer_replay=True)) is True
+    assert (routing_replay_manager.enabled, indexer_replay_manager.enabled) == (False, True)
+    assert routing_replay.enable(_replay_flags()) is False
 
 
 def test_enable_turns_on_the_replay_check_only_under_ci_test():
-    routing_replay.enable(Namespace(use_routing_replay=True, ci_test=True))
+    routing_replay.enable(_replay_flags(use_routing_replay=True, ci_test=True))
     assert routing_replay_manager.enable_check_replay_result is True
+    assert indexer_replay_manager.enable_check_replay_result is False
 
-    routing_replay.enable(Namespace(use_routing_replay=True, ci_test=False))
+    routing_replay.enable(_replay_flags(use_routing_replay=True))
     assert routing_replay_manager.enable_check_replay_result is False
 
 
+def _log_prob_stages(args):
+    with routing_replay.log_prob_stage(args):
+        return routing_replay_manager.stage, indexer_replay_manager.stage
+
+
 def test_log_prob_stage_is_fallthrough_when_disabled():
-    routing_replay_manager.enabled = False
-    assert routing_replay.log_prob_stage(Namespace(use_rollout_routing_replay=True)) == routing_replay.FALLTHROUGH
+    routing_replay.enable(_replay_flags())
+    args = _replay_flags(use_rollout_routing_replay=True, use_rollout_indexer_replay=True)
+    assert _log_prob_stages(args) == (routing_replay.FALLTHROUGH, routing_replay.FALLTHROUGH)
 
 
-def test_log_prob_stage_replays_when_routing_came_from_the_rollout():
-    routing_replay_manager.enabled = True
-    assert routing_replay.log_prob_stage(Namespace(use_rollout_routing_replay=True)) == routing_replay.REPLAY_FORWARD
+def test_log_prob_stage_replays_what_came_from_the_rollout():
+    args = _replay_flags(
+        use_routing_replay=True,
+        use_rollout_routing_replay=True,
+        use_indexer_replay=True,
+        use_rollout_indexer_replay=True,
+    )
+    routing_replay.enable(args)
+    assert _log_prob_stages(args) == (routing_replay.REPLAY_FORWARD, routing_replay.REPLAY_FORWARD)
+    assert (routing_replay_manager.stage, indexer_replay_manager.stage) == (
+        routing_replay.FALLTHROUGH,
+        routing_replay.FALLTHROUGH,
+    )
 
 
 def test_log_prob_stage_records_for_the_non_rollout_variant():
     # --use-routing-replay alone has nothing to replay yet: the queues are only filled by attach(),
     # which is gated on use_rollout_routing_replay. Replaying here would pop an empty queue.
-    routing_replay_manager.enabled = True
-    assert routing_replay.log_prob_stage(Namespace(use_rollout_routing_replay=False)) == routing_replay.RECORD
+    # Each manager follows its own flags: the indexer still replays the rollout's top-k.
+    args = _replay_flags(use_routing_replay=True, use_indexer_replay=True, use_rollout_indexer_replay=True)
+    routing_replay.enable(args)
+    assert _log_prob_stages(args) == (routing_replay.RECORD, routing_replay.REPLAY_FORWARD)
 
 
 def test_attach_is_skipped_for_the_non_rollout_variant():
     # Passing None for every downstream argument: reaching attach_replay_data would raise.
-    routing_replay.attach(Namespace(use_rollout_routing_replay=False), None, None, None)
+    routing_replay.attach(_replay_flags(use_routing_replay=True, use_indexer_replay=True), None, None, None)
 
 
 def test_stage_sets_and_restores():

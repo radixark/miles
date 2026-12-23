@@ -1,5 +1,6 @@
 import contextlib
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import spmd_types as spmd
@@ -7,14 +8,16 @@ import torch
 import torch.distributed as dist
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.pipelining.schedules import PipelineScheduleSingle
+from torchtitan.components.checkpointer import MODEL, CheckpointManager
 from torchtitan.config import Configurable
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import ParallelismContext
 from torchtitan.models.base import BaseModel
+from torchtitan.models.base.module import Module
 from torchtitan.training_engine import TrainingEngine
 
 from miles import platforms
-from miles.backends.torchtitan_utils import routing_replay
+from miles.backends.torchtitan_utils import lora_names, routing_replay, w8a16
 from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher, valid_token_mask
 from miles.backends.torchtitan_utils.host_adamw import install_host_adamw
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
@@ -29,6 +32,30 @@ def _force_sum_reduction(model_parts: list[torch.nn.Module]) -> None:
         for module in model.modules():
             if isinstance(module, FSDPModule):
                 module.set_force_sum_reduction_for_comms(True)
+
+
+@contextlib.contextmanager
+def _no_param_init() -> Iterator[None]:
+    """Inside, torchtitan's ``init_states`` allocates parameters without giving them values.
+
+    Random init replicates each sharded parameter on every rank before it writes, and the checkpoint load that
+    follows overwrites the result. torchtitan has no switch for this: only a per-parameter ``skip_param_init``.
+    """
+    init_self_parameters = Module._init_self_parameters
+    Module._init_self_parameters = lambda module: None
+    try:
+        yield
+    finally:
+        Module._init_self_parameters = init_self_parameters
+
+
+def _init_adapter_params(model_parts: list[torch.nn.Module], parallelism: ParallelismContext) -> None:
+    """LoRA adapters have no checkpoint tensors, so they are the parameters that still need their init."""
+    with parallelism.activate_spmd(), torch.no_grad():
+        for model in model_parts:
+            for fqn, module in model.named_modules():
+                if lora_names.is_adapter_key(f"{fqn}.weight"):
+                    module._init_self_parameters()
 
 
 def _compile_blocks(model_parts: list[torch.nn.Module], *, backend: str) -> None:
@@ -60,7 +87,10 @@ class _TrainingEngine(TrainingEngine):
 
 class TitanTrainer(Configurable):
     """torchtitan's TrainingEngine builds, parallelizes, checkpoints and steps the model; miles feeds it
-    variable-length packed microbatches through its own forward/backward loop."""
+    variable-length packed microbatches through its own forward/backward loop.
+
+    Construction leaves every parameter except the LoRA adapters uninitialized: ``load_checkpoint`` fills them.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(TrainingEngine.Config):
@@ -76,6 +106,8 @@ class TitanTrainer(Configurable):
         # --titan-params-on-device: fp32 params and grads stay on the device; the AdamW update runs on the host
         # (host_adamw.py)
         params_on_device: bool = False
+        # load frozen multimodal towers (e.g. vision encoder) onto CPU alongside the text checkpoint
+        load_frozen_towers: bool = False
 
         def __post_init__(self) -> None:
             TrainingEngine.Config.__post_init__(self)
@@ -100,9 +132,11 @@ class TitanTrainer(Configurable):
         )
         if parallelism is not None:
             self.engine.parallelism_context = parallelism
-        self.engine.initialize(hf_assets_path=config.hf_assets_path)
+        with _no_param_init():
+            self.engine.initialize(hf_assets_path=config.hf_assets_path)
         self.parallelism = self.engine.parallelism_context
         self.model_parts = self.engine.model_parts
+        _init_adapter_params(self.model_parts, self.parallelism)
         if not platforms.current_platform.premul_sum_reduce:
             _force_sum_reduction(self.model_parts)
         if config.true_on_policy:
@@ -122,6 +156,32 @@ class TitanTrainer(Configurable):
         self.device = self.engine.device
         self.loss_fn = self.engine.loss_fn
 
+    def load_checkpoint(self) -> None:
+        if not self.engine.load_checkpoint():
+            raise RuntimeError("no checkpoint was loaded, so the model's parameters have no values")
+        w8a16.load_scales(self.model_parts, self.engine.state_dict_adapter, self.config.hf_assets_path)
+        if self.config.load_frozen_towers:
+            for part in self.model_parts:
+                if hasattr(part, "load_frozen_towers"):  # config-access-exempt: optional multimodal model hook
+                    part.load_frozen_towers(self.config.hf_assets_path)
+
+    def _release_frozen_towers(self) -> None:
+        for part in self.model_parts:
+            if hasattr(part, "release_frozen_towers"):  # config-access-exempt: optional multimodal model hook
+                part.release_frozen_towers()
+
+    def release_state_dict_cache(self) -> None:
+        """Call before moving the model to another device.
+
+        torchtitan's checkpointer caches the model's state dict, and those tensors keep the storage a move leaves
+        behind: a second copy of this rank's parameters. The next save rebuilds the cache.
+        """
+        self.checkpointer.states[MODEL].cached_state_dict = {}
+
+    @property
+    def checkpointer(self) -> CheckpointManager:
+        return self.engine.checkpointer
+
     @property
     def step(self) -> int:
         return self.engine.num_completed_steps
@@ -136,17 +196,22 @@ class TitanTrainer(Configurable):
                     "microbatch pads to"
                 )
             return target
+        sp_degree = self.parallelism.tp if self.parallelism.sp_enabled else 1
         if self.parallelism.cp_enabled:
-            align = max(self.parallelism.cp * _FLEX_BLOCK, _CP_LENGTH_BUCKET)
-            return n_tokens + (align - n_tokens % align) % align
-        return n_tokens
+            align = math.lcm(
+                max(self.parallelism.cp * _FLEX_BLOCK, _CP_LENGTH_BUCKET), self.parallelism.cp * sp_degree
+            )
+        else:
+            align = sp_degree
+        return n_tokens + (align - n_tokens % align) % align
 
-    def align_token_side_channel(self, tensor: torch.Tensor, pad_value: int) -> torch.Tensor:
+    def align_token_side_channel(self, tensor: torch.Tensor, pad_value: int, *, shard_tp: bool) -> torch.Tensor:
         missing = self.padded_length(tensor.shape[0]) - tensor.shape[0]
         if missing:
             pad = torch.full((missing, *tensor.shape[1:]), pad_value, dtype=tensor.dtype, device=tensor.device)
             tensor = torch.cat([tensor, pad], dim=0)
-        for axis in ("cp", "tp"):
+        axes = ("cp", "tp") if shard_tp and self.parallelism.sp_enabled else ("cp",)
+        for axis in axes:
             mesh = self.parallelism.get_optional_mesh(axis)
             if mesh is None:
                 continue
@@ -178,11 +243,22 @@ class TitanTrainer(Configurable):
                 from miles.backends.torchtitan_utils import true_on_policy
 
                 true_on_policy.check_microbatch(positions)
-            input_dict = {
+            input_dict: dict[str, object] = {
                 "input": tokens.to(self.device),
                 "labels": torch.full_like(tokens, index, dtype=torch.long, device=self.device),
                 "positions": positions.to(self.device),
             }
+            mrope_positions = batch.get("mrope_position_ids")
+            if mrope_positions is not None:
+                mrope_t3 = mrope_positions.squeeze(1).T.contiguous()
+                if pad:
+                    mrope_t3 = torch.cat([mrope_t3, mrope_t3.new_zeros((pad, mrope_t3.shape[1]))], dim=0)
+                input_dict["mrope_positions"] = mrope_t3.to(self.device)
+            multimodal_inputs = batch.get("multimodal_train_inputs")
+            if multimodal_inputs:
+                input_dict["multimodal_train_inputs"] = {
+                    k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in multimodal_inputs.items()
+                }
             with self.parallelism.activate_spmd():
                 prepared.append(
                     self.model_parts[0].preprocess_inputs(
@@ -275,25 +351,28 @@ class TitanTrainer(Configurable):
         self.loss_fn.arm(batches, loss_closure, is_training=True)
         prepared = self._microbatch_inputs(batches)
         valid_masks = self._valid_token_masks(batches)
-        with routing_replay.consumption_guard(self.model_parts, len(batches)), self.parallelism.activate_spmd():
-            if self.parallelism.pp_enabled:
-                has_probe = self._pipeline_will_infer_metadata(has_backward=True)
-                self._bypass_schedule_probe(has_backward=True)
-                microbatches = self._pipeline_microbatches(prepared)
-                with self._pp_valid_token_masks(valid_masks, has_probe=has_probe):
-                    self.engine.pp_schedule.step(**microbatches)
-                for loss in microbatches["losses"] or []:
-                    self.engine.loss += loss.detach()
-            else:
-                for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
-                    self._defer_gradient_reduction(is_last_microbatch=index == len(prepared) - 1)
-                    with valid_token_mask(valid_masks[index]):
-                        pred = self.model_parts[0](inputs, **model_kwargs)
-                    loss, _ = self.loss_fn(pred, labels)
-                    del pred
-                    with spmd.no_typecheck():
-                        loss.backward()
-                    self.engine.loss += loss.detach()
+        try:
+            with routing_replay.consumption_guard(self.model_parts, len(batches)), self.parallelism.activate_spmd():
+                if self.parallelism.pp_enabled:
+                    has_probe = self._pipeline_will_infer_metadata(has_backward=True)
+                    self._bypass_schedule_probe(has_backward=True)
+                    microbatches = self._pipeline_microbatches(prepared)
+                    with self._pp_valid_token_masks(valid_masks, has_probe=has_probe):
+                        self.engine.pp_schedule.step(**microbatches)
+                    for loss in microbatches["losses"] or []:
+                        self.engine.loss += loss.detach()
+                else:
+                    for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
+                        self._defer_gradient_reduction(is_last_microbatch=index == len(prepared) - 1)
+                        with valid_token_mask(valid_masks[index]):
+                            pred = self.model_parts[0](inputs, **model_kwargs)
+                        loss, _ = self.loss_fn(pred, labels)
+                        del pred
+                        with spmd.no_typecheck():
+                            loss.backward()
+                        self.engine.loss += loss.detach()
+        finally:
+            self._release_frozen_towers()
         return self.loss_fn.collect() if self.has_last_stage() else []
 
     def run_forward(self, batches, compute: Callable) -> list:
@@ -301,18 +380,21 @@ class TitanTrainer(Configurable):
         self.loss_fn.arm(batches, compute, is_training=False)
         prepared = self._microbatch_inputs(batches)
         valid_masks = self._valid_token_masks(batches)
-        with routing_replay.consumption_guard(self.model_parts, len(batches)), self.parallelism.activate_spmd():
-            if self.parallelism.pp_enabled:
-                has_probe = self._pipeline_will_infer_metadata(has_backward=False)
-                self._bypass_schedule_probe(has_backward=False)
-                with self._pp_valid_token_masks(valid_masks, has_probe=has_probe):
-                    self.engine.pp_schedule.eval(**self._pipeline_microbatches(prepared))
-            else:
-                for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
-                    with valid_token_mask(valid_masks[index]):
-                        pred = self.model_parts[0](inputs, **model_kwargs)
-                    self.loss_fn(pred, labels)
-                self._reshard_kept_params()
+        try:
+            with routing_replay.consumption_guard(self.model_parts, len(batches)), self.parallelism.activate_spmd():
+                if self.parallelism.pp_enabled:
+                    has_probe = self._pipeline_will_infer_metadata(has_backward=False)
+                    self._bypass_schedule_probe(has_backward=False)
+                    with self._pp_valid_token_masks(valid_masks, has_probe=has_probe):
+                        self.engine.pp_schedule.eval(**self._pipeline_microbatches(prepared))
+                else:
+                    for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
+                        with valid_token_mask(valid_masks[index]):
+                            pred = self.model_parts[0](inputs, **model_kwargs)
+                        self.loss_fn(pred, labels)
+                    self._reshard_kept_params()
+        finally:
+            self._release_frozen_towers()
         return self.loss_fn.collect() if self.has_last_stage() else []
 
     def _defer_gradient_reduction(self, *, is_last_microbatch: bool) -> None:

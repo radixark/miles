@@ -7,6 +7,7 @@ from .glm4 import GLM4Bridge
 from .glm4moe import GLM4MoEBridge
 from .glm4moe_lite import GLM4MoELiteBridge
 from .glm5_next import Glm5NextBridge
+from .glm_loop import GlmLoopBridge
 from .inkling import InklingBridge
 from .inkling2 import Inkling2Bridge
 from .joyai_llm_flash import JoyAILLMFlashBridge
@@ -32,6 +33,7 @@ __all__ = [
     "MuseSpark1xBridge",
     "DeepseekV32Bridge",
     "Glm5NextBridge",
+    "GlmLoopBridge",
     "DeepseekV4Bridge",
     "DeepseekV41Bridge",
     "ErgoBridge",

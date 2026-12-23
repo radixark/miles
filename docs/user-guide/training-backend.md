@@ -742,6 +742,31 @@ directory is cleared at startup, so a killed run leaves nothing behind:
 --gradient-checkpointing
 ```
 
+`models/glm_moe_dsa/` (GLM-5.2 and GLM-5.3, `model_type: glm_moe_dsa`) grows a package the other
+way: the model is DeepSeek-V3's with DeepSeek sparse attention, so the package keeps torchtitan's
+`DeepSeekV3Model`, its block, MoE and adapter, and replaces only the attention. A computing layer
+runs the indexer; the layers that `index_topk_freq` and `index_skip_topk_offset` mark as skip
+layers attend with the top-k of the computing layer before them. Each microbatch's top-k lives on
+its attention metadata, so a layer's top-k is computed once per forward and read back by the skip
+layers and by activation recompute. With `--use-rollout-indexer-replay` a computing layer attends
+with the rollout's top-k instead of its own, one queue entry per microbatch like R3, and the skip
+layers and the recompute read those rows back the same way. The index-share rules and the blocked
+top-k selection are the Megatron `glm5` plugin's own, in `miles_plugins/models/glm5/ops/`. The
+package sizes the model from `config.json`, does not build the MTP layers, and supports **FSDP, TP,
+EP and CP**; it refuses PP, and TP must divide `num_attention_heads`. The five-layer slice is the
+validated checkpoint:
+
+```bash
+--train-backend torchtitan \
+--titan-model-name glm_moe_dsa \
+--titan-model-flavor 5layer \
+--expert-model-parallel-size 8 \
+--gradient-checkpointing \
+--hf-checkpoint /root/models/GLM-5.2_5layer
+```
+
+The e2e case `tests/e2e/torchtitan/test_glm5_2_5layer_ep.py` carries the SGLang flags.
+
 ### Try it
 
 ```bash

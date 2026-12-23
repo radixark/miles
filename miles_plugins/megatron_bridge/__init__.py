@@ -85,6 +85,11 @@ except Exception as _e:  # pragma: no cover - defensive
     logger.warning("miles mimo_v2 plugin failed to load: %s", _e)
 
 try:
+    from . import glm_loop  # noqa: F401
+except Exception as _e:  # pragma: no cover - defensive
+    logger.warning("miles glm_loop plugin failed to load: %s", _e)
+
+try:
     from . import beam  # noqa: F401
 except Exception as _e:  # pragma: no cover - defensive
     logger.warning("miles beam plugin failed to load: %s", _e)

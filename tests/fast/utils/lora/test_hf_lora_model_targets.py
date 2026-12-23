@@ -129,6 +129,7 @@ def test_native_model_coverage():
         "mimo",
         "mimo_v2",
         "joyai_llm_flash",
+        "glm_loop",
         "inkling_model",
         "inkling_mm_model",
         "inkling_text",

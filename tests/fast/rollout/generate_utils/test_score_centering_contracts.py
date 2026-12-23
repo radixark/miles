@@ -149,7 +149,7 @@ def test_implicit_openai_grammar_constraints_are_rejected(constraint: dict) -> N
         ("use_tis", True),
         ("advantage_estimator", "gspo"),
         ("recompute_logprobs_via_prefill", True),
-        ("sglang_speculative_algorithm", "EAGLE"),
+        ("sglang_speculative_algorithm", "NGRAM"),
         ("custom_convert_samples_to_train_data_path", "pkg.convert"),
     ],
 )
@@ -165,6 +165,11 @@ def test_dflash_is_accepted_with_exact_acceptance() -> None:
     args = _args(sglang_speculative_algorithm="DFLASH", sglang_speculative_accept_threshold_acc=0.5)
     with pytest.raises(ValueError, match="accept-threshold"):
         validate_score_centering_args(args, sglang=args.sglang)
+
+
+def test_eagle_speculative_decoding_is_allowed_for_score_centering() -> None:
+    args = _args(sglang_speculative_algorithm="EAGLE")
+    validate_score_centering_args(args, sglang=args.sglang)
 
 
 @pytest.mark.parametrize("session", ["v1", "v2"])

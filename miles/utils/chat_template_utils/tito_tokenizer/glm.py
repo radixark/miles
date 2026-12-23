@@ -104,6 +104,7 @@ class GLM53TITOTokenizer(GLM47TITOTokenizer):
     """GLM-5.3 native text renderer with the shared GLM token boundary.
 
     The GLM-5.3 and GLM-5.3-Flash templates start generation with ``<think>`` even when ``enable_thinking=False``, so this family pins ``enable_thinking=True``. Flash support covers tokenizer text inputs, not multimodal processor inputs.
+    GLM LoopLM uses the same tokenizer and renders the same text as GLM-5.3-Flash, so it selects this family too.
     """
 
     FIXED_TEMPLATE = FixedTemplate(

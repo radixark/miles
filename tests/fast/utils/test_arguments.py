@@ -3989,6 +3989,35 @@ class TestValidateSkipActorForwardOnly:
     def test_rollout_logprobs_configuration_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(use_rollout_logprobs=True))
 
+    def test_torchtitan_score_centering_passes_without_megatron_fields(self):
+        args = _make_skip_actor_forward_only_args(
+            train_backend="torchtitan",
+            loss_type="score_centering",
+            use_rollout_logprobs=True,
+            use_routing_replay=True,
+            use_rollout_routing_replay=True,
+        )
+        for megatron_only in (
+            "hidden_dropout",
+            "attention_dropout",
+            "moe_input_jitter_eps",
+            "moe_router_force_load_balancing",
+            "moe_router_force_biased",
+            "moe_router_load_balancing_type",
+        ):
+            delattr(args, megatron_only)
+        validate_skip_actor_forward_only(args)
+
+    def test_torchtitan_incompatible_option_is_rejected(self):
+        with pytest.raises(AssertionError, match="--kl-coef"):
+            validate_skip_actor_forward_only(
+                _make_skip_actor_forward_only_args(
+                    train_backend="torchtitan",
+                    loss_type="score_centering",
+                    kl_coef=0.1,
+                )
+            )
+
     def test_rollout_logprobs_with_mismatch_metrics_passes(self):
         validate_skip_actor_forward_only(
             _make_skip_actor_forward_only_args(
@@ -5006,7 +5035,8 @@ def test_resolve_dsa_indexer_args_sizes_kimi_k31_streams(num_layers, dsa_layers,
     assert args.rollout_indexer_topk_width == 2048
 
 
-def test_rollout_indexer_replay_under_cp_rejects_non_megatron_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rollout_indexer_replay_under_cp_is_accepted_on_torchtitan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """torchtitan CP shards the packed micro batch contiguously, so a replayed index still names its key."""
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     argv = [
         "test",
@@ -5025,8 +5055,10 @@ def test_rollout_indexer_replay_under_cp_rejects_non_megatron_backend(monkeypatc
         "--use-rollout-indexer-replay",
     ]
     monkeypatch.setattr(sys, "argv", argv)
-    with pytest.raises(AssertionError, match="Megatron zigzag CP"):
-        parse_args_and_get_parser()
+
+    args, _ = parse_args_and_get_parser()
+
+    assert args.use_indexer_replay
 
 
 class TestLoRATypeResolution:
@@ -5292,21 +5324,21 @@ class TestMultimodalTokenSpaceProcessingArgs:
         with pytest.raises(ValueError, match=match):
             _check_multimodal_token_space_processing_args(args, sglang=sglang)
 
-    @pytest.mark.parametrize("train_backend", ["fsdp", "torchtitan"])
-    def test_a_trainer_that_never_consumes_the_rebuilt_features_is_rejected(self, train_backend):
-        """torchtitan has no consumer of multimodal_train_inputs, so it would train on placeholder tokens alone."""
+    def test_a_trainer_that_never_consumes_the_rebuilt_features_is_rejected(self):
+        """FSDP has no consumer of token-space multimodal_train_inputs, so it would train on placeholder tokens alone."""
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
             inline_media=False,
             rollout_external_engine_addrs=None,
             hf_checkpoint="/ckpt",
-            train_backend=train_backend,
+            train_backend="fsdp",
         )
 
-        with pytest.raises(ValueError, match="Megatron backend only"):
+        with pytest.raises(ValueError, match="Megatron and torchtitan backends only"):
             _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
 
-    def test_supported_settings_pass(self):
+    @pytest.mark.parametrize("train_backend", ["megatron", "torchtitan"])
+    def test_supported_settings_pass(self, train_backend):
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
             inline_media=False,
@@ -5314,7 +5346,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
             trainer_mm_processor_worker_num=1,
             trainer_mm_io_worker_num=0,
             hf_checkpoint="/ckpt",
-            train_backend="megatron",
+            train_backend=train_backend,
         )
 
         _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
@@ -5351,6 +5383,22 @@ class TestMultimodalTokenSpaceProcessingArgs:
         )
 
         _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
+
+    def test_absent_optional_sglang_fields_pass(self):
+        """SGLang forks that do not declare --true-on-policy-contract still pass validation."""
+        args = SimpleNamespace(
+            multimodal_token_space_processing=True,
+            inline_media=False,
+            rollout_external_engine_addrs=None,
+            trainer_mm_processor_worker_num=1,
+            trainer_mm_io_worker_num=0,
+            hf_checkpoint="/ckpt",
+            train_backend="torchtitan",
+        )
+        sglang = make_sglang_config(**{k: v for k, v in self._SUPPORTED.items() if k != "true_on_policy_contract"})
+        sglang.base_args.pop("true_on_policy_contract", None)
+
+        _check_multimodal_token_space_processing_args(args, sglang=sglang)
 
     def test_a_frozen_model_may_use_its_own_processor_settings_without_token_space(self):
         """A reward model with another tokenizer and token space off neither fails the check nor leaks into the

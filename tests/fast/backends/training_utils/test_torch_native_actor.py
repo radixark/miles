@@ -96,7 +96,7 @@ def step(monkeypatch):
         REPLAY_BACKWARD="replay_backward",
         stage=lambda name: _recording(stages, name),
         attach=MagicMock(side_effect=lambda *a, **k: stages.append("attach")),
-        log_prob_stage=lambda args: "replay_forward",
+        log_prob_stage=lambda args: _recording(stages, "replay_forward"),
         rewind=MagicMock(side_effect=lambda: stages.append("rewind")),
         reset=MagicMock(side_effect=lambda: stages.append("reset")),
     )
@@ -122,6 +122,7 @@ def step(monkeypatch):
     )
     monkeypatch.setattr(base_module, "log_rollout_data", lambda rid, args, data: None)
     monkeypatch.setattr(base_module, "timer", _noop_timer)
+    monkeypatch.setattr(base_module, "clear_memory", lambda: stages.append("clear_memory"))
     return calls
 
 
@@ -162,6 +163,7 @@ def test_the_rollout_step_runs_ref_then_actor_then_optimizer_under_the_right_sta
         "enter:replay_forward",
         "exit:replay_forward",
         "rewind",
+        "clear_memory",
         "enter:replay_backward",
         "exit:replay_backward",
     ]

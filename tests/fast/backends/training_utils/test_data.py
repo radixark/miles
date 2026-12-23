@@ -1,6 +1,7 @@
 from argparse import Namespace
 
 import pytest
+import torch
 
 from miles.backends.training_utils.data import rollout as data_utils
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState
@@ -219,3 +220,36 @@ class TestGetRolloutDataParallelWiring:
 
         assert set(timers.log_dict()) == {"rollout_data_fetch", "rollout_data_prepare"}
         assert not timers.start_time
+
+
+def test_get_batch_preserves_1d_position_ids_and_3d_mrope_when_get_position_ids_is_true(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from miles.backends.training_utils import parallel as parallel_utils
+    from miles.backends.training_utils.data.rollout import DataIterator, get_batch
+
+    monkeypatch.setattr(parallel_utils, "_parallel_state", _parallel_state(dp_size=1))
+    monkeypatch.setattr(data_utils.current_platform, "current_device", lambda: torch.device("cpu"))
+    mrope = torch.tensor([[0, 0, 0], [0, 0, 1], [0, 1, 0], [2, 2, 2]], dtype=torch.long)
+    rollout_data = {
+        "tokens": [torch.tensor([1, 2, 3, 4], dtype=torch.long)],
+        "loss_masks": [torch.tensor([1, 1], dtype=torch.int)],
+        "total_lengths": [4],
+        "response_lengths": [2],
+        "mrope_position_ids": [mrope],
+    }
+    keys = ["tokens", "loss_masks", "total_lengths", "response_lengths", "mrope_position_ids"]
+
+    # torchtitan / torch_native: 1D sequential position_ids stay intact and 3D mRoPE travels in mrope_position_ids.
+    titan_batch = get_batch(
+        DataIterator(rollout_data, micro_batch_size=1), keys, pad_multiplier=1, get_position_ids=True
+    )
+    assert titan_batch["position_ids"].tolist() == [[0, 1, 2, 3]]
+    assert torch.equal(titan_batch["mrope_position_ids"], mrope.T.unsqueeze(1))
+
+    # Megatron: get_position_ids=False keeps packing 3D mRoPE into position_ids.
+    megatron_batch = get_batch(
+        DataIterator(rollout_data, micro_batch_size=1), keys, pad_multiplier=1, get_position_ids=False
+    )
+    assert torch.equal(megatron_batch["position_ids"], mrope.T.unsqueeze(1))
+    assert "mrope_position_ids" not in megatron_batch

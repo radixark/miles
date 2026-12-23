@@ -55,13 +55,12 @@ def validate_score_centering_args(args: Namespace, *, sglang: "SglangConfig") ->
 
 
 def _validate_speculation(speculative: str | None, single: float, acc: float) -> None:
-    # FIXME: speculative decoding should not be refused; lift this once SGLang returns EAGLE's sampling support.
-    if speculative and speculative.upper() != "DFLASH":
+    if speculative and speculative.upper() not in ("DFLASH", "EAGLE"):
         raise ValueError(
             f"Score centering is incompatible with --sglang-speculative-algorithm {speculative}: "
-            "only DFLASH's candidate log-probs are verified"
+            "only DFLASH and EAGLE candidate log-probs are verified"
         )
-    if speculative and (single != 1.0 or acc != 1.0):
+    if speculative and speculative.upper() == "DFLASH" and (single != 1.0 or acc != 1.0):
         raise ValueError(
             "Score centering with DFLASH requires --sglang-speculative-accept-threshold-single and "
             "--sglang-speculative-accept-threshold-acc of 1.0: lower thresholds accept draft tokens the target would not sample"
