@@ -12,43 +12,70 @@ hf download
   --local-dir /root/datasets/aime-2024
 
 ### 3
-python <REPO_ROOT>/tools/fp8_cast_bf16.py
-  --input-fp8-hf-path /root/models/GLM-5.4
-  --output-bf16-hf-path /root/models/GLM-5.4-bf16 
-
-### 4
-python3 -c 'import json, sys; path = sys.argv[1]; config = json.load(open(path)); config.pop('"'"'quantization_config'"'"', None); json.dump(config, open(path, '"'"'w'"'"'), indent=2)' /root/models/GLM-5.4-bf16/config.json
-
-### 5
-find /root/models/GLM-5.4/ -maxdepth 1 -type f ! -name '*.safetensors*' ! -name config.json -exec cp -t /root/models/GLM-5.4-bf16 {} +
-
-### 6
 pkill -9 sglang; sleep 3; ray stop
   --force; pkill -9 ray; pkill -9 miles; sleep 3; pkill -9 ray; pkill -9 miles; pkill -9 redis; true; 
 
-### 7
+### 4
 export PYTHONUNBUFFERED=1 && ray start
   --head
   --node-ip-address 127.0.0.1
   --num-gpus 8
   --disable-usage-stats
 
-### 8
+### 5
 pkill -f '^mooncake_master
   --rpc_port 50051 ' >/dev/null 2>&1 || true; (setsid mooncake_master
   --rpc_port 50051
   --metrics_port 0 > /tmp/mooncake_master.log 2>&1 &)
 
-### 9
+### 6
 nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
 
-### 10
+### 7
 export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --address="http://127.0.0.1:8265"
-  --runtime-env-json='{"env_vars": {"PYTHONUNBUFFERED": "1", "NCCL_NVLS_ENABLE": "0", "no_proxy": "127.0.0.1,127.0.0.1", "MASTER_ADDR": "127.0.0.1", "PYTHONPATH": "<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath"}}'
-  -- python3 <REPO_ROOT>/train.py 
-  --hf-checkpoint /root/models/GLM-5.4
-  --titan-train-hf-checkpoint /root/models/GLM-5.4-bf16
+  --runtime-env-json='{"env_vars": {"PYTHONUNBUFFERED": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0", "no_proxy": "127.0.0.1,127.0.0.1", "MASTER_ADDR": "127.0.0.1", "PYTHONPATH": "<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath"}}'
+  -- python3 <REPO_ROOT>/train.py
+  --spec miles_plugins.models.glm_loop.glm_loop get_glm_loop_spec
+  --num-layers 106
+  --moe-layer-freq '[0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]'
+  --num-experts 256
+  --moe-shared-expert-intermediate-size 2048
+  --moe-router-topk 8
+  --moe-grouped-gemm
+  --moe-permute-fusion
+  --moe-ffn-hidden-size 2048
+  --moe-router-score-function sigmoid
+  --moe-router-pre-softmax
+  --moe-router-enable-expert-bias
+  --moe-router-bias-update-rate 0
+  --moe-router-load-balancing-type seq_aux_loss
+  --moe-router-topk-scaling-factor 2.5
+  --moe-aux-loss-coeff 0
+  --moe-router-dtype fp32
+  --make-vocab-size-divisible-by 16
+  --hidden-size 6144
+  --ffn-hidden-size 12288
+  --num-attention-heads 64
+  --disable-bias-linear
+  --swiglu
+  --untie-embeddings-and-output-weights
+  --normalization RMSNorm
+  --vocab-size 154880
+  --position-embedding-type rope
+  --no-position-embedding
+  --rotary-base 8000000
+  --qk-layernorm
+  --multi-latent-attention
+  --q-lora-rank 2048
+  --kv-lora-rank 512
+  --qk-head-dim 192
+  --v-head-dim 256
+  --kv-channels 192
+  --qk-pos-emb-head-dim 64
+  --enable-experimental
+  --hf-checkpoint /root/models/GLM-5.4-BF16
+  --ref-load /root/models/GLM-5.4-BF16
   --save /root/shared_data/260101-000000-000/checkpoints
   --save-interval 50 
   --prompt-data /root/datasets/dapo-math-17k/dapo-math-17k.jsonl
@@ -64,16 +91,25 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --rollout-temperature 1
   --global-batch-size 32
   --balance-data  
-  --train-backend torchtitan
-  --titan-model-name glm_loop
-  --titan-model-flavor GLM-5.4
   --seq-length 8192
-  --tensor-model-parallel-size 1
+  --tensor-model-parallel-size 2
+  --sequence-parallel
   --pipeline-model-parallel-size 1
-  --context-parallel-size 2
+  --context-parallel-size 4
+  --allgather-cp
   --expert-model-parallel-size 32
+  --expert-tensor-parallel-size 1
+  --moe-token-dispatcher-type alltoall
   --micro-batch-size 1
-  --gradient-checkpointing
+  --qkv-format thd
+  --recompute-granularity full
+  --recompute-method uniform
+  --recompute-num-layers 1
+  --attention-dropout 0.0
+  --hidden-dropout 0.0
+  --attention-softmax-in-fp32
+  --attention-backend flash
+  --accumulate-allreduce-grads-in-fp32
   --update-weight-buffer-size 536870912
   --train-env-vars '{"NCCL_PXN_DISABLE": "1"}' 
   --advantage-estimator grpo
@@ -94,11 +130,11 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --target-modules model.language_model.layers.*.self_attn.q_a_proj,model.language_model.layers.*.self_attn.q_b_proj,model.language_model.layers.*.self_attn.kv_a_proj_with_mqa,model.language_model.layers.*.self_attn.o_proj,model.language_model.layers.*.mlp.gate_proj,model.language_model.layers.*.mlp.up_proj,model.language_model.layers.*.mlp.down_proj,model.language_model.layers.*.mlp.shared_experts.gate_proj,model.language_model.layers.*.mlp.shared_experts.up_proj,model.language_model.layers.*.mlp.shared_experts.down_proj
   --lora-base-cpu-backup
   --check-lora-weight-equal 
-  --rollout-num-gpus-per-engine 16
+  --rollout-num-gpus-per-engine 32
   --sglang-decode-log-interval 1000
   --sglang-mem-fraction-static 0.7
-  --sglang-attn-dp-size 16
-  --sglang-ep-size 16
+  --sglang-attn-dp-size 32
+  --sglang-ep-size 32
   --sglang-moe-dense-tp-size 1
   --sglang-enable-dp-lm-head
   --sglang-router-policy consistent_hashing

@@ -27,7 +27,7 @@ def test_prepare_writes_tau2_data(monkeypatch, tmp_path):
 def test_train_defaults_wire_w8a16_lora_and_score_centering(monkeypatch, tmp_path):
     train = _commands(monkeypatch, tmp_path, "train", {})[-1]
 
-    assert "--hf-checkpoint /root/models/GLM-5.4 " in train
+    assert "--hf-checkpoint /root/models/GLM-5.4-FP8 " in train
     assert "--titan-train-hf-checkpoint" not in train
     assert "--lora-base-cpu-backup " in train
     assert "--check-lora-weight-equal" not in train

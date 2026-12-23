@@ -2,17 +2,17 @@
 
 Trains on the train splits of airline / retail / telecom and evaluates every domain's test split
 (``eval/<domain>`` is that domain's pass^1). The model layout is the one of
-``scripts/run_glm_loop_754b_lora.py`` with ``--train-base fp8``: the engines serve the FP8 checkpoint, the trainer
-keeps it as its frozen base (W8A16), a weight sync sends the adapters only, and training replays the rollout's
-expert routing.
+``scripts/run_glm_loop_754b_lora.py`` with ``--engine-base fp8 --train-backend torchtitan --train-base fp8``: the
+engines serve the FP8 checkpoint, the trainer keeps it as its frozen base (W8A16), a weight sync sends the adapters
+only, and training replays the rollout's expert routing.
 
 Each episode is one tau2 simulation driven by ``tau2_agent_function.run``. Set ``TAU2_USER_LLM`` /
 ``TAU2_JUDGE_LLM`` (and ``TAU2_USER_API_BASE`` / ``TAU2_JUDGE_API_BASE``) to point the user simulator and
 NL-assertion judge at a fixed external model.
 
 Requires:
-  * everything ``scripts/run_glm_loop_754b_lora.py`` requires (checkpoint on every node, an external Ray cluster
-    over the nodes, ``--object-store-host``);
+  * everything ``scripts/run_glm_loop_754b_lora.py`` requires with those flags (the FP8 checkpoint that its
+    ``prepare`` converts, an external Ray cluster over the nodes, ``--object-store-host``);
   * the repository root on ``PYTHONPATH`` (the layout is imported from ``scripts``);
   * tau2 on the head node: ``pip install -e <tau2-bench checkout> --no-deps`` plus its missing deps (see the
     README), then ``prepare`` to write the prompt data.
@@ -107,7 +107,12 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     @property
     def checkpoint(self) -> str:
-        return f"{self.model_dir}/{self.model_name}"
+        # the 754B recipe is sized for an FP8 base; the 15-layer cut has a bf16 checkpoint only
+        return f"{self.model_dir}/{self.recipe.fp8_checkpoint or self.recipe.bf16_checkpoint}"
+
+    @property
+    def engine_base(self) -> str:
+        return "fp8" if self.recipe.fp8_checkpoint else "bf16"
 
 
 def _prepare(args: ScriptArgs) -> None:
@@ -220,7 +225,7 @@ def _train(args: ScriptArgs) -> None:
         lora_args += "--check-lora-weight-equal "
 
     sglang_args = (
-        recipe.sglang_args(lora_rank=args.lora_rank)
+        recipe.sglang_args(lora_rank=args.lora_rank, engine_base=args.engine_base)
         # an episode's context outgrows the base recipe's pool; the later value wins
         + "--sglang-max-total-tokens 65536 "
         "--sglang-swa-full-tokens-ratio 0.16 "

@@ -1,19 +1,20 @@
-"""GLM LoopLM 754B GRPO LoRA training, colocated SGLang rollout, on torchtitan (FSDP + EP) or Megatron (TP, CP, EP).
+"""GLM LoopLM 754B GRPO LoRA training, colocated SGLang rollout, on Megatron (TP, CP, EP) or torchtitan (FSDP + EP).
 
-The engines serve the FP8 checkpoint, or its bf16 cast with ``--engine-base bf16``. The trainer loads the bf16 cast,
-or on torchtitan with ``--train-base fp8`` the FP8 checkpoint itself, keeping the frozen base in FP8 and dequantizing
-where it is used (W8A16). A weight sync sends the adapters only, and the engines keep the frozen base on the host across
-the rollout / training swap. Training replays the rollout's expert routing; the indexer top-k is not replayed (its host
+The engines and the trainer both load ``zai-org/GLM-5.4-BF16``. FP8 rollout is an option (``--engine-base fp8``):
+``prepare`` converts the FP8 checkpoint from the bf16 one, and the trainer then loads that checkpoint's bf16 cast, or on
+torchtitan with ``--train-base fp8`` the FP8 checkpoint itself, keeping the frozen base in FP8 and dequantizing where it
+is used (W8A16). Either way the trainer's base holds the weights the engines serve. A weight sync sends the adapters
+only, and the engines keep the frozen base on the host across the rollout / training swap. Training replays the rollout's expert routing; the indexer top-k is not replayed (its host
 buffers do not fit beside a 754B trainer). On Megatron the model is miles' own spec
 (``scripts/models/glm5.4-754B.py``, the raw weight conversion) or, with ``--megatron-to-hf-mode bridge``,
 Megatron-Bridge with Megatron-Core's DSA; see ``docs/models/glm/glm5-4.md``.
 
 Requires:
-  * the checkpoint at ``{model_dir}/{model_name}`` on every node, FP8 for the full models and bf16 for the
-    15-layer cut. The FP8 one is ``zai-org/GLM-5.4-FP8``, with one scale per 128 x 128 block; ``zai-org/GLM-5.4`` is
-    MXFP8, which H200 cannot serve. ``prepare --bf16-source`` makes the same checkpoint from ``zai-org/GLM-5.4-BF16``;
-  * for the bf16 train base, the bf16 cast that ``prepare`` writes to ``{model_dir}/{model_name}-bf16`` (1.5 TB), once
-    per node when ``model_dir`` is node-local;
+  * ``zai-org/GLM-5.4-BF16`` (1.5 TB) at ``{model_dir}/GLM-5.4-BF16`` on every node. ``zai-org/GLM-5.4`` is MXFP8,
+    which H200 cannot serve;
+  * for FP8 rollout, the checkpoint that ``prepare --engine-base fp8`` converts to ``{model_dir}/GLM-5.4-FP8`` (0.76 TB,
+    one scale per 128 x 128 block), and unless the train base is FP8 its bf16 cast in ``{model_dir}/GLM-5.4-FP8-bf16``
+    (1.5 TB). Run it once per node when ``model_dir`` is node-local;
   * H200 nodes. The full model was run on 4 nodes x 8 GPUs with 1.95 TB of host memory each: 108-111 GB per GPU
     and 1.62 TB of host memory per node at 32 samples of up to 1024 response tokens;
   * for more than one node, a Ray cluster that already spans the nodes (``MILES_SCRIPT_EXTERNAL_RAY=1``), with
@@ -23,7 +24,6 @@ Args:
     --model-name: ``GLM-5.4`` (754B, 4 nodes) or its 15-layer cut
         ``GLM-5.4-15layer-16experts-bf16`` (1 node, plumbing only; not published).
     --model-dir / --data-dir: where the checkpoints and the dataset live.
-    --bf16-source: ``prepare`` first quantizes this copy of ``zai-org/GLM-5.4-BF16`` to ``{model_dir}/{model_name}``.
     --reward: ``deepscaler`` scores the answers; ``random`` only exercises the rollout / training alignment.
     --num-rollout, --rollout-batch-size, --n-samples-per-prompt, --global-batch-size, --rollout-max-response-len,
     --seq-length: the size of a rollout and of a training step.
@@ -39,29 +39,32 @@ Args:
     --save-interval / --skip-saving: the adapters and their optimizer state are saved under
         ``{output_dir}/{run_id}/checkpoints`` every ``save_interval`` rollouts.
     --optimizer-offload: keep the frozen base weights on the host during training; needed for 32K-token sequences.
-    --engine-base: ``fp8`` (default) or ``bf16``. FP8 kernels also quantize the activations, which the trainer computes
-        in bf16; that is most of the training/rollout logprob difference on the 754B model, and it grows as the policy
-        trains. ``bf16`` serves the cast from one engine over every GPU, at 100 GB per GPU and 10-20% longer rollouts.
-    --train-base: ``bf16`` (default) or ``fp8``; ``fp8`` needs no cast and holds about a quarter of the base's
-        memory on the trainer (24 GB instead of 94 GB per GPU on the 754B layout). torchtitan only.
-    --train-backend: ``torchtitan`` (default) or ``megatron``, which trains at TP 2, CP 4 and the recipe's EP.
-    --megatron-to-hf-mode: on Megatron, ``raw`` (default) builds miles' own spec and loads the bf16 cast; ``bridge``
+    --engine-base: ``bf16`` (default) or ``fp8``. bf16 is served from one engine over every GPU, at 100 GB per GPU.
+        FP8 rollouts are about 20% shorter, but the FP8 kernels also quantize the activations, which the trainer
+        computes in bf16; that is most of the training/rollout logprob difference on the 754B model, and it grows as the
+        policy trains.
+    --train-base: ``bf16`` (default) or ``fp8``, which needs ``--engine-base fp8``. ``fp8`` needs no cast and holds
+        about a quarter of the base's memory on the trainer (24 GB instead of 94 GB per GPU on the 754B layout).
+        torchtitan only.
+    --train-backend: ``megatron`` (default), at TP 2, CP 4 and the recipe's EP, or ``torchtitan``. A bf16 base leaves
+        torchtitan less than 1 GiB on the fullest GPU of the 754B layout, so give it ``--train-base fp8`` for a long run.
+    --megatron-to-hf-mode: on Megatron, ``raw`` (default) builds miles' own spec and loads bf16 weights; ``bridge``
         builds the model through Megatron-Bridge from the engines' checkpoint, dequantizing FP8 as it loads.
 
 Example:
     python scripts/run_glm_loop_754b_lora.py prepare
-    python scripts/run_glm_loop_754b_lora.py prepare --bf16-source /root/models/GLM-5.4-BF16-release
     export MILES_SCRIPT_EXTERNAL_RAY=1 MASTER_ADDR=<head ip>
     python scripts/run_glm_loop_754b_lora.py train --object-store-host <head ip>
+    python scripts/run_glm_loop_754b_lora.py train --object-store-host <head ip> --megatron-to-hf-mode bridge
+    python scripts/run_glm_loop_754b_lora.py train --model-name GLM-5.4-15layer-16experts-bf16
+
+    # FP8 rollout with an FP8 torchtitan base
+    python scripts/run_glm_loop_754b_lora.py prepare --engine-base fp8 --train-backend torchtitan --train-base fp8
     python scripts/run_glm_loop_754b_lora.py train --object-store-host <head ip> \
-        --train-base fp8 --lora-routed-experts --loss-type score_centering --length-penalty-coeff 0.1 --lr 1e-4 \
+        --engine-base fp8 --train-backend torchtitan --train-base fp8 --lora-routed-experts \
+        --loss-type score_centering --length-penalty-coeff 0.1 --lr 1e-4 \
         --num-rollout 50 --rollout-batch-size 16 --n-samples-per-prompt 16 --global-batch-size 256 \
         --rollout-max-response-len 4096 --eval-interval 20 --no-check-lora-weight-equal
-    python scripts/run_glm_loop_754b_lora.py train --model-name GLM-5.4-15layer-16experts-bf16
-    python scripts/run_glm_loop_754b_lora.py train --train-backend megatron \
-        --object-store-host <head ip>
-    python scripts/run_glm_loop_754b_lora.py train --train-backend megatron \
-        --megatron-to-hf-mode bridge --object-store-host <head ip>
 """
 
 import json
@@ -79,11 +82,12 @@ from miles.utils.external_utils import command_utils as U
 class Recipe:
     # the node count the model was run on; the trainer spans all of them
     num_nodes: int
-    # the engines serve FP8 while the trainer needs bf16; a cut that is already bf16 serves both
-    engine_is_fp8: bool
-    engine_num_gpus: int
-    # DP attention keeps every attention weight on every GPU, so bf16 weights need the experts spread wider
+    # directories under --model-dir: the released weights, and the FP8 ones converted from them (None: bf16 only)
+    bf16_checkpoint: str
+    fp8_checkpoint: str | None
+    # GPUs of one engine. DP attention keeps every attention weight on every GPU, so bf16 spreads the experts wider
     bf16_engine_num_gpus: int
+    fp8_engine_num_gpus: int
     # the trainer's expert-parallel degree; it divides the trainer's GPUs and the routed expert count
     ep_size: int
     # the scripts/models/ definition Megatron builds the model from
@@ -93,8 +97,8 @@ class Recipe:
     object_store_segment: str
     engine_extra_args: str = ""
 
-    def sglang_args(self, *, lora_rank: int, engine_base: str = "fp8", multimodal: bool = False) -> str:
-        num_gpus = self.bf16_engine_num_gpus if engine_base == "bf16" else self.engine_num_gpus
+    def sglang_args(self, *, lora_rank: int, engine_base: str, multimodal: bool = False) -> str:
+        num_gpus = self.bf16_engine_num_gpus if engine_base == "bf16" else self.fp8_engine_num_gpus
         # Token-space multimodal runs require the default vision attention backend on both sides and DP-replicated
         # vision encoding to match the unsharded trainer vision tower; text-only runs never call the vision tower.
         mm_args = "--sglang-mm-enable-dp-encoder " if multimodal else "--sglang-mm-attention-backend triton_attn "
@@ -127,22 +131,24 @@ class Recipe:
 RECIPES = {
     "GLM-5.4": Recipe(
         num_nodes=4,
-        engine_is_fp8=True,
-        engine_num_gpus=16,
+        bf16_checkpoint="GLM-5.4-BF16",
+        fp8_checkpoint="GLM-5.4-FP8",
         bf16_engine_num_gpus=32,
+        fp8_engine_num_gpus=16,
         ep_size=32,
         megatron_model_type="glm5.4-754B",
         engine_max_total_tokens=65536,
         object_store_segment="32gb",
-        # The engine picks an FP8 KV cache for this checkpoint on its own; the recipe was validated with bf16. A
+        # The engine picks an FP8 KV cache for this model on its own; the recipe was validated with bf16. A
         # second-pass slot keeps a 128-token window, so its pool needs a fraction of the full one.
         engine_extra_args="--sglang-kv-cache-dtype bfloat16 --sglang-swa-full-tokens-ratio 0.16 ",
     ),
     "GLM-5.4-15layer-16experts-bf16": Recipe(
         num_nodes=1,
-        engine_is_fp8=False,
-        engine_num_gpus=2,
+        bf16_checkpoint="GLM-5.4-15layer-16experts-bf16",
+        fp8_checkpoint=None,
         bf16_engine_num_gpus=2,
+        fp8_engine_num_gpus=2,
         ep_size=8,
         megatron_model_type="glm5.4-754B_15layer",
         engine_max_total_tokens=65536,
@@ -169,7 +175,6 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     model_dir: str = "/root/models"
     data_dir: str = "/root/datasets"
-    bf16_source: str | None = None
     object_store_host: str = "127.0.0.1"
 
     reward: Literal["deepscaler", "random"] = "deepscaler"
@@ -194,10 +199,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
     save_interval: int = 50
     skip_saving: bool = False
     optimizer_offload: bool = False
-    engine_base: Literal["fp8", "bf16"] = "fp8"
-    # fp8: the trainer keeps the engines' FP8 checkpoint as its frozen base (W8A16); bf16: it loads the cast
+    engine_base: Literal["bf16", "fp8"] = "bf16"
+    # fp8: the trainer keeps the engines' FP8 checkpoint as its frozen base (W8A16)
     train_base: Literal["bf16", "fp8"] = "bf16"
-    train_backend: Literal["torchtitan", "megatron"] = "torchtitan"
+    train_backend: Literal["megatron", "torchtitan"] = "megatron"
     # Megatron only: raw builds miles' own spec, bridge builds the model through Megatron-Bridge
     megatron_to_hf_mode: Literal["raw", "bridge"] = "raw"
 
@@ -208,11 +213,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
         self.num_gpus_per_node = U.NUM_GPUS_OF_HARDWARE[self.hardware]
         assert self.seq_length > self.rollout_max_response_len, "seq_length must leave room for a prompt"
         assert (
-            self.train_base == "bf16" or self.recipe.engine_is_fp8
-        ), f"--train-base fp8 needs an FP8 checkpoint, and {self.model_name} is bf16"
-        assert (
-            self.bf16_source is None or self.recipe.engine_is_fp8
-        ), f"--bf16-source makes an FP8 checkpoint, and {self.model_name} is bf16"
+            self.engine_base == "bf16" or self.recipe.fp8_checkpoint is not None
+        ), f"--engine-base fp8 needs an FP8 checkpoint, and {self.model_name} is bf16 only"
         assert (
             self.train_base == "bf16" or self.engine_base == "fp8"
         ), "--train-base fp8 keeps the engines' checkpoint as its base, so it needs --engine-base fp8"
@@ -232,20 +234,27 @@ class ScriptArgs(U.ExecuteTrainConfig):
         return RECIPES[self.model_name]
 
     @property
-    def checkpoint(self) -> str:
-        return f"{self.model_dir}/{self.model_name}"
+    def bf16_checkpoint(self) -> str:
+        return f"{self.model_dir}/{self.recipe.bf16_checkpoint}"
 
     @property
-    def bf16_checkpoint(self) -> str:
-        return f"{self.checkpoint}-bf16" if self.recipe.engine_is_fp8 else self.checkpoint
+    def fp8_checkpoint(self) -> str:
+        return f"{self.model_dir}/{self.recipe.fp8_checkpoint}"
+
+    @property
+    def fp8_cast_checkpoint(self) -> str:
+        return f"{self.fp8_checkpoint}-bf16"
 
     @property
     def engine_checkpoint(self) -> str:
-        return self.bf16_checkpoint if self.engine_base == "bf16" else self.checkpoint
+        return self.fp8_checkpoint if self.engine_base == "fp8" else self.bf16_checkpoint
 
     @property
     def train_checkpoint(self) -> str:
-        return self.checkpoint if self.train_base == "fp8" else self.bf16_checkpoint
+        # the weights the engines serve: beside FP8 engines a bf16 base is their cast, not the release, which differs
+        # from them by the FP8 rounding
+        needs_cast = self.engine_base == "fp8" and self.train_base == "bf16"
+        return self.fp8_cast_checkpoint if needs_cast else self.engine_checkpoint
 
 
 def _edit_config(args: ScriptArgs, checkpoint: str, edit: str) -> None:
@@ -256,36 +265,37 @@ def _edit_config(args: ScriptArgs, checkpoint: str, edit: str) -> None:
     args.create_backend().exec_command_cpu(f"python3 -c {shlex.quote(code)} {Path(checkpoint) / 'config.json'}")
 
 
-def _quantize_bf16_source(args: ScriptArgs) -> None:
-    """Write the engines' FP8 checkpoint from the released bf16 one."""
+def _convert_to_fp8(args: ScriptArgs) -> None:
+    """Write the FP8 checkpoint of the engines from the released bf16 one."""
+    target = args.fp8_checkpoint
     # the conversion clears its target first, which may hold another download
-    assert Path(f"{args.checkpoint}.done").exists() or not Path(args.checkpoint).exists(), (
-        f"--bf16-source writes {args.checkpoint}, which exists and is not a finished conversion; "
-        "delete it, or drop --bf16-source to use it as it is"
+    assert Path(f"{target}.done").exists() or not Path(target).exists(), (
+        f"--engine-base fp8 converts {args.bf16_checkpoint} to {target}, which exists and is not a finished conversion; "
+        f"delete it, or create {target}.done to use it as it is"
     )
     args.create_backend().exec_command_gpu_once(
-        f"python {U.repo_base_dir}/tools/convert_hf_to_fp8.py --model-dir {args.bf16_source} "
+        f"python {U.repo_base_dir}/tools/convert_hf_to_fp8.py --model-dir {args.bf16_checkpoint} "
         # the release keeps the vision tower and the loop gates in bf16
-        f"--save-dir {args.checkpoint} --block-size 128 128 --extra-high-precision-layers-hf visual. loop_region_gate",
-        path_dst=args.checkpoint,
+        f"--save-dir {target} --block-size 128 128 --extra-high-precision-layers-hf visual. loop_region_gate",
+        path_dst=target,
     )
-    # Match the quantization_config of the FP8 release. The converter declares power-of-two scales for a model with an
-    # indexer, though it writes fp32 ones, and the engines would round their activation scales to them. It lists the
-    # vision layers by their checkpoint names only, while the engines fuse some under other names.
+    # The converter declares power-of-two scales for a model with an indexer, though it writes fp32 ones, and the
+    # engines would round their activation scales to them. It lists the vision layers by their checkpoint names only,
+    # while the engines fuse some under other names.
     _edit_config(
         args,
-        args.checkpoint,
+        target,
         "fp8 = config['quantization_config']; fp8.pop('scale_fmt', None); "
         "fp8['modules_to_not_convert'] = sorted({*fp8['modules_to_not_convert'], 'visual'})",
     )
 
 
-def _copy_serving_files(args: ScriptArgs) -> None:
-    """The cast leaves out the chat template and the generation and processor configs, which the bf16 engines read."""
-    args.create_backend().exec_command_cpu(
-        f"find {args.checkpoint}/ -maxdepth 1 -type f ! -name '*.safetensors*' ! -name config.json "
-        f"-exec cp -t {args.bf16_checkpoint} {{}} +"
-    )
+def _cast_fp8_to_bf16(args: ScriptArgs) -> None:
+    """Write the bf16 trainer base that holds the values of the engines' FP8 checkpoint."""
+    backend = args.create_backend()
+    backend.fp8_cast_bf16(args.fp8_checkpoint, args.fp8_cast_checkpoint)
+    # the cast copies config.json, which still declares the FP8 layers
+    _edit_config(args, args.fp8_cast_checkpoint, "config.pop('quantization_config', None)")
 
 
 def _prepare(args: ScriptArgs) -> None:
@@ -293,13 +303,10 @@ def _prepare(args: ScriptArgs) -> None:
     backend.exec_command_cpu(f"mkdir -p {args.data_dir}")
     backend.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
     backend.hf_download_dataset("zhuzilin/aime-2024", data_dir=args.data_dir)
-    if args.bf16_source is not None:
-        _quantize_bf16_source(args)
-    if args.recipe.engine_is_fp8 and args.train_base == "bf16":
-        backend.fp8_cast_bf16(args.checkpoint, args.bf16_checkpoint)
-        # the cast copies config.json, which still declares the FP8 layers
-        _edit_config(args, args.bf16_checkpoint, "config.pop('quantization_config', None)")
-        _copy_serving_files(args)
+    if args.engine_base == "fp8":
+        _convert_to_fp8(args)
+        if args.train_base == "bf16":
+            _cast_fp8_to_bf16(args)
 
 
 def _train(args: ScriptArgs) -> None:
@@ -482,7 +489,7 @@ app = typer.Typer()
 @app.command()
 @U.dataclass_cli
 def prepare(args: ScriptArgs):
-    """Download the datasets and write the checkpoints the run needs. Run once per node."""
+    """Download the datasets and, for FP8 rollout, convert the checkpoints. Run once per node."""
     _prepare(args)
 
 

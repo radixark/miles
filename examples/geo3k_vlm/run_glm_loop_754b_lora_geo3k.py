@@ -7,7 +7,8 @@ files. The model layout matches ``scripts/run_glm_loop_754b_lora.py`` with W8A16
 weight sync, score centering with TIS, and inline rollout routing replay.
 
 Requires:
-  * the checkpoint at ``{model_dir}/{model_name}`` on every node;
+  * the FP8 checkpoint at ``{model_dir}/GLM-5.4-FP8`` on every node, which the base launcher converts from
+    ``zai-org/GLM-5.4-BF16`` (``prepare --engine-base fp8 --train-backend torchtitan --train-base fp8``);
   * ``--data-dir`` on shared storage reachable by every node so ``--shared-media-dir`` resolves on all trainer and
     engine ranks;
   * for more than one node, a Ray cluster spanning the nodes (``MILES_SCRIPT_EXTERNAL_RAY=1``);
@@ -96,7 +97,12 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     @property
     def checkpoint(self) -> str:
-        return f"{self.model_dir}/{self.model_name}"
+        # the 754B recipe is sized for an FP8 base; the 15-layer cut has a bf16 checkpoint only
+        return f"{self.model_dir}/{self.recipe.fp8_checkpoint or self.recipe.bf16_checkpoint}"
+
+    @property
+    def engine_base(self) -> str:
+        return "fp8" if self.recipe.fp8_checkpoint else "bf16"
 
 
 def _prepare(args: ScriptArgs) -> None:
@@ -221,7 +227,8 @@ def _train(args: ScriptArgs) -> None:
         lora_args += "--check-lora-weight-equal "
 
     sglang_args = (
-        recipe.sglang_args(lora_rank=args.lora_rank, multimodal=True) + "--sglang-max-total-tokens 65536 "
+        recipe.sglang_args(lora_rank=args.lora_rank, engine_base=args.engine_base, multimodal=True)
+        + "--sglang-max-total-tokens 65536 "
         "--sglang-swa-full-tokens-ratio 0.16 "
         "--sglang-mm-processor-worker-num 8 "
         "--sglang-speculative-algorithm EAGLE "

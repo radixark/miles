@@ -28,7 +28,7 @@ def test_prepare_downloads_geo3k_imgurl(monkeypatch, tmp_path):
 def test_train_defaults_wire_token_space_vlm_w8a16_lora_and_vram_caps(monkeypatch, tmp_path):
     train = _commands(monkeypatch, tmp_path, "train", {})[-1]
 
-    assert "--hf-checkpoint /root/models/GLM-5.4 " in train
+    assert "--hf-checkpoint /root/models/GLM-5.4-FP8 " in train
     assert "--titan-train-hf-checkpoint" not in train
     assert "--train-backend torchtitan " in train
     assert "--titan-model-name glm_loop " in train
