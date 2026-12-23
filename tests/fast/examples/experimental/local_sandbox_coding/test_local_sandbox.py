@@ -11,6 +11,7 @@ import os
 import pathlib
 import secrets
 import subprocess
+import tempfile
 import time
 import types
 
@@ -145,6 +146,27 @@ def test_command_cannot_read_the_prompt_data(sandbox, tmp_path, monkeypatch, cap
                 asyncio.run(coding_agent.preflight(args))
     finally:
         prompt_data.unlink()
+
+
+def test_temp_directory_is_the_episodes_own(sandbox, sibling):
+    home = f"{sandbox.base}/home"
+    shown = bash(
+        sandbox, "echo $TMPDIR $TMP $TEMP; python3 -c 'import tempfile; print(tempfile.gettempdir())'; mktemp"
+    )
+    assert shown.output.split()[:4] == [home] * 4 and shown.output.split()[4].startswith(home)
+    separate_uids(sandbox)
+    # a file left in the shared system directory instead is still its user's alone
+    shared = pathlib.Path(tempfile.gettempdir()) / f"scratch-{secrets.token_hex(8)}.py"
+    try:
+        assert (
+            bash(sandbox, f"echo secret > {shared}; echo secret > $TMPDIR/scratch.py; cat {shared}").output
+            == "secret\n"
+        )
+        for path in (shared, f"{home}/scratch.py"):
+            result = bash(sibling, f"cat {path}")
+            assert result.exit_code != 0 and "Permission denied" in result.output, (path, result)
+    finally:
+        shared.unlink(missing_ok=True)
 
 
 def test_command_text_is_not_in_any_process_arguments(sandbox, sibling):

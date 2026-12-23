@@ -6,7 +6,10 @@ session recording, rewards, training on multi-turn samples) on any machine that 
 
 Each episode gets a temp directory holding one small Python task. The policy works on it through six tools
 (`bash`, `read_file`, `write_file`, `edit_file`, `run_tests`, `submit`) served by the miles session server. Every
-tool call of a reply runs, in order (the prompt asks for one at a time; `submit` ends the episode at once). When
+tool call of a reply runs, in order (`submit` ends the episode at once). A reply cut at the per-turn token cap
+(`--rollout-max-response-len`) runs none of its calls: the model gets a message saying so and replies again, and
+`CODING_AGENT_MAX_CUT_REPLIES` such replies in a row (default 3) end the episode as `reply_cut`. (The session
+server has to allow continuing a cut turn, its default for the template families that can close one.) When
 the episode ends, hidden unit tests grade the workspace: reward 1 when all pass, else 0.3 x the share of the
 initially failing tests that pass now.
 
@@ -59,7 +62,10 @@ What no mode does:
   modes, everything the agent's user can read (credentials included) in `userns` and `none`. That covers a
   world-readable checkout of this directory: `make_tasks.py` contains the reference solutions of its tasks, and
   they are public anyway.
-- **Stop episodes from leaving each other files.** World-writable directories (`/tmp`, `/dev/shm`) are shared.
+- **Give commands a `/tmp` of their own.** `$TMPDIR` and `$HOME` are inside the episode's directory, and the umask
+  keeps what a command creates to its user, so in the uid modes another episode cannot read a scratch file left in
+  `/tmp`. The directory itself is shared: two episodes that pick one name collide, and an episode can leave a
+  readable file for a later one on purpose.
 - **Protect what the run itself writes.** Logs, rollout dumps and checkpoints of samples hold tasks and other
   episodes' conversations, and are as readable as the run leaves them.
 - **Isolate the run's own services in the modes with network** (`uid`, `none`): commands can reach the session
@@ -111,8 +117,8 @@ coding sandbox isolation: uid+netns (commands run as an unprivileged uid of the 
 ```
 
 and per sample `metadata` with `reward`, `solved`, `tests_passed` / `tests_total`, `exit_status` (`submitted`,
-`no_tool_call`, `max_turns`, `context_limit`, `session_refused`, `episode_timeout`), `turns`, `tool_calls` and
-`malformed_tool_calls`.
+`no_tool_call`, `reply_cut`, `max_turns`, `context_limit`, `session_refused`, `episode_timeout`), `turns`,
+`tool_calls`, `malformed_tool_calls`, `cut_replies` and `cut_tool_calls` (calls in cut replies, not run).
 
 ## Measured
 

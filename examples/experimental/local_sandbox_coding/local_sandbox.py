@@ -55,11 +55,13 @@ _MAX_FILE_BYTES = 1 << 20
 _RLIMITS = {"RLIMIT_AS": 2 << 30, "RLIMIT_FSIZE": 16 << 20, "RLIMIT_NOFILE": 256, "RLIMIT_CORE": 0}
 _RLIMIT_NPROC = 128  # uid modes only: the limit counts every process of the uid
 
-# Applies the limits, leaves the network, drops the uid and becomes the command. A process of its own rather than
+# Applies the limits and a umask that keeps what the command creates (anywhere: the system temp directory is shared)
+# to its own user, leaves the network, drops the uid and becomes the command. A process of its own rather than
 # a preexec_fn, which is unsafe in a parent with threads.
 _LAUNCHER = """
 import ctypes, json, os, resource, sys
 spec = json.loads(sys.argv[1])
+os.umask(0o077)
 for name, value in spec["rlimits"].items():
     resource.setrlimit(getattr(resource, name), (value, value))
 if spec["unshare"]:
@@ -314,7 +316,8 @@ class Sandbox:
         return {
             "PATH": f"{os.path.dirname(sys.executable)}:/usr/local/bin:/usr/bin:/bin",
             "HOME": str(self._home),
-            "TMPDIR": str(self._home),
+            # the episode's own scratch space; the system one is shared with every other episode of the host
+            **dict.fromkeys(("TMPDIR", "TMP", "TEMP", "TEMPDIR"), str(self._home)),
             "LANG": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",

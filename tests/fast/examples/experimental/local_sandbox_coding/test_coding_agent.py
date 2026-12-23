@@ -29,7 +29,7 @@ from miles.rollout.base_types import GenerateFnInput
 from miles.rollout.inference_rollout.inference_rollout_common import GenerateState
 from miles.utils.http_utils import find_available_port
 from miles.utils.misc import SingletonMeta
-from miles.utils.test_utils.mock_sglang_server import ProcessResult, with_mock_server
+from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, ProcessResult, with_mock_server
 from miles.utils.types import Sample
 
 register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
@@ -83,6 +83,22 @@ def partial(module: str, step: int) -> str:
     return [call("write_file", path="is_even.py", content="def is_even(n):\n    return True\n"), call("submit")][step]
 
 
+class Cut(str):
+    """A reply that the engine reports as cut at the token cap (finish reason "length")."""
+
+
+def cut_write(module: str, step: int) -> str:
+    """A write_file whose content stopped at the cap, as the engine's parser hands it over; then give up."""
+    return [Cut(call("write_file", path=f"{module}.py", content=f"def {module}(")), call("submit")][step]
+
+
+def cut_then_solve(module: str, step: int) -> str:
+    """Two replies of prose cut at the cap, then the work."""
+    text = Cut("Let me think about this for a very long time. " * 20)
+    solution = TASKS[f"fix-{module}"]["solution"][f"{module}.py"]
+    return [text, text, call("write_file", path=f"{module}.py", content=solution), call("submit")][step]
+
+
 POLICIES = {
     "solver": solver,
     "editor": editor,
@@ -91,15 +107,48 @@ POLICIES = {
     "lazy": lambda module, step: call("submit"),
     "chatty": lambda module, step: "I think the code looks fine as it is.",
     "looper": lambda module, step: call("bash", command="ls"),
+    "cut_write": cut_write,
+    "cut_then_solve": cut_then_solve,
+    "cut_forever": lambda module, step: Cut("I keep writing prose until the cap. " * 20),
 }
 # the scripted policy of an episode is chosen by its task, so concurrent episodes do not share state
 POLICY_OF_MODULE: dict[str, str] = {}
 
 
+# set by process_fn, read by the patched response builder right after it: the mock engine handles one request at a time
+_reply_is_cut = [False]
+
+
 def process_fn(prompt: str) -> ProcessResult:
     module = re.search(r"in `(\w+)\.py`", prompt.split("<|im_start|>user", 1)[1]).group(1)
-    step = prompt.count("<tool_response>") + prompt.count(coding_agent.NUDGE)
-    return ProcessResult(text=POLICIES[POLICY_OF_MODULE[module]](module, step), finish_reason="stop")
+    step = prompt.count("<|im_start|>assistant") - 1  # model turns so far
+    text = POLICIES[POLICY_OF_MODULE[module]](module, step)
+    _reply_is_cut[0] = isinstance(text, Cut)
+    return ProcessResult(text=str(text), finish_reason="stop")
+
+
+@pytest.fixture(autouse=True)
+def engine_ends_turns_as_a_real_one(monkeypatch):
+    """Two things a real engine does and the mock does not: a finished reply ends with the end-of-turn token in its
+    output ids (without it the session's token check flags every turn), and a reply cut at the token cap comes
+    with finish reason "length" and the tool calls parsed out of what had arrived."""
+    build = MockSGLangServer._compute_chat_completions_response
+
+    def build_as_engine(self, payload):
+        response = build(self, payload)
+        choice = response["choices"][0]
+        if _reply_is_cut[0]:
+            choice["finish_reason"] = "length"
+        else:
+            end = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
+            choice["meta_info"]["output_token_logprobs"].append((-0.01, end))
+            choice["meta_info"]["completion_tokens"] += 1
+            choice["logprobs"]["content"].append({"token": "<|im_end|>", "token_id": end, "logprob": -0.01})
+            response["usage"]["completion_tokens"] += 1
+            response["usage"]["total_tokens"] += 1
+        return response
+
+    monkeypatch.setattr(MockSGLangServer, "_compute_chat_completions_response", build_as_engine)
 
 
 @pytest.fixture(params=["v1"])
@@ -168,6 +217,9 @@ def test_scripted_policies_get_the_reward_their_work_earns(generate_args):
         "fix-clamp": "lazy",
         "fix-is_prime": "chatty",
         "fix-average": "looper",
+        "fix-sum_list": "cut_write",
+        "fix-leap_year": "cut_then_solve",
+        "fix-count_char": "cut_forever",
     }
     samples = asyncio.run(run_episodes(generate_args, episodes))
     seen = {
@@ -182,9 +234,24 @@ def test_scripted_policies_get_the_reward_their_work_earns(generate_args):
         "fix-clamp": ("submitted", False, 1),
         "fix-is_prime": ("no_tool_call", False, 2),
         "fix-average": ("max_turns", False, MAX_TURNS),
+        # a cut reply runs nothing and does not count as a reply without a tool call
+        "fix-sum_list": ("submitted", False, 2),
+        "fix-leap_year": ("submitted", True, 4),
+        "fix-count_char": ("reply_cut", False, 3),
     }
+    cuts = {
+        task_id: (sample.metadata["cut_replies"], sample.metadata["cut_tool_calls"])
+        for task_id, sample in samples.items()
+    }
+    assert {task_id: cut for task_id, cut in cuts.items() if cut != (0, 0)} == {
+        "fix-sum_list": (1, 1),
+        "fix-leap_year": (2, 0),
+        "fix-count_char": (3, 0),
+    }
+    # the cut write_file was not applied: the hidden tests see the shipped file, not a broken one
+    assert samples["fix-sum_list"].metadata["tests_passed"] == TASKS["fix-sum_list"]["baseline_passed"] > 0
     rewards = asyncio.run(coding_generate.reward_func(generate_args, list(samples.values())))
-    assert rewards[:3] == [1.0, 1.0, 1.0] and 0.0 < rewards[3] < 0.3 and rewards[4:] == [0.0, 0.0, 0.0]
+    assert rewards[:3] == [1.0, 1.0, 1.0] and 0.0 < rewards[3] < 0.3 and rewards[4:] == [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
     assert samples["fix-flatten"].metadata["malformed_tool_calls"] == 1  # the call without content
     isolation, _ = asyncio.run(local_sandbox.resolve_isolation())
     for task_id, sample in samples.items():
@@ -192,7 +259,14 @@ def test_scripted_policies_get_the_reward_their_work_earns(generate_args):
         assert sample.metadata["task_id"] == task_id and sample.metadata["sandbox_isolation"] == isolation
         # every model turn of the episode is a trained segment of its one sample
         assert trained_segments(sample) == sample.metadata["turns"]
+        hard = {"special_token_count", "special_token_type", "non_assistant_text"}
+        mismatches = sample.metadata.get("tito_session_mismatch") or []
+        assert not [m for m in mismatches if m.get("type") in hard], (task_id, mismatches)
         assert sample.non_generation_time == sample.metadata["agent_metrics"]["total_tool_time"] > 0
+    assert (
+        all("tito_session_mismatch" in s.metadata for s in samples.values())
+        or generate_args.use_session_server == "v2"
+    )
 
 
 def test_episode_stops_before_the_context_limit(generate_args):

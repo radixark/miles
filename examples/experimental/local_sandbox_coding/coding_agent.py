@@ -3,6 +3,7 @@
 One episode is one small Python task in a temp directory. The policy works on it through tool calls (bash,
 read_file, write_file, edit_file, run_tests, submit) served by the miles session server; when it submits, stops
 calling tools or runs out of turns, context or time, hidden unit tests grade the workspace and set the reward.
+A reply cut at the per-turn token cap (finish reason "length") runs nothing: the model is told and replies again.
 
     --custom-agent-function-path coding_agent.run_agent    (with coding_generate.generate and .reward_func)
 
@@ -13,6 +14,7 @@ imports nothing heavy; what needs the rest of miles is in ``coding_generate.py``
 
 Env vars (the sandbox's own are in ``local_sandbox.py``):
   CODING_AGENT_MAX_TURNS          model turns per episode (default: 30)
+  CODING_AGENT_MAX_CUT_REPLIES    consecutive replies cut at the token cap that end the episode (default: 3)
   CODING_AGENT_EPISODE_TIMEOUT_S  wall-clock cap of one episode's turns (default: 1800)
 """
 
@@ -31,6 +33,10 @@ TASK_KEY = "coding_task"
 VISIBLE_TEST_PATTERN = "test_*.py"
 HIDDEN_TEST_PATTERN = "hidden_test_*.py"
 NUDGE = "Reply with a tool call. When the tests pass, call submit."
+CUT_NOTICE = (
+    "Your reply was cut at its length limit ({tokens} tokens) before a complete tool call, so nothing was run. "
+    "Reply again with less text before the tool call, and change a long file in several smaller calls."
+)
 
 _MAX_TOOL_OUTPUT_CHARS = 3000
 _MAX_REPLIES_WITHOUT_TOOL_CALL = 2
@@ -213,8 +219,9 @@ async def _run_turns(
     max_turns = int(os.environ.get("CODING_AGENT_MAX_TURNS", 30))
     episode_timeout_s = int(os.environ.get("CODING_AGENT_EPISODE_TIMEOUT_S", 1800))
     deadline = time.monotonic() + episode_timeout_s
-    counts = dict.fromkeys(("turns", "tool_calls", "malformed_tool_calls"), 0)
-    replies_without_tool_call = 0
+    max_cut_replies = int(os.environ.get("CODING_AGENT_MAX_CUT_REPLIES", 3))
+    counts = dict.fromkeys(("turns", "tool_calls", "malformed_tool_calls", "cut_replies", "cut_tool_calls"), 0)
+    replies_without_tool_call = consecutive_cut_replies = 0
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
     async with httpx.AsyncClient(timeout=episode_timeout_s, headers=headers) as client:
         while True:
@@ -235,19 +242,34 @@ async def _run_turns(
             reply = body["choices"][0]["message"]
             counts["turns"] += 1
             messages.append(reply)
-            appended = []
-            for call in reply.get("tool_calls") or []:
-                name = call["function"]["name"]
-                text, well_formed = await execute_tool(sandbox, name, call["function"].get("arguments"))
-                counts["tool_calls"] += 1
-                counts["malformed_tool_calls"] += not well_formed
-                appended.append({"role": "tool", "content": text, "tool_call_id": call["id"]})
-                if name == "submit":
-                    return {"exit_status": "submitted", **counts}
-            replies_without_tool_call = 0 if appended else replies_without_tool_call + 1
-            if replies_without_tool_call >= _MAX_REPLIES_WITHOUT_TOOL_CALL:
-                return {"exit_status": "no_tool_call", **counts}
-            new_messages = appended or [{"role": "user", "content": NUDGE}]
+            calls = reply.get("tool_calls") or []
+            if body["choices"][0]["finish_reason"] == "length":
+                # The reply stopped at the token cap. A call the engine parsed out of it is whatever had arrived (a
+                # file's first half), so none is run; and it is not a reply that chose to call no tool.
+                counts["cut_replies"] += 1
+                counts["cut_tool_calls"] += len(calls)
+                consecutive_cut_replies += 1
+                if consecutive_cut_replies >= max_cut_replies:
+                    return {"exit_status": "reply_cut", **counts}
+                notice = CUT_NOTICE.format(tokens=body["usage"]["completion_tokens"])
+                # every call gets its tool message, as after a reply that was run
+                new_messages = [{"role": "tool", "content": notice, "tool_call_id": call["id"]} for call in calls]
+                new_messages = new_messages or [{"role": "user", "content": notice}]
+            else:
+                consecutive_cut_replies = 0
+                new_messages = []
+                for call in calls:
+                    name = call["function"]["name"]
+                    text, well_formed = await execute_tool(sandbox, name, call["function"].get("arguments"))
+                    counts["tool_calls"] += 1
+                    counts["malformed_tool_calls"] += not well_formed
+                    new_messages.append({"role": "tool", "content": text, "tool_call_id": call["id"]})
+                    if name == "submit":
+                        return {"exit_status": "submitted", **counts}
+                replies_without_tool_call = 0 if calls else replies_without_tool_call + 1
+                if replies_without_tool_call >= _MAX_REPLIES_WITHOUT_TOOL_CALL:
+                    return {"exit_status": "no_tool_call", **counts}
+                new_messages = new_messages or [{"role": "user", "content": NUDGE}]
             messages += new_messages
             if max_seq_len and not _next_turn_fits(body["usage"], new_messages, request_kwargs, max_seq_len):
                 return {"exit_status": "context_limit", **counts}

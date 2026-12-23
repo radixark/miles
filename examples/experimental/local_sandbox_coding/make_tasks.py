@@ -244,7 +244,8 @@ VISIBLE_CASES = 3
 SYSTEM_PROMPT = (
     "You are a software engineer working in a Linux shell inside a small Python project. "
     "Solve the task the user describes by calling tools. Work in small steps: look at the files, change the code, "
-    "run the tests, and call submit when the tests pass. Use python3. Call one tool at a time: if a reply holds several calls, they run in order."
+    "run the tests, and call submit when the tests pass. Use python3. Every reply must end with a tool call; a reply may hold several calls, which run in order. "
+    "Keep the text before a call short: a reply cut at its length limit runs nothing. Put scratch files in $TMPDIR."
 )
 
 
