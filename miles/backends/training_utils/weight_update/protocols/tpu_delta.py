@@ -127,7 +127,7 @@ def _parse_host_port(addr: str) -> tuple[str, int]:
         host, port_s = addr.rsplit(":", 1)
         if ":" in host:
             raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
-    if not host or host.strip() != host or any(ch.isspace() for ch in host):
+    if not host or host.strip() != host or any(ch.isspace() or ch in "[]" for ch in host):
         raise ValueError(f"[tpu-delta] invalid host in data_addr={addr!r}")
     if not port_s.isascii() or not port_s.isdigit():
         raise ValueError(f"[tpu-delta] invalid port in data_addr={addr!r}")
@@ -194,12 +194,13 @@ class _RegistrationServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
+        bind_host = bind_ip.strip("[]")
         server_cls = (
             type("_IPv6RegistryHTTPServer", (ThreadingHTTPServer,), {"address_family": socket.AF_INET6})
-            if ":" in bind_ip
+            if ":" in bind_host
             else ThreadingHTTPServer
         )
-        self._server = server_cls((bind_ip, 0), _Handler)
+        self._server = server_cls((bind_host, 0), _Handler)
         self._server.daemon_threads = True
         host, port = self._server.server_address[:2]
         self.address = _format_host_port(host, port)
