@@ -542,6 +542,10 @@ class PendingWeightUpdate:
         self._replay_checkpoint_dir = replay_checkpoint_dir
         self._settle_task: asyncio.Task[None] | None = None
 
+    @property
+    def done(self) -> bool:
+        return self._settle_task is not None and self._settle_task.done()
+
     async def _run_settle(self) -> None:
         try:
             await self._actor_model.wait_pending_weight_update()

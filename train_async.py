@@ -96,7 +96,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             try:
                 await pending.settle()
             finally:
-                if pending_weight_update is pending:
+                if pending_weight_update is pending and pending.done:
                     pending_weight_update = None
 
     async def settle_weight_update_on_exit(succeeded: bool) -> None:

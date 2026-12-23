@@ -136,6 +136,7 @@ class _EngineSession:
         self.cells = cells
         self.begin_attempted = False
         self.install_issued = False
+        self.closed = False
         self.abandoned = False
 
 
@@ -686,16 +687,19 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                 _assert_engines_serve_bf16(self.cell_updaters_of_cell_id)
 
     def shutdown(self) -> None:
+        if self._bg_cancel_event is not None:
+            self._bg_cancel_event.set()
+        registrar, self._registrar = self._registrar, None
+        if registrar is not None:
+            registrar.shutdown()
         thread = self._bg_thread
         if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
             thread.join(timeout=2.0)
         if thread is None or not thread.is_alive():
             self._bg_thread = None
+            self._bg_cancel_event = None
             self._has_pending_sync = False
             self._close_conns()
-        registrar, self._registrar = self._registrar, None
-        if registrar is not None:
-            registrar.shutdown()
 
     def begin_sync(
         self,
@@ -1095,9 +1099,10 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         end_weight_update(updated)
         set_weight_version(updated, weight_version)
         maybe_resume_engines(self.args, updated)
+        session.closed = True
 
     def _abandon_engine_session(self, session: _EngineSession) -> None:
-        if session.abandoned:
+        if session.abandoned or session.closed:
             return
         session.abandoned = True
         if not session.install_issued:
