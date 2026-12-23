@@ -333,10 +333,10 @@ index 24d4e3f858..21155e3d21 100644
  }
 diff --git a/sglang_tpu/rl/weight_sync/tpu_delta_handlers.py b/sglang_tpu/rl/weight_sync/tpu_delta_handlers.py
 new file mode 100644
-index 0000000000..e9d0ea1bbe
+index 0000000000..0f3261b506
 --- /dev/null
 +++ b/sglang_tpu/rl/weight_sync/tpu_delta_handlers.py
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,143 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""tpu-delta weight-update handlers served through /plugin_weight_update."""
 +
@@ -352,7 +352,10 @@ index 0000000000..e9d0ea1bbe
 +)
 +from sglang.srt.runtime_context import get_exec, get_parallel
 +from sglang.srt.utils.network import get_local_ip_auto
-+from sglang_tpu.rl.weight_sync.tpu_delta_receiver import TpuDeltaReceiver
++from sglang_tpu.rl.weight_sync.tpu_delta_receiver import (
++    DEFAULT_H2D_CHUNK_BYTES,
++    TpuDeltaReceiver,
++)
 +from sglang_tpu.rl.weight_sync.tpu_sync_receiver import DEFAULT_TRANSFER_TIMEOUT_S
 +
 +logger = logging.getLogger(__name__)
@@ -455,10 +458,20 @@ index 0000000000..e9d0ea1bbe
 +        raise RuntimeError(
 +            "tpu_delta.install requires tpu_delta.init_receiver to run first"
 +        )
-+    raw_timeout = payload.get("timeout_s")
++    runner = _target_runner(context)
++
++    def _load_chunk(chunk: list[tuple[str, Any]]) -> None:
++        ok, message = runner.weight_updater.load_weights_from_distributed(chunk)
++        if not ok:
++            raise RuntimeError(f"tpu-delta chunk load failed: {message}")
++
++    # Load intermediate chunks inline to bound transient HBM; return the final chunk so
++    # plugin_weight_update marks the session as loaded and coordinates TP agreement.
 +    return receiver.install(
 +        target_version=payload["target_version"],
-+        timeout_s=raw_timeout,
++        timeout_s=payload.get("timeout_s"),
++        load_chunk=_load_chunk,
++        h2d_chunk_bytes=payload.get("h2d_chunk_bytes", DEFAULT_H2D_CHUNK_BYTES),
 +    )
 +
 +
@@ -469,10 +482,10 @@ index 0000000000..e9d0ea1bbe
 +}
 diff --git a/sglang_tpu/rl/weight_sync/tpu_delta_receiver.py b/sglang_tpu/rl/weight_sync/tpu_delta_receiver.py
 new file mode 100644
-index 0000000000..5b5ac60c1b
+index 0000000000..9653dc8ad2
 --- /dev/null
 +++ b/sglang_tpu/rl/weight_sync/tpu_delta_receiver.py
-@@ -0,0 +1,745 @@
+@@ -0,0 +1,830 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Host-mirror BF16-to-BF16 gap-byteplane delta weight receiver for sglang-torchtpu.
 +
@@ -487,12 +500,13 @@ index 0000000000..5b5ac60c1b
 +import json
 +import logging
 +import math
++import re
 +import socket
 +import socketserver
 +import threading
 +import time
 +import urllib.request
-+from collections.abc import Mapping
++from collections.abc import Callable, Mapping
 +from dataclasses import dataclass, field
 +from typing import Any
 +
@@ -523,6 +537,64 @@ index 0000000000..5b5ac60c1b
 +)
 +
 +logger = logging.getLogger(__name__)
++
++# Cap transient HBM during install() independent of model size (matches layer boundaries when possible).
++DEFAULT_H2D_CHUNK_BYTES = 4 << 30
++_LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
++
++
++def _tensor_nbytes(spec: ReceiveSpec) -> int:
++    return int(torch.Size(spec.local_shape).numel()) * spec.dtype.itemsize
++
++
++def _split_h2d_chunks(
++    dirty_names: list[str],
++    specs: Mapping[str, ReceiveSpec],
++    max_chunk_bytes: int,
++) -> list[list[str]]:
++    """Group dirty tensors by layer index into chunks bounded by ``max_chunk_bytes``.
++
++    Non-layer tensors (embeddings, lm_head, final norm) stay together first. If a single
++    layer alone exceeds ``max_chunk_bytes``, split it along tensor boundaries so peak
++    transient HBM stays bounded by ``max(max_chunk_bytes, max_single_tensor_bytes)``.
++    """
++    if not dirty_names:
++        return []
++    by_layer: dict[int, list[str]] = {}
++    for name in dirty_names:
++        match = _LAYER_INDEX_RE.search(name)
++        layer_idx = int(match.group(1)) if match is not None else -1
++        by_layer.setdefault(layer_idx, []).append(name)
++
++    chunks: list[list[str]] = []
++    current: list[str] = []
++    current_bytes = 0
++    for layer_idx in sorted(by_layer):
++        unit = by_layer[layer_idx]
++        unit_bytes = sum(_tensor_nbytes(specs[name]) for name in unit)
++        if unit_bytes > max_chunk_bytes:
++            if current:
++                chunks.append(current)
++                current, current_bytes = [], 0
++            for name in unit:
++                nbytes = _tensor_nbytes(specs[name])
++                if current and current_bytes + nbytes > max_chunk_bytes:
++                    chunks.append(current)
++                    current, current_bytes = [], 0
++                current.append(name)
++                current_bytes += nbytes
++            if current:
++                chunks.append(current)
++                current, current_bytes = [], 0
++            continue
++        if current and current_bytes + unit_bytes > max_chunk_bytes:
++            chunks.append(current)
++            current, current_bytes = [], 0
++        current.extend(unit)
++        current_bytes += unit_bytes
++    if current:
++        chunks.append(current)
++    return chunks
 +
 +
 +class _SliceCoverage:
@@ -695,6 +767,7 @@ index 0000000000..5b5ac60c1b
 +                    controller_address,
 +                    {
 +                        "job_name": job_name,
++                        "stream_id": stream_id,
 +                        "tp_rank": tp_rank,
 +                        "tp_size": tp_size,
 +                        "ep_rank": ep_rank,
@@ -1035,16 +1108,38 @@ index 0000000000..5b5ac60c1b
 +                active.coverage[name].mark(dst_slice)
 +            self._cond.notify_all()
 +
++    def _h2d_chunk(self, names: list[str]) -> list[tuple[str, torch.Tensor]]:
++        weights: list[tuple[str, torch.Tensor]] = []
++        for name in names:
++            spec = self._specs[name]
++            device_tensor = self._mirror[name].to(self._device, non_blocking=True)
++            if spec.first_expert is not None:
++                weights.extend(
++                    unroll_grouped_expert(
++                        spec.name, device_tensor, first_expert=spec.first_expert
++                    )
++                )
++            else:
++                weights.append((spec.name, device_tensor))
++        self._sync_device()
++        return weights
++
 +    @torch.no_grad()
 +    def install(
 +        self,
 +        *,
 +        target_version: int,
 +        timeout_s: float | None = None,
++        load_chunk: Callable[[list[tuple[str, torch.Tensor]]], None] | None = None,
++        h2d_chunk_bytes: int = DEFAULT_H2D_CHUNK_BYTES,
 +    ) -> list[tuple[str, torch.Tensor]]:
 +        if type(target_version) is not int or not 1 <= target_version <= _MAX_U32:
 +            raise ValueError(
 +                f"target_version must be an integer in [1, {_MAX_U32}], got {target_version!r}"
++            )
++        if type(h2d_chunk_bytes) is not int or h2d_chunk_bytes <= 0:
++            raise ValueError(
++                f"h2d_chunk_bytes must be a positive integer, got {h2d_chunk_bytes!r}"
 +            )
 +        if timeout_s is None:
 +            deadline_s = self._transfer_timeout_s
@@ -1132,20 +1227,22 @@ index 0000000000..5b5ac60c1b
 +            self._in_h2d = True
 +
 +        t_wait = time.perf_counter()
-+        weights: list[tuple[str, torch.Tensor]] = []
++        chunks = (
++            [dirty_names]
++            if load_chunk is None or not dirty_names
++            else _split_h2d_chunks(dirty_names, self._specs, h2d_chunk_bytes)
++        )
++        final_weights: list[tuple[str, torch.Tensor]] = []
 +        try:
-+            for name in dirty_names:
-+                spec = self._specs[name]
-+                device_tensor = self._mirror[name].to(self._device, non_blocking=True)
-+                if spec.first_expert is not None:
-+                    weights.extend(
-+                        unroll_grouped_expert(
-+                            spec.name, device_tensor, first_expert=spec.first_expert
-+                        )
-+                    )
-+                else:
-+                    weights.append((spec.name, device_tensor))
-+            self._sync_device()
++            for chunk_names in chunks[:-1]:
++                assert load_chunk is not None
++                chunk_weights = self._h2d_chunk(chunk_names)
++                load_chunk(chunk_weights)
++                # Drain deferred H2D/load ops so this chunk's HBM is freed before the next chunk allocates.
++                self._sync_device()
++                del chunk_weights
++            if chunks:
++                final_weights = self._h2d_chunk(chunks[-1])
 +        finally:
 +            with self._cond:
 +                self._in_h2d = False
@@ -1162,19 +1259,20 @@ index 0000000000..5b5ac60c1b
 +
 +        if self._tp_rank == 0:
 +            logger.info(
-+                "[tpu-delta] receiver %s/0 v=%d wait=%.3fs h2d=%.3fs dirty=%d/%d wire=%.3fMB "
-+                "sum_dec=%.3fs sum_adler=%.3fs",
++                "[tpu-delta] receiver %s/0 v=%d wait=%.3fs h2d=%.3fs dirty=%d/%d chunks=%d "
++                "wire=%.3fMB sum_dec=%.3fs sum_adler=%.3fs",
 +                self._job_name,
 +                target_version,
 +                t_wait - t0,
 +                t_h2d - t_wait,
 +                len(dirty_names),
 +                len(self._specs),
++                len(chunks),
 +                wire_bytes / 1e6,
 +                decode_s,
 +                verify_s,
 +            )
-+        return weights
++        return final_weights
 +
 +    def shutdown(self) -> None:
 +        with self._clients_lock:
@@ -1220,10 +1318,10 @@ index 0000000000..5b5ac60c1b
 +            )
 diff --git a/test/registered/unit/rl/weight_sync/test_tpu_delta_receiver.py b/test/registered/unit/rl/weight_sync/test_tpu_delta_receiver.py
 new file mode 100644
-index 0000000000..73e3e58f1d
+index 0000000000..fc034652f5
 --- /dev/null
 +++ b/test/registered/unit/rl/weight_sync/test_tpu_delta_receiver.py
-@@ -0,0 +1,1121 @@
+@@ -0,0 +1,1357 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""CPU unit tests for sglang_tpu.rl.weight_sync tpu-delta receiver, codec, and handlers."""
 +
@@ -2309,6 +2407,242 @@ index 0000000000..73e3e58f1d
 +                    ),
 +                    payload={**payload, "transfer_timeout_s": True},
 +                )
++
++    def test_split_h2d_chunks_groups_by_layer_and_splits_oversized_layer(self) -> None:
++        def _spec(name: str, shape: list[int]) -> tpu_delta_receiver.ReceiveSpec:
++            return tpu_delta_receiver.ReceiveSpec(
++                name=name,
++                local_shape=shape,
++                global_shape=shape,
++                dtype=torch.bfloat16,
++                mesh_shape=[1, 1],
++                sharding_spec=["", ""],
++                global_shard_indices=[0],
++                first_expert=None,
++            )
++
++        specs = {
++            "model.embed_tokens.weight": _spec(
++                "model.embed_tokens.weight", [4, 4]
++            ),  # 32B
++            "model.layers.0.q_proj.weight": _spec(
++                "model.layers.0.q_proj.weight", [4, 4]
++            ),  # 32B
++            "model.layers.0.k_proj.weight": _spec(
++                "model.layers.0.k_proj.weight", [4, 4]
++            ),  # 32B
++            "model.layers.1.mlp.gate.weight": _spec(
++                "model.layers.1.mlp.gate.weight", [4, 8]
++            ),  # 64B
++            "model.layers.1.mlp.up.weight": _spec(
++                "model.layers.1.mlp.up.weight", [4, 8]
++            ),  # 64B
++            "model.layers.2.norm.weight": _spec(
++                "model.layers.2.norm.weight", [4, 4]
++            ),  # 32B
++        }
++        chunks = tpu_delta_receiver._split_h2d_chunks(
++            sorted(specs), specs, max_chunk_bytes=96
++        )
++        # Non-layer (32B) and layer 0 (64B) fit together (96B); oversized layer 1 (128B)
++        # splits along tensor boundaries (64B, 64B); layer 2 (32B) is final.
++        self.assertEqual(
++            chunks,
++            [
++                [
++                    "model.embed_tokens.weight",
++                    "model.layers.0.k_proj.weight",
++                    "model.layers.0.q_proj.weight",
++                ],
++                ["model.layers.1.mlp.gate.weight"],
++                ["model.layers.1.mlp.up.weight"],
++                ["model.layers.2.norm.weight"],
++            ],
++        )
++
++    def test_chunked_install_loads_intermediate_chunks_and_returns_final(self) -> None:
++        stream_id = uuid.uuid4().hex
++        shapes = {
++            "model.layers.0.w": [4, 4],  # 32B
++            "model.layers.1.w": [4, 4],  # 32B
++            "model.layers.2.w": [4, 4],  # 32B
++        }
++        dtypes = {name: "bfloat16" for name in shapes}
++        receiver = _make_receiver(shapes, dtypes, stream_id=stream_id)
++        self.addCleanup(receiver.shutdown)
++        host, port_s = receiver.data_addr.rsplit(":", 1)
++        receiver.begin_receive(
++            stream_id=stream_id,
++            base_version=gap_byteplane.FULL_BASE_VERSION,
++            target_version=1,
++            is_full=True,
++            expected_senders=[0],
++        )
++        with socket.create_connection((host, int(port_s))) as sock:
++            for idx, name in enumerate(sorted(shapes), start=1):
++                raw = _u8(
++                    torch.full((4, 4), float(idx), dtype=torch.bfloat16)
++                ).tobytes()
++                _send_shard(
++                    sock,
++                    stream_id=stream_id,
++                    base_version=gap_byteplane.FULL_BASE_VERSION,
++                    target_version=1,
++                    name=name,
++                    dtype_name="bfloat16",
++                    global_shape=[4, 4],
++                    dst_slice=None,
++                    encoding=gap_byteplane.ENCODING_FULL_RAW,
++                    body=raw,
++                    adler32=gap_byteplane.adler32_u32(raw),
++                )
++            _send_done(
++                sock,
++                stream_id=stream_id,
++                base_version=gap_byteplane.FULL_BASE_VERSION,
++                target_version=1,
++                sender_rank=0,
++                shard_count=3,
++            )
++
++        loaded_chunks: list[list[str]] = []
++        sync_calls: list[str] = []
++        orig_sync = receiver._sync_device
++
++        def _record_sync() -> None:
++            sync_calls.append("sync")
++            orig_sync()
++
++        def _load_chunk(chunk: list[tuple[str, torch.Tensor]]) -> None:
++            loaded_chunks.append([n for n, _ in chunk])
++            sync_calls.append("load")
++
++        with patch.object(receiver, "_sync_device", side_effect=_record_sync):
++            final = receiver.install(
++                target_version=1,
++                timeout_s=5.0,
++                load_chunk=_load_chunk,
++                h2d_chunk_bytes=32,
++            )
++        self.assertEqual(loaded_chunks, [["model.layers.0.w"], ["model.layers.1.w"]])
++        self.assertEqual([n for n, _ in final], ["model.layers.2.w"])
++        # Each intermediate chunk drains H2D before load and drains load before next chunk.
++        self.assertEqual(
++            sync_calls, ["sync", "load", "sync", "sync", "load", "sync", "sync"]
++        )
++        self.assertEqual(receiver.committed_version, 1)
++
++    def test_handler_chunked_install_and_load_failure(self) -> None:
++        stream_id = uuid.uuid4().hex
++        shapes = {"model.layers.0.w": [4, 4], "model.layers.1.w": [4, 4]}
++        dtypes = {name: "bfloat16" for name in shapes}
++        receiver = _make_receiver(shapes, dtypes, stream_id=stream_id)
++        self.addCleanup(receiver.shutdown)
++        host, port_s = receiver.data_addr.rsplit(":", 1)
++        raw = _u8(torch.ones(4, 4, dtype=torch.bfloat16)).tobytes()
++
++        class _FakeUpdater:
++            def __init__(self, result: tuple[bool, str]) -> None:
++                self._result = result
++                self.calls: list[list[str]] = []
++
++            def load_weights_from_distributed(self, chunk):
++                self.calls.append([n for n, _ in chunk])
++                return self._result
++
++        def _send_full(version: int) -> None:
++            receiver.begin_receive(
++                stream_id=stream_id,
++                base_version=gap_byteplane.FULL_BASE_VERSION,
++                target_version=version,
++                is_full=True,
++                expected_senders=[0],
++            )
++            with socket.create_connection((host, int(port_s))) as sock:
++                for name in sorted(shapes):
++                    _send_shard(
++                        sock,
++                        stream_id=stream_id,
++                        base_version=gap_byteplane.FULL_BASE_VERSION,
++                        target_version=version,
++                        name=name,
++                        dtype_name="bfloat16",
++                        global_shape=[4, 4],
++                        dst_slice=None,
++                        encoding=gap_byteplane.ENCODING_FULL_RAW,
++                        body=raw,
++                        adler32=gap_byteplane.adler32_u32(raw),
++                    )
++                _send_done(
++                    sock,
++                    stream_id=stream_id,
++                    base_version=gap_byteplane.FULL_BASE_VERSION,
++                    target_version=version,
++                    sender_rank=0,
++                    shard_count=2,
++                )
++
++        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
++        ok_updater = _FakeUpdater((True, "ok"))
++        ctx_ok = PluginWeightUpdateContext(
++            runners=[
++                ("target", SimpleNamespace(model=model, weight_updater=ok_updater))
++            ],
++            tp_rank=0,
++            tp_size=1,
++            state={tpu_delta_handlers._DELTA_RECEIVER_KEY: receiver},
++        )
++        _send_full(1)
++        final = tpu_delta_handlers.install(
++            context=ctx_ok,
++            payload={"target_version": 1, "h2d_chunk_bytes": 32},
++        )
++        self.assertEqual(ok_updater.calls, [["model.layers.0.w"]])
++        self.assertEqual([n for n, _ in final], ["model.layers.1.w"])
++        self.assertEqual(receiver.committed_version, 1)
++
++        bad_updater = _FakeUpdater((False, "chunk boom"))
++        ctx_bad = PluginWeightUpdateContext(
++            runners=[
++                ("target", SimpleNamespace(model=model, weight_updater=bad_updater))
++            ],
++            tp_rank=0,
++            tp_size=1,
++            state={tpu_delta_handlers._DELTA_RECEIVER_KEY: receiver},
++        )
++        _send_full(2)
++        with self.assertRaisesRegex(RuntimeError, "chunk boom"):
++            tpu_delta_handlers.install(
++                context=ctx_bad,
++                payload={"target_version": 2, "h2d_chunk_bytes": 32},
++            )
++        self.assertIsNone(receiver.committed_version)
++        self.assertFalse(receiver._in_h2d)
++
++        with self.assertRaisesRegex(ValueError, "h2d_chunk_bytes"):
++            receiver.install(target_version=1, h2d_chunk_bytes=True)
++
++    def test_registration_includes_stream_id(self) -> None:
++        stream_id = uuid.uuid4().hex
++        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
++        with patch.object(tpu_delta_receiver, "_register_endpoint") as mock_reg:
++            receiver = tpu_delta_receiver.TpuDeltaReceiver(
++                model=model,
++                controller_address="127.0.0.1:1234",
++                job_name="eng0",
++                stream_id=stream_id,
++                weight_shapes={"w": [4, 4]},
++                weight_dtypes={"w": "bfloat16"},
++                tp_size=1,
++                tp_rank=0,
++                ep_size=1,
++                ep_rank=0,
++                bind_ip="127.0.0.1",
++                register_with_controller=True,
++            )
++            self.addCleanup(receiver.shutdown)
++        mock_reg.assert_called_once()
++        self.assertEqual(mock_reg.call_args.args[1]["stream_id"], stream_id)
 +
 +    def test_handler_parallelism_validation(self) -> None:
 +        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
