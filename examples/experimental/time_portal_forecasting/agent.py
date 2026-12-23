@@ -35,11 +35,12 @@ MARKET_MIRRORS = re.compile(
 MARKET_TALK = re.compile(
     r"prediction[- ]?markets?\b|event contracts?\b|market[- ]probability|odds by site|\d\s?¢", re.IGNORECASE
 )
-# the layout of a market page: Yes 96% / No 4% / Volume: $15.7K
-MARKET_LISTING = re.compile(
-    r"\byes\b\W{0,12}\d{1,3}(\.\d+)?\s?%\W{0,20}(\d{1,3}%\W{0,9})?\bno\b|\d%\s?yes\b|\$[\d.,]+[km]?\s?vol\b|volume:?\s?\$[\d.,]+[km]\b",
-    re.IGNORECASE,
+# A market page lists Yes 96% / No 4% together with trading figures. A poll has only the percentages, and stays.
+YES_NO_ODDS = re.compile(
+    r"\byes\b\W{0,12}\d{1,3}(\.\d+)?\s?%\W{0,20}(\d{1,3}(\.\d+)?\s?%\W{0,9})?\bno\b|\d%\s?yes\b", re.IGNORECASE
 )
+TRADING = re.compile(r"\bvol(ume)?\b|\bliquidity\b|\bbettors\b|\btraders\b|\bpayout\b", re.IGNORECASE)
+MARKET_PAGE_NOTICE = "[page removed: it lists betting odds on this kind of question]"
 # odds usually follow the line that introduces them
 LINES_AFTER_MARKET_TALK = 2
 # not part of the archived web
@@ -106,9 +107,9 @@ def _is_market_talk(text: str) -> bool:
 
 def drop_market_lines(text: str) -> str:
     """Remove every line about prediction markets and the next two: news and poll pages quote the odds too. A text
-    laid out like a market page is removed as a whole."""
-    if MARKET_LISTING.search(text):
-        return ""
+    laid out like a market page is replaced by a notice."""
+    if YES_NO_ODDS.search(text) and TRADING.search(text):
+        return MARKET_PAGE_NOTICE
     kept = []
     skip = 0
     for line in text.splitlines():
@@ -129,7 +130,7 @@ def format_results(results: list[dict[str, Any]]) -> str:
         if _is_market_talk(f"{url} {title}") or MARKET_MIRRORS.search(url):
             continue
         snippet = drop_market_lines(result.get("snippet") or "")
-        if not snippet and result.get("snippet"):
+        if snippet == MARKET_PAGE_NOTICE:
             continue
         date = result.get("published_at") or "date unknown"
         text = clip(snippet, RESULT_CHARS)

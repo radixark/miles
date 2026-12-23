@@ -191,7 +191,7 @@ class TestTools:
     def test_market_odds_are_removed_from_both_tools(self, epochal: FakeEpochal):
         epochal.results = [
             {"title": "Odds", "url": "https://odds.example/a", "snippet": "Yes\n96%\nNo\n4%\nVolume: $15.7K"},
-            {"title": "Pot", "url": "https://odds.example/b", "snippet": "YES 52% 48% NO"},
+            {"title": "Pot", "url": "https://odds.example/b", "snippet": "YES 52% 48% NO\n8 bettors"},
             {"title": "Market", "url": "https://polymarket.com/x", "snippet": "91%"},
             {"title": "Polymarket odds hit 91%", "url": "https://news.example/a", "snippet": "A race."},
             {
@@ -206,6 +206,22 @@ class TestTools:
         epochal.output = b"Lead: 4 points\nKalshi:\n89%\n"
         output, _ = self._call("bash", '{"command": "curl x"}')
         assert output == "Lead: 4 points"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Referendum poll: Yes 51.6% No 48.4%",
+            "Token price up 3%\nVolume: $15.7K",
+            "Core inflation rose, yes 3% in May",
+        ],
+    )
+    def test_polls_and_prices_are_kept(self, text: str):
+        assert agent.drop_market_lines(text) == text
+
+    def test_a_market_page_leaves_a_notice(self, epochal: FakeEpochal):
+        epochal.output = b"Yes 96%\nNo 4%\nVolume: $15.7K\n"
+        output, _ = self._call("bash", '{"command": "curl x"}')
+        assert output == agent.MARKET_PAGE_NOTICE
 
     @pytest.mark.parametrize("site", ["Kalshi.com/m", "www.coinbase.com/predictions/x", "predictionmarketodds.com"])
     def test_market_sites_are_blocked(self, epochal: FakeEpochal, site: str):
