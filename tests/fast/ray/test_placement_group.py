@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2075,3 +2076,41 @@ class TestCoordinatedWeightUpdate:
         coordinator.publish.assert_not_awaited()
         actor.release_staged_weights.assert_not_awaited()
         inference.abort_update_weights.assert_awaited_once()
+
+    async def test_replay_export_does_not_consume_publish_timeout_budget(self, tmp_path) -> None:
+        from miles.ray.placement_group import update_weights
+
+        info = self._info()
+
+        async def _slow_export(_rollout_id: int, path: str) -> None:
+            await asyncio.sleep(0.12)
+            os.makedirs(path, exist_ok=True)
+
+        actor = MagicMock(
+            stage_weights=AsyncMock(return_value=self._staged_output()),
+            export_hf=AsyncMock(side_effect=_slow_export),
+            release_staged_weights=AsyncMock(),
+        )
+        coordinator = MagicMock(
+            controller_address="10.0.0.1:5000",
+            publish=AsyncMock(return_value=WeightUpdateOutput(weight_version=4, failed_cell_ids=())),
+        )
+        inference = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(return_value=[]),
+            abort_update_weights=AsyncMock(),
+        )
+        executor = MagicMock(set_weight_version=AsyncMock())
+
+        await update_weights(
+            self._args(update_weights_timeout=0.08, check_weight_update_replay_dir=str(tmp_path)),
+            actor,
+            executor,
+            inference,
+            rollout_id=3,
+            tpu_sync_coordinator=coordinator,
+        )
+
+        actor.export_hf.assert_awaited_once()
+        timeout_s = coordinator.publish.await_args.kwargs["timeout_s"]
+        assert 0.04 <= timeout_s <= 0.08
