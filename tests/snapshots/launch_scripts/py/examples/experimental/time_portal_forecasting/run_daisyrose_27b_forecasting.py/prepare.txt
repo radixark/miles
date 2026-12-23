@@ -1,0 +1,37 @@
+### 0
+mkdir -p /root/models /root/datasets
+
+### 1
+hf download RadixArk/DaisyRose-27B
+  --local-dir /root/models/DaisyRose-27B
+
+### 2
+PYTHONPATH=<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath torchrun
+  --nproc-per-node 8 <REPO_ROOT>/tools/convert_hf_to_torch_dist.py
+  --spec miles_plugins.models.qwen3_5 get_qwen3_5_spec
+  --disable-bias-linear
+  --qk-layernorm
+  --group-query-attention
+  --num-attention-heads 24
+  --num-query-groups 4
+  --kv-channels 256
+  --num-layers 64
+  --hidden-size 5120
+  --ffn-hidden-size 17408
+  --normalization RMSNorm
+  --apply-layernorm-1p
+  --position-embedding-type rope
+  --norm-epsilon 1e-6
+  --rotary-percent 0.25
+  --swiglu
+  --untie-embeddings-and-output-weights
+  --vocab-size 248320
+  --rotary-base 10000000
+  --attention-output-gate
+  --hf-checkpoint /root/models/DaisyRose-27B
+  --save /root/models/DaisyRose-27B_torch_dist 
+
+### 3
+python <REPO_ROOT>/examples/experimental/time_portal_forecasting/make_forecast_data.py
+  --questions <REPO_ROOT>/examples/experimental/time_portal_forecasting/example_questions.jsonl
+  --out /root/datasets/time-portal-forecasting/train.jsonl
