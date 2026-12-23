@@ -3128,6 +3128,38 @@ class TestTitoFixedTemplateConfiguration:
         assert args.chat_template_path is None
         assert args.apply_chat_template_kwargs == {"thinking_effort": "max"}
 
+    @pytest.mark.parametrize(
+        ("family", "parsers"),
+        [
+            ("qwen3", ("qwen3", "qwen")),
+            ("qwen38small", ("qwen3", "qwen3_coder")),
+            ("glm47", ("glm45", "glm47")),
+            ("deepseekv41", ("deepseek-v41", "deepseekv41")),
+        ],
+    )
+    def test_named_family_passes_its_parsers_to_the_engines(self, family, parsers):
+        args = self._parse(["--use-session-server", "--tito-model", family])
+        miles_validate_args(args)
+
+        assert (args.sglang_reasoning_parser, args.sglang_tool_call_parser) == parsers
+        base_args = SglangConfig.parse_args(args)[0].base_args
+        assert (base_args["reasoning_parser"], base_args["tool_call_parser"]) == parsers
+
+    @pytest.mark.parametrize(
+        "flag, value",
+        [("--sglang-reasoning-parser", "glm45"), ("--sglang-tool-call-parser", "glm47")],
+    )
+    def test_named_family_rejects_another_familys_parser(self, flag, value):
+        args = self._parse(["--use-session-server", "--tito-model", "qwen38small", flag, value])
+        with pytest.raises(ValueError, match=f"{flag}='{value}' disagrees with the parser"):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize("family", ["default", "kimi25", "inkling"])
+    def test_family_without_parsers_keeps_the_launch_values(self, family):
+        args = self._parse(["--use-session-server", "--tito-model", family, "--sglang-tool-call-parser", "qwen"])
+        miles_validate_args(args)
+        assert (args.sglang_reasoning_parser, args.sglang_tool_call_parser) == (None, "qwen")
+
     def test_named_family_rejects_custom_template(self):
         args = self._parse(
             [

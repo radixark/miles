@@ -54,7 +54,7 @@ from miles.utils.args.schema import reset_arg
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.config_snapshot.generated_value_registry import generated_value_registry
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
-from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType
+from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType, resolve_reasoning_and_tool_call_parser
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.file_arg_utils import resolve_file_arg
@@ -1603,6 +1603,14 @@ def miles_validate_args(args):
         user_kwargs = dict(args.apply_chat_template_kwargs or {})
         user_kwargs.update(resolved_kwargs)
         args.apply_chat_template_kwargs = user_kwargs
+
+        # Without its parsers an engine returns reasoning and tool calls as plain content, so an agent sees no
+        # tool call and the episode ends early without an error.
+        args.sglang_reasoning_parser, args.sglang_tool_call_parser = resolve_reasoning_and_tool_call_parser(
+            tito_model,
+            user_reasoning_parser=args.sglang_reasoning_parser,
+            user_tool_call_parser=args.sglang_tool_call_parser,
+        )
 
     if args.chat_template_path is not None:
         if not os.path.isfile(args.chat_template_path):
