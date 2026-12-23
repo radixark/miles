@@ -120,3 +120,32 @@ async def test_initial_http_client_observes_the_first_controller_topology(monkey
         await worker.init()
 
     assert observed == [(2, 4)]
+
+
+async def test_generate_rollout_data_skips_controller_refresh_when_disabled() -> None:
+    """Draining while an overlapped weight update holds context_lock reuses the cached inference state."""
+    worker = object.__new__(RolloutExecutor)
+    worker.args = RolloutConfig.slice_from(parse_megatron_test_config())
+    worker.args.inference_runtime_mut_state.set_(InferenceRuntimeImmutState(engine_count=4, gpu_count=8))
+    worker.use_legacy_rollout_v1 = False
+    worker._weight_versions_of_model_id = {}
+    worker._rollouts_since_publish_of_model_id = defaultdict(int)
+    worker.data_source = SimpleNamespace()
+    worker._inference_controller_provider = SimpleNamespace(
+        get_handle=lambda _name: (_ for _ in ()).throw(AssertionError("controller must not be queried"))
+    )
+
+    async def generate(_input: RolloutFnInput) -> NoReturn:
+        raise RuntimeError("plugin boundary reached")
+
+    worker.generate_rollout = generate
+    with pytest.raises(RuntimeError, match="plugin boundary reached"):
+        await worker._generate_rollout_data(rollout_id=0, trainer_model_id=None, refresh_inference_state=False)
+
+    assert (
+        worker.args.inference_runtime_mut_state.engine_count,
+        worker.args.inference_runtime_mut_state.gpu_count,
+    ) == (
+        4,
+        8,
+    )

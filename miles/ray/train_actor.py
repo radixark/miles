@@ -64,6 +64,7 @@ class StagedWeights:
 
     manifest: tuple[tuple[str, tuple[int, ...], str], ...]
     num_trainer_ranks: int
+    skip_d2h: bool = False
 
 
 @dataclass(frozen=True)
@@ -390,6 +391,7 @@ class TrainRayActor(NodeProbeMixin):
         controller_address: str,
         *,
         export_dir: str | None = None,
+        d2h_and_unbind: bool = False,
     ) -> WeightUpdateOutput:
         """Stage trainer weights for an orchestrator-coordinated transfer."""
         raise NotImplementedError(f"{type(self).__name__} does not support coordinated weight staging")

@@ -60,7 +60,7 @@ class FakeRolloutExecutor:
         self.released: list[int] = []
         self.release = FakeRemoteMethod(self._release)
 
-    async def _get(self, rollout_id: int) -> RolloutDataPack:
+    async def _get(self, rollout_id: int, *, refresh_inference_state: bool = True) -> RolloutDataPack:
         self.events.append(f"generate_start:{rollout_id}")
         if (gate := self.generation_gates.get(rollout_id)) is not None:
             await gate.wait()

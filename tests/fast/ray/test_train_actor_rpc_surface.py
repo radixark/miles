@@ -135,6 +135,14 @@ class TestWhatATrainStepSendsAndReturns:
         assert restored == output
         assert len({output, restored}) == 1
 
+        staged_skip = StagedWeights(
+            manifest=(("model.layers.0.weight", (8, 16), "bfloat16"),),
+            num_trainer_ranks=4,
+            skip_d2h=True,
+        )
+        output_skip = WeightUpdateOutput(weight_version=4, failed_cell_ids=(), staged_weights=staged_skip)
+        assert spec.serializer.decode_result(spec.serializer.encode_result(output_skip)) == output_skip
+
     def test_release_staged_weights_accepts_optional_metrics_over_rpc(self):
         spec = collect_rpc_method_specs(TrainRayActor)["release_staged_weights"]
         metrics = {"tpu_sync/d2h_net_s": 1.25, "tpu_sync/engine_install_s": 0.5}
