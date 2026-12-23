@@ -958,22 +958,50 @@ def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
             assert [m[0] for m in e0_msgs] == [gap_byteplane.MSG_SHARD, gap_byteplane.MSG_SYNC_DONE]
             assert [m[0] for m in e1_msgs] == [gap_byteplane.MSG_SHARD, gap_byteplane.MSG_SYNC_DONE]
 
-            # Fallback to direct fanout when any engine lacks supports_relay or lane layouts differ.
-            for engines in (
+            # Fallback to direct fanout when any engine lacks supports_relay.
+            _reset_received({"e0": 2, "e1": 2})
+            proto.connect(
                 [_make_engine("e0", supports_relay=True), _make_engine("e1", supports_relay=False)],
+                [1, 1],
+                [0, 1],
+                ["e0", "e1"],
+                None,
+                proto.required_placement,
+                "all",
+            )
+            assert proto.begin_sync(3, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert handler_errors == []
+            assert "relay_next_by_tp" not in seen_begin["e0"]
+            assert "relay_next_by_tp" not in seen_begin["e1"]
+            e0_msgs, e1_msgs = _snapshot("e0"), _snapshot("e1")
+            assert [m[0] for m in e0_msgs] == [gap_byteplane.MSG_SHARD, gap_byteplane.MSG_SYNC_DONE]
+            assert [m[0] for m in e1_msgs] == [gap_byteplane.MSG_SHARD, gap_byteplane.MSG_SYNC_DONE]
+
+            # Differing lane layouts disable ring relay; mixed ep_size is rejected loudly.
+            proto._endpoint_table["e0"] = [
+                {"data_addr": "e0:0", "tp_rank": 0, "tp_size": 2, "ep_rank": 0, "ep_size": 2, "supports_relay": True},
+                {"data_addr": "e0:1", "tp_rank": 1, "tp_size": 2, "ep_rank": 1, "ep_size": 2, "supports_relay": True},
+            ]
+            proto._endpoint_table["e1"] = [
+                {"data_addr": "e1:0", "tp_rank": 0, "tp_size": 2, "ep_rank": 1, "ep_size": 2, "supports_relay": True},
+                {"data_addr": "e1:1", "tp_rank": 1, "tp_size": 2, "ep_rank": 0, "ep_size": 2, "supports_relay": True},
+            ]
+            assert not proto._can_relay_full(list(proto.cell_updaters_of_cell_id.values()))
+            proto.connect(
                 [_make_engine("e0", ep_rank=0, ep_size=1), _make_engine("e1", ep_rank=0, ep_size=2)],
-            ):
-                _reset_received({"e0": 2, "e1": 2})
-                proto.connect(engines, [1, 1], [0, 1], ["e0", "e1"], None, proto.required_placement, "all")
-                assert proto.begin_sync(3, lambda **_: iter(()))
-                proto.send_bucket([("w", w1)])
+                [1, 1],
+                [0, 1],
+                ["e0", "e1"],
+                None,
+                proto.required_placement,
+                "all",
+            )
+            assert proto.begin_sync(3, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            with pytest.raises(RanksFailedError, match="mixed rollout ep_size"):
                 proto.after_base_weights()
-                assert handler_errors == []
-                assert "relay_next_by_tp" not in seen_begin["e0"]
-                assert "relay_next_by_tp" not in seen_begin["e1"]
-                e0_msgs, e1_msgs = _snapshot("e0"), _snapshot("e1")
-                assert [m[0] for m in e0_msgs] == [gap_byteplane.MSG_SHARD, gap_byteplane.MSG_SYNC_DONE]
-                assert [m[0] for m in e1_msgs] == [gap_byteplane.MSG_SHARD, gap_byteplane.MSG_SYNC_DONE]
 
             # Under FT, partial init_receiver and begin_receive failures drop the bad engine and send directly.
             ft_proto = UpdateWeightTpuDelta(_args(ft_components=("weight_update",)))
