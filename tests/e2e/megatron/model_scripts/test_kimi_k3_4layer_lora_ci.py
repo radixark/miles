@@ -5,7 +5,7 @@ from tests.ci.ci_register import register_cuda_ci, register_rocm_ci
 from tests.ci.metric_history import register_ci_gate
 
 register_cuda_ci(
-    est_time=400,
+    est_time=1000,
     suite="stage-c-8-gpu-h200",
     labels=["megatron", "model-scripts", "lora"],
     hardware=["hopper", "blackwell"],
@@ -13,7 +13,7 @@ register_cuda_ci(
 )
 register_rocm_ci(
     est_time=400,
-    suite="nightly-stage-c-8-gpu-mi350",
+    suite="stage-c-8-gpu-mi350",
     labels=["megatron", "model-scripts", "lora"],
 )
 
@@ -21,11 +21,14 @@ register_ci_gate(metric_key="train/grad_norm")
 register_ci_gate(metric_key="train/ppo_kl")
 register_ci_gate(metric_key="train/train_rollout_logprob_abs_diff")
 register_ci_gate(metric_key="train/train_rollout_kl")
-register_ci_gate(metric_key="rollout/raw_reward")
+# deterministic_random scores each sample by a hash bit, so raw_reward is a coin flip over 16
+# samples with nothing to regress; track it instead of judging it
+register_ci_gate(metric_key="rollout/raw_reward", constraint=None)
+register_ci_gate(metric_key="perf/actor_train_mfu")
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         model_name="Kimi-K3-4layer-64experts",
         train_mode="lora",
         mode="normal",

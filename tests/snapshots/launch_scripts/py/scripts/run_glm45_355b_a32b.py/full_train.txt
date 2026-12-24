@@ -21,7 +21,7 @@ hf download
   --local-dir /root/datasets/aime-2025
 
 ### 5
-[multi_node num_nodes=None] PYTHONPATH=<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath torchrun
+[multi_node num_nodes=1] PYTHONPATH=<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath torchrun
   --nproc-per-node 4
   --master-addr {{master_addr}}
   --master-port 23456
@@ -124,8 +124,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --ref-load /root/local_data/GLM-4.5_torch_dist
   --load /root/shared_data/260101-000000-000/checkpoints
   --save /root/shared_data/260101-000000-000/checkpoints
-  --save-interval 10
-  --save-retain-interval 10 
+  --save-interval 10 
   --label-key label
   --apply-chat-template
   --rollout-shuffle
@@ -190,8 +189,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --actor-num-gpus-per-node 4
   --num-gpus-per-node 4
   --colocate
-  --use-fault-tolerance
   --dump-details /root/shared_data/260101-000000-000/dump_details
-  --disable-weights-backuper
   --router-health-success-threshold 1
   --router-health-check-interval-secs 15   
+  --deploy-component all

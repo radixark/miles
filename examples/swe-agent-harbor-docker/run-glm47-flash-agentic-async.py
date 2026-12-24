@@ -279,8 +279,7 @@ def execute(args: ScriptArgs):
         f"--sglang-context-length {_sglang_context_length(args)} "
         f"--sglang-tp-size {sglang_world_size} "
         f"--sglang-ep-size {sglang_world_size} "
-        "--sglang-enable-dp-attention "
-        f"--sglang-dp-size {sglang_attn_dp_size} "
+        f"--sglang-attn-dp-size {sglang_attn_dp_size} "
         "--sglang-moe-dense-tp-size 1 "
         "--sglang-enable-dp-lm-head "
         f"--sglang-max-running-requests {sglang_world_size * sglang_decode_max_bs // sglang_attn_tp_size} "
@@ -322,7 +321,6 @@ def execute(args: ScriptArgs):
         f"--num-gpus-per-node {args.num_gpus_per_node} "
         f"--rollout-num-gpus {rollout_gpus} "
         "--grad-reduce-in-bf16 "
-        "--use-fault-tolerance "
         f"--rollout-health-check-first-wait {args.rollout_health_check_first_wait} "
     )
     if args.accumulate_allreduce_grads_in_fp32:

@@ -108,15 +108,24 @@ class TestDoProxy:
     def test_unreachable_backend_is_a_502(self):
         result = _proxy_to(f"http://127.0.0.1:{find_available_port(33100)}", "echo")
 
-        assert result["status_code"] == 502
+        assert (result["status_code"], result["transport_error"]) == (502, "connect")
         assert json.loads(result["response_body"])["error"].startswith("backend transport error: ")
 
     def test_header_value_with_a_line_break_is_a_502(self, echo_backend):
         """The routing key is the session id from a decoded URL path, so it can carry CR/LF."""
         result = _proxy_to(echo_backend, "echo", headers={"X-SMG-Routing-Key": "a\r\nX-Injected: 1"})
 
-        assert result["status_code"] == 502
+        assert (result["status_code"], result["transport_error"]) == (502, None)
         assert json.loads(result["response_body"])["error"].startswith("backend transport error: ValueError")
+
+    def test_timeout_is_not_retried_as_a_transport_error(self, echo_backend, monkeypatch):
+        def raise_timeout(*_args, **_kwargs):
+            raise aiohttp.ServerTimeoutError("timed out")
+
+        monkeypatch.setattr(aiohttp.ClientSession, "request", raise_timeout)
+        result = _proxy_to(echo_backend, "echo")
+
+        assert (result["status_code"], result["transport_error"]) == (502, None)
 
     def test_netrc_adds_no_credentials(self, echo_backend, monkeypatch, tmp_path):
         """httpx never read ~/.netrc; a matching entry must neither replace nor clash with the client's header."""
@@ -148,7 +157,8 @@ class TestDoProxy:
             finally:
                 upstream.close()
 
-        assert asyncio.run(run())["status_code"] == 502
+        result = asyncio.run(run())
+        assert (result["status_code"], result["transport_error"]) == (502, "other")
 
     def test_backend_that_stops_reading_the_upload_is_a_502(self):
         async def run():

@@ -1,6 +1,7 @@
 import argparse
 import ast
 import importlib.util
+import os
 import sys
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
@@ -8,8 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from miles.utils.arguments import get_miles_extra_args_provider
 from miles.utils.debug_utils.run_megatron.worker.script_args import WORKER_SCRIPT_ARGS_BRIDGE
-from miles_plugins.models.deepseek_v4.arguments import add_dsv4_arguments
+from miles.utils.workers.argv_utils import with_relax_parser_required_args
+from miles.utils.workers.serving.utils import override_argv
 from miles_plugins.models.glm5.arguments import (
     MEGATRON_DSA_SPEC,
     MILES_DSA_SPEC,
@@ -27,8 +30,16 @@ def _args(**overrides):
         allgather_cp=False,
         dsa_kernel_backend="cudnn",
         dsa_indexer_loss_coeff=None,
-        miles_dsa_topk_backend="torch",
+        miles_dsa_topk_backend="canonical",
         cp_comm_type=None,
+        moe_router_load_balancing_type="aux_loss",
+        moe_aux_loss_coeff=0.0,
+        moe_z_loss_coeff=None,
+        true_on_policy_mode=False,
+        debug_disable_optimizer=False,
+        multi_lora_n_adapters=0,
+        rope_type=None,
+        multi_latent_attention=True,
     )
     return Namespace(**(values | overrides))
 
@@ -40,7 +51,7 @@ def _hf_config(**overrides):
 
 def test_default_preserves_the_existing_miles_path():
     args = add_dsa_arguments(ArgumentParser()).parse_args([])
-    assert vars(args) == {"dsa_impl": "miles", "miles_dsa_topk_backend": "torch", "cp_comm_type": None}
+    assert vars(args) == {"dsa_impl": "miles", "miles_dsa_topk_backend": "canonical", "cp_comm_type": None}
     before = vars(args).copy()
     normalize_dsa_args(args, None)
     assert vars(args) == before
@@ -107,6 +118,8 @@ def test_explicit_indexer_training_objective_is_preserved(loss_coeff):
         ({"context_parallel_size": 2, "allgather_cp": True}, "uses zigzag CP token partitioning"),
         ({"cp_comm_type": ["p2p"]}, "requires --cp-comm-type allgather"),
         ({"cp_comm_type": ["allgather", "a2a"]}, "requires --cp-comm-type allgather"),
+        ({"use_indexer_replay": True}, "does not support --use-indexer-replay"),
+        ({"use_rollout_indexer_replay": True}, "does not support --use-indexer-replay"),
     ],
     ids=[
         "negative-loss",
@@ -116,6 +129,8 @@ def test_explicit_indexer_training_objective_is_preserved(loss_coeff):
         "contiguous-cp",
         "explicit-p2p",
         "mixed-cp",
+        "indexer-replay",
+        "rollout-indexer-replay",
     ],
 )
 def test_incompatible_native_configuration_fails_early(overrides, message):
@@ -156,6 +171,15 @@ def megatron_defaults(monkeypatch):
         sys.modules, "megatron.training.arguments", SimpleNamespace(parse_args=None, validate_args=None)
     )
     monkeypatch.setitem(
+        sys.modules,
+        "megatron.core.transformer.transformer_config",
+        SimpleNamespace(
+            TransformerConfig=SimpleNamespace(
+                moe_router_load_balancing_type="aux_loss", moe_aux_loss_coeff=0.0, moe_z_loss_coeff=None
+            )
+        ),
+    )
+    monkeypatch.setitem(
         sys.modules, "miles.utils.hf_utils.config", SimpleNamespace(load_hf_config=lambda path: _hf_config())
     )
     path = Path(__file__).resolve().parents[4] / "miles/backends/megatron_utils/arguments.py"
@@ -194,35 +218,55 @@ def test_shared_parser_normalizes_omitted_cp_without_overriding_explicit_setting
 
 
 @pytest.mark.parametrize("argv,implementation", [([], "miles"), (["--dsa-impl", "megatron"], "megatron")])
-def test_worker_parser_registers_dsa_arguments(argv, implementation):
+def test_worker_parser_registers_dsa_arguments(
+    argv: list[str], implementation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker forwards DSA arguments into its shared production parser."""
     # Exercise the real registrar without importing the worker's GPU startup stack.
     path = Path(__file__).resolve().parents[4] / "miles/utils/debug_utils/run_megatron/worker/main.py"
     tree = ast.parse(path.read_text())
-    registrar = next(
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_register_worker_arguments"
+    parser_function = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_parse_args"
     )
+    parsed = []
+
+    def parse_model_args() -> None:
+        parser = ArgumentParser()
+        parser.add_argument("--cp-comm-type", nargs="+", default=["p2p"])
+        get_miles_extra_args_provider()(parser)
+        with with_relax_parser_required_args(parser):
+            parsed.append(parser.parse_args())
+        raise RuntimeError("parser inspected")
+
     namespace = {
         "argparse": argparse,
+        "os": os,
         "WORKER_SCRIPT_ARGS_BRIDGE": WORKER_SCRIPT_ARGS_BRIDGE,
-        "add_dsv4_arguments": add_dsv4_arguments,
-        "add_dsa_arguments": add_dsa_arguments,
+        "_WorkerInputs": SimpleNamespace,
+        "override_argv": override_argv,
+        "parse_args": parse_model_args,
     }
-    exec(compile(ast.Module(body=[registrar], type_ignores=[]), str(path), "exec"), namespace)
-    parser = ArgumentParser()
-    parser.add_argument("--cp-comm-type", nargs="+", default=["p2p"])
-    namespace["_register_worker_arguments"](parser)
-    args = parser.parse_args(
+    exec(compile(ast.Module(body=[parser_function], type_ignores=[]), str(path), "exec"), namespace)
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
+            "worker",
             "--script-hf-checkpoint",
             "/hf",
             "--script-token-ids-file",
             "/tokens.json",
             "--miles-dsa-topk-backend",
             "flashinfer",
-        ]
-        + argv
+            *argv,
+        ],
     )
+    with pytest.raises(RuntimeError, match="parser inspected"):
+        namespace["_parse_args"]()
+    [args] = parsed
     assert args.dsa_impl == implementation
     assert args.miles_dsa_topk_backend == "flashinfer"
     assert args.cp_comm_type is None
-    assert WORKER_SCRIPT_ARGS_BRIDGE.from_namespace(args).hf_checkpoint == Path("/hf")
+    assert args.hf_checkpoint == "/hf"

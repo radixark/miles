@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 
 from miles.rollout.generate_utils.openai_endpoint_utils import OpenAIEndpointTracer
+from miles.rollout.session.errors import SessionContractError
 from miles.rollout.session.samples.codec import (
     COMPUTED_FIELDS,
     COMPUTED_FIELDS_V2,
@@ -28,7 +29,8 @@ from miles.rollout.session.samples.codec import (
     encode_samples,
 )
 from miles.rollout.session.types import SessionServerInstance
-from miles.utils.http_utils import post_buffer_no_retry
+from miles.utils.http_utils import PostStatusError, post_buffer_no_retry
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
 
 
@@ -70,6 +72,9 @@ async def test_create_reads_session_server_instance_id_from_args(monkeypatch, cr
     args = SimpleNamespace(
         session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345", instance_id="server-instance-123")],
         use_sampling_support_replay=expected_payload.get("top_p", 1.0) < 1.0 or expected_payload.get("top_k", -1) > 0,
+        use_session_server=False,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         rollout_temperature=expected_payload.get("temperature", 1.0),
         rollout_top_p=expected_payload.get("top_p", 1.0),
         rollout_top_k=expected_payload.get("top_k", -1),
@@ -93,6 +98,10 @@ async def test_create_without_instance_id_on_args(monkeypatch):
     args = SimpleNamespace(
         session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345")],
         use_sampling_support_replay=False,
+        use_session_server=False,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
+        rollout_temperature=1.0,
     )
     tracer = await OpenAIEndpointTracer.create(args)
 
@@ -123,6 +132,10 @@ async def test_create_distributes_sessions_across_port_range(monkeypatch):
     args = SimpleNamespace(
         session_server_instances=[SessionServerInstance(addr=f"127.0.0.1:{port}") for port in ports],
         use_sampling_support_replay=False,
+        use_session_server=False,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
+        rollout_temperature=1.0,
     )
 
     chosen_ports = set()
@@ -167,6 +180,10 @@ class TestOpenAIEndpointTracerCreate:
                 SessionServerInstance(addr="10.0.0.2:5005", instance_id="instance-b"),
             ],
             use_sampling_support_replay=False,
+            use_session_server=False,
+            session_server_auth=False,
+            session_server_auth_token_file=None,
+            rollout_temperature=1.0,
         )
         tracer = await OpenAIEndpointTracer.create(args)
 
@@ -188,22 +205,61 @@ class TestOpenAIEndpointTracerCreate:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("extra_key", "expected_body"),
-        [(None, {"evaluation": False}), ("train:-:7", {"evaluation": False, "extra_key": "train:-:7"})],
-        ids=["unkeyed", "keyed"],
+        ("extra_key", "priority", "expected_body"),
+        [
+            (None, None, {"evaluation": False}),
+            ("train:-:7", None, {"evaluation": False, "extra_key": "train:-:7"}),
+            (None, 0, {"evaluation": False, "priority": 0}),
+        ],
+        ids=["defaults", "extra_key", "priority"],
     )
     async def test_create_posts_the_extra_key_for_the_server_to_lock_on_the_session(
-        self, monkeypatch, extra_key, expected_body
+        self, monkeypatch, extra_key, priority, expected_body
     ):
-        """The extra key travels in the POST /sessions body, and no key posts {} so the server stores none."""
+        """Optional extra_key and priority travel in POST /sessions only when set."""
         bodies = self._capture_session_posts(monkeypatch)
 
         await OpenAIEndpointTracer.create(
             SimpleNamespace(
                 session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345")],
                 use_sampling_support_replay=False,
+                use_session_server=False,
+                session_server_auth=False,
+                session_server_auth_token_file=None,
+                rollout_temperature=1.0,
             ),
             extra_key=extra_key,
+            priority=priority,
+        )
+
+        assert bodies == [expected_body]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fit", "max_seq_len", "expected_body"),
+        [
+            (True, 4096, {"evaluation": False, "max_seq_len": 4096}),
+            (False, 4096, {"evaluation": False}),
+            (True, None, {"evaluation": False}),
+        ],
+        ids=["fitted", "flag_off", "no_limit"],
+    )
+    async def test_create_posts_the_sample_limit_only_under_session_fit_max_seq_len(
+        self, monkeypatch, fit, max_seq_len, expected_body
+    ):
+        bodies = self._capture_session_posts(monkeypatch)
+
+        await OpenAIEndpointTracer.create(
+            SimpleNamespace(
+                session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345")],
+                use_sampling_support_replay=False,
+                use_session_server="v2",
+                session_server_auth=False,
+                session_server_auth_token_file=None,
+                session_fit_max_seq_len=fit,
+                rollout_temperature=1.0,
+            ),
+            max_seq_len=max_seq_len,
         )
 
         assert bodies == [expected_body]
@@ -229,6 +285,10 @@ class TestOpenAIEndpointTracerCreate:
                 SessionServerInstance(addr="10.0.0.2:5005", external_addr="100.64.0.2:5005"),
             ],
             use_sampling_support_replay=False,
+            use_session_server=False,
+            session_server_auth=False,
+            session_server_auth_token_file=None,
+            rollout_temperature=1.0,
         )
         tracer = await OpenAIEndpointTracer.create(args)
 
@@ -249,6 +309,10 @@ class TestOpenAIEndpointTracerCreate:
         args = SimpleNamespace(
             session_server_instances=[SessionServerInstance(addr="10.0.0.1:5005")],
             use_sampling_support_replay=False,
+            use_session_server=False,
+            session_server_auth=False,
+            session_server_auth_token_file=None,
+            rollout_temperature=1.0,
         )
         tracer = await OpenAIEndpointTracer.create(args)
 
@@ -256,10 +320,10 @@ class TestOpenAIEndpointTracerCreate:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "instances_kwargs", [{}, {"session_server_instances": None}, {"session_server_instances": []}]
+        "instances_kwargs", [{"session_server_instances": None}, {"session_server_instances": []}]
     )
     async def test_create_without_session_server_instances_raises_before_post(self, monkeypatch, instances_kwargs):
-        """create() raises a RuntimeError pointing at --use-session-server and issues no HTTP request when session_server_instances is absent, null or empty."""
+        """create() raises a RuntimeError pointing at --use-session-server and issues no HTTP request when session_server_instances is null or empty."""
         posted: list[str] = []
 
         async def fake_post(url: str, payload: dict, action: str = "post"):
@@ -285,6 +349,7 @@ class TestOpenAIEndpointTracerCreate:
         args = SimpleNamespace(
             session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345")],
             use_sampling_support_replay=True,
+            use_session_server=False,
             rollout_temperature=1.0,
             rollout_top_p=0.95,
             rollout_top_k=32,
@@ -384,11 +449,18 @@ async def test_collect_samples_decoding_does_not_block_event_loop(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_collect_samples_non_2xx_raises_with_body_and_still_deletes(monkeypatch):
-    calls = _CollectCalls(monkeypatch, post_outcome=RuntimeError("422: trim_count 2 exceeds allowed=1"))
-    with pytest.raises(RuntimeError, match="trim_count 2 exceeds allowed=1"):
+@pytest.mark.parametrize(
+    ("status", "expected_error"),
+    [(422, PostStatusError), (SessionContractError.status_code, NonRetryableError)],
+    ids=["assembly-error", "session-contract"],
+)
+async def test_collect_samples_non_2xx_raises_with_body_and_still_deletes(monkeypatch, status, expected_error):
+    """A broken session contract comes back as NonRetryableError, which stops the rollout; other errors cost the sample."""
+    url = "http://127.0.0.1:12345/sessions/sid-1/samples"
+    calls = _CollectCalls(monkeypatch, post_outcome=PostStatusError(url, status, "trim_count 2 exceeds allowed=1"))
+    with pytest.raises(expected_error, match="trim_count 2 exceeds allowed=1"):
         await _tracer().collect_samples(Sample(), max_seq_len=7)
-    assert calls.calls[-1] == "DELETE http://127.0.0.1:12345/sessions/sid-1"
+    assert calls.calls[-1] == "DELETE http://127.0.0.1:12345/sessions/sid-1?samples_received=false"
 
 
 @pytest.mark.asyncio
@@ -398,7 +470,16 @@ async def test_collect_samples_timeout_raises_and_still_deletes(monkeypatch):
     calls = _CollectCalls(monkeypatch, post_outcome=asyncio.TimeoutError())
     with pytest.raises(asyncio.TimeoutError):
         await _tracer().collect_samples(Sample(), max_seq_len=7)
-    assert calls.calls[-1] == "DELETE http://127.0.0.1:12345/sessions/sid-1"
+    # The server may have built the reply; without it, the session deletes what it handed over too.
+    assert calls.calls[-1] == "DELETE http://127.0.0.1:12345/sessions/sid-1?samples_received=false"
+
+
+@pytest.mark.asyncio
+async def test_collect_samples_undecodable_reply_counts_as_not_received(monkeypatch):
+    calls = _CollectCalls(monkeypatch, post_outcome=b"not a samples reply")
+    with pytest.raises(ValueError):
+        await _tracer().collect_samples(Sample(), max_seq_len=7)
+    assert calls.calls[-1] == "DELETE http://127.0.0.1:12345/sessions/sid-1?samples_received=false"
 
 
 @pytest.mark.asyncio
@@ -505,8 +586,9 @@ _ERROR_BODY = b"cursor 3 != len(accumulated_token_ids) 4"
 )
 async def test_post_buffer_no_retry_does_not_retry_and_carries_body(reply):
     async with _ReplyServer(reply) as server:
-        with pytest.raises(RuntimeError, match="422.*cursor 3"):
+        with pytest.raises(PostStatusError, match="422.*cursor 3") as raised:
             await post_buffer_no_retry(server.url, {}, timeout=5)
+    assert (raised.value.status, raised.value.body) == (422, _ERROR_BODY.decode())
     assert len(server.requests) == 1
 
 
@@ -714,6 +796,8 @@ async def test_create_selects_wire_fields_by_session_server_version(monkeypatch)
         return SimpleNamespace(
             session_server_instances=[SessionServerInstance(addr="127.0.0.1:7000")],
             use_session_server=version,
+            session_server_auth=False,
+            session_server_auth_token_file=None,
             use_sampling_support_replay=top_p < 1.0 or top_k > 0,
             rollout_temperature=1.0,
             rollout_top_p=top_p,

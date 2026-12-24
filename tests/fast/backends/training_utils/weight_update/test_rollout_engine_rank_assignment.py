@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch.distributed as dist
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 from miles.backends.training_utils.parallel import GroupInfo
@@ -16,6 +17,8 @@ from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_
     assign_rollout_engine_ranks,
     assign_rollout_engine_ranks_for_data_replica,
 )
+
+register_cpu_ci(est_time=40, suite="stage-b-cpu", labels=["weight-update"])
 
 
 def _targets_of(assignments: list[RolloutEngineRankAssignment]) -> list[tuple[int, int]]:
@@ -115,12 +118,12 @@ def _assert_one_writer_per_rollout_engine_rank(gathered: list, *, gather_pp: boo
             assert set(writers) == all_targets and set(writers.values()) == {1}
 
 
-@pytest.mark.parametrize("ungathered", ["gather_tp", "gather_ep"])
+@pytest.mark.parametrize("ungathered", ["gather_tp", "gather_ep", "gather_fsdp"])
 def test_ranks_are_data_replicas_only_with_tp_and_ep_gathered(ungathered: str):
-    """A rank holding its own TP or EP shard does not hold the data its PP peers hold."""
+    """A rank holding its own TP, EP, or FSDP shard does not hold the data its PP peers hold."""
     placement = WeightUpdatePlacement(gather_pp=True, **{ungathered: False})
 
-    with pytest.raises(AssertionError, match="TP and EP are gathered"):
+    with pytest.raises(AssertionError, match="TP, EP and FSDP are gathered"):
         get_data_replica_rank_and_size(SimpleNamespace(), placement)
 
 

@@ -292,9 +292,9 @@ class TestContract:
 
         assert rendered == shared
 
-    def test_the_library_chart_owns_every_section_but_the_shared_memory_one(self):
-        """Only miles-run has pods that run a collective, so that one helper stays with the run chart."""
+    def test_the_library_chart_owns_every_section_but_the_rdma_request(self):
+        """A run pod and a workbench holding GPUs both mount /dev/shm; which pods ask for RDMA differs per chart."""
         library = (LIBRARY_CHART / "templates" / "_infra.tpl").read_text()
         shared = set(json.loads(SHARED_INFRA_SCHEMA_PATH.read_text())["properties"]["infra"]["properties"])
 
-        assert {section for section in shared if f".Values.infra.{section}" in library} == shared - {"devShm"}
+        assert {section for section in shared if f".Values.infra.{section}" in library} == shared - {"rdmaResource"}

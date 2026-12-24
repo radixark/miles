@@ -1,23 +1,26 @@
+import asyncio
 import logging
 import time
 from copy import deepcopy
+from functools import partial
 
 import orjson
 from starlette.responses import Response
 
 from miles.rollout.session.core import (
     JSON_MEDIA_TYPE,
-    ProxyRequest,
     SessionCore,
+    _add_session_priority,
     _chat_client_response,
     _render_json,
     _samples_response,
     extract_completion,
     proxy_result_to_response,
 )
-from miles.rollout.session.errors import SessionNotFoundError, TokenizationError
+from miles.rollout.session.errors import OutputStoreContractError, SessionNotFoundError, TokenizationError
 from miles.rollout.session.request_args import filter_turn_args, parse_chat_request
 from miles.rollout.session.samples.codec import COMPUTED_FIELDS_V2, ROLLOUT_SAMPLING_MASK_FIELDS, encode_samples
+from miles.rollout.session.token_space import adopt_token_space_prompt, prepare_token_space_request
 from miles.rollout.session.types import GetSessionResponse, SessionRecord
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY, build_session_rollout_metrics
 from miles.rollout.session.v2.session_state import (
@@ -28,6 +31,7 @@ from miles.rollout.session.v2.session_state import (
 )
 from miles.rollout.session.v2.utils import build_leaf_material, tree_metadata
 from miles.utils.function_registry import load_function
+from miles.utils.output_store.plan import StorePlanError
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +42,23 @@ class SessionCoreV2(SessionCore):
     transport shell (health, create/delete, raw proxy)."""
 
     def __init__(
-        self, backend, registry: SessionRegistryV2, config, session_server_instance_id=None, *, use_addition_r3=False
+        self,
+        backend,
+        registry: SessionRegistryV2,
+        config,
+        session_server_instance_id=None,
+        *,
+        use_addition_r3=False,
+        output_store=None,
     ):
-        super().__init__(backend, registry, config, session_server_instance_id, use_addition_r3=use_addition_r3)
+        super().__init__(
+            backend,
+            registry,
+            config,
+            session_server_instance_id,
+            use_addition_r3=use_addition_r3,
+            output_store=output_store,
+        )
         # Import-path only in production: function_registry is process-local.
         self.sample_picker = load_function(config.session_sample_picker_path, sync_required=True)
         self.sample_postprocessor = load_function(config.session_sample_postprocessor_path, sync_required=True)
@@ -57,7 +75,7 @@ class SessionCoreV2(SessionCore):
         if mismatch is not None:
             metadata["tito_session_mismatch"] = mismatch
         latest = session.latest()
-        metadata["accumulated_token_ids"] = latest.token_ids if latest is not None else []
+        metadata["accumulated_token_ids"] = list(latest.token_ids) if latest is not None else []
         metadata["max_trim_tokens"] = self.registry.tito_tokenizer.max_trim_tokens
         metadata["tree"] = tree_metadata(session)
         metadata["turn_args"] = filter_turn_args(latest.turn_args) if latest is not None else {}
@@ -81,11 +99,36 @@ class SessionCoreV2(SessionCore):
         """Samples op: assemble one raw sample per leaf, then run the
         pick/post-process hook pipeline and encode the result.
 
-        Synchronous on the server loop (no await), so the session read cannot
-        interleave with chat commits. Deterministic assembly/hook failures map
-        to 422; unknown exceptions propagate.
+        The worker reads a snapshot, never the live tree. Deterministic
+        assembly/hook failures map to 422, a broken output store contract to
+        ``OutputStoreContractError``; unknown exceptions propagate.
         """
         session = self.registry.get_session(session_id)
+        async with session.lock:
+            if session.closing:
+                raise SessionNotFoundError(f"session not found: session_id={session_id}")
+            if session.store_refs.contract_error is not None:
+                raise OutputStoreContractError(session.store_refs.contract_error)
+            snapshot = session.snapshot()
+        return await asyncio.get_running_loop().run_in_executor(
+            self._sample_executor,
+            partial(
+                self._collect_samples,
+                session_id,
+                snapshot,
+                max_seq_len=max_seq_len,
+                agent_metadata=agent_metadata,
+            ),
+        )
+
+    def _collect_samples(
+        self,
+        session_id: str,
+        session: SessionStateV2,
+        *,
+        max_seq_len: int | None,
+        agent_metadata: dict | None = None,
+    ) -> Response:
         metadata = self._session_metadata(session_id, session)
         fields = COMPUTED_FIELDS_V2
         if session.sampling_support_replay:
@@ -107,6 +150,9 @@ class SessionCoreV2(SessionCore):
                 # A copy: hooks may edit the session metadata, which must not reach that leaf's sample.
                 computed_mismatch={session.latest().seq: deepcopy(metadata.get("tito_session_mismatch"))},
             )
+        except StorePlanError as exc:
+            # Not a 422: the rollout raises it again and stops, as it does for one from /generate.
+            raise OutputStoreContractError(str(exc)) from exc
         except (AssertionError, ValueError) as exc:
             return Response(content=str(exc).encode(), status_code=422, media_type="text/plain")
         if not material:
@@ -133,9 +179,10 @@ class SessionCoreV2(SessionCore):
             return _samples_response(encode_samples([], metadata, empty_reason="all_truncated", fields=fields))
         # Hooks may inspect or mutate session metadata, so publish the
         # authoritative server-owned value only at the wire boundary.
-        if self.config.sglang_speculative_algorithm is not None:
-            metadata[SESSION_ROLLOUT_METRICS_KEY] = build_session_rollout_metrics(session_id, session.tree.nodes)
-        return _samples_response(encode_samples(samples, metadata, fields=fields))
+        metadata[SESSION_ROLLOUT_METRICS_KEY] = build_session_rollout_metrics(session_id, session.tree.nodes)
+        response = _samples_response(encode_samples(samples, metadata, fields=fields))
+        session.store_refs.hand_over(samples)
+        return response
 
     async def chat_completions(
         self, session_id: str, *, method: str, query: str, headers: dict, body: bytes
@@ -152,12 +199,14 @@ class SessionCoreV2(SessionCore):
         if session.closing:
             raise SessionNotFoundError(f"session not found: session_id={session_id}")
 
+        # Decoding, hashing and writing the media would block every other session; the writes need no lock.
+        client_args = await asyncio.to_thread(lambda: self._store_message_media(parse_chat_request(body)))
+
         # --- Phase 1: prepare request (lock held briefly) ---
         async with session.lock:
             if session.closing:
                 raise SessionNotFoundError(f"session not found: session_id={session_id}")
 
-            client_args = parse_chat_request(body)
             prepared, attach_parent = prepare_token_ids_and_request_args(
                 session,
                 client_args,
@@ -168,22 +217,33 @@ class SessionCoreV2(SessionCore):
             request_body, tito_tokenizer = prepared.body, self.registry.tito_tokenizer
             response_intent = prepared.response_intent
             request_messages = request_body.get("messages", [])
-            prompt_token_ids = request_body["input_ids"]
-            logger.debug("Using TITO input_ids: %d tokens", len(prompt_token_ids))
+            logger.debug("Using TITO input_ids: %d tokens", len(request_body["input_ids"]))
 
             checkpoint_token_ids = attach_parent.token_ids if attach_parent is not None else []
-            self._maybe_request_addition_r3(request_body, checkpoint_token_ids, prompt_token_ids)
+            prepare_token_space_request(
+                request_body,
+                checkpoint_token_ids=checkpoint_token_ids,
+                token_space=self.config.multimodal_token_space_processing,
+            )
+            self._maybe_request_addition_r3(request_body, checkpoint_token_ids, request_body["input_ids"])
             _add_session_extra_key(request_body, session)
+            _add_session_priority(request_body, session)
 
             # orjson: the body carries the whole prompt's input_ids on every turn.
             proxy_body = orjson.dumps(request_body)
         # --- lock released ---
 
         # --- Phase 2: proxy to backend (NO lock held) ---
-        headers = {**headers, "X-SMG-Routing-Key": session_id}
-        result = await self.backend.do_proxy(
-            ProxyRequest(method=method, query=query), "v1/chat/completions", body=proxy_body, headers=headers
+        headers = self._with_routing_key(headers, session_id)
+        result = await self._proxy_turn(
+            session,
+            method=method,
+            query=query,
+            body=proxy_body,
+            headers=headers,
+            request_body=request_body,
         )
+        await self._take_store_ref(session, request_body, result)
 
         # Non-200 (e.g. 400 context too long) passes through unrecorded so the
         # agent can retry or handle the error.
@@ -191,6 +251,8 @@ class SessionCoreV2(SessionCore):
             return proxy_result_to_response(result)
 
         response, choice, assistant_message, completion_token_ids = extract_completion(result)
+        adopt_token_space_prompt(request_body, choice)
+        prompt_token_ids = request_body["input_ids"]
         assistant_message = tito_tokenizer.postprocess_completion(
             choice=choice,
             assistant_message=assistant_message,

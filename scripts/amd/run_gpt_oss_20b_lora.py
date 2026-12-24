@@ -64,12 +64,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
 
 def _set_rocm_environment() -> None:
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "1")
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    for name in ("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"):
+        os.environ.setdefault(name, "1")  # backend-parity-exempt: ray start reads it
     if hip_visible_devices := os.environ.get("HIP_VISIBLE_DEVICES"):
-        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices
-    # Avoid execute_train's NVIDIA topology probe and disable unsupported NVLink SHARP.
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices  # backend-parity-exempt: ray start reads it
 
 
 def _resolve_num_gpus(args: ScriptArgs) -> tuple[str, int]:
@@ -78,9 +76,10 @@ def _resolve_num_gpus(args: ScriptArgs) -> tuple[str, int]:
 
 
 def _download_inputs(args: ScriptArgs) -> None:
-    U.exec_command_cpu(f"mkdir -p {args.model_dir} {args.data_dir}")
-    U.exec_command_cpu(f"hf download {_HF_REPO} --local-dir {args.model_dir}/{args.model_name}")
-    U.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
+    backend = args.create_backend()
+    backend.exec_command_cpu(f"mkdir -p {args.model_dir} {args.data_dir}")
+    backend.exec_command_cpu(f"hf download {_HF_REPO} --local-dir {args.model_dir}/{args.model_name}")
+    backend.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
 
 
 def _get_wandb_args(args: ScriptArgs) -> str:
@@ -186,11 +185,12 @@ def _execute(args: ScriptArgs) -> None:
         f"{args.extra_args} "
     )
 
-    U.execute_train(
+    args.create_backend().execute_train(
         train_args=train_args,
-        config=args,
         num_gpus_per_node=num_gpus,
         megatron_model_type=args.megatron_model_type,
+        # no NVLink SHARP on ROCm; naming it also spares execute_train's nvidia-smi probe
+        extra_env_vars={"NCCL_NVLS_ENABLE": "0"},
         megatron_path=args.megatron_path,
     )
 

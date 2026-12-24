@@ -5,6 +5,7 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
 from miles.backends.training_utils.parallel import ParallelState
+from miles.platforms import current_platform
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.ft_utils.process_group_utils import GroupInfo
 
@@ -24,7 +25,9 @@ def build_fsdp_meshes(
     )
     fsdp_mesh = dp_mesh
     if dp_replicate_size > 1:
-        if hasattr(dp_mesh, "_unflatten"):
+        if hasattr(
+            dp_mesh, "_unflatten"
+        ):  # config-access-exempt: DeviceMesh unflatten support varies by PyTorch version
             fsdp_mesh = dp_mesh._unflatten(
                 0,
                 (dp_replicate_size, world_size // dp_replicate_size),
@@ -49,17 +52,17 @@ def create_fsdp_parallel_state(args: Namespace) -> ParallelState:
     rank = dist.get_rank()
 
     meshes = build_fsdp_meshes(
-        device_type="cuda",
+        device_type=current_platform.device_type,
         world_size=world_size,
-        dp_replicate_size=args.dp_replicate_size,
+        dp_replicate_size=args.backend.dp_replicate_size,
     )
     dp_mesh = meshes["dp"]
     fsdp_mesh = meshes["fsdp"]
 
     logger.info(
         f"[Rank {rank}] FSDP mesh shape={fsdp_mesh.shape}, "
-        f"dp_replicate_size={args.dp_replicate_size}, "
-        f"dp_shard_size={world_size // args.dp_replicate_size}, "
+        f"dp_replicate_size={args.backend.dp_replicate_size}, "
+        f"dp_shard_size={world_size // args.backend.dp_replicate_size}, "
         f"dp_rank={rank}"
     )
 

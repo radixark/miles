@@ -69,8 +69,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --ref-load /root/local_data/DeepSeek-V3_torch_dist
   --load /root/shared_data/260101-000000-000/checkpoints
   --save /root/shared_data/260101-000000-000/checkpoints
-  --save-interval 20
-  --save-retain-interval 20 
+  --save-interval 20 
   --label-key label
   --apply-chat-template
   --rollout-shuffle
@@ -123,8 +122,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --sglang-mem-fraction-static 0.7
   --sglang-tp-size 4
   --sglang-ep-size 4
-  --sglang-enable-dp-attention
-  --sglang-dp-size 1
+  --sglang-attn-dp-size 1
   --sglang-moe-dense-tp-size 1
   --sglang-enable-dp-lm-head
   --sglang-moe-a2a-backend deepep
@@ -142,5 +140,5 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --actor-num-gpus-per-node 4
   --num-gpus-per-node 4
   --colocate
-  --use-fault-tolerance
   --dump-details /root/shared_data/260101-000000-000/dump_details   
+  --deploy-component all

@@ -76,7 +76,7 @@ def execute():
         "--sglang-decode-log-interval 1000 "
         "--sglang-enable-metrics "
         f"--sglang-mem-fraction-static {0.2 if MODEL_NAME == 'Qwen3-4B' else 0.4} "
-        f"{'--sglang-disable-cuda-graph ' if MODE == 'debug_one_sample' else ''}"
+        f"{'--sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph ' if MODE == 'debug_one_sample' else ''}"
     )
 
     fsdp_args = (

@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from tests.fast.ray.rollout.conftest import make_serving_registry
 
 from miles.ray.rollout.rollout_server import RolloutServer
 from miles.utils.context_lock import ContextLock
@@ -15,7 +16,8 @@ class _StubProvider:
 
 def _make_server(context_lock: ContextLock | None = None, **overrides) -> RolloutServer:
     return RolloutServer(
-        server_cells={},
+        serving_registry=make_serving_registry(),
+        all_server_cells={},
         args=SimpleNamespace(colocate=True),
         context_lock=context_lock or ContextLock("InferenceController"),
         engine_provider=_StubProvider(),
@@ -83,6 +85,8 @@ class TestWaitExpectedNumCellsIsLockFree:
         await asyncio.sleep(0)
 
         async with srv.context_lock:
-            srv.server_cells["inference-engine-0-0-0"] = SimpleNamespace(meta=SimpleNamespace(needs_offload=True))
+            srv.all_server_cells["inference-engine-0-0-0"] = SimpleNamespace(
+                meta=SimpleNamespace(needs_offload=True), is_errored=False
+            )
 
         await asyncio.wait_for(waiter, timeout=5)

@@ -14,7 +14,10 @@ from miles.utils.workers.env_vars import (
     CELL_INDEX_ENV_VAR,
     NAMESPACE_ENV_VAR,
     POD_INDEX_ENV_VAR,
+    POD_IP_ENV_VAR,
+    POD_UID_ENV_VAR,
     RELEASE_ENV_VAR,
+    WORKER_METADATA_ENV_VAR,
 )
 from miles.utils.workers.naming import (
     DNS_LABEL_PATTERN,
@@ -34,9 +37,12 @@ _PLATFORM_OWNED_ENV_VARS = [
     "PYTHONPATH",
     CELL_INDEX_ENV_VAR,
     POD_INDEX_ENV_VAR,
+    POD_UID_ENV_VAR,
+    POD_IP_ENV_VAR,
     BASE_GPU_ID_ENV_VAR,
     NAMESPACE_ENV_VAR,
     RELEASE_ENV_VAR,
+    WORKER_METADATA_ENV_VAR,
 ]
 _ENV_KEYS = {
     "propertyNames": {
@@ -59,6 +65,10 @@ _AbsolutePath = Annotated[str, Field(pattern="^/", json_schema_extra=_NO_PARENT_
 _OptionalAbsolutePath = Annotated[str, Field(pattern="^(/.*)?$", json_schema_extra=_NO_PARENT_TRAVERSAL)]
 _RelativePath = Annotated[str, Field(pattern="^([^/].*)?$", json_schema_extra=_NO_PARENT_TRAVERSAL)]
 _EnvVars = Annotated[dict[str, str], Field(json_schema_extra=_ENV_KEYS)]
+# A Kubernetes extended resource name (`<domain>/<name>`), or empty for a cluster that exposes none.
+_OptionalExtendedResource = Annotated[
+    str, Field(pattern=rf"^({DNS_SUBDOMAIN_PATTERN}/[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$")
+]
 
 _Resources = dict[str, Any]
 
@@ -83,6 +93,7 @@ class PoolEntry(ValuesModel):
     ports: list[PortEntry] | None = None
     env: _EnvVars | None = None
     meta: dict[str, str] | None = None
+    annotations: dict[str, str] | None = None
     replicas: Annotated[int, Field(ge=1)] | None = None
     size: Annotated[int, Field(ge=1)] | None = None
     resources: _Resources | None = None
@@ -127,6 +138,8 @@ class RunValues(ValuesModel):
     inference_engines: list[PoolEntry] | None = None
     trainer_engines: list[PoolEntry] | None = None
     env: _EnvVars | None = None
+    # put ahead of the chart's own code paths on every pod's PYTHONPATH, which the chart alone sets
+    extra_python_paths: list[_AbsolutePath] | None = None
     mooncake: MooncakeSection | None = None
     colocate: PairingConfig | None = None
     auto_uninstall: AutoUninstallSection | None = None
@@ -171,7 +184,9 @@ class Image(ValuesModel):
 
 
 def _assert_one_source(volume: ValuesModel, sources: tuple[str, ...]) -> None:
-    declared = [source for source in sources if getattr(volume, to_snake(source)) is not None]
+    declared = [
+        source for source in sources if getattr(volume, to_snake(source)) is not None
+    ]  # config-access-exempt: attribute selected at runtime from to_snake(source)
     assert len(declared) == 1, (
         f"a volume declares exactly one of {list(sources)}, but this one declares {declared}: a volume with none "
         f"is a mount kubernetes cannot satisfy, and one with several is a values file whose reader has to guess"
@@ -241,6 +256,7 @@ class InfraValues(ValuesModel):
     volumes: list[VolumeEntry]
     paths: Paths | None = None
     dev_shm: DevShm | None = None
+    rdma_resource: _OptionalExtendedResource | None = None
     scheduling: Scheduling | None = None
     env: _EnvVars | None = None
 

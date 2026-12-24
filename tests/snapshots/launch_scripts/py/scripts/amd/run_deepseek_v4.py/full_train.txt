@@ -175,8 +175,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --ref-load /root/models/DeepSeek-V4-Flash-FP8_torch_dist
   --load /root/models/260101-000000-000/checkpoints
   --save /root/models/260101-000000-000/checkpoints
-  --save-interval 20
-  --save-retain-interval 20 
+  --save-interval 20 
   --label-key label
   --apply-chat-template
   --rollout-shuffle
@@ -253,7 +252,6 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --rollout-health-check-interval 300
   --rollout-health-check-timeout 300
   --colocate
-  --use-fault-tolerance
   --use-rollout-routing-replay
   --deterministic-mode
   --transformer-impl transformer_engine

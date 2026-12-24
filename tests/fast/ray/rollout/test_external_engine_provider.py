@@ -34,8 +34,8 @@ def _make_args(urls: list[str], *, num_gpus_per_engine: int = 1, **overrides: An
     return make_args(**{**defaults, **overrides})
 
 
-def _regular_payload(*, num_gpus: int = 1) -> dict[str, Any]:
-    return dict(internal_states=[dict(world_size=num_gpus)], disaggregation_mode="null")
+def _regular_payload(*, num_gpus: int = 1, pp_size: int = 1) -> dict[str, Any]:
+    return dict(internal_states=[dict(world_size=num_gpus)], disaggregation_mode="null", pp_size=pp_size)
 
 
 def _prefill_payload(*, num_gpus: int = 1, bootstrap_port: int = 12090) -> dict[str, Any]:
@@ -50,11 +50,16 @@ def _decode_payload(*, num_gpus: int = 1) -> dict[str, Any]:
     return {**_regular_payload(num_gpus=num_gpus), "disaggregation_mode": "decode"}
 
 
-def _install_payloads(monkeypatch, payloads: dict[str, dict[str, Any]]) -> None:
-    async def _fetch(url: str, *, api_key: str | None) -> dict[str, Any]:
+def _install_payloads(monkeypatch, payloads: dict[str, dict[str, Any]]) -> list[float]:
+    """Answer each url's probe from `payloads`; returns the timeouts the probes were given."""
+    timeouts: list[float] = []
+
+    async def _fetch(url: str, *, api_key: str | None, timeout_seconds: float) -> dict[str, Any]:
+        timeouts.append(timeout_seconds)
         return payloads[url]
 
     monkeypatch.setattr(external_engine_provider_module, "_fetch_server_info_with_retry", _fetch)
+    return timeouts
 
 
 async def _collect_watched_cells(provider: StaticInferenceEngineWorkerProvider) -> list[CellInfo]:
@@ -137,7 +142,7 @@ class TestDiscoverExternalEngine:
         copy of sglang's own formula in miles for every dimension it grows."""
         _install_payloads(monkeypatch, {"http://host1:8000": _regular_payload(num_gpus=8)})
 
-        engine = await _discover_external_engine("http://host1:8000", api_key=None)
+        engine = await _discover_external_engine("http://host1:8000", api_key=None, timeout_seconds=600.0)
 
         assert (engine.num_gpus, engine.worker_type) == (8, WorkerType.REGULAR)
         assert (engine.host, engine.port) == ("host1", 8000)
@@ -149,7 +154,7 @@ class TestDiscoverExternalEngine:
             {"http://host1:8000": {**_prefill_payload(num_gpus=2), "disaggregation_bootstrap_port": "12090"}},
         )
 
-        engine = await _discover_external_engine("http://host1:8000", api_key=None)
+        engine = await _discover_external_engine("http://host1:8000", api_key=None, timeout_seconds=600.0)
 
         assert (engine.worker_type, engine.disaggregation_bootstrap_port) == (WorkerType.PREFILL, 12090)
 
@@ -157,7 +162,7 @@ class TestDiscoverExternalEngine:
         """Only prefill engines own a bootstrap port; decode must come back None."""
         _install_payloads(monkeypatch, {"http://host1:8000": _decode_payload(num_gpus=4)})
 
-        engine = await _discover_external_engine("http://host1:8000", api_key=None)
+        engine = await _discover_external_engine("http://host1:8000", api_key=None, timeout_seconds=600.0)
 
         assert (engine.worker_type, engine.disaggregation_bootstrap_port) == (WorkerType.DECODE, None)
 
@@ -194,7 +199,7 @@ class TestFetchServerInfoWithRetry:
         """A protected engine must receive its API key on the server-info probe."""
         fake_api_client.answers = [_regular_payload()]
 
-        await _fetch_server_info_with_retry("http://host1:8000", api_key="secret")
+        await _fetch_server_info_with_retry("http://host1:8000", api_key="secret", timeout_seconds=600.0)
 
         assert fake_api_client.api_keys == ["secret"]
 
@@ -202,7 +207,7 @@ class TestFetchServerInfoWithRetry:
         """An engine that answers on the second try must not fail the run."""
         fake_api_client.answers = [httpx.ConnectError("still booting"), _regular_payload()]
 
-        payload = await _fetch_server_info_with_retry("http://host1:8000", api_key=None)
+        payload = await _fetch_server_info_with_retry("http://host1:8000", api_key=None, timeout_seconds=600.0)
 
         assert payload == _regular_payload()
         assert fake_api_client.calls == ["http://host1:8000", "http://host1:8000"]
@@ -222,6 +227,17 @@ class TestStaticInferenceEngineWorkerProvider:
         await provider.init()
         return provider
 
+    async def test_every_probe_gets_the_configured_discovery_timeout(self, monkeypatch):
+        """Engines loading a large checkpoint over a network mount need more than the 600 s default."""
+        urls = ["http://host1:8000", "http://host2:8000"]
+        timeouts = _install_payloads(monkeypatch, {url: _regular_payload() for url in urls})
+
+        await StaticInferenceEngineWorkerProvider(
+            args=_make_args(urls, rollout_external_engine_discovery_timeout=3600.0)
+        ).init()
+
+        assert timeouts == [3600.0, 3600.0]
+
     async def test_an_empty_external_engine_address_list_is_rejected(self):
         """An external rollout must name at least one engine before discovery starts."""
         provider = StaticInferenceEngineWorkerProvider(args=_make_args([]))
@@ -234,7 +250,7 @@ class TestStaticInferenceEngineWorkerProvider:
         on ranks the missing engine was supposed to claim."""
         args = _make_args(["host1:8000", "host2:8000"])
 
-        async def _fetch(url: str, *, api_key: str | None) -> dict[str, Any]:
+        async def _fetch(url: str, *, api_key: str | None, timeout_seconds: float) -> dict[str, Any]:
             if url == "http://host2:8000":
                 raise TimeoutError(f"External engine {url} did not answer /server_info")
             return _regular_payload()
@@ -250,6 +266,7 @@ class TestStaticInferenceEngineWorkerProvider:
 
     async def test_each_url_becomes_one_cell_with_the_discovered_meta(self, monkeypatch):
         """The cell meta must carry what the controller reads, sourced from discovery."""
+        monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
         args = _make_args(["host1:8000"], num_gpus_per_engine=2, sglang_api_key="secret")
 
         provider = await self._make_provider(monkeypatch, args, {"http://host1:8000": _regular_payload(num_gpus=2)})
@@ -262,9 +279,20 @@ class TestStaticInferenceEngineWorkerProvider:
             num_gpus_per_engine=2,
             gpu_offset=0,
             sglang_api_key="secret",
+            sglang_admin_api_key=None,
             needs_offload=False,
             update_weights=True,
+            health_check_timeout_seconds=20,
         )
+
+    async def test_a_pipelined_engine_gets_a_health_check_budget_per_stage(self, monkeypatch):
+        args = _make_args(["host1:8000"], num_gpus_per_engine=8)
+        payload = _regular_payload(num_gpus=8, pp_size=4)
+
+        provider = await self._make_provider(monkeypatch, args, {"http://host1:8000": payload})
+
+        (info,) = provider.cell_infos
+        assert info.meta["health_check_timeout_seconds"] == 80
 
     async def test_discovery_log_omits_the_engine_api_key(self, monkeypatch, caplog):
         """Discovery logs operational engine metadata without exposing its credential."""
@@ -291,17 +319,20 @@ class TestStaticInferenceEngineWorkerProvider:
         offsets = [info.meta["gpu_offset"] for info in provider.cell_infos]
         assert offsets == [0, 2, 4]
 
-    async def test_a_fleet_with_a_different_gpu_total_is_rejected(self, monkeypatch):
-        """--rollout-num-gpus sizes the placement group and the router, so a fleet that is smaller
-        than it claims must fail at startup instead of hanging in NCCL."""
+    async def test_a_fleet_whose_gpu_total_differs_from_the_arguments_is_described_as_observed(self, monkeypatch):
+        """The run sizes weight transfer from the observed layout, so each engine keeps the gpus it reported."""
         args = _make_args(["host1:8000", "host2:8000"], num_gpus_per_engine=4)
         payloads = {
             "http://host1:8000": _regular_payload(num_gpus=4),
             "http://host2:8000": _regular_payload(num_gpus=2),
         }
 
-        with pytest.raises(AssertionError, match="6 gpus in total"):
-            await self._make_provider(monkeypatch, args, payloads)
+        provider = await self._make_provider(monkeypatch, args, payloads)
+
+        assert [(info.meta["num_gpus_per_engine"], info.meta["gpu_offset"]) for info in provider.cell_infos] == [
+            (4, 0),
+            (2, 4),
+        ]
 
     async def test_a_pd_fleet_without_the_router_flag_is_rejected(self, monkeypatch):
         """The router was already launched non-PD, so serving a PD fleet behind it would misroute."""
@@ -440,21 +471,22 @@ def _engine(*, url: str, num_gpus: int) -> _ExternalEngineInfo:
         port=8000,
         worker_type=WorkerType.REGULAR,
         num_gpus=num_gpus,
+        pp_size=1,
         disaggregation_bootstrap_port=None,
+        fp32_lm_head=False,
     )
 
 
 class TestARaggedExternalFleet:
-    def test_engines_that_do_not_each_report_the_per_engine_argument_are_refused(self):
-        """Engines of unequal size cannot each hold --rollout-num-gpus-per-engine gpus."""
+    def test_engines_of_unequal_size_pass_the_argument_check(self):
+        """The per-engine argument no longer describes the fleet, so engines of their own size are accepted."""
         args = _make_args(["host1:8000", "host2:8000"], num_gpus_per_engine=2, rollout_num_gpus=6)
         engines = [_engine(url="http://host1:8000", num_gpus=4), _engine(url="http://host2:8000", num_gpus=2)]
 
-        with pytest.raises(AssertionError, match="rollout-num-gpus-per-engine"):
-            _assert_engines_match_args(args, engines=engines)
+        _assert_engines_match_args(args, engines=engines)
 
-    async def test_a_fleet_of_unequal_engines_is_refused_before_the_run_is_handed_an_engine(self, monkeypatch):
-        """Discovery refuses the fleet, so nothing downstream ever sees it."""
+    async def test_a_fleet_of_unequal_engines_hands_the_run_each_engine_at_its_own_size(self, monkeypatch):
+        """Each discovered engine becomes a cell carrying the gpus it reported and the offset after the previous one."""
         args = _make_args(["host1:8000", "host2:8000"], num_gpus_per_engine=2, rollout_num_gpus=6)
         payloads = {
             "http://host1:8000": _regular_payload(num_gpus=4),
@@ -463,9 +495,12 @@ class TestARaggedExternalFleet:
 
         _install_payloads(monkeypatch, payloads)
         provider = StaticInferenceEngineWorkerProvider(args=args)
+        await provider.init()
 
-        with pytest.raises(AssertionError, match="rollout-num-gpus-per-engine"):
-            await provider.init()
+        assert [(info.meta["num_gpus_per_engine"], info.meta["gpu_offset"]) for info in provider.cell_infos] == [
+            (4, 0),
+            (2, 4),
+        ]
 
 
 class TestAPdFleetRoles:
@@ -490,10 +525,45 @@ class TestAPdFleetRoles:
                 port=8000,
                 worker_type=worker_type,
                 num_gpus=1,
+                pp_size=1,
                 disaggregation_bootstrap_port=12090 if worker_type == WorkerType.PREFILL else None,
+                fp32_lm_head=False,
             )
             for index, worker_type in enumerate(worker_types)
         ]
 
         with pytest.raises(AssertionError, match="needs prefill and decode engines"):
             _assert_engines_match_args(args, engines=engines)
+
+
+class TestScoreCenteringFp32LmHeadWarning:
+    async def test_warns_once_for_engines_with_a_missing_or_false_flag(self, monkeypatch, caplog):
+        args = _make_args(["host1:8000", "host2:8000", "host3:8000"], loss_type="score_centering")
+        _install_payloads(
+            monkeypatch,
+            {
+                "http://host1:8000": {**_regular_payload(), "enable_fp32_lm_head": True},
+                "http://host2:8000": _regular_payload(),
+                "http://host3:8000": {**_regular_payload(), "enable_fp32_lm_head": False},
+            },
+        )
+
+        provider = StaticInferenceEngineWorkerProvider(args=args)
+        with caplog.at_level(logging.WARNING):
+            await provider.init()
+
+        assert len(provider.cell_infos) == 3
+        [warning] = [record.message for record in caplog.records if record.levelno == logging.WARNING]
+        assert "--enable-fp32-lm-head" in warning
+        assert "host2:8000" in warning and "host3:8000" in warning
+        assert "host1:8000" not in warning
+
+    @pytest.mark.parametrize("loss_type, enabled", [("score_centering", True), ("policy_loss", False)])
+    async def test_no_warning_when_enabled_or_not_needed(self, monkeypatch, caplog, loss_type, enabled):
+        args = _make_args(["host1:8000"], loss_type=loss_type)
+        _install_payloads(monkeypatch, {"http://host1:8000": {**_regular_payload(), "enable_fp32_lm_head": enabled}})
+
+        with caplog.at_level(logging.WARNING):
+            await StaticInferenceEngineWorkerProvider(args=args).init()
+
+        assert "--enable-fp32-lm-head" not in caplog.text

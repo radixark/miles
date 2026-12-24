@@ -23,10 +23,13 @@ def _cell_id(cell_index: int) -> str:
 
 def _make_controller(*, num_cells: int = 2, indep_dp: bool = False) -> TrainerController:
     group = object.__new__(TrainerController)
+    group._disposed = False
+    group._watcher_disposer = None
     group.args = SimpleNamespace(
         indep_dp=indep_dp,
         actor_num_nodes=1,
         actor_num_gpus_per_node=num_cells,
+        trainer_init_expected_num_cells=num_cells,
         tensor_model_parallel_size=1,
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
@@ -206,6 +209,18 @@ def fake_clock(monkeypatch: pytest.MonkeyPatch) -> _AutoAdvancingClock:
 
 
 class TestWaitExpectedNumCells:
+    async def test_dispose_stops_waiting_for_cells(self, fake_clock: _AutoAdvancingClock):
+        group = _make_controller(num_cells=1)
+
+        async def dispose_on_first_sleep(_count: int) -> None:
+            await group.dispose()
+
+        fake_clock.on_sleep = dispose_on_first_sleep
+        with pytest.raises(RuntimeError, match="disposed"):
+            await group._wait_expected_num_cells()
+
+        assert len(fake_clock.sleeps) == 1
+
     async def test_waiting_keeps_polling_until_the_late_cells_are_observed(self, fake_clock: _AutoAdvancingClock):
         """Training must not start against half a pool, so the wait retries until the missing cells arrive."""
         group = _make_controller(num_cells=4, indep_dp=True)

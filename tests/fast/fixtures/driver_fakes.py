@@ -1,6 +1,7 @@
 import asyncio
 from collections import defaultdict
 from collections.abc import Callable
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,6 +13,8 @@ from miles.utils.object_store import (
     ValueSpec,
     _MooncakeStoreObjectRef,
 )
+from miles.utils.workers.backend_capability.factory import LaunchedWorkerManager
+from miles.utils.workers.ray_worker_manager import shutdown_ray_worker_manager
 
 TAKE_OVER_GATE_EVENTS = ["rollout_components", "training_models", "inference_take_over"]
 
@@ -37,10 +40,16 @@ class FakeWorkerManager:
         self.killed.append(handle)
         self.events.append("manager_kill")
 
+    @property
+    def launched(self) -> LaunchedWorkerManager:
+        """This manager as a driver holds it once launched on ray."""
+        return LaunchedWorkerManager(shutdown=partial(shutdown_ray_worker_manager, self))
+
 
 class FakeRolloutExecutor:
     def __init__(self, events: list[str]) -> None:
         self.events = events
+        self._disposed = False
         self.generation_gates: dict[int, asyncio.Event] = {}
         self.generation_errors: list[BaseException | None] = []
         self.generation_packs: list[RolloutDataPack] = []
@@ -48,6 +57,8 @@ class FakeRolloutExecutor:
         self.eval = FakeRemoteMethod(self._eval)
         self.save = FakeRemoteMethod(self._save)
         self.report_eval_skip = FakeRemoteMethod(self._report_eval_skip)
+        self.released: list[int] = []
+        self.release = FakeRemoteMethod(self._release)
 
     async def _get(self, rollout_id: int) -> RolloutDataPack:
         self.events.append(f"generate_start:{rollout_id}")
@@ -63,10 +74,19 @@ class FakeRolloutExecutor:
     async def _eval(self, rollout_id: int, **_kwargs: Any) -> None:
         self.events.append(f"eval:{rollout_id}")
 
-    async def _save(self, rollout_id: int) -> None:
+    async def _save(self, rollout_id: int, *, save_subdir: str | None = None) -> None:
         self.events.append(f"executor_save:{rollout_id}")
 
+    async def _release(self, rollout_id: int) -> None:
+        self.released.append(rollout_id)
+
     async def dispose(self) -> None:
+        if self._disposed:
+            return
+        self._disposed = True
+        await self._dispose()
+
+    async def _dispose(self) -> None:
         self.events.append("executor_dispose")
 
     async def _report_eval_skip(self, rollout_id: int, reason: str) -> None:
@@ -121,7 +141,7 @@ class FakeTrainingModel:
         self.train_started[rollout_id].set()
         return self.train_outputs.get(rollout_id, f"{self.role}-values-{rollout_id}")
 
-    async def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
+    async def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
         self.events.append(f"{self.role}_save:{rollout_id}")
         self.saved.append(rollout_id)
 

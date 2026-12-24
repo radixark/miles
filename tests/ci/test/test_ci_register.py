@@ -70,6 +70,22 @@ class TestRegisterPositive:
         assert r.required_gpus == 8
         assert not hasattr(r, "always_on")
 
+    @pytest.mark.parametrize(
+        ("argument", "expected"),
+        [
+            ("", ("kubernetes", "ray")),
+            (', cluster_backends=["ray", "kubernetes"]', ("kubernetes", "ray")),
+            (', cluster_backends=["kubernetes"]', ("kubernetes",)),
+            (', cluster_backends=["ray"]', ("ray",)),
+        ],
+    )
+    def test_cluster_backends_default_to_every_backend(self, tmp_path, argument, expected):
+        path = _make_fixture(
+            f'register_cuda_ci(60, "stage-c-8-gpu-h200", labels=["megatron"], hardware=["hopper"]{argument})',
+            tmp_path,
+        )
+        assert ut_parse_one_file(path)[0].cluster_backends == expected
+
     def test_labels_omitted_is_always_run(self, tmp_path):
         # No `labels=` keyword at all: defaults to [] (always-run semantics).
         path = _make_fixture(
@@ -311,6 +327,31 @@ class TestRegisterNegative:
     def test_gpu_budget_is_cuda_only(self, tmp_path):
         path = _make_fixture('register_cpu_ci(1, "stage-a-cpu", num_gpus=1)', tmp_path)
         with pytest.raises(ValueError, match="num_gpus is CUDA-only"):
+            ut_parse_one_file(path)
+
+    @pytest.mark.parametrize(
+        ("suite", "cluster_backends", "match"),
+        [
+            ("stage-c-8-gpu-h200", "[]", "must list distinct backends"),
+            ("stage-c-8-gpu-h200", '["k8s"]', "must list distinct backends"),
+            ("stage-c-8-gpu-h200", '["ray", "ray"]', "must list distinct backends"),
+            ("stage-c-8-gpu-h100", '["kubernetes"]', "runs only \\['ray'\\]"),
+        ],
+    )
+    def test_invalid_cluster_backends_rejected(self, tmp_path, suite, cluster_backends, match):
+        path = _make_fixture(
+            f'register_cuda_ci(60, "{suite}", labels=["megatron"], hardware=["hopper"], '
+            f"cluster_backends={cluster_backends})",
+            tmp_path,
+        )
+        with pytest.raises(ValueError, match=match):
+            ut_parse_one_file(path)
+
+    def test_cluster_backends_are_cuda_only(self, tmp_path):
+        path = _make_fixture(
+            'register_rocm_ci(60, "stage-c-8-gpu-mi350", labels=["megatron"], cluster_backends=["ray"])', tmp_path
+        )
+        with pytest.raises(ValueError, match="cluster_backends is CUDA-only"):
             ut_parse_one_file(path)
 
     def test_always_on_kwarg_rejected(self, tmp_path):

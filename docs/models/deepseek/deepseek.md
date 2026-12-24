@@ -192,8 +192,7 @@ with attention DP 1 and 8 respectively.
 --sglang-ep-size 64
 
 # dp attention
---sglang-enable-dp-attention
---sglang-dp-size 8
+--sglang-attn-dp-size 8
 --sglang-moe-dense-tp-size 1
 --sglang-enable-dp-lm-head
 

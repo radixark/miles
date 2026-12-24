@@ -122,5 +122,10 @@ file and the shared checkpoints. Where Pod Security forbids `hostPath`, replace 
 Any path in `infra.yaml` — a `hostPath`, a `mountPath`, a `subPath`, `infra.paths.runsRoot` — may
 name `${NAMESPACE}`, which the chart replaces with the namespace it is installed into.
 
+Where a device plugin hands pods the node's RDMA devices, name its resource in `infra.rdmaResource`
+(for example `rdma/hca_shared_devices_a`). Every pool pod that holds GPUs, and a workbench that holds
+GPUs, then asks for one; without it a pod has no `/dev/infiniband`, and Mooncake moves weights over
+TCP instead of RDMA without failing.
+
 `charts/miles-run/values.yaml` shows the full shape, and each chart's `values.schema.json` is the
 authoritative field list.

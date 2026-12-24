@@ -6,10 +6,11 @@ from types import SimpleNamespace
 import pytest
 from examples.multi_policy import solver_verifier
 from examples.multi_policy.solver_verifier import _Verdict
+from tests.fast.fixtures.args_fixtures import parser_defaults, resolve_parse_boundary_configs
 from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config
 
+from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
-from miles.rollout.generate_hub import single_turn
 from miles.utils.types import Sample
 
 SOLVER_URL = "http://solver-host:1111/generate"
@@ -39,20 +40,17 @@ class _FakeTokenizer:
 
 def _make_input(*, prompt: str | list[dict[str, str]], label: str) -> GenerateFnInput:
     args = Namespace(
-        megatron_config=encode_megatron_config("solver", "verifier"),
-        use_critic=False,
-        sglang_model_routers={"solver": ("solver-host", 1111), "verifier": ("verifier-host", 2222)},
-        sglang_router_policy="round_robin",
-        sglang_speculative_algorithm=None,
-        rollout_max_response_len=16,
-        rollout_max_context_len=None,
-        rollout_top_logprobs_num=0,
-        use_rollout_routing_replay=False,
-        use_rollout_indexer_replay=False,
-        use_sampling_support_replay=False,
-        lora_rank=0,
-        lora_adapter_path=None,
+        **{
+            **parser_defaults(),
+            "megatron_config": encode_megatron_config("solver", "verifier"),
+            "sglang_model_routers": {"solver": ("solver-host", 1111), "verifier": ("verifier-host", 2222)},
+            "sglang_router_policy": "round_robin",
+            "rollout_top_logprobs_num": 0,
+            "rollout_max_response_len": 16,
+            "rollout_num_gpus": 2,
+        }
     )
+    resolve_parse_boundary_configs(args)
     state = SimpleNamespace(args=args, tokenizer=_FakeTokenizer(), processor=None)
     sample = Sample(group_index=3, index=7, prompt=prompt, label=label)
     return GenerateFnInput(state=state, sample=sample, sampling_params={}, evaluation=False)
@@ -239,10 +237,12 @@ class TestBuildVerifierSample:
 
     def test_the_kv_cache_namespace_is_carried_over(self):
         """The verifier sample never passes the stamping point itself, so it inherits the solver's namespace."""
-        solver = Sample(prompt=[dict(role="user", content="q")], kv_cache_namespace="train:-:7")
+        solver = Sample(prompt=[dict(role="user", content="q")], kv_cache_namespace="train:-:7", request_priority=0)
         solver.response = "#### 18"
 
-        assert solver_verifier._build_verifier_sample(solver).kv_cache_namespace == "train:-:7"
+        verifier = solver_verifier._build_verifier_sample(solver)
+        assert verifier.kv_cache_namespace == "train:-:7"
+        assert verifier.request_priority == 0
 
 
 class TestExtractQuestion:
@@ -335,6 +335,7 @@ class TestGenerate:
         monkeypatch.setattr(solver_verifier, "single_turn_generate", fake)
         input = _make_input(prompt=[dict(role="user", content="What is 9 + 9?")], label="#### 18")
         input.args.megatron_config = encode_megatron_config("solver")
+        input.args.raw_megatron = resolve_megatron_config(input.args, base_args={})
 
         with pytest.raises(AssertionError, match="pairs one solver policy with one verifier policy"):
             await solver_verifier.generate(input)
@@ -350,14 +351,16 @@ class TestGeneratePayloads:
             payloads.append((url, payload))
             return {"text": responses[url], "meta_info": {"finish_reason": {"type": "stop"}}}
 
-        monkeypatch.setattr(single_turn, "post", fake_post)
+        monkeypatch.setattr("miles.router.dynamo.api_client.post", fake_post)
         generate_input = _make_input(prompt=[dict(role="user", content="What is 9 + 9?")], label="#### 18")
         generate_input.sample.kv_cache_namespace = "train:-:7"
+        generate_input.sample.request_priority = 0
 
         await solver_verifier.generate(generate_input)
 
         assert [url for url, _ in payloads] == [SOLVER_URL, VERIFIER_URL]
         assert [payload["extra_key"] for _, payload in payloads] == ["train:-:7"] * 2
+        assert [payload["priority"] for _, payload in payloads] == [0, 0]
 
 
 class TestTheLauncherLeavesThePromptAsMessages:

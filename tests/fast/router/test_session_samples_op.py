@@ -18,14 +18,16 @@ import json
 import uuid
 
 import numpy as np
-import pybase64
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sglang.srt.state_capturer.routed_experts_codec import BASE64_INT32, ZSTD, RoutedExpertsEncoder
 from tests.fast.fixtures.session_fixtures import make_session_server_config
-from tests.fast.rollout.session.test_samples import _make_record
+from tests.fast.rollout.session.test_samples import _make_record, _routed_experts, _store_record
+from tests.fast.utils.output_store.test_plan import fake_store_refs
 
 from miles.rollout.session.core import SessionCore
+from miles.rollout.session.errors import OutputStoreContractError
 from miles.rollout.session.linear_trajectory import SessionRegistry
 from miles.rollout.session.samples.codec import decode_samples_and_merge_input_sample
 from miles.rollout.session.sessions import setup_session_routes
@@ -47,7 +49,6 @@ def _make_config(**overrides):
         instance_id=uuid.uuid4().hex,
         num_layers=NUM_LAYERS,
         moe_router_topk=TOPK,
-        sglang_speculative_algorithm=None,
         **overrides,
     )
 
@@ -87,20 +88,14 @@ def addition_core():
     return _build_core(use_addition_r3=True)
 
 
-@pytest.fixture(scope="module")
-def spec_core():
-    return _build_core(_CONFIG.model_copy(update={"sglang_speculative_algorithm": "EAGLE"}))
-
-
 # ── fixtures: a two-turn trajectory with R3 / cache stats / weight versions ──
 
 
-def _r3_b64(num_tokens: int, seed: int) -> str:
-    arr = np.arange(seed, seed + num_tokens * NUM_LAYERS * TOPK, dtype=np.int32)
-    return pybase64.b64encode(arr.tobytes()).decode("ascii")
+def _r3_b64(num_tokens: int, seed: int, encoding: str = ZSTD) -> str:
+    return RoutedExpertsEncoder(encoding).encode(_expected_r3(seed, num_tokens))
 
 
-def _two_turn_records():
+def _two_turn_records(encoding: str = ZSTD):
     # R3 buffer length per record = (len(prompt) + len(output) - 1) * layers * topk.
     return [
         _make_record(
@@ -110,7 +105,7 @@ def _two_turn_records():
             cached_tokens=0,
             prompt_tokens=3,
             weight_version="w1",
-            routed_experts=_r3_b64(4, seed=0),
+            routed_experts=_r3_b64(4, seed=0, encoding=encoding),
         ),
         _make_record(
             prompt_token_ids=[1, 2, 3, 10, 11, 20, 21],
@@ -119,7 +114,7 @@ def _two_turn_records():
             cached_tokens=5,
             prompt_tokens=7,
             weight_version="w2",
-            routed_experts=_r3_b64(8, seed=100),
+            routed_experts=_r3_b64(8, seed=100, encoding=encoding),
         ),
     ]
 
@@ -182,10 +177,11 @@ def _expected_r3(seed: int, num_tokens: int):
     return np.arange(seed, seed + num_tokens * NUM_LAYERS * TOPK, dtype=np.int32).reshape(num_tokens, NUM_LAYERS, TOPK)
 
 
-async def test_assembled_sample_golden(core):
+@pytest.mark.parametrize("encoding", [BASE64_INT32, ZSTD])
+async def test_assembled_sample_golden(core, encoding):
     """Turns merge into one trajectory Sample; env tokens between turns get
     zero loss/logprob, and the last turn's R3 is kept."""
-    sid = await _make_session(core, _two_turn_records(), _ACCUMULATED)
+    sid = await _make_session(core, _two_turn_records(encoding), _ACCUMULATED)
     status, payload = await _collect_via_op(core, sid)
     assert status == 200
     samples, reply = _new_pipeline(payload, _input_sample())
@@ -223,15 +219,15 @@ async def test_assembled_sample_golden(core):
     assert reply.empty_reason is None
 
 
-async def test_spec_info_crosses_samples_wire(spec_core):
+async def test_spec_info_crosses_samples_wire(core):
     output_token_ids = [10, 11, 12, 13, 14, 15, 16]
     record = _make_record(prompt_token_ids=[1, 2, 3], output_token_ids=output_token_ids)
     record.response["choices"][0]["meta_info"].update(
         {"spec_num_correct_drafts": 3, "spec_num_proposed_drafts": 5, "spec_verify_ct": 2}
     )
-    sid = await _make_session(spec_core, [record], [1, 2, 3, *output_token_ids])
+    sid = await _make_session(core, [record], [1, 2, 3, *output_token_ids])
 
-    status, payload = await _collect_via_op(spec_core, sid)
+    status, payload = await _collect_via_op(core, sid)
     assert status == 200
     (sample,), _ = _new_pipeline(payload, _input_sample())
 
@@ -328,8 +324,7 @@ async def test_session_metadata_matches_get_session(core):
 def _r3_slice_b64(seed: int, start_row: int, end_row: int) -> str:
     """Rows [start_row, end_row) of the same arange stream `_r3_b64(seed=...)`
     encodes in full, so addition patches rebuild exactly `_expected_r3`."""
-    arr = np.arange(seed + start_row * NUM_LAYERS * TOPK, seed + end_row * NUM_LAYERS * TOPK, dtype=np.int32)
-    return pybase64.b64encode(arr.tobytes()).decode("ascii")
+    return RoutedExpertsEncoder().encode(_expected_r3(seed, end_row)[start_row:])
 
 
 def _two_turn_addition_records(turn2_start_len: int = 4):
@@ -407,6 +402,52 @@ async def test_addition_gap_returns_422(addition_core):
 
     health = await addition_core.health()
     assert health.status_code == 200
+
+
+def _two_turn_store_records(turn2_start_len: int | None = 4):
+    """The _two_turn_addition_records trajectory with its replay arrays in the output store."""
+    full = _expected_r3(100, 8)
+    start = turn2_start_len or 0
+    turn1, arrays1 = _store_record(
+        "turn1", [1, 2, 3], [10, 11], routed_experts=full[:4], routed_experts_start_len=0 if turn2_start_len else None
+    )
+    turn2, arrays2 = _store_record(
+        "turn2",
+        [1, 2, 3, 10, 11, 20, 21],
+        [30, 31],
+        routed_experts=full[start:],
+        routed_experts_start_len=turn2_start_len,
+    )
+    return [turn1, turn2], {"turn1": arrays1, "turn2": arrays2}
+
+
+@pytest.mark.parametrize(("use_addition", "turn2_start_len"), [(True, 4), (False, None)])
+async def test_store_assembled_sample_matches_full_reference(
+    addition_core, core, monkeypatch, use_addition, turn2_start_len
+):
+    """The plan crosses the wire and materializes the routed experts the inline fixtures assemble."""
+    fake_store_refs(monkeypatch)
+    session_core = addition_core if use_addition else core
+    records, objects = _two_turn_store_records(turn2_start_len)
+    sid = await _make_session(session_core, records, _ACCUMULATED)
+    status, payload = await _collect_via_op(session_core, sid)
+    assert status == 200, payload
+    samples, _ = _new_pipeline(payload, _input_sample())
+    (m,) = samples
+
+    assert m.tokens == _ACCUMULATED and m.loss_mask == [1, 1, 0, 0, 1, 1]
+    assert m.rollout_routed_experts is None and m.rollout_sampling_mask is None
+    assert np.array_equal(_routed_experts(m, objects), _expected_r3(100, 8))
+    assert [ref.key for ref in m.rollout_store_plan.owned_refs] == ["turn1", "turn2"]
+
+
+async def test_store_gap_is_an_output_store_contract_error(addition_core, monkeypatch):
+    """Unlike the inline gap's 422, a StorePlanError reaches the client as 424, which stops the rollout."""
+    fake_store_refs(monkeypatch)
+    records, _ = _two_turn_store_records(turn2_start_len=5)
+    sid = await _make_session(addition_core, records, _ACCUMULATED)
+    with pytest.raises(OutputStoreContractError, match="continues from row 5, but only 4 rows precede it"):
+        await _collect_via_op(addition_core, sid)
 
 
 # ── empty_reason discriminator ──

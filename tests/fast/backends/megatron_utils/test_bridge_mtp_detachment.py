@@ -1,9 +1,7 @@
 """CPU regression tests for MTP detachment on bridge-built providers."""
 
 import argparse
-import ast
 from collections.abc import Callable
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,50 +9,6 @@ import pytest
 from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
-
-
-@pytest.fixture(scope="module")
-def apply_bridge_runtime_config() -> Callable:
-    # Execute the production helper without importing GPU-only Megatron modules.
-    path = Path(__file__).resolve().parents[4] / "miles/backends/megatron_utils/model_provider.py"
-    tree = ast.parse(path.read_text())
-    function = next(
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_apply_bridge_runtime_config"
-    )
-    namespace = {"argparse": argparse}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
-    return namespace["_apply_bridge_runtime_config"]
-
-
-@pytest.fixture
-def runtime_args() -> argparse.Namespace:
-    return argparse.Namespace(
-        tensor_model_parallel_size=1,
-        pipeline_model_parallel_size=1,
-        expert_model_parallel_size=1,
-        expert_tensor_parallel_size=1,
-        sequence_parallel=False,
-        context_parallel_size=1,
-        calculate_per_token_loss=True,
-        variable_seq_lengths=True,
-        attention_softmax_in_fp32=False,
-        gradient_accumulation_fusion=False,
-        fp32_residual_connection=False,
-        deterministic_mode=False,
-        recompute_granularity=None,
-        recompute_method=None,
-        recompute_num_layers=None,
-        recompute_modules=[],
-        cpu_offloading_num_layers=0,
-        distribute_saved_activations=False,
-        tp_comm_overlap=False,
-        fp8=None,
-        fp8_recipe=None,
-        attention_backend="auto",
-        mtp_num_layers=1,
-        mtp_detach_heads=True,
-        moe_token_dispatcher_type="alltoall",
-    )
 
 
 @pytest.mark.parametrize(
@@ -68,7 +22,7 @@ def test_bridge_mtp_detachment(
     initial_detach: bool,
 ) -> None:
     """The provider takes --mtp-detach-heads from args, whatever the bridge's HF config set."""
-    runtime_args.mtp_detach_heads = detach
+    runtime_args.backend.mtp_detach_heads = detach
     provider = SimpleNamespace(mtp_num_layers=1, mtp_detach_heads=initial_detach)
 
     apply_bridge_runtime_config(provider, runtime_args)
@@ -83,10 +37,34 @@ def test_bridge_mtp_detachment(
     ids=["absent", "disabled", "enabled"],
 )
 def test_bridge_mtp_runtime_depth(apply_bridge_runtime_config, runtime_args, mtp_args, expected_layers):
-    del runtime_args.mtp_num_layers
-    vars(runtime_args).update(mtp_args)
+    vars(runtime_args.backend).update(mtp_args)
     provider = SimpleNamespace(mtp_num_layers=1)
 
     apply_bridge_runtime_config(provider, runtime_args)
 
     assert provider.mtp_num_layers == expected_layers
+
+
+@pytest.mark.parametrize("repeated", [True, False])
+def test_bridge_mtp_repeated_layer(apply_bridge_runtime_config, runtime_args, repeated: bool) -> None:
+    """The provider takes --mtp-use-repeated-layer from args, so one MTP layer can run at several depths."""
+    runtime_args.backend.mtp_num_layers = 3
+    runtime_args.backend.mtp_use_repeated_layer = repeated
+    provider = SimpleNamespace(mtp_num_layers=1, mtp_use_repeated_layer=not repeated)
+
+    apply_bridge_runtime_config(provider, runtime_args)
+
+    assert (provider.mtp_num_layers, provider.mtp_use_repeated_layer) == (3, repeated)
+
+
+@pytest.mark.parametrize(("asked", "expected"), [(True, (True, "linear")), (False, (True, "native"))])
+def test_bridge_forwards_the_cross_entropy_fusion_only_when_asked(
+    apply_bridge_runtime_config, runtime_args, asked: bool, expected: tuple[bool, str]
+) -> None:
+    """--cross-entropy-fusion-impl linear reaches a bridge-built model, and unasked the provider keeps its own."""
+    vars(runtime_args.backend).update(cross_entropy_loss_fusion=asked, cross_entropy_fusion_impl="linear")
+    provider = SimpleNamespace(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl="native")
+
+    apply_bridge_runtime_config(provider, runtime_args)
+
+    assert (provider.cross_entropy_loss_fusion, provider.cross_entropy_fusion_impl) == expected

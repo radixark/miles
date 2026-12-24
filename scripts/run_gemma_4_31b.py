@@ -130,7 +130,8 @@ def _execute_train(args: ScriptArgs):
         # triton: Gemma-4 global head_dim=512 exceeds FlashAttention's 256 cap
         "--sglang-attention-backend triton "
         "--sglang-disable-custom-all-reduce "
-        "--sglang-disable-cuda-graph "
+        "--sglang-disable-decode-cuda-graph "
+        "--sglang-disable-prefill-cuda-graph "
         "--sglang-disable-overlap-schedule "
         "--sglang-disable-radix-cache "
         # keep resident: the offload path crashes during update_weights for this model

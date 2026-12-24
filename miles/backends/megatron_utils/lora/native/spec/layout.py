@@ -12,6 +12,7 @@ from miles.backends.megatron_utils.lora.native.modules.linear import (
     LoRALinear,
     NativeLoRAAdapter,
     attach_adapter_forward,
+    build_adapter,
 )
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext, AttentionFamily, ProjectionSpec
 
@@ -26,7 +27,9 @@ def config_dim(field: str) -> DimFn:
     """A transformer-config field used verbatim (e.g. ``q_lora_rank``)."""
 
     def resolve(_module: nn.Module, context: AttachContext) -> int:
-        value = getattr(context.transformer_config, field)
+        value = getattr(
+            context.transformer_config, field
+        )  # config-access-exempt: the architecture layout names the transformer dimension field
         assert value, f"transformer config field {field!r} must be a positive dimension, got {value!r}"
         return int(value)
 
@@ -37,7 +40,20 @@ def host_in_local(host_attr: str) -> DimFn:
     """This rank's input width of the host linear ``host_attr``, read from its weight."""
 
     def resolve(module: nn.Module, _context: AttachContext) -> int:
-        return getattr(module, host_attr).weight.shape[1]
+        return getattr(module, host_attr).weight.shape[
+            1
+        ]  # config-access-exempt: the architecture layout names the projection host attribute
+
+    return resolve
+
+
+def host_out_local(host_attr: str) -> DimFn:
+    """This rank's output width of the host linear ``host_attr``, read from its weight."""
+
+    def resolve(module: nn.Module, _context: AttachContext) -> int:
+        return getattr(module, host_attr).weight.shape[
+            0
+        ]  # config-access-exempt: the architecture layout names the projection host attribute
 
     return resolve
 
@@ -147,8 +163,63 @@ class ModuleLayout:
         return frozenset(projection.hf_leaf for group in self.fused for projection in group.projections)
 
 
+def assert_no_slots_under_cp_relayout(context: AttachContext) -> None:
+    """Linear attention moves its CP shard to packed order before its input projections; routing counts this
+    rank's zigzag tokens."""
+    assert (
+        context.lora.num_slots is None or context.transformer_config.context_parallel_size == 1
+    ), "multi-LoRA slots on linear-attention projections need context parallel size 1"
+
+
 def layout_applies_to(block: nn.Module, layout: ModuleLayout) -> bool:
-    return layout.present_when_attr is None or hasattr(block, layout.present_when_attr)
+    return layout.present_when_attr is None or hasattr(
+        block, layout.present_when_attr
+    )  # config-access-exempt: the architecture layout names an optional block marker
+
+
+def _attach_fused(block: nn.Module, group: FusedAttach, layer: nn.Module, context: AttachContext) -> int:
+    host = getattr(
+        block, group.module_attr
+    )  # config-access-exempt: the architecture group names its host module attribute
+    hf_prefix = context.naming.block_prefix(
+        layer, host.weight, [projection.hf_leaf for projection in group.projections]
+    )
+    active = tuple(
+        projection for projection in group.projections if context.lora.selects(f"{hf_prefix}{projection.hf_leaf}")
+    )
+    if not active:
+        return 0
+    adapter = build_adapter(lambda slot_context: group.build(block, hf_prefix, slot_context, active), context)
+    setattr(block, group.adapter_attr, adapter)
+    attach_adapter_forward(host, adapter)
+    return 1
+
+
+def _attach_single(block: nn.Module, binding: ProjectionBinding, layer: nn.Module, context: AttachContext) -> int:
+    host = getattr(
+        block, binding.module_attr
+    )  # config-access-exempt: the architecture binding names its host module attribute
+    hf_prefix = context.naming.block_prefix(layer, host.weight, [binding.projection.hf_leaf])
+    if not context.lora.selects(f"{hf_prefix}{binding.projection.hf_leaf}"):
+        return 0
+    in_features = binding.in_dim(block, context)
+    out_features = binding.out_dim(block, context)
+    if binding.guard is not None:
+        binding.guard(host, context, binding.projection, out_features)
+    adapter = build_adapter(
+        lambda slot_context: binding.adapter_class(
+            hf_prefix=hf_prefix,
+            projection=binding.projection,
+            reference=host.weight,
+            context=slot_context,
+            in_features=in_features,
+            out_features=out_features,
+        ),
+        context,
+    )
+    setattr(block, binding.adapter_attr, adapter)
+    attach_adapter_forward(host, adapter)
+    return 1
 
 
 def attach_layout(block: nn.Module, layout: ModuleLayout, layer: nn.Module, context: AttachContext) -> int:
@@ -157,43 +228,9 @@ def attach_layout(block: nn.Module, layout: ModuleLayout, layer: nn.Module, cont
         return 0
     if layout.full_sequence:
         context = dataclasses.replace(context, full_sequence=True)
-
-    count = 0
-    for group in layout.fused:
-        host = getattr(block, group.module_attr)
-        hf_prefix = context.naming.block_prefix(
-            layer, host.weight, [projection.hf_leaf for projection in group.projections]
-        )
-        active = tuple(
-            projection for projection in group.projections if context.lora.selects(f"{hf_prefix}{projection.hf_leaf}")
-        )
-        if not active:
-            continue
-        adapter = group.build(block, hf_prefix, context, active)
-        setattr(block, group.adapter_attr, adapter)
-        attach_adapter_forward(host, adapter, context.lora.scale)
-        count += 1
-
-    for binding in layout.singles:
-        host = getattr(block, binding.module_attr)
-        hf_prefix = context.naming.block_prefix(layer, host.weight, [binding.projection.hf_leaf])
-        if not context.lora.selects(f"{hf_prefix}{binding.projection.hf_leaf}"):
-            continue
-        out_features = binding.out_dim(block, context)
-        if binding.guard is not None:
-            binding.guard(host, context, binding.projection, out_features)
-        adapter = binding.adapter_class(
-            hf_prefix=hf_prefix,
-            projection=binding.projection,
-            reference=host.weight,
-            context=context,
-            in_features=binding.in_dim(block, context),
-            out_features=out_features,
-        )
-        setattr(block, binding.adapter_attr, adapter)
-        attach_adapter_forward(host, adapter, context.lora.scale)
-        count += 1
-    return count
+    fused = sum(_attach_fused(block, group, layer, context) for group in layout.fused)
+    singles = sum(_attach_single(block, binding, layer, context) for binding in layout.singles)
+    return fused + singles
 
 
 class LayoutSpec:

@@ -9,7 +9,7 @@ This runbook is for maintainers publishing an official Miles version from `radix
 
 - Authenticate `gh` to `radixark/miles` with permission to run workflows, push release refs, and open pull requests.
 - Choose a base version `X.Y.Z` and an exact release version. The exact version may be `X.Y.Z`, `X.Y.ZrcN`, or `X.Y.Z.postN`; the release branch and `setup.py` always use the base version.
-- Keep the release branch unchanged from the start of release CI until the tag workflow successfully pushes the tag. The called suite jobs currently check out the branch name independently, so a moving branch can invalidate which SHA the final status represents; the tag workflow also does not prove that a supplied SHA is still the branch tip.
+- Keep the release branch unchanged from the start of release CI until the tag workflow successfully pushes the tag. The tag workflow does not check that the tested commit is still the branch tip.
 - Treat `force=true` on the tag workflow as an audited emergency bypass, never as the normal path.
 
 The commands below use deliberately invalid placeholders. Replace them before dispatching anything:
@@ -50,11 +50,11 @@ Dispatch the branch-cut workflow:
 gh workflow run release-branch-cut.yml -f branch_name="${RELEASE_BRANCH}"
 ```
 
-Add `-f commit_sha=FULL_MAIN_SHA` to cut from a specific commit already on `main`; otherwise the workflow uses the checked-out `main` tip. On the first dispatch, it creates `release/vX.Y.Z`, records the SGLang and Megatron-LM commits in `release-lock.json`, retags the preflighted development image as `release-vX.Y.Z-ci`, and commits the lockfile on the release branch. Re-dispatching an existing branch preserves its lockfile and tests its current tip.
+Add `-f commit_sha=FULL_MAIN_SHA` to cut from a full 40-character commit SHA already on `main`; otherwise the workflow uses the checked-out `main` tip. On the first dispatch, it creates `release/vX.Y.Z`, records the SGLang and Megatron-LM commits in `release-lock.json`, retags the preflighted development image as `release-vX.Y.Z-ci`, and commits the lockfile on the release branch. Re-dispatching an existing branch preserves its lockfile and tests its current tip.
 
 Release CUDA CI uses the CUDA 13 image and the locked `sglang_commit` and `megatron_commit`.
 
-While this run is active, do not push or cherry-pick anything onto the release branch. The workflow runs full-scope CUDA and CPU jobs with `cadence=release`, then records a `release-ci` commit status. [Stage](/developer/ci/00-stage) and [Labels](/developer/ci/01-label) own the cadence details. ROCm runs independently and is not part of the release gate.
+While this run is active, do not push or cherry-pick anything onto the release branch. The workflow pins full-scope CUDA and CPU jobs (`cadence=release`) to the commit captured at the cut and records the `release-ci` status on that same SHA. [Labels](/developer/ci/01-label#cadence-eligibility) owns the cadence details, and [CUDA and CPU](/developer/ci/platforms/cuda#cadence-coverage) documents the release gate. ROCm runs independently and is not part of the release gate.
 
 After the run is green, resolve the branch tip and copy the first column as `RELEASE_SHA`:
 
@@ -93,7 +93,7 @@ fi
 gh workflow run release-tag.yml -f version="${EXACT_VERSION}" -f ref="${RELEASE_SHA}"
 ```
 
-The workflow checks the version grammar, verifies that `setup.py` contains the base version, requires `release-ci=success` on the checked-out SHA, creates annotated tag `v${EXACT_VERSION}`, and explicitly dispatches the Docker release. Passing an immutable SHA fixes the checkout target, but it does not prove that SHA is still the release branch tip. Keep the branch frozen until this workflow succeeds; the comparison above is an operator check because the workflow does not repeat it immediately before pushing the tag.
+The workflow checks the version grammar, verifies that `setup.py` contains the base version, requires `release-ci=success` on the checked-out SHA, creates annotated tag `v${EXACT_VERSION}`, and explicitly dispatches the Docker and wheel releases. Passing an immutable SHA fixes the checkout target, but it does not prove that SHA is still the release branch tip. Keep the branch frozen until this workflow succeeds; the comparison above is an operator check because the workflow does not repeat it immediately before pushing the tag.
 
 Do not use `force=true` to bypass missing or failed release CI. If the status is absent, the branch changed or the release run has not finished; rerun step 2 on the final branch tip.
 
@@ -115,4 +115,27 @@ If the automatic Docker dispatch must be retried, keep its two manual inputs pai
 gh workflow run release-docker.yml -f version="${EXACT_VERSION}" -f ref="v${EXACT_VERSION}"
 ```
 
-The current manual interface does not cross-check `version` against `ref`; a mismatch could publish one ref's source under another official version tag.
+The workflow accepts only `v${EXACT_VERSION}` as an explicit `ref` and checks out `refs/tags/v${EXACT_VERSION}` even when a branch has the same name.
+
+The release jobs (`release-tag`, `release-branch-cut`, `release-wheel` publish, `release-docker`, `bot-cherry-pick`) run in the `release` deployment environment. Once admins restrict it to `main`, `release/*` and tag `v*` and add required reviewers, each of these runs waits for a maintainer's approval in the Actions UI. A tagged release asks three times: for the tag, the Docker build and the wheel publish.
+
+## 6. Verify the published wheel
+
+`release-wheel.yml` runs on the tag itself, so the workflow, the code it builds and the lock it reads are all the tag's; a release line whose branch was cut before the workflow existed (v0.2.x) publishes no wheel, and the tag workflow only warns there. It builds the pure-Python wheel and sdist with the tag's exact version stamped into `setup.py` (so an rc or post release is its own version) and a dependency on the published `sglang` wheel of the `sglang_commit` in `release-lock.json`, runs the wheel smoke on them (`wheel-smoke.yml`), checks that the wheel resolves together with that `sglang` wheel, and uploads both to the `v${EXACT_VERSION}` GitHub release. When the tag has no release yet, it creates a draft with empty notes (a prerelease for an rc) and never publishes it: write the notes there and publish it as usual. The wheel is public only once the release is, and the pip index on radixark/miles-wheels lists it within the hour after that. Check that the release carries `miles-${EXACT_VERSION}-py3-none-any.whl` and, once it is published, that the index lists it:
+
+```bash
+gh release view "v${EXACT_VERSION}" --json assets --jq '.assets[].name'
+curl -s https://radixark.github.io/miles-wheels/simple/miles/ | grep "miles-${EXACT_VERSION}"
+```
+
+If `build-wheels.yml` has not published that `sglang` wheel for every Python and arch (the hourly build only takes the head of `sglang-miles`), the run fails before building. Build the locked commit, then re-run:
+
+```bash
+gh workflow run build-wheels.yml -f wheels=sglang -f sglang_ref="$(jq -r .sglang_commit release-lock.json)"
+```
+
+A published file is never replaced, since installs pin its hash, so a retry only adds what is missing. Only the tag workflow dispatches it; after a manually pushed tag, or to retry, dispatch it on the tag, which is its only input:
+
+```bash
+gh workflow run release-wheel.yml --ref "v${EXACT_VERSION}"
+```

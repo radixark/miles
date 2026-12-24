@@ -9,6 +9,8 @@ from dataclasses import dataclass
 
 import torch
 
+from miles.platforms import current_platform
+
 
 @dataclass
 class PrecisionPolicy:
@@ -22,16 +24,16 @@ class PrecisionPolicy:
 def default_precision_policy(args) -> PrecisionPolicy:
     """The backend's compute, reduction and master-weight precision; an ``ArchAdapter`` may adjust it."""
     return PrecisionPolicy(
-        param_dtype=torch.float16 if getattr(args, "fp16", False) else torch.bfloat16,
+        param_dtype=torch.float16 if args.backend.fp16 else torch.bfloat16,
         reduce_dtype=torch.float32,
-        keep_fp32_master=args.keep_fp32_master,
+        keep_fp32_master=args.backend.keep_fp32_master,
     )
 
 
 def precision_forward_context(policy: PrecisionPolicy):
     if policy.autocast_dtype is None:
         return nullcontext()
-    return torch.autocast(device_type="cuda", dtype=policy.autocast_dtype)
+    return torch.autocast(device_type=current_platform.device_type, dtype=policy.autocast_dtype)
 
 
 def apply_fp32_master(

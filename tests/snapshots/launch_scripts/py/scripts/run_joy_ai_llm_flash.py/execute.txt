@@ -64,8 +64,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --ref-load /root/models/JoyAI-LLM-Flash_torch_dist
   --load /root/shared_data/260101-000000-000/checkpoints
   --save /root/shared_data/260101-000000-000/checkpoints
-  --save-interval 20
-  --save-retain-interval 20 
+  --save-interval 20 
   --prompt-data /root/datasets/dapo-math-17k/dapo-math-17k.jsonl
   --input-key prompt
   --label-key label
@@ -120,5 +119,5 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --actor-num-nodes 1
   --actor-num-gpus-per-node 4
   --num-gpus-per-node 8
-  --rollout-num-gpus 4
-  --use-fault-tolerance   
+  --rollout-num-gpus 4   
+  --deploy-component all

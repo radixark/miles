@@ -173,9 +173,9 @@ turn limit is set during conversion, and this recipe requires `retract`):
 
 For a short first run, set `"num_rollout": 3, "save_interval": 3` in a new
 output directory. The launcher rejects abort mode: the original run encountered
-incomplete routing data with that combination. Current Miles also warns about
-routing-replay payload size and SGLang retract-mode limitations. This example
-does not claim to fix them; retain the batch-overlapped driver's weight-update
+incomplete routing data with that combination. Current Miles also warns that a
+turn retracted while decoding replays routes recomputed at its re-prefill. This
+example does not claim to fix that; retain the batch-overlapped driver's weight-update
 boundaries and inspect traces after the first synchronization.
 
 ## 5. Check the first few updates

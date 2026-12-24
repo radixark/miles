@@ -1,21 +1,32 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from unittest.mock import patch
 
 import pytest
+import ray
 from tests.fast.utils.workers.conftest import worker_manager_args
-from tests.fast.utils.workers.fake_ray import EVENT_CREATE, EVENT_KILL, FakeRayCluster
+from tests.fast.utils.workers.fake_ray import EVENT_CREATE, EVENT_KILL, READINESS_METHOD, FakeRayCluster
+from tests.fast.utils.workers.fake_specs import FakeCommandSpec
 
 from miles.ray.placement_group import PlacementGroupInfo
+from miles.utils import observers
+from miles.utils.test_utils.fault_injector.actions.process import KillProcessAction
+from miles.utils.test_utils.fault_injector.controller import FaultHookCommand, FaultHookOperation
+from miles.utils.test_utils.fault_injector.models import FaultHookRequest, ObservedFaultHookTarget
 from miles.utils.workers import ray_worker_manager
+from miles.utils.workers.cell_operations.base import StaleFaultTargetError
 from miles.utils.workers.command_actor import CommandActor
 from miles.utils.workers.naming import compute_cell_id, compute_worker_name
-from miles.utils.workers.ray_worker_manager import RayWorkerManager, _BaseActorManager, _CommandActorManager
+from miles.utils.workers.ray_worker_manager import RayWorkerManager
 from miles.utils.workers.types import WorkerCommBackend
-from miles.utils.workers.worker_spec import CommandWorkerSpec, LaunchCommandContext, PortInfo, SchedulingSpec
+from miles.utils.workers.worker_manager import core as worker_manager_core
+from miles.utils.workers.worker_manager.core import _BaseActorManager, _CommandActorManager
+from miles.utils.workers.worker_spec import BaseCommandSpec, LaunchCommandContext, PortInfo, SchedulingSpec, StaticMeta
 
 
 @dataclass
@@ -49,14 +60,14 @@ def _make_spec(
     pg_name: str | None = None,
     pg_slot_offset: int = 0,
     pin_to_head: bool = False,
-) -> CommandWorkerSpec:
-    return CommandWorkerSpec(
+) -> BaseCommandSpec:
+    return FakeCommandSpec(
         name=name,
         port_infos=(
             port_infos if port_infos is not None else [PortInfo(name="primary", static_port=8000, allow_dynamic=True)]
         ),
-        env_var=lambda _ctx: dict(env_var or {}),
-        scheduling=SchedulingSpec(
+        env_vars=lambda _ctx: dict(env_var or {}),
+        fixed_scheduling=SchedulingSpec(
             num_cells=num_cells,
             num_workers_per_cell=num_workers_per_cell,
             num_gpus_per_worker=num_gpus_per_worker,
@@ -65,7 +76,7 @@ def _make_spec(
             pg_slot_offset=pg_slot_offset,
             pin_to_head=pin_to_head,
         ),
-        launch_command=launch_command if launch_command is not None else (lambda ctx: "sleep 600"),
+        command=launch_command if launch_command is not None else (lambda ctx: "sleep 600"),
     )
 
 
@@ -80,11 +91,18 @@ def _make_pgs(*, num_slots: int = 8, first_gpu_id: int = 0) -> dict[str, Placeme
 
 
 async def _launch(
-    specs: list[CommandWorkerSpec], pgs: dict[str, PlacementGroupInfo] | None = None
+    specs: list[BaseCommandSpec],
+    pgs: dict[str, PlacementGroupInfo] | None = None,
+    *,
+    report_process_ends: bool = False,
 ) -> RayWorkerManager:
     manager = RayWorkerManager()
     await manager.init(
-        worker_manager_args(), specs, pgs if pgs is not None else {}, comm_backend=WorkerCommBackend.RAY
+        worker_manager_args(),
+        specs,
+        pgs if pgs is not None else {},
+        comm_backend=WorkerCommBackend.RAY,
+        report_process_ends=report_process_ends,
     )
     return manager
 
@@ -201,7 +219,7 @@ class TestInitLaunchesWorkers:
         manager = RayWorkerManager()
         with pytest.raises(RuntimeError, match="no ports"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(ray_worker_manager._CommandActorManager, "alloc_ports", failing_alloc)
+                patched.setattr(worker_manager_core._CommandActorManager, "alloc_ports", failing_alloc)
                 await manager.init(worker_manager_args(), [spec], {}, comm_backend=WorkerCommBackend.RAY)
 
         assert len(fake_ray_cluster.handles) == 2
@@ -504,6 +522,30 @@ class TestInitStartsCommands:
                 )["primary"]
                 assert ctx.self_addrs["primary"] == expected
 
+    async def test_each_worker_is_told_its_own_node_as_the_host_its_peers_reach(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """A follower's master port carries its leader's host, so only reachable_host names the follower's own node."""
+        fake_ray_cluster.use_node_ips("10.0.0.1", "10.0.0.2")
+        recorder = _LaunchRecorder()
+        spec = _make_spec(
+            "engine",
+            num_workers_per_cell=2,
+            launch_command=recorder.command,
+            port_infos=[
+                PortInfo(name="primary", static_port=8000, allow_dynamic=True),
+                PortInfo(name="dist_init", static_port=9000, mode="master", allow_dynamic=True),
+            ],
+        )
+        await _launch([spec])
+
+        follower = recorder.context_of(cell_index=0, worker_in_cell_index=1)
+        assert follower.self_addrs["dist_init"].host == "10.0.0.1"
+        reachable_hosts = [
+            recorder.context_of(cell_index=0, worker_in_cell_index=index).reachable_host for index in range(2)
+        ]
+        assert reachable_hosts == ["10.0.0.1", "10.0.0.2"]
+
 
 class TestSpecEnvVars:
     async def test_each_spec_contributes_its_own_env_to_its_own_workers(self, fake_ray_cluster: FakeRayCluster):
@@ -529,12 +571,12 @@ class TestSpecEnvVars:
             calls.append(len(calls))
             return {"CALL_INDEX": str(len(calls))}
 
-        spec = CommandWorkerSpec(
+        spec = FakeCommandSpec(
             name="engine",
             port_infos=[PortInfo(name="primary", static_port=8000, allow_dynamic=True)],
-            env_var=_env,
-            scheduling=SchedulingSpec(num_cells=2, num_workers_per_cell=1, num_gpus_per_worker=0),
-            launch_command=lambda ctx: "sleep 600",
+            env_vars=_env,
+            fixed_scheduling=SchedulingSpec(num_cells=2, num_workers_per_cell=1, num_gpus_per_worker=0),
+            command=lambda ctx: "sleep 600",
         )
         await _launch([spec])
 
@@ -556,14 +598,13 @@ class TestActorResources:
 class TestFailureModes:
     async def test_a_failed_worker_launch_stops_before_any_port_is_allocated(self, fake_ray_cluster: FakeRayCluster):
         """Nothing downstream may run when the pool could not even be created."""
-        from miles.utils.workers.ray_worker_manager import _CommandActorManager
 
-        async def failing_launch(self) -> None:
+        async def failing_launch(self, *, cell_id, launches):
             raise RuntimeError("no capacity")
 
         with pytest.raises(RuntimeError, match="no capacity"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(_CommandActorManager, "launch_actor", failing_launch)
+                patched.setattr(ray_worker_manager.RayWorkerRuntime, "launch_cell", failing_launch)
                 await _launch([_make_spec("engine", num_cells=2)])
 
         assert fake_ray_cluster.calls_of("_get_free_port_block") == []
@@ -612,7 +653,7 @@ class TestGetWorkerAddrs:
                 PortInfo(name="rpc", static_port=9000, allow_dynamic=False),
             ],
         )
-        with patch.object(ray_worker_manager._BaseActorManager, "_assert_static_port_is_free", observe):
+        with patch.object(worker_manager_core._BaseActorManager, "_assert_static_port_is_free", observe):
             manager = await _launch([spec])
 
         assert observed == [None, None]
@@ -822,7 +863,7 @@ class TestMasterPorts:
 class TestConcurrentPhases:
     async def test_all_cells_of_a_phase_run_concurrently(self, fake_ray_cluster: FakeRayCluster):
         """Cells are configured concurrently, so a large pool does not start up one cell at a time."""
-        from miles.utils.workers.ray_worker_manager import _CommandActorManager
+        from miles.utils.workers.worker_manager.core import _CommandActorManager
 
         original_alloc_ports = _CommandActorManager.alloc_ports
         entered: list[int] = []
@@ -852,7 +893,7 @@ class TestConcurrentPhases:
 
     async def test_workers_within_one_cell_run_each_phase_concurrently(self, fake_ray_cluster: FakeRayCluster):
         """The ranks of one engine configure together; serialising them adds a full setup per rank."""
-        from miles.utils.workers.ray_worker_manager import _CommandActorManager
+        from miles.utils.workers.worker_manager.core import _CommandActorManager
 
         original_alloc_ports = _CommandActorManager.alloc_ports
         entered: list[int] = []
@@ -1180,6 +1221,20 @@ class TestGpuPlacement:
         asked = {call.handle.index: call.kwargs["gpu_ids"] for call in fake_ray_cluster.calls_of("_to_local_gpu_ids")}
         assert asked == {0: [4, 5], 1: [6, 7]}
 
+    async def test_each_command_is_told_the_physical_gpus_it_runs_on(self, fake_ray_cluster: FakeRayCluster):
+        """Engines do not see their GPUs through CUDA_VISIBLE_DEVICES, so only the manager can say which they hold."""
+        spec = _make_spec(
+            "engine",
+            num_workers_per_cell=2,
+            num_gpus_per_worker=0.2,
+            num_gpu_slots_per_worker=2,
+            pg_name="rollout",
+        )
+        await _launch([spec], _make_pgs(num_slots=8, first_gpu_id=4))
+
+        told = {call.handle.index: call.kwargs["gpu_ids"] for call in fake_ray_cluster.calls_of("run")}
+        assert told == {0: [4, 5], 1: [6, 7]}
+
     async def test_a_worker_that_owns_no_gpu_is_launched_with_an_empty_local_gpu_id_list(
         self, fake_ray_cluster: FakeRayCluster
     ):
@@ -1240,6 +1295,72 @@ class TestPgActorResources:
         await _launch([spec], _make_pgs())
 
         assert fake_ray_cluster.handles[0].options["scheduling_strategy"].placement_group_capture_child_tasks is True
+
+    @pytest.mark.parametrize(("resource", "expected_num_gpus"), [("TPU", 0), ("GPU", 0.2)])
+    async def test_non_gpu_pg_omits_actor_gpu_request(
+        self, fake_ray_cluster: FakeRayCluster, resource: str, expected_num_gpus: float
+    ):
+        """Non-GPU placement groups schedule actors with num_gpus=0, while GPU placement groups keep num_gpus."""
+        pg_handle = f"pg-{resource.lower()}"
+        pgs = {
+            "rollout": PlacementGroupInfo(
+                pg=pg_handle,
+                pg_reordered_bundle_indices=[0] * 4 + [1] * 4,
+                pg_reordered_gpu_ids=[0, 1, 2, 3, 0, 1, 2, 3],
+                resource=resource,
+            )
+        }
+        spec = _make_spec(
+            "engine",
+            num_cells=2,
+            num_workers_per_cell=1,
+            num_gpus_per_worker=0.2,
+            num_gpu_slots_per_worker=4,
+            pg_name="rollout",
+        )
+        await _launch([spec], pgs)
+
+        assert [handle.options["num_gpus"] for handle in fake_ray_cluster.handles] == [expected_num_gpus] * 2
+        assert all("resources" not in handle.options for handle in fake_ray_cluster.handles)
+        strategies = [handle.options["scheduling_strategy"] for handle in fake_ray_cluster.handles]
+        assert [s.placement_group for s in strategies] == [pg_handle, pg_handle]
+        assert [s.placement_group_bundle_index for s in strategies] == [0, 1]
+
+    async def test_non_gpu_pg_places_multiple_trainer_workers_on_one_slice_bundle(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """Multiple trainer ranks sharing one whole-slice TPU bundle get num_gpus=0 and distinct local device IDs."""
+        recorder = _LaunchRecorder()
+        pgs = {
+            "actor": PlacementGroupInfo(
+                pg="pg-tpu",
+                pg_reordered_bundle_indices=[0, 0, 0, 0],
+                pg_reordered_gpu_ids=[0, 1, 2, 3],
+                resource="TPU",
+            )
+        }
+        spec = _make_spec(
+            "trainer",
+            num_cells=1,
+            num_workers_per_cell=4,
+            num_gpus_per_worker=1,
+            num_gpu_slots_per_worker=1,
+            pg_name="actor",
+            launch_command=recorder.command,
+        )
+        await _launch([spec], pgs)
+
+        assert [handle.options["num_gpus"] for handle in fake_ray_cluster.handles] == [0, 0, 0, 0]
+        assert all("resources" not in handle.options for handle in fake_ray_cluster.handles)
+        assert [
+            handle.options["scheduling_strategy"].placement_group_bundle_index for handle in fake_ray_cluster.handles
+        ] == [0, 0, 0, 0]
+        assert [recorder.context_of(cell_index=0, worker_in_cell_index=i).gpu_ids for i in range(4)] == [
+            [0],
+            [1],
+            [2],
+            [3],
+        ]
 
 
 class TestPgFailureModes:
@@ -1327,6 +1448,34 @@ class TestCellStop:
         assert cell.actors is None
 
 
+@contextmanager
+def _capture_worker_manager_logs(level: int = logging.INFO) -> Iterator[list[str]]:
+    """Attach a handler directly to the worker manager's loggers after ``_launch``.
+
+    ``RayWorkerManager.__init__`` calls ``configure_logger`` -> ``logging.basicConfig(force=True)``,
+    which removes pytest's ``caplog`` handler from the root logger.
+    """
+    messages: list[str] = []
+
+    class _Recorder(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = _Recorder(level=level)
+    # the bookkeeping logs through its module's logger, the Ray runtime's kills through the Ray module's
+    loggers = {worker_manager_core.logger, ray_worker_manager.logger}
+    previous_levels = {logger: logger.level for logger in loggers}
+    for logger in loggers:
+        logger.addHandler(handler)
+        logger.setLevel(level)
+    try:
+        yield messages
+    finally:
+        for logger, previous_level in previous_levels.items():
+            logger.removeHandler(handler)
+            logger.setLevel(previous_level)
+
+
 class TestStopDetails:
     async def test_each_worker_is_asked_to_shut_down_before_it_is_killed(self, fake_ray_cluster: FakeRayCluster):
         """Graceful shutdown first gives the subprocess a chance to exit cleanly."""
@@ -1341,7 +1490,7 @@ class TestStopDetails:
         manager = await _launch([_make_spec("engine")])
         fake_ray_cluster.handles[0].hanging_methods["shutdown"] = 3600
 
-        with patch.object(ray_worker_manager, "_SHUTDOWN_TIMEOUT", 0.01):
+        with patch.object(worker_manager_core, "_SHUTDOWN_TIMEOUT", 0.01):
             await manager._pools["engine"].cells[0].stop()
 
         assert fake_ray_cluster.events.count(EVENT_KILL) == 1
@@ -1373,7 +1522,7 @@ class TestStopDetails:
         manager = await _launch([_make_spec("engine", num_workers_per_cell=2)])
         fake_ray_cluster.handles[0].hanging_methods["shutdown"] = 3600
 
-        with patch.object(ray_worker_manager, "_SHUTDOWN_TIMEOUT", 0.5):
+        with patch.object(worker_manager_core, "_SHUTDOWN_TIMEOUT", 0.5):
             stop_task = asyncio.create_task(manager._pools["engine"].cells[0].stop())
             await asyncio.sleep(0.05)
             assert fake_ray_cluster.handles[1].killed
@@ -1381,6 +1530,64 @@ class TestStopDetails:
             await asyncio.wait_for(stop_task, timeout=5)
 
         assert fake_ray_cluster.events.count(EVENT_KILL) == 2
+
+    async def test_at_the_run_end_a_worker_ends_its_run_observers_before_it_is_killed(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """A worker killed first loses what its observers still buffer, such as the run's last eval."""
+        manager = await _launch([_make_spec("engine")], report_process_ends=True)
+
+        await manager.shutdown()
+
+        assert fake_ray_cluster.events[-3:] == ["shutdown", "report_process_end", EVENT_KILL]
+        assert callable(getattr(fake_ray_cluster.handles[0].actor_class, "report_process_end", None))
+
+    async def test_a_worker_whose_observers_do_not_end_is_killed_after_the_timeout(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """A hung observer must not keep the worker, and the GPUs it holds, from being released."""
+        manager = await _launch([_make_spec("engine")], report_process_ends=True)
+        fake_ray_cluster.handles[0].hanging_methods["report_process_end"] = 3600
+
+        with patch.object(observers, "END_PROCESS_TIMEOUT_S", 0.01):
+            await manager.shutdown()
+
+        assert fake_ray_cluster.events.count(EVENT_KILL) == 1
+
+    async def test_a_run_whose_observers_ignore_process_ends_kills_its_workers_without_asking_them(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """Asking a worker stuck in a collective can cost its stop the whole timeout, wasted when no observer takes process ends."""
+        manager = await _launch([_make_spec("engine")])
+
+        await manager.shutdown()
+
+        assert fake_ray_cluster.calls_of("report_process_end") == []
+        assert fake_ray_cluster.events.count(EVENT_KILL) == 1
+
+    async def test_fault_tolerance_kills_workers_without_asking_them(self, fake_ray_cluster: FakeRayCluster):
+        """Its stops hold the membership lock, so asking a worker stuck beside a dead peer would block recovery for the whole timeout."""
+        manager = await _launch([_make_spec("engine", num_cells=2, num_workers_per_cell=2)], report_process_ends=True)
+        lost = manager._pools["engine"].cells[1].actors[1].process.native_handle
+        lost.failing_methods[READINESS_METHOD] = ray.exceptions.RayActorError()
+
+        await manager.stop_cells(["engine-00000"])
+        await manager._pools["engine"].cells[1]._scan_liveness_once()
+
+        assert fake_ray_cluster.calls_of("report_process_end") == []
+        assert fake_ray_cluster.events.count(EVENT_KILL) == 4
+
+    async def test_a_cell_that_fails_to_start_is_killed_without_asking_its_workers(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """Its rollback holds the membership lock like any mid-run stop, so it must not wait on a worker either."""
+        fake_ray_cluster.method_errors["_get_node_ip"] = RuntimeError("node gone")
+
+        with pytest.raises(RuntimeError, match="node gone"):
+            await _launch([_make_spec("engine")], report_process_ends=True)
+
+        assert fake_ray_cluster.calls_of("report_process_end") == []
+        assert fake_ray_cluster.events.count(EVENT_KILL) == 1
 
     async def test_all_workers_are_killed_even_when_one_shutdown_hangs(self, fake_ray_cluster: FakeRayCluster):
         """One broken worker must not save its peers from teardown."""
@@ -1391,6 +1598,56 @@ class TestStopDetails:
 
         assert fake_ray_cluster.events.count(EVENT_KILL) == 3
         assert all(handle.killed for handle in fake_ray_cluster.handles)
+
+    async def test_shutdown_logs_worker_name_without_calling_repr(
+        self,
+        fake_ray_cluster: FakeRayCluster,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Shutdown logs must format ``self.name`` rather than recursively dumping dataclass ``repr(self)``."""
+        manager = await _launch([_make_spec("engine")], report_process_ends=True)
+        fake_ray_cluster.handles[0].failing_methods["shutdown"] = RuntimeError("shutdown boom")
+        fake_ray_cluster.handles[0].failing_methods["report_process_end"] = RuntimeError("observer boom")
+
+        def _forbid_repr(self: object) -> str:
+            raise AssertionError("repr(self) must not be called during shutdown logging")
+
+        monkeypatch.setattr(_BaseActorManager, "__repr__", _forbid_repr)
+        monkeypatch.setattr(_CommandActorManager, "__repr__", _forbid_repr)
+
+        with _capture_worker_manager_logs(logging.INFO) as messages:
+            await manager.shutdown()
+
+        assert "Graceful shutdown of engine-00000-00000 failed (shutdown boom)" in messages
+        expected_observer_log = (
+            "Reporting the end of engine-00000-00000 to its run observers failed "
+            "(RuntimeError('observer boom')); killing it anyway"
+        )
+        assert expected_observer_log in messages
+        assert "Killed actor engine-00000-00000" in messages
+
+    async def test_failed_kill_logs_worker_name_without_calling_repr(
+        self,
+        fake_ray_cluster: FakeRayCluster,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A failing ``ray.kill`` logs ``self.name`` and the exception without calling ``repr(self)``."""
+        manager = await _launch([_make_spec("engine")])
+
+        def _forbid_repr(self: object) -> str:
+            raise AssertionError("repr(self) must not be called during shutdown logging")
+
+        def _failing_kill(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("kill boom")
+
+        monkeypatch.setattr(_BaseActorManager, "__repr__", _forbid_repr)
+        monkeypatch.setattr(_CommandActorManager, "__repr__", _forbid_repr)
+        monkeypatch.setattr(ray_worker_manager.ray, "kill", _failing_kill)
+
+        with _capture_worker_manager_logs(logging.WARNING) as messages:
+            await manager._pools["engine"].cells[0].stop()
+
+        assert "Failed to kill actor engine-00000-00000 (kill boom)" in messages
 
 
 class TestGetWorkerInfos:
@@ -1509,7 +1766,7 @@ class TestGetCellInfos:
     async def test_each_cell_meta_is_computed_from_its_own_cell_index(self, fake_ray_cluster: FakeRayCluster):
         """Meta carries per-cell placement facts, so a shared index would mislabel every cell but one."""
         spec = _make_spec("engine", num_cells=3).model_copy(
-            update={"meta": lambda ctx: {"gpu_offset": ctx.cell_index * 2}}
+            update={"partial_static_meta": StaticMeta(gpu_offset_base=0, gpu_offset_stride_per_cell=2)}
         )
         manager = await _launch([spec])
 
@@ -1570,6 +1827,14 @@ class TestStartAndStopCells:
         await manager.start_cells(["engine-00000"])
 
         assert fake_ray_cluster.handles == handles_before
+
+    async def test_duplicate_cell_ids_in_one_stop_release_the_workers_once(self, fake_ray_cluster: FakeRayCluster):
+        manager = await _launch([_make_spec("engine")])
+
+        await manager.stop_cells(["engine-00000", "engine-00000"])
+
+        assert fake_ray_cluster.events.count(EVENT_KILL) == 1
+        assert not manager.get_cell_infos(pool_ids=["engine"])["engine-00000"].alive
 
     async def test_stopping_an_already_stopped_cell_is_a_noop(self, fake_ray_cluster: FakeRayCluster):
         """Heal loops retry, so a redundant suspend must not blow up on missing actors."""
@@ -1751,6 +2016,35 @@ class TestStartAndStopCells:
 
 
 class TestStartCellsRollback:
+    async def test_a_worker_that_cannot_be_created_stops_the_launch_of_its_cell(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """The workers after it are never created, and the ones before it are killed with no graceful shutdown."""
+        original_create_actor = fake_ray_cluster.create_actor
+        attempts = []
+
+        def fail_the_second(**kwargs):
+            attempts.append(kwargs)
+            if len(attempts) == 2:
+                raise RuntimeError("gcs unavailable")
+            return original_create_actor(**kwargs)
+
+        manager = RayWorkerManager()
+        with pytest.raises(RuntimeError, match="gcs unavailable"):
+            with pytest.MonkeyPatch.context() as patched:
+                patched.setattr(fake_ray_cluster, "create_actor", fail_the_second)
+                await manager.init(
+                    worker_manager_args(),
+                    [_make_spec("engine", num_workers_per_cell=3)],
+                    {},
+                    comm_backend=WorkerCommBackend.RAY,
+                )
+
+        assert len(attempts) == 2
+        assert len(fake_ray_cluster.handles) == 1
+        assert fake_ray_cluster.handles[0].killed
+        assert fake_ray_cluster.calls_of("shutdown") == []
+
     async def test_a_resume_that_fails_midway_leaves_the_cell_suspended(self, fake_ray_cluster: FakeRayCluster):
         """A half-started cell that still looked alive would never be retried by the heal loop."""
         manager = await _launch([_make_spec("engine")])
@@ -1761,7 +2055,7 @@ class TestStartCellsRollback:
 
         with pytest.raises(RuntimeError, match="no ports"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(ray_worker_manager._CommandActorManager, "alloc_ports", failing_alloc)
+                patched.setattr(worker_manager_core._CommandActorManager, "alloc_ports", failing_alloc)
                 await manager.start_cells(["engine-00000"])
 
         assert not manager.get_cell_infos(pool_ids=["engine"])["engine-00000"].alive
@@ -1776,7 +2070,7 @@ class TestStartCellsRollback:
 
         with pytest.raises(RuntimeError, match="cannot render"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(ray_worker_manager._CommandActorManager, "post_setup", failing_post_setup)
+                patched.setattr(worker_manager_core._CommandActorManager, "post_setup", failing_post_setup)
                 await manager.start_cells(["engine-00000"])
 
         assert [handle.killed for handle in fake_ray_cluster.handles] == [True, True]
@@ -1791,7 +2085,7 @@ class TestStartCellsRollback:
 
         with pytest.raises(RuntimeError, match="no ports"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(ray_worker_manager._CommandActorManager, "alloc_ports", failing_alloc)
+                patched.setattr(worker_manager_core._CommandActorManager, "alloc_ports", failing_alloc)
                 await manager.start_cells(["engine-00000"])
 
         await manager.start_cells(["engine-00000"])
@@ -1801,23 +2095,21 @@ class TestStartCellsRollback:
 
     async def test_a_failed_start_leaves_no_late_sibling_actor_alive(self, fake_ray_cluster: FakeRayCluster):
         """A sibling still launching when the request failed must not survive the rollback holding its gpus."""
-        from miles.utils.workers.ray_worker_manager import _CommandActorManager
-
-        original_launch_actor = _CommandActorManager.launch_actor
+        original_launch_cell = ray_worker_manager.RayWorkerRuntime.launch_cell
         first_failed = asyncio.Event()
 
-        async def staggered_launch(self) -> None:
-            if self.parent.cell_index == 0:
+        async def staggered_launch(self, *, cell_id, launches):
+            if cell_id == "engine-00000":
                 first_failed.set()
                 raise RuntimeError("no capacity")
             await first_failed.wait()
             await asyncio.sleep(0.05)
-            await original_launch_actor(self)
+            return await original_launch_cell(self, cell_id=cell_id, launches=launches)
 
         manager = RayWorkerManager()
         with pytest.raises(RuntimeError, match="no capacity"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(_CommandActorManager, "launch_actor", staggered_launch)
+                patched.setattr(ray_worker_manager.RayWorkerRuntime, "launch_cell", staggered_launch)
                 await manager.init(
                     worker_manager_args(), [_make_spec("engine", num_cells=2)], {}, comm_backend=WorkerCommBackend.RAY
                 )
@@ -1836,7 +2128,7 @@ class TestStartCellsRollback:
         manager = RayWorkerManager()
         with pytest.raises(RuntimeError, match="cannot render"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(ray_worker_manager._CommandActorManager, "post_setup", failing_post_setup)
+                patched.setattr(worker_manager_core._CommandActorManager, "post_setup", failing_post_setup)
                 await manager.init(worker_manager_args(), [spec], {}, comm_backend=WorkerCommBackend.RAY)
 
         assert not any(info.alive for info in manager.get_cell_infos(pool_ids=["engine"]).values())
@@ -1856,7 +2148,9 @@ class TestSuspendedCellInfos:
 
     async def test_the_meta_of_a_suspended_cell_is_still_known(self, fake_ray_cluster: FakeRayCluster):
         """Meta comes from the spec, so suspending a cell must not make it unidentifiable."""
-        spec = _make_spec("engine").model_copy(update={"meta": lambda ctx: {"model_id": "default"}})
+        spec = _make_spec("engine").model_copy(
+            update={"partial_static_meta": StaticMeta(values={"model_id": "default"})}
+        )
         manager = await _launch([spec])
         await manager.stop_cells(["engine-00000"])
 
@@ -1870,49 +2164,79 @@ class TestSuspendedCellInfos:
         assert manager.get_cell_infos(pool_ids=["engine"])["engine-00000"].worker_names == []
 
 
-class TestInjectFault:
+class TestControlFaultHook:
     async def test_the_fault_reaches_the_selected_worker(self, fake_ray_cluster: FakeRayCluster):
         """A multi-node engine is crashed by crashing one of its node ranks."""
         manager = await _launch([_make_spec("engine", num_workers_per_cell=2)])
+        target = manager.observe_fault_target("engine-00000", rank=1)
+        command = _fault_command(target)
 
-        manager.inject_fault("engine-00000", mode="sigkill", worker_in_cell_index=1)
+        await manager.control_fault_hook(command)
 
-        calls = fake_ray_cluster.calls_of("inject_fault")
-        assert [call.args for call in calls] == [("sigkill",)]
+        calls = fake_ray_cluster.calls_of("control_fault_hook")
+        assert [call.kwargs for call in calls] == [{"command": command}]
         assert calls[0].handle is fake_ray_cluster.handles[1]
 
-    async def test_injection_does_not_wait_for_the_worker_to_answer(self, fake_ray_cluster: FakeRayCluster):
-        """The worker is about to die, so waiting for its reply would hang the caller."""
+    async def test_a_worker_failure_leaves_the_fault_outcome_unknown(self, fake_ray_cluster: FakeRayCluster) -> None:
+        """A missing worker reply must not be reported as a confirmed fault."""
         manager = await _launch([_make_spec("engine")])
-        fake_ray_cluster.handles[0].failing_methods["inject_fault"] = RuntimeError("actor died")
+        fake_ray_cluster.handles[0].failing_methods["control_fault_hook"] = RuntimeError("actor died")
+        command = _fault_command(manager.observe_fault_target("engine-00000", rank=0))
 
-        manager.inject_fault("engine-00000", mode="sigkill", worker_in_cell_index=0)
+        with pytest.raises(RuntimeError, match="actor died"):
+            await manager.control_fault_hook(command)
 
     async def test_injecting_into_a_suspended_cell_is_rejected(self, fake_ray_cluster: FakeRayCluster):
         """A suspended cell has no worker to crash."""
         manager = await _launch([_make_spec("engine")])
+        command = _fault_command(manager.observe_fault_target("engine-00000", rank=0))
         await manager.stop_cells(["engine-00000"])
 
-        with pytest.raises(RuntimeError, match="not alive"):
-            manager.inject_fault("engine-00000", mode="sigkill", worker_in_cell_index=0)
+        with pytest.raises(StaleFaultTargetError, match="no live worker"):
+            await manager.control_fault_hook(command)
+        assert fake_ray_cluster.calls_of("control_fault_hook") == []
 
     async def test_a_worker_index_beyond_the_cell_is_rejected(self, fake_ray_cluster: FakeRayCluster):
         """Injecting into a neighbouring cell by accident would corrupt the test's premise."""
         manager = await _launch([_make_spec("engine", num_cells=2, num_workers_per_cell=1)])
 
-        with pytest.raises(IndexError, match="out of range"):
-            manager.inject_fault("engine-00000", mode="sigkill", worker_in_cell_index=1)
+        with pytest.raises(StaleFaultTargetError, match="no live worker at index 1"):
+            manager.observe_fault_target("engine-00000", rank=1)
+        assert fake_ray_cluster.calls_of("control_fault_hook") == []
 
     async def test_a_negative_worker_index_is_rejected(self, fake_ray_cluster: FakeRayCluster):
         """Negative indexing would silently select the last worker instead of failing."""
         manager = await _launch([_make_spec("engine", num_workers_per_cell=2)])
 
-        with pytest.raises(IndexError, match="out of range"):
-            manager.inject_fault("engine-00000", mode="sigkill", worker_in_cell_index=-1)
+        with pytest.raises(StaleFaultTargetError, match="no live worker at index -1"):
+            manager.observe_fault_target("engine-00000", rank=-1)
+        assert fake_ray_cluster.calls_of("control_fault_hook") == []
 
     async def test_an_unknown_cell_is_rejected(self, fake_ray_cluster: FakeRayCluster):
         """A typo must not silently inject nothing."""
         manager = await _launch([_make_spec("engine")])
+        command = _fault_command(ObservedFaultHookTarget(cell_id="engine-00007", rank=0, workers_hash="missing"))
 
         with pytest.raises(AssertionError):
-            manager.inject_fault("engine-00007", mode="sigkill", worker_in_cell_index=0)
+            await manager.control_fault_hook(command)
+        assert fake_ray_cluster.calls_of("control_fault_hook") == []
+
+    async def test_a_replaced_worker_rejects_the_previous_observed_target(
+        self, fake_ray_cluster: FakeRayCluster
+    ) -> None:
+        """A fault observed before a restart must not crash the replacement worker."""
+        manager = await _launch([_make_spec("engine")])
+        command = _fault_command(manager.observe_fault_target("engine-00000", rank=0))
+        await manager.stop_cells(["engine-00000"])
+        await manager.start_cells(["engine-00000"])
+
+        with pytest.raises(StaleFaultTargetError, match="no longer matches"):
+            await manager.control_fault_hook(command)
+        assert fake_ray_cluster.calls_of("control_fault_hook") == []
+
+
+def _fault_command(target: ObservedFaultHookTarget) -> FaultHookCommand:
+    return FaultHookCommand(
+        operation=FaultHookOperation.SET,
+        request=FaultHookRequest(request_id="test", action=KillProcessAction(), target=target),
+    )
