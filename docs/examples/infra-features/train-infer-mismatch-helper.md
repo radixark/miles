@@ -18,7 +18,7 @@ We included 3 rollout correction algorithms:
 `--use-tis`: use this flag to **turn on TIS/MIS** for rollout correction (details in **Algorithms**).
 Specify the **IS/RS configs** with the `--tis-*` and `--rs-*` arguments.
 
-`--use-rollout-logprobs`: When use this flag, the logprobs will **not** be recomputed by training engine - rollout log probs will be directly used in PPO/GRPO loss.
+`--use-rollout-logprobs` uses rollout log-probs as the old policy in PPO/GRPO. The trainer can still score the actor separately for diagnostics or when you pass `--no-skip-actor-forward-only`.
 
 `--get-mismatch-metrics`: When you don't want to add TIS/MIS, but still want to monitor the mismatch-related metrics (e.g. rollout-training KL). It will **only return mismatch metrics** but not change the loss in any way.
 

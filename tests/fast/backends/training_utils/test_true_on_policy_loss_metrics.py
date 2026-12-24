@@ -7,6 +7,7 @@ from tests.fast.fixtures.args_fixtures import ConfigNamespace
 
 from miles.backends.training_utils.loss.hub import losses as loss_utils
 from miles.backends.training_utils.loss.hub import response_layout as layout_utils
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.args.custom_function import CustomFunctionConfig
 
 
@@ -15,6 +16,7 @@ def _make_args(*, use_rollout_logprobs: bool) -> Namespace:
         use_rollout_logprobs=use_rollout_logprobs,
         use_sampling_support_replay=False,
         skip_actor_forward_only=False,
+        actor_forward_only_mode=ActorForwardOnlyMode.SCORE,
         use_opsm=False,
         advantage_estimator="ppo",
         get_mismatch_metrics=False,

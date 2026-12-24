@@ -20,6 +20,7 @@ from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRay
 from miles.backends.training_utils.torch_native.offload import _map_optimizer_state
 from miles.backends.training_utils.torch_native.step_runner import LinearStepRunner, StepMetrics
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.timer import Timer
 
 register_cpu_ci(est_time=25, suite="stage-a-cpu", labels=[])
@@ -61,7 +62,16 @@ class _DataIterator:
 
 
 class _Provider(TorchNativeTrainRayActor):
-    def __init__(self, *, skip_actor_forward_only: bool = False):
+    def __init__(
+        self,
+        *,
+        skip_actor_forward_only: bool = False,
+        actor_forward_only_mode: ActorForwardOnlyMode | None = None,
+    ):
+        if actor_forward_only_mode is None:
+            actor_forward_only_mode = (
+                ActorForwardOnlyMode.REUSE_TRAIN_FORWARD if skip_actor_forward_only else ActorForwardOnlyMode.SCORE
+            )
         self.args = SimpleNamespace(
             micro_batch_size=1,
             offload_train=False,
@@ -74,6 +84,7 @@ class _Provider(TorchNativeTrainRayActor):
             score_untrained_samples=False,
             save_debug_train_data=None,
             skip_actor_forward_only=skip_actor_forward_only,
+            actor_forward_only_mode=actor_forward_only_mode,
         )
         self.model_parts = [MagicMock()]
         self.optimizers = [object()]
@@ -211,6 +222,26 @@ def test_skip_actor_forward_only_rejects_prepopulated_actor_log_probs(step):
         AssertionError, match="--skip-actor-forward-only requires rollout data without actor log probs"
     ):
         actor._train_core(rollout_id=0, rollout_data={"log_probs": [torch.zeros(2)]})
+
+
+def test_skip_with_rollout_logprobs_allows_multiple_optimizer_steps(step, monkeypatch):
+    monkeypatch.setattr(
+        base_module, "get_data_iterator", lambda args, parts, data, max_samples_per_microbatch: ([object()], [1, 1])
+    )
+    actor = _Provider(
+        skip_actor_forward_only=True,
+        actor_forward_only_mode=ActorForwardOnlyMode.SKIP_WITH_ROLLOUT_LOGPROBS,
+    )
+    actor.ref_runner = object()
+    actor._ref_context = lambda: _recording(step["stages"], "ref")
+    rollout_data = {}
+
+    actor._train_core(rollout_id=3, rollout_data=rollout_data)
+
+    assert step["log_probs"] == [(actor.ref_runner, "ref_")]
+    assert "enter:replay_forward" not in step["stages"]
+    assert step["steps"] == [actor.runner]
+    assert rollout_data == {"ref_log_probs": [1], "adv": True}
 
 
 @pytest.mark.parametrize("dumps_train_data", [True, False])

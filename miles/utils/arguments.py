@@ -41,6 +41,7 @@ from miles.router.backend import RouterKind
 from miles.router.dynamo.arguments import validate_frontend_args as validate_dynamo_frontend_args
 from miles.router.dynamo.arguments import validate_rollout_args as validate_dynamo_rollout_args
 from miles.utils.args.checkpointer_args import prepare_checkpointer_args
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.args.configs.data import DataConfig
 from miles.utils.args.configs.fault_tolerance import _DEFAULT_FT_API_SERVER_PORT
 from miles.utils.args.configs.router import RouterConfig
@@ -1832,6 +1833,10 @@ def miles_validate_args(args):
         assert (
             args.train_backend == "megatron" or current_platform.dynamic_shapes
         ), "--score-untrained-samples requires dynamic shapes for torch-native rollout-side scheduling"
+        assert args.train_backend != "megatron" or args.compute_advantages_and_returns, (
+            "Megatron scores untrained samples during advantage computation. Remove "
+            "--disable-compute-advantages-and-returns or --score-untrained-samples."
+        )
         assert not args.indep_dp, "--score-untrained-samples is unsupported with --indep-dp"
         assert args.train_backend == "fsdp" or all(
             trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)
@@ -1842,11 +1847,6 @@ def miles_validate_args(args):
         assert (
             args.use_dynamic_batch_size
         ), "--score-untrained-samples does nothing without --use-dynamic-batch-size, which alone leaves rows out"
-        # --skip-actor-forward-only, requested or resolved, is refused in _compute_skip_actor_forward_only_blockers
-        assert not args.use_rollout_logprobs or args.get_mismatch_metrics, (
-            "--score-untrained-samples does nothing for the actor under --use-rollout-logprobs without "
-            "--get-mismatch-metrics: the actor's forward-only pass is skipped"
-        )
         assert (
             args.advantage_estimator != "ppo"
         ), "--score-untrained-samples is unsupported with a critic: its values cover only the trained samples"
@@ -2420,7 +2420,8 @@ def miles_validate_args(args):
             args.use_dynamic_batch_size is False
         ), "Dynamic batch size is not supported for bshd format. Please specify --micro-batch-size instead."
 
-    args.skip_actor_forward_only = _resolve_skip_actor_forward_only(args)
+    args.actor_forward_only_mode = _resolve_actor_forward_only_mode(args)
+    args.skip_actor_forward_only = args.actor_forward_only_mode is not ActorForwardOnlyMode.SCORE
     if args.get_mismatch_metrics and args.use_rollout_logprobs and not args.skip_actor_forward_only:
         logger.info(
             "get_mismatch_metrics is set; For metrics calculation, the log probs will still be recomputed by training engine. One more forward pass will be applied."
@@ -2446,33 +2447,90 @@ def validate_skip_actor_forward_only(args) -> None:
     assert not blockers, blockers[0]
 
 
-def _resolve_skip_actor_forward_only(args) -> bool:
-    """Whether the run drops the actor's forward-only scoring pass. An explicit choice is kept (and a requested skip
-    validated); left unset, the pass is dropped when these arguments show it recomputes what the training forward
-    already yields."""
+def _actor_forward_only_readers(args) -> list[str]:
+    """Flags that read the standalone actor forward-only pass's outputs or side effects."""
+    checks = (
+        ("--use-rollout-entropy", args.use_rollout_entropy),
+        # only the forward-only pass scores the rows left out of training
+        ("--score-untrained-samples", args.score_untrained_samples),
+        ("--true-on-policy-mode", args.true_on_policy_mode),
+        ("--log-correct-samples", args.log_correct_samples),
+        (
+            "--custom-megatron-before-log-prob-hook-path",
+            args.custom_megatron_before_log_prob_hook_path is not None,
+        ),
+        (
+            "--dumper-source-patcher-config-train",
+            args.dumper_source_patcher_config_train is not None,
+        ),
+        ("--save-debug-train-data", args.save_debug_train_data is not None and args.dump_details is None),
+        (
+            "--use-routing-replay",
+            args.use_routing_replay and not args.use_rollout_routing_replay,
+        ),
+        (
+            "--use-indexer-replay",
+            args.use_indexer_replay and not args.use_rollout_indexer_replay,
+        ),
+    )
+    return [name for name, enabled in checks if enabled]
+
+
+def _resolve_actor_forward_only_mode(args) -> ActorForwardOnlyMode:
+    """Choose the source of actor scores before constructing the trainer."""
+    # A rollout-only run has no trainer arguments or scoring pass to validate.
+    if args.skip_actor_forward_only is False or args.debug_rollout_only:
+        return ActorForwardOnlyMode.SCORE
+
     if args.skip_actor_forward_only is None:
-        # short-circuit: a rollout-only run has no trainer arguments to ask about
-        blockers = _compute_unrequested_skip_blockers(args) or _compute_skip_actor_forward_only_blockers(args)
-        logger.info(
-            "--skip-actor-forward-only unset: "
-            + (f"the actor's forward-only pass runs: {blockers[0]}" if blockers else "the redundant pass is skipped")
-        )
-        return not blockers
-    if args.skip_actor_forward_only:
+        blockers = _compute_unrequested_skip_blockers(args)
+        if blockers:
+            logger.info("--skip-actor-forward-only unset: keeping actor scoring because %s", blockers[0])
+            return ActorForwardOnlyMode.SCORE
+
+    if args.use_rollout_logprobs:
+        readers = _actor_forward_only_readers(args)
+        # A custom loss can read both sets of scores. Mismatch metrics need trainer scores even on explicit skips.
+        if not readers and args.loss_type != "custom_loss" and not args.get_mismatch_metrics:
+            logger.info(
+                "Actor forward-only log-prob pass skipped under --use-rollout-logprobs; "
+                "rollout/log_probs and rollout/entropy are not emitted."
+            )
+            return ActorForwardOnlyMode.SKIP_WITH_ROLLOUT_LOGPROBS
+        if args.skip_actor_forward_only is None:
+            return ActorForwardOnlyMode.SCORE
+
+    if args.skip_actor_forward_only is True:
         validate_skip_actor_forward_only(args)
-    return args.skip_actor_forward_only
+        return ActorForwardOnlyMode.REUSE_TRAIN_FORWARD
+
+    blockers = _compute_skip_actor_forward_only_blockers(args)
+    logger.info(
+        "--skip-actor-forward-only unset: "
+        + (f"the actor's forward-only pass runs: {blockers[0]}" if blockers else "the redundant pass is skipped")
+    )
+    return ActorForwardOnlyMode.SCORE if blockers else ActorForwardOnlyMode.REUSE_TRAIN_FORWARD
+
+
+def _resolve_skip_actor_forward_only(args) -> bool:
+    return _resolve_actor_forward_only_mode(args) is not ActorForwardOnlyMode.SCORE
 
 
 def _compute_unrequested_skip_blockers(args) -> list[str]:
     """What keeps the pass in a run that did not ask to skip it, beyond what rejects an explicit request."""
     blockers = []
-    if args.train_backend == "torchtitan":
-        if not current_platform.titan_auto_skip_actor_forward_only:
-            blockers.append("TorchTitan requires an explicit --skip-actor-forward-only on this platform")
-        if args.use_pytorch_profiler and "train_log_probs" in args.profile_target:
-            blockers.append("--profile-target train_log_probs needs the scoring pass")
-    if args.debug_rollout_only:
-        blockers.append("a rollout-only run has no trainer, so no pass to skip")
+    # The CI log-prob checker compares the pass's rollout/log_probs metric and is silent without it.
+    if args.ci_test and not args.ci_disable_logprobs_checker:
+        blockers.append("the CI log-prob checker reads the pass's metric")
+    if args.use_pytorch_profiler and "train_log_probs" in args.profile_target:
+        blockers.append("--profile-target train_log_probs needs the scoring pass")
+    if args.rollout_data_postprocess_path is not None:
+        blockers.append("the rollout data postprocess hook may read the pass's log-probs")
+    # These constraints only matter when the training forward supplies the old policy.
+    if args.use_rollout_logprobs:
+        return blockers
+    if args.train_backend == "torchtitan" and not current_platform.titan_auto_skip_actor_forward_only:
+        blockers.append("TorchTitan requires an explicit --skip-actor-forward-only on this platform")
     # An explicit request trusts the rollout to fill one step and asserts it in the trainer; nobody asked here.
     if (
         args.use_dynamic_global_batch_size
@@ -2482,15 +2540,9 @@ def _compute_unrequested_skip_blockers(args) -> list[str]:
         or args.disable_rollout_trim_samples
     ):
         blockers.append("the arguments do not fix one optimizer step per rollout")
-    # The CI log-prob checker compares the pass's rollout/log_probs metric and is silent without it.
-    if args.ci_test and not args.ci_disable_logprobs_checker:
-        blockers.append("the CI log-prob checker reads the pass's metric")
     # An explicit request vouches that this code runs the training forward like the skipped one; nobody did here.
     if args.custom_model_provider_path is not None or args.custom_megatron_before_train_step_hook_path is not None:
         blockers.append("a custom model provider or before-train-step hook may make the two forwards differ")
-    # megatron hands the hook the batch after the pass, log_probs included
-    if args.rollout_data_postprocess_path is not None:
-        blockers.append("the rollout data postprocess hook may read the pass's log-probs")
     return blockers
 
 
@@ -2526,31 +2578,10 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
             ("--use-opd", args.use_opd),
             *megatron_checks,
             ("--lora-dropout", args.lora_dropout != 0),
-            ("--use-rollout-entropy", args.use_rollout_entropy),
-            # only the forward-only pass scores the rows left out of training
-            ("--score-untrained-samples", args.score_untrained_samples),
-            ("--true-on-policy-mode", args.true_on_policy_mode),
-            ("--log-correct-samples", args.log_correct_samples),
-            (
-                "--custom-megatron-before-log-prob-hook-path",
-                args.custom_megatron_before_log_prob_hook_path is not None,
-            ),
-            (
-                "--dumper-source-patcher-config-train",
-                args.dumper_source_patcher_config_train is not None,
-            ),
-            ("--save-debug-train-data", args.save_debug_train_data is not None and args.dump_details is None),
-            (
-                "--use-routing-replay",
-                args.use_routing_replay and not args.use_rollout_routing_replay,
-            ),
-            (
-                "--use-indexer-replay",
-                args.use_indexer_replay and not args.use_rollout_indexer_replay,
-            ),
         )
         if enabled
     ]
+    incompatible_options.extend(_actor_forward_only_readers(args))
     if incompatible_options:
         blockers.append(f"{option} is incompatible with: {', '.join(incompatible_options)}")
 

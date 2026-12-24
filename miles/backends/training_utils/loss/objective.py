@@ -12,6 +12,7 @@ from miles.backends.training_utils.loss.hub.losses import get_loss_function
 from miles.backends.training_utils.loss.hub.math_utils import compute_approx_kl
 from miles.backends.training_utils.loss.hub.opd import apply_opd_kl_to_advantages
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.audit_utils.event_logger.logger import get_event_logger, is_event_logger_initialized
 from miles.utils.audit_utils.event_logger.models import TrainAdvantageComputationEvent
@@ -76,7 +77,9 @@ def compute_advantages_and_returns(
             over; None is the effective DP group. A trainer that keeps the
             per-sample tensors on the host passes its gloo group.
     """
-    allow_missing_log_probs = args.skip_actor_forward_only and not args.use_rollout_logprobs
+    allow_missing_log_probs = (
+        args.actor_forward_only_mode is ActorForwardOnlyMode.REUSE_TRAIN_FORWARD and not args.use_rollout_logprobs
+    )
     log_probs_key = "rollout_log_probs" if args.use_rollout_logprobs else "log_probs"
     log_probs: list[torch.Tensor] = rollout_data.get(log_probs_key)
     ref_log_probs: list[torch.Tensor] = rollout_data.get("ref_log_probs")

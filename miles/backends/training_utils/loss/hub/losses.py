@@ -16,6 +16,7 @@ from miles.backends.training_utils.loss.hub.math_utils import (
 from miles.backends.training_utils.loss.hub.response_layout import response_layout
 from miles.backends.training_utils.loss.hub.score_centering_loss import score_centering_loss_function
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.function_registry import load_function
 from miles.utils.types import RolloutBatch
@@ -129,11 +130,12 @@ def policy_loss_function(
         if args.use_kl_loss and batch.get("ref_log_probs") is not None
         else None
     )
+    reuse_train_forward = args.actor_forward_only_mode is ActorForwardOnlyMode.REUSE_TRAIN_FORWARD
     if args.use_rollout_logprobs:
         assert (
             rollout_old_log_probs is not None
         ), "rollout_log_probs must be provided when --use-rollout-logprobs is set"
-    elif not args.skip_actor_forward_only and batch.get("log_probs") is None:
+    elif not reuse_train_forward and batch.get("log_probs") is None:
         raise ValueError("policy loss requires old-policy log-probs")
 
     response_lengths = batch["response_lengths"]
@@ -144,7 +146,7 @@ def policy_loss_function(
     log_probs, entropy = layout.score(
         logits, with_entropy=calculate_entropy, entropy_requires_grad=args.entropy_coef != 0
     )
-    if args.skip_actor_forward_only:
+    if reuse_train_forward:
         trainer_scored_log_probs = log_probs.detach()
     else:
         trainer_scored_log_probs = (
@@ -167,7 +169,7 @@ def policy_loss_function(
                 layout.per_sample(log_probs), total_lengths, response_lengths, strict=False
             )
         ]
-        if args.skip_actor_forward_only and not args.use_rollout_logprobs:
+        if reuse_train_forward and not args.use_rollout_logprobs:
             full_old_log_probs = [full_log_prob.detach() for full_log_prob in full_log_probs]
         else:
             full_old_log_probs = [

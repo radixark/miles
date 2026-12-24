@@ -35,6 +35,7 @@ from miles.backends.training_utils.data.token_space_media_process import Rollout
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.router.backend import RouterKind
 from miles.utils import arguments as arguments_module
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.args.configs.router import RouterConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
@@ -47,6 +48,7 @@ from miles.utils.arguments import (
     _compute_rollout_external,
     _disable_weight_update_check_on_trained_load,
     _maybe_apply_dumper_overrides,
+    _resolve_actor_forward_only_mode,
     _resolve_api_server_port,
     _resolve_ft_components,
     _resolve_mini_ft_controller_enable,
@@ -2340,15 +2342,18 @@ class TestScoreUntrainedSamplesValidation:
     @pytest.mark.parametrize(
         "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
     )
-    def test_torch_native_can_score_untrained_samples(self, backend, build_parser):
+    @pytest.mark.parametrize("extra", [[], ["--use-rollout-logprobs"]])
+    def test_torch_native_can_score_untrained_samples(self, backend, build_parser, extra):
         parser = build_parser(extra_args_provider=get_miles_extra_args_provider())
         args = parser.parse_args(
             ["--train-backend", backend, "--score-untrained-samples", "--num-rollout", "1"]
+            + extra
             + DYNAMIC_BATCH_ARGS
             + REQUIRED_ARGS
         )
         miles_validate_args(args)
         assert args.score_untrained_samples
+        assert args.actor_forward_only_mode is ActorForwardOnlyMode.SCORE
 
     @pytest.mark.parametrize(
         "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
@@ -2379,14 +2384,25 @@ class TestScoreUntrainedSamplesValidation:
         with pytest.raises(AssertionError, match=match):
             miles_validate_args(args)
 
-    def test_one_pipeline_stage_is_accepted(self):
-        assert self._validate(DYNAMIC_BATCH_ARGS).score_untrained_samples
+    @pytest.mark.parametrize("extra", [[], ["--use-rollout-logprobs"]])
+    def test_one_pipeline_stage_scores_untrained_samples(self, extra):
+        args = self._validate(DYNAMIC_BATCH_ARGS + extra)
+        assert args.score_untrained_samples
+        assert args.actor_forward_only_mode is ActorForwardOnlyMode.SCORE
+        assert args.skip_actor_forward_only is False
 
     @pytest.mark.parametrize(
         "extra, match",
         [
             ([], "without --use-dynamic-batch-size"),
-            (DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs"], "forward-only pass is skipped"),
+            (
+                DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs", "--disable-compute-advantages-and-returns"],
+                "Megatron scores untrained samples during advantage computation",
+            ),
+            (
+                DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs", "--skip-actor-forward-only"],
+                "incompatible with: .*--score-untrained-samples",
+            ),
             (DYNAMIC_BATCH_ARGS + ["--skip-actor-forward-only"], "incompatible with: .*--score-untrained-samples"),
         ],
     )
@@ -3921,6 +3937,8 @@ class TestResolveSkipActorForwardOnly:
                 "custom_model_provider_path": None,
                 "custom_megatron_before_train_step_hook_path": None,
                 "rollout_data_postprocess_path": None,
+                "use_pytorch_profiler": False,
+                "profile_target": (),
                 **overrides,
             }
         )
@@ -4002,6 +4020,77 @@ class TestResolveSkipActorForwardOnly:
     def test_a_requested_skip_is_still_validated(self):
         with pytest.raises(AssertionError, match="--num-steps-per-rollout 2"):
             _resolve_skip_actor_forward_only(self._args(skip_actor_forward_only=True, num_steps_per_rollout=2))
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"train_backend": "fsdp"},
+            {"train_backend": "torchtitan", "num_steps_per_rollout": 2},
+            {"train_backend": "torchtitan", "global_batch_size": 32},
+            {"train_backend": "megatron", "kl_coef": 0.1},
+            {"train_backend": "megatron", "use_opd": True},
+        ],
+    )
+    def test_use_rollout_logprobs_skips_across_backends_and_step_counts(self, overrides):
+        args = self._args(use_rollout_logprobs=True, **overrides)
+        assert _resolve_actor_forward_only_mode(args) is ActorForwardOnlyMode.SKIP_WITH_ROLLOUT_LOGPROBS
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"train_backend": "fsdp", "loss_type": "custom_loss"},
+            {"get_mismatch_metrics": True},
+            {"ci_test": True},
+            {"log_correct_samples": True},
+            {"use_rollout_entropy": True},
+            {"score_untrained_samples": True},
+            {"true_on_policy_mode": True},
+            {"use_pytorch_profiler": True, "profile_target": ("train_log_probs",)},
+            {"use_routing_replay": True},
+            {"use_indexer_replay": True},
+            {"save_debug_train_data": "train-{rollout_id}.pt"},
+            {"dumper_source_patcher_config_train": "patcher.yaml"},
+            {"rollout_data_postprocess_path": "pkg.hook"},
+            {"custom_megatron_before_log_prob_hook_path": "pkg.hook"},
+            {"skip_actor_forward_only": False},
+        ],
+    )
+    def test_use_rollout_logprobs_keeps_scoring_for_readers_or_explicit_opt_out(self, overrides):
+        args = self._args(use_rollout_logprobs=True, **overrides)
+        assert _resolve_actor_forward_only_mode(args) is ActorForwardOnlyMode.SCORE
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"ci_test": True},
+            {"use_pytorch_profiler": True, "profile_target": ("train_log_probs",)},
+            {"rollout_data_postprocess_path": "pkg.hook"},
+        ],
+    )
+    def test_explicit_rollout_skip_does_not_require_single_step_reuse(self, overrides):
+        args = self._args(
+            skip_actor_forward_only=True,
+            use_rollout_logprobs=True,
+            train_backend="fsdp",
+            num_steps_per_rollout=2,
+            **overrides,
+        )
+        assert _resolve_actor_forward_only_mode(args) is ActorForwardOnlyMode.SKIP_WITH_ROLLOUT_LOGPROBS
+
+    def test_rollout_only_does_not_validate_trainer_reuse(self):
+        args = self._args(
+            debug_rollout_only=True, skip_actor_forward_only=True, use_rollout_logprobs=True, train_backend="fsdp"
+        )
+        assert _resolve_actor_forward_only_mode(args) is ActorForwardOnlyMode.SCORE
+
+    def test_explicit_skip_with_use_rollout_logprobs_and_mismatch_metrics_reuses_train_forward(self):
+        args = self._args(skip_actor_forward_only=True, use_rollout_logprobs=True, get_mismatch_metrics=True)
+        assert _resolve_actor_forward_only_mode(args) is ActorForwardOnlyMode.REUSE_TRAIN_FORWARD
+
+    def test_explicit_skip_cannot_remove_custom_loss_inputs(self):
+        args = self._args(skip_actor_forward_only=True, use_rollout_logprobs=True, loss_type="custom_loss")
+        with pytest.raises(AssertionError, match="only supports --loss-type policy_loss"):
+            _resolve_actor_forward_only_mode(args)
 
 
 class TestValidateSkipActorForwardOnly:
