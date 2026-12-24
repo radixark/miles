@@ -126,6 +126,15 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
         provider.moe_aux_loss_coeff = args.backend.moe_aux_loss_coeff
     if args.backend.moe_z_loss_coeff is not None:
         provider.moe_z_loss_coeff = args.backend.moe_z_loss_coeff
+    # Router freezes (DeepSeek-V4 RL requires both). No Bridge provider sets them, so without this the gate trains
+    # and the expert bias is re-balanced every step; forwarded only when set, so a provider's own freeze is kept.
+    if args.backend.moe_router_freeze_gate:
+        provider.moe_router_freeze_gate = True
+    if args.backend.freeze_e_score_correction_bias:
+        provider.freeze_e_score_correction_bias = True
+    # Router GEMM precision; many Bridge MoE providers default it to fp32, so only an explicit value overrides it.
+    if args.backend.moe_router_dtype is not None:
+        provider.moe_router_dtype = args.backend.moe_router_dtype
     # Most bridge MoE providers default the fusion on; only an explicit --no-moe-permute-fusion turns it off.
     if args.no_moe_permute_fusion:
         provider.moe_permute_fusion = False

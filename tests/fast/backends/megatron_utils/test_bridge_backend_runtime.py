@@ -53,6 +53,10 @@ def test_bridge_provider_receives_backend_runtime_options_and_preserves_unset_ov
         "cross_entropy_fusion_impl",
         "moe_router_load_balancing_type",
         "moe_z_loss_coeff",
+        # forwarded only when set
+        "moe_router_freeze_gate",
+        "freeze_e_score_correction_bias",
+        "moe_router_dtype",
         # renamed on the way to the provider, as in core_transformer_config_from_args
         "fp8_param_gather",
         "fp4_param_gather",
