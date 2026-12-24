@@ -43,9 +43,9 @@ def compress_keys_by_mean(token_k: Tensor, compress_ratio: int) -> Tensor:
 def apply_indexer_rope(x: Tensor, rotary_pos_emb: Tensor, positions: Tensor) -> Tensor:
     """Neox RoPE on the leading ``rotary_dim`` dims of ``x`` ``[T, heads, head_dim]``.
 
-    ``rotary_pos_emb`` is Megatron's non-interleaved ``[max_pos, 1, 1, rotary_dim]`` fp32
-    table, ``cat(freqs, freqs)``. Mirrors sglang's eager ``apply_rotary_emb``: cos/sin
-    rounded to ``x.dtype`` first, then per-op rounding.
+    ``rotary_pos_emb`` is Megatron's non-interleaved fp32 table, ``cat(freqs, freqs)``,
+    indexed by local position for RoPE or packed token for mRoPE. Mirrors sglang's eager
+    ``apply_rotary_emb``: cos/sin rounded to ``x.dtype`` first, then per-op rounding.
     """
     freqs = rotary_pos_emb.flatten(1)
     half = freqs.shape[-1] // 2
@@ -181,13 +181,32 @@ class Qwen38NextQSAIndexer(MegatronModule):
             block_k = compress_keys_by_mean_packed(token_k, layout)
         block_k = gemma_rmsnorm_last_dim(block_k, self.k_layernorm, self.norm_eps)
 
-        if layout is None:
-            block_local = torch.arange(block_k.shape[0], device=positions.device)
+        # The multimodal builder sets mrope_section on the decoder config. Megatron
+        # supplies one rotation per packed token, even when local positions restart.
+        mrope_section = self.config.mrope_section
+        if mrope_section is not None:
+            seq = hidden_states.shape[0]
+            if rotary_pos_emb.shape == (3, 1, seq, sum(mrope_section)):
+                # Fused mRoPE passes raw T/H/W frequencies instead of the combined rows.
+                from megatron.core.fusions.fused_mrope import mrope_freqs_to_rotary_emb
+
+                rotary_pos_emb = mrope_freqs_to_rotary_emb(
+                    rotary_pos_emb, mrope_section, interleaved_mrope=self.config.mrope_interleaved
+                )
+            if rotary_pos_emb.shape[:3] != (seq, 1, 1):
+                raise ValueError(f"QSA expected one mRoPE row per token ({seq}), got {tuple(rotary_pos_emb.shape)}")
+            query_positions = torch.arange(seq, device=positions.device)
         else:
-            block_local = layout.block_local
-        # sglang rotates a compressed key at the position of its block's first token
-        block_positions = block_local * self.compress_ratio
-        q = apply_indexer_rope(q, rotary_pos_emb, positions)
+            query_positions = positions
+
+        # SGLang rotates a compressed key at the position of its block's first token.
+        if layout is None:
+            block_positions = query_positions[:: self.compress_ratio]
+        elif mrope_section is not None:
+            block_positions = layout.block_first_token
+        else:
+            block_positions = layout.block_local * self.compress_ratio
+        q = apply_indexer_rope(q, rotary_pos_emb, query_positions)
         block_k = apply_indexer_rope(block_k.unsqueeze(1), rotary_pos_emb, block_positions).squeeze(1)
         return q, block_k
 

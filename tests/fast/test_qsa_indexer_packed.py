@@ -101,20 +101,12 @@ def test_layout_block_local_positions_restart_per_sequence():
     assert layout.num_blocks == sum(-(-length // RATIO) for length in LENS)
 
 
-@pytest.mark.parametrize("lens", [[37, 13], [64, 64], [1, 41]])
-def test_selection_equals_single_sequence_runs(lens):
-    """Full indexer: packed selection == per-sequence selection + token offset."""
-    if not torch.cuda.is_available():
-        pytest.skip("indexer projection needs a CUDA device (TELinear)")
-
+def _indexer_config(*, mrope):
     from megatron.core.transformer.transformer_config import TransformerConfig
 
-    from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import Qwen38NextQSAIndexer
-
-    hidden = 64
     config = TransformerConfig(
         num_layers=1,
-        hidden_size=hidden,
+        hidden_size=64,
         num_attention_heads=4,
         params_dtype=torch.bfloat16,
         bf16=True,
@@ -124,16 +116,60 @@ def test_selection_equals_single_sequence_runs(lens):
     config.qwen3_8_next_indexer_head_dim = 32
     config.qwen3_8_next_indexer_budget = 16
     config.qwen3_8_next_indexer_compress_ratio = RATIO
+    if mrope:
+        config.mrope_section = [2, 1, 1]
+        config.mrope_interleaved = True
+    return config
 
+
+@pytest.mark.parametrize("raw_freqs", [False, True])
+def test_packed_mrope_matches_per_sequence_projections(monkeypatch, raw_freqs):
+    from miles_plugins.models.qwen3_8_next.ops import qsa_indexer
+
+    # Supply preprojected Q/K so the packed rotation runs on CPU without Transformer Engine.
+    monkeypatch.setattr(qsa_indexer, "TELinear", lambda *args, **kwargs: lambda x: (x, None))
+    indexer = qsa_indexer.Qwen38NextQSAIndexer(_indexer_config(mrope=True), layer_number=1)
+    cu, total, positions, _ = _fixture()
+    layout = PackedBlockLayout(cu, positions, RATIO)
+    qk = torch.randn(total, (indexer.n_heads + indexer.kv_heads) * indexer.head_dim)
+    # Distinct T/H/W coordinates per token, including at each sequence's first block.
+    axes = torch.randn(3, 1, total, 4)
+    freqs = torch.stack([axes[0, 0, :, 0], axes[1, 0, :, 1], axes[2, 0, :, 2], axes[0, 0, :, 3]], dim=-1)
+    emb = torch.cat([freqs, freqs], dim=-1)[:, None, None, :]
+
+    packed_q, packed_k = indexer.project_qk(qk, positions, axes if raw_freqs else emb, layout)
+    alone = [
+        indexer.project_qk(qk[lo:hi], positions[lo:hi], emb[lo:hi]) for lo, hi in zip(cu[:-1], cu[1:], strict=True)
+    ]
+    torch.testing.assert_close(packed_q, torch.cat([q for q, _ in alone]))
+    torch.testing.assert_close(packed_k, torch.cat([k for _, k in alone]))
+
+    with pytest.raises(ValueError, match="one mRoPE row per token"):
+        indexer.project_qk(qk, positions, emb[:-1], layout)
+
+
+@pytest.mark.parametrize("mrope", [False, True])
+@pytest.mark.parametrize("lens", [[37, 13], [64, 64], [1, 41]])
+def test_selection_equals_single_sequence_runs(lens, mrope):
+    """Full indexer: packed selection == per-sequence selection + token offset."""
+    if not torch.cuda.is_available():
+        pytest.skip("indexer projection needs a CUDA device (TELinear)")
+
+    from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import Qwen38NextQSAIndexer
+
+    config = _indexer_config(mrope=mrope)
     indexer = Qwen38NextQSAIndexer(config, layer_number=1).cuda()
     cu = torch.tensor([0, *lens]).cumsum(0).to(torch.int32).cuda()
     total = int(cu[-1])
     positions = _packed_positions(cu.cpu(), total).cuda()
     torch.manual_seed(0)
-    hidden_states = torch.randn(total, hidden, device="cuda", dtype=torch.bfloat16)
+    hidden_states = torch.randn(total, config.hidden_size, device="cuda", dtype=torch.bfloat16)
     rotary_dim = 8
     inv_freq = 1.0 / (1e7 ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device="cuda") / rotary_dim))
     freqs = torch.outer(torch.arange(total, dtype=torch.float32, device="cuda"), inv_freq)
+    if mrope:
+        # A constant offset would cancel in Q/K dot products. Vary the coordinates per token.
+        freqs = torch.randn_like(freqs)
     rotary_pos_emb = torch.cat((freqs, freqs), dim=-1)[:, None, None, :]
 
     with torch.no_grad():
@@ -144,7 +180,7 @@ def test_selection_equals_single_sequence_runs(lens):
             alone = indexer(
                 hidden_states[lo : lo + length].contiguous(),
                 positions[lo : lo + length].contiguous(),
-                rotary_pos_emb,
+                rotary_pos_emb[lo : lo + length] if mrope else rotary_pos_emb,
                 cu_seqlens=sub_cu,
             )
             shifted = torch.where(alone >= 0, alone + lo, alone)

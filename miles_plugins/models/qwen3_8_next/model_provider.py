@@ -73,6 +73,9 @@ def qwen4_mm_model_provider(
     pre_process: bool = True, post_process: bool = True, vp_stage: int | None = None, *, args: "TrainerConfig"
 ) -> GPTModel:
     """Qwen4 uses the Next decoder and PLE with the Qwen multimodal embedding path."""
+    if args.backend.context_parallel_size > 1:
+        raise ValueError("Qwen4 multimodal PLE and QSA require complete sequences. Use --context-parallel-size 1.")
+
     from miles_plugins.models.qwen3_5.model import build_qwen_mm_model
     from miles_plugins.models.qwen3_8_next.qwen3_8_next import get_qwen3_8_next_spec
 
