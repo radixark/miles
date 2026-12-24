@@ -20,7 +20,6 @@ import httpx
 from examples.geo3k_vlm.multi_turn.base_env import DEFAULT_ENV_MODULE, build_env, load_env_module
 from pydantic import Field
 
-from miles.rollout.agentic.agent_function import AGENT_FUNCTION_MODES
 from miles.rollout.agentic.session import openai_session_url
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.generate_hub import agentic_tool_call
@@ -54,18 +53,9 @@ class _Geo3kConfigError(NonRetryableError, ValueError):
     """Configuration or contract mismatch that would fail every rollout group if retried."""
 
 
-class Geo3kSessionConfig(BaseConfig):
+class Geo3kAgentConfig(BaseConfig):
     max_turns: A[int, Field(ge=1), Arg()]
     rollout_interaction_env_path: A[str, Arg()] = DEFAULT_ENV_MODULE
-    custom_agent_function_mode: A[
-        str,
-        Arg(
-            type_parser=None,
-            choices=AGENT_FUNCTION_MODES,
-            help="Where each agent call runs: subproc, a child process of its own so one episode's "
-            "blocking step or crash cannot stall the others; or inline, on the rollout's event loop.",
-        ),
-    ] = "subproc"
 
 
 async def _post_session_chat(
@@ -314,25 +304,27 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             "geo3k session_rollout requires --apply-chat-template to be unset: the session server renders "
             "the chat template from message dicts."
         )
-    if input.args.max_turns is None or input.args.max_turns < 1:
-        raise _Geo3kConfigError(f"--max-turns must be a positive integer; got {input.args.max_turns!r}.")
+    agent_config = (input.sample.metadata or {}).get("agent_config")
+    if agent_config is not None and not isinstance(agent_config, dict):
+        raise _Geo3kConfigError(f"sample.metadata['agent_config'] must be a dict; got {type(agent_config).__name__}.")
+    agent_config = agent_config or {}
+    max_turns = agent_config.get("max_turns", input.args.max_turns)
+    env_path = agent_config.get("rollout_interaction_env_path", input.args.rollout_interaction_env_path)
+    if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
+        raise _Geo3kConfigError(f"--max-turns must be a positive integer; got {max_turns!r}.")
     if not isinstance(input.sample.prompt, list):
         raise _Geo3kConfigError(
             "geo3k session_rollout requires message-list prompts (omit --apply-chat-template so the "
             f"session server renders the chat template); got {type(input.sample.prompt).__name__}."
         )
     try:
-        env_module = load_env_module(input.args.rollout_interaction_env_path)
+        env_module = load_env_module(env_path)
     except Exception as exc:
-        raise _Geo3kConfigError(
-            f"Failed to load rollout interaction env {input.args.rollout_interaction_env_path!r}: {exc}"
-        ) from exc
+        raise _Geo3kConfigError(f"Failed to load rollout interaction env {env_path!r}: {exc}") from exc
     if not callable(
         getattr(env_module, "build_env", None)
     ):  # config-access-exempt: dynamically loaded env plugin module checked for build_env factory
-        raise _Geo3kConfigError(
-            f"Rollout interaction env {input.args.rollout_interaction_env_path!r} has no callable `build_env`."
-        )
+        raise _Geo3kConfigError(f"Rollout interaction env {env_path!r} has no callable `build_env`.")
 
     # shallow-copy Sample so transient metadata never mutates caller-owned input.sample;
     # strip private handshake keys up front so caller metadata cannot forge episode completion
@@ -343,8 +335,8 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     sample.metadata = {
         **base_metadata,
         _GEO3K_GROUND_TRUTH_KEY: input.sample.label,
-        _GEO3K_MAX_TURNS_KEY: input.args.max_turns,
-        _GEO3K_ENV_PATH_KEY: input.args.rollout_interaction_env_path,
+        _GEO3K_MAX_TURNS_KEY: max_turns,
+        _GEO3K_ENV_PATH_KEY: env_path,
     }
 
     output = await agentic_tool_call.generate(replace(input, sample=sample))
@@ -364,6 +356,10 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     return output
 
 
-generate.config_class = Geo3kSessionConfig
+# Follow the tau2_generate.py hook split: `generate` reuses `agentic_tool_call.generate.add_arguments`
+# verbatim so mixed-dataset runs registering both generators never hit partial flag overlap, while
+# `run_agent` owns Geo3k's disjoint CLI flags (`--max-turns`, `--rollout-interaction-env-path`).
+run_agent.config_class = Geo3kAgentConfig
+generate.add_arguments = agentic_tool_call.generate.add_arguments
 # delegates to agentic_tool_call.generate, which honors Sample.agent_function_path and Sample.max_seq_len
 generate.reads_sample_agent_fields = True

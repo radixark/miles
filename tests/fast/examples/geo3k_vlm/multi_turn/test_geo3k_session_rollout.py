@@ -1230,3 +1230,121 @@ async def test_run_agent_emits_tool_messages_for_structured_tool_calls(
         appended_from=2,
         fixed_template=DeepSeekV41TITOTokenizer.FIXED_TEMPLATE,
     )
+
+
+@pytest.mark.parametrize(
+    ("first_gen", "second_gen"),
+    [
+        (
+            "miles.rollout.generate_hub.agentic_tool_call.generate",
+            "examples.geo3k_vlm.multi_turn.session_rollout.generate",
+        ),
+        (
+            "examples.geo3k_vlm.multi_turn.session_rollout.generate",
+            "miles.rollout.generate_hub.agentic_tool_call.generate",
+        ),
+    ],
+    ids=["generic-first", "geo3k-first"],
+)
+def test_mixed_dataset_hook_registration_succeeds_in_either_order(
+    monkeypatch: pytest.MonkeyPatch, first_gen: str, second_gen: str
+) -> None:
+    """Splitting `generate.add_arguments` and `run_agent.config_class` avoids partial-overlap errors in mixed runs."""
+    import argparse
+
+    from miles.utils.args.custom_function import (
+        CustomFunctionConfig,
+        add_user_provided_function_arguments,
+        resolve_custom_function_configs,
+    )
+    from miles.utils.args.schema import BaseConfig
+
+    class _MixedRunConfig(BaseConfig):
+        first: CustomFunctionConfig
+        second: CustomFunctionConfig
+        agent: CustomFunctionConfig
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--first", required=True)
+    parser.add_argument("--second", required=True)
+    parser.add_argument("--agent", required=True)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "test",
+            "--first",
+            first_gen,
+            "--second",
+            second_gen,
+            "--agent",
+            _GEO3K_AGENT_PATH,
+            "--custom-agent-function-mode",
+            "inline",
+            "--max-turns",
+            "4",
+            "--rollout-interaction-env-path",
+            "examples.geo3k_vlm.multi_turn.env_geo3k",
+        ],
+    )
+    add_user_provided_function_arguments(parser, config_class=_MixedRunConfig)
+    parsed = parser.parse_args()
+    resolve_custom_function_configs(parsed, config_class=_MixedRunConfig)
+
+    assert dict(parsed.first.config)["custom_agent_function_mode"] == "inline"
+    assert dict(parsed.second.config)["custom_agent_function_mode"] == "inline"
+    assert dict(parsed.agent.config) == {
+        "max_turns": 4,
+        "rollout_interaction_env_path": "examples.geo3k_vlm.multi_turn.env_geo3k",
+    }
+
+
+async def test_generate_honors_per_dataset_agent_config_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """YAML per-dataset `agent:` config overrides CLI `max_turns` while invalid overrides fail non-retryably."""
+    args = SimpleNamespace(
+        apply_chat_template=False,
+        max_turns=3,
+        rollout_interaction_env_path="examples.geo3k_vlm.multi_turn.env_geo3k",
+        custom_agent_function_path=_GEO3K_AGENT_PATH,
+    )
+    seen: dict[str, object] = {}
+
+    async def fake_agentic_generate(fn_input: GenerateFnInput) -> GenerateFnOutput:
+        seen["metadata"] = dict(fn_input.sample.metadata)
+        return GenerateFnOutput(
+            samples=[
+                Sample(
+                    prompt=fn_input.sample.prompt,
+                    label="42",
+                    status=Sample.Status.COMPLETED,
+                    metadata={
+                        **fn_input.sample.metadata,
+                        session_rollout._GEO3K_EPISODE_VALID_KEY: True,
+                        session_rollout._GEO3K_CONTEXT_REFUSED_KEY: False,
+                    },
+                )
+            ]
+        )
+
+    monkeypatch.setattr(session_rollout.agentic_tool_call, "generate", fake_agentic_generate)
+    prompt = [{"role": "user", "content": "Solve for x."}]
+    output = await session_rollout.generate(
+        GenerateFnInput(
+            state=SimpleNamespace(args=args),
+            sample=Sample(prompt=prompt, label="42", metadata={"agent_config": {"max_turns": 5}}),
+            sampling_params={},
+            evaluation=False,
+        )
+    )
+    assert seen["metadata"][session_rollout._GEO3K_MAX_TURNS_KEY] == 5
+    assert output.samples[0].status == Sample.Status.COMPLETED
+
+    for bad_agent_config in ({"max_turns": True}, {"max_turns": 0}, "not-a-dict"):
+        with pytest.raises(NonRetryableError):
+            await session_rollout.generate(
+                GenerateFnInput(
+                    state=SimpleNamespace(args=args),
+                    sample=Sample(prompt=prompt, label="42", metadata={"agent_config": bad_agent_config}),
+                    sampling_params={},
+                    evaluation=False,
+                )
+            )
