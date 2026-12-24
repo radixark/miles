@@ -14,6 +14,7 @@ import hmac
 import importlib.util
 import json
 import logging
+import math
 import re
 import socket
 import threading
@@ -69,6 +70,8 @@ logger = logging.getLogger(__name__)
 
 _GROUPED_EXPERT_RE = re.compile(r"\.experts\.(gate_up_proj|down_proj)$")
 _GROUPED_EXPERT_BIAS_RE = re.compile(r"\.experts\.(gate_up_proj_bias|down_proj_bias)$")
+# Must match sglang_tpu.rl.weight_sync.tpu_sync_receiver._MIN_TP_SHARD_BYTES.
+_MIN_TP_SHARD_BYTES = 1024 * 1024
 _UNSUPPORTED_QUANT_DTYPES = tuple(
     dt
     for name in ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz")
@@ -88,11 +91,54 @@ def _is_grouped_expert(name: str, global_shape: list[int]) -> bool:
     )
 
 
+def _is_tp_sharded_non_expert(
+    name: str,
+    global_shape: list[int],
+    dtype_nbytes: int,
+    tp_size: int,
+) -> bool:
+    return (
+        not _is_grouped_expert(name, global_shape)
+        and tp_size > 1
+        and len(global_shape) >= 1
+        and global_shape[0] % tp_size == 0
+        and math.prod(global_shape) * dtype_nbytes >= _MIN_TP_SHARD_BYTES
+    )
+
+
 def _require_non_bool_int(body: dict[str, Any], field: str, *, min_value: int = 0) -> int:
     value = body.get(field)
     if type(value) is not int or value < min_value:
         raise ValueError(f"[tpu-delta] registration field {field!r} must be an int >= {min_value}, got {value!r}")
     return value
+
+
+def _parse_host_port(addr: str) -> tuple[str, int]:
+    """Parse ``host:port`` or ``[ipv6]:port`` with strict decimal port bounds."""
+    if not isinstance(addr, str) or ":" not in addr:
+        raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+    if addr.startswith("["):
+        end_bracket = addr.find("]:")
+        if end_bracket < 0:
+            raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+        host = addr[1:end_bracket]
+        port_s = addr[end_bracket + 2 :]
+    else:
+        host, port_s = addr.rsplit(":", 1)
+        if ":" in host:
+            raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+    if not host or host.strip() != host or any(ch.isspace() or ch in "[]" for ch in host):
+        raise ValueError(f"[tpu-delta] invalid host in data_addr={addr!r}")
+    if not port_s.isascii() or not port_s.isdigit():
+        raise ValueError(f"[tpu-delta] invalid port in data_addr={addr!r}")
+    port = int(port_s)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"[tpu-delta] invalid port in data_addr={addr!r}")
+    return host, port
+
+
+def _format_host_port(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 class _RegistrationServer:
@@ -148,10 +194,16 @@ class _RegistrationServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-        self._server = ThreadingHTTPServer((bind_ip, 0), _Handler)
+        bind_host = bind_ip.strip("[]")
+        server_cls = (
+            type("_IPv6RegistryHTTPServer", (ThreadingHTTPServer,), {"address_family": socket.AF_INET6})
+            if ":" in bind_host
+            else ThreadingHTTPServer
+        )
+        self._server = server_cls((bind_host, 0), _Handler)
         self._server.daemon_threads = True
         host, port = self._server.server_address[:2]
-        self.address = f"{host}:{port}"
+        self.address = _format_host_port(host, port)
         self._thread = threading.Thread(target=self._server.serve_forever, name="tpu-delta-registry", daemon=True)
         self._thread.start()
 
@@ -173,16 +225,16 @@ class _RegistrationServer:
         data_addr = body.get("data_addr")
         if not isinstance(job_name, str) or not job_name:
             raise ValueError(f"[tpu-delta] invalid registration job_name={job_name!r}")
-        if not isinstance(data_addr, str) or ":" not in data_addr:
-            raise ValueError(f"[tpu-delta] invalid registration data_addr={data_addr!r}")
-        _host, port_s = data_addr.rsplit(":", 1)
-        port = int(port_s)
-        if not 1 <= port <= 65535:
-            raise ValueError(f"[tpu-delta] invalid registration port in data_addr={data_addr!r}")
+        _parse_host_port(data_addr)
         tp_size = _require_non_bool_int(body, "tp_size", min_value=1)
         tp_rank = _require_non_bool_int(body, "tp_rank", min_value=0)
         ep_size = _require_non_bool_int(body, "ep_size", min_value=1)
         ep_rank = _require_non_bool_int(body, "ep_rank", min_value=0)
+        tp_shard_non_expert = body.get("tp_shard_non_expert", False)
+        if not isinstance(tp_shard_non_expert, bool):
+            raise ValueError(
+                f"[tpu-delta] registration field 'tp_shard_non_expert' must be a bool, got {tp_shard_non_expert!r}"
+            )
         if tp_rank >= tp_size:
             raise ValueError(f"[tpu-delta] invalid tp_rank={tp_rank} for tp_size={tp_size} in {job_name}")
         if ep_rank >= ep_size:
@@ -193,6 +245,7 @@ class _RegistrationServer:
             "tp_size": tp_size,
             "ep_rank": ep_rank,
             "ep_size": ep_size,
+            "tp_shard_non_expert": tp_shard_non_expert,
         }
         with self._lock:
             existing = self._endpoints[job_name].get(tp_rank)
@@ -276,6 +329,44 @@ def _owns_shard(tensor: DTensor) -> bool:
     )
 
 
+def _route_dim0_target(
+    *,
+    name: str,
+    local_tensor: torch.Tensor,
+    block: _ShardBlock | None,
+    global_shape: list[int],
+    ep: dict[str, Any],
+    size_key: str,
+    rank_key: str,
+    label: str,
+) -> tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None] | None:
+    if block is not None and block.dim != 0:
+        raise ValueError(
+            f"[tpu-delta] {label} {name!r} is sharded on dim={block.dim}, "
+            f"but {size_key} rollout receivers require dim=0 sharding"
+        )
+    group_size = int(ep[size_key])
+    group_rank = int(ep[rank_key])
+    if global_shape[0] % group_size != 0:
+        raise ValueError(
+            f"[tpu-delta] {label} {name!r} dim 0 = {global_shape[0]} not divisible by {size_key} = {group_size}"
+        )
+    src_len = int(local_tensor.shape[0])
+    src_lo = 0 if block is None else block.index * src_len
+    src_hi = src_lo + src_len
+    dst_len = global_shape[0] // group_size
+    dst_lo = group_rank * dst_len
+    dst_hi = dst_lo + dst_len
+    ov_lo = max(src_lo, dst_lo)
+    ov_hi = min(src_hi, dst_hi)
+    if ov_lo >= ov_hi:
+        return None
+    ov_len = ov_hi - ov_lo
+    src_slice = None if (ov_lo == src_lo and ov_len == src_len) else (0, ov_lo - src_lo, ov_len)
+    dst_slice = None if (ov_lo == dst_lo and ov_len == dst_len) else (0, ov_lo - dst_lo, ov_len)
+    return (ep["data_addr"], src_slice, dst_slice)
+
+
 def _route_shard(
     *,
     name: str,
@@ -289,43 +380,45 @@ def _route_shard(
     if local_tensor.is_meta or (block is None and rank != 0) or local_tensor.numel() == 0:
         return []
     grouped = _is_grouped_expert(name, global_shape)
-    if grouped and any(ep["ep_size"] > 1 for ep in endpoints):
-        if block is not None and block.dim != 0:
-            raise ValueError(
-                f"[tpu-delta] grouped expert tensor {name!r} is sharded on dim={block.dim}, "
-                "but EP rollout receivers require dim=0 sharding"
-            )
-        src_len = int(local_tensor.shape[0])
-        src_lo = 0 if block is None else block.index * src_len
-        src_hi = src_lo + src_len
-        routes = []
-        for ep in endpoints:
-            ep_size = int(ep["ep_size"])
-            ep_rank = int(ep["ep_rank"])
-            if global_shape[0] % ep_size != 0:
-                raise ValueError(
-                    f"[tpu-delta] grouped expert tensor {name!r} dim 0 = {global_shape[0]} "
-                    f"not divisible by ep_size = {ep_size}"
-                )
-            dst_len = global_shape[0] // ep_size
-            dst_lo = ep_rank * dst_len
-            dst_hi = dst_lo + dst_len
-            ov_lo = max(src_lo, dst_lo)
-            ov_hi = min(src_hi, dst_hi)
-            if ov_lo >= ov_hi:
-                continue
-            ov_len = ov_hi - ov_lo
-            src_slice = None if (ov_lo == src_lo and ov_len == src_len) else (0, ov_lo - src_lo, ov_len)
-            dst_slice = None if (ov_lo == dst_lo and ov_len == dst_len) else (0, ov_lo - dst_lo, ov_len)
-            routes.append((ep["data_addr"], src_slice, dst_slice))
-        return routes
-
-    dst_slice = (
+    replicated_dst = (
         None
         if block is None
         else (block.dim, block.index * int(local_tensor.shape[block.dim]), int(local_tensor.shape[block.dim]))
     )
-    return [(ep["data_addr"], None, dst_slice) for ep in endpoints]
+    dtype_nbytes = local_tensor.element_size()
+    routes = []
+    for ep in endpoints:
+        if grouped and int(ep["ep_size"]) > 1:
+            target = _route_dim0_target(
+                name=name,
+                local_tensor=local_tensor,
+                block=block,
+                global_shape=global_shape,
+                ep=ep,
+                size_key="ep_size",
+                rank_key="ep_rank",
+                label="grouped expert tensor",
+            )
+            if target is not None:
+                routes.append(target)
+        elif ep["tp_shard_non_expert"] and _is_tp_sharded_non_expert(
+            name, global_shape, dtype_nbytes, int(ep["tp_size"])
+        ):
+            target = _route_dim0_target(
+                name=name,
+                local_tensor=local_tensor,
+                block=block,
+                global_shape=global_shape,
+                ep=ep,
+                size_key="tp_size",
+                rank_key="tp_rank",
+                label="TP-sharded non-expert tensor",
+            )
+            if target is not None:
+                routes.append(target)
+        else:
+            routes.append((ep["data_addr"], None, replicated_dst))
+    return routes
 
 
 def _slice_to_u8(tensor: torch.Tensor, src_slice: tuple[int, int, int] | None) -> np.ndarray:
@@ -369,6 +462,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
         self._registration_timeout_s = args.tpu_sync_registration_timeout
+        self._engine_tp_sizes: dict[str, int] = {}
         self._registrar: _RegistrationServer | None = None
         self._stream_id: str = uuid.uuid4().hex
         self._committed_version: int | None = None
@@ -458,6 +552,18 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             if tensor.dtype in _UNSUPPORTED_QUANT_DTYPES:
                 raise ValueError(f"[tpu-delta] unsupported quantized tensor dtype {tensor.dtype} for {name!r}")
             block = _fsdp_shard_block(tensor)
+            global_shape = list(tensor.shape)
+            # TP-sharded non-expert receivers slice on dim=0; gather non-zero-dim shards only
+            # for tensors that qualify for TP sharding under at least one engine's tp_size.
+            if (
+                block is not None
+                and block.dim != 0
+                and any(
+                    _is_tp_sharded_non_expert(name, global_shape, tensor.element_size(), tp)
+                    for tp in self._engine_tp_sizes.values()
+                )
+            ):
+                block = None
             raw = tensor.to_local() if block is not None else gather_full_param(tensor)
             src = raw.detach()
             # All ranks participate in manifest validation and send DONE, including replicas with no data.
@@ -508,12 +614,22 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         sock = self._conns.get(data_addr)
         if sock is not None:
             return sock
-        host, port_s = data_addr.rsplit(":", 1)
-        sock = socket.create_connection((host, int(port_s)), timeout=self.args.update_weight_engine_request_timeout)
+        host, port = _parse_host_port(data_addr)
+        sock = socket.create_connection((host, port), timeout=self.args.update_weight_engine_request_timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.settimeout(self.args.update_weight_engine_request_timeout)
         self._conns[data_addr] = sock
         return sock
+
+    def _validate_endpoint_modes(self, endpoints: Sequence[dict[str, Any]]) -> None:
+        ep_sizes = {int(ep["ep_size"]) for ep in endpoints}
+        if len(ep_sizes) > 1:
+            raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(ep_sizes)}")
+        tp_shard_modes = {ep["tp_shard_non_expert"] for ep in endpoints if int(ep["tp_size"]) > 1}
+        if len(tp_shard_modes) > 1:
+            raise ValueError(
+                f"[tpu-delta] mixed rollout tp_shard_non_expert values are not supported: {sorted(tp_shard_modes)}"
+            )
 
     def _build_routes_and_encode(
         self,
@@ -523,9 +639,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         all_endpoints: Sequence[dict[str, Any]],
         is_full: bool,
     ) -> tuple[list[_EncodedShard], dict[_EncodeKey, tuple[str, list[int]]], dict[_EncodeKey, list[str]]]:
-        ep_sizes = {int(ep["ep_size"]) for ep in all_endpoints}
-        if len(ep_sizes) > 1:
-            raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(ep_sizes)}")
+        self._validate_endpoint_modes(all_endpoints)
         encode_jobs: dict[
             _EncodeKey,
             tuple[str, str, list[int], torch.Tensor, tuple[int, int, int] | None, tuple[int, int, int] | None],
@@ -814,17 +928,15 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                     "stream_id": self._stream_id,
                     "weight_shapes": weight_shapes,
                     "weight_dtypes": weight_dtypes,
+                    "tp_shard_non_expert": True,
                     "transfer_timeout_s": self.args.update_weight_engine_request_timeout,
                 },
                 flush_cache=False,
             )
             expected = {_engine_job_name(u.cell_id): self._engine_tp_sizes[u.cell_id] for u in need_init}
             registered = self._registrar.wait_for_engines(expected, timeout_s=self._registration_timeout_s)
-            all_ep_sizes = {
-                int(ep["ep_size"]) for eps in (*self._endpoint_table.values(), *registered.values()) for ep in eps
-            }
-            if len(all_ep_sizes) > 1:
-                raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(all_ep_sizes)}")
+            all_eps = [ep for eps in (*self._endpoint_table.values(), *registered.values()) for ep in eps]
+            self._validate_endpoint_modes(all_eps)
             for u in need_init:
                 self._endpoint_table[u.cell_id] = registered[_engine_job_name(u.cell_id)]
                 self._registered_cells.add(u.cell_id)
