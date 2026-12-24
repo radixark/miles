@@ -5,6 +5,7 @@ from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
 from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.ray.specs.train import compute_trainer_configs
+from miles.ray.tpu_sync_coordinator import create_tpu_sync_coordinator
 from miles.utils.arguments import validate_async_off_policy_correction
 from miles.utils.async_utils import Disposer, eager_create_task, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
@@ -44,10 +45,14 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         )
     )
     disposer.add(rollout_executor)
+    tpu_sync_coordinator = create_tpu_sync_coordinator(args)
+    if tpu_sync_coordinator is not None:
+        disposer.add(tpu_sync_coordinator.close)
+    update_kwargs = {"tpu_sync_coordinator": tpu_sync_coordinator} if tpu_sync_coordinator is not None else {}
     maybe_start_mini_ft_controller(args)
 
     # always update weight first so that sglang has the loaded weights from training.
-    await update_weights(args, actor_model, rollout_executor, inference_controller)
+    await update_weights(args, actor_model, rollout_executor, inference_controller, **update_kwargs)
 
     if args.check_weight_update_equal:
         await inference_controller.check_weights(
@@ -200,6 +205,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 inference_controller,
                 rollout_id=rollout_id,
                 export_dir=await checkpointer.engine_weights_export_dir(rollout_id),
+                **update_kwargs,
             )
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))

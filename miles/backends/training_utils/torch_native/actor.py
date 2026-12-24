@@ -1,4 +1,5 @@
 import logging
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
@@ -41,6 +42,10 @@ from miles.backends.training_utils.replay import routing_replay
 from miles.backends.training_utils.torch_native.offload import move_train_state
 from miles.backends.training_utils.torch_native.step_runner import StepRunner
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
+from miles.backends.training_utils.weight_update.protocols.tpu_sync import (
+    _PUBLISH_IMPL_METRIC_KEYS,
+    UpdateWeightTpuSync,
+)
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.rollout.train_data_conversion import process_rollout_data_shard
@@ -93,6 +98,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
     # the most samples one microbatch may pack; a backend whose step holds a fixed number of sequences sets it
     max_samples_per_microbatch: int | None = None
     _pending_save: PendingSave | None = None
+    _update_weights_timer_active: bool = False
 
     def _step_runner(self) -> StepRunner:
         raise NotImplementedError
@@ -466,6 +472,63 @@ class TorchNativeTrainRayActor(TrainRayActor):
         if self.args.colocate:
             clear_memory()
         return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
+
+    def stage_weights(
+        self,
+        info: UpdatableEngines,
+        controller_address: str,
+        *,
+        export_dir: str | None = None,
+    ) -> WeightUpdateOutput:
+        protocol = self.weight_updater.protocol
+        if not isinstance(protocol, UpdateWeightTpuSync):
+            raise TypeError(f"stage_weights requires UpdateWeightTpuSync, got {type(protocol).__name__}")
+        self.weight_updater.reconnect_if_needed(info)
+        print_memory("before stage_weights")
+        next_version = self._published_weight_version + 1
+        protocol.configure_stage(controller_address=controller_address)
+        Timer().start("update_weights")
+        self._update_weights_timer_active = True
+        try:
+            staged = self.weight_updater.update_weights(weight_version=next_version, export_dir=export_dir)
+            staged_weights = protocol.pop_staged_weights()
+            if not staged:
+                raise RuntimeError("[tpu-sync] weight staging was skipped unexpectedly")
+            if staged_weights is None:
+                raise RuntimeError("[tpu-sync] weight staging completed without producing StagedWeights metadata")
+        except BaseException:
+            protocol.unbind_weights()
+            self._update_weights_timer_active = False
+            Timer().end("update_weights")
+            raise
+        print_memory("after stage_weights")
+        # Keep _published_weight_version on the trainer so save_model() stays unchanged: saves only run
+        # after publish settles, and a failed publish stops the run without saving.
+        self._published_weight_version = next_version
+        return WeightUpdateOutput(
+            weight_version=self._published_weight_version,
+            failed_cell_ids=(),
+            staged_weights=staged_weights,
+        )
+
+    def release_staged_weights(self, *, metrics: dict[str, float] | None = None) -> None:
+        protocol = self.weight_updater.protocol
+        if not isinstance(protocol, UpdateWeightTpuSync):
+            raise TypeError(f"release_staged_weights requires UpdateWeightTpuSync, got {type(protocol).__name__}")
+        t_unbind0 = time.perf_counter()
+        try:
+            protocol.unbind_weights()
+            dist.barrier(group=get_gloo_group())
+            unbind_s = time.perf_counter() - t_unbind0
+            if metrics is not None:
+                impl_s = sum(metrics[key] for key in _PUBLISH_IMPL_METRIC_KEYS) + unbind_s
+                Timer().add("update_weights_implementation", impl_s)
+                Timer().add("finalize_and_resume_engines", metrics["tpu_sync/finalize_s"])
+                protocol.record_publish_metrics(metrics, unbind_s=unbind_s)
+        finally:
+            if self._update_weights_timer_active:
+                self._update_weights_timer_active = False
+                Timer().end("update_weights")
 
 
 def _published_weight_version_path(directory: str, *, rollout_id: int) -> Path:
