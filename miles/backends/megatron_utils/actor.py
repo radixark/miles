@@ -83,7 +83,7 @@ from miles.utils.test_utils.fault_injector.models import FaultHookOwner
 from miles.utils.timer import Timer, inverse_timer, timer
 from miles.utils.tracking_utils.structured_log import with_logs
 from miles.utils.tracking_utils.tracking import init_tracking
-from miles.utils.types import RolloutBatch
+from miles.utils.types import RolloutBatch, WeightVersionsPerCall, compute_numeric_versions_of_spans
 from miles.utils.workers.naming import compute_cell_id
 from miles.utils.workers.rpc.common.wire_types import Pickled
 
@@ -133,6 +133,8 @@ def _setup_disk_offload_reclaim(disk_dir: str) -> None:
 
 
 class MegatronTrainRayActor(TrainRayActor):
+    _old_actor_queue_versions: dict[str, int | None] | None = None
+
     @property
     def _trains_indexers(self) -> bool:
         # Megatron leaves --dsa-indexer-loss-coeff None unless set, which like 0 means no indexer loss
@@ -528,8 +530,8 @@ class MegatronTrainRayActor(TrainRayActor):
             # Load old_actor checkpoint
             self.load_other_checkpoint("old_actor", self.args.backend.load)
             # Create rollout_actor as a copy of current actor
-            if self.args.update_weights_interval == 1:
-                self.weights_backuper.backup("rollout_actor")
+            self.weights_backuper.backup("rollout_actor")
+            self._init_old_actor_weight_versions()
 
     def finalize_save(self, wait: bool = False) -> bool:
         if not self.args.backend.async_save:
@@ -699,6 +701,61 @@ class MegatronTrainRayActor(TrainRayActor):
             raise ValueError(f"Cannot switch to unknown model tag: {target_tag}")
         self.weights_backuper.restore(target_tag)
         self._active_model_tag = target_tag
+
+    def _backup_weight_version(self, tag: str) -> int | None:
+        try:
+            params = self.weights_backuper.get(tag)
+        except (AssertionError, KeyError):
+            return None
+        if not isinstance(params, dict):
+            return None
+        versions = {
+            int(parameter.item()) for name, parameter in params.items() if name.split(".")[-1] == "weight_version"
+        }
+        return versions.pop() if len(versions) == 1 else None
+
+    def _init_old_actor_weight_versions(self) -> None:
+        self._old_actor_queue_versions = {
+            "old_actor": self._backup_weight_version("old_actor"),
+            "rollout_actor": self._backup_weight_version("rollout_actor"),
+        }
+
+    def _rotate_old_actor_weight_versions(self, published_version: int) -> None:
+        if self._old_actor_queue_versions is None:
+            self._old_actor_queue_versions = {}
+        prev_rollout = self._old_actor_queue_versions.get("rollout_actor")
+        if prev_rollout is None:
+            prev_rollout = self._backup_weight_version("old_actor")
+        self._old_actor_queue_versions["old_actor"] = published_version if prev_rollout is None else prev_rollout
+        self._old_actor_queue_versions["rollout_actor"] = published_version
+
+    def _select_old_actor_model_tag(self, rollout_data: RolloutBatch) -> str:
+        batch_versions = _extract_batch_weight_versions(rollout_data)
+        if not batch_versions:
+            return "old_actor"
+
+        backup_tags = set(self.weights_backuper.backup_tags)
+        tracked = self._old_actor_queue_versions or {}
+        slot_versions = {
+            tag: (tracked[tag] if tracked.get(tag) is not None else self._backup_weight_version(tag))
+            for tag in ("old_actor", "rollout_actor")
+            if tag in backup_tags
+        }
+
+        if len(batch_versions) == 1:
+            (batch_version,) = batch_versions
+            for tag in ("old_actor", "rollout_actor"):
+                if tag in slot_versions and slot_versions[tag] == batch_version:
+                    return tag
+
+        if not dist.is_initialized() or dist.get_rank() == 0:
+            logger.warning(
+                "Batch weight versions %s do not uniquely match retained --keep-old-actor slots %s; "
+                "falling back to 'old_actor'.",
+                sorted(batch_versions),
+                slot_versions,
+            )
+        return "old_actor"
 
     def _set_replay_stage(self, stage: str) -> None:
         for m in all_replay_managers:
@@ -893,7 +950,8 @@ class MegatronTrainRayActor(TrainRayActor):
                             store_prefix="teacher_",
                         )
                     )
-                self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
+                target_tag = self._select_old_actor_model_tag(rollout_data) if self.args.keep_old_actor else "actor"
+                self._switch_model(target_tag)
                 if not skip_actor_forward_only and (
                     not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics
                 ):
@@ -1188,15 +1246,13 @@ class MegatronTrainRayActor(TrainRayActor):
                 self.weight_updater.verify_engine_version(updated_engines, weight_version=weight_version)
 
             if info.receiver_pool == "rollout" and self.args.keep_old_actor:
-                if self.args.update_weights_interval == 1:
-                    logger.info("updating model queue: rollout_actor -> old_actor, actor -> rollout_actor")
-                    # Queue-style update: rollout_actor params -> old_actor, actor params -> rollout_actor
-                    # First copy rollout_actor to old_actor
-                    self.weights_backuper.copy(src_tag="rollout_actor", dst_tag="old_actor")
-                    # Then copy current actor to rollout_actor
-                    self.weights_backuper.backup("rollout_actor")
-                else:
-                    self.weights_backuper.backup("old_actor")
+                logger.info("updating model queue: rollout_actor -> old_actor, actor -> rollout_actor")
+                # Queue-style update: rollout_actor params -> old_actor, actor params -> rollout_actor
+                # First copy rollout_actor to old_actor
+                self.weights_backuper.copy(src_tag="rollout_actor", dst_tag="old_actor")
+                # Then copy current actor to rollout_actor
+                self.weights_backuper.backup("rollout_actor")
+                self._rotate_old_actor_weight_versions(weight_version)
 
         if self.args.rematerialize_param_from_master_weight:
             torch_memory_saver.pause(tag="param_buffer")
@@ -1256,6 +1312,20 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         if self.weight_updater is not None:
             self.weight_updater.mark_trainer_stale()
+
+
+def _extract_batch_weight_versions(rollout_data: RolloutBatch) -> set[int]:
+    raw_weight_versions = rollout_data.get("weight_versions")
+    if not raw_weight_versions:
+        return set()
+    versions: set[int] = set()
+    for sample_calls in raw_weight_versions:
+        for raw_call in sample_calls:
+            call = (
+                raw_call if isinstance(raw_call, WeightVersionsPerCall) else WeightVersionsPerCall.from_dict(raw_call)
+            )
+            versions.update(compute_numeric_versions_of_spans(call.spans))
+    return versions
 
 
 def _materialize_critic_values(

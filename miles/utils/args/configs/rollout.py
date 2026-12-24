@@ -203,7 +203,17 @@ class RolloutRelatedConfig(BaseConfig):
             ),
         ),
     ] = "retract"
-    keep_old_actor: A[bool, Arg(help="Whether to keep the rollout model on training process")] = False
+    keep_old_actor: A[
+        bool,
+        Arg(
+            help=(
+                "Whether to keep the rollout model on training process (async training only). "
+                "The retained weight queue is not persisted in checkpoints, so the first step after "
+                "resuming from a checkpoint with a prefetched rollout from an earlier weight version "
+                "falls back to the loaded actor weights."
+            )
+        ),
+    ] = False
 
     rollout_data_postprocess_path: A[
         CustomFunctionConfig | None,
