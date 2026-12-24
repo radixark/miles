@@ -1687,6 +1687,17 @@ def miles_validate_args(args):
             raise ValueError("--opd-teacher-urls is set but --use-opd is not enabled. Please add --use-opd flag.")
 
     validate_engine_weights_export_args(args)
+    # Checkpointers must validate the effective output roots before downloads or retention.
+    if args.critic_save is None and args.save is not None:
+        # a sibling dir, not args.save itself: sharing a dir would clobber the actor's iteration tracker
+        args.critic_save = args.save.rstrip("/") + "_critic"
+        if SNAPSHOT_TESTING_ENABLED:
+            for entry in generated_value_registry.read():
+                if entry.kind == "run_id" and args.save.rstrip("/").rsplit("/", 1)[-1] == entry.value:
+                    generated_value_registry.register(
+                        kind="critic_run_id", name=entry.name, value=f"{entry.value}_critic"
+                    )
+
     prepare_checkpointer_args(args)
     # TODO: refactor
     args.requested_load = args.load
@@ -1876,16 +1887,6 @@ def miles_validate_args(args):
         args.critic_load = args.load
     if args.critic_lr is None:
         args.critic_lr = args.lr
-    if args.critic_save is None and args.save is not None:
-        # a sibling dir, not args.save itself: sharing a dir would clobber the actor's iteration tracker
-        args.critic_save = args.save.rstrip("/") + "_critic"
-        if SNAPSHOT_TESTING_ENABLED:
-            for entry in generated_value_registry.read():
-                if entry.kind == "run_id" and args.save.rstrip("/").rsplit("/", 1)[-1] == entry.value:
-                    generated_value_registry.register(
-                        kind="critic_run_id", name=entry.name, value=f"{entry.value}_critic"
-                    )
-
     if args.offload:
         args.offload_train = True
         args.offload_rollout = True

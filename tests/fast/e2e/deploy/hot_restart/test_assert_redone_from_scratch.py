@@ -48,6 +48,7 @@ class _Run:
             save=str(self.checkpoint_dir),
             load=str(self.checkpoint_dir),
             requested_load=str(self.checkpoint_dir),
+            resolved_adapter_step=None,
             megatron_config=None,
             save_debug_event_data=str(self.events_dir),
             use_critic=False,

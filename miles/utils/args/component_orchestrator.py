@@ -15,3 +15,5 @@ class OrchestratorOnlyConfig(BaseConfig):
     requested_load: str | None
     # a Kubernetes orchestrator restarts from the launcher's arguments and resolves this again (newer steps may exist)
     load_request: LoadRequest | None = None
+    # A service-selected adapter has its own rollout state, even when --load names another training run.
+    resolved_adapter_step: int | None = None

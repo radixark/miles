@@ -23,12 +23,16 @@ def prepare_checkpointer_args(args: Namespace) -> None:
     if resolve_load is None or args.load is None:
         return
     _refuse_load_a_kubernetes_restart_cannot_resolve(args)
+    # Once an adapter owns the training step, its critic is already resolved. Only load the frozen base here.
+    base_only = vars(args).get("resolved_adapter_step") is not None
     # only Megatron registers --ckpt-step; the other backends take it as a backend argument
     args.load_request = LoadRequest(
-        load=args.load, critic_load=args.critic_load, ckpt_step=vars(args).get("ckpt_step")
+        load=args.load, critic_load=None if base_only else args.critic_load, ckpt_step=vars(args).get("ckpt_step")
     )
     resolved = resolve_load(args.load_request)
-    args.load, args.critic_load, args.ckpt_step = resolved.load, resolved.critic_load, resolved.ckpt_step
+    args.load, args.ckpt_step = resolved.load, resolved.ckpt_step
+    if not base_only:
+        args.critic_load = resolved.critic_load
 
 
 def _refuse_load_a_kubernetes_restart_cannot_resolve(args: Namespace) -> None:

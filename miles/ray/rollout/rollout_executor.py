@@ -59,7 +59,7 @@ from miles.utils.misc import call_agent_preflight_hook
 from miles.utils.output_store.config import connect_output_store, output_store_backend_config, sweep_output_store
 from miles.utils.output_store.dropped import store_refs_of, take_dropped_refs
 from miles.utils.output_store.plan import StorePlanError
-from miles.utils.simple_checkpointer import atomic_save_folder
+from miles.utils.simple_checkpointer import atomic_save_folder, simple_checkpoint_path
 from miles.utils.timer import timer
 from miles.utils.tracking_utils.tracking import finish_tracking, init_tracking
 from miles.utils.weight_version import assert_samples_weight_version_sane, assert_weight_version_is_published
@@ -604,6 +604,11 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
 def compute_rollout_checkpoint_dir(directory: str | Path, *, rollout_id: int) -> Path:
     return Path(directory) / "rollout" / str(rollout_id)
+
+
+def rollout_executor_state_path(directory: Path, *, rollout_id: int) -> Path:
+    """The executor writes this snapshot even when there are no pending outputs."""
+    return simple_checkpoint_path(compute_rollout_checkpoint_dir(directory, rollout_id=rollout_id) / _EXECUTOR_DIRNAME)
 
 
 _T = TypeVar("_T")

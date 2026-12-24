@@ -9,6 +9,7 @@ from pathlib import Path
 
 from miles.backends.megatron_utils.megatron_config import compute_trainer_checkpoint_dir
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
+from miles.utils.lora.utils import resolved_adapter_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -59,19 +60,23 @@ def discard(args: Namespace) -> None:
 
 
 def _restorable_snapshot_dir(args: Namespace) -> Path | None:
-    if args.train_backend == "megatron":
-        backend_args = args.raw_megatron.base_args | args.raw_megatron.trainers[0].overrides
-        if backend_args["finetune"]:
+    if selected := resolved_adapter_checkpoint(args):
+        if args.debug_disable_optimizer:
             return None
+        root, iteration = selected
+    else:
+        if args.train_backend == "megatron":
+            backend_args = args.raw_megatron.base_args | args.raw_megatron.trainers[0].overrides
+            if backend_args["finetune"]:
+                return None
+        if args.requested_load is None:
+            return None
+        iteration = _read_checkpoint_iteration(args)
+        if iteration is None:
+            return None
+        root = Path(args.requested_load)
 
-    if args.requested_load is None:
-        return None
-
-    iteration = _read_checkpoint_iteration(args)
-    if iteration is None:
-        return None
-
-    src = _snapshot_dir(Path(args.requested_load), iteration)
+    src = _snapshot_dir(root, iteration)
     return src if src.is_dir() else None
 
 

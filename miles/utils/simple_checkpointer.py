@@ -16,19 +16,23 @@ _STATE_FILENAME = "state.pt"
 _TEMPORARY_PREFIX = ".tmp-"
 
 
+def simple_checkpoint_path(directory: Path) -> Path:
+    return directory / _STATE_FILENAME
+
+
 def save_simple_checkpoint(directory: Path, data: Any) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / _STATE_FILENAME
+    path = simple_checkpoint_path(directory)
     atomic_torch_save(path=path, obj=data)
     logger.info(f"Saved checkpoint to {path}")
 
 
 def has_simple_checkpoint(directory: Path) -> bool:
-    return (directory / _STATE_FILENAME).is_file()
+    return simple_checkpoint_path(directory).is_file()
 
 
 def load_simple_checkpoint(directory: Path) -> Any:
-    path = directory / _STATE_FILENAME
+    path = simple_checkpoint_path(directory)
     assert path.is_file(), f"{path} is missing, but the directory holding it is only ever published whole"
     logger.info(f"Loading checkpoint from {path}")
     return torch.load(path, weights_only=False)

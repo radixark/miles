@@ -25,6 +25,7 @@ from miles.backends.training_utils.weight_update.weights_export import (
 from miles.ray.checkpointer import SAVE_OWNER_FILE, CheckpointerContext, is_last_rollout
 from miles.ray.train.group import RETRY_MAX_ATTEMPTS
 from miles.utils.checkpoint_service import retention as checkpoint_retention
+from miles.utils.checkpoint_service.adapter import resolve_rl_adapter
 from miles.utils.checkpoint_service.manifest import (
     MANIFEST_DIRNAME,
     commit_step,
@@ -37,6 +38,7 @@ from miles.utils.checkpoint_service.manifest import (
 )
 from miles.utils.checkpoint_service.upload.uploader import UploadStoppedRunError, create_uploader
 from miles.utils.file_utils import atomic_write_text
+from miles.utils.lora.utils import is_lora_enabled
 from miles.utils.misc import should_run_periodic_action
 
 if TYPE_CHECKING:
@@ -322,13 +324,17 @@ class CheckpointCommitter:
             checkpoint_retention.pin_step(args.save, step=pending.rollout_id)
         for part_root in self._part_roots().values():
             make_attempt_durable(part_root, step=pending.rollout_id, attempt=pending.attempt)
+        files = self._list_files(pending, with_engine_weights=engine_weights_saved)
+        if is_lora_enabled(args) and not args.debug_rollout_only:
+            attempt_dir = compute_attempt_dir(args.save, step=pending.rollout_id, attempt=pending.attempt)
+            resolve_rl_adapter(attempt_dir, pending.rollout_id, files["save"])
         path = commit_step(
             args.save,
             step=pending.rollout_id,
             attempt=pending.attempt,
             run_uuid=args.run_uuid,
             parts=[*self._saved_parts(), *(["engine_weights"] if engine_weights_saved else [])],
-            files=self._list_files(pending, with_engine_weights=engine_weights_saved),
+            files=files,
             model=model,
         )
         logger.info(f"checkpoint: committed rollout {pending.rollout_id} ({path})")
