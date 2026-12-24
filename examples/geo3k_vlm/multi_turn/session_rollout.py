@@ -25,18 +25,33 @@ from miles.rollout.agentic.session import openai_session_url
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.generate_hub import agentic_tool_call
 from miles.utils.args.schema import A, Arg, BaseConfig
-from miles.utils.http_utils import post
+from miles.utils.function_registry import load_function
+from miles.utils.http_utils import _post, _rollout_client
 from miles.utils.media_refs import materialize_media_ref
+from miles.utils.retry_utils import NonRetryableError
+from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
 
 _GEO3K_GROUND_TRUTH_KEY = "_geo3k_ground_truth"
 _GEO3K_MAX_TURNS_KEY = "_geo3k_max_turns"
 _GEO3K_ENV_PATH_KEY = "_geo3k_env_path"
-_TRANSIENT_METADATA_KEYS = (_GEO3K_GROUND_TRUTH_KEY, _GEO3K_MAX_TURNS_KEY, _GEO3K_ENV_PATH_KEY)
+_GEO3K_EPISODE_VALID_KEY = "_geo3k_episode_valid"
+_GEO3K_CONTEXT_REFUSED_KEY = "_geo3k_context_refused"
+_TRANSIENT_METADATA_KEYS = (
+    _GEO3K_GROUND_TRUTH_KEY,
+    _GEO3K_MAX_TURNS_KEY,
+    _GEO3K_ENV_PATH_KEY,
+    _GEO3K_EPISODE_VALID_KEY,
+    _GEO3K_CONTEXT_REFUSED_KEY,
+)
 
 # exact phrase emitted by miles/rollout/session/request_args.py:assert_room_for_reply
 _CONTEXT_LENGTH_REFUSAL_PHRASE = "maximum context length is"
+
+
+class _Geo3kConfigError(NonRetryableError, ValueError):
+    """Configuration or contract mismatch that would fail every rollout group if retried."""
 
 
 class Geo3kSessionConfig(BaseConfig):
@@ -51,6 +66,20 @@ class Geo3kSessionConfig(BaseConfig):
             "blocking step or crash cannot stall the others; or inline, on the rollout's event loop.",
         ),
     ] = "subproc"
+
+
+async def _post_session_chat(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    headers: dict[str, str] | None = None,
+) -> Any:
+    """Send a single direct `/v1/chat/completions` attempt without retries or distributed-post replay.
+
+    Bypasses `http_utils.post()`'s `--use-distributed-post` actor-to-local fallback: inside a TITO session,
+    replaying a failed or disconnected chat POST can commit a second root in the session tree.
+    """
+    return await _post(_rollout_client(), url, payload, max_retries=1, headers=headers)
 
 
 def _normalize_media_part(part: Any) -> Any:
@@ -82,10 +111,10 @@ def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _extract_env_response_text(assistant_message: dict[str, Any]) -> str:
-    """Extract text for `env.step()`, synthesizing `<tool_call>` tags if SGLang parsed `tool_calls`."""
+    """Extract text for `env.step()`, preferring structured `tool_calls` authoritatively when present."""
     content = assistant_message.get("content") or ""
     tool_calls = assistant_message.get("tool_calls") or []
-    if not tool_calls or ("<tool_call>" in content and "</tool_call>" in content):
+    if not tool_calls:
         return content
 
     synthesized_calls = []
@@ -106,8 +135,7 @@ def _extract_env_response_text(assistant_message: dict[str, Any]) -> str:
         synthesized_calls.append(f"<tool_call>{payload}</tool_call>")
     if not synthesized_calls:
         return content
-    joined_calls = "\n".join(synthesized_calls)
-    return f"{content}\n{joined_calls}" if content else joined_calls
+    return "\n".join(synthesized_calls)
 
 
 def _build_observation_messages(
@@ -174,6 +202,15 @@ async def run_agent(
     if max_turns is None or max_turns < 1:
         raise ValueError(f"max_turns must be a positive integer (pass --max-turns); got {max_turns!r}.")
 
+    messages = _to_openai_messages(prompt)
+    chat_url = f"{openai_session_url(base_url)}/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+    base_payload = {key: value for key, value in request_kwargs.items() if key not in ("messages", "stream")}
+    if "tools" not in base_payload and metadata.get("tools"):
+        base_payload["tools"] = metadata["tools"]
+    base_payload.setdefault("model", "default")
+    base_payload["stream"] = False
+
     env_module = load_env_module(metadata.get(_GEO3K_ENV_PATH_KEY))
     env = build_env(
         env_module,
@@ -181,17 +218,11 @@ async def run_agent(
         SimpleNamespace(max_turns=max_turns),
     )
 
-    messages = _to_openai_messages(prompt)
-    chat_url = f"{openai_session_url(base_url)}/chat/completions"
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
-    base_payload = {key: value for key, value in request_kwargs.items() if key not in ("messages", "stream")}
-    base_payload.setdefault("model", "default")
-    base_payload["stream"] = False
-
     turns_completed = 0
     tool_calls_executed = 0
     last_tool_score: float | None = None
     last_finish_reason: str | None = None
+    context_refused = False
     total_tool_time_s = 0.0
 
     try:
@@ -199,10 +230,7 @@ async def run_agent(
         for turn_index in range(max_turns):
             payload = {**base_payload, "messages": messages}
             try:
-                # never blindly retry non-idempotent /v1/chat/completions inside a session:
-                # 503 aborts would loop during oversampling teardown, and retried disconnects can leave
-                # a late competing root in the session tree with a mismatched reward
-                completion = await post(chat_url, payload, max_retries=1, headers=headers)
+                completion = await _post_session_chat(chat_url, payload, headers=headers)
             except httpx.HTTPStatusError as exc:
                 # preserve committed earlier turns when --session-fit-max-seq-len refuses an overflowing later turn
                 if turns_completed > 0 and _is_context_length_refusal(exc.response):
@@ -211,6 +239,7 @@ async def run_agent(
                         turn_index + 1,
                         turns_completed,
                     )
+                    context_refused = True
                     last_finish_reason = "length"
                     break
                 raise
@@ -249,6 +278,8 @@ async def run_agent(
             logger.warning("Failed to close geo3k interaction environment", exc_info=True)
 
     return {
+        _GEO3K_EPISODE_VALID_KEY: last_finish_reason != "abort",
+        _GEO3K_CONTEXT_REFUSED_KEY: context_refused,
         "turns_completed": turns_completed,
         "tool_calls_executed": tool_calls_executed,
         "last_tool_score": last_tool_score,
@@ -257,20 +288,60 @@ async def run_agent(
     }
 
 
+def _resolve_agent_function(input: GenerateFnInput) -> Any:
+    agent_function_path = input.sample.agent_function_path or input.args.custom_agent_function_path
+    if not agent_function_path:
+        raise _Geo3kConfigError(
+            "geo3k session_rollout requires --custom-agent-function-path (or Sample.agent_function_path) to be set."
+        )
+    try:
+        agent_function = load_function(agent_function_path)
+    except Exception as exc:
+        raise _Geo3kConfigError(f"Failed to load custom agent function {agent_function_path!r}: {exc}") from exc
+    if not callable(agent_function):
+        raise _Geo3kConfigError(f"Custom agent function {agent_function_path!r} is not callable.")
+    return agent_function
+
+
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     """Delegate geo3k rollouts to `agentic_tool_call.generate` with ground truth and turn limits attached."""
+    agent_function = _resolve_agent_function(input)
+    if agent_function is not run_agent:
+        return await agentic_tool_call.generate(input)
+
     if input.args.apply_chat_template:
-        raise ValueError(
+        raise _Geo3kConfigError(
             "geo3k session_rollout requires --apply-chat-template to be unset: the session server renders "
             "the chat template from message dicts."
         )
     if input.args.max_turns is None or input.args.max_turns < 1:
-        raise ValueError(f"--max-turns must be a positive integer; got {input.args.max_turns!r}.")
+        raise _Geo3kConfigError(f"--max-turns must be a positive integer; got {input.args.max_turns!r}.")
+    if not isinstance(input.sample.prompt, list):
+        raise _Geo3kConfigError(
+            "geo3k session_rollout requires message-list prompts (omit --apply-chat-template so the "
+            f"session server renders the chat template); got {type(input.sample.prompt).__name__}."
+        )
+    try:
+        env_module = load_env_module(input.args.rollout_interaction_env_path)
+    except Exception as exc:
+        raise _Geo3kConfigError(
+            f"Failed to load rollout interaction env {input.args.rollout_interaction_env_path!r}: {exc}"
+        ) from exc
+    if not callable(
+        getattr(env_module, "build_env", None)
+    ):  # config-access-exempt: dynamically loaded env plugin module checked for build_env factory
+        raise _Geo3kConfigError(
+            f"Rollout interaction env {input.args.rollout_interaction_env_path!r} has no callable `build_env`."
+        )
 
-    # shallow-copy Sample so transient metadata never mutates caller-owned input.sample
+    # shallow-copy Sample so transient metadata never mutates caller-owned input.sample;
+    # strip private handshake keys up front so caller metadata cannot forge episode completion
+    base_metadata = {
+        key: value for key, value in (input.sample.metadata or {}).items() if key not in _TRANSIENT_METADATA_KEYS
+    }
     sample = copy(input.sample)
     sample.metadata = {
-        **(input.sample.metadata or {}),
+        **base_metadata,
         _GEO3K_GROUND_TRUTH_KEY: input.sample.label,
         _GEO3K_MAX_TURNS_KEY: input.args.max_turns,
         _GEO3K_ENV_PATH_KEY: input.args.rollout_interaction_env_path,
@@ -280,9 +351,19 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
 
     returned_samples = output.samples if isinstance(output.samples, list) else [output.samples]
     for returned_sample in returned_samples:
+        episode_valid = bool(returned_sample.metadata.pop(_GEO3K_EPISODE_VALID_KEY, False))
+        context_refused = bool(returned_sample.metadata.pop(_GEO3K_CONTEXT_REFUSED_KEY, False))
         for key in _TRANSIENT_METADATA_KEYS:
             returned_sample.metadata.pop(key, None)
+        if returned_sample.status == Sample.Status.ABORTED:
+            continue
+        if not episode_valid:
+            returned_sample.status = Sample.Status.ABORTED
+        elif context_refused and returned_sample.status == Sample.Status.COMPLETED:
+            returned_sample.status = Sample.Status.TRUNCATED
     return output
 
 
 generate.config_class = Geo3kSessionConfig
+# delegates to agentic_tool_call.generate, which honors Sample.agent_function_path and Sample.max_seq_len
+generate.reads_sample_agent_fields = True

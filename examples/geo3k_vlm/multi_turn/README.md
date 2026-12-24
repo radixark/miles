@@ -55,7 +55,7 @@ python examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn_token_space.py
 
 ## Session Server rollout (token space)
 
-For new token-space multi-turn VLM recipes, [`session_rollout.py`](session_rollout.py) drives `env_geo3k` over OpenAI `/v1/chat/completions` through Miles's TITO session server (`--use-session-server v2`) instead of a custom `/generate` loop. The session server renders the chat template from message dicts, preserves expanded media checkpoints across turns, fits each turn to `--max-seq-len`, and records incremental routing replay (R3).
+For new token-space multi-turn VLM recipes, [`session_rollout.py`](session_rollout.py) drives `env_geo3k` over OpenAI `/v1/chat/completions` through Miles's TITO session server (`--use-session-server v2`) instead of a custom `/generate` loop. The session server renders the chat template from message dicts, preserves expanded media checkpoints across turns, budgets each turn's reply with `--session-fit-max-seq-len` (with final `--max-seq-len` truncation enforced at collection after image placeholder expansion), and records incremental routing replay (R3).
 
 To wire a token-space launcher onto `session_rollout.py`, omit `--apply-chat-template` and pass:
 
