@@ -1018,10 +1018,10 @@ class MegatronTrainRayActor(TrainRayActor):
         )
 
     @timer
-    def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
+    def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> bool:
         self._heartbeat.bump()
         if self.args.debug_rollout_only:
-            return
+            return False
 
         self._finalize_pending_async_save()
 
@@ -1041,9 +1041,10 @@ class MegatronTrainRayActor(TrainRayActor):
         if not self.args.backend.async_save:
             self._fsync_finished_save()
 
+        hf_exported = False
         if self.args.save_hf is not None and self.role == "actor":
             assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
-            save_hf_model(
+            hf_exported = save_hf_model(
                 self.args,
                 rollout_id,
                 self.model,
@@ -1069,10 +1070,11 @@ class MegatronTrainRayActor(TrainRayActor):
             post_save_hook = load_function(x)
             fn_args = compute_custom_function_config(self.args, x)
             post_save_hook(fn_args, rollout_id, checkpoint_dir, hf_checkpoint_dir)
+        return hf_exported
 
     @with_logs
     @timer
-    def export_hf(self, rollout_id: int, path: str) -> None:
+    def _export_hf(self, rollout_id: int, path: str) -> None:
         """Export current weights as an HF checkpoint to ``path`` (collective).
 
         Uses the direct megatron->HF converters (the weight updater's machinery), so

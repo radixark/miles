@@ -39,6 +39,15 @@ def test_non_triton_attn_implementation_is_passed_through_unchanged():
     assert patched == 0
 
 
+def test_model_load_uses_the_revision_pinned_for_hf_export():
+    model_cls = _RecordingModelCls()
+    actor = _actor("eager", model_cls)
+
+    actor._build_model_with_attn_bridge("example/moving", nullcontext, revision="a" * 40)
+
+    assert model_cls.kwargs["revision"] == "a" * 40
+
+
 def test_triton_is_ignored_off_rocm(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", None)
     model_cls = _RecordingModelCls()

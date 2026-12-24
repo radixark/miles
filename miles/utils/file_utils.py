@@ -2,9 +2,22 @@ from __future__ import annotations
 
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import IO, Any, Literal
+
+
+def resolve_checkpoint_destination(path: str | Path, *, protected_paths: Sequence[str | Path | None] = ()) -> Path:
+    target = Path(path).resolve()
+    if not str(path).strip() or Path.cwd().is_relative_to(target):
+        raise ValueError(f"Unsafe checkpoint destination {path!r}. Use a dedicated output directory.")
+    for source in protected_paths:
+        if source is None:
+            continue
+        protected = Path(source).expanduser().resolve()
+        if protected.is_relative_to(target) or target.is_relative_to(protected):
+            raise ValueError(f"Checkpoint destination {target} overlaps protected checkpoint {protected}")
+    return target
 
 
 def atomic_write_text(path: str | Path, text: str) -> None:

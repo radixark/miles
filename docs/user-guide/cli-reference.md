@@ -154,12 +154,13 @@ Sections mirror the launch-script argument groups.
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--train-backend` | enum | `megatron` | `megatron` or `fsdp`. |
+| `--train-backend` | enum | `megatron` | `megatron`, `fsdp` or `torchtitan`. |
 | `--hf-checkpoint` | path | – | HF model dir. Provides tokenizer, config, and the weights FSDP loads. |
 | `--ref-load` | path | – | Reference model in `torch_dist` format (Megatron). |
 | `--load` | path | – | Actor checkpoint to resume from. |
 | `--save` | path | – | Actor checkpoint write directory. |
 | `--save-interval` | int | – | Rollouts between saves. |
+| `--save-hf` | path | – | Also export the actor in Hugging Face format on each save. Use a dedicated directory such as `hf/step_{rollout_id}`. Nonempty targets must contain `.complete` to be replaced. Keep `--eval-hf-dir` separate or omit it to reuse periodic exports. FSDP and torchtitan require HF output directories separate from `--save`, `--load`, `--ref-load`, `--hf-checkpoint` and SGLang engine model directories (no nesting). Torchtitan LoRA supports native adapter saves only. |
 | `--async-save` | flag | off | Write checkpoints in the background (Megatron, FSDP, torchtitan); a save is finalized at the next save, or at once at the last rollout and for the sentinel. FSDP and torchtitan stage each rank's share of the step in host memory. Megatron requires `--use-persistent-ckpt-worker`. With `--save-hf`, the native write overlaps the HF export. |
 | `--save-trigger-sentinel` | path | – | If this file exists at a save point, save a checkpoint now (regardless of `--save-interval`) and remove the file. |
 | `--keep-recent-checkpoints` | int | – | Checkpoint decay: after each save, keep this many newest steps (`iter_N` plus `rollout/N`) and delete older ones unless their rollout count (step + 1) is a multiple of `--keep-checkpoint-every`. Set both or neither. Megatron only, not with `--use-critic`, `--megatron-config`, `--save-retain-interval` or multi-policy; at least 2 with `--async-save`. |
@@ -222,7 +223,7 @@ Sections mirror the launch-script argument groups.
 | `--eval-top-k` | int | – | Eval top-k. Inherits from rollout if unset. |
 | `--eval-num-gpus` | int | `0` | Dedicated eval fleet size. `0` = shared-engine eval. Requires `train_async.py`. |
 | `--eval-num-gpus-per-engine` | int | `1` | GPUs of each eval engine (its TP size times its pp size), independent of the rollout engines. |
-| `--eval-hf-dir` | str | – | Staging dir for per-eval HF snapshots (tmpfs recommended). Unset + `--save-hf` = reuse mode. |
+| `--eval-hf-dir` | str | – | Staging dir for per-eval HF snapshots (tmpfs recommended). If unset, training reuses successful `--save-hf` exports. For pre-training eval on resume, `train.py` writes a temporary snapshot of the restored weights next to the periodic checkpoint and removes it after evaluation. `train_async.py` skips pre-training eval on resume. |
 | `--eval-max-in-flight` | int | `2` | Snapshots the trainer may export ahead of the eval backend. Evals are serialized, so this buys lead time, not concurrency — and one more staged snapshot. |
 | `--eval-overflow-policy` | str | `backpressure` | At the cap: await the oldest eval, or `skip` the new point (logged as `eval/skipped_busy`). |
 | `--eval-keep-snapshots` | int | `2` | Retired snapshots kept under `--eval-hf-dir`; with `--eval-max-in-flight` this bounds the staging dir. `--save-hf` output is never deleted. |

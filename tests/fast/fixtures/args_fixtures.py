@@ -40,6 +40,7 @@ _RESOLVED_AFTER_PARSING: dict[str, Any] = dict(
     offload_train=False,
     offload_rollout=False,
     eval_uses_snapshots=False,
+    hf_checkpoint_revision=TrainerConfig.model_fields["hf_checkpoint_revision"].default,
     starts_inference_engines=True,
     use_critic=False,
     rollout_external=False,

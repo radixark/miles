@@ -545,6 +545,7 @@ class _SavingProvider(_Provider):
     def __init__(self, futures_per_save):
         super().__init__()
         # rank 0 writes the published weight version under it
+        self.args.save_hf = None
         self.args.backend = SimpleNamespace(save=tempfile.mkdtemp())
         self._published_weight_version = 0
         self.events: list[tuple[str, int]] = []

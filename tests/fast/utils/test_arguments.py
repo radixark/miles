@@ -2706,13 +2706,13 @@ class TestSnapshotEvalValidation:
         parser = get_megatron_arg_parser()
         return parser.parse_args(extra + ["--num-rollout", "1"] + REQUIRED_ARGS)
 
-    def _snapshot_eval_args(self, tmp_path, *extra):
+    def _snapshot_eval_args(self, tmp_path, *extra, eval_num_gpus=1):
         prompts = tmp_path / "eval.jsonl"
         prompts.write_text("{}\n")
         return self._parse(
             [
                 "--eval-num-gpus",
-                "1",
+                str(eval_num_gpus),
                 "--eval-interval",
                 "5",
                 "--eval-hf-dir",
@@ -2723,6 +2723,34 @@ class TestSnapshotEvalValidation:
                 *extra,
             ]
         )
+
+    @pytest.mark.parametrize("template", ["hf/{step}", "hf/{}", "hf/{rollout_id:bad}", "hf/{"])
+    def test_invalid_save_hf_template_is_rejected_before_training(self, template):
+        args = self._parse(["--save-hf", template])
+        with pytest.raises(ValueError, match="Invalid --save-hf template"):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize("path", ["", "  ", ".", ".."])
+    def test_save_hf_rejects_unsafe_paths(self, path):
+        with pytest.raises(ValueError, match="--save-hf"):
+            miles_validate_args(self._parse(["--save-hf", path]))
+
+    @pytest.mark.parametrize("template", ["snapshots/step_{rollout_id}", "snapshots", ".", "alias/step_{rollout_id}"])
+    @pytest.mark.parametrize("mode", ["disabled", "shared", "snapshot"])
+    def test_periodic_checkpoints_stay_outside_eval_staging(self, tmp_path, template, mode):
+        (tmp_path / "alias").symlink_to(tmp_path / "snapshots", target_is_directory=True)
+        save = ["--save-hf", str(tmp_path / template)]
+        if mode == "disabled":
+            args = self._parse([*save, "--eval-hf-dir", str(tmp_path / "snapshots")])
+        else:
+            args = self._snapshot_eval_args(tmp_path, *save, eval_num_gpus=1 if mode == "snapshot" else 0)
+        with pytest.raises(ValueError, match="--save-hf.*--eval-hf-dir"):
+            miles_validate_args(args)
+
+    def test_eval_and_periodic_exports_can_use_sibling_directories(self, tmp_path):
+        args = self._snapshot_eval_args(tmp_path, "--save-hf", str(tmp_path / "hf/step_{rollout_id}"))
+        miles_validate_args(args)
+        assert args.eval_uses_snapshots
 
     def test_snapshot_eval_rejects_load_debug_rollout_data(self, tmp_path):
         """The replay path loads no rollout functions, so there is nothing to run the eval with."""
@@ -4403,9 +4431,9 @@ class TestWeightTransferModeSelection:
         with pytest.raises(ValueError, match=error):
             miles_validate_args(args)
 
-    def test_the_replay_check_rejects_a_trainer_that_cannot_export_hf(self):
+    def test_the_replay_check_remains_megatron_only(self):
         args = self._parse(["--check-weight-update-replay-dir", "/shared/replay", "--train-backend", "fsdp"])
-        with pytest.raises(AssertionError, match="only the Megatron trainer implements"):
+        with pytest.raises(AssertionError, match="tested only with Megatron"):
             miles_validate_args(args)
 
     def test_the_replay_check_rejects_colocate_which_it_has_not_been_run_on(self):

@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -51,6 +52,7 @@ from miles.utils.args.custom_function import (
 )
 from miles.utils.args.runtime import AllConfig
 from miles.utils.args.schema import reset_arg
+from miles.utils.args.trainer_utils import compute_trainer_config
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.config_snapshot.generated_value_registry import generated_value_registry
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
@@ -58,8 +60,15 @@ from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType, re
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.file_arg_utils import resolve_file_arg
+from miles.utils.file_utils import resolve_checkpoint_destination
 from miles.utils.function_registry import load_function
-from miles.utils.hf_utils.config import is_dsa, load_hf_config
+from miles.utils.hf_utils.config import (
+    is_dsa,
+    load_hf_config,
+    native_hf_protected_paths,
+    resolve_hf_checkpoint,
+    validate_hf_export_dirs,
+)
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
@@ -318,6 +327,10 @@ def parse_args_and_get_parser(
         parser = add_miles_arguments(value)
         return parser
 
+    # A policy and its critic may share a source. Pin each one just once per launch.
+    resolve_source = cache(resolve_hf_checkpoint)
+    requested_hf_checkpoint = None
+
     backend = parse_args_train_backend()
     if backend == "megatron":
         from miles.backends.megatron_utils.arguments import parse_args as megatron_parse_args
@@ -328,12 +341,28 @@ def parse_args_and_get_parser(
         training_backend_arg_names.update(
             vars(args).keys() - {action.dest for action in parser._actions} - parser._defaults.keys()
         )
+
+        def export_revision(checkpoint: str | None, mode: str) -> str | None:
+            if not checkpoint or mode != "raw" or Path(checkpoint).is_dir():
+                return None
+            if args.save_hf is None and args.eval_hf_dir is None and args.check_weight_update_replay_dir is None:
+                return None
+            return resolve_source(checkpoint)[1]
+
+        def pin_megatron_override(overrides: dict[str, Any]) -> None:
+            checkpoint = overrides.get("hf_checkpoint", args.hf_checkpoint)
+            mode = overrides.get("megatron_to_hf_mode", args.megatron_to_hf_mode)
+            revision = export_revision(checkpoint, mode)
+            if revision != args.hf_checkpoint_revision:
+                overrides["hf_checkpoint_revision"] = revision
+
+        args.hf_checkpoint_revision = export_revision(args.hf_checkpoint, args.megatron_to_hf_mode)
         previous_arg_names = set(vars(args))
         args.compress_ratios = None
         args.rollout_indexer_topk_num_streams = None
         args.rollout_indexer_topk_width = None
         if args.hf_checkpoint:
-            hf_config = load_hf_config(args.hf_checkpoint)
+            hf_config = load_hf_config(args.hf_checkpoint, revision=args.hf_checkpoint_revision)
             args.compress_ratios = getattr(
                 hf_config, "compress_ratios", None
             )  # config-access-exempt: model-family schemas differ in optional compress_ratios metadata
@@ -360,8 +389,20 @@ def parse_args_and_get_parser(
         args.rank = 0  # Primary process rank for wandb initialization
         args.world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
 
+        def pin_native_sources(values: dict[str, Any]) -> None:
+            if "hf_checkpoint" in values:
+                values["hf_checkpoint"], values["hf_checkpoint_revision"] = resolve_source(values["hf_checkpoint"])
+            if (ref := values.get("ref_load")) and Path(ref).is_dir():
+                values["ref_load"] = str(Path(ref).resolve(strict=True))
+
         if args.hf_checkpoint:
-            args.num_layers = resolve_fsdp_num_layers(load_hf_config(args.hf_checkpoint))
+            args.hf_checkpoint_revision = None
+            if args.save_hf is not None or args.eval_hf_dir is not None:
+                requested_hf_checkpoint = args.hf_checkpoint
+                pin_native_sources(vars(args))
+            args.num_layers = resolve_fsdp_num_layers(
+                load_hf_config(args.hf_checkpoint, revision=args.hf_checkpoint_revision)
+            )
         else:
             args.num_layers = None
         if args.routed_expert_qat is not None or args.rollout_routed_expert_format is not None:
@@ -460,9 +501,15 @@ def parse_args_and_get_parser(
     validate_dynamo_rollout_args(args)
     backend_values = {name: value for name, value in vars(args).items() if name in training_backend_arg_names}
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
-    sglang, sglang_scaling = SglangConfig.parse_args(args)
+    sglang, sglang_scaling = SglangConfig.parse_args(args, requested_hf_checkpoint=requested_hf_checkpoint)
     validate_dynamo_frontend_args(args, sglang=sglang)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
+    if args.megatron_config is not None:
+        for trainer in raw_megatron.trainers:
+            if backend == "megatron":
+                pin_megatron_override(trainer.overrides)
+            elif requested_hf_checkpoint is not None:
+                pin_native_sources(trainer.overrides)
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
@@ -485,7 +532,23 @@ def parse_args_and_get_parser(
     values.update(RouterConfig.from_args(args))
     config = AllConfig.model_validate(values)
     _check_non_gpu_whole_host_args(config)
+    _check_native_hf_destinations(config)
     return config, parser
+
+
+def _check_native_hf_destinations(config: AllConfig) -> None:
+    if config.train_backend == "megatron" or (config.save_hf is None and config.eval_hf_dir is None):
+        return
+    # Check effective per-trainer paths now. The worker rechecks the actual step and local cache before writing.
+    for trainer in config.raw_megatron.trainers:
+        if trainer.role != ACTOR_ROLE:
+            continue
+        args = compute_trainer_config(config, trainer)
+        protected = native_hf_protected_paths(args, args.hf_checkpoint)
+        if args.save_hf is not None:
+            resolve_checkpoint_destination(args.save_hf.format(rollout_id=0), protected_paths=protected)
+        if config.eval_uses_snapshots and config.eval_hf_dir is not None:
+            resolve_checkpoint_destination(Path(config.eval_hf_dir) / "step_0", protected_paths=protected)
 
 
 def _check_non_gpu_whole_host_args(args: AllConfig) -> None:
@@ -1706,6 +1769,14 @@ def miles_validate_args(args):
             f"Got {sorted(overrides)} with --eval-num-gpus 0."
         )
 
+    if args.save_hf is not None:
+        try:
+            resolve_checkpoint_destination(args.save_hf.format(rollout_id=0))
+        except (AttributeError, LookupError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"Invalid --save-hf template {args.save_hf!r}. Use a dedicated directory, e.g. hf/step_{{rollout_id}}."
+            ) from exc
+
     if args.save_interval is not None:
         assert args.save is not None, "'--save' is required when save_interval is set."
 
@@ -1925,10 +1996,9 @@ def miles_validate_args(args):
         args.check_weight_update_selector = weight_update_selector(enable_mtp_training=args.enable_mtp_training)
 
     if args.check_weight_update_replay_dir is not None:
-        assert args.train_backend == "megatron", (
-            "--check-weight-update-replay-dir needs the trainer to export an HF checkpoint, which only the "
-            f"Megatron trainer implements (export_hf); got --train-backend {args.train_backend}"
-        )
+        assert (
+            args.train_backend == "megatron"
+        ), f"--check-weight-update-replay-dir is tested only with Megatron, got --train-backend {args.train_backend}"
         assert not args.colocate, (
             "--check-weight-update-replay-dir is untested with --colocate: the export needs the trainer's "
             "weights on the GPUs the engines are reloading on"
@@ -2251,6 +2321,10 @@ def miles_validate_args(args):
             "--namespaced-radix-cache requires the class-based rollout API; "
             "unset MILES_USE_LEGACY_ROLLOUT_V1 or pass --no-namespaced-radix-cache"
         )
+
+    # Periodic writes protect the staging tree even when eval is disabled or shares rollout engines.
+    if args.eval_hf_dir is not None:
+        validate_hf_export_dirs(args.save_hf, args.eval_hf_dir, rollout_id=0)
 
     # Both snapshot postures drive the same RolloutManager._eval_checkpoint path.
     # (The fleet-vs-CheckpointEvalFn conflict is asserted where the posture is derived.)

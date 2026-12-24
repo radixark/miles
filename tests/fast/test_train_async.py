@@ -236,6 +236,26 @@ class TestPipelinedGeneration:
 
 
 class TestCheckpointPublication:
+    async def test_reuse_tracks_actor_exports_across_critic_saves(self, monkeypatch):
+        events = []
+        args = _make_args(
+            num_rollout=2,
+            save_interval=1,
+            eval_interval=1,
+            skip_eval_before_train=True,
+            use_critic=True,
+            keep_old_actor=True,
+            save_hf="/hf/{rollout_id}",
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        components.actor_model.hf_exports.add(1)
+        monkeypatch.setattr(train_async_driver, "remove_train_output_refs", lambda _values: None)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert components.critic_model.saved == [0, 1]
+        assert [e for e in events if e.startswith(("eval:", "eval_skip:"))] == ["eval_skip:0:export_failed", "eval:1"]
+
     async def test_the_actor_is_saved_during_critic_only_steps(self, monkeypatch: pytest.MonkeyPatch, tmp_path):
         args = _make_args(
             save=str(tmp_path),

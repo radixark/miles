@@ -420,7 +420,11 @@ def _resolve_trainer_init_expected_num_cells(
 
 def _apply_critical_derived_overrides(ans: Namespace, *, base: Namespace, trainer: MegatronTrainerConfig) -> None:
     # TODO: most derived defaults are still computed from the base args; revisit after the arguments refactor
-    if "hf_checkpoint" in trainer.overrides and base.tokenizer_model == base.hf_checkpoint:
+    if (
+        "hf_checkpoint" in trainer.overrides
+        and base.train_backend == "megatron"
+        and base.tokenizer_model == base.hf_checkpoint
+    ):
         ans.tokenizer_model = ans.hf_checkpoint
     if "mtp_num_layers" in trainer.overrides:
         resolve_mtp_num_layers(ans)

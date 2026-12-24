@@ -544,9 +544,7 @@ async def update_weights(
             # the id only names a default export path, which `path` overrides
             await actor_model.export_hf(0 if rollout_id is None else rollout_id, replay_checkpoint_dir)
     except BaseException:
-        if replay_checkpoint_dir is not None:
-            # a failed export may have written part of the checkpoint, or nothing
-            shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
+        # The writer owns partial outputs. A rejected destination can contain unrelated files.
         await inference_controller.abort_update_weights()
         raise
     try:

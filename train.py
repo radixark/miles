@@ -86,14 +86,16 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         async def save_training_model(model):
             if args.use_critic and args.offload_train:
                 await model.onload()
-            await model.save_model(rollout_id, force_sync=force_sync, save_subdir=save_subdir)
+            hf_exported = await model.save_model(rollout_id, force_sync=force_sync, save_subdir=save_subdir)
             if args.use_critic and args.offload_train:
                 await model.offload()
+            return hf_exported
 
         # Persist data progress before model saving publishes the latest checkpoint.
         await rollout_executor.save(rollout_id, save_subdir=save_subdir)
         # saved in critic-only steps too: a resume restores the actor and the critic to the same rollout
-        await save_training_model(actor_model)
+        hf_exported = await save_training_model(actor_model)
+        eval_dispatcher.record_periodic_export(rollout_id, hf_exported)
         if args.use_critic:
             await save_training_model(critic_model)
 
@@ -114,7 +116,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         if args.start_rollout_id == 0:
             await eval_dispatcher.dispatch(0, hf_dir=args.hf_checkpoint)
         else:
-            await eval_dispatcher.dispatch(args.start_rollout_id - 1)
+            await eval_dispatcher.dispatch(args.start_rollout_id - 1, resume=True)
 
     # train loop.
     # note that for async training, one can change the position of the sync operation(ray.get).

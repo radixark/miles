@@ -127,6 +127,7 @@ class FakeTrainingModel:
         self.role = role
         self.trained: list[int] = []
         self.saved: list[int] = []
+        self.hf_exports: set[int] = set()
         self.external_data: dict[int, Any] = {}
         self.train_outputs: dict[int, Any] = {}
         self.train_started: dict[int, asyncio.Event] = defaultdict(asyncio.Event)
@@ -141,9 +142,10 @@ class FakeTrainingModel:
         self.train_started[rollout_id].set()
         return self.train_outputs.get(rollout_id, f"{self.role}-values-{rollout_id}")
 
-    async def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
+    async def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> bool:
         self.events.append(f"{self.role}_save:{rollout_id}")
         self.saved.append(rollout_id)
+        return rollout_id in self.hf_exports
 
     async def export_hf(self, rollout_id: int, path: str) -> None:
         self.events.append(f"{self.role}_export_hf:{rollout_id}")

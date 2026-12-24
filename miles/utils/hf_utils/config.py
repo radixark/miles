@@ -17,6 +17,8 @@ from pathlib import Path
 
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, PretrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+from transformers.utils import cached_file
+from transformers.utils.hub import extract_commit_hash
 
 
 @dataclass(frozen=True)
@@ -156,6 +158,18 @@ def register_hf_config_aliases() -> None:
         AutoConfig.register("beam", BeamConfig, exist_ok=True)
 
 
+def resolve_hf_checkpoint(checkpoint: str) -> tuple[str, str | None]:
+    """Pin a local directory or Hub commit before loading any training assets."""
+    directory = Path(checkpoint)
+    if directory.is_dir():
+        return str(directory.resolve(strict=True)), None
+    config = cached_file(checkpoint, "config.json")
+    revision = extract_commit_hash(config, None)
+    if revision is None:
+        raise ValueError(f"Cannot identify the Hub revision of {checkpoint} for HF export")
+    return checkpoint, revision
+
+
 def load_hf_config(
     checkpoint_path: str,
     *,
@@ -197,3 +211,24 @@ HF_EXPORT_COMPLETE_MARKER = ".complete"
 
 def is_complete_hf_export(path: str | Path) -> bool:
     return (Path(path) / HF_EXPORT_COMPLETE_MARKER).exists()
+
+
+def native_hf_protected_paths(args, source: str | Path) -> tuple[str | Path | None, ...]:
+    # Creating a local directory named after a Hub ID would shadow the repo on restart.
+    return (source, args.ref_load, *args.sglang.engine_model_paths, args.backend.load, args.backend.save)
+
+
+def validate_hf_export_dirs(save_hf: str | None, eval_hf_dir: str, rollout_id: int) -> Path:
+    """Eval retires its snapshots, so its staging tree must not own periodic exports."""
+    if not eval_hf_dir.strip():
+        raise ValueError("--eval-hf-dir requires a nonempty staging directory")
+    staging = Path(eval_hf_dir).resolve()
+    if save_hf is None:
+        return staging
+    periodic = Path(save_hf.format(rollout_id=rollout_id)).resolve()
+    if periodic.is_relative_to(staging) or staging.is_relative_to(periodic):
+        raise ValueError(
+            f"--save-hf {periodic} overlaps --eval-hf-dir {staging}. "
+            "Choose separate directories or omit --eval-hf-dir to reuse periodic checkpoints."
+        )
+    return staging

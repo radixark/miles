@@ -12,7 +12,7 @@ from miles.backends.fsdp_utils.arguments import (
 from miles.backends.training_utils.loss.hub.response_layout import padded_rows_enabled, validate_response_layout_args
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK
 from miles.platforms import current_platform, tpu_shared_slice
-from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled
+from miles.utils.lora.utils import exports_hf_snapshots, is_lora_enabled, lora_rollout_enabled
 
 _FSDP_REDUCE_DTYPES = ("float32", "bfloat16")
 TITAN_FP8_RECIPES = ("rowwise", "rowwise_with_gw_hp")
@@ -182,6 +182,10 @@ def _validate_params_on_device(args) -> None:
 
 
 def _validate_lora_args(args) -> None:
+    if exports_hf_snapshots(args):
+        raise ValueError(
+            "torchtitan LoRA cannot merge adapters for --save-hf or eval snapshots. Use --save for the adapter."
+        )
     if args.titan_model_name != "qwen3":
         raise ValueError(
             f"torchtitan LoRA is validated on --titan-model-name qwen3 only; {args.titan_model_name} builds "

@@ -125,6 +125,18 @@ class TestDriverExportsTheSyncedVersionForTheReplay:
         assert not (tmp_path / "weight_v7").exists()
         assert recorder.admission_versions == ["7"]
 
+    async def test_a_rejected_export_preserves_the_preexisting_directory(self, tmp_path):
+        recorder = _Recorder([])
+        original = tmp_path / "weight_v7/partial"
+        original.parent.mkdir()
+        original.touch()
+
+        with pytest.raises(FileExistsError):
+            await placement_group.update_weights(_args(tmp_path), recorder, recorder, recorder)
+
+        assert original.exists()
+        assert recorder.calls[-1] == "abort"
+
     async def test_a_failed_check_still_deletes_the_export(self, tmp_path):
         recorder = _Recorder([], end_error=RuntimeError("tensors differ"))
 
