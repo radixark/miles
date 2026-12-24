@@ -528,13 +528,78 @@ def _load_prepared_inputs(args):
     return manifest
 
 
-def _read_prepared_tensor(args, spec, version, pinned):
+def _host_memory_stats() -> dict[str, int]:
+    """Read this process's host RSS/HWM/pin counters from Linux ``/proc/self/status`` and PyTorch."""
+    import torch
+
+    stats = {
+        "vm_rss_bytes": 0,
+        "vm_hwm_bytes": 0,
+        "vm_lck_bytes": 0,
+        "vm_pin_bytes": 0,
+        "caching_host_alloc_current_bytes": 0,
+        "caching_host_alloc_peak_bytes": 0,
+        "caching_host_alloc_calls": 0,
+    }
+    status_path = Path("/proc/self/status")
+    if status_path.is_file():
+        key_map = {
+            "VmRSS:": "vm_rss_bytes",
+            "VmHWM:": "vm_hwm_bytes",
+            "VmLck:": "vm_lck_bytes",
+            "VmPin:": "vm_pin_bytes",
+        }
+        for line in status_path.read_text().splitlines():
+            for prefix, field in key_map.items():
+                if line.startswith(prefix):
+                    stats[field] = int(line.split()[1]) * 1024
+                    break
+    if torch.cuda.is_available():
+        host_stats = torch.cuda.host_memory_stats()
+        stats["caching_host_alloc_current_bytes"] = int(host_stats.get("allocated_bytes.current", 0))
+        stats["caching_host_alloc_peak_bytes"] = int(host_stats.get("allocated_bytes.peak", 0))
+        stats["caching_host_alloc_calls"] = int(host_stats.get("num_host_alloc", 0))
+    return stats
+
+
+def _pgid_host_memory_stats(pgids: list[int]) -> dict[str, int]:
+    """Sum ``VmRSS`` and ``VmHWM`` across live processes belonging to ``pgids``."""
+    target = set(pgids)
+    rss = hwm = procs = 0
+    for stat_path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat_path.read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if int(fields[2]) not in target or fields[0] in {"Z", "X"}:
+            continue
+        try:
+            status_text = (stat_path.parent / "status").read_text()
+        except OSError:
+            continue
+        procs += 1
+        for line in status_text.splitlines():
+            if line.startswith("VmRSS:"):
+                rss += int(line.split()[1]) * 1024
+            elif line.startswith("VmHWM:"):
+                hwm += int(line.split()[1]) * 1024
+    return {"vm_rss_bytes": rss, "vm_hwm_bytes": hwm, "process_count": procs}
+
+
+def _read_prepared_tensor_into(args, spec, version, array):
     if version == 0:
         path, offset = args.model / spec["shard"], spec["offset"]
     elif version == args.versions:
         path, offset = args.prepared_inputs / "target-checkpoint" / spec["shard"], spec["offset"]
     else:
         path, offset = args.prepared_inputs / "data" / f"v{version}.bin", spec["prepared_offset"]
+    with path.open("rb") as file:
+        file.seek(offset)
+        if file.readinto(array) != spec["nbytes"]:
+            raise ValueError(f"Incomplete prepared tensor: {path} at {offset}")
+
+
+def _read_prepared_tensor(args, spec, version, pinned):
     if pinned:
         import torch
 
@@ -542,10 +607,7 @@ def _read_prepared_tensor(args, spec, version, pinned):
         array = result.numpy()
     else:
         result = array = np.empty(spec["nbytes"], dtype=np.uint8)
-    with path.open("rb") as file:
-        file.seek(offset)
-        if file.readinto(array) != spec["nbytes"]:
-            raise ValueError(f"Incomplete prepared tensor: {path} at {offset}")
+    _read_prepared_tensor_into(args, spec, version, array)
     return result
 
 
@@ -637,9 +699,26 @@ def _encode_version(args, owner, index, encoder, metadata, version):
         target_version=version,
         publication_id=f"{metadata['stream_id']}:{version}",
     )
+    from miles_gpu_delta.utils.transfer import PinnedByteBuffer
+
     started, changed, input_read_s = time.monotonic(), 0, 0.0
-    pending, batch, batch_bytes = [], [], 0
+    pending = []
     batch_wall_s, publication_write_s = 0.0, 0.0
+    batch_limit = 512 * 1024**2
+    before_buf = PinnedByteBuffer(owner["gpu"], align_bytes=16 << 20, shrink_after=0)
+    after_buf = PinnedByteBuffer(owner["gpu"], align_bytes=16 << 20, shrink_after=0)
+    batches, cur_batch, cur_bytes = [], [], 0
+    for tensor in matrix_plan:
+        spec = index[tensor["name"]]
+        cur_batch.append(spec)
+        cur_bytes += spec["nbytes"]
+        # A batching target, not an overall memory cap: a larger tensor
+        # stays whole; compact inner payloads remain until owner finalization.
+        if cur_bytes >= batch_limit:
+            batches.append(cur_batch)
+            cur_batch, cur_bytes = [], 0
+    if cur_batch:
+        batches.append(cur_batch)
     try:
         for tensor in raw_plan:
             reading = time.monotonic()
@@ -649,20 +728,27 @@ def _encode_version(args, owner, index, encoder, metadata, version):
             entry = writer.add_raw_xor_tensor(tensor["name"], np.bitwise_xor(before, after), tensor)
             publication_write_s += time.monotonic() - writing
             changed += entry["changed_bytes"]
-        for tensor in matrix_plan:
+        for batch_specs in batches:
             reading = time.monotonic()
-            before, after = _fixture_snapshot(args, index, tensor, version, pinned=True)
+            offsets, total = [], 0
+            for spec in batch_specs:
+                nbytes = spec["nbytes"]
+                offset = (total + 15) // 16 * 16 if nbytes else total
+                offsets.append((spec, offset, nbytes))
+                total = offset + nbytes
+            before_slab = before_buf.view(total)
+            after_slab = after_buf.view(total)
+            before_np = before_slab.numpy()
+            after_np = after_slab.numpy()
+            batch_pairs = []
+            for spec, offset, nbytes in offsets:
+                if nbytes:
+                    _read_prepared_tensor_into(args, spec, version - 1, before_np[offset : offset + nbytes])
+                    _read_prepared_tensor_into(args, spec, version, after_np[offset : offset + nbytes])
+                batch_pairs.append((before_slab[offset : offset + nbytes], after_slab[offset : offset + nbytes]))
             input_read_s += time.monotonic() - reading
-            batch.append((before, after))
-            batch_bytes += after.numel()
-            # A batching target, not an overall memory cap: a larger tensor
-            # stays whole; compact inner payloads remain until owner finalization.
-            if batch_bytes >= 512 * 1024**2:
-                pending.extend(encoder.encode_device(batch))
-                batch, batch_bytes = [], 0
-        if batch:
-            pending.extend(encoder.encode_device(batch))
-        batch = []
+            pending.extend(encoder.encode_device(batch_pairs))
+            batch_pairs = None
         finalized = encoder.finish_device(pending, reuse_host_slab=True)
         for _, _, _, count, metrics in finalized:
             batch_wall_s += metrics["encode_wall_s"]
@@ -676,6 +762,8 @@ def _encode_version(args, owner, index, encoder, metadata, version):
         shard = writer.finish_shard()
         publication_write_s += time.monotonic() - writing
     finally:
+        before_buf.clear()
+        after_buf.clear()
         writer.close()
     finalization = encoder.finalization_metrics
     metrics = {key: owner[key] for key in ("owner", "gpu", "groups", "canonical_bytes")}
@@ -689,6 +777,7 @@ def _encode_version(args, owner, index, encoder, metadata, version):
         payload_checksum_format=writer.metadata["payload_checksum_format"],
         input_read_s=input_read_s,
         owner_elapsed_s=time.monotonic() - started,
+        host_memory=_host_memory_stats(),
     )
     return {"version": version, "changed_bytes": changed, "shard": shard, "metrics": metrics}
 
@@ -745,8 +834,6 @@ def _fill_synthetic_batch(rng, after_np, spans, density):
 
 def _encode_version_synthetic(args, owner, encoder, metadata, version):
     """Encode one owner's full canonical shard from deterministic sparse deltas without disk copies."""
-    import torch
-
     density = args.changed_density
     # Seed is independent of codec/arm so every codec encodes the exact same byte-for-byte delta.
     seed_bytes = hashlib.sha256(f"{args.seed}:{version}:{owner['owner']}:{density!r}".encode()).digest()
@@ -773,13 +860,14 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
     )
     started, changed, input_read_s = time.monotonic(), 0, 0.0
     batch_wall_s, publication_write_s = 0.0, 0.0
-    from miles_gpu_delta.utils.transfer import preferred_device_numa
+    from miles_gpu_delta.utils.memory import PinnedHostSlab
 
     batch_limit = 512 * 1024**2
     slab_cap = max(batch_limit, max_matrix_bytes)
-    with preferred_device_numa(owner["gpu"]):
-        before_slab = torch.zeros(slab_cap, dtype=torch.uint8, pin_memory=True) if matrix_plan else None
-        after_slab = torch.zeros(slab_cap, dtype=torch.uint8, pin_memory=True) if matrix_plan else None
+    before_owner = PinnedHostSlab(slab_cap, device_index=owner["gpu"], pin=True) if matrix_plan else None
+    after_owner = PinnedHostSlab(slab_cap, device_index=owner["gpu"], pin=True) if matrix_plan else None
+    before_slab = before_owner.tensor if before_owner is not None else None
+    after_slab = after_owner.tensor if after_owner is not None else None
     after_np = after_slab.numpy() if after_slab is not None else None
     pending, prev_touched = [], np.empty(0, dtype=np.int64)
     zero_4 = np.zeros(4, dtype=np.uint8)
@@ -849,6 +937,11 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
         shard = writer.finish_shard()
         publication_write_s += time.monotonic() - writing
     finally:
+        before_slab = after_slab = after_np = None
+        if before_owner is not None:
+            before_owner.close()
+        if after_owner is not None:
+            after_owner.close()
         writer.close()
     finalization = encoder.finalization_metrics
     metrics = {key: owner[key] for key in ("owner", "gpu", "groups", "canonical_bytes")}
@@ -862,6 +955,7 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
         payload_checksum_format=writer.metadata["payload_checksum_format"],
         input_read_s=input_read_s,
         owner_elapsed_s=time.monotonic() - started,
+        host_memory=_host_memory_stats(),
     )
     return {"version": version, "changed_bytes": changed, "shard": shard, "metrics": metrics}
 
@@ -1188,7 +1282,7 @@ async def _engines(args, model):
             },
         )
         await asyncio.gather(*[_freeze_gc(client) for client in clients])
-        yield clients
+        yield clients, [process.pid for process in processes]
     finally:
         # Close every transport even after partial startup or a failed request.
         # Only the benchmark's own fresh process groups; the devbox is retained.
@@ -1240,7 +1334,7 @@ async def _run(args, *, oracle):
     codec = configured_codec()
     fixture = json.loads((args.fixture / "fixture.json").read_text()) if args.fixture else None
     model = Path(fixture["target_checkpoint"]) if oracle else args.model
-    async with _engines(args, model) as clients:
+    async with _engines(args, model) as (clients, engine_pgids):
         if oracle:
             _save(args.output / "target-generation.json", await _generation(clients, cfg))
             return
@@ -1276,6 +1370,7 @@ async def _run(args, *, oracle):
                     "codec": codec,
                     "measurement_phase": "first-use-allocation" if step == 1 else "warm-update",
                     "receipt": receipt,
+                    "receiver_host_memory": _pgid_host_memory_stats(engine_pgids),
                     "profiled": profiled,
                 }
                 _save(args.output / f"update-{step}.json", result)
@@ -1452,6 +1547,7 @@ def _rank_rows(update, publication, identities):
 
 def _owner_compression(metrics):
     final = metrics["finalization"]
+    host_mem = metrics.get("host_memory") or {}
     return {
         "compression_and_publication_s": _seconds(metrics["compression_and_publication_s"]),
         "publication_write_s": _seconds(metrics["publication_write_s"]),
@@ -1461,14 +1557,27 @@ def _owner_compression(metrics):
         "pack_d2h_wall_s": _seconds(final["pack_d2h_wall_s"]),
         "input_read_s": _seconds(metrics["input_read_s"]),
         "owner_elapsed_s": _seconds(metrics["owner_elapsed_s"]),
+        "host_vm_rss_bytes": int(host_mem.get("vm_rss_bytes", 0)),
+        "host_vm_hwm_bytes": int(host_mem.get("vm_hwm_bytes", 0)),
+        "host_caching_alloc_current_bytes": int(host_mem.get("caching_host_alloc_current_bytes", 0)),
+        "host_caching_alloc_peak_bytes": int(host_mem.get("caching_host_alloc_peak_bytes", 0)),
+        "host_caching_alloc_calls": int(host_mem.get("caching_host_alloc_calls", 0)),
         "raw_metrics": metrics,
     }
 
 
 def _compression(row):
     owners = [_owner_compression(value) for value in row["compression"]["owners"]]
+    mem_keys = (
+        "host_vm_rss_bytes",
+        "host_vm_hwm_bytes",
+        "host_caching_alloc_current_bytes",
+        "host_caching_alloc_peak_bytes",
+        "host_caching_alloc_calls",
+    )
     return {
         "owner_max": {key: _maximum(owners, key) for key in owners[0] if key != "raw_metrics"},
+        "owner_sum": {key: sum(owner[key] for owner in owners) for key in mem_keys},
         "seal_s": _seconds(row["seal_s"]),
         "owners": owners,
     }
@@ -1510,6 +1619,9 @@ def _markdown(summary):
             "Sender timing origin",
             "Compression s",
             "Seal s",
+            "Sender RSS GiB",
+            "Sender HWM GiB",
+            "HostAlloc Peak GiB",
             "Prepare s",
             "Pause ms",
             "Scratch MiB",
@@ -1526,6 +1638,9 @@ def _markdown(summary):
                 row["compression"]["measurement_scope"],
                 _format(row["compression"]["owner_max"]["compression_and_publication_s"]),
                 _format(row["compression"]["seal_s"]),
+                _format(row["compression"]["owner_sum"]["host_vm_rss_bytes"], scale=1 / 2**30),
+                _format(row["compression"]["owner_sum"]["host_vm_hwm_bytes"], scale=1 / 2**30),
+                _format(row["compression"]["owner_sum"]["host_caching_alloc_peak_bytes"], scale=1 / 2**30),
                 _format(row["receiver_max"]["prepare_s"]),
                 _format(row["receiver_max"]["pause_s"], scale=1000),
                 _format(row["receiver_max"]["decoded_scratch_bytes"], scale=1 / 2**20),
@@ -1633,6 +1748,7 @@ def _arm_report(output, arm, oracle_records, config: BenchmarkConfig, total_vers
                     )
                 },
                 "ranks": ranks,
+                "receiver_host_memory": update.get("receiver_host_memory") or {},
                 "profiled": update["profiled"],
             }
         )
@@ -1872,7 +1988,7 @@ def main():
         action="store_true",
         help="Load the full target checkpoint and compare selected outputs on all routes (expensive)",
     )
-    parser.add_argument("--codecs", choices=CODECS, nargs="+", default=["bitcomp-zstd"], help="Sender/receiver codecs")
+    parser.add_argument("--codecs", choices=CODECS, nargs="+", default=["gap-zstd"], help="Sender/receiver codecs")
     parser.add_argument("--frame-bytes", type=int, default=FRAME_BYTES, help="Inner frame bytes; at most 4 MiB")
     parser.add_argument("--sender-gpus", type=int, help="Compression GPUs; defaults to all visible GPUs")
     parser.add_argument(

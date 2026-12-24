@@ -78,6 +78,7 @@ from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.object_store_config import compute_mooncake_init_kwargs_vanilla
 from miles.utils.run_uuid import RUN_UUID_LENGTH, validate_run_uuid
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH
+from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
 register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
 
@@ -1191,6 +1192,63 @@ class TestClusterBackend:
         with pytest.raises(AssertionError, match="--use-distributed-post"):
             miles_validate_args(args)
 
+    def test_a_colocated_kubernetes_run_defaults_to_same_pod(self):
+        """The previous path is unmaintained, so a run lands on it only by naming it."""
+        args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--colocate"])
+
+        miles_validate_args(args)
+
+        assert args.kubernetes_colocate_mode == "same-pod"
+
+    @pytest.mark.parametrize(
+        "backend_args", [["--cluster-backend", "ray", "--colocate"], ["--cluster-backend", "kubernetes"]]
+    )
+    def test_refuses_a_colocate_mode_where_it_has_no_effect(self, backend_args: list[str]):
+        """Only a colocated Kubernetes run reads the mode; elsewhere it would be a silent no-op."""
+        args = self._parse([*backend_args, "--num-rollout", "1", "--kubernetes-colocate-mode", "pairing"])
+
+        with pytest.raises(AssertionError, match="--kubernetes-colocate-mode pairing"):
+            miles_validate_args(args)
+
+    def test_a_debug_rollout_only_run_drops_the_colocate_mode_with_colocate(self):
+        """That run has no trainer to share gpus with, and its command line is the training run's plus one flag."""
+        args = self._parse(
+            [
+                "--cluster-backend",
+                "kubernetes",
+                "--num-rollout",
+                "1",
+                "--colocate",
+                "--kubernetes-colocate-mode",
+                "same-pod",
+                "--debug-rollout-only",
+            ]
+        )
+
+        miles_validate_args(args)
+
+        assert (args.colocate, args.kubernetes_colocate_mode) == (False, None)
+
+    @pytest.mark.parametrize("mode_args", [[], ["--kubernetes-colocate-mode", "same-pod"]])
+    def test_refuses_a_same_pod_run_that_heals_trainer_cells(self, mode_args: list[str]):
+        """Its engines run inside the trainer's pods, so a healed trainer cell would take live engines with it."""
+        args = self._parse(
+            [
+                "--cluster-backend",
+                "kubernetes",
+                "--num-rollout",
+                "1",
+                "--colocate",
+                "--use-fault-tolerance",
+                "--ft-components",
+                "train",
+                *mode_args,
+            ]
+        )
+
+        with pytest.raises(AssertionError, match="--colocate with train fault tolerance"):
+            miles_validate_args(args)
+
     def test_a_kubernetes_run_may_use_the_output_store(self):
         """Its engines name the store their pod address and the in-cluster master, so it has nothing to refuse."""
         args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--use-output-store"])
@@ -2220,9 +2278,10 @@ class TestCustomConfigAppliedBeforeDerivedArgs:
         )
 
     def test_score_centering_config_is_validated_at_startup(self, tmp_path: Path) -> None:
-        args = self._parse(tmp_path, [], "loss_type: score_centering\nrollout_top_logprobs_num: 0\n")
+        config_path = tmp_path / "custom.yaml"
+        config_path.write_text("loss_type: score_centering\nrollout_top_logprobs_num: 0\n")
         with pytest.raises(ValueError, match="--rollout-top-logprobs-num"):
-            miles_validate_args(args)
+            parse_megatron_test_config("--custom-config-path", str(config_path))
 
     def test_filtered_score_centering_enables_replay_at_startup(self, tmp_path: Path) -> None:
         args = self._parse(
@@ -3161,6 +3220,38 @@ class TestTitoFixedTemplateConfiguration:
         miles_validate_args(args)
         assert args.chat_template_path is None
         assert args.apply_chat_template_kwargs == {"thinking_effort": "max"}
+
+    @pytest.mark.parametrize(
+        ("family", "parsers"),
+        [
+            ("qwen3", ("qwen3", "qwen")),
+            ("qwen38small", ("qwen3", "qwen3_coder")),
+            ("glm47", ("glm45", "glm47")),
+            ("deepseekv41", ("deepseek-v41", "deepseekv41")),
+        ],
+    )
+    def test_named_family_passes_its_parsers_to_the_engines(self, family, parsers):
+        args = self._parse(["--use-session-server", "--tito-model", family])
+        miles_validate_args(args)
+
+        assert (args.sglang_reasoning_parser, args.sglang_tool_call_parser) == parsers
+        base_args = SglangConfig.parse_args(args)[0].base_args
+        assert (base_args["reasoning_parser"], base_args["tool_call_parser"]) == parsers
+
+    @pytest.mark.parametrize(
+        "flag, value",
+        [("--sglang-reasoning-parser", "glm45"), ("--sglang-tool-call-parser", "glm47")],
+    )
+    def test_named_family_rejects_another_familys_parser(self, flag, value):
+        args = self._parse(["--use-session-server", "--tito-model", "qwen38small", flag, value])
+        with pytest.raises(ValueError, match=f"{flag}='{value}' disagrees with the parser"):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize("family", ["default", "kimi25", "inkling"])
+    def test_family_without_parsers_keeps_the_launch_values(self, family):
+        args = self._parse(["--use-session-server", "--tito-model", family, "--sglang-tool-call-parser", "qwen"])
+        miles_validate_args(args)
+        assert (args.sglang_reasoning_parser, args.sglang_tool_call_parser) == (None, "qwen")
 
     def test_named_family_rejects_custom_template(self):
         args = self._parse(
@@ -4519,12 +4610,13 @@ class TestCheckWeightUpdateSelectorDefault:
     @pytest.mark.parametrize(
         ("extra", "selector"),
         [
-            ([], "all"),
+            ([], "target"),
+            (["--enable-mtp-training", "--mtp-num-layers", "1"], "all"),
             (["--sglang-speculative-algorithm", "EAGLE"], "target"),
             (["--sglang-speculative-algorithm", "EAGLE", "--enable-mtp-training", "--mtp-num-layers", "1"], "all"),
             (["--sglang-speculative-algorithm", "EAGLE", "--check-weight-update-selector", "draft"], "draft"),
         ],
-        ids=["no_draft", "frozen_draft", "trained_draft", "explicit"],
+        ids=["no_draft", "no_draft_with_mtp", "frozen_draft", "trained_draft", "explicit"],
     )
     def test_the_checker_covers_what_the_sync_rewrites_unless_narrowed(self, extra, selector):
         assert self._validate(extra).check_weight_update_selector == selector
@@ -4945,6 +5037,36 @@ def test_native_backends_own_the_mtp_detach_heads_argument(
     assert native_args is not None
     assert native_args.mtp_detach_heads is detach_heads
     assert "mtp_detach_heads" not in args.model_fields
+
+
+_V4_MILES_ARGS = ["--spec", DSV4_SPEC_MODULE, "get_dsv4_spec", "--dsv4-impl", "miles"]
+
+
+@pytest.mark.parametrize("packing", [["--micro-batch-size", "2"], DYNAMIC_BATCH_ARGS])
+def test_v4_rollout_indexer_replay_rejects_packed_thd(packing):
+    argv = [*_V4_MILES_ARGS, "--qkv-format", "thd"]
+    parse_megatron_test_config(*argv, *packing, "--use-indexer-replay")
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, *packing, "--use-rollout-indexer-replay")
+
+
+def test_v4_rollout_indexer_replay_uses_final_batch_size(tmp_path):
+    config = tmp_path / "override.yaml"
+    argv = [*_V4_MILES_ARGS, "--use-rollout-indexer-replay", "--custom-config-path", str(config)]
+    config.write_text("micro_batch_size: 2\n")
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, "--qkv-format", "thd")
+    parse_megatron_test_config(*argv, "--qkv-format", "bshd")
+    config.write_text("micro_batch_size: 1\n")
+    parse_megatron_test_config(*argv, "--qkv-format", "thd", "--micro-batch-size", "2")
+
+
+def test_v4_rollout_indexer_replay_checks_trainer_spec(tmp_path):
+    trainer = {"model_id": "solo", "overrides": {"spec": [DSV4_SPEC_MODULE, "get_dsv4_spec"]}}
+    config = write_megatron_config_trainers(tmp_path, [trainer])
+    argv = ["--megatron-config", config, "--dsv4-impl", "miles", "--qkv-format", "thd"]
+    with pytest.raises(AssertionError, match="DeepSeek-V4 rollout indexer replay"):
+        parse_megatron_test_config(*argv, "--micro-batch-size", "2", "--use-rollout-indexer-replay")
 
 
 def _dsv41_thd_args(**overrides) -> SimpleNamespace:
@@ -5631,3 +5753,98 @@ class TestNonGpuWholeHostArgValidation:
         )
         ici_config, _ = parse_args_and_get_parser()
         assert ici_config.update_weight_transfer_mode == "ici"
+
+
+class TestPerEngineStartupChecks:
+    """Server groups may override a setting, so a startup check looks at every group that receives the weights."""
+
+    @pytest.fixture(autouse=True)
+    def _platform_reports_prefill_versions(self, monkeypatch):
+        monkeypatch.setattr(arguments_module.current_platform, "prefill_weight_versions", True)
+
+    @staticmethod
+    def _sglang(prefill: dict | None = None, decode: dict | None = None, **base: object) -> SglangConfig:
+        groups = [
+            ServerGroupConfig(
+                worker_type=worker_type,
+                num_gpus_per_engine=1,
+                pp_size=1,
+                needs_offload=False,
+                overrides=overrides or {},
+            )
+            for worker_type, overrides in [(WorkerType.PREFILL, prefill), (WorkerType.DECODE, decode)]
+        ]
+        model = ModelConfig(name="default", model_path=None, server_groups=groups, update_weights=True)
+        return SglangConfig(models=[model], base_args=base)
+
+    @staticmethod
+    def _two_engine_argv(tmp_path: Path, models: list[dict]) -> list[str]:
+        config_path = tmp_path / "sglang.yaml"
+        config_path.write_text(json.dumps({"sglang": models}))
+        return ["--sglang-config", str(config_path), "--rollout-num-gpus", "2", "--rollout-num-gpus-per-engine", "1"]
+
+    @pytest.mark.parametrize("dummy", ["prefill", "decode"])
+    def test_a_replay_refuses_dummy_weights_in_any_group(self, monkeypatch, dummy):
+        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD", raising=False)
+        args = argparse.Namespace(check_weight_update_replay_dir="/tmp/replay")
+        check = arguments_module._check_weight_update_replay_load_format
+        check(args, sglang=self._sglang(decode={"load_format": "safetensors"}, load_format="auto"))
+        with pytest.raises(ValueError, match="dummy"):
+            check(args, sglang=self._sglang(**{dummy: {"load_format": "dummy"}}, load_format="auto"))
+
+    def test_tpu_sync_refuses_a_group_that_speculates(self, monkeypatch, tmp_path):
+        groups = [
+            {"worker_type": "regular", "num_gpus": 1},
+            {"worker_type": "regular", "num_gpus": 1, "overrides": {"speculative_algorithm": "EAGLE"}},
+        ]
+        argv = self._two_engine_argv(tmp_path, [{"name": "default", "server_groups": groups}])
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(
+            sys, "argv", TestNonGpuWholeHostArgValidation._torchtitan_argv(tmp_path, *argv, mode="tpu-sync")
+        )
+        with pytest.raises(ValueError, match="does not support speculative decoding"):
+            parse_args_and_get_parser()
+
+    @staticmethod
+    def _require_prefill_versions(sglang: SglangConfig, **overrides: object) -> bool:
+        values = dict(debug_rollout_only=False, debug_skip_weight_update=False, lora_rank=0, lora_adapter_path=None)
+        args = argparse.Namespace(**(values | overrides))
+        return arguments_module._resolve_require_prefill_weight_versions(args, sglang=sglang)
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_only_the_engines_that_run_prompts_decide_the_prefill_version_requirement(self, enabled):
+        name = "enable_prefill_weight_versions"
+        sglang = self._sglang(prefill={name: enabled}, decode={name: not enabled}, **{name: False})
+        assert self._require_prefill_versions(sglang) is enabled
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_a_frozen_model_does_not_decide_the_prefill_version_requirement(self, tmp_path, enabled):
+        def model(name: str, *, update_weights: bool, value: bool) -> dict:
+            group = {"worker_type": "regular", "num_gpus": 1, "overrides": {"enable_prefill_weight_versions": value}}
+            return {"name": name, "update_weights": update_weights, "server_groups": [group]}
+
+        models = [
+            model("default", update_weights=True, value=enabled),
+            model("ref", update_weights=False, value=not enabled),
+        ]
+        config = parse_megatron_test_config(*self._two_engine_argv(tmp_path, models))
+        assert config.require_prefill_weight_versions is enabled
+
+    def test_prompt_engines_that_disagree_are_refused_unless_versions_are_not_checked(self):
+        name = "enable_prefill_weight_versions"
+        sglang = self._sglang(prefill={name: True}, **{name: False})
+        [model] = sglang.models
+        regular = model.server_groups[1].model_copy(update={"worker_type": WorkerType.REGULAR})
+        groups = [model.server_groups[0], regular]
+        mixed = sglang.model_copy(update={"models": [model.model_copy(update={"server_groups": groups})]})
+        with pytest.raises(ValueError, match="must be the same for every engine that runs prompts"):
+            self._require_prefill_versions(mixed)
+        assert self._require_prefill_versions(mixed, lora_rank=8) is False
+
+    def test_an_sglang_without_the_option_never_requires_prefill_versions(self):
+        assert self._require_prefill_versions(self._sglang()) is False
+
+    def test_a_platform_that_does_not_report_prefill_versions_never_requires_them(self, monkeypatch):
+        monkeypatch.setattr(arguments_module.current_platform, "prefill_weight_versions", False)
+        sglang = self._sglang(prefill={"enable_prefill_weight_versions": True}, enable_prefill_weight_versions=False)
+        assert self._require_prefill_versions(sglang) is False
