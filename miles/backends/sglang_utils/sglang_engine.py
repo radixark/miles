@@ -9,6 +9,7 @@ from sglang.srt.server_args import ServerArgs
 from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.server_args_utils import server_args_to_argv
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.platforms import current_platform
 from miles.utils.lora.utils import (
     LORA_ADAPTER_NAME,
     engine_loads_adapter_from_disk,
@@ -151,7 +152,8 @@ def _compute_server_args(
 
     if worker_type == WorkerType.PREFILL:
         kwargs["disaggregation_mode"] = WorkerType.PREFILL.value
-        kwargs.setdefault("load_balance_method", "round_robin")
+        if base_args.get("load_balance_method", "auto") == "auto":
+            kwargs["load_balance_method"] = "round_robin"
         assert (
             disaggregation_bootstrap_port is not None
         ), "disaggregation_bootstrap_port must be set for prefill worker"
@@ -180,7 +182,7 @@ def _compute_server_args(
 
     if is_multi_lora_enabled(args):
         kwargs["enable_lora"] = True
-        kwargs["max_loras_per_batch"] = args.multi_lora_n_adapters
+        kwargs["max_device_loras"] = args.multi_lora_n_adapters
         kwargs["max_lora_rank"] = max(args.lora_rank, 1)
         kwargs["lora_target_modules"] = (
             ["all"] if args.lora_adapter_targets == "all-linear" else args.lora_adapter_targets
@@ -189,7 +191,7 @@ def _compute_server_args(
         attention_dp = sglang_attention_dp_enabled(attn_dp_size=base_args["attn_dp_size"])
         kwargs["enable_lora"] = True
         # attention DP serves only pinned adapters (sgl-project/sglang#36389), and SGLang never pins the last slot
-        kwargs["max_loras_per_batch"] = 2 if attention_dp else 1
+        kwargs["max_device_loras"] = 2 if attention_dp else 1
         kwargs["max_lora_rank"] = max(args.lora_rank, 1)
         kwargs["lora_target_modules"] = (
             ["all"] if args.lora_adapter_targets == "all-linear" else args.lora_adapter_targets
@@ -239,13 +241,13 @@ def _compute_server_args(
 
     if is_multi_lora_enabled(args):
         assert kwargs.get("load_format") != "dummy", "Tinker engines must load the frozen base from disk"
-        if kwargs.get("max_loaded_loras") is None:
-            # use --sglang-max-loaded-loras to override
+        if kwargs.get("max_host_loras") is None:
+            # use --sglang-max-host-loras to override
             # TODO: dynamic allocation
-            kwargs["max_loaded_loras"] = 2 * kwargs["max_loras_per_batch"]
+            kwargs["max_host_loras"] = 2 * kwargs["max_device_loras"]
 
     if kwargs.get("device") is None:
-        kwargs["device"] = "cuda"
+        kwargs["device"] = current_platform.device_type
 
     return kwargs
 

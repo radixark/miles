@@ -81,6 +81,8 @@ def _serve_session(backend_url: str) -> Iterator[str]:
         sglang=make_sglang_config(speculative_algorithm=None),
         raw_megatron=MegatronConfig(trainers=[], base_args={}),
         use_session_server="v1",
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         use_rollout_routing_replay=True,
         use_rollout_routing_replay_forcing=False,
         use_rollout_indexer_replay=False,
@@ -108,6 +110,7 @@ def _serve_session(backend_url: str) -> Iterator[str]:
         rollout_external_router_pd=False,
         multimodal_token_space_processing=False,
         shared_media_dir=None,
+        inline_media=False,
     )
     config = compute_session_server_config(
         args,

@@ -32,7 +32,9 @@ class TestFirstMegatronTrainingSnapshot:
                 | {"trainer_model_id": None, "object_store_backend": "ray", "worker_comm_backend": "ray", "lr": 0.1}
             )
         )
-        worker = actor_module.MegatronTrainRayActor(args=args, world_size=1, rank=0, role=role, cell_index=0)
+        worker = actor_module.MegatronTrainRayActor(
+            args=args, world_size=1, rank=0, role=role, cell_index=0, gpu_ids=[0]
+        )
         worker.role = role
 
         worker._log_first_train_config()

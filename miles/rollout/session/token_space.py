@@ -5,8 +5,8 @@ placeholder to the item's tokens and returns the expanded prompt (``return_promp
 
 A session stores checkpoints in this expanded form only, as ``/generate`` does; only the TITO mismatch
 check needs placeholders (``rebuild_placeholder_token_ids``).
-The messages carry every media item of the conversation as a shared path
-(``miles.utils.media_refs``); the trainer rebuilds the processor inputs from those paths.
+The messages carry every media item of the conversation as a reference, a shared path or with
+``--inline-media`` a data URL (``miles.utils.media_refs``); the trainer rebuilds the processor inputs from them.
 """
 
 from typing import Any
@@ -22,8 +22,10 @@ MM_TOKEN_EXPANSION_START_LEN = "mm_token_expansion_start_len"
 MM_PLACEHOLDER_SUFFIX = "mm_placeholder_suffix"
 
 
-def store_message_media(client_args: dict[str, Any], *, token_space: bool, media_dir: str | None) -> dict[str, Any]:
-    """The request with every media source of its messages replaced by a shared path.
+def store_message_media(
+    client_args: dict[str, Any], *, token_space: bool, media_dir: str | None, inline: bool
+) -> dict[str, Any]:
+    """The request with every media source of its messages replaced by its reference.
 
     Without ``--multimodal-token-space-processing`` the session server carries no media: a request with
     media is a 400. Text requests pass through unchanged.
@@ -36,7 +38,7 @@ def store_message_media(client_args: dict[str, Any], *, token_space: bool, media
             "the session server carries images, audio or video only with --multimodal-token-space-processing"
         )
     try:
-        return {**client_args, "messages": materialize_message_media(messages, media_dir)}
+        return {**client_args, "messages": materialize_message_media(messages, media_dir, inline=inline)}
     except (TypeError, ValueError, OSError) as e:
         raise MessageValidationError(f"cannot store the request's media: {e}") from e
 

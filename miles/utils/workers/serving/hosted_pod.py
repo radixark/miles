@@ -107,6 +107,7 @@ def _engine_process(
         },
         reachable_host=environ[POD_IP_ENV_VAR],
         pool_addrs=config.pool_addrs,
+        cell_index_in_command=str(worker.cell_index),
     )
     return SupervisedProcess(
         name=worker.name,

@@ -4,14 +4,15 @@ import inspect
 import logging
 import os
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
-from types import ModuleType
+from types import MethodType, ModuleType
 
 import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
-import torch.nn.functional as F
+from torch.distributed.tensor import DTensor
 from torchtitan.components.optim import AdamW, LRSchedulersContainer, Optim, OptimizersContainer
 from torchtitan.config import TrainingConfig
 from torchtitan.config.configs import DebugConfig
@@ -23,16 +24,25 @@ from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.activation import SwiGLU
-from torchtitan.models.common.attention import FlexInnerAttention, GQAttention, InnerAttention, MLAAttention
+from torchtitan.models.common.attention import (
+    FlexInnerAttention,
+    GQAttention,
+    InnerAttention,
+    MLAAttention,
+    SlidingWindowFlexInnerAttention,
+)
 from torchtitan.models.common.attention.cp_attention import AllGatherKVFlexInnerAttention, Ulysses
 from torchtitan.models.common.attention.gdn import InnerGDN
+from torchtitan.models.common.attention.kda import InnerKDA
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE, RoutedExperts
 from torchtitan.models.common.multimodal import MultimodalModel
+from torchtitan.models.gpt_oss.model import GptOssAttention, GptOssModel
 
 from miles import platforms
 from miles.backends.torchtitan_utils import float8, lora
 from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
+from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
 from miles.backends.torchtitan_utils.hf_weight_iterator import adapter_splits_experts_per_rank
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
@@ -80,7 +90,10 @@ def build_model_config(
     if not platforms.current_platform.grouped_mm:
         _use_neuron_routed_experts(model, seq_len=args.backend.seq_length)
     if parallelism.expert_parallel_degree > 1 and not platforms.current_platform.dynamic_shapes:
-        model = transform_model_config_(model, [TokenDispatcherTransform(dispatcher=AllGatherTokenDispatcher)])
+        dispatcher = TokenDispatcherTransform(
+            dispatcher=AllGatherTokenDispatcher, kwargs={"capacity_factor": args.backend.titan_moe_capacity_factor}
+        )
+        model = transform_model_config_(model, [dispatcher])
     if not platforms.current_platform.flex_attention:
         _replace_inner_attention(model)
         _check_gated_delta_runs_without_tp(model, tp=parallelism.tensor_parallel_degree)
@@ -120,22 +133,39 @@ class _SegmentIdsConfig(InnerAttention.Config):
         )
 
 
+def _local_attention_sinks(out_transform, num_heads: int) -> torch.Tensor | None:
+    if out_transform is None:
+        return None
+    if not isinstance(out_transform, MethodType) or out_transform.__func__ is not GptOssAttention._apply_sinks:
+        raise NotImplementedError("TPU flash attention only supports GptOssAttention._apply_sinks as out_transform")
+
+    sinks = out_transform.__self__.sinks
+    if isinstance(sinks, DTensor):
+        sinks = sinks.to_local()
+    assert sinks.shape == (num_heads,), f"expected one sink per local head ({num_heads},), got {tuple(sinks.shape)}"
+    return sinks
+
+
 class TpuFlashInnerAttention(InnerAttention):
-    """torchtitan's inner attention on miles.kernels.tpu; its metadata is each token's segment id."""
+    """torchtitan's inner attention on miles.kernels.tpu, causal or with a sliding window (`window_size` tokens, the
+    current one included); its metadata is each token's segment id, shared by the full and sliding-window layers."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(_SegmentIdsConfig):
+        window_size: int | None = None
+
         @property
         def is_full_attention(self) -> bool:
-            return True
+            return self.window_size is None
 
     def __init__(self, config: Config) -> None:
         super().__init__()
         # imported here, eagerly and on TPU only: it needs jax and torch_tpu, and registers its torch ops at import,
         # which a compiled region cannot trace
-        from miles.kernels.tpu.flash_attention import flash_attention
+        from miles.kernels.tpu.flash_attention import bind_packed_attention
 
-        self.flash_attention = flash_attention
+        self.window_size = config.window_size
+        self.packed_attention = bind_packed_attention(window_size=config.window_size)
 
     def forward(
         self,
@@ -149,17 +179,11 @@ class TpuFlashInnerAttention(InnerAttention):
         enable_gqa: bool = False,
         out_transform=None,
     ) -> torch.Tensor:
-        if score_mod is not None or out_transform is not None:
-            raise NotImplementedError("the TPU flash attention takes no score_mod or out_transform")
-        # torchtitan passes [tokens, heads, dim]; the kernel takes [batch, heads, tokens, dim] and runs GQA itself
-        out = self.flash_attention(
-            q.transpose(0, 1).unsqueeze(0),
-            k.transpose(0, 1).unsqueeze(0),
-            v.transpose(0, 1).unsqueeze(0),
-            segment_ids=attention_metadata.unsqueeze(0),
-            scale=scale,
+        if score_mod is not None:
+            raise NotImplementedError("the TPU flash attention takes no score_mod")
+        return self.packed_attention(
+            q, k, v, attention_metadata, sinks=_local_attention_sinks(out_transform, q.shape[1]), scale=scale
         )
-        return out.squeeze(0).transpose(0, 1)
 
 
 class NeuronFlashInnerAttention(InnerAttention):
@@ -239,6 +263,10 @@ def _cp_all_to_all(x: torch.Tensor, group: dist.ProcessGroup, *, split_dim: int,
 
 def _check_heads_divide_across_cp(model: BaseModel.Config, *, cp: int, tp: int) -> None:
     """Ulysses splits each rank's heads (a tensor-parallel share of them) across the CP ranks."""
+    if isinstance(model, GptOssModel.Config):
+        raise NotImplementedError(
+            "GPT-OSS does not support Ulysses context parallelism on TPU because its per-head sinks are not sharded over CP."
+        )
     for layer in model.layers:
         for _, attention, _, _ in layer.traverse(GQAttention.Config):
             n_kv_heads = attention.n_heads if attention.n_kv_heads is None else attention.n_kv_heads
@@ -252,8 +280,10 @@ def _check_heads_divide_across_cp(model: BaseModel.Config, *, cp: int, tp: int) 
 def _check_gated_delta_runs_without_tp(model: BaseModel.Config, *, tp: int) -> None:
     """The TPU gated delta-net replaces `InnerGDN` without its head-parallel sharding, so each rank needs every head."""
     # TODO: carry InnerGDN's sharding config over to the replacement and test it with TP > 1
-    gated_delta = TpuGatedDeltaInnerAttention.Config
-    if tp > 1 and any(True for layer in model.layers for _ in layer.traverse(gated_delta, recurse=True)):
+    gated_delta = (TpuGatedDeltaInnerAttention.Config, TpuKimiDeltaInnerAttention.Config)
+    if tp > 1 and any(
+        True for layer in model.layers for kind in gated_delta for _ in layer.traverse(kind, recurse=True)
+    ):
         raise ValueError(
             f"--tensor-model-parallel-size {tp}: the TPU gated delta-net layers do not shard their heads across "
             "tensor-parallel ranks yet; use --tensor-model-parallel-size 1"
@@ -270,11 +300,10 @@ class TpuGatedDeltaInnerAttention(InnerAttention):
     def __init__(self, config: Config) -> None:
         super().__init__()
         # patches torch's scan dispatch, so only for a model with these layers
-        from miles.kernels.tpu.gated_delta_rule import allow_scan_in_selective_checkpoint, gated_delta_rule, short_conv
+        from miles.kernels.tpu.gated_delta_rule import allow_scan_in_selective_checkpoint, packed_gated_delta_net
 
         allow_scan_in_selective_checkpoint()
-        self.gated_delta_rule = gated_delta_rule
-        self.short_conv = short_conv
+        self.packed_gated_delta_net = packed_gated_delta_net
 
     def forward(
         self,
@@ -293,19 +322,67 @@ class TpuGatedDeltaInnerAttention(InnerAttention):
         value_head_dim: int,
         attention_metadata: torch.Tensor,
     ) -> torch.Tensor:
-        num_tokens = query_TC.shape[0]
-
-        def conv_heads(x_TC: torch.Tensor, weight_C1W: torch.Tensor, head_dim: int) -> torch.Tensor:
-            return self.short_conv(x_TC, weight_C1W, segment_ids=attention_metadata).reshape(num_tokens, -1, head_dim)
-
-        g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
-        return self.gated_delta_rule(
-            conv_heads(query_TC, conv_q_weight_C1W, key_head_dim),
-            conv_heads(key_TC, conv_k_weight_C1W, key_head_dim),
-            conv_heads(value_TC, conv_v_weight_C1W, value_head_dim),
-            g_TH,
-            torch.sigmoid(b_TH),
+        return self.packed_gated_delta_net(
+            query_TC,
+            key_TC,
+            value_TC,
+            a_TH,
+            b_TH,
+            (conv_q_weight_C1W, conv_k_weight_C1W, conv_v_weight_C1W),
+            A_log_H,
+            dt_bias_H,
+            key_head_dim=key_head_dim,
+            value_head_dim=value_head_dim,
             segment_ids=attention_metadata,
+        )
+
+
+class TpuKimiDeltaInnerAttention(InnerAttention):
+    """Kimi's per-channel bounded forget gate with the same packed recurrence and backward as GDN."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(_SegmentIdsConfig):
+        lower_bound: float
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        # Defer the TPU scan hooks until a model actually builds this attention.
+        from miles.kernels.tpu.gated_delta_rule import allow_scan_in_selective_checkpoint, gated_delta_rule, short_conv
+
+        allow_scan_in_selective_checkpoint()
+        self.gated_delta_rule = gated_delta_rule
+        self.short_conv = short_conv
+        self.lower_bound = config.lower_bound
+
+    def forward(
+        self,
+        query_TC,
+        key_TC,
+        value_TC,
+        raw_gate_THK,
+        raw_beta_TH,
+        conv_q_weight_C1W,
+        conv_k_weight_C1W,
+        conv_v_weight_C1W,
+        A_log_H,
+        dt_bias_HK,
+        *,
+        attention_metadata,
+    ):
+        def conv(x, weight):
+            return self.short_conv(x, weight, segment_ids=attention_metadata).reshape_as(raw_gate_THK)
+
+        rate = A_log_H.float().exp()[:, None]
+        g = self.lower_bound * torch.sigmoid(rate * (raw_gate_THK.float() + dt_bias_HK.float()))
+        return self.gated_delta_rule(
+            conv(query_TC, conv_q_weight_C1W),
+            conv(key_TC, conv_k_weight_C1W),
+            conv(value_TC, conv_v_weight_C1W),
+            g,
+            raw_beta_TH.float().sigmoid(),
+            segment_ids=attention_metadata,
+            chunk_size=16,
+            log_decay_lower_bound=self.lower_bound,
         )
 
 
@@ -381,13 +458,17 @@ def _use_neuron_routed_experts(model: BaseModel.Config, *, seq_len: int) -> None
 
 def _replace_inner_attention(model: BaseModel.Config) -> None:
     """Swap in inner attentions keyed on segment ids, for platforms without sparse FlexAttention or attn_gym."""
-    replacements: dict[type[InnerAttention.Config], type[InnerAttention.Config]] = (
+    replacements: dict[type[InnerAttention.Config], Callable[[InnerAttention.Config], InnerAttention.Config]] = (
         {
-            FlexInnerAttention.Config: TpuFlashInnerAttention.Config,
-            InnerGDN.Config: TpuGatedDeltaInnerAttention.Config,
+            FlexInnerAttention.Config: lambda _: TpuFlashInnerAttention.Config(),
+            SlidingWindowFlexInnerAttention.Config: lambda inner: TpuFlashInnerAttention.Config(
+                window_size=inner.window_size
+            ),
+            InnerGDN.Config: lambda _: TpuGatedDeltaInnerAttention.Config(),
+            InnerKDA.Config: lambda inner: TpuKimiDeltaInnerAttention.Config(lower_bound=inner.kernel.lower_bound),
         }
         if platforms.IS_TPU
-        else {FlexInnerAttention.Config: NeuronFlashInnerAttention.Config}
+        else {FlexInnerAttention.Config: lambda _: NeuronFlashInnerAttention.Config()}
     )
     for layer in model.layers:
         for _, inner, parent, field_name in layer.traverse(InnerAttention.Config, recurse=True):
@@ -400,7 +481,7 @@ def _replace_inner_attention(model: BaseModel.Config) -> None:
                     f"on {platforms.current_platform.device_type} {type(inner).__qualname__} has no replacement; "
                     f"only {', '.join(c.__qualname__ for c in replacements)} do"
                 )
-            setattr(parent, field_name, replacement())
+            setattr(parent, field_name, replacement(inner))
 
 
 def _without_multimodal_encoders(model: BaseModel.Config) -> BaseModel.Config:
@@ -424,14 +505,6 @@ def _disable_load_balancing(model: BaseModel.Config) -> None:
     for _, moe, _, _ in model.traverse(MoE.Config):
         moe.router.aux_loss = None
         moe.freeze_expert_bias = True
-
-
-def _latest_step_dir(load_root: str, dump_subdir: str) -> str | None:
-    folder = os.path.join(load_root, "torchtitan", dump_subdir, "checkpoint")
-    if not os.path.isdir(folder):
-        return None
-    steps = [int(name.removeprefix("step-")) for name in os.listdir(folder) if name.startswith("step-")]
-    return os.path.join(folder, f"step-{max(steps)}") if steps else None
 
 
 def _parallelism_config(args: TrainerConfig) -> ParallelismConfig:
@@ -489,25 +562,28 @@ def _optim_config(args: TrainerConfig) -> Optim.Config:
 
 
 def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bool) -> TiedCheckpointManager.Config:
-    resume_from = _latest_step_dir(args.backend.load, dump_subdir) if args.backend.load else None
+    resume_from = latest_torchtitan_step_dir(args.backend.load, dump_subdir)
     if with_lora:
         _assert_lora_not_resumed_by_checkpointer(args, dump_subdir, resume_from)
         resume_from = None
+    # torchtitan writes last-step saves synchronously
+    save_mode = dict(async_mode="async", interval=1) if args.backend.async_save else dict(async_mode="disabled")
     if resume_from is None:
         return TiedCheckpointManager.Config(
-            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True
+            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True, **save_mode
         )
     return TiedCheckpointManager.Config(
         last_save_model_only=False,
         initial_load_path=resume_from,
         initial_load_model_only=False,
         initial_load_in_hf=False,
+        **save_mode,
     )
 
 
 def _assert_lora_not_resumed_by_checkpointer(args: TrainerConfig, dump_subdir: str, load_step: str | None) -> None:
     # torchtitan's checkpointer resumes from the latest step dir under --save whatever initial_load_path says
-    save_step = args.backend.save and _latest_step_dir(args.backend.save, dump_subdir)
+    save_step = latest_torchtitan_step_dir(args.backend.save, dump_subdir)
     if save_step:
         raise ValueError(
             f"--save holds the torchtitan checkpoint {save_step}, which torchtitan's checkpointer would resume from "

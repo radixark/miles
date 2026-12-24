@@ -25,6 +25,7 @@ on:
           - cu13-aarch64
           - rubin
           - tpu
+          - ppu
           - rocm724-mi35x
           - rocm10-mi35x
           - rocm10-mi30x
@@ -52,6 +53,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 jobs:
   check-upstream:
     # Only run on schedule (or simulated schedule) — check if upstream repos have new commits
@@ -65,6 +69,7 @@ jobs:
         with:
           sparse-checkout: .github/workflows/scripts/gh_api.sh
           sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: Restore last known upstream SHAs
         uses: actions/cache/restore@v4
@@ -175,16 +180,22 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       variants: ${{ steps.pick.outputs.variants }}
+    env:
+      BEFORE: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch the previous commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: git -c credential.helper='!gh auth git-credential' fetch -q --depth=1 origin "$BEFORE"
 
       - name: Pick the variants the push touched
         id: pick
-        env:
-          BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          git fetch -q --depth=1 origin "$BEFORE"
           variants=()
           candidates=(cu13)
           # The TPU image (docker/build.py) and its CI (pr-test-tpu.yml) belong to radixark/miles.
@@ -227,9 +238,12 @@ jobs:
     # nodes are CI machines carrying a second runner instance dedicated to builds, so
     # image builds stop competing for GPU-suite runner slots.
     runs-on: ["docker-build"]
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'publish' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -265,12 +279,16 @@ jobs:
       - name: Build and push
         env:
           BUILD_GITHUB_TOKEN: ${{ github.token }}
+          VARIANT: ${{ matrix.variant }}
+          IMAGE_TAG: ${{ inputs.image_tag || 'dev' }}
+          DOCKERFILE: ${{ inputs.dockerfile || 'docker/Dockerfile' }}
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
         run: |
           python3 docker/build.py \
-            --variant ${{ matrix.variant }} \
-            --image-tag ${{ inputs.image_tag || 'dev' }} \
-            --dockerfile ${{ inputs.dockerfile || 'docker/Dockerfile' }} \
-            ${{ inputs.custom_tag && format('--custom-tag {0}', inputs.custom_tag) || '' }} \
+            --variant "$VARIANT" \
+            --image-tag "$IMAGE_TAG" \
+            --dockerfile "$DOCKERFILE" \
+            ${CUSTOM_TAG:+--custom-tag "$CUSTOM_TAG"} \
             --image-repo "$GITHUB_REPOSITORY" \
             --push
 

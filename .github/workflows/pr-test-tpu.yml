@@ -86,10 +86,18 @@ jobs:
           # <launcher>:<model-name> runs one row of a launcher's model table; a +true_on_policy suffix runs it with
           # --true-on-policy (one chip) and fails on the first rollout whose trainer log-probs differ from the engine's;
           # a +fp8 suffix runs it with --rollout-fp8 --train-fp8 (channelwise W8A8 FP8 on engine and trainer);
-          # a +ep suffix trains a MoE with --expert-model-parallel-size 4 (experts split over the trainer's devices)
-          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180)
-          # the map is the one row list: nightly and run-ci-tpu run every row it has
+          # a +ep suffix trains a MoE with --expert-model-parallel-size 4 (experts split over the trainer's devices);
+          # a +opd suffix runs on-policy distillation (--opd, with opd-teacher serving the teacher on devices 6-7)
+          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180 [qwen3_4b+opd]=120)
+          # the map is the full nightly row list; PRs skip redundant variants so the suite fits in fewer waves
           all="${!timeout[*]}"
+          pr_rows=""
+          for entry in $all; do
+            case "$entry" in
+              qwen3_4b|qwen3_30b_a3b|qwen3_5:Qwen3.8-27B) ;;
+              *) pr_rows="${pr_rows} ${entry}" ;;
+            esac
+          done
           recipe=smoke
           compile_cache_bucket=""
           case "$EVENT_NAME" in
@@ -100,7 +108,7 @@ jobs:
                   echo "::error::TPU CI cannot run on a fork PR (no cluster credentials); push the branch to radixark/miles"
                   exit 1
                 fi
-                selected="$all"
+                selected="${pr_rows# }"
                 recipe=two_step
                 # sglang-torchtpu's CI bucket, writable by every tpu-ci pod; objects expire after 7 days
                 compile_cache_bucket=sglang-torchtpu-ci-compile-cache
@@ -116,13 +124,15 @@ jobs:
             true_on_policy=false
             fp8=false
             ep=false
+            opd=false
             [ "$entry" = "${row}+true_on_policy" ] && true_on_policy=true
             [ "$entry" = "${row}+fp8" ] && fp8=true
             [ "$entry" = "${row}+ep" ] && ep=true
+            [ "$entry" = "${row}+opd" ] && opd=true
             launcher="${row%%:*}"
             model_name=""
             [[ "$row" == *:* ]] && model_name="${row#*:}"
-            entries+=("{\"launcher\":\"${launcher}\",\"model_name\":\"${model_name}\",\"true_on_policy\":${true_on_policy},\"fp8\":${fp8},\"ep\":${ep},\"timeout_minutes\":${timeout[$entry]}}")
+            entries+=("{\"launcher\":\"${launcher}\",\"model_name\":\"${model_name}\",\"true_on_policy\":${true_on_policy},\"fp8\":${fp8},\"ep\":${ep},\"opd\":${opd},\"timeout_minutes\":${timeout[$entry]}}")
           done
           matrix="[$(IFS=,; echo "${entries[*]}")]"
           echo "TPU launchers: ${matrix}"
@@ -175,7 +185,7 @@ jobs:
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' &&
       needs.image-build.result != 'failure'
-    name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }}${{ matrix.true_on_policy && ' true on-policy' || '' }}${{ matrix.fp8 && ' fp8' || '' }}${{ matrix.ep && ' ep' || '' }})
+    name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }}${{ matrix.true_on_policy && ' true on-policy' || '' }}${{ matrix.fp8 && ' fp8' || '' }}${{ matrix.ep && ' ep' || '' }}${{ matrix.opd && ' opd' || '' }})
     strategy:
       fail-fast: false
       matrix:
@@ -229,6 +239,7 @@ jobs:
           TRUE_ON_POLICY: ${{ matrix.true_on_policy }}
           FP8: ${{ matrix.fp8 }}
           EP: ${{ matrix.ep }}
+          OPD: ${{ matrix.opd }}
           TIMEOUT_MINUTES: ${{ matrix.timeout_minutes }}
           RECIPE: ${{ needs.plan.outputs.recipe }}
           COMPILE_CACHE_BUCKET: ${{ needs.plan.outputs.compile_cache_bucket }}
@@ -243,6 +254,7 @@ jobs:
             --true-on-policy "$TRUE_ON_POLICY" \
             --fp8 "$FP8" \
             --ep "$EP" \
+            --opd "$OPD" \
             --recipe "$RECIPE" \
             --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
             --deadline-s "$deadline_s" \

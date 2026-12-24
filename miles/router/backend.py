@@ -13,14 +13,20 @@ from miles.backends.sglang_utils.router_args_utils import (
     resolve_router_policies,
     router_args_to_argv,
 )
+from miles.backends.sglang_utils.sglang_router_api_client import SGLangRouterApiClient
+from miles.ray.rollout.serving_registry import ServingRegistryFactory, SGLangServingRegistry
 from miles.router.config import compute_miles_router_config
+from miles.router.dynamo.config import Address
+from miles.router.dynamo.frontend import frontend_command, frontend_env
+from miles.router.dynamo.serving_registry import DynamoServingRegistryFactory
 from miles.utils.http_utils import resolve_ip
 from miles.utils.workers.argv_utils import config_to_argv
-from miles.utils.workers.worker_spec import LaunchCommandContext, WorkerLaunchContext
+from miles.utils.workers.worker_spec import HostAndPort, LaunchCommandContext, WorkerLaunchContext
 
 if TYPE_CHECKING:
     # sglang_config imports the sglang arguments module, which reads the router backend
     from miles.backends.sglang_utils.sglang_config import ModelConfig
+    from miles.utils.workers.worker_provider.base import BaseWorkerProvider
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +34,7 @@ logger = logging.getLogger(__name__)
 class RouterKind(str, enum.Enum):
     SGLANG = "sglang"
     MILES = "miles"
+    DYNAMO = "dynamo"
 
 
 @dataclass(frozen=True)
@@ -46,6 +53,11 @@ class RouterBackend(ABC):
 
     def env_var(self, ctx: WorkerLaunchContext) -> dict[str, str]:
         return {}
+
+    def serving_registry_factory(
+        self, *, provider: "BaseWorkerProvider", model_cfg: "ModelConfig", router_addr: HostAndPort
+    ) -> ServingRegistryFactory:
+        return SGLangServingRegistry(client=SGLangRouterApiClient(router_url=router_addr.addr))
 
     def launch_argv(
         self, ctx: LaunchCommandContext, *, model_cfg: "ModelConfig", interpreter_prefix: list[str]
@@ -133,9 +145,40 @@ class MilesRouterBackend(RouterBackend):
         return False
 
 
+class DynamoRouterBackend(RouterBackend):
+    kind = RouterKind.DYNAMO
+    features = RouterFeatures(pd_disaggregation=False, routing_key_header=None)
+
+    def _router_routes_by_key(self, model_cfg: "ModelConfig | None") -> bool:
+        return False
+
+    def serving_registry_factory(
+        self, *, provider: "BaseWorkerProvider", model_cfg: "ModelConfig", router_addr: HostAndPort
+    ) -> ServingRegistryFactory:
+        return DynamoServingRegistryFactory(
+            provider=provider,
+            timeout_seconds=self.args.dynamo_config.control_timeout_seconds,
+            require_trainer_version=model_cfg.update_weights and not self.args.debug_rollout_only,
+        )
+
+    def env_var(self, ctx: WorkerLaunchContext) -> dict[str, str]:
+        return frontend_env(self.args.dynamo_config)
+
+    def _launch_argv(
+        self, ctx: LaunchCommandContext, *, model_cfg: "ModelConfig", interpreter_prefix: list[str]
+    ) -> list[str]:
+        primary = ctx.self_addrs["primary"]
+        return frontend_command(
+            self.args.dynamo_config,
+            address=Address(host=primary.host.strip("[]"), port=primary.port),
+            interpreter_prefix=interpreter_prefix,
+        )
+
+
 _BACKEND_CLASSES: dict[RouterKind, type[RouterBackend]] = {
     RouterKind.SGLANG: SGLangRouterBackend,
     RouterKind.MILES: MilesRouterBackend,
+    RouterKind.DYNAMO: DynamoRouterBackend,
 }
 
 

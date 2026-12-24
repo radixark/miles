@@ -161,11 +161,15 @@ Sections mirror the launch-script argument groups.
 | `--load` | path | – | Actor checkpoint to resume from. |
 | `--save` | path | – | Actor checkpoint write directory. |
 | `--save-interval` | int | – | Rollouts between saves. |
-| `--async-save` | flag | off | Write Megatron checkpoint shards asynchronously. With `--save-hf`, the native write overlaps the HF export. |
+| `--async-save` | flag | off | Write checkpoints in the background (Megatron, FSDP, torchtitan); a save is finalized at the next save, or at once at the last rollout and for the sentinel. FSDP and torchtitan stage each rank's share of the step in host memory. Megatron requires `--use-persistent-ckpt-worker`. With `--save-hf`, the native write overlaps the HF export. |
 | `--save-trigger-sentinel` | path | – | If this file exists at a save point, save a checkpoint now (regardless of `--save-interval`) and remove the file. |
 | `--keep-recent-checkpoints` | int | – | Checkpoint decay: after each save, keep this many newest steps (`iter_N` plus `rollout/N`) and delete older ones unless their rollout count (step + 1) is a multiple of `--keep-checkpoint-every`. Set both or neither. Megatron only, not with `--use-critic`, `--megatron-config`, `--save-retain-interval` or multi-policy; at least 2 with `--async-save`. |
 | `--keep-checkpoint-every` | int | – | Checkpoint decay: keep every Nth rollout older than the newest `--keep-recent-checkpoints`. Must be a multiple of `--save-interval`: with `--save-interval 5 --keep-checkpoint-every 20` it keeps `iter_0000019`, `iter_0000039`, …. Steps saved via `--save-trigger-sentinel` are pinned with an `iter_NNNNNNN.keep` marker under `--save` and never decayed; create or delete that file by hand to pin or unpin any step. |
 | `--custom-megatron-post-save-hook-path` | `<module>.<fn>` | – | Rank-0 callback after each checkpoint save. |
+| `--custom-checkpointer-path` | `<module>.<fn>` | – | Factory for the driver's checkpointer, replacing the in-place save on the `--save-interval` schedule; see [customization](customization.md). |
+| `--save-finalize-timeout-s` | float | `3600.0` | Seconds an installed checkpointer waits on each finalize of a pending async save or engine weights export, including time queued behind a train step. Past it, the trainer cell that wrote the save is killed and the save is lost. |
+| `--save-engine-weights-interval` | int | – | Every N rollouts and on the last one, the weight update also writes the weights it sends to the engines next to that step's checkpoint (`iter_N/weights`, or the step's attempt under the checkpoint service), so an engine can start from the step. A multiple of `--save-interval` and `--update-weights-interval`. |
+| `--save-engine-weights-format` | str | `hf` | `hf`: an HF checkpoint in the engines' format that any engine loads; needs a weight transfer that gives every rank every bucket. Another value: an encoding the weight transfer protocol writes itself. |
 | `--model-name` | str | – | Set in multi-node to avoid `transformers` file-system race. |
 | `--spec` | `<module> <fn>` | – | Plugin spec for custom architectures (e.g. `miles_plugins.models.qwen3_5 get_qwen3_5_spec`). |
 
@@ -180,6 +184,7 @@ Sections mirror the launch-script argument groups.
 | `--metadata-key` | str | `metadata` | JSONL key to `Sample.metadata`. |
 | `--apply-chat-template` | flag | off | Apply tokenizer chat template. |
 | `--shared-media-dir` | path | – | Token space only: directory shared with every SGLang engine and every trainer rank; media that is not a file path yet (data URL, bytes, PIL image) is written here. |
+| `--inline-media` | flag | off | Token space only: carry media as base64 data URLs in engine requests and samples instead of shared file paths, for setups where Miles, the SGLang engines and the trainer ranks share no filesystem. Data URLs pass through as sent, with line breaks removed; other sources, file paths included, are read and inlined. Excludes `--shared-media-dir`. |
 | `--multimodal-token-space-processing` | flag | off | SGLang expands media placeholders and the trainer builds the processor inputs (models with an SGLang token-space strategy); Megatron backend only for now. Needs `--sglang-enable-token-space-processor` on every engine that serves Miles's multimodal prompts (a frozen reward or reference engine group that serves its own requests may override it off); the trainer builds its processor from the actor engines' server args, so external engines, `--sglang-rl-on-policy-target`, `--sglang-true-on-policy-contract` and `--sglang-decrypted-config-file` are rejected. `--rollout-max-prompt-len` counts text tokens only. |
 | `--trainer-mm-processor-worker-num` | int | 1 | Workers each trainer rank processes multimodal inputs with: threads building token-space inputs, and the SGLang processor's media workers. |
 | `--trainer-mm-io-worker-num` | int | 0 | Media I/O threads (decoding) of each trainer rank's SGLang processor; 0 lets SGLang choose. |
@@ -189,6 +194,7 @@ Sections mirror the launch-script argument groups.
 | `--n-samples-per-prompt` | int | `1` | Responses per prompt. |
 | `--global-batch-size` | int | derived | Samples per optimizer step. |
 | `--num-steps-per-rollout` | int | – | Optimizer steps per rollout. Alternative to `--global-batch-size`; setting one derives the other. |
+| `--dynamic-global-batch-steps` | int | `1` | Optimizer steps per rollout with `--use-dynamic-global-batch-size`. Each step takes the rollout's sample count divided by this value, rounded down to a multiple of the DP size; batches past this many steps are dropped, so at most `steps × DP size − 1` samples are dropped. A rollout with fewer than `steps × DP size` samples trains fewer steps, of one sample per DP rank. Above 1 it is refused with multi-LoRA, `--async-submit-within-staleness`, `--skip-actor-forward-only`, Tinker, and compact rollouts (samples with a `rollout_id`). |
 | `--over-sampling-batch-size` | int | – | Oversample size for dynamic sampling (DAPO). |
 | `--balance-data` | flag | off | Balance per-rank token count. |
 
@@ -330,7 +336,7 @@ contract, session behavior, and model-family selection.
 | `--custom-agent-function-path` | `<module>.<fn>` | – | Async agent-environment loop. Registered after selecting the built-in agentic wrapper. |
 | `--custom-agent-function-mode` | `subproc` / `inline` | `subproc` | Where each agent call runs: a child process of its own, or the rollout's event loop. See [Where the agent runs](/user-guide/agentic-rollout#where-the-agent-runs). |
 | `--use-session-server` | optional `v1` / `v2` | off | Bare flag (or `v1`) selects the linear append-only server; `v2` selects tree serving. Requires `--hf-checkpoint`. |
-| `--tito-model` | enum | `default` | TITO model family. Named families load their registered fixed template; `default` is best-effort with a checkpoint-native or custom template. |
+| `--tito-model` | enum | `default` | TITO model family. Named families load their registered fixed template. On engines Miles launches, they also set the SGLang reasoning and tool-call parsers they register; `kimi25`, `inkling` and `default` register none, so pass `--sglang-reasoning-parser` and `--sglang-tool-call-parser` yourself. `default` is best-effort with a checkpoint-native or custom template. See [Pick your `--tito-model`](/user-guide/agentic-rollout). |
 | `--allow-stop-token-replace` / `--no-allow-stop-token-replace` | bool | family default | Whether the session server may replace the sampled stop token with the first token of the appended render (GLM stopping at `<\|observation\|>` before a non-tool message). Allowed replacements log a warning; otherwise the request gets HTTP 400. Allowed by default only for `glm47` and `glm53`. Allowing it cannot be combined with `--sglang-enable-streaming-session`. |
 | `--allow-truncated-continuation` / `--no-allow-truncated-continuation` | bool | family default | Whether the session server continues a turn that ended with `finish_reason=length` by first closing its open reasoning and tool-call blocks; otherwise the request gets HTTP 409. Allowed by default for every family that declares a closer; `default` declares none and cannot allow it. |
 | `--session-fit-max-seq-len` | flag | off | The session server lowers each turn's `max_tokens` so its prompt and reply fit the sample's limit (`--max-seq-len`, or its dataset's lower `max_seq_len`), and refuses a turn whose prompt leaves no room for a reply with HTTP 400. Requires `--use-session-server v2` and `--max-seq-len`. See [Choose the session behavior](/user-guide/agentic-rollout#choose-the-session-behavior). |
@@ -338,6 +344,8 @@ contract, session behavior, and model-family selection.
 | `--session-server-external-host` | str | – | Host that peers outside the cluster reach every session server on. Keeps the session servers on the head node. Leave unset when each node sets `MILES_NODE_EXTERNAL_IP`. |
 | `--session-server-port` | int | auto | First port for standalone session-server instances. When unset, each worker port is auto-allocated. |
 | `--session-server-workers` | int | `32` | Number of instances, at least 1; an explicit `--session-server-port` anchors a consecutive range. |
+| `--session-server-auth` | flag | off | Require authentication on session servers: control routes require a shared control token read on each node from `--session-server-auth-token-file`, `MILES_SESSION_SERVER_AUTH_TOKEN`, or `MILES_SESSION_SERVER_AUTH_TOKEN_FILE`, and inference routes require the per-session API key returned by `POST /sessions`. |
+| `--session-server-auth-token-file` | path | – | File readable on every node containing the session server control token. Implies `--session-server-auth`. |
 | `--session-sample-picker-path` | `<module>.<fn>` | `drop_same_prompt_retries` | v2 only: selects leaf samples before post-processing. The default trims identical re-sends, including a re-sent first turn; `drop_rolled_back_leaves` also trims a leaf whose later sibling sent a different request. |
 | `--session-sample-postprocessor-path` | `<module>.<fn>` | `default_postprocess` | v2 only: finalizes loss masks and rewards. |
 
@@ -376,6 +384,7 @@ contract, session behavior, and model-family selection.
 | `--log-interval` | int | `1` | Stdout log cadence (rollouts). |
 | `--custom-rollout-log-function-path` | str | – | Custom train logger. |
 | `--custom-eval-rollout-log-function-path` | str | – | Custom eval logger. |
+| `--custom-megatron-train-step-log-function-path` | str | – | Custom Megatron train-step logger, called on every rank. |
 
 ### Profiling
 

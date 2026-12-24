@@ -1,7 +1,7 @@
 """Continuing a turn cut by finish_reason='length' through session servers v1 and v2.
 
-``test_tito_truncation``, ``test_inkling_truncation`` and
-``test_muse_spark_truncation`` cover the closer of every family. These tests pin its wiring: the next prompt starts with the
+``test_tito_truncation``, ``test_inkling_truncation``, ``test_muse_spark_truncation``, and
+``test_kimi_k3_tito`` cover the closer of every family. These tests pin its wiring: the next prompt starts with the
 closer, sample assembly masks the closer and trains the cut turn's sampled
 tokens, the mismatch check compares a cut final turn closed, and a run that
 does not continue truncated turns answers 409.

@@ -51,7 +51,7 @@ SAMPLES_VALUE_SPEC: dict[str, ValueSpec] = {
     "spec_info": ValueSpec("json"),
     "prefix_cache_info": ValueSpec("json"),
     "metadata": ValueSpec("json"),
-    # Shared media paths per modality (miles.utils.media_refs); only token-space samples with media carry it.
+    # Media references per modality (miles.utils.media_refs); only token-space samples with media carry it.
     "multimodal_inputs": ValueSpec("json"),
 }
 

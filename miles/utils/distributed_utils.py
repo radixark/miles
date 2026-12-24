@@ -1,3 +1,5 @@
+import socket
+from collections import Counter
 from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any
@@ -42,6 +44,33 @@ def one_rank_at_a_time():
         if rank == dist.get_rank():
             yield
         dist.barrier(group=get_gloo_group())
+
+
+@contextmanager
+def one_rank_per_node_at_a_time(per_node: bool = True):
+    """Like one_rank_at_a_time, but ranks on different nodes take their turns together.
+
+    Ranks that share a node (same hostname) still enter one at a time, so node-local state such as the
+    Hugging Face modules cache has one writer at a time. The number of turns is the largest rank count on
+    one node instead of the world size, and it does not depend on how ranks are ordered across nodes.
+    The ranks agree on the mode: if any rank passes per_node=False, every rank takes one global turn,
+    as in one_rank_at_a_time, so all ranks always run the same collectives.
+    """
+    group = get_gloo_group()
+    entries = [None] * dist.get_world_size()
+    dist.all_gather_object(entries, (socket.gethostname(), per_node), group=group)
+    rank = dist.get_rank()
+    if all(entry_per_node for _, entry_per_node in entries):
+        hosts = [host for host, _ in entries]
+        my_turn = hosts[:rank].count(hosts[rank])
+        num_turns = max(Counter(hosts).values())
+    else:
+        my_turn = rank
+        num_turns = len(entries)
+    for turn in range(num_turns):
+        if turn == my_turn:
+            yield
+        dist.barrier(group=group)
 
 
 class RanksFailedError(RuntimeError):

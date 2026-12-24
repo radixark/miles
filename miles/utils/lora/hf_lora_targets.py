@@ -42,6 +42,8 @@ class _HfLoraModelSpec:
     tinker_name_renames: tuple[tuple[str, str], ...] = ()
     component_rows_by_fused_module: Callable[[dict], tuple[tuple[str, tuple[int, ...]], ...]] = lambda config: ()
     packed_expert_gate_up_layout: str | None = None
+    # set when the trainer cannot adapt the output layer as SGLang serves it; the value is the reason
+    unembed_refusal: str | None = None
 
 
 # official Tinker exports (checked against SDK 0.36 exports): HF names except the head and the stacked 3D experts
@@ -255,6 +257,23 @@ def _qwen3_5_moe_targets(config):
     return _hybrid_attention_targets(config, _GDN_35), mlp
 
 
+def _qwen4_moe_targets(config):
+    # Qwen4ExpTextConfig relabels the checkpoint's QSA full-attention layers indexed_attention
+    attention = []
+    if "indexed_attention" in config["layer_types"]:
+        attention.extend(_QKVO_ATTENTION)
+    if "linear_attention" in config["layer_types"]:
+        attention.extend(_GDN_35)
+    return tuple(attention), _qwen3_5_moe_targets(config)[1]
+
+
+def _inkling2_targets(config):
+    # TML's Inkling schema: no adapter on attn_sink_proj; every layer is MoE without shared experts.
+    assert config["n_shared_experts"] == 0, config["n_shared_experts"]
+    attention = _prefix_paths("attn", "wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud")
+    return attention, _PACKED_EXPERTS
+
+
 def _inkling_targets(config):
     attention = _prefix_paths("self_attn", "q_proj", "k_proj", "v_proj", "r_proj", "o_proj")
     # Older Inkling configs encode leading dense layers instead of mlp_layer_types.
@@ -273,6 +292,16 @@ def _inkling_targets(config):
     return attention, tuple(mlp)
 
 
+def _ergo_targets(config):
+    # the leading dense FFN has no adapter; routed experts are named stacked, one tensor per factor
+    mlp = (
+        _prefix_paths("feed_forward", "shared_up_proj", "shared_down_proj", "experts.up_proj", "experts.down_proj")
+        if config["num_experts"]
+        else ()
+    )
+    return _prefix_paths("attention", "wqkv", "wo"), mlp
+
+
 def _mimo_v2_targets(config):
     # moe_layer_freq lists every layer's MLP: 1 for routed experts (per-expert modules), 0 for dense.
     mlp = []
@@ -281,6 +310,17 @@ def _mimo_v2_targets(config):
     if any(config["moe_layer_freq"]):
         mlp.extend(_ROUTED_EXPERTS)
     return _QKVO_ATTENTION, tuple(mlp)
+
+
+def _beam_targets(config):
+    # The attention output gate is a separate HF projection, fused with q/k/v in Megatron's linear_qkv.
+    attention = _prefix_paths("self_attn", "q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")
+    mlp = []
+    if "dense" in config["mlp_layer_types"]:
+        mlp.extend(_DENSE_MLP)
+    if "sparse" in config["mlp_layer_types"]:
+        mlp.extend(_ROUTED_EXPERTS)
+    return attention, tuple(mlp)
 
 
 _HF_LORA_MODELS = {
@@ -319,6 +359,14 @@ _HF_LORA_MODELS = {
         tinker_name_renames=_TINKER_RENAMES,
         component_rows_by_fused_module=_gdn_35_component_rows,
     ),
+    # Qwen4 keeps Qwen3.5-MoE's projection names; the QSA indexer runs without grad and is never a target
+    "qwen4_moe": _HfLoraModelSpec(
+        _qwen4_moe_targets,
+        layer_prefix="model.language_model.layers.*",
+        unwrap_text_config=True,
+        build_whole_fused_attention=_qwen3_5_whole_fused_attention,
+        component_rows_by_fused_module=_gdn_35_component_rows,
+    ),
     "gpt_oss": _HfLoraModelSpec(
         _gpt_oss_targets, tinker_name_renames=_GPT_OSS_TINKER_RENAMES, packed_expert_gate_up_layout="interleaved"
     ),
@@ -341,6 +389,12 @@ _HF_LORA_MODELS = {
         unembed="language_model.lm_head",
         unwrap_text_config=True,
     ),
+    "kimi_k31": _HfLoraModelSpec(
+        _kimi_k3_targets,
+        layer_prefix="language_model.model.layers.*",
+        unembed="language_model.lm_head",
+        unwrap_text_config=True,
+    ),
     "glm4": _HfLoraModelSpec(_glm4_targets),
     "glm4_moe": _HfLoraModelSpec(_glm4_moe_targets),
     # GLM-4.7-Flash: MLA attention with dense / sparse MLPs chosen per layer, as GLM-5's DSA stack
@@ -350,11 +404,31 @@ _HF_LORA_MODELS = {
         _glm5_next_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True
     ),
     "mimo_v2": _HfLoraModelSpec(_mimo_v2_targets),
+    "ergo": _HfLoraModelSpec(_ergo_targets, unembed="output"),
+    "beam": _HfLoraModelSpec(
+        _beam_targets,
+        unembed_refusal="the trainer softcaps the logits inside the output layer, so its adapter would be added "
+        "after the cap, while SGLang caps after the adapter",
+    ),
     "inkling_text": _HfLoraModelSpec(_inkling_targets, default_train_unembed=True),
     "inkling_model": _HfLoraModelSpec(_inkling_targets, default_train_unembed=True),
     "inkling_mm_model": _HfLoraModelSpec(
         _inkling_targets,
         layer_prefix="model.language_model.layers.*",
+        unwrap_text_config=True,
+        default_train_unembed=True,
+    ),
+    "inkling2": _HfLoraModelSpec(
+        _inkling2_targets,
+        layer_prefix="model.llm.layers.*",
+        unembed="model.llm.unembed",
+        unwrap_text_config=True,
+        default_train_unembed=True,
+    ),
+    "inkling2_mm_model": _HfLoraModelSpec(
+        _inkling2_targets,
+        layer_prefix="model.llm.layers.*",
+        unembed="model.llm.unembed",
         unwrap_text_config=True,
         default_train_unembed=True,
     ),
@@ -390,6 +464,16 @@ def unembed_lora_targets(targets: list[str], hf_config: dict) -> list[str]:
     spec = _HF_LORA_MODELS.get(hf_config["model_type"])
     unembed = spec.unembed if spec is not None else _HfLoraModelSpec.unembed
     return [target for target in targets if matches_lora_target(unembed, target)]
+
+
+def assert_unembed_lora_is_supported(targets: list[str], hf_config: dict) -> None:
+    spec = _HF_LORA_MODELS.get(hf_config["model_type"])
+    adapted = unembed_lora_targets(targets, hf_config)
+    if adapted and spec is not None and spec.unembed_refusal is not None:
+        raise ValueError(
+            f"LoRA on the output layer ({adapted}) is not supported for {hf_config['model_type']}: "
+            f"{spec.unembed_refusal}; leave it out of --target-modules, e.g. --target-modules attn,mlp"
+        )
 
 
 def resolve_hf_lora_targets(

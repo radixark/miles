@@ -455,8 +455,11 @@ async def _run_spec(driver: _Driver, fixed: FixedTemplate) -> None:
     reply = await driver.settle(messages, await driver.chat(messages, label="Tool result"))
 
     driver.append_user(messages, reply, NO_TOOL_CALL_USER_TEXT)
-    answer = await driver.chat(messages, label="No tool call", extra_kwargs=NO_TOOL_CALL_REQUEST_ARGS)
-    assert not answer.get("tool_calls"), f"tool_choice='none' still returned tool_calls={answer['tool_calls']}"
+    if "none" in fixed.unsupported_tool_choices:
+        answer = await driver.settle(messages, await driver.chat(messages, label="No tool call"))
+    else:
+        answer = await driver.chat(messages, label="No tool call", extra_kwargs=NO_TOOL_CALL_REQUEST_ARGS)
+        assert not answer.get("tool_calls"), f"tool_choice='none' still returned tool_calls={answer['tool_calls']}"
     driver.events.append("no_tool_call")
     expected = _ACCEPTED if "tool" in fixed.roles_after_no_tool_call else _REFUSED
     reply = await driver.probe(

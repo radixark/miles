@@ -86,6 +86,7 @@ def test_fork_with_empty_pr_array_is_bound_to_frozen_merge(identity):
         lambda request, run, pr: run.update(workflow_id=42),
         lambda request, run, pr: run.update(path=".github/workflows/other.yml"),
         lambda request, run, pr: run.update(status="completed"),
+        lambda request, run, pr: run.update(status="action_required"),
         lambda request, run, pr: run.update(referenced_workflows=[]),
         lambda request, run, pr: pr.update(state="closed"),
         lambda request, run, pr: pr["head"].update(sha="d" * 40),
@@ -539,7 +540,22 @@ def test_successful_workflow_without_a_build_cannot_unblock_gpu(monkeypatch, ide
         HANDLER.wait_build(identity[0], REPOSITORY, "amd64")
 
 
-@pytest.mark.parametrize("updates", [dict(status="completed"), dict(run_attempt=3)])
+@pytest.mark.parametrize("status", ["queued", "in_progress", "waiting", "pending", "requested"])
+def test_validate_identity_accepts_active_run_statuses(identity, status):
+    request, run, pr = copy.deepcopy(identity)
+    run["status"] = status
+    HANDLER.validate_identity(request, run, pr, REPOSITORY, 99)
+
+
+def test_waiter_allows_queued_source_transition(monkeypatch, identity):
+    # GitHub can report "queued" while an active run transitions between jobs waiting for runners.
+    request, run, _ = identity
+    run["status"] = "queued"
+    stub_publisher(monkeypatch, identity, listings=[[publisher_run()]])
+    HANDLER.wait_build(request, REPOSITORY, "amd64")
+
+
+@pytest.mark.parametrize("updates", [dict(status="completed"), dict(status="action_required"), dict(run_attempt=3)])
 def test_waiter_rejects_an_inactive_source(monkeypatch, identity, updates):
     request, run, _ = identity
     run.update(updates)
