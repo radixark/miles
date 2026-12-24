@@ -1,6 +1,9 @@
 from pathlib import Path
+from zipfile import ZipFile
 
+import numpy as np
 import pytest
+import torch
 from tests.fast.fixtures.fsync_recorder import record_fsyncs
 
 from miles.utils import simple_checkpointer
@@ -14,6 +17,26 @@ def test_a_saved_state_round_trips_through_its_directory(tmp_path: Path) -> None
     save_simple_checkpoint(directory=directory, data={"cursor": 7})
 
     assert load_simple_checkpoint(directory=directory) == {"cursor": 7}
+
+
+def test_rollout_arrays_use_pickle_protocol_5(tmp_path: Path) -> None:
+    data = {
+        "rollout_topk_token_ids": np.array([[42, -1]], dtype=np.int32),
+        "rollout_topk_log_probs": np.array([[-0.25, -np.inf]], dtype=np.float32),
+    }
+    save_simple_checkpoint(directory=tmp_path, data=data)
+
+    with ZipFile(tmp_path / "state.pt") as archive, archive.open("archive/data.pkl") as payload:
+        assert payload.read(2) == b"\x80\x05"
+    restored = load_simple_checkpoint(directory=tmp_path)
+    for key, array in data.items():
+        np.testing.assert_array_equal(restored[key], array, strict=True)
+
+
+def test_loads_legacy_protocol_2_checkpoint(tmp_path: Path) -> None:
+    torch.save({"cursor": 7}, tmp_path / "state.pt", pickle_protocol=2)
+
+    assert load_simple_checkpoint(directory=tmp_path) == {"cursor": 7}
 
 
 def test_a_missing_file_inside_a_directory_is_refused(tmp_path: Path) -> None:

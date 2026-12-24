@@ -15,10 +15,12 @@ def atomic_write_bytes(path: str | Path, data: bytes) -> None:
     _atomic_write(Path(path), mode="wb", write=lambda file: file.write(data))
 
 
-def atomic_torch_save(path: str | Path, obj: Any) -> None:
+def atomic_torch_save(path: str | Path, obj: Any, *, pickle_protocol: int | None = None) -> None:
     import torch
 
-    _atomic_write(Path(path), mode="wb", write=lambda file: torch.save(obj, file))
+    if pickle_protocol is None:
+        pickle_protocol = torch.serialization.DEFAULT_PROTOCOL
+    _atomic_write(Path(path), mode="wb", write=lambda file: torch.save(obj, file, pickle_protocol=pickle_protocol))
 
 
 def _atomic_write(path: Path, *, mode: Literal["w", "wb"], write: Callable[[IO[Any]], Any]) -> None:

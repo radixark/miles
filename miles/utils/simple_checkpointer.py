@@ -19,7 +19,8 @@ _TEMPORARY_PREFIX = ".tmp-"
 def save_simple_checkpoint(directory: Path, data: Any) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / _STATE_FILENAME
-    atomic_torch_save(path=path, obj=data)
+    # Protocol 5 avoids re-encoding large NumPy buffers in queued rollouts as text.
+    atomic_torch_save(path=path, obj=data, pickle_protocol=5)
     logger.info(f"Saved checkpoint to {path}")
 
 
