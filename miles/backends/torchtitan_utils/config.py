@@ -40,7 +40,7 @@ from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.models.gpt_oss.model import GptOssAttention, GptOssModel
 
 from miles import platforms
-from miles.backends.torchtitan_utils import float8, lora
+from miles.backends.torchtitan_utils import float8, lora, w8a16
 from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
@@ -49,6 +49,7 @@ from miles.backends.torchtitan_utils.loss import RLLossAdapter
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.hf_utils.config import load_hf_config
+from miles.utils.hf_utils.weight_mapping import is_fp8_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +105,11 @@ def build_model_config(
                 f"{platforms.current_platform.device_type}"
             )
         if platforms.current_platform.flex_attention:
-            cp_attention = {FlexInnerAttention: AllGatherKVFlexInnerAttention}
+            # a package with inner attentions of its own names their CP forms
+            package_cp_attention = getattr(
+                module, "CP_INNER_ATTENTION", {}
+            )  # config-access-exempt: optional entry of a TorchTitan model package
+            cp_attention = {FlexInnerAttention: AllGatherKVFlexInnerAttention, **package_cp_attention}
         else:
             _check_heads_divide_across_cp(
                 model, cp=parallelism.context_parallel_degree, tp=parallelism.tensor_parallel_degree
@@ -644,9 +649,18 @@ def build_trainer_config(
     lr_total_steps: int,
     dump_subdir: str,
     with_lora: bool = False,
+    load_frozen_towers: bool = False,
 ) -> TitanTrainer.Config:
     if args.backend.optimizer != "adam":
         raise ValueError(f"torchtitan backend supports --optimizer adam, got {args.backend.optimizer!r}")
+
+    fp8_base = is_fp8_checkpoint(hf_assets_path)
+    if fp8_base and not with_lora:
+        raise ValueError(
+            f"{hf_assets_path} is an FP8 checkpoint: the trainer holds FP8 weights only as a frozen LoRA base "
+            "(W8A16), and loading them as trainable weights would drop their block scales. Give this model a bf16 "
+            "copy (tools/fp8_cast_bf16.py), e.g. through --titan-train-hf-checkpoint or --ref-load"
+        )
 
     params_on_device = args.backend.titan_params_on_device
     hf_config = load_hf_config(hf_assets_path)
@@ -685,6 +699,14 @@ def build_trainer_config(
             filter_fqns=args.backend.titan_fp8_filter_fqns,
             tp_degree=parallelism.tensor_parallel_degree,
         )
+    if fp8_base:
+        # the base is frozen, so its FP8 weights can stay FP8; the adapters below wrap the W8A16 projections
+        model = w8a16.W8A16Transform(hf_assets_path=hf_assets_path).transform(model)
+        if not args.backend.gradient_checkpointing:
+            logger.warning(
+                "W8A16 without --gradient-checkpointing keeps each layer's dequantized bf16 weights from its forward "
+                "to its backward, which costs more GPU memory than the fp32 base it replaces"
+            )
     if with_lora:
         model = lora.convert_model_config(
             model, hf_targets=args.hf_lora_targets, rank=args.lora_rank, alpha=args.lora_alpha
@@ -704,6 +726,7 @@ def build_trainer_config(
         compile_backend=compile_backend,
         true_on_policy=args.true_on_policy_mode,
         params_on_device=params_on_device,
+        load_frozen_towers=load_frozen_towers,
         output_dir=os.path.join(
             args.backend.save or tempfile.mkdtemp(prefix="miles-torchtitan-"), "torchtitan", dump_subdir
         ),

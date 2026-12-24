@@ -221,6 +221,8 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "glm4_moe_lite": mla,
         "glm_moe_dsa": mla,
         "glm5_next": _glm5_next_arch_spec(),
+        # its converter names adapters by physical layer, so the two runs of a loop layer share one adapter
+        "glm_loop": mla,
         "kimi_k2": mla,
         "kimi_k25": mla,
         "joyai_llm_flash": mla,

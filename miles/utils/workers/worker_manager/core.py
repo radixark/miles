@@ -22,7 +22,7 @@ from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import NodeProbeMixin
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand
 from miles.utils.test_utils.fault_injector.models import FaultHookRecord, ObservedFaultHookTarget
-from miles.utils.workers.addr_allocator import PortAllocator
+from miles.utils.workers.addr_allocator import PortAllocator, ProbeFreePortBlock
 from miles.utils.workers.backend_capability.base import BackendCapability, DeferredBackendCapability
 from miles.utils.workers.cell_operations.base import StaleFaultTargetError
 from miles.utils.workers.command_actor import CommandActor
@@ -362,6 +362,8 @@ class _BaseActorManager(Generic[SpecT]):
                     partial(self.process.call, "_get_free_port_block"),
                     node_ip=node_ip,
                     consecutive=port_info.num_consecutive,
+                    # the cell's other workers use a master port under the same number on their own nodes
+                    peers=await self._peers_on_other_nodes(node_ip) if port_info.mode == "master" else (),
                 )
             else:
                 port = port_info.static_port + (self.parent.cell_index if port_info.offset_by_cell else 0)
@@ -374,6 +376,12 @@ class _BaseActorManager(Generic[SpecT]):
 
         self.node_ip = node_ip
         self.self_addrs = allocated
+
+    async def _peers_on_other_nodes(self, node_ip: str) -> tuple[tuple[ProbeFreePortBlock, str], ...]:
+        others = [a.process for a in self.parent.actors if a is not self]
+        ips = await asyncio.gather(*[process.call("_get_node_ip") for process in others])
+        peer_of_ip = {ip: process for process, ip in zip(others, ips, strict=True) if ip != node_ip}
+        return tuple((partial(process.call, "_get_free_port_block"), ip) for ip, process in peer_of_ip.items())
 
     async def _assert_static_port_is_free(self, *, port: int, port_name: str, node_ip: str) -> None:
         free = await self.process.call("_is_port_available", port=port)

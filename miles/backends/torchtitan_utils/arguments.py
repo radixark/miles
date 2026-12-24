@@ -12,7 +12,8 @@ from miles.backends.fsdp_utils.arguments import (
 from miles.backends.training_utils.loss.hub.response_layout import padded_rows_enabled, validate_response_layout_args
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK
 from miles.platforms import current_platform, tpu_shared_slice
-from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled
+from miles.utils.hf_utils.weight_mapping import is_fp8_checkpoint
+from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled, lora_sync_sends_base
 
 _FSDP_REDUCE_DTYPES = ("float32", "bfloat16")
 TITAN_FP8_RECIPES = ("rowwise", "rowwise_with_gw_hp")
@@ -23,6 +24,10 @@ class TorchtitanArgs(FSDPArgs):
     # torchtitan.models.<name>.model_registry(<flavor>)
     titan_model_name: str = "qwen3"
     titan_model_flavor: str = "0.6B"
+
+    # the HF checkpoint the trainer loads its weights from, when the engine serves --hf-checkpoint in a precision
+    # the trainer cannot load (FP8): the same model under the same tensor names. Defaults to --hf-checkpoint
+    titan_train_hf_checkpoint: str | None = None
 
     seq_length: int = 4096
 
@@ -151,8 +156,21 @@ def validate_torchtitan_args(args) -> None:
                 "torchtitan keeps the moments in the dtype AdamW steps them in; "
                 f"--stream-optimizer-state-moment-dtype {args.stream_optimizer_state_moment_dtype} is unsupported"
             )
+    if args.titan_train_hf_checkpoint is not None and lora_sync_sends_base(args):
+        raise ValueError(
+            "--titan-train-hf-checkpoint: this run's weight sync sends base weights, which would write the "
+            "trainer's precision into engines serving --hf-checkpoint. It needs LoRA with --lora-base-cpu-backup "
+            "and no weight-update checker, so that only the adapter is synced"
+        )
     if is_lora_enabled(args):
         _validate_lora_args(args)
+        _validate_w8a16_base_is_not_synced(args)
+    if args.multimodal_token_space_processing and args.titan_model_name not in _MULTIMODAL_MODEL_NAMES:
+        supported = ", ".join(_MULTIMODAL_MODEL_NAMES) if _MULTIMODAL_MODEL_NAMES else "none"
+        raise ValueError(
+            f"torchtitan multimodal token-space processing is not supported for "
+            f"--titan-model-name {args.titan_model_name!r} (supported: {supported})"
+        )
     validate_response_layout_args(args)
 
 
@@ -181,11 +199,28 @@ def _validate_params_on_device(args) -> None:
         )
 
 
-def _validate_lora_args(args) -> None:
-    if args.titan_model_name != "qwen3":
+def _validate_w8a16_base_is_not_synced(args) -> None:
+    trainer_checkpoint = args.titan_train_hf_checkpoint or args.hf_checkpoint
+    if trainer_checkpoint and is_fp8_checkpoint(trainer_checkpoint) and lora_sync_sends_base(args):
         raise ValueError(
-            f"torchtitan LoRA is validated on --titan-model-name qwen3 only; {args.titan_model_name} builds "
-            "projections whose module paths or HF names the LoRA target mapping does not handle yet"
+            "the trainer keeps this FP8 checkpoint's base in FP8 (W8A16) and cannot export it, but this run's "
+            "weight sync sends base weights. It needs LoRA with --lora-base-cpu-backup and no weight-update "
+            "checker, so that only the adapter is synced"
+        )
+
+
+# the models whose LoRA targets map onto torchtitan projections and back onto HF adapter names
+_LORA_MODEL_NAMES = ("qwen3", "glm_loop")
+# the models that consume multimodal_train_inputs and 3D mrope_positions from token-space processing
+_MULTIMODAL_MODEL_NAMES = ("glm_loop",)
+
+
+def _validate_lora_args(args) -> None:
+    if args.titan_model_name not in _LORA_MODEL_NAMES:
+        raise ValueError(
+            f"torchtitan LoRA is validated on --titan-model-name {' and '.join(_LORA_MODEL_NAMES)} only; "
+            f"{args.titan_model_name} builds projections whose module paths or HF names the LoRA target mapping "
+            "does not handle yet"
         )
     if args.lora_type != "lora":
         raise ValueError(

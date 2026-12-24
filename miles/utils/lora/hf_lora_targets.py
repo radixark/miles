@@ -403,6 +403,8 @@ _HF_LORA_MODELS = {
     "glm5_next": _HfLoraModelSpec(
         _glm5_next_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True
     ),
+    # GLM LoopLM: GLM-5's layers under the checkpoint's physical layer numbers
+    "glm_loop": _HfLoraModelSpec(_glm5_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True),
     "mimo_v2": _HfLoraModelSpec(_mimo_v2_targets),
     "ergo": _HfLoraModelSpec(_ergo_targets, unembed="output"),
     "beam": _HfLoraModelSpec(

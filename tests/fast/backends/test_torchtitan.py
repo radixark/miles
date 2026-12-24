@@ -34,6 +34,8 @@ register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 def _args(**overrides) -> Namespace:
     base = dict(
         titan_model_name="qwen3",
+        titan_train_hf_checkpoint=None,
+        hf_checkpoint=None,
         seq_length=8192,
         micro_batch_size=1,
         use_dynamic_batch_size=False,
@@ -94,6 +96,7 @@ def _args(**overrides) -> Namespace:
         dump_details=None,
         multi_lora=False,
         multimodal_keys=None,
+        multimodal_token_space_processing=False,
     )
     return Namespace(**{**base, **overrides})
 
@@ -343,7 +346,7 @@ def test_a_static_shape_platform_pads_each_microbatch_to_the_sequence_length(mon
     from miles.backends.torchtitan_utils.trainer import TitanTrainer
 
     trainer = SimpleNamespace(
-        parallelism=SimpleNamespace(pp_enabled=False, cp_enabled=False),
+        parallelism=SimpleNamespace(pp_enabled=False, cp_enabled=False, sp_enabled=False),
         config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192)),
     )
     assert TitanTrainer.padded_length(trainer, n_tokens) == n_tokens, "a dynamic-shape platform keeps the length"
@@ -351,6 +354,45 @@ def test_a_static_shape_platform_pads_each_microbatch_to_the_sequence_length(mon
     assert TitanTrainer.padded_length(trainer, n_tokens) == 8192
     with pytest.raises(ValueError, match="the fixed shape every microbatch pads to"):
         TitanTrainer.padded_length(trainer, 8193)
+
+
+def test_only_routing_replay_is_split_across_tensor_parallel_ranks(monkeypatch):
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils import trainer as titan_trainer
+    from miles.backends.torchtitan_utils.trainer import TitanTrainer
+    from miles.backends.training_utils.replay import routing_replay
+    from miles.utils.replay_base import indexer_replay_manager, routing_replay_manager
+
+    class _FakeMesh:
+        def __init__(self, size, rank):
+            self._size, self._rank = size, rank
+
+        def size(self):
+            return self._size
+
+        def get_group(self):
+            return self._rank
+
+    monkeypatch.setattr(titan_trainer.dist, "get_rank", lambda group=None: group)
+    meshes = {"cp": _FakeMesh(2, 1), "tp": _FakeMesh(2, 1)}
+    trainer = SimpleNamespace(
+        parallelism=SimpleNamespace(
+            pp_enabled=False, cp_enabled=True, cp=2, sp_enabled=True, tp=2, get_optional_mesh=meshes.get
+        ),
+        config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192)),
+    )
+    trainer.padded_length = lambda n: TitanTrainer.padded_length(trainer, n)
+
+    def align(tensor, pad_value, *, shard_tp):
+        return TitanTrainer.align_token_side_channel(trainer, tensor, pad_value, shard_tp=shard_tp)
+
+    rows = torch.arange(1024).unsqueeze(-1)
+    # Routing replay (if_sp_region=True) slices across CP then TP -> rank (cp=1, tp=1) gets [768..1024).
+    routed = routing_replay._align_for_manager(align, routing_replay_manager)(rows, -1)
+    assert routed.shape == (256, 1) and routed[0, 0].item() == 768 and routed[-1, 0].item() == 1023
+    # Indexer replay (if_sp_region=False) slices across CP only -> rank (cp=1, tp=1) gets [512..1024).
+    indexed = routing_replay._align_for_manager(align, indexer_replay_manager)(rows, -1)
+    assert indexed.shape == (512, 1) and indexed[0, 0].item() == 512 and indexed[-1, 0].item() == 1023
 
 
 def test_compiled_blocks_share_one_graph_across_layers():
@@ -463,7 +505,7 @@ def test_recording_routes_in_a_compiled_block_is_refused_without_dynamic_shapes(
 def test_lora_flags_torchtitan_cannot_honor_are_rejected(monkeypatch):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     validate_torchtitan_args(_args(lora_rank=8))
-    with pytest.raises(ValueError, match="qwen3 only"):
+    with pytest.raises(ValueError, match="qwen3 and glm_loop only"):
         validate_torchtitan_args(_args(lora_rank=8, titan_model_name="glm5_next"))
     with pytest.raises(ValueError, match="--lora-type lora"):
         validate_torchtitan_args(_args(lora_rank=8, lora_type="canonical_lora"))
@@ -1438,6 +1480,7 @@ def test_sleep_and_wake_leave_cpu_offloaded_training_state_on_the_host(monkeypat
     actor = titan_actor.TorchtitanTrainRayActor.__new__(titan_actor.TorchtitanTrainRayActor)
     actor.args = SimpleNamespace(offload_train=True, backend=SimpleNamespace(optimizer_cpu_offload=cpu_offload))
     actor.model_parts, actor.optimizers = [], []
+    actor.trainer = SimpleNamespace(release_state_dict_cache=lambda: None)
 
     actor.sleep()
     actor.wake_up()
@@ -1965,6 +2008,77 @@ def test_titan_iterator_skips_checkpoint_towers_owned_by_other_pp_rank(tmp_path)
     assert [name for name, _ in emitted_first] == ["audio.encoder.weight"]
     assert [name for name, _ in emitted_second] == ["audio.encoder.weight"]
     assert mock_all_gather.call_count == 1
+
+
+def test_microbatch_inputs_forwards_mrope_positions_and_multimodal_train_inputs():
+    pytest.importorskip("torchtitan")
+    from contextlib import nullcontext
+
+    from miles.backends.torchtitan_utils.trainer import TitanTrainer
+
+    seen = []
+
+    class _Model:
+        def preprocess_inputs(self, input_dict, **kwargs):
+            seen.append(dict(input_dict))
+            return input_dict
+
+    trainer = SimpleNamespace(
+        device=torch.device("cpu"),
+        parallelism=SimpleNamespace(pp_enabled=False, cp_enabled=False, activate_spmd=lambda: nullcontext()),
+        config=SimpleNamespace(
+            true_on_policy=False, parallelism=None, training=SimpleNamespace(max_context_length=16)
+        ),
+        model_parts=[_Model()],
+        padded_length=lambda n: 6,
+    )
+    mrope = torch.arange(12).view(3, 1, 4)
+    mm = {"pixel_values": torch.ones((4, 3)), "mm_image_positions": torch.tensor([1, 2])}
+    batches = [
+        {
+            "tokens": torch.tensor([[10, 11, 12, 13]]),
+            "position_ids": torch.tensor([[0, 1, 2, 3]]),
+            "mrope_position_ids": mrope,
+            "multimodal_train_inputs": mm,
+        },
+        {
+            "tokens": torch.tensor([[20, 21, 22, 23]]),
+            "position_ids": torch.tensor([[0, 1, 2, 3]]),
+            "mrope_position_ids": mrope,
+            "multimodal_train_inputs": {},
+        },
+    ]
+
+    TitanTrainer._microbatch_inputs(trainer, batches)
+
+    assert len(seen) == 2
+    assert seen[0]["mrope_positions"].shape == (6, 3)
+    assert torch.equal(seen[0]["mrope_positions"][:4], mrope.squeeze(1).T)
+    assert seen[0]["mrope_positions"][4:].tolist() == [[0, 0, 0], [0, 0, 0]]
+    assert set(seen[0]["multimodal_train_inputs"]) == {"pixel_values", "mm_image_positions"}
+    # Text-only microbatch omits empty multimodal dict while keeping mRoPE positions.
+    assert "multimodal_train_inputs" not in seen[1]
+    assert seen[1]["mrope_positions"].shape == (6, 3)
+
+
+def test_multimodal_token_space_processing_accepts_glm_loop_and_rejects_other_models(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    validate_torchtitan_args(_args(titan_model_name="glm_loop", multimodal_token_space_processing=True))
+    with pytest.raises(ValueError, match="multimodal token-space processing is not supported"):
+        validate_torchtitan_args(_args(titan_model_name="qwen3", multimodal_token_space_processing=True))
+
+
+def test_build_trainer_config_forwards_load_frozen_towers(tmp_path, single_gpu_dims):
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import build_trainer_config
+
+    hf = _checkpoint_dir(tmp_path, tie_word_embeddings=False)
+    default_cfg = build_trainer_config(_config_args(), hf_assets_path=hf, lr_total_steps=1, dump_subdir="x")
+    mm_cfg = build_trainer_config(
+        _config_args(), hf_assets_path=hf, lr_total_steps=1, dump_subdir="x", load_frozen_towers=True
+    )
+    assert default_cfg.load_frozen_towers is False
+    assert mm_cfg.load_frozen_towers is True
 
 
 def test_build_trainer_config_rejects_split_expert_adapter_for_tpu_sync(tmp_path, single_gpu_dims):

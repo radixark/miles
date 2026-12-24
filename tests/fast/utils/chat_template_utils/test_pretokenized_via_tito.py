@@ -16,8 +16,12 @@ register_cpu_ci(est_time=40, suite="stage-b-cpu", labels=["rollout"])
 
 from miles.utils.chat_template_utils import TITOTokenizerType, resolve_fixed_chat_template
 from miles.utils.chat_template_utils.tito_tokenizer import GLM47TITOTokenizer, Qwen3TITOTokenizer
-from miles.utils.test_utils.chat_template_verify import run_all_checks_via_tito, verify_append_only_via_tito_instance
-from miles.utils.test_utils.mock_trajectories import SingleToolTrajectory
+from miles.utils.test_utils.chat_template_verify import (
+    run_all_checks_via_tito,
+    verify_append_only_via_tito,
+    verify_append_only_via_tito_instance,
+)
+from miles.utils.test_utils.mock_trajectories import ParallelToolsTrajectory, SingleToolTrajectory
 
 # ---------------------------------------------------------------------------
 # Test helpers
@@ -100,6 +104,35 @@ def test_via_tito_glm_never_replaces_a_stop_token(monkeypatch, family, model_id)
     )
     failures = [r for r in results if not r.passed]
     assert results and not failures, "\n".join(f"  [{r.case_name}] {r.error}" for r in failures[:5])
+
+
+@pytest.mark.parametrize("known_ids", [True, False], ids=["sorted_by_call", "unknown_id_keeps_order"])
+@pytest.mark.parametrize("model_id", ["zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash"], ids=["glm53", "glm53_flash"])
+def test_via_tito_glm53_places_shuffled_tool_results(model_id, known_ids):
+    """The template sorts one turn's tool results into call order, or keeps message order when an id has no call.
+
+    TITO renders the results without the real history, so its stand-in assistant must carry the stored calls.
+    """
+    tokenizer, extra_kwargs = _setup_tokenizer_with_registered_template(model_id, TITOTokenizerType.GLM53)
+    messages = deepcopy(ParallelToolsTrajectory.MESSAGES)
+    prefix, results = messages[:3], messages[:2:-1]
+    if not known_ids:
+        results[0]["tool_call_id"] = "call_unknown"
+
+    result = verify_append_only_via_tito(
+        tokenizer,
+        TITOTokenizerType.GLM53,
+        prefix + results,
+        len(prefix),
+        tools=ParallelToolsTrajectory.TOOLS,
+        **extra_kwargs,
+    )
+    assert result.passed, result.error
+
+    rendered = tokenizer.apply_chat_template(prefix + results, tokenize=False, **extra_kwargs)
+    call_order = messages[3:]
+    positions = [rendered.index(message["content"]) for message in (call_order if known_ids else results)]
+    assert positions == sorted(positions)
 
 
 # ---------------------------------------------------------------------------

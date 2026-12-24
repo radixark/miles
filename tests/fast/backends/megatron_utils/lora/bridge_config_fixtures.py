@@ -15,6 +15,7 @@ class _Provider:
         self.finalized = False
         self.ddp_config = None
         self.experimental_attention_variant = "dsv4_hybrid"
+        self.moe_shared_expert_overlap = True  # as the SDK's MoE bridges set it
 
     def finalize(self) -> None:
         self.finalized = True
@@ -93,6 +94,8 @@ def bridge_args(tmp_path: Path) -> Namespace:
         bias_swiglu_fusion=True,
         moe_router_dtype="fp32",
         moe_router_use_torch_mm=True,
+        moe_shared_expert_overlap=False,
+        calculate_per_token_loss=True,
         decoder_first_pipeline_num_layers=2,
         decoder_last_pipeline_num_layers=3,
         pipeline_model_parallel_layout=None,

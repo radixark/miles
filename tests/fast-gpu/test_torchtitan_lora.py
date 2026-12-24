@@ -15,7 +15,7 @@ import miles.backends.torchtitan_utils  # noqa: F401
 
 # isort: split
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear import GroupedLinear, Linear
 from torchtitan.models.qwen3 import build_model_config
 
 from miles.backends.torchtitan_utils.lora import convert_model_config
@@ -56,17 +56,32 @@ def test_a_single_layer_can_be_targeted():
     assert {fqn for fqn, rank in _lora_ranks(converted).items() if rank} == {"layers.0.attention.wo"}
 
 
-def test_moe_experts_are_refused_but_moe_attention_is_adapted():
-    with pytest.raises(ValueError, match="name no Linear projection"):
-        convert_model_config(
-            _qwen3("30B-A3B"), hf_targets=resolve_hf_lora_targets(_QWEN3_MOE_HF_CONFIG), rank=8, alpha=16
-        )
+def test_moe_routed_experts_are_adapted_for_every_expert_of_a_layer():
+    targets = resolve_hf_lora_targets(_QWEN3_MOE_HF_CONFIG)
+    converted = convert_model_config(_qwen3("30B-A3B"), hf_targets=targets, rank=8, alpha=16)
 
+    # the HF targets name a layer's experts together; gate and up are one grouped projection, down another
+    grouped = {fqn: cfg for fqn, cfg, _, _ in converted.traverse(GroupedLinear.Config)}
+    assert set(grouped) == {
+        f"layers.{layer}.feed_forward.routed_experts.{projection}"
+        for layer in range(len(converted.layers))
+        for projection in ("w13", "w2")
+    }
+    assert all(cfg.rank == 8 for cfg in grouped.values())
+
+
+def test_moe_attention_alone_can_be_adapted():
     attention = resolve_hf_lora_targets(_QWEN3_MOE_HF_CONFIG, target_modules=["attn"])
     converted = convert_model_config(_qwen3("30B-A3B"), hf_targets=attention, rank=8, alpha=16)
     adapted = {fqn for fqn, rank in _lora_ranks(converted).items() if rank}
     assert all(".attention." in fqn for fqn in adapted)
     assert len(adapted) == 2 * len(converted.layers)
+    assert not any(hasattr(cfg, "rank") for _, cfg, _, _ in converted.traverse(GroupedLinear.Config))
+
+
+def test_a_target_that_names_no_projection_is_refused():
+    with pytest.raises(ValueError, match="name no projection"):
+        convert_model_config(_qwen3(), hf_targets=["model.layers.*.mlp.experts.gate_up_proj"], rank=8, alpha=16)
 
 
 def test_fused_adapters_export_as_one_peft_adapter_per_hf_projection():

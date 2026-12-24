@@ -25,7 +25,7 @@ def _train_state(model: nn.Module, optimizer: torch.optim.Optimizer) -> list[tor
     return tensors
 
 
-def test_offload_round_trips_fsdp_state_through_pinned_host_memory(monkeypatch):
+def test_offload_round_trips_fsdp_state_through_pageable_host_memory(monkeypatch):
     monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
     monkeypatch.setenv("MASTER_PORT", "29541")
     dist.init_process_group("nccl", rank=0, world_size=1)
@@ -41,7 +41,7 @@ def test_offload_round_trips_fsdp_state_through_pinned_host_memory(monkeypatch):
 
         move_train_state([model], [optimizer], to_host=True)
         offloaded = _train_state(model, optimizer)
-        assert all(tensor.device.type == "cpu" and tensor.is_pinned() for tensor in offloaded)
+        assert all(tensor.device.type == "cpu" and not tensor.is_pinned() for tensor in offloaded)
         assert all(isinstance(param, DTensor) for param in model.parameters())
 
         move_train_state([model], [optimizer], to_host=False)

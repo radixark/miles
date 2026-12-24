@@ -6,6 +6,7 @@ from .ergo import convert_ergo_to_hf
 from .glm4 import convert_glm4_to_hf
 from .glm4moe import convert_glm4moe_to_hf
 from .glm5_next import convert_glm5_next_to_hf
+from .glm_loop import convert_glm_loop_to_hf
 from .inkling import convert_inkling_to_hf, inkling_piece_group
 from .inkling2 import convert_inkling2_to_hf
 from .kimi_k3 import convert_kimi_k3_to_hf
@@ -64,6 +65,8 @@ def _convert_to_hf_core(args, model_name, name, param):
     model_name = model_name.lower()
     if model_name in {"musesparkconfig", "muse_spark"}:
         converted_named_tensors = convert_muse_spark_1x_to_hf(args, name, param)
+    elif "glmloop" in model_name or "glm_loop" in model_name:
+        converted_named_tensors = convert_glm_loop_to_hf(args, name, param)
     elif "glm5_next" in model_name or "glm5next" in model_name:
         converted_named_tensors = convert_glm5_next_to_hf(args.backend, name, param)
     elif (

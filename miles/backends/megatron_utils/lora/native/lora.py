@@ -28,7 +28,9 @@ def apply_native_lora(model, args):
         parameter.requires_grad = False
     hooked_embedding = _require_grad_on_first_activation(model)
 
-    wrapped = sum(_attach_layer(layer, arch_spec, context) for layer in model.decoder.layers)
+    # A layer without parameters (GLM LoopLM's later-cycle slot) reruns another layer's modules, adapters included.
+    layers = [layer for layer in model.decoder.layers if next(layer.parameters(), None) is not None]
+    wrapped = sum(_attach_layer(layer, arch_spec, context) for layer in layers)
     if arch_spec.lm_head is not None:
         wrapped += arch_spec.lm_head.attach(model, args, context)
     if context.lora.num_slots is not None:

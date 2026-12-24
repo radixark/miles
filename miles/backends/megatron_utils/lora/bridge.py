@@ -188,6 +188,8 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
     provider.moe_router_dtype = args.backend.moe_router_dtype
     provider.moe_router_use_torch_mm = args.backend.moe_router_use_torch_mm
     provider.variable_seq_lengths = True
+    provider.calculate_per_token_loss = args.backend.calculate_per_token_loss
+    provider.moe_shared_expert_overlap = args.backend.moe_shared_expert_overlap
     provider.moe_token_dispatcher_type = "alltoall"
     provider.moe_router_load_balancing_type = "none"
     if args.no_moe_permute_fusion:

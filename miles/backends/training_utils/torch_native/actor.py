@@ -61,6 +61,7 @@ FORWARD_ONLY_KEYS = [
     "tokens",
     "loss_masks",
     "multimodal_train_inputs",
+    "mrope_position_ids",
     "total_lengths",
     "response_lengths",
     "max_seq_lens",
@@ -87,7 +88,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
     hf_config: PretrainedConfig
     tokenizer: PreTrainedTokenizerBase
     ref_runner: StepRunner | None = None
-    align_token_side_channel: Callable[[torch.Tensor, int], torch.Tensor] | None = None
+    # (tensor, pad_value, *, shard_tp) -> this rank's rows; routing_replay binds shard_tp for each replay
+    align_token_side_channel: Callable[..., torch.Tensor] | None = None
     # every rank holds its own slice of the rollout; a backend whose CP peers share one sets this on one of them
     dumps_train_data: bool = True
     # the most samples one microbatch may pack; a backend whose step holds a fixed number of sequences sets it
@@ -315,11 +317,13 @@ class TorchNativeTrainRayActor(TrainRayActor):
             with routing_replay.stage(routing_replay.FALLTHROUGH), self._ref_context():
                 rollout_data.update(self._log_probs(self.ref_runner, data_iterator, scored_microbatches, "ref_"))
         if not skip_actor_forward_only:
-            with routing_replay.stage(routing_replay.log_prob_stage(self.args)):
+            with routing_replay.log_prob_stage(self.args):
                 rollout_data.update(self._log_probs(runner, data_iterator, scored_microbatches))
                 if self.args.score_untrained_samples and "rollout_log_probs" in rollout_data:
                     rollout_data["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diffs(rollout_data)
             routing_replay.rewind()
+            # NCCL allocates outside torch's cache, and the training pass creates communicators of its own
+            clear_memory()
 
         # PaddedRows keeps the per-sample tensors on the host, so their whitening reduces over the gloo group
         on_host = response_layout_type(self.args).sample_device is not None

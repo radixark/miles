@@ -633,7 +633,8 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         configure_fixed_shape_compile=lambda *, num_passes: None,
         has_last_stage=lambda: True,
         parallelism=SimpleNamespace(get_optional_mesh=lambda name: None),
-        engine=SimpleNamespace(load_checkpoint=lambda: None, save_checkpoint=MagicMock()),
+        load_checkpoint=lambda: None,
+        engine=SimpleNamespace(save_checkpoint=MagicMock()),
     )
     for name, value in {
         "compat": SimpleNamespace(install=lambda: None),
@@ -654,7 +655,8 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
     monkeypatch.setattr(titan_actor.TorchtitanTrainRayActor, "_build_weight_updater", lambda *a: None)
     monkeypatch.setattr(titan_actor, "TorchtitanArgsNamespace", SimpleNamespace)
     args = SimpleNamespace(
-        backend=SimpleNamespace(load=None, save=save),
+        backend=SimpleNamespace(load=None, save=save, titan_train_hf_checkpoint=None),
+        multimodal_token_space_processing=False,
         hf_checkpoint="/hf",
         num_rollout=10,
         rollout_batch_size=4,

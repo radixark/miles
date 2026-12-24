@@ -1,0 +1,163 @@
+### 0
+mkdir -p /root/datasets
+
+### 1
+hf download
+  --repo-type dataset zhuzilin/dapo-math-17k
+  --local-dir /root/datasets/dapo-math-17k
+
+### 2
+hf download
+  --repo-type dataset zhuzilin/aime-2024
+  --local-dir /root/datasets/aime-2024
+
+### 3
+pkill -9 sglang; sleep 3; ray stop
+  --force; pkill -9 ray; pkill -9 miles; sleep 3; pkill -9 ray; pkill -9 miles; pkill -9 redis; true; 
+
+### 4
+export PYTHONUNBUFFERED=1 && ray start
+  --head
+  --node-ip-address 127.0.0.1
+  --num-gpus 8
+  --disable-usage-stats
+
+### 5
+pkill -f '^mooncake_master
+  --rpc_port 50051 ' >/dev/null 2>&1 || true; (setsid mooncake_master
+  --rpc_port 50051
+  --metrics_port 0 > /tmp/mooncake_master.log 2>&1 &)
+
+### 6
+nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
+
+### 7
+export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
+  --address="http://127.0.0.1:8265"
+  --runtime-env-json='{"env_vars": {"PYTHONUNBUFFERED": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0", "no_proxy": "127.0.0.1,127.0.0.1", "MASTER_ADDR": "127.0.0.1", "PYTHONPATH": "<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath"}}'
+  -- python3 <REPO_ROOT>/train.py
+  --spec miles_plugins.models.glm_loop.glm_loop get_glm_loop_spec
+  --num-layers 106
+  --moe-layer-freq '[0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]'
+  --num-experts 256
+  --moe-shared-expert-intermediate-size 2048
+  --moe-router-topk 8
+  --moe-grouped-gemm
+  --moe-permute-fusion
+  --moe-ffn-hidden-size 2048
+  --moe-router-score-function sigmoid
+  --moe-router-pre-softmax
+  --moe-router-enable-expert-bias
+  --moe-router-bias-update-rate 0
+  --moe-router-load-balancing-type seq_aux_loss
+  --moe-router-topk-scaling-factor 2.5
+  --moe-aux-loss-coeff 0
+  --moe-router-dtype fp32
+  --make-vocab-size-divisible-by 16
+  --hidden-size 6144
+  --ffn-hidden-size 12288
+  --num-attention-heads 64
+  --disable-bias-linear
+  --swiglu
+  --untie-embeddings-and-output-weights
+  --normalization RMSNorm
+  --vocab-size 154880
+  --position-embedding-type rope
+  --no-position-embedding
+  --rotary-base 8000000
+  --qk-layernorm
+  --multi-latent-attention
+  --q-lora-rank 2048
+  --kv-lora-rank 512
+  --qk-head-dim 192
+  --v-head-dim 256
+  --kv-channels 192
+  --qk-pos-emb-head-dim 64
+  --enable-experimental
+  --hf-checkpoint /root/models/GLM-5.4-BF16
+  --ref-load /root/models/GLM-5.4-BF16
+  --save /root/shared_data/260101-000000-000/checkpoints
+  --save-interval 50 
+  --prompt-data /root/datasets/dapo-math-17k/dapo-math-17k.jsonl
+  --input-key prompt
+  --label-key label
+  --apply-chat-template
+  --rollout-shuffle
+  --rm-type deepscaler
+  --num-rollout 3000
+  --rollout-batch-size 8
+  --n-samples-per-prompt 4
+  --rollout-max-response-len 1024
+  --rollout-temperature 1
+  --global-batch-size 32
+  --balance-data  
+  --seq-length 8192
+  --tensor-model-parallel-size 2
+  --sequence-parallel
+  --pipeline-model-parallel-size 1
+  --context-parallel-size 4
+  --allgather-cp
+  --expert-model-parallel-size 32
+  --expert-tensor-parallel-size 1
+  --moe-token-dispatcher-type alltoall
+  --micro-batch-size 1
+  --qkv-format thd
+  --recompute-granularity full
+  --recompute-method uniform
+  --recompute-num-layers 1
+  --attention-dropout 0.0
+  --hidden-dropout 0.0
+  --attention-softmax-in-fp32
+  --attention-backend flash
+  --accumulate-allreduce-grads-in-fp32
+  --update-weight-buffer-size 536870912
+  --train-env-vars '{"NCCL_PXN_DISABLE": "1"}' 
+  --advantage-estimator grpo
+  --kl-loss-coef 0.00
+  --kl-coef 0.00
+  --entropy-coef 0.00
+  --eps-clip 0.2
+  --eps-clip-high 0.28
+  --use-rollout-routing-replay 
+  --optimizer adam
+  --lr 1e-05
+  --lr-decay-style constant
+  --weight-decay 0.1
+  --adam-beta1 0.9
+  --adam-beta2 0.98 
+  --lora-rank 16
+  --lora-alpha 32
+  --target-modules model.language_model.layers.*.self_attn.q_a_proj,model.language_model.layers.*.self_attn.q_b_proj,model.language_model.layers.*.self_attn.kv_a_proj_with_mqa,model.language_model.layers.*.self_attn.o_proj,model.language_model.layers.*.mlp.gate_proj,model.language_model.layers.*.mlp.up_proj,model.language_model.layers.*.mlp.down_proj,model.language_model.layers.*.mlp.shared_experts.gate_proj,model.language_model.layers.*.mlp.shared_experts.up_proj,model.language_model.layers.*.mlp.shared_experts.down_proj
+  --lora-base-cpu-backup
+  --check-lora-weight-equal 
+  --rollout-num-gpus-per-engine 32
+  --sglang-decode-log-interval 1000
+  --sglang-mem-fraction-static 0.7
+  --sglang-attn-dp-size 32
+  --sglang-ep-size 32
+  --sglang-moe-dense-tp-size 1
+  --sglang-enable-dp-lm-head
+  --sglang-router-policy consistent_hashing
+  --sglang-dsa-topk-backend flashinfer
+  --sglang-mm-attention-backend triton_attn
+  --sglang-max-total-tokens 65536
+  --sglang-cuda-graph-max-bs-decode 64
+  --sglang-lora-backend triton
+  --sglang-max-lora-rank 16
+  --sglang-moe-runner-backend triton
+  --sglang-disable-shared-experts-fusion
+  --sglang-kv-cache-dtype bfloat16
+  --sglang-swa-full-tokens-ratio 0.16 
+  --actor-num-nodes 4
+  --actor-num-gpus-per-node 8
+  --num-gpus-per-node 8
+  --colocate
+  --object-store-backend mooncake
+  --mooncake-store-init-kwargs '{"protocol": "tcp", "master_server_address": "127.0.0.1:50051", "global_segment_size": "32gb", "local_buffer_size": "2gb"}'
+  --use-output-store 
+  --use-wandb
+  --wandb-project miles-run_glm_loop_754b_lora
+  --wandb-group 260101-000000-000
+  --wandb-key 'frozen-wandb-api-key'
+  --disable-wandb-random-suffix   
+  --deploy-component all

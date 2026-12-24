@@ -87,7 +87,8 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
         assert adapter is None, "the torchtitan backend trains a single LoRA adapter"
         for name, tensor in hf_adapter_weights(self.model, complete_across_pp=self.placement.gather_pp):
             if materialize:
-                yield [(name, tensor)]
+                # the engine serves adapters in bf16, so the fp32 masters would only double what is sent and hashed
+                yield [(name, tensor.to(torch.bfloat16))]
 
 
 def hf_weights(
@@ -126,15 +127,33 @@ def hf_weights(
 def hf_adapter_weights(trainer, *, complete_across_pp: bool) -> Iterator[tuple[str, torch.Tensor]]:
     """The LoRA adapter as HF PEFT tensors, gathered like the base weights. Only the adapter
     tensors visit the GPU, so an offloaded frozen base stays on the host."""
+    sd_adapter = _state_dict_adapter(trainer)
     adapter_state = {
         k: v.to(current_platform.current_device())
         for part in trainer.model_parts
         for k, v in part.state_dict().items()
         if lora_names.is_adapter_key(k)
     }
-    adapter = dict(lora_names.iter_hf_adapter_tensors(_state_dict_adapter(trainer), adapter_state))
     layout = _StageLayout.from_trainer(trainer, complete_across_pp=complete_across_pp)
-    yield from layout.stream(adapter)
+
+    dense = {k: v for k, v in adapter_state.items() if _GROUPED_EXPERTS not in k}
+    yield from layout.stream(dict(lora_names.iter_hf_adapter_tensors(sd_adapter, dense)))
+
+    # the routed experts' adapters are named with every expert in one tensor, so each projection's pair is gathered
+    # whole first; one projection at a time keeps a single pair of whole tensors on the device
+    mine = sorted({lora_names.split_adapter_key(k)[0] for k in adapter_state if _GROUPED_EXPERTS in k})
+    everyone: list = [None] * layout.world
+    dist.all_gather_object(everyone, mine)
+    for projection in sorted(set().union(*everyone)):
+        whole = (
+            {
+                key: gather_full_param(adapter_state[key])
+                for key in (f"{projection}.lora_a.weight", f"{projection}.lora_b.weight")
+            }
+            if projection in mine
+            else {}
+        )
+        yield from layout.stream(dict(lora_names.iter_hf_adapter_tensors(sd_adapter, whole)))
 
 
 def _state_dict_adapter(trainer):

@@ -6,8 +6,10 @@ import torch.nn as nn
 from miles.platforms import current_platform
 
 
-def _to_pinned_host(tensor: torch.Tensor) -> torch.Tensor:
-    return torch.empty_like(tensor, device="cpu", pin_memory=True).copy_(tensor, non_blocking=True)
+def _to_host(tensor: torch.Tensor) -> torch.Tensor:
+    # pageable on purpose: torch's pinned host allocator rounds every block up to a power of two and keeps freed
+    # blocks cached, so a pinned copy takes about a third more host memory and stays allocated after wake_up
+    return tensor.to("cpu")
 
 
 def _to_device(tensor: torch.Tensor) -> torch.Tensor:
@@ -26,7 +28,7 @@ def _map_optimizer_state(optimizers: Iterable[torch.optim.Optimizer], fn: Callab
 def move_train_state(
     model_parts: list[nn.Module], optimizers: Iterable[torch.optim.Optimizer], *, to_host: bool
 ) -> None:
-    fn = _to_pinned_host if to_host else _to_device
+    fn = _to_host if to_host else _to_device
     for module in model_parts:
         module._apply(fn)
     _map_optimizer_state(optimizers, fn)

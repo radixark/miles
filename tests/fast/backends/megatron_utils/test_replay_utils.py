@@ -48,3 +48,13 @@ def test_routers_that_do_not_match_the_moe_layers_fail(monkeypatch):
 
     with pytest.raises(ValueError, match=r"1 routers registered .* layers \[1, 2\]"):
         assign_routed_experts_streams([Replay()], models)
+
+
+def test_replays_the_model_numbered_keep_their_streams(monkeypatch):
+    # GLM LoopLM through Megatron-Bridge: a loop layer's router has one replay per cycle, numbered by the engine's slot.
+    models = _models(monkeypatch, [0, 1, 1], num_layers=3, stages=[(0, 3)])
+    replays = [Replay(stream_idx=stream) for stream in (1, 2, 4)]
+
+    assign_routed_experts_streams(replays, models)
+
+    assert [replay.stream_idx for replay in replays] == [1, 2, 4]
