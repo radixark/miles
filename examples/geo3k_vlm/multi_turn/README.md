@@ -77,9 +77,17 @@ To wire a token-space launcher onto `session_rollout.py`, omit `--apply-chat-tem
 
 This requires an SGLang build with the token-space processor and `--shared-media-dir` mounted by every SGLang engine and trainer rank (or `--inline-media` without a shared directory). Existing Qwen launchers above remain on `rollout.py`.
 
+For DeepSeek-V4.1 in token space, [`run_geo3k_deepseek_v4_1_multi_turn.py`](run_geo3k_deepseek_v4_1_multi_turn.py) packages the colocated BF16 LoRA recipe (`rank=16`, `alpha=32`, `lr=3e-5`, `batch=32x8=256`, `--max-seq-len 6144 --session-fit-max-seq-len`, `--tito-model deepseekv41`, R3, deterministic mode) on top of `session_rollout.py`:
+
+```bash
+python examples/geo3k_vlm/multi_turn/run_geo3k_deepseek_v4_1_multi_turn.py \
+  --hf-checkpoint /root/models/DeepSeek-V4.1-bf16-mm
+```
+
 ## What each file does
 - `examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn.py`: downloads model, sets training/rollout args, and launches the run.
 - `examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn_token_space.py`: the same run for Qwen3.5-35B-A3B in token space.
+- `examples/geo3k_vlm/multi_turn/run_geo3k_deepseek_v4_1_multi_turn.py`: launches DeepSeek-V4.1 multi-turn geo3k LoRA RL in token space through Miles Session Server v2 (`--tito-model deepseekv41`).
 - `examples/geo3k_vlm/multi_turn/geo3k_vlm_multi_turn_config.yaml`: specifies `max_turns` and `rollout_interaction_env_path` for the multi-turn rollout.
 - `examples/geo3k_vlm/multi_turn/session_rollout.py`: TITO session-server generate wrapper and OpenAI chat agent bridging `env_geo3k` onto `/v1/chat/completions` in token space.
 - `examples/geo3k_vlm/multi_turn/rollout.py`: custom multi-turn rollout that calls SGLang for token generation, builds loss masks/log_probs, enforces max_turns, and early-stops on max_new_tokens.
