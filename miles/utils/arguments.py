@@ -2002,6 +2002,14 @@ def miles_validate_args(args):
         ), "tpu-sync weight transfer does not support pipeline parallelism yet."
         assert not args.enable_mtp_training, "tpu-sync weight transfer does not support MTP training yet."
 
+    if args.tpu_sync_return_after_d2h:
+        assert (
+            args.update_weight_transfer_mode == "tpu-delta"
+        ), "--tpu-sync-return-after-d2h currently requires --update-weight-transfer-mode tpu-delta."
+        assert (
+            not args.fully_async
+        ), "--tpu-sync-return-after-d2h is not supported with --fully-async yet; background install must complete before the next drain reads weight_version."
+
     if args.update_weight_transfer_mode == "ici":
         assert (
             args.train_backend == "torchtitan"

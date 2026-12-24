@@ -64,6 +64,7 @@ class WeightUpdateOutput:
     failed_cell_ids: tuple[str, ...]
     debug_trainer_load_state_timestamp: float | None = None
     debug_weight_update_id: str | None = None
+    pending_weight_update: bool = False
 
     @classmethod
     def merge(cls, outputs: list["WeightUpdateOutput"]) -> "WeightUpdateOutput":
@@ -75,6 +76,9 @@ class WeightUpdateOutput:
         assert len(failed_cell_ids) == len(
             set(failed_cell_ids)
         ), f"a cell failed under more than one trainer cell: {failed_cell_ids}"
+        assert not any(
+            output.pending_weight_update for output in outputs
+        ), "cannot merge pending background weight updates across trainer cells"
         [weight_version] = weight_versions or {None}
         return cls(weight_version=weight_version, failed_cell_ids=tuple(failed_cell_ids))
 
@@ -374,6 +378,11 @@ class TrainRayActor(NodeProbeMixin):
         if self.weight_updater is None:
             return None
         return self.weight_updater.finalize_weights_export(export_dir, wait=wait)
+
+    def wait_pending_weight_update(self) -> None:
+        """Block until any background weight transfer settles and surface its errors."""
+        if self.weight_updater is not None:
+            self.weight_updater.wait_pending_sync()
 
     @abc.abstractmethod
     def _get_parallel_config(self):

@@ -515,40 +515,76 @@ def _assert_external_trainer_in_run(identity: DeploymentIdentity, *, args, train
     ), f"{TRAINER_CONTROLLER_ADDRS_FLAG} keys trainer {identity.trainer_id!r} under {trainer_id!r}"
 
 
-# TODO: move (when reorganizing files)
-async def update_weights(
+class PendingWeightUpdate:
+    """Deferred end_update_weights + rollout version commit for a background weight transfer."""
+
+    def __init__(
+        self,
+        *,
+        args,
+        actor_model,
+        rollout_executor,
+        inference_controller: BaseWorkerHandle,
+        info: UpdatableEngines,
+        output: WeightUpdateOutput,
+        rollout_id: int | None,
+        trainer_model_id: str | None,
+        replay_checkpoint_dir: str | None,
+    ) -> None:
+        self._args = args
+        self._actor_model = actor_model
+        self._rollout_executor = rollout_executor
+        self._inference_controller = inference_controller
+        self._info = info
+        self._output = output
+        self._rollout_id = rollout_id
+        self._trainer_model_id = trainer_model_id
+        self._replay_checkpoint_dir = replay_checkpoint_dir
+        self._settle_task: asyncio.Task[None] | None = None
+
+    @property
+    def done(self) -> bool:
+        return self._settle_task is not None and self._settle_task.done()
+
+    async def _run_settle(self) -> None:
+        try:
+            await self._actor_model.wait_pending_weight_update()
+        except BaseException:
+            if self._replay_checkpoint_dir is not None:
+                shutil.rmtree(self._replay_checkpoint_dir, ignore_errors=True)
+            await self._inference_controller.abort_update_weights()
+            raise
+        await _finalize_update_weights(
+            self._args,
+            self._rollout_executor,
+            self._inference_controller,
+            info=self._info,
+            output=self._output,
+            rollout_id=self._rollout_id,
+            trainer_model_id=self._trainer_model_id,
+            replay_checkpoint_dir=self._replay_checkpoint_dir,
+        )
+
+    async def settle(self) -> None:
+        if self._settle_task is None:
+            self._settle_task = asyncio.create_task(self._run_settle())
+        if self._settle_task.done():
+            self._settle_task.result()
+            return
+        await asyncio.shield(self._settle_task)
+
+
+async def _finalize_update_weights(
     args,
-    actor_model,
     rollout_executor,
     inference_controller: BaseWorkerHandle,
     *,
-    rollout_id: int | None = None,
-    trainer_model_id: str | None = None,
-    export_dir: str | None = None,
+    info: UpdatableEngines,
+    output: WeightUpdateOutput,
+    rollout_id: int | None,
+    trainer_model_id: str | None,
+    replay_checkpoint_dir: str | None,
 ) -> None:
-    if rollout_id is not None:
-        await reach_fault_hook_async(
-            FaultHookName.ORCHESTRATOR_STEP_END, rollout_id=rollout_id, trainer_model_id=trainer_model_id
-        )
-
-    info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
-    replay_checkpoint_dir = None
-    try:
-        output: WeightUpdateOutput = await actor_model.update_weights(
-            info=info, rollout_id=rollout_id, export_dir=export_dir
-        )
-        if args.check_weight_update_replay_dir is not None and output.weight_version is not None:
-            replay_checkpoint_dir = os.path.join(
-                args.check_weight_update_replay_dir, f"weight_v{output.weight_version}"
-            )
-            # the id only names a default export path, which `path` overrides
-            await actor_model.export_hf(0 if rollout_id is None else rollout_id, replay_checkpoint_dir)
-    except BaseException:
-        if replay_checkpoint_dir is not None:
-            # a failed export may have written part of the checkpoint, or nothing
-            shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
-        await inference_controller.abort_update_weights()
-        raise
     try:
         checksum_results = await inference_controller.end_update_weights(
             snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
@@ -579,6 +615,65 @@ async def update_weights(
 
     if output.weight_version is not None:
         await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
+
+
+# TODO: move (when reorganizing files)
+async def update_weights(
+    args,
+    actor_model,
+    rollout_executor,
+    inference_controller: BaseWorkerHandle,
+    *,
+    rollout_id: int | None = None,
+    trainer_model_id: str | None = None,
+    export_dir: str | None = None,
+) -> PendingWeightUpdate | None:
+    if rollout_id is not None:
+        await reach_fault_hook_async(
+            FaultHookName.ORCHESTRATOR_STEP_END, rollout_id=rollout_id, trainer_model_id=trainer_model_id
+        )
+
+    info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
+    replay_checkpoint_dir = None
+    try:
+        output: WeightUpdateOutput = await actor_model.update_weights(
+            info=info, rollout_id=rollout_id, export_dir=export_dir
+        )
+        if args.check_weight_update_replay_dir is not None and output.weight_version is not None:
+            replay_checkpoint_dir = os.path.join(
+                args.check_weight_update_replay_dir, f"weight_v{output.weight_version}"
+            )
+            # the id only names a default export path, which `path` overrides
+            await actor_model.export_hf(0 if rollout_id is None else rollout_id, replay_checkpoint_dir)
+    except BaseException:
+        if replay_checkpoint_dir is not None:
+            # a failed export may have written part of the checkpoint, or nothing
+            shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
+        await inference_controller.abort_update_weights()
+        raise
+    if output.pending_weight_update:
+        return PendingWeightUpdate(
+            args=args,
+            actor_model=actor_model,
+            rollout_executor=rollout_executor,
+            inference_controller=inference_controller,
+            info=info,
+            output=output,
+            rollout_id=rollout_id,
+            trainer_model_id=trainer_model_id,
+            replay_checkpoint_dir=replay_checkpoint_dir,
+        )
+    await _finalize_update_weights(
+        args,
+        rollout_executor,
+        inference_controller,
+        info=info,
+        output=output,
+        rollout_id=rollout_id,
+        trainer_model_id=trainer_model_id,
+        replay_checkpoint_dir=replay_checkpoint_dir,
+    )
+    return None
 
 
 def _log_inference_engine_weight_checksums(

@@ -547,6 +547,12 @@ class TrainerController:
 
         return output
 
+    async def wait_pending_weight_update(self) -> None:
+        """Wait until any background weight transfer launched by update_weights settles."""
+        if not get_weight_transfer_protocol_class(self.args).supports_background_sync:
+            return
+        await self._execute_first_alive("wait_pending_weight_update", timeout=self.args.update_weights_timeout)
+
     async def _update_weights_on_first_alive_cell(
         self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None
     ) -> WeightUpdateOutput:

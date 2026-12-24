@@ -45,6 +45,8 @@ class WeightTransferProtocol(ABC):
     # A sync that failed on one trainer cell can be sent again from another, whose protocol instance is new.
     # False for a protocol whose receivers cannot be brought back to a point a new sender knows.
     supports_sender_failover: ClassVar[bool] = True
+    # Whether this protocol can launch a background transfer that settles via ``wait_pending_sync``.
+    supports_background_sync: ClassVar[bool] = False
     # --save-engine-weights-format values this protocol writes itself; "hf" (the update's own buckets) needs none.
     engine_weights_formats: ClassVar[tuple[str, ...]] = ()
     needs_base_resync_for_lora: bool = False
@@ -100,6 +102,14 @@ class WeightTransferProtocol(ABC):
         """This rank's writer of an engine weights export in ``format``, one of ``engine_weights_formats``, for the
         update about to run."""
         raise NotImplementedError
+
+    @property
+    def has_pending_sync(self) -> bool:
+        """Whether a background weight transfer launched by an earlier sync is still in flight."""
+        return False
+
+    def wait_pending_sync(self) -> None:  # noqa: B027 — optional hook
+        """Block until any background weight transfer settles and surface its errors across all ranks."""
 
     def pop_metrics(self) -> dict[str, float]:
         metrics, self.update_weight_metrics = self.update_weight_metrics, {}
