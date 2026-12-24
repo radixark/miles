@@ -1,15 +1,31 @@
-"""Temporary partial-model CI for Kimi-K3.1 (layers 0-3, first 64 experts; the K3 4-layer-64expert cut).
+"""Partial-model LoRA CI for Kimi-K3.1 (layers 0-3, first 64 experts) with R3 and rollout indexer replay.
 
-Run by hand on an 8-GPU H200 host; no CI job collects tests/manual. Two prerequisites keep it out of CI: the
-partial is not on the Hub (stage the MXFP4 export at <model_dir>/Kimi-K3.1-4layer-64experts), and SGLang must
-carry Kimi-K3.1 DSA with a BF16 KV cache and indexer top-k capture under TP attention.
 dapo-math with 4096-token responses runs most samples past the 2048-key DSA top-k; rollout and trainer
 share BF16 experts and KV, and R3 plus indexer replay pin the discrete selections.
 """
 
 import os
 
-from scripts.run_kimi_k3 import ScriptArgs, _download_dataset, _prepare_bf16, _prepare_torch_dist, _train
+from scripts.run_kimi_k3 import ScriptArgs, _prepare_bf16, _prepare_download, _prepare_torch_dist, _train
+from tests.ci.ci_register import register_cuda_ci
+from tests.ci.metric_history import register_ci_gate
+
+register_cuda_ci(
+    est_time=1000,
+    suite="stage-c-8-gpu-h200",
+    labels=["megatron", "model-scripts", "lora"],
+    hardware=["hopper"],
+    num_gpus=8,
+)
+
+register_ci_gate(metric_key="train/grad_norm")
+register_ci_gate(metric_key="train/ppo_kl")
+register_ci_gate(metric_key="train/train_rollout_logprob_abs_diff")
+register_ci_gate(metric_key="train/train_rollout_kl")
+# deterministic_random scores each sample by a hash bit, so raw_reward is a coin flip over 16
+# samples with nothing to regress; track it instead of judging it
+register_ci_gate(metric_key="rollout/raw_reward", constraint=None)
+register_ci_gate(metric_key="perf/actor_train_mfu")
 
 
 def _args() -> ScriptArgs:
@@ -19,7 +35,7 @@ def _args() -> ScriptArgs:
         mode="normal",
         task="dapo-math",
         # the pruned model scores 0 on dapo-math, which zeroes every advantage; a fixed pseudo-random
-        # reward keeps the weights moving so the weight sync carries real deltas
+        # reward keeps the adapter moving so the weight sync carries real deltas
         reward_model="deterministic_random",
         hardware="H200",
         num_nodes=1,
@@ -50,7 +66,7 @@ def _args() -> ScriptArgs:
 
 
 def prepare(args: ScriptArgs):
-    _download_dataset(args)
+    _prepare_download(args)
     _prepare_bf16(args)
     _prepare_torch_dist(args)
 
