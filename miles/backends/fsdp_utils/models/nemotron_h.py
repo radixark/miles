@@ -1,22 +1,79 @@
 """Reset NemotronH Mamba2 (conv+SSM) and attention state at packed-document boundaries (FSDP packing).
 
-NemotronH is a Mamba2/attention hybrid; both are stateful and bleed across documents packed into one
-forward row, which dominates its train/rollout logprob gap. We derive per-doc boundaries from
-position_ids and feed seq_idx to the mixer's un-fused conv/scan kernels + run attention as varlen
-flash-attn with cu_seqlens, so each doc stays isolated. Boundaries are stashed from the CausalLM
-forward (position_ids don't reach the mixers otherwise). No-op when not packing.
+Transformers 5.19 receives boundaries from the architecture adapter. Its torch reference kernels
+ignore seq_idx, so run those mixers per document. Legacy mixers with cuda_kernels_forward instead
+need the position_ids patch below.
 """
 
 import functools
+import inspect
+import itertools
 import logging
 import sys
 
-from ..adaptations.packing import packed_seq_context
+import torch
+
+from miles.backends.fsdp_utils.adaptations.packing import HF_PACKING_KWARG_NAMES, packed_seq_context
 
 logger = logging.getLogger(__name__)
 
 # Set per attention-mixer instance by plugins/hf_kernels/binders.py; read per forward.
 HUB_VARLEN_ATTR = "_hub_flash_attn_varlen_func"
+
+
+def _has_packed_mamba_kernels():
+    """Mirror HF 5.19's import and keyword filtering. Package metadata alone misses broken extensions."""
+    try:
+        from causal_conv1d import causal_conv1d_fn
+        from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined, mamba_split_conv1d_scan_combined
+
+        kernels = (causal_conv1d_fn, mamba_chunk_scan_combined, mamba_split_conv1d_scan_combined)
+        return all("seq_idx" in inspect.signature(fn).parameters for fn in kernels)
+    except Exception as exc:
+        # Transformers also falls back on binary incompatibilities, including OSError and RuntimeError.
+        logger.info("[fsdp] Cannot load native NemotronH packing kernels: %s", exc)
+        return False
+
+
+def isolate_torch_mamba_documents(model):
+    """Keep the native fast path untouched when its kernels can consume document IDs."""
+    if _has_packed_mamba_kernels():
+        return
+
+    from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMamba2Mixer
+
+    for mixer in model.modules():
+        if isinstance(mixer, NemotronHMamba2Mixer) and not getattr(
+            mixer.forward, "_splits_documents", False
+        ):  # config-access-exempt: the per-instance wrapper marks itself for repeated setup
+            mixer.forward = _split_mamba_documents(mixer.forward)
+
+
+def _split_mamba_documents(forward):
+    @functools.wraps(forward)
+    def wrapped(hidden_states, cache_params=None, attention_mask=None, **kwargs):
+        cu = kwargs.get("cu_seq_lens_q")
+        if cu is None or cache_params is not None or kwargs.get("seq_idx") is None:
+            return forward(hidden_states, cache_params=cache_params, attention_mask=attention_mask, **kwargs)
+
+        # HF's torch convolution and scan have no seq_idx argument. Start each with empty state
+        # while keeping the rest of the model packed, including attention and the output head.
+        extra = {k: v for k, v in kwargs.items() if k not in HF_PACKING_KWARG_NAMES}
+        if cu.numel() == 2:
+            return forward(hidden_states, attention_mask=attention_mask, **extra)
+        if not cu.is_cpu:
+            raise RuntimeError(
+                "Packed NemotronH on an accelerator requires working causal-conv1d and mamba-ssm kernels "
+                "with seq_idx support. Check that their extensions load in the training environment."
+            )
+        outputs = []
+        for start, end in itertools.pairwise(cu.tolist()):
+            mask = attention_mask[:, start:end] if attention_mask is not None else None
+            outputs.append(forward(hidden_states[:, start:end].contiguous(), attention_mask=mask, **extra))
+        return torch.cat(outputs, dim=1)
+
+    wrapped._splits_documents = True
+    return wrapped
 
 
 def _inject_seq_idx(fn, seq_idx):
