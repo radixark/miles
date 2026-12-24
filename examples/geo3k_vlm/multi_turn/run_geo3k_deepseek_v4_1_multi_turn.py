@@ -73,7 +73,6 @@ class ScriptArgs(U.ExecuteTrainConfig):
     thinking_mode: Literal["chat", "thinking"] = "chat"
     rollout_temperature: float = 0.8
 
-    max_tokens_per_gpu: int = 16384
     recompute: Literal["none", "full", "selective"] = "full"
     grad_reduce_bf16: bool = False
     check_weight_update: bool = True
@@ -241,7 +240,7 @@ def execute(args: ScriptArgs):
         "--adam-beta2 0.98 "
     )
 
-    perf_args = _parallel_args(args) + f"--micro-batch-size 1 --max-tokens-per-gpu {args.max_tokens_per_gpu} "
+    perf_args = _parallel_args(args) + "--micro-batch-size 1 "
 
     engine_gpus = args.rollout_gpus_per_engine or args.num_gpus_per_node
     sglang_args = (
@@ -251,6 +250,7 @@ def execute(args: ScriptArgs):
         f"--sglang-ep-size {engine_gpus} "
         "--sglang-attention-backend dsv4 "
         "--sglang-moe-runner-backend auto "
+        "--sglang-reasoning-parser deepseek-v41 "
         f"{f'--sglang-cuda-graph-max-bs-decode {args.sglang_cuda_graph_max_bs} ' if args.sglang_cuda_graph else '--sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph '}"
         f"--sglang-max-running-requests {args.sglang_max_running_requests} "
         f"{'' if args.sglang_radix_cache else '--sglang-disable-radix-cache '}"

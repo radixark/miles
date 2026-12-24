@@ -145,14 +145,14 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --sequence-parallel
   --expert-model-parallel-size 8
   --expert-tensor-parallel-size 1
-  --micro-batch-size 1
-  --max-tokens-per-gpu 16384 
+  --micro-batch-size 1 
   --rollout-num-gpus-per-engine 8
   --sglang-tp-size 8
   --sglang-dp-size 1
   --sglang-ep-size 8
   --sglang-attention-backend dsv4
   --sglang-moe-runner-backend auto
+  --sglang-reasoning-parser deepseek-v41
   --sglang-cuda-graph-max-bs-decode 128
   --sglang-max-running-requests 128
   --sglang-disable-radix-cache
