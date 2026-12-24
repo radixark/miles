@@ -42,6 +42,7 @@ from miles.utils.async_utils import Disposer, eager_create_task
 from miles.utils.audit_utils.checksum_utils import (
     ChecksumCollectionFailure,
     InferenceEngineChecksumSnapshot,
+    describe_inference_engine_layout,
     merge_inference_engine_ranks,
 )
 from miles.utils.audit_utils.event_logger import checkpoint as event_logger_checkpoint
@@ -626,6 +627,7 @@ def _log_inference_engine_weight_checksums(
                             cell_id=meta.cell_id,
                             workers_hash=meta.workers_hash,
                             tensor_checksums=merge_inference_engine_ranks(body),
+                            layout=describe_inference_engine_layout(body),
                         )
                         for meta, body in checksum_results
                         if published.get(meta.cell_id) == meta.workers_hash

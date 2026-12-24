@@ -133,6 +133,29 @@ class TestCheck:
         assert issue.debug_trainer_load_state_timestamp == 0.0
         assert issue.trainer_model_id is None
 
+    def test_versions_are_compared_within_one_engine_layout(self) -> None:
+        """When the first engine of a mixed run is lost, the next one splits the tensors another way; that is no change
+        of the tensor set, and a tensor that stays stale on either layout is still named."""
+        tp1, tp2 = "tp1-dp1-pp1", "tp2-dp1-pp1"
+
+        def version(number: int, cells: dict[str, dict[str, str]]) -> InferenceEngineWeightChecksumEvent:
+            return make_checksum(
+                second=float(number),
+                update_id=f"u{number}",
+                weight_version=number,
+                snapshots={cell_id: (f"hash-{cell_id}", tensors) for cell_id, tensors in cells.items()},
+                layouts={"a": tp1, "b": tp2},
+            )
+
+        both = version(1, {"a": {"rank0/w": "1"}, "b": {"rank0/w": "1a", "rank1/w": "1b"}})
+        only_b = version(2, {"b": {"rank0/w": "2a", "rank1/w": "2b"}})
+        b_half_stale = version(3, {"b": {"rank0/w": "3a", "rank1/w": "2b"}})
+
+        assert check(_settled(both, only_b)) == []
+
+        [issue] = check(_settled(both, only_b, b_half_stale))
+        assert (issue.engine_layout, issue.weight_version_before, issue.kind) == (tp2, 2, "unchanged_tensors")
+
     def test_a_single_version_has_nothing_to_compare(self) -> None:
         """One published version is not a movement failure."""
         assert check(_settled(_version(1, {"w": "1"}))) == []

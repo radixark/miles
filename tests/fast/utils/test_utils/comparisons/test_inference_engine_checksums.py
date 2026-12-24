@@ -49,7 +49,11 @@ def _source_of(model_id: str | None) -> SimpleProcessIdentity | TrainerControlle
 
 
 def _partial(
-    *, rollout_id: int, engine_checksums: list[dict[str, str]], trainer_model_id: str | None = None
+    *,
+    rollout_id: int,
+    engine_checksums: list[dict[str, str]],
+    trainer_model_id: str | None = None,
+    layouts: list[str] | None = None,
 ) -> dict[str, Any]:
     return dict(
         rollout_id=rollout_id,
@@ -58,7 +62,12 @@ def _partial(
         debug_trainer_load_state_timestamp=0.0,
         debug_weight_update_id=f"update-{rollout_id + 1}",
         engine_snapshots=[
-            dict(cell_id=f"cell-{index}", workers_hash=f"incarnation-{index}", tensor_checksums=checksums)
+            dict(
+                cell_id=f"cell-{index}",
+                workers_hash=f"incarnation-{index}",
+                tensor_checksums=checksums,
+                layout=layouts[index] if layouts else "",
+            )
             for index, checksums in enumerate(engine_checksums)
         ],
     )
@@ -154,7 +163,7 @@ class TestCompareInferenceEngineChecksums:
             tmp_path / "target", [_partial(rollout_id=1, engine_checksums=[{"rank0/w": "aaa"}])]
         )
 
-        with pytest.raises(AssertionError, match=r"\(model_id, weight_version\) sets differ"):
+        with pytest.raises(AssertionError, match=r"\(model_id, weight_version, layout\) sets differ"):
             compare_inference_engine_checksums(str(tmp_path / "baseline"), str(tmp_path / "target"))
 
     def test_empty_baseline_fails(self, tmp_path: Path) -> None:
@@ -208,7 +217,7 @@ class TestSeveralPolicies:
             model_id="b",
         )
 
-        with pytest.raises(AssertionError, match=r"baseline/b/version_2 vs target/b/version_2"):
+        with pytest.raises(AssertionError, match=r"baseline/b/version_2/ vs target/b/version_2/"):
             compare_inference_engine_checksums(str(tmp_path / "baseline"), str(tmp_path / "target"))
 
     def test_the_writers_identity_no_longer_decides_which_policy_an_event_belongs_to(self, tmp_path: Path) -> None:
@@ -270,7 +279,7 @@ class TestPublishedVersionKeys:
         )
         _write_inference_engine_events(tmp_path / "target", [self._at(rollout_id=1, weight_version=2, checksum="a")])
 
-        with pytest.raises(AssertionError, match=r"Conflicting checksums for \(None, 2\)"):
+        with pytest.raises(AssertionError, match=r"Conflicting checksums for \(None, 2, ''\)"):
             compare_inference_engine_checksums(str(tmp_path / "baseline"), str(tmp_path / "target"))
 
 
@@ -294,6 +303,42 @@ class TestLogsPredatingTheTrainerModelIdField:
 
         with pytest.raises(AssertionError, match=r"key rank0/w"):
             compare_inference_engine_checksums(str(tmp_path / "baseline"), str(tmp_path / "target"))
+
+
+class TestMixedEngineLayouts:
+    LAYOUTS = ["tp1-dp1-pp1", "tp2-dp1-pp1"]
+
+    def _write(self, side_dir: Path, *versions: list[dict[str, str]]) -> None:
+        _write_inference_engine_events(
+            side_dir,
+            [
+                _partial(rollout_id=rollout_id, engine_checksums=checksums, layouts=self.LAYOUTS)
+                for rollout_id, checksums in enumerate(versions)
+            ],
+        )
+
+    def test_a_difference_on_any_layout_fails_the_comparison(self, tmp_path: Path) -> None:
+        """One representative of the whole run left every other layout unchecked."""
+        self._write(tmp_path / "baseline", [{"rank0/w": "whole"}, {"rank0/w": "a", "rank1/w": "b"}])
+        self._write(tmp_path / "same", [{"rank0/w": "whole"}, {"rank0/w": "a", "rank1/w": "b"}])
+        self._write(tmp_path / "other", [{"rank0/w": "whole"}, {"rank0/w": "a", "rank1/w": "z"}])
+
+        compare_inference_engine_checksums(str(tmp_path / "baseline"), str(tmp_path / "same"))
+        with pytest.raises(AssertionError, match="key rank1/w: b != z"):
+            compare_inference_engine_checksums(str(tmp_path / "baseline"), str(tmp_path / "other"))
+
+    @pytest.mark.parametrize("moved", [set(), {0}, {1}, {0, 1}], ids=["neither", "tp1", "tp2", "both"])
+    def test_the_engines_of_every_layout_have_to_move(self, tmp_path: Path, moved: set[int]) -> None:
+        """Two layouts differ in every run, and one that moves must not hide one that does not."""
+        before = [{"rank0/w": "whole"}, {"rank0/w": "a", "rank1/w": "b"}]
+        after = [{"rank0/w": "new"}, {"rank0/w": "c", "rank1/w": "d"}]
+        self._write(tmp_path / "run", before, [(after if index in moved else before)[index] for index in range(2)])
+
+        if moved == {0, 1}:
+            assert_engine_weights_moved(side="target", dump_dir=str(tmp_path / "run"))
+        else:
+            with pytest.raises(AssertionError, match="byte-identical engine weights"):
+                assert_engine_weights_moved(side="target", dump_dir=str(tmp_path / "run"))
 
 
 class TestAssertEngineWeightsMoved:
