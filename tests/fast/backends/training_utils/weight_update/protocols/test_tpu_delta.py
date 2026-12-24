@@ -1,0 +1,760 @@
+"""CPU unit tests for UpdateWeightTpuDelta protocol, gap_byteplane codec, and routing."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import socketserver
+import threading
+import time
+import urllib.error
+import urllib.request
+from argparse import Namespace
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import torch
+
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
+from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
+from miles.backends.training_utils.weight_update.protocols import tpu_delta as proto_mod
+from miles.backends.training_utils.weight_update.protocols.tpu_delta import (
+    UpdateWeightTpuDelta,
+    _assert_engines_serve_bf16,
+    _RegistrationServer,
+    _route_shard,
+)
+from miles.backends.training_utils.weight_update.protocols.tpu_sync import _ShardBlock
+from miles.utils import arguments, gap_byteplane
+from miles.utils.distributed_utils import RanksFailedError
+
+
+def _args(**overrides) -> Namespace:
+    defaults = dict(
+        update_weight_transfer_mode="tpu-delta",
+        custom_weight_transfer_protocol_path=None,
+        colocate=False,
+        lora_rank=0,
+        train_backend="torchtitan",
+        prefill_num_servers=None,
+        pipeline_model_parallel_size=1,
+        sglang_speculative_algorithm=None,
+        enable_mtp_training=False,
+        titan_fp8_recipe=None,
+        update_weight_engine_request_timeout=30.0,
+        ft_components=(),
+        tpu_sync_registration_timeout=10.0,
+        tpu_sync_return_after_d2h=False,
+        fully_async=False,
+        log_inference_engine_weight_checksums=False,
+    )
+    defaults.update(overrides)
+    return Namespace(**defaults)
+
+
+@contextlib.contextmanager
+def _single_rank_dist(rank: int = 0, world_size: int = 1):
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(proto_mod.NodeProbeMixin, "_get_node_ip", return_value="127.0.0.1"))
+        stack.enter_context(
+            patch(
+                "miles.backends.fsdp_utils.dtensor.current_platform.current_device",
+                return_value=torch.device("cpu"),
+            )
+        )
+        stack.enter_context(patch.object(proto_mod, "get_gloo_group", return_value=None))
+        stack.enter_context(
+            patch("miles.backends.training_utils.weight_update.protocols.tpu_sync.get_gloo_group", return_value=None)
+        )
+        stack.enter_context(patch("miles.utils.distributed_utils.get_gloo_group", return_value=None))
+        stack.enter_context(patch("torch.distributed.is_initialized", return_value=True))
+        stack.enter_context(patch("torch.distributed.get_rank", return_value=rank))
+        stack.enter_context(patch("torch.distributed.get_world_size", return_value=world_size))
+        stack.enter_context(patch("torch.distributed.barrier"))
+        stack.enter_context(patch("torch.distributed.broadcast_object_list"))
+        stack.enter_context(patch("torch.distributed.all_reduce"))
+        stack.enter_context(
+            patch(
+                "torch.distributed.all_gather_object",
+                side_effect=lambda out, obj, group=None: out.__setitem__(0, obj),
+            )
+        )
+        yield
+
+
+def _start_loopback_receiver():
+    received_syncs: list[tuple[int, bool, dict[str, bytes]]] = []
+    server_state: dict = {"active": None, "mirror": {}, "init_calls": 0, "fail_next_install": False}
+    cond = threading.Condition(threading.Lock())
+
+    class _Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    class _H(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            while (frame := gap_byteplane.read_frame(self.request)) is not None:
+                mtype, sid, bv, tv, payload = frame
+                with cond:
+                    active = server_state["active"]
+                    assert active is not None and sid == active["sid"] and bv == active["bv"] and tv == active["tv"]
+                if mtype == gap_byteplane.MSG_SHARD:
+                    meta, body = gap_byteplane.decode_shard_payload(payload)
+                    name = meta["name"]
+                    assert gap_byteplane.adler32_u32(body) == meta["adler32"]
+                    if meta["encoding"] == gap_byteplane.ENCODING_FULL_RAW:
+                        buf = np.frombuffer(body, dtype=np.uint8).copy()
+                    else:
+                        buf = server_state["mirror"][name].copy()
+                        gap_byteplane.apply_gap_byteplane_zstd(buf, body, dtype_name=meta["dtype"])
+                    with cond:
+                        server_state["mirror"][name] = buf
+                        active["dirty"][name] = buf.tobytes()
+                        active["shards"] += 1
+                        cond.notify_all()
+                elif mtype == gap_byteplane.MSG_SYNC_DONE:
+                    sender, count = gap_byteplane.SYNC_DONE_STRUCT.unpack(payload)
+                    with cond:
+                        active["done"][sender] = count
+                        cond.notify_all()
+
+    tcp = _Srv(("127.0.0.1", 0), _H)
+    tcp_addr = f"127.0.0.1:{tcp.server_address[1]}"
+    threading.Thread(target=tcp.serve_forever, daemon=True).start()
+
+    class _FakeEngine:
+        async def get_server_info(self):
+            return {"quantization": None}
+
+        async def plugin_weight_update(self, handler: str, payload: dict, flush_cache: bool = False):
+            if handler == "tpu_delta.init_receiver":
+                with cond:
+                    server_state["init_calls"] += 1
+                    server_state["active"] = None
+                    server_state["mirror"].clear()
+                req = urllib.request.Request(
+                    f"http://{payload['controller_address']}/register",
+                    data=json.dumps(
+                        {
+                            "job_name": payload["job_name"],
+                            "stream_id": payload["stream_id"],
+                            "tp_rank": 0,
+                            "tp_size": 1,
+                            "ep_rank": 0,
+                            "ep_size": 1,
+                            "data_addr": tcp_addr,
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    assert resp.status == 200
+            elif handler == "tpu_delta.begin_receive":
+                with cond:
+                    assert server_state["active"] is None, "stale _active_sync left open"
+                    server_state["active"] = {
+                        "sid": payload["stream_id"],
+                        "bv": payload["base_version"],
+                        "tv": payload["target_version"],
+                        "is_full": payload["is_full"],
+                        "expected": set(payload["expected_senders"]),
+                        "done": {},
+                        "shards": 0,
+                        "dirty": {},
+                    }
+            elif handler == "tpu_delta.install":
+                with cond:
+                    a = server_state["active"]
+                    deadline = time.monotonic() + 5.0
+                    while not (a["done"].keys() == a["expected"] and a["shards"] == sum(a["done"].values())):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("loopback install timed out waiting for shards/done")
+                        cond.wait(timeout=remaining)
+                    server_state["active"] = None
+                    if server_state["fail_next_install"]:
+                        server_state["fail_next_install"] = False
+                        return {"success": False, "message": "injected install failure"}
+                    received_syncs.append((a["tv"], a["is_full"], dict(a["dirty"])))
+            return {"success": True}
+
+    return tcp, _FakeEngine, received_syncs, server_state
+
+
+def test_factory_and_validate_args() -> None:
+    proto = get_weight_transfer_protocol(_args())
+    assert isinstance(proto, UpdateWeightTpuDelta)
+    assert proto.required_placement == WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
+    assert proto.supports_sender_failover is False
+    UpdateWeightTpuDelta.validate_args(_args())
+
+    with pytest.raises(AssertionError, match="colocate"):
+        UpdateWeightTpuDelta.validate_args(_args(colocate=True))
+    with pytest.raises(AssertionError, match="LoRA"):
+        UpdateWeightTpuDelta.validate_args(_args(lora_rank=8))
+    with pytest.raises(ValueError, match="BF16-to-BF16"):
+        UpdateWeightTpuDelta.validate_args(_args(titan_fp8_recipe="rowwise"))
+
+
+def test_speculation_check_rejects_tpu_delta_per_group_override() -> None:
+    class _FakeSglang:
+        def actor_values(self, key: str):
+            return ["EAGLE"] if key == "speculative_algorithm" else []
+
+    with pytest.raises(ValueError, match="tpu-delta weight transfer does not support speculative decoding"):
+        arguments._check_tpu_sync_speculation(_args(update_weight_transfer_mode="tpu-delta"), sglang=_FakeSglang())
+
+
+def test_assert_engines_serve_bf16_rejects_none_and_quantized() -> None:
+    class _FakeUpdater:
+        def __init__(self, info):
+            self._info = info
+
+        def submit_client_call(self, _method: str):
+            class _Fut:
+                def __init__(self, val):
+                    self._val = val
+
+                def result(self):
+                    return self._val
+
+            return _Fut(self._info)
+
+    with pytest.raises(RuntimeError, match="get_server_info"):
+        _assert_engines_serve_bf16({"c0": _FakeUpdater(None)})
+    with pytest.raises(ValueError, match="--quantization 'fp8'"):
+        _assert_engines_serve_bf16({"c0": _FakeUpdater({"quantization": "fp8"})})
+
+
+def test_registration_server_validates_tp_size_and_rank() -> None:
+    srv = _RegistrationServer("127.0.0.1", stream_id="secret-stream")
+    try:
+        base = {"stream_id": "secret-stream", "ep_rank": 0, "ep_size": 1}
+        srv.record({**base, "job_name": "j0", "tp_rank": 0, "tp_size": 2, "data_addr": "h:1"})
+        # Idempotent identical re-registration is allowed; conflicting overwrite is rejected.
+        srv.record({**base, "job_name": "j0", "tp_rank": 0, "tp_size": 2, "data_addr": "h:1"})
+        with pytest.raises(ValueError, match="conflicting re-registration"):
+            srv.record({**base, "job_name": "j0", "tp_rank": 0, "tp_size": 2, "data_addr": "evil:9999"})
+        srv.record({**base, "job_name": "j0", "tp_rank": 1, "tp_size": 2, "data_addr": "h:2"})
+        with pytest.raises(ValueError, match="tp_size=2, expected 4"):
+            srv.wait_for_engines({"j0": 4}, timeout_s=0.1)
+        with pytest.raises(ValueError, match="tp_rank=2"):
+            srv.record({**base, "job_name": "j1", "tp_rank": 2, "tp_size": 2, "data_addr": "h:3"})
+        with pytest.raises(ValueError, match="port"):
+            srv.record({**base, "job_name": "j2", "tp_rank": 0, "tp_size": 1, "data_addr": "h:99999"})
+        # Per-job errors stay isolated when another job is dropped.
+        srv._set_error("bad_job", ValueError("bad reg"))
+        srv.drop_job("other_job")
+        with pytest.raises(ValueError, match="bad reg"):
+            srv.wait_for_engines({"bad_job": 1}, timeout_s=0.1)
+        # Wrong stream_id and non-numeric Content-Length return HTTP 400 without poisoning registration.
+        for data, headers in (
+            (
+                json.dumps(
+                    {
+                        "job_name": "j0",
+                        "stream_id": "wrong-\u00e9",
+                        "tp_rank": 0,
+                        "tp_size": 2,
+                        "ep_rank": 0,
+                        "ep_size": 1,
+                        "data_addr": "evil:9999",
+                    }
+                ).encode("utf-8"),
+                {"Content-Type": "application/json"},
+            ),
+            (b"{}", {"Content-Length": "abc", "Content-Type": "application/json"}),
+        ):
+            req = urllib.request.Request(f"http://{srv.address}/register", data=data, headers=headers, method="POST")
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2.0)
+            assert exc_info.value.code == 400
+        with pytest.raises(ValueError, match="tp_shard_non_expert"):
+            srv.record(
+                {
+                    **base,
+                    "job_name": "j3",
+                    "tp_rank": 0,
+                    "tp_size": 2,
+                    "data_addr": "h:4",
+                    "tp_shard_non_expert": "yes",
+                }
+            )
+        srv.record(
+            {**base, "job_name": "j4", "tp_rank": 0, "tp_size": 2, "data_addr": "h:5", "tp_shard_non_expert": True}
+        )
+        assert srv._endpoints["j4"][0]["tp_shard_non_expert"] is True
+        assert srv.wait_for_engines({"j0": 2}, timeout_s=0.1)["j0"][0]["data_addr"] == "h:1"
+    finally:
+        srv.shutdown()
+
+
+def test_route_shard_handles_replicated_dim1_and_grouped_ep_overlap() -> None:
+    eps = [
+        {"data_addr": "h0:1", "ep_size": 2, "ep_rank": 0},
+        {"data_addr": "h1:2", "ep_size": 2, "ep_rank": 1},
+    ]
+    assert _route_shard(
+        name="model.layers.0.input_layernorm.weight",
+        local_tensor=torch.zeros(8),
+        block=None,
+        global_shape=[8],
+        rank=0,
+        endpoints=eps,
+    ) == [("h0:1", None, None), ("h1:2", None, None)]
+    assert (
+        _route_shard(
+            name="model.layers.0.input_layernorm.weight",
+            local_tensor=torch.zeros(8),
+            block=None,
+            global_shape=[8],
+            rank=1,
+            endpoints=eps,
+        )
+        == []
+    )
+    assert _route_shard(
+        name="model.layers.0.linear_attn.in_proj_qkv.weight",
+        local_tensor=torch.zeros(8, 4),
+        block=_ShardBlock(dim=1, count=4, index=2),
+        global_shape=[8, 16],
+        rank=2,
+        endpoints=eps,
+    ) == [("h0:1", None, (1, 8, 4)), ("h1:2", None, (1, 8, 4))]
+    assert _route_shard(
+        name="model.layers.0.mlp.experts.down_proj",
+        local_tensor=torch.zeros(2, 4, 8),
+        block=_ShardBlock(dim=0, count=4, index=1),
+        global_shape=[8, 4, 8],
+        rank=1,
+        endpoints=eps,
+    ) == [("h0:1", None, (0, 2, 2))]
+    assert (
+        _route_shard(
+            name="model.layers.0.mlp.experts.down_proj",
+            local_tensor=torch.zeros(0, 4, 8),
+            block=_ShardBlock(dim=0, count=4, index=0),
+            global_shape=[0, 4, 8],
+            rank=0,
+            endpoints=eps,
+        )
+        == []
+    )
+    with pytest.raises(ValueError, match="dim=0 sharding"):
+        _route_shard(
+            name="model.layers.0.mlp.experts.down_proj",
+            local_tensor=torch.zeros(8, 2, 8),
+            block=_ShardBlock(dim=1, count=2, index=0),
+            global_shape=[8, 4, 8],
+            rank=0,
+            endpoints=eps,
+        )
+
+
+def test_route_shard_tp_shards_large_non_expert_tensors() -> None:
+    eps = [
+        {"data_addr": "tp0:1", "tp_size": 4, "tp_rank": 0, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": True},
+        {"data_addr": "tp1:2", "tp_size": 4, "tp_rank": 1, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": True},
+        {"data_addr": "tp2:3", "tp_size": 4, "tp_rank": 2, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": True},
+        {"data_addr": "tp3:4", "tp_size": 4, "tp_rank": 3, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": True},
+    ]
+    # Replicated >= 1 MiB non-expert tensor splits across TP ranks from rank 0.
+    assert _route_shard(
+        name="model.embed_tokens.weight",
+        local_tensor=torch.zeros(256, 2048, dtype=torch.bfloat16),
+        block=None,
+        global_shape=[256, 2048],
+        rank=0,
+        endpoints=eps,
+    ) == [
+        ("tp0:1", (0, 0, 64), None),
+        ("tp1:2", (0, 64, 64), None),
+        ("tp2:3", (0, 128, 64), None),
+        ("tp3:4", (0, 192, 64), None),
+    ]
+    # FSDP count=8 > tp_size=4 maps rank 3 directly to TP rank 1's second half.
+    assert _route_shard(
+        name="model.embed_tokens.weight",
+        local_tensor=torch.zeros(32, 2048, dtype=torch.bfloat16),
+        block=_ShardBlock(dim=0, count=8, index=3),
+        global_shape=[256, 2048],
+        rank=3,
+        endpoints=eps,
+    ) == [("tp1:2", None, (0, 32, 32))]
+    # FSDP count=2 < tp_size=4 slices into TP ranks 0 and 1 only.
+    assert _route_shard(
+        name="model.embed_tokens.weight",
+        local_tensor=torch.zeros(128, 2048, dtype=torch.bfloat16),
+        block=_ShardBlock(dim=0, count=2, index=0),
+        global_shape=[256, 2048],
+        rank=0,
+        endpoints=eps,
+    ) == [("tp0:1", (0, 0, 64), None), ("tp1:2", (0, 64, 64), None)]
+    # Small (< 1 MiB) and dim0-indivisible tensors stay replicated.
+    assert (
+        len(
+            _route_shard(
+                name="model.layers.0.norm.weight",
+                local_tensor=torch.zeros(128, 128, dtype=torch.bfloat16),
+                block=None,
+                global_shape=[128, 128],
+                rank=0,
+                endpoints=eps,
+            )
+        )
+        == 4
+    )
+    assert (
+        len(
+            _route_shard(
+                name="model.embed_tokens.weight",
+                local_tensor=torch.zeros(258, 2048, dtype=torch.bfloat16),
+                block=None,
+                global_shape=[258, 2048],
+                rank=0,
+                endpoints=eps,
+            )
+        )
+        == 4
+    )
+    with pytest.raises(ValueError, match="dim=0 sharding"):
+        _route_shard(
+            name="model.embed_tokens.weight",
+            local_tensor=torch.zeros(256, 1024, dtype=torch.bfloat16),
+            block=_ShardBlock(dim=1, count=2, index=0),
+            global_shape=[256, 2048],
+            rank=0,
+            endpoints=eps,
+        )
+    # Mixed tp_shard_non_expert across tp_size > 1 endpoints is rejected loudly.
+    proto = UpdateWeightTpuDelta(_args())
+    with pytest.raises(ValueError, match="mixed rollout tp_shard_non_expert"):
+        proto._build_routes_and_encode(
+            [],
+            rank=0,
+            all_endpoints=[
+                {
+                    "data_addr": "a:1",
+                    "tp_size": 2,
+                    "tp_rank": 0,
+                    "ep_size": 1,
+                    "ep_rank": 0,
+                    "tp_shard_non_expert": True,
+                },
+                {
+                    "data_addr": "b:1",
+                    "tp_size": 2,
+                    "tp_rank": 0,
+                    "ep_size": 1,
+                    "ep_rank": 0,
+                    "tp_shard_non_expert": False,
+                },
+            ],
+            is_full=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("length", "positions"),
+    [
+        (1024, [0, 3, 10, 250]),
+        (100_000, [5, 40_000, 80_000]),
+        (500_000, [10, 250_000, 499_999]),
+        (17_000_000, [1, 16_900_000]),
+    ],
+)
+def test_gap_byteplane_gap_widths_and_roundtrip(length: int, positions: list[int]) -> None:
+    old_t = torch.zeros(length, dtype=torch.bfloat16)
+    new_t = old_t.clone()
+    for idx in positions:
+        new_t[idx] = 1.5
+    old_u8 = old_t.view(torch.uint8).numpy()
+    new_u8 = new_t.view(torch.uint8).numpy()
+    enc, body = gap_byteplane.encode_gap_byteplane_zstd(old_u8, new_u8, dtype_name="bfloat16")
+    assert enc == gap_byteplane.ENCODING_GAP_BP_ZSTD1
+    dst = old_u8.copy()
+    assert gap_byteplane.apply_gap_byteplane_zstd(dst, body, dtype_name="bfloat16") == len(positions)
+    np.testing.assert_array_equal(dst, new_u8)
+
+
+def test_gap_byteplane_fallbacks_and_bounds() -> None:
+    import zstandard
+
+    s_old = torch.zeros(4, dtype=torch.bfloat16).view(torch.uint8).numpy()
+    s_new = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16).view(torch.uint8).numpy()
+    enc_s, body_s = gap_byteplane.encode_gap_byteplane_zstd(s_old, s_new, dtype_name="bfloat16")
+    assert enc_s == gap_byteplane.ENCODING_FULL_RAW
+    assert body_s == s_new.tobytes()
+
+    fp_old = torch.zeros(8, dtype=torch.float32).view(torch.uint8).numpy()
+    fp_new = torch.arange(8, dtype=torch.float32).view(torch.uint8).numpy()
+    assert gap_byteplane.encode_gap_byteplane_zstd(fp_old, fp_new, dtype_name="float32") == (
+        gap_byteplane.ENCODING_FULL_RAW,
+        fp_new.tobytes(),
+    )
+
+    dst = np.zeros(32, dtype=np.uint8)
+    packed_big = gap_byteplane.GAP_HEADER_STRUCT.pack(200, 4) + b"\x01" * (200 * 6)
+    for write_size, pattern in ((True, "exceeds limit"), (False, "content size")):
+        comp_big = zstandard.ZstdCompressor(level=1, write_content_size=write_size).compress(packed_big)
+        with pytest.raises(ValueError, match=pattern):
+            gap_byteplane.apply_gap_byteplane_zstd(dst, comp_big, dtype_name="bfloat16")
+    packed_ok = gap_byteplane.GAP_HEADER_STRUCT.pack(1, 1) + bytes([0, 1, 0])
+    with pytest.raises(zstandard.ZstdError):
+        gap_byteplane.apply_gap_byteplane_zstd(
+            dst, zstandard.ZstdCompressor(level=1).compress(packed_ok) + b"junk", dtype_name="bfloat16"
+        )
+    with pytest.raises(ValueError, match="1D C-contiguous uint8"):
+        gap_byteplane.encode_gap_byteplane_zstd(
+            np.zeros((2, 4), dtype=np.uint8), np.zeros((2, 4), dtype=np.uint8), dtype_name="bfloat16"
+        )
+
+
+def test_end_to_end_protocol_and_failure_recovery() -> None:
+    tcp, fake_engine_cls, received_syncs, server_state = _start_loopback_receiver()
+    try:
+        proto = UpdateWeightTpuDelta(_args())
+        with _single_rank_dist():
+            proto.connect([fake_engine_cls()], [1], [0], ["c0"], None, proto.required_placement, "all")
+            w0 = torch.zeros(1024, 64, dtype=torch.bfloat16)
+            a0 = torch.arange(16, dtype=torch.float32)
+
+            # Duplicate tensor name within one sync is rejected loudly.
+            assert proto.begin_sync(1, lambda **_: iter(()))
+            with pytest.raises(ValueError, match="duplicate weight name"):
+                proto.send_bucket([("w", w0), ("w", w0)])
+
+            # Sync 1 (full).
+            assert proto.begin_sync(1, lambda **_: iter(()))
+            proto.send_bucket([("w", w0), ("a", a0)])
+            proto.after_base_weights()
+            assert proto.update_weight_metrics["tpu_delta/is_full"] == 1.0
+            assert proto._committed_version == 1
+
+            # Sync 2 (delta): only 2 elements in w change; a is unchanged and omitted.
+            w1 = w0.clone()
+            w1[0, 5] = 4.0
+            w1[500, 12] = -1.5
+            assert proto.begin_sync(2, lambda **_: iter(()))
+            proto.send_bucket([("w", w1), ("a", a0)])
+            proto.after_base_weights()
+            assert proto.update_weight_metrics["tpu_delta/is_full"] == 0.0
+            assert proto.update_weight_metrics["tpu_delta/dirty_shards"] == 1.0
+            assert proto.update_weight_metrics["tpu_delta/wire_bytes"] < 2000
+            assert received_syncs[1][2].keys() == {"w"}
+            assert received_syncs[1][2]["w"] == w1.view(torch.uint8).numpy().tobytes()
+
+            # Install failure resets trainer state and forces receiver re-init + full sync on retry.
+            old_stream_id = proto._stream_id
+            server_state["fail_next_install"] = True
+            assert proto.begin_sync(3, lambda **_: iter(()))
+            proto.send_bucket([("w", w1), ("a", a0)])
+            with pytest.raises(RanksFailedError, match="tpu_delta.install"):
+                proto.after_base_weights()
+            assert proto._committed_version is None
+            assert proto._prev_slices == {}
+            assert proto._registered_cells == set()
+            assert proto._stream_id != old_stream_id
+
+            # Retry without connect() re-inits the receiver and completes a full sync cleanly.
+            assert proto.begin_sync(3, lambda **_: iter(()))
+            proto.send_bucket([("w", w1), ("a", a0)])
+            proto.after_base_weights()
+            assert server_state["init_calls"] == 2
+            assert proto.update_weight_metrics["tpu_delta/is_full"] == 1.0
+
+            # Single-rank encode failure is wrapped in agree_on_failure_context and triggers clean reset.
+            assert proto.begin_sync(4, lambda **_: iter(()))
+            proto.send_bucket([("w", w1), ("a", a0)])
+            with patch.object(proto_mod, "_encode_one_task", side_effect=RuntimeError("encode boom")):
+                with pytest.raises(RanksFailedError, match="encode boom"):
+                    proto.after_base_weights()
+            assert proto._committed_version is None
+            assert proto._registered_cells == set()
+            proto.shutdown()
+    finally:
+        tcp.shutdown()
+        tcp.server_close()
+
+
+def test_send_bucket_skips_d2h_for_replicated_weights_on_nonzero_rank() -> None:
+    proto = UpdateWeightTpuDelta(_args())
+    with _single_rank_dist(rank=1, world_size=2):
+        assert proto.begin_sync(1, lambda **_: iter(()))
+        w = torch.zeros(4, 4, dtype=torch.bfloat16)
+        proto.send_bucket([("w", w)])
+        assert len(proto._collected_weights) == 1
+        assert proto._collected_weights[0][1].device.type == "meta"
+        assert proto._d2h_buffers == {}
+        encoded, meta_by_key, routes = proto._build_routes_and_encode(
+            proto._collected_weights,
+            rank=1,
+            all_endpoints=[{"data_addr": "h:1", "tp_size": 1, "ep_size": 1, "ep_rank": 0}],
+            is_full=True,
+        )
+        assert encoded == []
+        assert meta_by_key == {}
+        assert routes == {}
+
+
+def test_send_bucket_gathers_dim1_non_expert_when_tp_gt_1() -> None:
+    proto = UpdateWeightTpuDelta(_args())
+    proto._engine_tp_sizes = {"c0": 8}
+    dim1_tensor = torch.zeros(64, 32, dtype=torch.bfloat16)
+    gathered = torch.ones(64, 64, dtype=torch.bfloat16)
+    with (
+        _single_rank_dist(rank=0, world_size=2),
+        patch.object(proto_mod, "_fsdp_shard_block", return_value=_ShardBlock(dim=1, count=2, index=0)),
+        patch.object(proto_mod, "gather_full_param", return_value=gathered) as mock_gather,
+    ):
+        assert proto.begin_sync(1, lambda **_: iter(()))
+        proto.send_bucket([("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", dim1_tensor)])
+    mock_gather.assert_called_once()
+    assert len(proto._collected_weights) == 1
+    assert proto._collected_weights[0][2] is None
+    assert tuple(proto._collected_weights[0][1].shape) == (64, 64)
+
+
+def test_background_delta_sync_lifecycle_and_failure_reset() -> None:
+    tcp, fake_engine_cls, received_syncs, server_state = _start_loopback_receiver()
+    try:
+        args = _args(tpu_sync_return_after_d2h=True, fully_async=False)
+        proto = UpdateWeightTpuDelta(args)
+        assert proto.use_weight_update_session is False
+        events: list[str] = []
+        with (
+            _single_rank_dist(),
+            patch.object(proto_mod, "maybe_pause_engines", side_effect=lambda *_: events.append("pause")),
+            patch.object(proto_mod, "begin_weight_update", side_effect=lambda *_, **__: events.append("begin")),
+            patch.object(proto_mod, "end_weight_update", side_effect=lambda *_: events.append("end")),
+            patch.object(proto_mod, "set_weight_version", side_effect=lambda *_: events.append("version")),
+            patch.object(proto_mod, "maybe_resume_engines", side_effect=lambda *_: events.append("resume")),
+        ):
+            proto.connect([fake_engine_cls()], [1], [0], ["c0"], None, proto.required_placement, "all")
+            w0 = torch.zeros(1024, 64, dtype=torch.bfloat16)
+
+            # Sync 1 (full) runs synchronously inside the protocol-owned session.
+            assert proto.begin_sync(1, lambda **_: iter(()))
+            proto.send_bucket([("w", w0)])
+            proto.after_base_weights()
+            assert not proto.has_pending_sync
+            assert events == ["pause", "begin", "end", "version", "resume"]
+            assert proto._committed_version == 1
+
+            # Sync 2 (delta) returns after D2H with engine paused and runs encode/send/install in background.
+            events.clear()
+            w1 = w0.clone()
+            w1[1, 2] = 3.0
+            assert proto.begin_sync(2, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert proto.has_pending_sync
+            assert events[:2] == ["pause", "begin"]
+            proto.wait_pending_sync()
+            assert not proto.has_pending_sync
+            assert events == ["pause", "begin", "end", "version", "resume"]
+            assert proto._committed_version == 2
+            assert proto.update_weight_metrics["tpu_delta/bg_total_s"] >= 0.0
+            assert received_syncs[1][2]["w"] == w1.view(torch.uint8).numpy().tobytes()
+
+            # Sync 3 background install failure resets state on wait_pending_sync().
+            server_state["fail_next_install"] = True
+            assert proto.begin_sync(3, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert proto.has_pending_sync
+            with pytest.raises(RanksFailedError, match="background transfer"):
+                proto.wait_pending_sync()
+            assert not proto.has_pending_sync
+            assert proto._committed_version is None
+            assert proto._registered_cells == set()
+            proto.shutdown()
+    finally:
+        tcp.shutdown()
+        tcp.server_close()
+
+
+def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
+    seen_begin: dict[str, dict] = {}
+    sent_to: dict[str, int] = {"e0": 0, "e1": 0}
+    servers: list[socketserver.TCPServer] = []
+    addrs: dict[str, str] = {}
+
+    def _make_engine(tag: str):
+        class _Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        class _H(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                while (frame := gap_byteplane.read_frame(self.request)) is not None:
+                    mtype, _sid, _bv, _tv, payload = frame
+                    if mtype == gap_byteplane.MSG_RELAY_SHARD:
+                        hops = gap_byteplane.RELAY_HOPS_STRUCT.unpack_from(payload, 0)[0]
+                        assert hops == 1
+                        sent_to[tag] += 1
+                    elif mtype == gap_byteplane.MSG_RELAY_DONE:
+                        hops = gap_byteplane.RELAY_HOPS_STRUCT.unpack_from(payload, 0)[0]
+                        assert hops == 1
+
+        srv = _Srv(("127.0.0.1", 0), _H)
+        addrs[tag] = f"127.0.0.1:{srv.server_address[1]}"
+        servers.append(srv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        class _FakeEngine:
+            async def get_server_info(self):
+                return {"quantization": None}
+
+            async def plugin_weight_update(self, handler: str, payload: dict, flush_cache: bool = False):
+                if handler == "tpu_delta.init_receiver":
+                    req = urllib.request.Request(
+                        f"http://{payload['controller_address']}/register",
+                        data=json.dumps(
+                            {
+                                "job_name": payload["job_name"],
+                                "stream_id": payload["stream_id"],
+                                "tp_rank": 0,
+                                "tp_size": 1,
+                                "ep_rank": 0,
+                                "ep_size": 1,
+                                "supports_relay": True,
+                                "data_addr": addrs[tag],
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        assert resp.status == 200
+                elif handler == "tpu_delta.begin_receive":
+                    seen_begin[tag] = dict(payload)
+                return {"success": True}
+
+        return _FakeEngine()
+
+    try:
+        proto = UpdateWeightTpuDelta(_args())
+        with _single_rank_dist():
+            proto.connect(
+                [_make_engine("e0"), _make_engine("e1")],
+                [1, 1],
+                [0, 1],
+                ["e0", "e1"],
+                None,
+                proto.required_placement,
+                "all",
+            )
+            assert proto.begin_sync(1, lambda **_: iter(()))
+            proto.send_bucket([("w", torch.ones(8, 8, dtype=torch.bfloat16))])
+            proto.after_base_weights()
+            proto.shutdown()
+        assert sent_to == {"e0": 1, "e1": 0}
+        assert seen_begin["e0"]["relay_next_by_tp"] == [addrs["e1"]]
+        assert seen_begin["e1"]["relay_next_by_tp"] == [addrs["e0"]]
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()

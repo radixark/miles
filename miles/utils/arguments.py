@@ -1323,8 +1323,12 @@ def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> No
 
 
 def _check_tpu_sync_speculation(args, *, sglang: SglangConfig) -> None:
-    if args.update_weight_transfer_mode == "tpu-sync" and any(sglang.actor_values("speculative_algorithm")):
-        raise ValueError("tpu-sync weight transfer does not support speculative decoding yet.")
+    if args.update_weight_transfer_mode in ("tpu-sync", "tpu-delta") and any(
+        sglang.actor_values("speculative_algorithm")
+    ):
+        raise ValueError(
+            f"{args.update_weight_transfer_mode} weight transfer does not support speculative decoding yet."
+        )
 
 
 def _resolve_require_prefill_weight_versions(args, *, sglang: SglangConfig) -> bool:
@@ -1956,6 +1960,7 @@ def miles_validate_args(args):
     ), f"--update-weights-timeout must be positive, got {args.update_weights_timeout!r}"
     assert args.tpu_sync_parallelism > 0, f"--tpu-sync-parallelism must be positive, got {args.tpu_sync_parallelism!r}"
     assert args.tpu_sync_group_size > 0, f"--tpu-sync-group-size must be positive, got {args.tpu_sync_group_size!r}"
+    assert args.tpu_sync_num_groups > 0, f"--tpu-sync-num-groups must be positive, got {args.tpu_sync_num_groups!r}"
     assert (
         args.tpu_sync_registration_timeout > 0
     ), f"--tpu-sync-registration-timeout must be positive, got {args.tpu_sync_registration_timeout!r}"
@@ -2005,6 +2010,11 @@ def miles_validate_args(args):
             args.pipeline_model_parallel_size == 1
         ), "tpu-sync weight transfer does not support pipeline parallelism yet."
         assert not args.enable_mtp_training, "tpu-sync weight transfer does not support MTP training yet."
+
+    if args.tpu_sync_return_after_d2h:
+        assert (
+            args.update_weight_transfer_mode == "tpu-delta"
+        ), "--tpu-sync-return-after-d2h currently requires --update-weight-transfer-mode tpu-delta."
 
     if args.update_weight_transfer_mode == "ici":
         assert (

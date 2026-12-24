@@ -66,6 +66,18 @@ print("\n".join(d for d in deps if re.match(r"[\w.-]+", d)[0].lower().replace("_
     SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=${SGLANG_VERSION} pip install --no-deps -e python && \
     SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG_TPU=${SGLANG_TPU_VERSION} pip install --no-deps -e .
 
+# Backport unmerged sglang-torchtpu weight-sync PRs onto SGLANG_TPU_COMMIT (remove each once merged and bumped):
+# - sglang_tpu_sync_receivers.patch: sgl-project/sglang-torchtpu#2849 (per-job receivers with single-job fallback)
+# - sglang_tpu_sync_tp_shard.patch: sgl-project/sglang-torchtpu#3055 (TP-sharded non-expert receive + ICI all-gather)
+# - sglang_tpu_delta_receiver.patch: sgl-project/sglang-torchtpu#3067 (tpu-delta host-mirror receiver plugin)
+COPY docker/tpu_patch/sglang_tpu_sync_receivers.patch \
+     docker/tpu_patch/sglang_tpu_sync_tp_shard.patch \
+     docker/tpu_patch/sglang_tpu_delta_receiver.patch \
+     /tmp/
+RUN for p in sglang_tpu_sync_receivers.patch sglang_tpu_sync_tp_shard.patch sglang_tpu_delta_receiver.patch; do \
+        patch --batch --fuzz=0 -d /sgl-workspace/sglang -p1 < "/tmp/${p}" && rm "/tmp/${p}"; \
+    done
+
 # ====================================== Torch ============================================
 
 # torch_tpu as listed at TORCH_TPU_WHEELS_TAG, same libtpu as the release. Rebuild: bazel build --config=wheel_release
