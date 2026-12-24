@@ -16,7 +16,12 @@ from miles.backends.megatron_utils.hf_export import save_hf_model
 from miles.backends.megatron_utils.lora.bridge_adapter_slots import BridgeAdapterSlots
 from miles.backends.megatron_utils.lora.checkpoint import build_adapter_slots
 from miles.backends.megatron_utils.lora.native.checkpoint import NativeAdapterSlots
-from miles.backends.megatron_utils.lora.utils import is_lora_enabled, is_lora_model, lora_rollout_enabled
+from miles.backends.megatron_utils.lora.utils import (
+    adapter_named_parameters,
+    is_lora_enabled,
+    is_lora_model,
+    lora_rollout_enabled,
+)
 from miles.backends.megatron_utils.megatron_config import has_megatron_checkpoint
 from miles.backends.megatron_utils.megatron_to_hf import converter_model_name
 from miles.backends.megatron_utils.megatron_to_hf.inkling2 import inkling2_quantization_config
@@ -1225,6 +1230,14 @@ class MegatronTrainRayActor(TrainRayActor):
                 args=self.args,
                 skip_load_to_model_and_opt=False,
             )
+
+        if model_tag in ("ref", "teacher") and is_lora_enabled(self.args):
+            # Base checkpoints carry no adapter tensors, so any adapter restored from
+            # --lora-adapter-path would otherwise remain live in the auxiliary backup.
+            with torch.no_grad():
+                for params in adapter_named_parameters(self.model):
+                    for param in params.values():
+                        param.zero_()
 
         self.weights_backuper.backup(model_tag)
         self._active_model_tag = model_tag
