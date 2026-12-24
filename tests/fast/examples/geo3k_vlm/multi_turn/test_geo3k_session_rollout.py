@@ -57,7 +57,10 @@ from miles.rollout.session.samples.codec import COMPUTED_FIELDS_V2, decode_sampl
 from miles.rollout.session.v2.core import SessionCoreV2
 from miles.rollout.session.v2.session_state import SessionRegistryV2
 from miles.utils.chat_template_utils import TEMPLATE_DIR, get_tito_tokenizer
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
+
+_GEO3K_AGENT_PATH = "examples.geo3k_vlm.multi_turn.session_rollout.run_agent"
 
 
 def _json_clone(value):
@@ -422,7 +425,7 @@ def test_normalize_media_parts_matches_sglang_chat_request_schema() -> None:
 
 
 def test_extract_env_response_text_supports_inline_and_structured_tool_calls() -> None:
-    """Ensures `env_geo3k` parses tool calls whether SGLang leaves them inline or populates `tool_calls`."""
+    """Ensures `env_geo3k` parses inline `<tool_call>` and treats structured `tool_calls` as authoritative."""
     inline_message = {
         "role": "assistant",
         "content": 'Let me check. <tool_call>{"name": "calc_score", "arguments": {"answer": "42"}}</tool_call>',
@@ -431,7 +434,10 @@ def test_extract_env_response_text_supports_inline_and_structured_tool_calls() -
 
     parsed_message = {
         "role": "assistant",
-        "content": "Checking answer with <tool_call> tag mentioned in prose.",
+        "content": (
+            'Prose mentions <tool_call>{"name": "calc_score", "arguments": {"answer": "999"}}</tool_call> '
+            'and even unclosed <tool_call>{"broken'
+        ),
         "tool_calls": [
             {
                 "id": "call_1",
@@ -441,9 +447,15 @@ def test_extract_env_response_text_supports_inline_and_structured_tool_calls() -
         ],
     }
     extracted = session_rollout._extract_env_response_text(parsed_message)
-    assert extracted.endswith("</tool_call>")
-    payload = json.loads(extracted.rsplit("<tool_call>", 1)[1].split("</tool_call>", 1)[0])
-    assert payload == {"name": "calc_score", "arguments": {"answer": "42"}}
+    assert extracted == '<tool_call>{"name": "calc_score", "arguments": {"answer": "42"}}</tool_call>'
+    from examples.geo3k_vlm.multi_turn.env_geo3k import Geo3kEnv
+
+    env = Geo3kEnv(ground_truth="42", max_turns=3)
+    env.reset()
+    _, done, outcome = env.step(extracted)
+    assert done is False
+    assert outcome["tool_executed"] is True
+    assert outcome["score"] == 1.0
 
 
 @pytest.mark.parametrize("v2_list_return", [False, True], ids=["v1-sample", "v2-list"])
@@ -454,18 +466,28 @@ async def test_generate_injects_and_strips_transient_metadata(
     sample = Sample(
         prompt=[{"role": "user", "content": [{"type": "image", "image": "/shared/q.png"}]}],
         label="42",
-        metadata={"source": "geo3k"},
+        metadata={"source": "geo3k", session_rollout._GEO3K_EPISODE_VALID_KEY: True},
     )
     args = SimpleNamespace(
         apply_chat_template=False,
         max_turns=3,
         rollout_interaction_env_path="examples.geo3k_vlm.multi_turn.env_geo3k",
+        custom_agent_function_path=_GEO3K_AGENT_PATH,
     )
     seen: dict[str, object] = {}
 
     async def fake_agentic_generate(fn_input: GenerateFnInput) -> GenerateFnOutput:
         seen["metadata"] = dict(fn_input.sample.metadata)
-        returned_sample = Sample(prompt=fn_input.sample.prompt, label="42", metadata=dict(fn_input.sample.metadata))
+        returned_sample = Sample(
+            prompt=fn_input.sample.prompt,
+            label="42",
+            status=Sample.Status.COMPLETED,
+            metadata={
+                **fn_input.sample.metadata,
+                session_rollout._GEO3K_EPISODE_VALID_KEY: True,
+                session_rollout._GEO3K_CONTEXT_REFUSED_KEY: False,
+            },
+        )
         return GenerateFnOutput(samples=[returned_sample] if v2_list_return else returned_sample)
 
     monkeypatch.setattr(session_rollout.agentic_tool_call, "generate", fake_agentic_generate)
@@ -477,28 +499,216 @@ async def test_generate_injects_and_strips_transient_metadata(
     assert seen["metadata"][session_rollout._GEO3K_GROUND_TRUTH_KEY] == "42"
     assert seen["metadata"][session_rollout._GEO3K_MAX_TURNS_KEY] == 3
     assert seen["metadata"][session_rollout._GEO3K_ENV_PATH_KEY] == "examples.geo3k_vlm.multi_turn.env_geo3k"
-    assert sample.metadata == {"source": "geo3k"}
+    assert session_rollout._GEO3K_EPISODE_VALID_KEY not in seen["metadata"]
+    assert sample.metadata == {"source": "geo3k", session_rollout._GEO3K_EPISODE_VALID_KEY: True}
     returned_samples = output.samples if isinstance(output.samples, list) else [output.samples]
     for returned_sample in returned_samples:
         assert returned_sample.metadata == {"source": "geo3k"}
+        assert returned_sample.status == Sample.Status.COMPLETED
 
 
-async def test_generate_rejects_apply_chat_template() -> None:
-    """Fails fast when `--apply-chat-template` would pre-render prompts into strings the session server cannot take."""
+@pytest.mark.parametrize(
+    ("args_overrides", "sample_kwargs", "expected_match"),
+    [
+        ({"apply_chat_template": True}, {"prompt": "rendered"}, "--apply-chat-template"),
+        ({"max_turns": 0}, {}, "--max-turns"),
+        ({"custom_agent_function_path": None}, {}, "--custom-agent-function-path"),
+        ({"custom_agent_function_path": "nonexistent.module.fn"}, {}, "Failed to load custom agent function"),
+        ({"custom_agent_function_path": "math.pi"}, {}, "not callable"),
+        ({}, {"prompt": "already rendered string"}, "message-list prompts"),
+        ({"rollout_interaction_env_path": "nonexistent.env.mod"}, {}, "Failed to load rollout interaction env"),
+        ({"rollout_interaction_env_path": "json"}, {}, "no callable `build_env`"),
+    ],
+)
+async def test_generate_rejects_invalid_config_as_non_retryable(
+    args_overrides: dict, sample_kwargs: dict, expected_match: str
+) -> None:
+    """Config and contract errors must raise `NonRetryableError` so the rollout loop stops instead of spinning."""
     args = SimpleNamespace(
-        apply_chat_template=True,
-        max_turns=3,
-        rollout_interaction_env_path="examples.geo3k_vlm.multi_turn.env_geo3k",
+        **(
+            dict(
+                apply_chat_template=False,
+                max_turns=3,
+                rollout_interaction_env_path="examples.geo3k_vlm.multi_turn.env_geo3k",
+                custom_agent_function_path=_GEO3K_AGENT_PATH,
+            )
+            | args_overrides
+        )
     )
-    with pytest.raises(ValueError, match="--apply-chat-template"):
+    sample = Sample(
+        prompt=sample_kwargs.get("prompt", [{"role": "user", "content": "Solve for x."}]),
+        label="42",
+    )
+    with pytest.raises(NonRetryableError, match=expected_match):
         await session_rollout.generate(
             GenerateFnInput(
                 state=SimpleNamespace(args=args),
-                sample=Sample(prompt="rendered"),
+                sample=sample,
                 sampling_params={},
                 evaluation=False,
             )
         )
+
+
+async def test_generate_marks_failed_partial_episode_aborted_and_context_refusal_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies the positive handshake: mid-episode failures become ABORTED; max_seq_len refusals become TRUNCATED."""
+    args = SimpleNamespace(
+        apply_chat_template=False,
+        max_turns=3,
+        rollout_interaction_env_path="examples.geo3k_vlm.multi_turn.env_geo3k",
+        custom_agent_function_path=_GEO3K_AGENT_PATH,
+    )
+    prompt = [{"role": "user", "content": "Solve for x."}]
+
+    # Case 1: Turn 1 committed, Turn 2 raised -> agent_metadata is None -> missing handshake -> ABORTED
+    # Even if input.sample.metadata tried to smuggle _geo3k_episode_valid=True, it must be stripped before delegation.
+    async def fake_failed_after_turn1(fn_input: GenerateFnInput) -> GenerateFnOutput:
+        assert session_rollout._GEO3K_EPISODE_VALID_KEY not in fn_input.sample.metadata
+        partial_sample = Sample(
+            prompt=prompt,
+            label="42",
+            status=Sample.Status.COMPLETED,
+            metadata=dict(fn_input.sample.metadata),
+        )
+        return GenerateFnOutput(samples=[partial_sample])
+
+    monkeypatch.setattr(session_rollout.agentic_tool_call, "generate", fake_failed_after_turn1)
+    aborted_out = await session_rollout.generate(
+        GenerateFnInput(
+            state=SimpleNamespace(args=args),
+            sample=Sample(prompt=prompt, label="42", metadata={session_rollout._GEO3K_EPISODE_VALID_KEY: True}),
+            sampling_params={},
+            evaluation=False,
+        )
+    )
+    assert aborted_out.samples[0].status == Sample.Status.ABORTED
+    assert aborted_out.samples[0].metadata == {}
+
+    # Case 2: Turn 2 refused by --session-fit-max-seq-len -> valid episode + context_refused -> TRUNCATED
+    async def fake_context_refused(fn_input: GenerateFnInput) -> GenerateFnOutput:
+        refused_sample = Sample(
+            prompt=prompt,
+            label="42",
+            status=Sample.Status.COMPLETED,
+            metadata={
+                **fn_input.sample.metadata,
+                session_rollout._GEO3K_EPISODE_VALID_KEY: True,
+                session_rollout._GEO3K_CONTEXT_REFUSED_KEY: True,
+            },
+        )
+        return GenerateFnOutput(samples=[refused_sample])
+
+    monkeypatch.setattr(session_rollout.agentic_tool_call, "generate", fake_context_refused)
+    truncated_out = await session_rollout.generate(
+        GenerateFnInput(
+            state=SimpleNamespace(args=args),
+            sample=Sample(prompt=prompt, label="42"),
+            sampling_params={},
+            evaluation=False,
+        )
+    )
+    assert truncated_out.samples[0].status == Sample.Status.TRUNCATED
+    assert truncated_out.samples[0].metadata == {}
+
+
+async def test_generate_advertises_sample_agent_fields_and_skips_handshake_for_other_agents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed datasets that override `Sample.agent_function_path` must be accepted without requiring geo3k handshake."""
+    assert getattr(session_rollout.generate, "reads_sample_agent_fields", False) is True
+
+    async def other_agent(**_kwargs):
+        return {"custom": 1}
+
+    monkeypatch.setattr(session_rollout, "load_function", lambda path: other_agent)
+
+    seen_delegate: dict[str, object] = {}
+
+    async def fake_other_generate(fn_input: GenerateFnInput) -> GenerateFnOutput:
+        seen_delegate["metadata"] = dict(fn_input.sample.metadata)
+        return GenerateFnOutput(
+            samples=[Sample(prompt=fn_input.sample.prompt, status=Sample.Status.COMPLETED, metadata={"custom": 1})]
+        )
+
+    monkeypatch.setattr(session_rollout.agentic_tool_call, "generate", fake_other_generate)
+    args = SimpleNamespace(
+        apply_chat_template=False,
+        max_turns=3,
+        rollout_interaction_env_path="examples.geo3k_vlm.multi_turn.env_geo3k",
+        custom_agent_function_path=_GEO3K_AGENT_PATH,
+    )
+    output = await session_rollout.generate(
+        GenerateFnInput(
+            state=SimpleNamespace(args=args),
+            sample=Sample(
+                prompt="other agent prompt",
+                label="secret-answer",
+                metadata={"source": "other"},
+                agent_function_path="custom.other.agent",
+            ),
+            sampling_params={},
+            evaluation=False,
+        )
+    )
+    assert seen_delegate["metadata"] == {"source": "other"}
+    assert output.samples[0].status == Sample.Status.COMPLETED
+    assert output.samples[0].metadata == {"custom": 1}
+
+
+async def test_run_agent_forwards_dataset_tools_and_normalizes_before_building_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dataset `metadata['tools']` must reach `/v1/chat/completions`, and bad prompts must not leak an unclosed env."""
+    recorded: list[dict] = []
+    tool_schema = [{"type": "function", "function": {"name": "calc_score", "parameters": {"type": "object"}}}]
+    monkeypatch.setattr(
+        session_rollout,
+        "_post_session_chat",
+        _make_stub_post(
+            [
+                (
+                    200,
+                    {
+                        "choices": [
+                            {"message": {"role": "assistant", "content": r"\boxed{42}"}, "finish_reason": "stop"}
+                        ]
+                    },
+                )
+            ],
+            recorded,
+        ),
+    )
+    await session_rollout.run_agent(
+        base_url="http://127.0.0.1:30000/sessions/tools",
+        prompt=[{"role": "user", "content": "Solve for x."}],
+        request_kwargs={"temperature": 0.7},
+        metadata={
+            session_rollout._GEO3K_GROUND_TRUTH_KEY: "42",
+            session_rollout._GEO3K_MAX_TURNS_KEY: 2,
+            session_rollout._GEO3K_ENV_PATH_KEY: "examples.geo3k_vlm.multi_turn.env_geo3k",
+            "tools": tool_schema,
+        },
+    )
+    assert recorded[0]["payload"]["tools"] == tool_schema
+
+    built = False
+
+    def fail_if_built(**_kwargs):
+        nonlocal built
+        built = True
+        return _FakeEnv()
+
+    monkeypatch.setattr(session_rollout, "load_env_module", lambda _path: SimpleNamespace(build_env=fail_if_built))
+    with pytest.raises(FileNotFoundError):
+        await session_rollout.run_agent(
+            base_url="http://127.0.0.1:30000/sessions/bad-img",
+            prompt=[{"role": "user", "content": [{"type": "image", "image": {"path": "/nonexistent/img.png"}}]}],
+            request_kwargs={},
+            metadata={session_rollout._GEO3K_MAX_TURNS_KEY: 2},
+        )
+    assert built is False
 
 
 async def test_run_agent_multi_turn_geo3k_loop_with_tool_feedback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -546,7 +756,7 @@ async def test_run_agent_multi_turn_geo3k_loop_with_tool_feedback(monkeypatch: p
             },
         ),
     ]
-    monkeypatch.setattr(session_rollout, "post", _make_stub_post(responses, recorded))
+    monkeypatch.setattr(session_rollout, "_post_session_chat", _make_stub_post(responses, recorded))
 
     prompt = [
         {
@@ -610,7 +820,7 @@ async def test_run_agent_stops_on_length_and_closes_env(monkeypatch: pytest.Monk
         )
     ]
     env = _FakeEnv()
-    monkeypatch.setattr(session_rollout, "post", _make_stub_post(responses, recorded))
+    monkeypatch.setattr(session_rollout, "_post_session_chat", _make_stub_post(responses, recorded))
     monkeypatch.setattr(session_rollout, "load_env_module", lambda _path: SimpleNamespace(build_env=lambda **_: env))
 
     agent_metadata = await session_rollout.run_agent(
@@ -623,6 +833,8 @@ async def test_run_agent_stops_on_length_and_closes_env(monkeypatch: pytest.Monk
     assert len(recorded) == 1
     assert agent_metadata["turns_completed"] == 1
     assert agent_metadata["last_finish_reason"] == "length"
+    assert agent_metadata[session_rollout._GEO3K_EPISODE_VALID_KEY] is True
+    assert agent_metadata[session_rollout._GEO3K_CONTEXT_REFUSED_KEY] is False
     assert env.step_calls == []
     assert env.closed is True
 
@@ -642,7 +854,7 @@ async def test_run_agent_normalizes_pil_image_observation(monkeypatch: pytest.Mo
         (200, {"choices": [{"message": {"role": "assistant", "content": "zoom"}, "finish_reason": "stop"}]}),
         (200, {"choices": [{"message": {"role": "assistant", "content": r"\boxed{42}"}, "finish_reason": "stop"}]}),
     ]
-    monkeypatch.setattr(session_rollout, "post", _make_stub_post(responses, recorded))
+    monkeypatch.setattr(session_rollout, "_post_session_chat", _make_stub_post(responses, recorded))
     monkeypatch.setattr(session_rollout, "load_env_module", lambda _path: SimpleNamespace(build_env=lambda **_: env))
 
     agent_metadata = await session_rollout.run_agent(
@@ -682,7 +894,7 @@ async def test_run_agent_raises_on_unrelated_400_even_with_exceeds(monkeypatch: 
         ),
         (400, "temperature exceeds allowed range"),
     ]
-    monkeypatch.setattr(session_rollout, "post", _make_stub_post(responses, recorded))
+    monkeypatch.setattr(session_rollout, "_post_session_chat", _make_stub_post(responses, recorded))
 
     with pytest.raises(httpx.HTTPStatusError):
         await session_rollout.run_agent(
@@ -748,7 +960,7 @@ async def test_session_v2_max_seq_len_refusal_keeps_completed_first_turn(
     max_seq_len = turn1_prompt_len + len(turn_token_ids[0]) + 10
     session_id = registry.create_session(sampling_defaults={"temperature": 1.0}, max_seq_len=max_seq_len)
 
-    monkeypatch.setattr(session_rollout, "post", _make_in_process_session_post(core, session_id))
+    monkeypatch.setattr(session_rollout, "_post_session_chat", _make_in_process_session_post(core, session_id))
 
     agent_metadata = await session_rollout.run_agent(
         base_url=f"http://127.0.0.1:30000/sessions/{session_id}",
@@ -763,6 +975,8 @@ async def test_session_v2_max_seq_len_refusal_keeps_completed_first_turn(
 
     assert agent_metadata["turns_completed"] == 1
     assert agent_metadata["last_finish_reason"] == "length"
+    assert agent_metadata[session_rollout._GEO3K_EPISODE_VALID_KEY] is True
+    assert agent_metadata[session_rollout._GEO3K_CONTEXT_REFUSED_KEY] is True
     collect_reply = await core.collect_samples(session_id, max_seq_len=max_seq_len, agent_metadata=agent_metadata)
     assert collect_reply.status_code == 200, collect_reply.body
     decoded = decode_samples_and_merge_input_sample(
@@ -827,7 +1041,7 @@ async def test_session_v2_trajectory_matches_token_space_rollout_ground_truth(
         topk=topk,
     )
     session_id = registry.create_session(sampling_defaults={"temperature": 1.0})
-    monkeypatch.setattr(session_rollout, "post", _make_in_process_session_post(core, session_id))
+    monkeypatch.setattr(session_rollout, "_post_session_chat", _make_in_process_session_post(core, session_id))
 
     agent_metadata = await session_rollout.run_agent(
         base_url=f"http://127.0.0.1:30000/sessions/{session_id}",
@@ -896,16 +1110,29 @@ async def test_session_v2_trajectory_matches_token_space_rollout_ground_truth(
     assert grade_answer_verl(ground_truth_sample.response, "42") is True
 
 
-async def test_run_agent_disables_http_retries_for_session_chat_completions(
+async def test_run_agent_disables_http_retries_and_distributed_post_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Aborted 503 turns and disconnects must not retry inside the same TITO session."""
-    recorded_calls: list[dict] = []
-    monkeypatch.setattr(
-        session_rollout,
-        "post",
-        _make_stub_post([(503, '{"error":"upstream generation aborted before completion"}')], recorded_calls),
-    )
+    """Aborted 503 turns and disconnects must execute once directly without retry or distributed-post replay."""
+    from miles.utils import http_utils
+
+    seen: list[dict] = []
+    fake_client = object()
+
+    async def fake_direct_post(client, url, payload, max_retries=60, *, headers=None, **_kwargs):
+        seen.append({"client": client, "url": url, "payload": _json_clone(payload), "max_retries": max_retries})
+        request = httpx.Request("POST", url)
+        response = httpx.Response(
+            503, text='{"error":"upstream generation aborted before completion"}', request=request
+        )
+        raise httpx.HTTPStatusError("HTTP 503", request=request, response=response)
+
+    async def forbidden_distributed_post(*_args, **_kwargs):
+        raise AssertionError("session_rollout must not route session chat POSTs through http_utils.post()")
+
+    monkeypatch.setattr(session_rollout, "_rollout_client", lambda: fake_client)
+    monkeypatch.setattr(session_rollout, "_post", fake_direct_post)
+    monkeypatch.setattr(http_utils, "post", forbidden_distributed_post)
 
     with pytest.raises(httpx.HTTPStatusError) as exc_info:
         await session_rollout.run_agent(
@@ -920,8 +1147,9 @@ async def test_run_agent_disables_http_retries_for_session_chat_completions(
         )
 
     assert exc_info.value.response.status_code == 503
-    assert len(recorded_calls) == 1
-    assert recorded_calls[0]["max_retries"] == 1
+    assert len(seen) == 1
+    assert seen[0]["client"] is fake_client
+    assert seen[0]["max_retries"] == 1
 
 
 async def test_run_agent_emits_tool_messages_for_structured_tool_calls(
@@ -971,7 +1199,7 @@ async def test_run_agent_emits_tool_messages_for_structured_tool_calls(
             },
         ),
     ]
-    monkeypatch.setattr(session_rollout, "post", _make_stub_post(responses, recorded_calls))
+    monkeypatch.setattr(session_rollout, "_post_session_chat", _make_stub_post(responses, recorded_calls))
 
     agent_metadata = await session_rollout.run_agent(
         base_url="http://127.0.0.1:30000/sessions/sess-tool",
@@ -986,8 +1214,9 @@ async def test_run_agent_emits_tool_messages_for_structured_tool_calls(
 
     assert agent_metadata["turns_completed"] == 2
     assert agent_metadata["tool_calls_executed"] == 1
+    assert agent_metadata[session_rollout._GEO3K_EPISODE_VALID_KEY] is True
+    assert agent_metadata[session_rollout._GEO3K_CONTEXT_REFUSED_KEY] is False
     assert len(recorded_calls) == 2
-    assert all(call["max_retries"] == 1 for call in recorded_calls)
 
     turn2_messages = recorded_calls[1]["payload"]["messages"]
     assert [msg["role"] for msg in turn2_messages] == ["user", "assistant", "tool", "tool"]
