@@ -523,7 +523,7 @@ def test_route_shard_tp_shards_large_non_expert_tensors() -> None:
     # Mixed tp_shard_non_expert across tp_size > 1 endpoints is rejected loudly.
     proto = UpdateWeightTpuDelta(_args())
     with pytest.raises(ValueError, match="mixed rollout tp_shard_non_expert"):
-        proto._build_routes_and_encode(
+        proto._collect_encode_jobs(
             [],
             rank=0,
             all_endpoints=[
@@ -544,7 +544,6 @@ def test_route_shard_tp_shards_large_non_expert_tensors() -> None:
                     "tp_shard_non_expert": False,
                 },
             ],
-            is_full=True,
         )
 
 
@@ -680,15 +679,14 @@ def test_send_bucket_skips_d2h_for_replicated_weights_on_nonzero_rank() -> None:
         assert len(proto._collected_weights) == 1
         assert proto._collected_weights[0][1].device.type == "meta"
         assert proto._d2h_buffers == {}
-        encoded, meta_by_key, routes = proto._build_routes_and_encode(
+        encode_jobs, meta_by_key, routes = proto._collect_encode_jobs(
             proto._collected_weights,
             rank=1,
             all_endpoints=[
                 {"data_addr": "h:1", "tp_size": 1, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": False}
             ],
-            is_full=True,
         )
-        assert encoded == []
+        assert encode_jobs == {}
         assert meta_by_key == {}
         assert routes == {}
 
@@ -706,15 +704,14 @@ def test_hsdp_sends_each_shard_once_and_preserves_the_manifest(placements):
             proto.send_bucket([("w", weight)])
             [(_, local, block)] = proto._collected_weights
             assert proto_mod._full_shape(local, block) == [4, 2]
-            encoded, _, destinations = proto._build_routes_and_encode(
+            encode_jobs, _, destinations = proto._collect_encode_jobs(
                 proto._collected_weights,
                 rank=rank,
                 all_endpoints=[
                     {"data_addr": "h:1", "tp_size": 1, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": False}
                 ],
-                is_full=True,
             )
-            assert len(encoded) == len(proto._d2h_buffers) == len(destinations)
+            assert len(encode_jobs) == len(proto._d2h_buffers) == len(destinations)
             routes.extend(dst for _, _, dst in destinations)
         finally:
             dist.destroy_process_group()
@@ -764,9 +761,10 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
                 256,
                 2048,
             )
+            owner = proto_mod._replicated_owner("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", 4)
             assert (
                 by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"][0].device.type == "meta"
-            ) == (rank != 0)
+            ) == (rank != owner)
             # Small (< 1 MiB), dim-0-indivisible, and grouped-expert Shard(1) tensors keep block != None (no gather).
             assert by_name["model.language_model.layers.0.small_qkv.weight"][1].dim == 1
             assert by_name["model.language_model.layers.0.indiv_qkv.weight"][1].dim == 1
@@ -779,6 +777,7 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
                     global_shape=[256, 2048],
                     rank=rank,
                     endpoints=eps,
+                    world_size=4,
                 )
             )
         finally:
@@ -801,7 +800,8 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
         dist.destroy_process_group()
 
     # Mixed tp_size engines (1 and 2) gather Shard(1) non-expert and route full vs dim-0 slices.
-    dist.init_process_group("fake", rank=0, world_size=2, store=FakeStore())
+    owner = proto_mod._replicated_owner("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", 2)
+    dist.init_process_group("fake", rank=owner, world_size=2, store=FakeStore())
     try:
         mesh = init_device_mesh("cpu", (2,))
         proto = UpdateWeightTpuDelta(_args())
@@ -824,7 +824,13 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
         name, collected, block = proto._collected_weights[0]
         assert block is None
         assert _route_shard(
-            name=name, local_tensor=collected, block=None, global_shape=[256, 2048], rank=0, endpoints=mixed_eps
+            name=name,
+            local_tensor=collected,
+            block=None,
+            global_shape=[256, 2048],
+            rank=owner,
+            endpoints=mixed_eps,
+            world_size=2,
         ) == [("c0:1", None, None), ("tp0:1", (0, 0, 128), None), ("tp1:2", (0, 128, 128), None)]
     finally:
         dist.destroy_process_group()
