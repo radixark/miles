@@ -12,6 +12,7 @@ from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.workers.env_vars import (
     BASE_GPU_ID_ENV_VAR,
     CELL_INDEX_ENV_VAR,
+    HOSTED_LAYOUT_ENV_VAR,
     NAMESPACE_ENV_VAR,
     POD_INDEX_ENV_VAR,
     POD_IP_ENV_VAR,
@@ -40,6 +41,7 @@ _PLATFORM_OWNED_ENV_VARS = [
     POD_UID_ENV_VAR,
     POD_IP_ENV_VAR,
     BASE_GPU_ID_ENV_VAR,
+    HOSTED_LAYOUT_ENV_VAR,
     NAMESPACE_ENV_VAR,
     RELEASE_ENV_VAR,
     WORKER_METADATA_ENV_VAR,
@@ -94,6 +96,8 @@ class PoolEntry(ValuesModel):
     env: _EnvVars | None = None
     meta: dict[str, str] | None = None
     annotations: dict[str, str] | None = None
+    # the HostedLayout of the engine workers this pool's pods run as their own processes, as json
+    hosted_layout: Annotated[str, Field(min_length=1)] | None = None
     replicas: Annotated[int, Field(ge=1)] | None = None
     size: Annotated[int, Field(ge=1)] | None = None
     resources: _Resources | None = None

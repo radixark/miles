@@ -149,6 +149,7 @@ Sections mirror the launch-script argument groups.
 | `--rollout-num-gpus-per-engine` | int | `1` | GPUs of each SGLang engine: its TP size times `--sglang-pp-size`, which must divide it. |
 | `--sglang-pp-layer-partition` | str | – | Layers per engine pipeline stage, comma-separated, one per `--sglang-pp-size` stage and summing to the model's layer count; checked at startup against every pipelined server group and passed to those engines as `SGLANG_PP_LAYER_PARTITION`; refused when no server group is pipelined. Unset splits the layers evenly. See [Argument Groups](/user-guide/argument-groups#sglang-args). |
 | `--colocate` | flag | off | Share GPUs between actor and rollout. Implicitly enables `--offload-train`, `--offload-rollout`, and defaults `--sglang-cuda-graph-backend-prefill=disabled`. |
+| `--kubernetes-colocate-mode` | `same-pod` / `pairing` | `same-pod` | Where the engines of a `--colocate` run go under `--cluster-backend kubernetes`; see [Colocate](/advanced/cluster-backend#colocate). |
 
 ### Model and checkpoints
 
