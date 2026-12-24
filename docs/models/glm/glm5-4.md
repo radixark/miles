@@ -1,6 +1,6 @@
 ---
 title: GLM-5.4
-description: LoRA RL for GLM-5.4 (754 B, looped MoE) on 32 H200 GPUs — FP8 or BF16 rollout in SGLang, torchtitan or Megatron trainer, adapter-only weight sync.
+description: LoRA RL for GLM-5.4 (754 B, looped MoE) on 32 H200 GPUs — BF16 or FP8 rollout in SGLang, Megatron or torchtitan trainer, adapter-only weight sync.
 ---
 ## 1. Model Introduction
 
@@ -18,8 +18,9 @@ To serve the model, see the GLM-5.4 page of the SGLang cookbook.
 | | Supported | Not supported |
 |---|---|---|
 | Training mode | LoRA, text | Full-parameter training at this size has not been run. Vision RL has not been run on this checkpoint. |
-| Trainer | torchtitan (default), Megatron with Miles' own spec | |
-| Parallelism | FSDP or TP, CP, EP | Pipeline parallelism. The core exists once, so both passes stay on one stage. |
+| Trainer | Megatron with Miles' own spec (default), torchtitan | |
+| Weights | BF16 (default), FP8 converted from it | MXFP8, the format of `zai-org/GLM-5.4`, which H200 cannot serve |
+| Parallelism | TP or FSDP, CP, EP | Pipeline parallelism. The core exists once, so both passes stay on one stage. |
 | Replay | Expert routing, separately for each pass | Indexer top-k |
 | Hardware | 4 nodes x 8 H200, about 2 TB of host memory each | Other GPUs have not been run |
 
@@ -33,26 +34,13 @@ Use the GLM-5.4 image on every node, and run the commands on this page from its 
 docker pull radixark/miles:glm-5.4
 ```
 
-Put the FP8 checkpoint at the same path on every node, then let `prepare` fetch the training and evaluation sets. H200 needs `GLM-5.4-FP8`, which has one scale per 128 x 128 block. `zai-org/GLM-5.4` itself is MXFP8, which H200 cannot serve and which `prepare` refuses to cast.
+Put `zai-org/GLM-5.4-BF16` (1.5 TB) at the same path on every node, then let `prepare` fetch the training and evaluation sets. The rollout engines and the trainer both load this checkpoint.
 
 ```bash
-hf download zai-org/GLM-5.4-FP8 --local-dir /scratch/GLM-5.4
+hf download zai-org/GLM-5.4-BF16 --local-dir /scratch/GLM-5.4-BF16
 
-python scripts/run_glm_loop_754b_lora.py prepare --model-dir /scratch --train-base fp8
+python scripts/run_glm_loop_754b_lora.py prepare --model-dir /scratch
 ```
-
-`prepare` can also make it from the BF16 release:
-
-```bash
-hf download zai-org/GLM-5.4-BF16 --local-dir /scratch/GLM-5.4-BF16-release
-
-python scripts/run_glm_loop_754b_lora.py prepare --model-dir /scratch --train-base fp8 \
-  --bf16-source /scratch/GLM-5.4-BF16-release
-```
-
-Against the FP8 checkpoint used for the results on this page, 99.96% of the quantized values are identical and the rest are one rounding step apart.
-
-The torchtitan trainer can keep the frozen base in FP8 (`--train-base fp8`), so it needs nothing else. The Megatron trainer loads BF16. For it, run `prepare` without `--train-base fp8` once per node: it casts the checkpoint to `/scratch/GLM-5.4-bf16`, which takes 1.5 TB and about half an hour.
 
 Start a Ray cluster that spans the four nodes, and run the commands below on its head node:
 
@@ -65,23 +53,21 @@ ray start --address=${MASTER_ADDR}:6379 --node-ip-address ${WORKER_IP} --num-gpu
 
 ### 3.2 Check the setup
 
-Three small steps with the adapter checksum on. A healthy run finishes with exit code 0 and a `train/train_rollout_logprob_abs_diff` of 0.015–0.031.
+Three small steps with the adapter checksum on. A healthy run finishes with exit code 0 and a `train/train_rollout_logprob_abs_diff` of about 0.01, or 0.015–0.031 with [FP8 rollout](#34-fp8-rollout).
 
 ```bash
 MILES_SCRIPT_EXTERNAL_RAY=1 MASTER_ADDR=<head ip> python scripts/run_glm_loop_754b_lora.py train \
   --model-dir /scratch --object-store-host <head ip> \
-  --train-base fp8 --lora-routed-experts \
   --num-rollout 3 --skip-saving
 ```
 
 ### 3.3 Train
 
-This is the 50-step math recipe of [section 5](#5-results). It uses [score centering](/examples/infra-features/score-centering) with clipped importance weights and a mild length penalty on correct answers.
+This is the math recipe of [section 5](#5-results), on Megatron. It uses [score centering](/examples/infra-features/score-centering) with clipped importance weights and a mild length penalty on correct answers.
 
 ```bash
 MILES_SCRIPT_EXTERNAL_RAY=1 MASTER_ADDR=<head ip> python scripts/run_glm_loop_754b_lora.py train \
   --model-dir /scratch --object-store-host <head ip> \
-  --train-base fp8 --lora-routed-experts \
   --loss-type score_centering --length-penalty-coeff 0.1 --lr 1e-4 \
   --num-rollout 50 --rollout-batch-size 16 --n-samples-per-prompt 16 --global-batch-size 256 \
   --rollout-max-response-len 4096 --eval-interval 20 \
@@ -90,14 +76,32 @@ MILES_SCRIPT_EXTERNAL_RAY=1 MASTER_ADDR=<head ip> python scripts/run_glm_loop_75
   --extra-args "--no-skip-actor-forward-only --observe-training-entropy"
 ```
 
-To train the same recipe on Megatron, replace `--train-base fp8 --lora-routed-experts` with `--train-backend megatron`.
-
 - `--eval-interval 20` runs a held-out evaluation before training and every 20 steps. Keep it on: the training reward and held-out accuracy can diverge, so pick the adapter by its evaluation, not by its step.
-- `--no-check-lora-weight-equal` skips the SHA-256 of every synced tensor. With routed-expert adapters the check lengthens every sync, so leave it on for a short run and turn it off for a long one.
+- `--no-check-lora-weight-equal` skips the SHA-256 of every synced tensor. The check lengthens every sync, most with routed-expert adapters, so leave it on for a short run and turn it off for a long one.
 - `--extra-args` keeps an independent scoring pass and the entropy metric. Both are diagnostics. Drop them for a faster step.
 - Adapters and optimizer state go to `{output_dir}/{run_id}/checkpoints` every `--save-interval` rollouts. Put `--output-dir` on storage that every node sees.
 
-### 3.4 Multi-turn agents
+### 3.4 FP8 rollout
+
+FP8 rollout is optional. Rollouts are about 20% shorter, and the gap between rollout and training log-probs is 2.2 to 3.5 times as large; see [BF16 against FP8 rollout](#bf16-against-fp8-rollout). Convert the FP8 checkpoint from the BF16 one, once per node:
+
+```bash
+# torchtitan, with the frozen base in FP8 too: writes /scratch/GLM-5.4-FP8 (0.76 TB, 13 minutes on one H200)
+python scripts/run_glm_loop_754b_lora.py prepare --model-dir /scratch \
+  --engine-base fp8 --train-backend torchtitan --train-base fp8
+
+# Megatron: also writes /scratch/GLM-5.4-FP8-bf16 (1.5 TB, about half an hour)
+python scripts/run_glm_loop_754b_lora.py prepare --model-dir /scratch --engine-base fp8
+```
+
+The FP8 checkpoint has one scale per 128 x 128 block. Megatron cannot load it, so its base is a BF16 cast of it: that way the trainer and the engines hold the same values.
+
+Then add the matching flags to the command of section 3.3:
+
+- torchtitan: `--engine-base fp8 --train-backend torchtitan --train-base fp8 --lora-routed-experts`
+- Megatron: `--engine-base fp8`
+
+### 3.5 Multi-turn agents
 
 Pass `--use-session-server --tito-model glm53`. GLM-5.4 has no family of its own: it shares GLM-5.3-Flash's tokenizer, and its chat template renders the same text. The family also selects SGLang's `glm45` reasoning and `glm47` tool-call parsers. `reasoning_effort` stays fixed within a session. [Agentic rollout](/user-guide/agentic-rollout) covers the session server.
 
@@ -105,35 +109,39 @@ The tokenization was checked on CPU. A multi-turn run on this checkpoint has not
 
 ## 4. Recipe Configuration
 
-| Setting | torchtitan | Megatron |
+| Setting | Megatron | torchtitan |
 |---|---|---|
-| Frozen base | FP8 with `--train-base fp8`, dequantized where it is used; otherwise the BF16 cast | BF16 cast |
-| Layout | FSDP over 32 GPUs, CP 2, EP 32 | TP 2 with sequence parallelism, CP 4, EP 32 |
-| LoRA | rank 16, alpha 32 on attention, dense MLPs, shared experts and routed experts | the same without routed experts |
-| Adapter per sync | 1,542 tensors, 15.3 GB | 1,092 tensors, 0.2 GB |
+| Frozen base | BF16 | BF16, or FP8 with `--train-base fp8`, dequantized where it is used |
+| Layout | TP 2 with sequence parallelism, CP 4, EP 32 | FSDP over 32 GPUs, CP 2, EP 32 |
+| LoRA | rank 16, alpha 32 on attention, dense MLPs and shared experts | the same, plus routed experts with `--lora-routed-experts` |
+| Adapter per sync | 1,092 tensors, 0.2 GB | 1,542 tensors, 15.3 GB with routed experts |
 | Placement | colocated; the trainer and the engines take turns on the GPUs | same |
 
 The attention targets are `q_a_proj`, `q_b_proj`, `kv_a_proj_with_mqa` and `o_proj`. Both passes of a core layer share one adapter. `kv_b_proj`, the indexer, the routers and the loop gates stay frozen.
 
-Both trainers use the same rollout engines, in FP8 or BF16:
+Both trainers use the same rollout engines, in BF16 or FP8:
 
-| Rollout engine | FP8 (default) | BF16 (`--engine-base bf16`) |
+| Rollout engine | BF16 (default) | FP8 (`--engine-base fp8`) |
 |---|---|---|
-| Weights | FP8 checkpoint | BF16 cast |
-| Engines | two of 16 GPUs | one of 32 GPUs |
-| Layout | DP-attention 16, EP 16 | DP-attention 32, EP 32 |
+| Weights | `GLM-5.4-BF16` | FP8, converted from it |
+| Engines | one of 32 GPUs | two of 16 GPUs |
+| Layout | DP-attention 32, EP 32 | DP-attention 16, EP 16 |
 | KV cache | BF16 | BF16 |
-| Trainer's frozen base | BF16, or FP8 on torchtitan | BF16 |
+| Trainer's frozen base | the same BF16 checkpoint | BF16 cast of the FP8 weights, or on torchtitan the FP8 weights |
 
 Three settings are easy to lose when adapting the recipe:
 
-- **`--sglang-kv-cache-dtype bfloat16`.** On H200 the engine otherwise chooses an FP8 KV cache for this checkpoint. Every result on this page used BF16.
-- **`--engine-base bf16`** switches the rollout to the BF16 column above. It removes most of the gap between rollout and training log-probs and makes rollouts about 30% longer; see [BF16 rollout](#bf16-rollout).
+- **`--sglang-kv-cache-dtype bfloat16`.** On H200 the engine otherwise chooses an FP8 KV cache for this model. Every result on this page used BF16.
+- **`--train-base fp8` for long torchtitan runs.** A BF16 base leaves torchtitan less than 1 GiB free on the fullest GPU. The flag needs `--engine-base fp8`.
 - **`NCCL_PXN_DISABLE=1`** on multi-node trainers, set by the launcher. Without it the first cross-node `all_to_all` can deadlock.
 
 ## 5. Results
 
-Two runs, one per trainer, started from the released weights and trained for 50 steps on DAPO-Math-17k with the settings of section 3.3: 16 prompts x 16 samples per step, responses up to 4,096 tokens, FP8 rollout weights. The torchtitan run used CP 1; the launcher now defaults to CP 2. A third run repeats the Megatron one with [BF16 rollout](#bf16-rollout).
+Three runs on DAPO-Math-17k with the settings of section 3.3: 16 prompts x 16 samples per step, responses up to 4,096 tokens. Two use [FP8 rollout](#34-fp8-rollout) for 50 steps, one per trainer. The third uses [BF16 rollout](#bf16-against-fp8-rollout), the default, on Megatron and was stopped after 26 steps. The torchtitan run used CP 1; the launcher now defaults to CP 2.
+
+The runs predate the public release. The FP8 ones used the same weights, bit for bit, that `prepare` converts from `GLM-5.4-BF16`. The BF16 run loaded a BF16 cast of them, which has the tensors and shapes of the release and differs from it by the FP8 rounding, about 2.6% per quantized tensor.
+
+With FP8 rollout:
 
 | Steps | torchtitan reward | Megatron reward | torchtitan response length | Megatron response length |
 |---|---|---|---|---|
@@ -167,11 +175,9 @@ The two trainers adapt different modules and store the base at different precisi
 
 Most of this gap comes from the FP8 rollout: its kernels also quantize the activations, which the trainer computes in BF16, and the effect grows as the policy trains. Routing replay stayed exact in both runs: every replayed route came from the matching pass, and the trainer's own top-8 shared no expert with the replayed one for about 0.01% of tokens.
 
-### BF16 rollout
+### BF16 against FP8 rollout
 
-To serve BF16 weights, add `--engine-base bf16` to the Megatron command of section 3.3. On torchtitan also drop `--train-base fp8`, which the launcher refuses beside it. Both trainers then need the BF16 cast of section 3.1.
-
-The BF16 run below is on Megatron and was stopped after 26 steps. The FP8 columns are the Megatron run above over the same steps.
+Both runs are on Megatron. The FP8 columns are the 50-step run above over the same steps.
 
 | Steps | Reward, FP8 | Reward, BF16 | Response length, FP8 | Response length, BF16 | Log-prob difference, FP8 | Log-prob difference, BF16 |
 |---|---|---|---|---|---|---|
@@ -188,7 +194,7 @@ The BF16 run below is on Megatron and was stopped after 26 steps. The FP8 column
 
 With BF16 the log-prob difference was 0.013 at step 0, its maximum, and at most about half of the FP8 one at every step. Part of its fall comes from the policy growing more certain. The run ends before steps 30–49, where the FP8 difference grew most. For that range there is one step with each trainer's step-40 adapter: BF16 lowers the difference from 0.031 to 0.012 on Megatron and from 0.032 to 0.014 on torchtitan.
 
-On torchtitan, BF16 rollout has run for three training steps, with a difference of 0.009–0.014. The BF16 base leaves less than 1 GiB free on the fullest GPU, so use Megatron for long runs with BF16 rollout.
+On torchtitan, BF16 rollout has run for three training steps, with a difference of 0.009–0.014. Its BF16 base leaves less than 1 GiB free on the fullest GPU, so use Megatron for long runs with BF16 rollout.
 
 ## 6. Long Sequences
 
