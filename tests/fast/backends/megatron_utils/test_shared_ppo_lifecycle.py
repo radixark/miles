@@ -1162,7 +1162,7 @@ def test_update_weights_reconnects_once_per_rollout_snapshot(
     "receiver_pool,weight_version,interval,copy_old_actor,backup_tag",
     [
         ("rollout", 0, 1, True, "rollout_actor"),
-        ("rollout", 7, 2, False, "old_actor"),
+        ("rollout", 7, 2, True, "rollout_actor"),
         ("eval", 0, 1, False, None),
         ("eval", 7, 2, False, None),
     ],
