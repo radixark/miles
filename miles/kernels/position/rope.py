@@ -7,7 +7,8 @@ import triton.language as tl
 def _rope_kernel(
     x_ptr, f_ptr, n_rows, seqlen, inner, row_stride, HALF: tl.constexpr, INVERSE: tl.constexpr, ROWS: tl.constexpr
 ):
-    pid = tl.program_id(0)
+    # int64: rows * row_stride passes 2**31 for long micro-batches of q
+    pid = tl.program_id(0).to(tl.int64)
     rows = pid * ROWS + tl.arange(0, ROWS)
     rmask = rows < n_rows
     pos = (rows // inner) % seqlen
