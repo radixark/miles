@@ -179,11 +179,10 @@ class DeepSeekV41VisionTower(nn.Module):
 
 def load_vision_tower(hf_checkpoint: str, hf_config, *, device: torch.device, dtype: torch.dtype):
     """Build the frozen tower from a DeepSeek-V4.1 checkpoint's vision tensors."""
-    tower = DeepSeekV41VisionTower(hf_config)
-    tower.load_state_dict(dict(load_checkpoint_towers(hf_checkpoint)), strict=True)
-    tower.to(device=device, dtype=dtype)
+    tower = DeepSeekV41VisionTower(hf_config).to(device=device, dtype=dtype)
     for module in tower.modules():
         if isinstance(module, _RMSNorm):
             module.float()
+    tower.load_state_dict(dict(load_checkpoint_towers(hf_checkpoint)), strict=True)
     tower.requires_grad_(False)
     return tower.eval()

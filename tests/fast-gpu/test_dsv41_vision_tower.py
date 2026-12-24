@@ -1,12 +1,12 @@
 """The DeepSeek-V4.1 vision tower matches DeepSeek's reference ViT, aligner and image span.
 
-    pixel_values [patches, 3, 14, 14] --ViT--> [patches, dim] --3x3 aligner--> [tokens, hidden]
-    span = image_start, each aligner row followed by image_newline, image_end
+pixel_values [patches, 3, 14, 14] --ViT--> [patches, dim] --3x3 aligner--> [tokens, hidden]
+span = image_start, each aligner row followed by image_newline, image_end
 
-    test_tower_matches_reference_span          fp32, attention swapped for SDPA as the reference uses: tight
-    test_tower_on_flash_attention_stays_close  bf16 on the device's flash-attention, as SGLang runs it
-    test_loaded_tower_keeps_fp32_norms         load_vision_tower reads the checkpoint names, RMSNorm stays fp32
-    test_tower_matches_sglang_on_hopper        bitwise against SGLang's ViT and aligner, the rows the engines embed
+test_tower_matches_reference_span          fp32, attention swapped for SDPA as the reference uses: tight
+test_tower_on_flash_attention_stays_close  bf16 on the device's flash-attention, as SGLang runs it
+test_loaded_tower_keeps_fp32_norms         load_vision_tower reads the checkpoint names, RMSNorm stays fp32
+test_tower_matches_sglang_on_hopper        bitwise against SGLang's ViT and aligner, the rows the engines embed
 """
 
 import socket
@@ -104,13 +104,19 @@ def test_tower_on_flash_attention_stays_close(deepseek_v41_reference):
 
 
 def test_loaded_tower_keeps_fp32_norms(tmp_path):
-    """The checkpoint names must load strictly, and the norms must not run on a bf16 weight."""
+    """The checkpoint names must load strictly, and the norms must keep full fp32 precision."""
     from safetensors.torch import save_file
 
     tower = DeepSeekV41VisionTower(CONFIG)
-    save_file({k: v.bfloat16() for k, v in tower.state_dict().items()}, str(tmp_path / "model.safetensors"))
+    fp32_norm = torch.linspace(0.5, 1.5, CONFIG.vision_dim, dtype=torch.float32)
+    assert not torch.equal(fp32_norm.bfloat16().float(), fp32_norm)
+    state = {
+        k: (fp32_norm if k == "vision.blocks.0.norm1.weight" else v.bfloat16()) for k, v in tower.state_dict().items()
+    }
+    save_file(state, str(tmp_path / "model.safetensors"))
     loaded = load_vision_tower(str(tmp_path), CONFIG, device=torch.device("cuda"), dtype=torch.bfloat16)
     assert loaded.vision.blocks[0].norm1.weight.dtype == torch.float32
+    assert torch.equal(loaded.vision.blocks[0].norm1.weight.cpu(), fp32_norm)
     assert loaded.vision.patch_embed.proj.weight.dtype == torch.bfloat16
     assert not any(param.requires_grad for param in loaded.parameters())
 
