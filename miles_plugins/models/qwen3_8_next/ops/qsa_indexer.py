@@ -5,12 +5,15 @@ Runs on the full-attention layers and picks, per query token, which
 """
 
 import math
+import os
 
 import torch
 from megatron.core.extensions.transformer_engine import TELinear
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from torch import Tensor
+
+from miles.kernels.attention.qsa.indexer import qsa_fused_score_and_topk
 
 
 def _indexer_acc_dtype(x):
@@ -225,6 +228,10 @@ class Qwen38NextQSAIndexer(MegatronModule):
             layout = PackedBlockLayout(cu_seqlens, positions, self.compress_ratio)
 
         q, block_k = self.project_qk(hidden_states, positions, rotary_pos_emb, layout=layout)
+
+        if q.is_cuda and os.environ.get("MILES_QSA_INDEXER_FUSED", "1") == "1":
+            return self._forward_fused_cuda(q, block_k, positions, cu_seqlens, layout)
+
         logits = self.score_blocks(q, block_k, positions, layout=layout)
 
         k = min(self.block_topk, logits.shape[-1])
@@ -245,3 +252,50 @@ class Qwen38NextQSAIndexer(MegatronModule):
         if layout is not None:
             tokens = tokens.masked_fill(tokens < layout.token_start.unsqueeze(-1), -1)
         return tokens[..., : self.token_topk].to(torch.int32)
+
+    def _forward_fused_cuda(
+        self,
+        q: Tensor,
+        block_k: Tensor,
+        positions: Tensor,
+        cu_seqlens: Tensor | None,
+        layout: PackedBlockLayout | None,
+    ) -> Tensor:
+        """Per-sequence Triton block scoring + aligned FlashInfer/torch top-k on CUDA."""
+        r = self.compress_ratio
+        dev = q.device
+        offsets = torch.arange(r, device=dev)
+
+        if layout is None:
+            block_idx = qsa_fused_score_and_topk(q, block_k, r, self.head_dim, self.block_topk)
+            tokens = block_idx.unsqueeze(-1) * r + offsets
+            tokens = tokens.masked_fill(block_idx.unsqueeze(-1) < 0, -1).flatten(-2)
+            tokens = tokens.masked_fill(tokens > positions.unsqueeze(-1), -1)
+            return tokens[..., : self.token_topk].to(torch.int32)
+
+        cu = cu_seqlens.tolist()
+        out_tokens = torch.full((q.shape[0], self.token_topk), -1, dtype=torch.int32, device=dev)
+        b_cursor = 0
+        for lo, hi in zip(cu[:-1], cu[1:], strict=True):
+            seq_len = hi - lo
+            if seq_len <= 0:
+                continue
+            nb = (seq_len + r - 1) // r
+            b_idx = qsa_fused_score_and_topk(
+                q[lo:hi],
+                block_k[b_cursor : b_cursor + nb],
+                r,
+                self.head_dim,
+                self.block_topk,
+            )
+            b_cursor += nb
+
+            tok_s = lo + (b_idx.unsqueeze(-1) * r + offsets)
+            tok_s = tok_s.masked_fill(b_idx.unsqueeze(-1) < 0, -1).flatten(-2)
+            limit_s = lo + positions[lo:hi]
+            tok_s = tok_s.masked_fill(tok_s > limit_s.unsqueeze(-1), -1)
+            tok_s = tok_s.masked_fill(tok_s < lo, -1)
+            n_out = min(tok_s.shape[-1], self.token_topk)
+            out_tokens[lo:hi, :n_out] = tok_s[..., :n_out].to(torch.int32)
+
+        return out_tokens
