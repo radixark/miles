@@ -246,7 +246,7 @@ class TestThroughTheProtocolConnect:
             lora_sync_sends_base=True,
         )  # fmt: skip
         protocol._model_update_groups, protocol.rollout_engines = object(), None
-        protocol._ipc_gather_group, protocol._ipc_gather_src = object(), 0
+        protocol._ipc_layout, protocol._ipc_gather_group, protocol._ipc_gather_src = [(0, 2)], object(), 0
         calls: list[tuple[str, list[bool]]] = []
         _record_group_calls(monkeypatch, _TENSOR_MODULE, engines, calls)
         monkeypatch.setattr(f"{_TENSOR_MODULE}.lora_rollout_enabled", lambda args: False)

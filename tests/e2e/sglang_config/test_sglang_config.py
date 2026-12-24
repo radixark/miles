@@ -20,7 +20,7 @@ NUM_GPUS = 4
 
 # Inline sglang config: same model, 2 engine groups with different sizes.
 # Group 1: 2 GPUs, 1 GPU/engine (tp=1) -> 2 engines
-# Group 2: 2 GPUs, 1 GPU/engine (tp=1) -> 2 engines
+# Group 2: 2 GPUs, 2 GPUs/engine (tp=2) -> 1 engine
 # Tests that RolloutServer correctly manages multiple engine groups
 # behind a single router, with separate port cursors per group.
 SGLANG_CONFIG_YAML = """\
@@ -32,7 +32,7 @@ sglang:
         num_gpus_per_engine: 1
       - worker_type: regular
         num_gpus: 2
-        num_gpus_per_engine: 1
+        num_gpus_per_engine: 2
 """
 
 
