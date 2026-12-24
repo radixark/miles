@@ -14,11 +14,14 @@ def vanilla_tis_function(
     **kwargs: Any,
 ) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, torch.Tensor]]:
     """Truncated importance sampling: clamp `exp(train - rollout)` to
-    `[tis_clip_low, tis_clip]` and multiply into `pg_loss`. `loss_masks` is
+    `[tis_clip_low, tis_clip]` and multiply into `pg_loss` (only with `--use-tis`). `loss_masks` is
     passed through unchanged; metrics report the pre-clamp ratio.
     """
     log_ratio = torch.cat(train_log_probs, dim=0) - torch.cat(rollout_log_probs, dim=0)
-    pg_loss, metrics = truncated_importance_sampling(args, pg_loss=pg_loss, log_ratio=log_ratio)
+    weighted_pg_loss, metrics = truncated_importance_sampling(args, pg_loss=pg_loss, log_ratio=log_ratio)
+    # --get-mismatch-metrics alone only reports the metrics; the weights change the loss only with --use-tis.
+    if args.use_tis:
+        pg_loss = weighted_pg_loss
     return pg_loss, loss_masks, metrics
 
 
@@ -62,5 +65,7 @@ def icepop_function(
         "tis_clipfrac": ice_clipfrac.clone().detach(),
         "tis_abs": ice_abs.clone().detach(),
     }
-    pg_loss = pg_loss * ice_weight
+    # --get-mismatch-metrics alone only reports the metrics; the weights change the loss only with --use-tis.
+    if args.use_tis:
+        pg_loss = pg_loss * ice_weight
     return pg_loss, loss_masks, metrics
