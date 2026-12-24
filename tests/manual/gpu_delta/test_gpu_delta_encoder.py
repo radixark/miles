@@ -17,6 +17,7 @@ import torch
 import zstandard
 
 from miles_gpu_delta.utils import encoder as gpu_delta_encoder
+from miles_gpu_delta.utils.gap import gap_bytes_for_frame
 from miles_gpu_delta.utils.nvcomp import NvcompCompressor, _load_library
 from miles_gpu_delta.utils.publication import (
     CODECS,
@@ -38,28 +39,28 @@ def _bitcomp_host_decoder():
     return library
 
 
-def decode(codec, encoded, decoded_bytes):
-    """Independent CPU byte oracle for the native GPU compressor."""
+def _decode_gap(encoded, decoded_bytes, gap_bytes):
+    planes = np.frombuffer(encoded, dtype=np.uint8).reshape(gap_bytes + 1, -1)
+    gaps = np.zeros(planes.shape[1], dtype=np.int64)
+    for plane in range(gap_bytes):
+        gaps |= planes[plane].astype(np.int64) << (8 * plane)
+    positions = np.cumsum(gaps)
+    assert positions[-1] < decoded_bytes and np.all(gaps[1:]) and np.all(planes[gap_bytes])
+    decoded = np.zeros(decoded_bytes, dtype=np.uint8)
+    decoded[positions] = planes[gap_bytes]
+    return decoded.tobytes()
+
+
+def decode(codec, encoded, decoded_bytes, frame_bytes=FRAME_BYTES):
+    """Independent CPU byte oracle for the native GPU compressor and the gap compressor."""
+    if codec == "gap":
+        return _decode_gap(encoded, decoded_bytes, gap_bytes_for_frame(frame_bytes))
     if codec == "lz4":
         return lz4.block.decompress(encoded, uncompressed_size=decoded_bytes)
     if codec == "snappy":
         return snappy.decompress(encoded)
     if codec == "zstd":
         return zstandard.ZstdDecompressor().decompress(encoded)
-    if codec == "gap":
-        raw = np.zeros(decoded_bytes, dtype=np.uint8)
-        n = len(encoded) // 4
-        assert len(encoded) == 4 * n
-        if n:
-            buf = np.frombuffer(encoded, dtype=np.uint8)
-            gaps = (
-                buf[:n].astype(np.int64)
-                | (buf[n : 2 * n].astype(np.int64) << 8)
-                | (buf[2 * n : 3 * n].astype(np.int64) << 16)
-            )
-            positions = np.cumsum(gaps)
-            raw[positions] = buf[3 * n :]
-        return raw.tobytes()
     assert codec == "bitcomp"
     library = _bitcomp_host_decoder()
     source, target = ctypes.create_string_buffer(encoded), ctypes.create_string_buffer(decoded_bytes)
@@ -92,7 +93,7 @@ def test_nvcomp_compressor_submission_is_async(codec):
     assert pending.statuses.item() == 0 and warm.statuses.item() == 0
 
 
-def _decode(frames, payload, outer, old, codec):
+def _decode(frames, payload, outer, old, codec, frame_bytes=FRAME_BYTES):
     arena = bytearray(outer["decoded_bytes"]) if outer is not None else bytearray()
     for frame in outer["frames"] if outer is not None else []:
         start, size = frame["encoded_offset"], frame["encoded_bytes"]
@@ -109,7 +110,7 @@ def _decode(frames, payload, outer, old, codec):
     for frame in frames:
         start, size = frame["encoded_offset"], frame["encoded_bytes"]
         encoded = bytes(arena[start : start + size])
-        raw = decode(CODECS[codec][0], encoded, frame["decoded_bytes"])
+        raw = decode(CODECS[codec][0], encoded, frame["decoded_bytes"], frame_bytes=frame_bytes)
         assert len(raw) == frame["decoded_bytes"]
         begin = frame["decoded_offset"]
         target[begin : begin + len(raw)] ^= np.frombuffer(raw, dtype=np.uint8)
@@ -139,7 +140,9 @@ def _snapshots(frame_bytes=FRAME_BYTES):
 @pytest.mark.parametrize(
     "codec,frame_bytes",
     [(codec, FRAME_BYTES) for codec in CODECS]
-    + [("bitcomp-zstd", frame_bytes) for frame_bytes in [1 << 16, 192 << 10, 1 << 22]],
+    + [("bitcomp-zstd", frame_bytes) for frame_bytes in [1 << 16, 192 << 10, 1 << 22]]
+    + [("gap-zstd", frame_bytes) for frame_bytes in [256, 1 << 16, 192 << 10, 1 << 22]]
+    + [("gap", frame_bytes) for frame_bytes in [256, 1 << 16]],
 )
 def test_owner_batches_roundtrip_exact_immutable_bytes_with_one_final_transfer(
     frame_bytes, codec, monkeypatch, tmp_path
@@ -199,7 +202,9 @@ def test_owner_batches_roundtrip_exact_immutable_bytes_with_one_final_transfer(
     payloads = []
     for index, (result, (before, after)) in enumerate(zip(results, inputs, strict=True)):
         frames, payload, outer, changed, metrics = result
-        np.testing.assert_array_equal(_decode(frames, payload, outer, old[index], codec), current[index])
+        np.testing.assert_array_equal(
+            _decode(frames, payload, outer, old[index], codec, frame_bytes=frame_bytes), current[index]
+        )
         np.testing.assert_array_equal(before.numpy(), old[index])
         np.testing.assert_array_equal(after.numpy(), current[index])
         assert (before.data_ptr(), after.data_ptr()) == pointers[index]
@@ -485,3 +490,79 @@ def test_coalesced_and_unaligned_snapshots_roundtrip_through_packed_slab():
         frames, payload, outer, _, _ = result
         assert slab[offset : offset + len(payload)] == payload
         np.testing.assert_array_equal(_decode(frames, payload, outer, old.numpy(), encoder.codec), current.numpy())
+
+
+def _vm_rss_bytes() -> int:
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1]) * 1024
+    raise RuntimeError("VmRSS not found in /proc/self/status")
+
+
+def test_pinned_host_slab_avoids_rounding_unpins_in_place_and_reclaims_rss():
+    from miles_gpu_delta.utils.memory import PinnedHostSlab
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    tensor_bytes = 24 << 20  # 24 MiB -> CachingHostAllocator rounds each to 32 MiB (+33.3%).
+    count = 32
+    logical_bytes = count * tensor_bytes
+
+    baseline_rss = _vm_rss_bytes()
+    slab = PinnedHostSlab(logical_bytes, device_index=device.index, pin=True)
+    try:
+        views = [slab.tensor[i * tensor_bytes : (i + 1) * tensor_bytes] for i in range(count)]
+        assert slab.registered and slab.tensor.is_pinned() and views[0].is_pinned() and views[-1].is_pinned()
+        views[0][:8].copy_(torch.arange(8, dtype=torch.uint8))
+        views[-1][-8:].copy_(torch.arange(8, 16, dtype=torch.uint8))
+        pinned_delta = _vm_rss_bytes() - baseline_rss
+        # Must stay close to 1.0x logical (no 1.33x power-of-2 rounding waste).
+        assert pinned_delta < int(logical_bytes * 1.08), f"Unexpected RSS overhead: {pinned_delta} vs {logical_bytes}"
+
+        slab.unpin()
+        assert not slab.registered and not slab.tensor.is_pinned()
+        assert views[0][:8].tolist() == list(range(8))
+        assert views[-1][-8:].tolist() == list(range(8, 16))
+        del views
+    finally:
+        slab.close()
+
+    after_close_delta = _vm_rss_bytes() - baseline_rss
+    assert after_close_delta < (64 << 20), f"Slab RSS not returned to OS after close: {after_close_delta}"
+
+
+def test_recovery_payload_pageable_base_does_not_leak_caching_host_allocator():
+    device = torch.device("cuda", torch.cuda.current_device())
+    encoder = gpu_delta_encoder.GpuBatchEncoder(device, codec="gap-zstd")
+    rng = np.random.default_rng(42)
+    # 6 x 24 MiB matrices (would round to 6 x 32 = 192 MiB in CachingHostAllocator if pin_memory() were used).
+    nbytes = 24 << 20
+    base_np = [rng.integers(0, 256, nbytes, dtype=np.uint8) for _ in range(6)]
+    base = {f"m{i}": torch.from_numpy(arr) for i, arr in enumerate(base_np)}  # Pageable (unpinned).
+    target_slab = gpu_delta_encoder.PinnedHostSlab(6 * nbytes, device_index=device.index, pin=True)
+    try:
+        target = {}
+        for i, arr in enumerate(base_np):
+            view = target_slab.tensor[i * nbytes : (i + 1) * nbytes]
+            np.copyto(view.numpy(), arr)
+            view[0] ^= 7
+            target[f"m{i}"] = view
+        batches = [["m0", "m1", "m2"], ["m3", "m4", "m5"]]
+        # Warm encoder metadata buffers first.
+        _ = gpu_delta_encoder.RecoveryPayload.encode(encoder, batches, (), base, target)
+        stats_before = torch.cuda.host_memory_stats()
+        rss_before = _vm_rss_bytes()
+        payload = gpu_delta_encoder.RecoveryPayload.encode(encoder, batches, (), base, target)
+        stats_after = torch.cuda.host_memory_stats()
+        rss_after = _vm_rss_bytes()
+        assert len(payload.matrices) == 6
+        # Staging slab + wire slab must bypass CachingHostAllocator completely.
+        assert stats_after["allocated_bytes.allocated"] == stats_before["allocated_bytes.allocated"]
+        assert stats_after["num_host_alloc"] == stats_before["num_host_alloc"]
+        # Staging slab (72 MiB) must have been unmapped immediately; only the small compressed wire slab remains.
+        assert rss_after - rss_before < (32 << 20)
+        # Returned wire slab must already be unpinned after D2H.
+        wire_view = payload.slab[0]
+        assert not torch.frombuffer(wire_view, dtype=torch.uint8).is_pinned()
+        del payload
+    finally:
+        target_slab.close()
