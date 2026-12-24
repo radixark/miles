@@ -1,10 +1,11 @@
-"""The training process's platform: what differs between CUDA, TPU (torch_tpu), Neuron (torch-neuronx) and XPU,
+"""The training process's platform: what differs between CUDA, NPU (torch_npu), TPU (torch_tpu), Neuron (torch-neuronx) and XPU,
 chosen once by MILES_ACCELERATOR.
 
 Everything `torch.accelerator` covers (synchronize, empty_cache, memory stats, the device index) is called directly.
 """
 
 import functools
+import importlib
 import os
 from collections.abc import Callable
 
@@ -16,6 +17,12 @@ class Platform:
     """CUDA, and the base other platforms override: every method is the call main makes on CUDA."""
 
     device_type = "cuda"
+    # the environment variable that narrows the process to a set of devices
+    visible_devices_env = "CUDA_VISIBLE_DEVICES"
+    # environment a launcher sets for every job on this platform
+    extra_process_env: dict[str, str] = {}
+    # the SGLang attention backend this platform serves with; None keeps SGLang's choice
+    sglang_attention_backend: str | None = None
     # the torch.compile backend for model code
     compile_backend = "inductor"
     # Triton kernels (e.g. --log-probs-backend fused) run here
@@ -56,7 +63,8 @@ class Platform:
     ray_accelerator_resource = "GPU"
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
-        torch.cuda.set_device(f"cuda:{local_rank}")
+        # the vendor reads the current device at init_process_group; torch.accelerator maps local_rank to it
+        torch.accelerator.set_device_index(local_rank)
 
     def bind_device_after_process_group(self) -> None:
         pass
@@ -95,24 +103,26 @@ class Platform:
         return fn
 
 
+# where each non-CUDA platform lives; a module imports its vendor runtime only when it is selected
+_PLATFORM_MODULES = {
+    "npu": ("miles.platforms.npu", "NpuPlatform"),
+    "tpu": ("miles.platforms.tpu", "TpuPlatform"),
+    "neuron": ("miles.platforms.neuron", "NeuronPlatform"),
+    "xpu": ("miles.platforms.xpu", "XpuPlatform"),
+}
+
+
 def _select_platform() -> Platform:
     device_type = os.environ.get("MILES_ACCELERATOR", "cuda")
     if device_type == "cuda":
         return Platform()
-    if device_type == "tpu":
-        # imports torch_tpu, which CUDA processes never load
-        from miles.platforms.tpu import TpuPlatform
-
-        return TpuPlatform()
-    if device_type == "neuron":
-        from miles.platforms.neuron import NeuronPlatform
-
-        return NeuronPlatform()
-    if device_type == "xpu":
-        from miles.platforms.xpu import XpuPlatform
-
-        return XpuPlatform()
-    raise ValueError(f"MILES_ACCELERATOR={device_type!r}; expected cuda, tpu, neuron or xpu")
+    target = _PLATFORM_MODULES.get(device_type)
+    if target is None:
+        raise ValueError(f"MILES_ACCELERATOR={device_type!r}; expected cuda, npu, tpu, neuron or xpu")
+    module_name, class_name = target
+    return getattr(
+        importlib.import_module(module_name), class_name
+    )()  # config-access-exempt: class chosen from _PLATFORM_MODULES
 
 
 current_platform = _select_platform()
