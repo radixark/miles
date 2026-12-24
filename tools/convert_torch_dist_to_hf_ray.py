@@ -729,6 +729,16 @@ def _mla_pair_group(key: str) -> str:
     )
 
 
+def _one_worker_group(key: str, q_lora_rank: int | None) -> str:
+    """Keys with the same group are converted by one worker, in one task. A converter that builds one HF tensor from
+    several params (the hyper-connection alphas, Inkling's gate and shared experts) keeps the pieces in its own
+    process until it has them all, so pieces spread over workers would never become a tensor."""
+    piece_group = m2hf.conversion_piece_group(f"module.module.{key}")
+    if piece_group is not None:
+        return piece_group
+    return _mla_pair_group(key) if q_lora_rank is not None else key
+
+
 def group_small_tasks(
     atomic_tasks: list[tuple[int, tuple[str, ...]]],
     task_group_bytes: int,
@@ -761,8 +771,7 @@ def plan_whole_source_tasks(
 ) -> list[TaskSpec]:
     grouped: dict[str, list[str]] = {}
     for key in tensor_metadata:
-        group = _mla_pair_group(key) if q_lora_rank is not None else key
-        grouped.setdefault(group, []).append(key)
+        grouped.setdefault(_one_worker_group(key, q_lora_rank), []).append(key)
 
     atomic_tasks = []
     for keys in grouped.values():
@@ -995,6 +1004,8 @@ def prepare_whole_source_task_tensors(
                 param = m2hf.remove_padding(name, param, conversion_args.backend.vocab_size)
             converted_named_tensors = m2hf._convert_to_hf_core(conversion_args, model_name, name, param)
             groups.append(PreparedTensorGroup(name, tuple(converted_named_tensors)))
+        # a piece left over means its tensor was never built, and so is missing from the export
+        assert not (pending := m2hf.pending_conversion_pieces()), f"converted pieces of {pending} without their tensor"
         return PreparedTaskTensors(
             tuple(groups),
             TaskLoadStats(load_result.read_items, load_result.files, load_result.storage_bytes),
