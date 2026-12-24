@@ -2,7 +2,7 @@
   "release_branch": "release/v0.2.1",
   "sglang_repo": "sgl-project/sglang",
   "sglang_branch": "sglang-miles",
-  "sglang_commit": "0a126aaf944d68baded99c1299d29327ca77eb9f",
+  "sglang_commit": "bbf96c0a5b8b8eccef76fc963609f0fcb81aa573",
   "megatron_repo": "radixark/Megatron-LM",
   "megatron_branch": "miles-main",
   "megatron_commit": "42fd63693b7d9012c0d0bb80f5ec85553f6f2ead",
