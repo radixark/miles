@@ -16,6 +16,7 @@ from megatron.core.tensor_parallel.mappings import (
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import checkpoint_weight_map
 from miles_plugins.models.deepseek_v4.ops.thd_utils import get_q_positions_thd
 
 logger = logging.getLogger(__name__)
@@ -262,7 +263,7 @@ class DeepSeekV41Engram(MegatronModule):
 
     def _load_table(self):
         ckpt = self.config.v41_hf_checkpoint
-        index = json.load(open(os.path.join(ckpt, "model.safetensors.index.json")))["weight_map"]
+        index = checkpoint_weight_map(ckpt)
         end = self.row_start + self.rows_avail
         self.table = _mmap_rows(
             os.path.join(ckpt, index[f"layers.{self.layer_id}.engram.embed.weight"]),

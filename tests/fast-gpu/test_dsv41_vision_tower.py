@@ -113,6 +113,7 @@ def test_loaded_tower_keeps_fp32_norms(tmp_path):
     state = {
         k: (fp32_norm if k == "vision.blocks.0.norm1.weight" else v.bfloat16()) for k, v in tower.state_dict().items()
     }
+    state["layers.0.ffn.gate.bias_vl"] = torch.ones(8, dtype=torch.float32)
     save_file(state, str(tmp_path / "model.safetensors"))
     loaded = load_vision_tower(str(tmp_path), CONFIG, device=torch.device("cuda"), dtype=torch.bfloat16)
     assert loaded.vision.blocks[0].norm1.weight.dtype == torch.float32

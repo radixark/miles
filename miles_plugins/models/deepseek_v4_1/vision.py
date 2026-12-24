@@ -8,7 +8,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import load_checkpoint_towers
+from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import (
+    is_image_routing_bias_key,
+    load_checkpoint_towers,
+)
 from miles_plugins.models.flash_attn_varlen import get_device_flash_attn_varlen_func
 
 
@@ -179,10 +182,14 @@ class DeepSeekV41VisionTower(nn.Module):
 
 def load_vision_tower(hf_checkpoint: str, hf_config, *, device: torch.device, dtype: torch.dtype):
     """Build the frozen tower from a DeepSeek-V4.1 checkpoint's vision tensors."""
-    tower = DeepSeekV41VisionTower(hf_config).to(device=device, dtype=dtype)
+    with torch.device(device):
+        tower = DeepSeekV41VisionTower(hf_config).to(device=device, dtype=dtype)
     for module in tower.modules():
         if isinstance(module, _RMSNorm):
             module.float()
-    tower.load_state_dict(dict(load_checkpoint_towers(hf_checkpoint)), strict=True)
+    state = {
+        name: tensor for name, tensor in load_checkpoint_towers(hf_checkpoint) if not is_image_routing_bias_key(name)
+    }
+    tower.load_state_dict(state, strict=True)
     tower.requires_grad_(False)
     return tower.eval()

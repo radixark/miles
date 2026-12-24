@@ -14,43 +14,48 @@ _TOWERS = ("visual", "audio", "vision", "aligner")
 _TOWER_TENSORS = ("image_start", "image_end", "image_newline")
 
 
-def is_tower_key(name: str) -> bool:
-    return name in _TOWER_TENSORS or any(part in _TOWERS for part in name.split(".")[:-1])
-
-
 def is_image_routing_bias_key(name: str) -> bool:
-    """DeepSeek-V4.1's per-layer image routing bias: frozen like a tower, but the trainer's router owns it."""
-    return name.startswith("layers.") and name.endswith(".ffn.gate.bias_vl")
+    """DeepSeek-V4.1's per-layer image routing bias: frozen like a tower, loaded directly by the mm provider."""
+    parts = name.split(".")
+    return len(parts) == 5 and parts[0] == "layers" and parts[1].isdigit() and parts[2:] == ["ffn", "gate", "bias_vl"]
+
+
+def is_tower_key(name: str) -> bool:
+    return (
+        name in _TOWER_TENSORS
+        or is_image_routing_bias_key(name)
+        or any(part in _TOWERS for part in name.split(".")[:-1])
+    )
+
+
+def checkpoint_weight_map(hf_checkpoint: str) -> dict[str, str]:
+    """Map every tensor name to its safetensors shard filename, from the index or from every shard header."""
+    index_path = os.path.join(hf_checkpoint, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        with open(index_path) as f:
+            return dict(json.load(f)["weight_map"])
+    weight_map: dict[str, str] = {}
+    for path in sorted(glob.glob(os.path.join(hf_checkpoint, "*.safetensors"))):
+        shard = os.path.basename(path)
+        with safe_open(path, framework="pt", device="cpu") as f:
+            for key in f.keys():
+                if key in weight_map:
+                    raise ValueError(f"Duplicate tensor {key} in {weight_map[key]} and {shard}")
+                weight_map[key] = shard
+    return weight_map
 
 
 def checkpoint_weight_names(hf_checkpoint: str) -> list[str]:
     """Checkpoint tensor names, from the index when it exists, else from every safetensors header in the directory."""
-    index_path = os.path.join(hf_checkpoint, "model.safetensors.index.json")
-    if os.path.isfile(index_path):
-        with open(index_path) as f:
-            return list(json.load(f)["weight_map"])
-    names = []
-    for path in sorted(glob.glob(os.path.join(hf_checkpoint, "*.safetensors"))):
-        with safe_open(path, framework="pt", device="cpu") as f:
-            names += list(f.keys())
-    return names
+    return list(checkpoint_weight_map(hf_checkpoint))
 
 
 @functools.cache
 def _tower_keys_by_shard(hf_checkpoint: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    index_path = os.path.join(hf_checkpoint, "model.safetensors.index.json")
     by_shard: dict[str, list[str]] = {}
-    if os.path.isfile(index_path):
-        with open(index_path) as f:
-            for key, shard in json.load(f)["weight_map"].items():
-                if is_tower_key(key):
-                    by_shard.setdefault(shard, []).append(key)
-    else:
-        for path in sorted(glob.glob(os.path.join(hf_checkpoint, "*.safetensors"))):
-            with safe_open(path, framework="pt", device="cpu") as f:
-                keys = [k for k in f.keys() if is_tower_key(k)]
-            if keys:
-                by_shard[os.path.basename(path)] = keys
+    for key, shard in checkpoint_weight_map(hf_checkpoint).items():
+        if is_tower_key(key):
+            by_shard.setdefault(shard, []).append(key)
     return tuple((shard, tuple(sorted(keys))) for shard, keys in sorted(by_shard.items()))
 
 

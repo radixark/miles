@@ -195,8 +195,9 @@ def test_router_matches_reference_gate(deepseek_v41_reference, model_parallel):
     num_experts, topk = 16, 4
     gen = torch.Generator(device="cuda").manual_seed(2)
     router = _router(num_experts, topk, image_token_id=IMAGE)
+    assert "_vl_routing_bias" not in router.state_dict(), "frozen image routing bias must stay out of state_dict"
     router.expert_bias.copy_(torch.randn(num_experts, generator=gen, device="cuda"))
-    router.expert_bias_vl.copy_(torch.randn(num_experts, generator=gen, device="cuda"))
+    router._vl_routing_bias.copy_(torch.randn(num_experts, generator=gen, device="cuda"))
     text_bias = router.expert_bias
     ids, x, weight, logits = _logits_and_ids(num_experts, gen)
     probs, routing_map = router.routing(logits, input_ids=ids)
@@ -207,7 +208,7 @@ def test_router_matches_reference_gate(deepseek_v41_reference, model_parallel):
         gate_temp=1.0,
         score_func="sqrtsoftplus",
         bias=router.expert_bias,
-        bias_vl=router.expert_bias_vl,
+        bias_vl=router._vl_routing_bias,
         topk=topk,
         norm_topk_prob=True,
         route_scale=1.5,
@@ -223,12 +224,12 @@ def test_router_matches_reference_gate(deepseek_v41_reference, model_parallel):
 
 def _text_bias_map(router, logits, ids):
     """The routing image rows would get with the text bias, to show the test separates the two."""
-    saved = router.expert_bias_vl.clone()
-    router.expert_bias_vl.copy_(router.expert_bias)
+    saved = router._vl_routing_bias.clone()
+    router._vl_routing_bias.copy_(router.expert_bias)
     try:
         return router.routing(logits, input_ids=ids)[1]
     finally:
-        router.expert_bias_vl.copy_(saved)
+        router._vl_routing_bias.copy_(saved)
 
 
 def test_router_without_images_matches_topk_router(model_parallel):
@@ -240,7 +241,7 @@ def test_router_without_images_matches_topk_router(model_parallel):
     bias = torch.randn(num_experts, generator=gen, device="cuda")
     plain.expert_bias.copy_(bias)
     vision.expert_bias.copy_(bias)
-    vision.expert_bias_vl.copy_(torch.randn(num_experts, generator=gen, device="cuda"))
+    vision._vl_routing_bias.copy_(torch.randn(num_experts, generator=gen, device="cuda"))
     ids, _, _, logits = _logits_and_ids(num_experts, gen)
     ids = ids.masked_fill(ids == IMAGE, 0)
     expected = plain.routing(logits, input_ids=ids)

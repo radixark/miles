@@ -83,12 +83,17 @@ def get_runtime(config) -> V41Runtime:
     return config.v41_runtime
 
 
-def apply_v41_config(config, hf_config):
+def apply_v41_config(config, hf_config, *, multimodal: bool = False):
     for field in V41_CONFIG_FIELDS:
         value = getattr(hf_config, field)  # config-access-exempt: HF field name is selected from V41_CONFIG_FIELDS
         setattr(config, f"v41_{field}", tuple(value) if isinstance(value, list) else value)
-    # The checkpoint's vision tower decides whether image tokens get their own Engram and routing rules.
-    config.v41_image_token_id = hf_config.image_token_id if hf_config.vision_n_layers > 0 else None
+    # The provider selects text-only vs multimodal; the default provider always runs text-only even on a VL checkpoint.
+    if multimodal:
+        if hf_config.vision_n_layers <= 0 or hf_config.image_token_id is None:
+            raise ValueError("multimodal DeepSeek-V4.1 requires a checkpoint with vision_config and image_token_id")
+        config.v41_image_token_id = hf_config.image_token_id
+    else:
+        config.v41_image_token_id = None
 
 
 def v41_aggregate(x: torch.Tensor, pre: torch.Tensor | None, n: int) -> torch.Tensor:
@@ -301,19 +306,21 @@ class DeepSeekV41Router(TopKRouter):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.register_buffer("expert_bias_vl", torch.zeros_like(self.expert_bias))
-
-    def _maintain_float32_expert_bias(self):
-        super()._maintain_float32_expert_bias()
-        if self.expert_bias_vl.dtype != torch.float32:
-            self.expert_bias_vl.data = self.expert_bias_vl.data.to(torch.float32)
+        assert self.expert_bias is not None, "DeepSeekV41Router requires --moe-router-enable-expert-bias"
+        # Frozen like the vision tower: persistent=False keeps it out of torch_dist and mbridge state_dicts,
+        # and the name avoids "expert_bias" so weight sync does not duplicate what checkpoint_towers already sends.
+        self.register_buffer(
+            "_vl_routing_bias",
+            mark_keep_in_fp32(torch.zeros_like(self.expert_bias, dtype=torch.float32)),
+            persistent=False,
+        )
 
     def routing(self, logits, padding_mask=None, input_ids=None, packed_seq_params=None):
         assert input_ids is not None, "DeepSeek-V4.1 image routing needs the layer's input_ids"
         # The unfused top-k adds the bias to [tokens, experts] scores, so a per-token bias broadcasts.
         text_bias = self.expert_bias
         is_image = (input_ids == self.config.v41_image_token_id).T.reshape(-1, 1)
-        self.expert_bias = torch.where(is_image, self.expert_bias_vl, text_bias)
+        self.expert_bias = torch.where(is_image, self._vl_routing_bias, text_bias)
         try:
             return super().routing(logits, padding_mask, input_ids, packed_seq_params)
         finally:
@@ -703,10 +710,10 @@ def _install_patches(config):
     TransformerBlock.__init__ = block_init
 
 
-def get_dsv41_spec(args, config, vp_stage):
+def get_dsv41_spec(args, config, vp_stage, *, multimodal: bool = False):
     assert args.dsv4_impl == "miles", "DeepSeek-V4.1 is only supported with --dsv4-impl miles"
     hf_config = load_hf_config(args.hf_checkpoint)
-    apply_v41_config(config, hf_config)
+    apply_v41_config(config, hf_config, multimodal=multimodal)
     config.v41_stage_bounds = v41_pipeline_bounds(config, vp_stage)
     config.v41_carry_state = config.pipeline_model_parallel_size > 1 or config.recompute_granularity == "full"
     config.v41_hf_checkpoint = args.hf_checkpoint

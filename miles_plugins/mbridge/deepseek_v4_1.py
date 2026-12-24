@@ -58,7 +58,6 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         "pre_mlp_layernorm.weight": ["layers.{layer_number}.ffn_norm.weight"],
         "mlp.router.weight": ["layers.{layer_number}.ffn.gate.weight"],
         "mlp.router.expert_bias": ["layers.{layer_number}.ffn.gate.bias"],
-        "mlp.router.expert_bias_vl": ["layers.{layer_number}.ffn.gate.bias_vl"],
         "mlp.shared_experts.linear_fc1.weight": [
             "layers.{layer_number}.ffn.shared_experts.w1.weight",
             "layers.{layer_number}.ffn.shared_experts.w3.weight",
