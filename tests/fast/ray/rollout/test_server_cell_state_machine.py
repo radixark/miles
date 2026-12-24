@@ -133,8 +133,8 @@ def cell_env(monkeypatch):
     activated: list[str] = []
     health: dict[str, bool] = {"ready": True}
 
-    async def _activate(gate_url: str) -> None:
-        activated.append(gate_url)
+    async def _activate(resolve_gate_url, *, worker_name: str) -> None:
+        activated.append(await resolve_gate_url())
 
     async def _compute_addr_info(self) -> CellAddrInfo:
         return _ADDR_INFO
@@ -235,11 +235,11 @@ class TestInit:
         """Recording the transition before the gate opens would leave the engine waiting forever."""
         attempts = {"count": 0}
 
-        async def _flaky_activate(gate_url: str) -> None:
+        async def _flaky_activate(resolve_gate_url, *, worker_name: str) -> None:
             attempts["count"] += 1
             if attempts["count"] == 1:
                 raise RuntimeError("gate refused the activation")
-            cell_env["activated"].append(gate_url)
+            cell_env["activated"].append(await resolve_gate_url())
 
         monkeypatch.setattr(server_cell_module, "activate_launch_gate", _flaky_activate)
         cell = _make_cell()
