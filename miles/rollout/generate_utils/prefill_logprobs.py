@@ -58,7 +58,7 @@ def _build_prefill_scoring_payload(
         image_data = sample.multimodal_inputs["images"]
         payload["image_data"] = [encode_image_for_rollout_engine(image) for image in image_data]
 
-    set_input_logprob_temperature(payload, getattr(args, "rollout_temperature", 1.0))
+    set_input_logprob_temperature(payload, args.rollout_temperature)
     return payload
 
 

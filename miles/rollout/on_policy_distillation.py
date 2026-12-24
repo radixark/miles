@@ -412,7 +412,7 @@ async def _post_score(
 
 
 async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[str, Any]:
-    temperature = getattr(args, "rollout_temperature", 1.0)
+    temperature = args.rollout_temperature
     top_k = _get_opd_top_k(args)
     # Optional per-request timeout so a hung teacher/student scoring call cannot stall
     # the whole rollout (no-op when unset).

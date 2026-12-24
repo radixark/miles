@@ -160,6 +160,7 @@ class TestRewardFuncExtraKey:
     def _args(self) -> Namespace:
         return Namespace(
             opd_log_prob_top_k=2,
+            rollout_temperature=1.0,
             opd_top_k_strategy="only-teacher",
             opd_teacher_urls=None,
             opd_teacher_key="opd_teacher",
