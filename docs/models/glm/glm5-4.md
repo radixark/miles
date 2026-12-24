@@ -32,15 +32,24 @@ Use the GLM-5.4 image on every node, and run the commands on this page from its 
 
 ```bash
 docker pull radixark/miles:glm-5.4
+
+docker run -d --name miles --gpus all --network host --ipc host \
+  --ulimit memlock=-1 --ulimit stack=67108864 \
+  -v /scratch:/scratch radixark/miles:glm-5.4 sleep infinity
+docker exec -it -w /root/miles miles bash
 ```
 
-Put `zai-org/GLM-5.4-BF16` (1.5 TB) at the same path on every node, then let `prepare` fetch the training and evaluation sets. The rollout engines and the trainer both load this checkpoint.
+`/scratch` stands for a local disk with room for the checkpoint. On InfiniBand hosts, add `--device /dev/infiniband` to `docker run`.
+
+Then run both commands below **on every node**. The first downloads `zai-org/GLM-5.4-BF16` (1.5 TB), which the rollout engines and the trainer both load. The second fetches the training and evaluation sets into `/root/datasets`.
 
 ```bash
 hf download zai-org/GLM-5.4-BF16 --local-dir /scratch/GLM-5.4-BF16
 
 python scripts/run_glm_loop_754b_lora.py prepare --model-dir /scratch
 ```
+
+Ray can place the process that reads the datasets on any node. If only some nodes have them, a run can stop with `Prompt dataset path ... does not exist`. With shared storage, running `prepare` once is enough: pass the same `--data-dir` to `prepare` and `train`.
 
 Start a Ray cluster that spans the four nodes, and run the commands below on its head node:
 
