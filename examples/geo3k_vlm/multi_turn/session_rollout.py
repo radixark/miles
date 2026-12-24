@@ -110,6 +110,35 @@ def _extract_env_response_text(assistant_message: dict[str, Any]) -> str:
     return f"{content}\n{joined_calls}" if content else joined_calls
 
 
+def _build_observation_messages(
+    assistant_message: dict[str, Any],
+    formatted_observation: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Build OpenAI continuation message(s) matching the TITO `roles_after` contract.
+
+    When SGLang's tool-call parser populated `assistant_message["tool_calls"]`, every pending
+    `tool_call_id` must be answered with `role="tool"`; otherwise keep the formatted `role="user"` message.
+    """
+    openai_observation = _to_openai_message(formatted_observation)
+    tool_calls = assistant_message.get("tool_calls") or []
+    if not tool_calls:
+        return [openai_observation]
+
+    # env_geo3k executes the last tool call in the turn; attach the observation there and
+    # answer earlier pending calls with an empty string so every tool_call_id is closed.
+    last_index = len(tool_calls) - 1
+    tool_messages: list[dict[str, Any]] = []
+    for index, tool_call in enumerate(tool_calls):
+        tool_message: dict[str, Any] = {
+            "role": "tool",
+            "content": openai_observation.get("content", "") if index == last_index else "",
+        }
+        if tool_call.get("id") is not None:
+            tool_message["tool_call_id"] = tool_call["id"]
+        tool_messages.append(tool_message)
+    return tool_messages
+
+
 def _is_context_length_refusal(response: httpx.Response) -> bool:
     """Return True when HTTP 400 is the session server's `--max-seq-len` context-length refusal."""
     return response.status_code == 400 and _CONTEXT_LENGTH_REFUSAL_PHRASE in response.text
@@ -170,7 +199,10 @@ async def run_agent(
         for turn_index in range(max_turns):
             payload = {**base_payload, "messages": messages}
             try:
-                completion = await post(chat_url, payload, headers=headers)
+                # never blindly retry non-idempotent /v1/chat/completions inside a session:
+                # 503 aborts would loop during oversampling teardown, and retried disconnects can leave
+                # a late competing root in the session tree with a mismatched reward
+                completion = await post(chat_url, payload, max_retries=1, headers=headers)
             except httpx.HTTPStatusError as exc:
                 # preserve committed earlier turns when --session-fit-max-seq-len refuses an overflowing later turn
                 if turns_completed > 0 and _is_context_length_refusal(exc.response):
@@ -209,7 +241,7 @@ async def run_agent(
             if episode_done or turn_index + 1 >= max_turns:
                 break
 
-            messages.append(_to_openai_message(env.format_observation(observation)))
+            messages.extend(_build_observation_messages(assistant_message, env.format_observation(observation)))
     finally:
         try:
             env.close()

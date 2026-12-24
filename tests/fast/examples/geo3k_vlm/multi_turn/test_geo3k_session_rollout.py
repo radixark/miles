@@ -67,8 +67,12 @@ def _json_clone(value):
 def _make_stub_post(responses: list[tuple[int, dict | str]], recorded_calls: list[dict]):
     iterator = iter(responses)
 
-    async def fake_post(url: str, payload: dict, *, headers: dict | None = None, **_: object) -> dict:
-        recorded_calls.append({"url": url, "payload": _json_clone(payload), "headers": headers})
+    async def fake_post(
+        url: str, payload: dict, *, max_retries: int | None = None, headers: dict | None = None, **_: object
+    ) -> dict:
+        recorded_calls.append(
+            {"url": url, "payload": _json_clone(payload), "max_retries": max_retries, "headers": headers}
+        )
         status_code, body = next(iterator)
         request = httpx.Request("POST", url)
         if status_code >= 400:
@@ -890,3 +894,110 @@ async def test_session_v2_trajectory_matches_token_space_rollout_ground_truth(
     assert np.array_equal(session_sample.rollout_routed_experts, expected_routed_experts)
     assert grade_answer_verl(session_sample.response, "42") is True
     assert grade_answer_verl(ground_truth_sample.response, "42") is True
+
+
+async def test_run_agent_disables_http_retries_for_session_chat_completions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Aborted 503 turns and disconnects must not retry inside the same TITO session."""
+    recorded_calls: list[dict] = []
+    monkeypatch.setattr(
+        session_rollout,
+        "post",
+        _make_stub_post([(503, '{"error":"upstream generation aborted before completion"}')], recorded_calls),
+    )
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        await session_rollout.run_agent(
+            base_url="http://127.0.0.1:30000/sessions/sess-503",
+            prompt=[{"role": "user", "content": [{"type": "text", "text": "Solve for x."}]}],
+            request_kwargs={"temperature": 0.8, "max_tokens": 512},
+            metadata={
+                session_rollout._GEO3K_GROUND_TRUTH_KEY: "42",
+                session_rollout._GEO3K_MAX_TURNS_KEY: 3,
+                session_rollout._GEO3K_ENV_PATH_KEY: "examples.geo3k_vlm.multi_turn.env_geo3k",
+            },
+        )
+
+    assert exc_info.value.response.status_code == 503
+    assert len(recorded_calls) == 1
+    assert recorded_calls[0]["max_retries"] == 1
+
+
+async def test_run_agent_emits_tool_messages_for_structured_tool_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Structured `tool_calls` must be answered with `role='tool'` to satisfy TITO `roles_after_tool_call`."""
+    from miles.rollout.session.linear_trajectory import assert_continuation_roles
+    from miles.utils.chat_template_utils.tito_tokenizer import DeepSeekV41TITOTokenizer
+
+    recorded_calls: list[dict] = []
+    responses = [
+        (
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Checking answers.",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "calc_score", "arguments": '{"answer": "10"}'},
+                                },
+                                {
+                                    "id": "call_2",
+                                    "type": "function",
+                                    "function": {"name": "calc_score", "arguments": '{"answer": "12"}'},
+                                },
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            },
+        ),
+        (
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": r"Final answer: \boxed{42}"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        ),
+    ]
+    monkeypatch.setattr(session_rollout, "post", _make_stub_post(responses, recorded_calls))
+
+    agent_metadata = await session_rollout.run_agent(
+        base_url="http://127.0.0.1:30000/sessions/sess-tool",
+        prompt=[{"role": "user", "content": [{"type": "text", "text": "Solve for x."}]}],
+        request_kwargs={"temperature": 0.8, "max_tokens": 512},
+        metadata={
+            session_rollout._GEO3K_GROUND_TRUTH_KEY: "42",
+            session_rollout._GEO3K_MAX_TURNS_KEY: 3,
+            session_rollout._GEO3K_ENV_PATH_KEY: "examples.geo3k_vlm.multi_turn.env_geo3k",
+        },
+    )
+
+    assert agent_metadata["turns_completed"] == 2
+    assert agent_metadata["tool_calls_executed"] == 1
+    assert len(recorded_calls) == 2
+    assert all(call["max_retries"] == 1 for call in recorded_calls)
+
+    turn2_messages = recorded_calls[1]["payload"]["messages"]
+    assert [msg["role"] for msg in turn2_messages] == ["user", "assistant", "tool", "tool"]
+    assert turn2_messages[2] == {"role": "tool", "tool_call_id": "call_1", "content": ""}
+    assert turn2_messages[3]["role"] == "tool"
+    assert turn2_messages[3]["tool_call_id"] == "call_2"
+    assert isinstance(turn2_messages[3]["content"], list) and turn2_messages[3]["content"][0]["type"] == "text"
+    ChatCompletionRequest.model_validate(recorded_calls[1]["payload"])
+    assert_continuation_roles(
+        turn2_messages,
+        appended_from=2,
+        fixed_template=DeepSeekV41TITOTokenizer.FIXED_TEMPLATE,
+    )
