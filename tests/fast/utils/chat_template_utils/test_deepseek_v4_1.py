@@ -52,12 +52,20 @@ def test_tito_binding(tmp_path):
 
 
 def test_wire_message_renders_image_parts_as_image_url():
-    """recipe's wire schema rejects the internal image part; the URL is a stand-in, the placeholder matters."""
+    """recipe's wire schema validates image URLs/MIME types; all image part forms collapse to the canonical stand-in."""
+    stand_in = {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}
     message = {
         "role": "user",
-        "content": [{"type": "image", "image": "data:image/None;base64,AAA="}, {"type": "text", "text": "hi"}],
+        "content": [
+            {"type": "image", "image": "data:image/None;base64,AAA="},
+            {"type": "image_url", "image_url": {"url": "/shared/media/ab/cd1234"}},
+            {"type": "image_url", "image_url": {"url": "data:image/None;base64,AAA="}},
+            {"type": "input_image", "image_url": "data:application/octet-stream;base64,AAA="},
+            {"type": "text", "text": "hi"},
+        ],
     }
     wired = deepseek._wire_message(message)
-    assert wired["content"][0] == {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}
-    assert wired["content"][1] == {"type": "text", "text": "hi"}
+    assert wired["content"][:4] == [stand_in, stand_in, stand_in, stand_in]
+    assert wired["content"][4] == {"type": "text", "text": "hi"}
     assert message["content"][0]["type"] == "image"  # the caller's message is untouched
+    assert message["content"][1]["image_url"]["url"] == "/shared/media/ab/cd1234"

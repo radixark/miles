@@ -195,10 +195,11 @@ def stripped_content_whitespace(completion_text: str, content: str) -> str:
 
 
 def _wire_part(part: dict[str, Any]) -> dict[str, Any]:
-    # recipe's wire format knows image_url, not the internal image part the dataset pipeline builds,
-    # and it validates the URL's mime string. Rendering only emits the image placeholder token and the
-    # engine receives the real media as request refs, so the rendered URL is a canonical stand-in.
-    if part.get("type") == "image":
+    # recipe's wire format knows image_url and validates the URL's scheme/mime string, rejecting both
+    # internal image parts and materialized local paths from --shared-media-dir. Rendering only emits
+    # the image placeholder token and the engine receives the real media as request refs, so the
+    # rendered URL is always a canonical stand-in.
+    if isinstance(part, dict) and part.get("type") in ("image", "image_url", "input_image"):
         return {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}
     return part
 
