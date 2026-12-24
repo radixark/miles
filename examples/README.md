@@ -49,6 +49,7 @@ Not fully verified — for experimental and development use.
 - **[eval](./experimental/eval)**: Documentation and setup for evaluation environments using NeMo-Skills.
 - **[eval_multi_task](./experimental/eval_multi_task)**: Example for supporting OOD evaluation tasks, e.g., GPQA, IFBench.
 - **[formal_math](./experimental/formal_math)**: Examples related to formal math reasoning tasks, including a single round demo.
+- **[local_sandbox_coding](./experimental/local_sandbox_coding)**: A coding agent sandboxed in processes on the rollout host, with generated tasks graded by hidden unit tests; no Docker or cloud sandbox.
 - **[multi_agent](./experimental/multi_agent)**: Example of running multi-agent RL with `miles`.
 - **[nemo-gym](./experimental/nemo-gym)**: SWE-agent training with NVIDIA NeMo Gym as the environment ecosystem.
 - **[openenv](./experimental/openenv)**: Rollouts against OpenEnv-hosted environments.
