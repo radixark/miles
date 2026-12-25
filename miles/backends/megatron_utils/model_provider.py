@@ -342,31 +342,48 @@ def get_model_provider_func(
         if vp_stage is not None:
             kwargs["vp_stage"] = vp_stage
 
+        is_qwen3_8_next = (
+            getattr(
+                config, "qwen3_8_next_hc_lowrank", None
+            )  # config-access-exempt: only Qwen3.8-Next configs set qwen3_8_next_hc_lowrank
+            is not None
+        )
         if args.backend.mtp_num_layers:
-            from megatron.core.models.gpt.gpt_layer_specs import get_gpt_mtp_block_spec
+            if is_qwen3_8_next:
+                from miles_plugins.models.qwen3_8_next.mtp import get_qwen3_8_next_mtp_block_spec
 
-            mtp_kwargs = {
-                "use_transformer_engine": use_te,
-            }
-            if vp_stage is not None:
-                mtp_kwargs["vp_stage"] = vp_stage
+                mtp_block_spec = get_qwen3_8_next_mtp_block_spec(config, transformer_layer_spec, vp_stage=vp_stage)
+                kwargs["mtp_block_spec"] = mtp_block_spec
+            else:
+                from megatron.core.models.gpt.gpt_layer_specs import get_gpt_mtp_block_spec
 
-            # hard code here to skip r3 registration for mtp layers
-            # getattr is required to avoid ckpt conversion errors
-            if args.use_rollout_routing_replay:
-                prev_routing_replay_enabled = routing_replay_manager.enabled
-                routing_replay_manager.enabled = False
-                logger.warning(
-                    "Rollout routing replay is not applicable for MTP modules, so skipped replay registration"
-                )
-            mtp_block_spec = get_gpt_mtp_block_spec(config, transformer_layer_spec, **mtp_kwargs)
-            kwargs["mtp_block_spec"] = mtp_block_spec
-            if args.use_rollout_routing_replay:
-                # restore instead of forcing True: the critic role keeps the manager disabled
-                routing_replay_manager.enabled = prev_routing_replay_enabled
+                mtp_kwargs = {
+                    "use_transformer_engine": use_te,
+                }
+                if vp_stage is not None:
+                    mtp_kwargs["vp_stage"] = vp_stage
+
+                # hard code here to skip r3 registration for mtp layers
+                # getattr is required to avoid ckpt conversion errors
+                if args.use_rollout_routing_replay:
+                    prev_routing_replay_enabled = routing_replay_manager.enabled
+                    routing_replay_manager.enabled = False
+                    logger.warning(
+                        "Rollout routing replay is not applicable for MTP modules, so skipped replay registration"
+                    )
+                mtp_block_spec = get_gpt_mtp_block_spec(config, transformer_layer_spec, **mtp_kwargs)
+                kwargs["mtp_block_spec"] = mtp_block_spec
+                if args.use_rollout_routing_replay:
+                    # restore instead of forcing True: the critic role keeps the manager disabled
+                    routing_replay_manager.enabled = prev_routing_replay_enabled
 
         with build_model_context(**build_model_context_args):
             model = GPTModel(**kwargs)
+
+        if args.backend.mtp_num_layers and is_qwen3_8_next:
+            from miles_plugins.models.qwen3_8_next.mtp import install_qwen3_8_next_mtp_hooks
+
+            install_qwen3_8_next_mtp_hooks(model)
 
         _maybe_freeze_native_dsa_indexer(args, model)
 
