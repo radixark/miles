@@ -93,6 +93,7 @@ def bridge_args(tmp_path: Path) -> Namespace:
         bias_swiglu_fusion=True,
         moe_router_dtype="fp32",
         moe_router_use_torch_mm=True,
+        use_fused_weighted_squared_relu=True,
         decoder_first_pipeline_num_layers=2,
         decoder_last_pipeline_num_layers=3,
         pipeline_model_parallel_layout=None,

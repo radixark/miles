@@ -117,6 +117,9 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
     # MoE token dispatcher (same-name, always present)
     provider.moe_token_dispatcher_type = args.backend.moe_token_dispatcher_type
 
+    # Fused MoE expert activation; unfused, squared-ReLU's fp32 probability multiply keeps an fp32 intermediate
+    provider.use_fused_weighted_squared_relu = args.backend.use_fused_weighted_squared_relu
+
     # MoE training knobs: override only when explicitly set, else keep the provider's value
     if args.backend.moe_router_bias_update_rate is not None:
         provider.moe_router_bias_update_rate = args.backend.moe_router_bias_update_rate
