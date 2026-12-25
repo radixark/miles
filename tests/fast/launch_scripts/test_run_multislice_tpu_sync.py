@@ -113,8 +113,26 @@ def test_external_ray_skips_ray_start_and_worker_derives_node_rank(monkeypatch: 
     assert "PYTHONUNBUFFERED=1 MILES_RAY_NODE_RANK=2" in rec.commands[-1]
 
 
+def test_async_train_submits_train_async_without_fully_async(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+    kwargs = dict(model_name="Qwen3-4B", recipe="two_step", head_ip="10.0.0.1", rollout_hosts="10.0.1.1")
+
+    launcher.train(**kwargs, async_train=True)
+    submit = [c for c in rec.commands if "ray job submit" in c][0]
+    assert "train_async.py" in submit
+    assert "--fully-async" not in submit
+
+    rec.commands.clear()
+    launcher.train(**kwargs)
+    submit = [c for c in rec.commands if "ray job submit" in c][0]
+    assert "train_async.py" not in submit
+    assert "train.py" in submit
+
+
 def test_validation_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
     launcher, _ = _load_launcher(monkeypatch)
+    with pytest.raises(ValueError, match="only one of --async-train"):
+        launcher.ScriptArgs(async_train=True, fully_async=True)
     with pytest.raises(ValueError, match="--trainer-hosts"):
         launcher.ScriptArgs(num_nodes=4)
     with pytest.raises(ValueError, match="--trainer-hosts"):
