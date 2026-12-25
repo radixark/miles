@@ -21,6 +21,7 @@ from miles_plugins.models.deepseek_v4.ops.thd_utils import ThdLayout
 def select_candidate_blocks(
     logits: torch.Tensor, compress_lens: torch.Tensor, topk_blocks: int, block_size: int, topk_fn=torch_dsa_topk
 ) -> torch.Tensor:
+    """Return one flag per candidate block, including a possible partial last block."""
     width = logits.size(-1)
     scores = F.pad(logits, (0, -width % block_size), value=-torch.inf)
     scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
@@ -28,8 +29,17 @@ def select_candidate_blocks(
     last = (compress_lens - 1) // block_size
     scores = scores.masked_fill(torch.arange(num_blocks, device=logits.device) == last, torch.inf)
     top = topk_fn(scores, min(topk_blocks, num_blocks))
-    keep = torch.zeros_like(scores, dtype=torch.bool).scatter_add_(-1, top.clamp_min(0), top >= 0)
-    return keep.repeat_interleave(block_size, dim=-1)[..., :width]
+    return torch.zeros_like(scores, dtype=torch.bool).scatter_add_(-1, top.clamp_min(0), top >= 0)
+
+
+def _mask_candidate_blocks_(scores: torch.Tensor, keep: torch.Tensor, block_size: int) -> None:
+    """Broadcast block flags over real keys without touching the scorer's row padding."""
+    full, tail = divmod(scores.size(-1), block_size)
+    if full:
+        blocks = scores[..., : full * block_size].unflatten(-1, (full, block_size))
+        blocks.masked_fill_(~keep[..., :full, None], -torch.inf)
+    if tail:
+        scores[..., -tail:].masked_fill_(~keep[..., full:], -torch.inf)
 
 
 INDEXER_QUERY_CHUNK = int(os.environ.get("MILES_DSV41_INDEXER_QUERY_CHUNK", "8192"))
@@ -107,7 +117,7 @@ def indexer_select(
             cand_parts.append(cand)
         elif uses_candidates:
             assert candidates is not None
-            scores[..., :n_kv].masked_fill_(~candidates[:, s:e], -torch.inf)
+            _mask_candidate_blocks_(scores[..., :n_kv], candidates[:, s:e], candidate_block_size)
         if not needs_topk:
             continue
         if deep_selecting:
@@ -185,8 +195,8 @@ def indexer_select_segments(
 
     Each segment is scored against its own keys, as if it ran alone, so no pick lands in another
     sample and the candidate blocks start at the segment's first key. The picks come back as
-    sequence-major key ids of the whole stream. The candidate mask stays segment-relative: column
-    ``c`` of a row is key ``key_start + c`` of that row's segment.
+    sequence-major key ids of the whole stream. Each mask column represents one block
+    relative to the start of the segment, including its last partial block.
 
     Args:
         index_k: [b, n_kv, d] every compressed key of the stream, sequence-major
@@ -196,25 +206,28 @@ def indexer_select_segments(
     is_candidate_source = select_kwargs["is_candidate_source"]
     uses_candidates = select_kwargs["uses_candidates"]
     idx = torch.full((bsz, seqlen, select_kwargs["topk"]), -1, dtype=torch.int64, device=q.device)
+    block_size = select_kwargs["candidate_block_size"]
     if is_candidate_source:
-        width = max(span.key_end - span.key_start for span in spans)
+        max_keys = max(span.key_end - span.key_start for span in spans)
+        width = (max_keys + block_size - 1) // block_size
         candidates = torch.zeros(bsz, seqlen, width, dtype=torch.bool, device=q.device)
     for span in spans:
         n_kv = span.key_end - span.key_start
         if n_kv == 0:
             continue  # shorter than the ratio: these rows keep the window alone
         rows = slice(span.row_start, span.row_end)
+        blocks = (n_kv + block_size - 1) // block_size
         seg_idx, seg_candidates = indexer_select(
             q[:, rows],
             index_k[:, span.key_start : span.key_end],
             weights[:, rows],
             compress_lens[rows],
-            candidates[:, rows, :n_kv] if uses_candidates else None,
+            candidates[:, rows, :blocks] if uses_candidates else None,
             **select_kwargs,
         )
         idx[:, rows] = torch.where(seg_idx >= 0, seg_idx + span.key_start, -1)
         if is_candidate_source:
-            candidates[:, rows, :n_kv] = seg_candidates
+            candidates[:, rows, :blocks] = seg_candidates
     return idx, candidates
 
 

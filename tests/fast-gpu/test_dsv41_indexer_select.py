@@ -28,6 +28,7 @@ from miles_plugins.models.deepseek_v4_1.ops.indexer import (  # noqa: E402
 )
 
 HEADS, DIM, TOPK = 32, 128, 512
+BLOCK_SIZE = 128
 SEGMENTS = (1100, 37, 1, 2401, 75)  # odd lengths; one has no compressed key at ratio 2
 
 
@@ -36,7 +37,7 @@ def _options(topk_backend, *, is_candidate_source, uses_candidates, query_chunk)
         is_candidate_source=is_candidate_source,
         uses_candidates=uses_candidates,
         candidate_topk_blocks=4,
-        candidate_block_size=128,
+        candidate_block_size=BLOCK_SIZE,
         topk=TOPK,
         topk_fn=get_dsa_topk_fn(topk_backend),
         canonical_topk=topk_backend == "canonical",
@@ -55,6 +56,19 @@ def _select(q, index_k, weights, compress_lens, candidates, topk_backend, *, is_
     return indexer_select(q, index_k, weights, compress_lens, candidates, **options)
 
 
+@pytest.mark.parametrize("width", [1, 7, 8, 9, 127, 128, 129])
+def test_candidate_mask_matches_expanded_flags_on_padded_rows(width):
+    block_size = 8
+    storage = torch.randn(2, 3, 256, device="cuda")
+    expected = storage.clone()
+    keep = torch.rand(2, 3, -(-width // block_size), device="cuda") < 0.5
+    expanded = keep.repeat_interleave(block_size, dim=-1)[..., :width]
+    expected[..., :width].masked_fill_(~expanded, -torch.inf)
+    for row in range(3):
+        indexer_ops._mask_candidate_blocks_(storage[:, row : row + 1, :width], keep[:, row : row + 1], block_size)
+    assert torch.equal(storage, expected)
+
+
 @pytest.mark.parametrize("bsz,seqlen,ratio", [(1, 4096, 2), (2, 3001, 1), (1, 1500, 4)])
 @pytest.mark.parametrize("query_chunk", [None, 1024])
 @pytest.mark.parametrize("candidates", ["none", "source", "user"])
@@ -67,7 +81,7 @@ def test_canonical_select_matches_torch_select(bsz, seqlen, ratio, query_chunk, 
     compress_lens = (torch.arange(seqlen, device="cuda") + 1) // ratio
     candidate_mask = None
     if candidates == "user":
-        candidate_mask = torch.rand(bsz, seqlen, n_kv, device="cuda") < 0.3
+        candidate_mask = torch.rand(bsz, seqlen, -(-n_kv // BLOCK_SIZE), device="cuda") < 0.3
     options = dict(is_candidate_source=candidates == "source", query_chunk=query_chunk)
     torch_idx, torch_cand = _select(q, index_k, weights, compress_lens, candidate_mask, "torch", **options)
     canonical_idx, canonical_cand = _select(q, index_k, weights, compress_lens, candidate_mask, "canonical", **options)
@@ -100,7 +114,7 @@ def test_select_segments_matches_each_segment_alone(topk_backend, candidates, ra
     weights = torch.randn(1, total, HEADS, device="cuda") * HEADS**-0.5 * DIM**-0.5
     compress_lens = (torch.cat([torch.arange(n, device="cuda") for n in SEGMENTS]) + 1) // ratio
     width = max(span.key_end - span.key_start for span in spans)
-    user_mask = torch.rand(1, total, width, device="cuda") < 0.3 if candidates == "user" else None
+    user_mask = torch.rand(1, total, -(-width // BLOCK_SIZE), device="cuda") < 0.3 if candidates == "user" else None
     options = _options(
         topk_backend,
         is_candidate_source=candidates == "source",
@@ -115,18 +129,19 @@ def test_select_segments_matches_each_segment_alone(topk_backend, candidates, ra
         if n == 0:
             assert bool((idx[:, rows] == -1).all())
             continue
+        blocks = -(-n // BLOCK_SIZE)
         alone_idx, alone_cand = indexer_select(
             q[:, rows],
             index_k[:, span.key_start : span.key_end],
             weights[:, rows],
             compress_lens[rows],
-            user_mask[:, rows, :n] if user_mask is not None else None,
+            user_mask[:, rows, :blocks] if user_mask is not None else None,
             **options,
         )
         assert torch.equal(idx[:, rows], torch.where(alone_idx >= 0, alone_idx + span.key_start, -1))
         if candidates == "source":
-            assert torch.equal(cand[:, rows, :n], alone_cand)
-            assert not cand[:, rows, n:].any()
+            assert torch.equal(cand[:, rows, :blocks], alone_cand)
+            assert not cand[:, rows, blocks:].any()
 
 
 def _layout(lengths):
@@ -178,7 +193,8 @@ def test_one_sample_selected_with_its_padding_picks_what_it_picks_alone(topk_bac
     rows, n = slice(spans[0].row_start, spans[0].row_end), spans[0].key_end
     assert torch.equal(whole_idx[:, rows], seg_idx[:, rows])
     if candidates == "source":
-        assert torch.equal(whole_cand[:, rows, :n], seg_cand[:, rows, :n])
+        blocks = -(-n // BLOCK_SIZE)
+        assert torch.equal(whole_cand[:, rows, :blocks], seg_cand[:, rows, :blocks])
 
 
 @pytest.mark.parametrize("seqlen,query_chunk", [(1, None), (3, 2)])
@@ -255,11 +271,13 @@ def test_flashinfer_candidate_ties_and_graph_replay(monkeypatch, tie_break):
 
     def select():
         candidates = select_candidate_blocks(logits, lens[:, None], 2, block_size, topk_fn=topk_fn)
-        indices = topk_fn(logits.masked_fill(~candidates, -torch.inf), 32)
+        masked = logits.clone()
+        indexer_ops._mask_candidate_blocks_(masked, candidates, block_size)
+        indices = topk_fn(masked, 32)
         return candidates, indices
 
     candidates, indices = select()
-    assert torch.equal(candidates, expected)
+    assert torch.equal(candidates, expected[..., ::block_size])
     assert (indices[:, [0, -1]] == -1).all()
     assert (indices[:, 1] >= 0).sum().item() == 6
     warmup = torch.cuda.Stream()
@@ -288,7 +306,7 @@ def test_flashinfer_candidate_ties_at_v41_topk_limit(monkeypatch, tie_break):
     lens = torch.tensor([width - 1, width], device="cuda")
     positions = torch.arange(width, device="cuda")
     logits = torch.zeros(1, 2, width, device="cuda").masked_fill(positions >= lens[:, None], -torch.inf)
-    blocks = positions // block_size
+    blocks = positions[::block_size] // block_size
     last = (lens[:, None] - 1) // block_size
     if tie_break == "small":
         expected = (blocks < topk_blocks - 1) | (blocks == last)
@@ -344,7 +362,7 @@ def test_flashinfer_select_ties_source_and_consumer(monkeypatch, tie_break, quer
             last = (length - 1) // block_size
             selected = [last] + ([0 if tie_break == "small" else last - 1] if last else [])
             for block in selected:
-                expected_candidates[:, row, block * block_size : (block + 1) * block_size] = True
+                expected_candidates[:, row, block] = True
     assert torch.equal(candidates, expected_candidates)
     # Different masks per batch ensure chunking preserves the batch/query axes.
     candidates[1, :, ::2] = False
@@ -356,7 +374,7 @@ def test_flashinfer_select_ties_source_and_consumer(monkeypatch, tie_break, quer
         expected = torch.full(actual.shape, -1, dtype=torch.int64)
         for batch in range(bsz):
             for row, length in enumerate(lengths):
-                eligible = [key for key in range(length) if mask is None or mask[batch, row, key]]
+                eligible = [key for key in range(length) if mask is None or mask[batch, row, key // block_size]]
                 selected = eligible[:topk] if tie_break == "small" else eligible[-topk:]
                 expected[batch, row, : len(selected)] = torch.tensor(selected, dtype=torch.int64)
         assert actual.dtype == torch.int64
@@ -413,7 +431,7 @@ def test_candidate_selection_bypasses_token_replay(monkeypatch, backend, tie_bre
             is_candidate_source=True,
             uses_candidates=False,
             candidate_topk_blocks=2,
-            candidate_block_size=128,
+            candidate_block_size=BLOCK_SIZE,
             topk=topk,
             topk_fn=counted_topk,
             canonical_topk=backend == "canonical",
