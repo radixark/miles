@@ -4,6 +4,8 @@ Answer checker API that uses sympy to simplify expressions and check for equalit
 
 Call grade_answer(given_answer: str, ground_truth: str).
 """
+import ast
+import math
 import re
 
 import sympy
@@ -162,7 +164,11 @@ def _strip_string(string):
 # sympy might hang -- we don't care about trying to be lenient in these cases
 BAD_SUBSTRINGS = ["^{", "^("]
 BAD_REGEXES = [r"\^[0-9]+\^", r"\^[0-9][0-9]+"]
-POWER_BLOWUP_REGEXES = [r"\^\(?[+\-]?[0-9]+\)?\^", r"\^\(?[+\-]?[0-9]{3,}"]
+# A numeric power raised to a numeric power (9^9^9, 9^(9^9)), and exponents of three or more digits.
+# `(2^3)^x` stays allowed: its outer exponent is symbolic.
+POWER_BLOWUP_REGEXES = [r"\^\(?[+\-]?[0-9]+\)?\^\(?[+\-]?[0-9]", r"\^\(?[+\-]?[0-9]{3,}"]
+# sympy evaluates n! for an integer n right away; 100000! takes about 0.05 s, 10**9! never returns.
+FACTORIAL_LIMIT = 10**5
 TUPLE_CHARS = "()[]"
 
 
@@ -328,6 +334,84 @@ def count_unknown_letters_in_expr(expr: str):
     return len(letters_in_expr)
 
 
+class _TooLarge(Exception):
+    pass
+
+
+def _bounded_value(node: ast.AST):
+    """Value of a numeric expression, or None if it has a name. Raises _TooLarge past 10**12."""
+    if isinstance(node, ast.Expression):
+        return _bounded_value(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        value = node.value
+    elif isinstance(node, ast.Name):
+        return None
+    elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        value = _bounded_value(node.operand)
+        if value is None:
+            return None
+        value = -value if isinstance(node.op, ast.USub) else value
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)):
+        left, right = _bounded_value(node.left), _bounded_value(node.right)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Pow):
+            if abs(left) > 1 and abs(right) * math.log10(abs(left)) > 12:
+                raise _TooLarge
+            value = left**right
+        elif isinstance(node.op, ast.Div):
+            value = left / right if right else 0
+        else:
+            value = {ast.Add: left + right, ast.Sub: left - right, ast.Mult: left * right}[type(node.op)]
+        if isinstance(value, complex):
+            return None
+    else:
+        raise ValueError(f"unsupported node {type(node).__name__}")
+    if abs(value) > 10**12:
+        raise _TooLarge
+    return value
+
+
+def _factorial_operand(expr: str, bang: int) -> str | None:
+    """The text the `!` at index `bang` applies to: a parenthesized group or the number before it."""
+    if bang == 0:
+        return None
+    if expr[bang - 1] == ")":
+        depth = 0
+        for i in range(bang - 1, -1, -1):
+            depth += {")": 1, "(": -1}.get(expr[i], 0)
+            if depth == 0:
+                return expr[i + 1 : bang - 1]
+        return None
+    number = re.search(r"[0-9.]+$", expr[:bang])
+    return number.group() if number else None
+
+
+def has_huge_factorial(expr: str) -> bool:
+    """Whether `expr` takes the factorial of a number above FACTORIAL_LIMIT, such as `(10^9)!`.
+
+    Symbolic factorials such as `(n+1)!` stay unevaluated in sympy and are allowed.
+    """
+    for bang in (m.start() for m in re.finditer("!", expr)):
+        operand = _factorial_operand(expr, bang)
+        if operand is None:
+            continue
+        if "!" in operand:
+            # A factorial of a factorial: refuse it when it is numeric, like (10!)!.
+            if not re.search("[a-z]", operand):
+                return True
+            continue
+        try:
+            value = _bounded_value(ast.parse(operand.replace("^", "**"), mode="eval"))
+        except _TooLarge:
+            return True
+        except (SyntaxError, ValueError, ZeroDivisionError, OverflowError):
+            continue
+        if value is not None and abs(value) > FACTORIAL_LIMIT:
+            return True
+    return False
+
+
 def should_allow_eval(expr: str):
     # we don't want to try parsing unknown text or functions of more than two variables
     if count_unknown_letters_in_expr(expr) > 2:
@@ -348,6 +432,9 @@ def should_allow_eval(expr: str):
     for bad_regex in POWER_BLOWUP_REGEXES:
         if re.search(bad_regex, powers) is not None:
             return False
+
+    if has_huge_factorial(expr):
+        return False
 
     return True
 

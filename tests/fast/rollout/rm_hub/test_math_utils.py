@@ -1,3 +1,7 @@
+import os
+import subprocess
+import sys
+
 import pytest
 
 from miles.rollout.rm_hub.math_utils import (
@@ -127,6 +131,31 @@ class TestGradeAnswerSympy:
     )
     def test_small_star_star_powers_are_still_graded(self, given, ground_truth):
         assert grade_answer_sympy(given, ground_truth)
+
+    @pytest.mark.parametrize("expr", ["(10^9)!", "(10**9)!", "(1/2)-((10^9)!)", "1000000!", "(99*99*99)!", "(10!)!"])
+    def test_huge_factorials_are_not_evaluated(self, expr):
+        # sympy evaluates n! for an integer n at once, so a huge one stalls the reward worker.
+        assert not should_allow_eval(expr)
+
+    @pytest.mark.parametrize(
+        "given,ground_truth",
+        [("(n+1)!", "(1+n)!"), ("100!", "100!"), ("(2^3)^x", "8^x"), ("2^-10", r"\frac{1}{1024}")],
+    )
+    def test_small_factorials_and_symbolic_power_towers_are_still_graded(self, given, ground_truth):
+        assert grade_answer_sympy(given, ground_truth)
+
+    def test_huge_factorial_answer_is_graded_quickly(self):
+        # In a child process, so a regression fails here instead of hanging the test run.
+        code = (
+            "from miles.rollout.rm_hub.math_utils import grade_answer_verl\n"
+            "print(grade_answer_verl(r'\\boxed{(10^9)!}', r'\\frac{1}{3}'))"
+        )
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+        try:
+            result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, env=env)
+        except subprocess.TimeoutExpired:
+            pytest.fail("grading (10^9)! did not return within 30 s")
+        assert result.stdout.split() == ["False"], result.stderr[-500:]
 
     def test_huge_power_answer_is_graded_quickly(self):
         assert grade_answer_verl(r"\boxed{9**9**9}", r"\frac{1}{3}") is False
