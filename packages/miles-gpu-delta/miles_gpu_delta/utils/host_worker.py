@@ -351,8 +351,8 @@ class _MetadataMapping:
 
 _CAPACITY_ALIGNMENT = 64 << 20
 _COLD_HEADROOM_SHIFT = 3  # +12.5% (1/8) headroom on cold (or from-zero) allocation
-_MIN_GROWTH_HEADROOM_SHIFT = 3  # +12.5% (1/8) floor on growth headroom
-_MAX_GROWTH_HEADROOM_SHIFT = 2  # +25.0% (1/4) cap on growth headroom
+_MIN_GROWTH_HEADROOM_SHIFT = 2  # +25.0% (1/4) floor on growth headroom
+_MAX_GROWTH_HEADROOM_SHIFT = 1  # +50.0% (1/2) cap on growth headroom
 _SHRINK_DIVISOR = 4  # low-utilization threshold: size <= capacity // 4
 _SHRINK_HYSTERESIS = 4  # consecutive low-utilization publications before shrinking
 try:
@@ -395,10 +395,11 @@ def grown_capacity(previous, size, max_capacity=None):
 
     Cold capacity (including replacing a zero-capacity allocation) reserves 1/8 (12.5%) headroom
     rounded up to ``_CAPACITY_ALIGNMENT``. Growth from a non-empty allocation adapts headroom to
-    the observed step delta ``size - previous["capacity"]`` clamped to ``[1/8, 1/4]`` of ``size``
-    so capacity scales uniformly across arena sizes without hardcoded size breakpoints. When
-    ``max_capacity`` is provided and ``size <= max_capacity < capacity``, speculative headroom is
-    clamped so a fitting publication does not fail with ENOSPC.
+    the observed step delta ``size - previous["capacity"]`` clamped to ``[1/4, 1/2]`` of ``size``
+    so capacity scales uniformly across arena sizes without hardcoded size breakpoints while
+    amortizing re-pinning during early RL density ramp-up. When ``max_capacity`` is provided and
+    ``size <= max_capacity < capacity``, speculative headroom is clamped so a fitting publication
+    does not fail with ENOSPC.
     """
     if previous is not None and size <= previous["capacity"]:
         return None

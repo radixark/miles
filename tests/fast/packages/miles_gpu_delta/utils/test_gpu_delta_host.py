@@ -1635,14 +1635,19 @@ def test_grown_and_shrunk_capacity_are_scale_invariant_and_bounded():
     step20 = 127_689_053_872  # 118.92 GiB
     assert worker.grown_capacity({"capacity": expected_cold, "generation": 1}, step20) is None
 
-    # Slow overflow on a large arena adapts to the 1/8 headroom floor instead of jumping by 25% or 2x.
+    # Slow overflow on a large arena adapts to the 1/4 headroom floor instead of doubling (2x).
     slow_prev = {"capacity": step0, "generation": 1}
-    assert worker.grown_capacity(slow_prev, step20) == (align_up(step20 + (step20 >> 3)), 2)
+    assert worker.grown_capacity(slow_prev, step20) == (align_up(step20 + (step20 >> 2)), 2)
 
-    # Large step jump scales headroom up to the 1/4 cap (never 2x).
+    # Moderate step jump adapts to the observed delta inside [1/4, 1/2] of size.
     jump_prev = {"capacity": 10 << 30, "generation": 1}
     jump_size = 15 << 30
-    assert worker.grown_capacity(jump_prev, jump_size) == (align_up(jump_size + (jump_size >> 2)), 2)
+    assert worker.grown_capacity(jump_prev, jump_size) == (align_up(jump_size + (jump_size - (10 << 30))), 2)
+
+    # Rapid ramp-up caps growth headroom at 1/2 (1.5x total, never 2x).
+    ramp_prev = {"capacity": align, "generation": 1}
+    ramp_size = 8 * align
+    assert worker.grown_capacity(ramp_prev, ramp_size) == (align_up(ramp_size + (ramp_size >> 1)), 2)
 
     # Small arenas get generous relative headroom purely from _CAPACITY_ALIGNMENT, with no 256 MiB cliff.
     assert worker.grown_capacity({"capacity": align, "generation": 1}, align + 1) == (2 * align, 2)

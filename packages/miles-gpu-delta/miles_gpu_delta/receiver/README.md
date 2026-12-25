@@ -371,7 +371,7 @@ maps the shared prepared image without registration and copies only its required
 tensor spans into its private arena, without another file read, hash or
 outer decode. Cold allocations (including replacing a zero-capacity allocation)
 reserve 1/8 (12.5%) headroom rounded to allocation granularity; growth adapts
-headroom to the observed step delta clamped to `[1/8, 1/4]` of the new extent
+headroom to the observed step delta clamped to `[1/4, 1/2]` of the new extent
 (clamped to live tmpfs available space so speculative headroom never causes
 `ENOSPC`), extends retained tmpfs inodes in place via `posix_fallocate` to
 avoid an `old + new` transient peak, and shrinks oversized arenas to a fresh
