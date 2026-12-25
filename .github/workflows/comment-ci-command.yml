@@ -23,7 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check out the trusted handler and policy
+      - &checkout-handler
+        name: Check out the trusted handler and policy
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.sha }}
@@ -58,8 +59,17 @@ jobs:
           echo "::error::label commands need the CI App (CI_APP_ENABLED; see docs/developer/ci/01-label.md); /rerun-test and /rerun-failed-ci work without it"
           exit 1
 
+  # Only authorized label commands need the App key shared with wheel publishing.
+  issues-command:
+    needs: handle-command
+    if: needs.handle-command.outputs.capability == 'issues'
+    environment: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - *checkout-handler
+
       - name: Mint the issues-scoped App token
-        if: steps.authorize.outputs.capability == 'issues'
         id: issues-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
         with:
@@ -71,7 +81,6 @@ jobs:
           permission-pull-requests: write
 
       - name: Authorize and run the issues command
-        if: steps.authorize.outputs.capability == 'issues'
         env:
           CI_COMMAND_API_TOKEN: ${{ steps.issues-token.outputs.token }}
           CI_COMMAND_POLICY_PATH: .github/workflows/policies/comment-command-access.json
@@ -92,15 +101,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check out the trusted handler and policy
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          sparse-checkout: |
-            .github/workflows/scripts/comment_ci_command.py
-            .github/workflows/policies/comment-command-access.json
-          sparse-checkout-cone-mode: false
+      - *checkout-handler
 
       - name: Authorize and run the actions command
         env:

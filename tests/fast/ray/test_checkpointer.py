@@ -1,8 +1,11 @@
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config, parse_megatron_test_config
 
+from miles.backends.training_utils.weight_update.weights_export import WeightsExport
 from miles.ray import checkpointer as checkpointer_module
 from miles.ray.checkpointer import SAVE_OWNER_FILE, CheckpointerContext, PeriodicCheckpointer, create_checkpointer
 from miles.utils.args.checkpointer_args import prepare_checkpointer_args
@@ -23,6 +26,8 @@ def _args(tmp_path, **overrides) -> SimpleNamespace:
         keep_checkpoint_every=None,
         start_rollout_id=0,
         debug_exit_after_rollout=None,
+        save_engine_weights_interval=None,
+        hf_checkpoint=None,
     )
     return SimpleNamespace(**{**defaults, **overrides})
 
@@ -42,7 +47,10 @@ def _checkpointer(args, trainers=()) -> tuple[PeriodicCheckpointer, list]:
     async def save_parts(rollout_id: int, force_sync: bool, save_subdir: str | None) -> None:
         saves.append((rollout_id, force_sync, save_subdir))
 
-    return PeriodicCheckpointer(args, save_parts=save_parts, num_rollout_per_epoch=None, trainers=trainers), saves
+    checkpointer = PeriodicCheckpointer(
+        args, save_parts=save_parts, num_rollout_per_epoch=None, trainers=trainers, weights_exporter=None
+    )
+    return checkpointer, saves
 
 
 class TestPeriodicCheckpointer:
@@ -86,6 +94,7 @@ class TestPeriodicCheckpointer:
             save_parts=failing_save,
             num_rollout_per_epoch=None,
             trainers=[],
+            weights_exporter=None,
         )
 
         with pytest.raises(OSError, match="disk full"):
@@ -123,6 +132,135 @@ class TestPeriodicCheckpointer:
 
         assert saves == [(1, False, None)]
         assert [trainer.finalize_calls for trainer in trainers] == [[True], [True]]
+
+
+class _FakeWeightsExporter:
+    """Writes one shard into the export directory and reports it, writing until ``writing`` is cleared."""
+
+    def __init__(self, *, outcome: str = "saved") -> None:
+        self.outcome = outcome
+        self.writing = True
+        self.waits: list[bool] = []
+
+    def write(self, export_dir: str) -> None:
+        (Path(export_dir) / "model-r00000-00000.safetensors").write_bytes(b"shard")
+        self.writing = True
+
+    async def finalize_weights_export(self, wait: bool = False) -> WeightsExport:
+        self.waits.append(wait)
+        if wait:
+            self.writing = False
+        if self.writing:
+            return WeightsExport(state="writing", files={}, error=None)
+        if self.outcome == "failed":
+            return WeightsExport(state="failed", files={}, error="OSError(28, 'No space left on device')")
+        return WeightsExport(state="saved", files={"lm_head.weight": "model-r00000-00000.safetensors"}, error=None)
+
+
+class TestEngineWeightsExport:
+    @staticmethod
+    def _setup(tmp_path, *, outcome: str = "saved"):
+        base = tmp_path / "base"
+        base.mkdir()
+        (base / "config.json").write_text("{}")
+        (base / "model.safetensors").write_bytes(b"base weights")
+        args = _args(tmp_path / "save", save_engine_weights_interval=2, hf_checkpoint=str(base))
+        exporter = _FakeWeightsExporter(outcome=outcome)
+
+        async def save_parts(rollout_id: int, force_sync: bool, save_subdir: str | None) -> None:
+            pass
+
+        checkpointer = PeriodicCheckpointer(
+            args, save_parts=save_parts, num_rollout_per_epoch=None, trainers=[], weights_exporter=exporter
+        )
+        return args, checkpointer, exporter
+
+    @staticmethod
+    async def _update(checkpointer, exporter, rollout_id: int) -> str | None:
+        """What the driver does around a weight update."""
+        if (export_dir := await checkpointer.engine_weights_export_dir(rollout_id)) is not None:
+            exporter.write(export_dir)
+        await checkpointer.after_update_weights(rollout_id)
+        return export_dir
+
+    async def test_an_export_lands_next_to_its_checkpoint_and_is_marked_complete_once_written(self, tmp_path):
+        args, checkpointer, exporter = self._setup(tmp_path)
+
+        assert [checkpointer.exports_engine_weights(rollout_id) for rollout_id in range(6)] == [
+            False,
+            True,
+            False,
+            True,
+            False,
+            True,
+        ]
+        export_dir = Path(await self._update(checkpointer, exporter, 1))
+        assert export_dir == Path(args.save) / "iter_0000001" / "weights"
+        assert (export_dir / "config.json").is_file() and not (export_dir / "model.safetensors").exists()
+        assert not (export_dir / ".complete").exists(), "training never waits for the export"
+
+        exporter.writing = False
+        await checkpointer.after_train(2)
+
+        assert (export_dir / ".complete").is_file()
+        index = json.loads((export_dir / "model.safetensors.index.json").read_text())
+        assert index["weight_map"] == {"lm_head.weight": "model-r00000-00000.safetensors"}
+
+    async def test_the_last_rollout_waits_for_its_export(self, tmp_path):
+        _, checkpointer, exporter = self._setup(tmp_path)
+
+        export_dir = Path(await self._update(checkpointer, exporter, 5))
+
+        assert exporter.waits == [True] and (export_dir / ".complete").is_file()
+
+    async def test_a_failed_export_is_removed_and_never_raised(self, tmp_path, caplog):
+        """The export is an artifact next to the checkpoint; losing it must not stop training."""
+        _, checkpointer, exporter = self._setup(tmp_path, outcome="failed")
+
+        export_dir = Path(await self._update(checkpointer, exporter, 1))
+        await checkpointer.close(succeeded=True)
+
+        assert not export_dir.exists()
+        assert "engine weights export into" in caplog.text
+
+    async def test_pruning_waits_for_the_export_still_writing_into_an_older_step(self, tmp_path, monkeypatch):
+        """With --keep-recent-checkpoints 1 saving a step prunes the one before, which an export may still fill."""
+        args, checkpointer, exporter = self._setup(tmp_path)
+        args.keep_recent_checkpoints = 1
+        writing_at_prune = []
+        monkeypatch.setattr(
+            checkpointer_module.checkpoint_decay,
+            "prune_checkpoints",
+            lambda *a, **k: writing_at_prune.append(exporter.writing),
+        )
+        await self._update(checkpointer, exporter, 1)
+
+        await checkpointer.after_train(3)
+
+        assert writing_at_prune == [False]
+
+    async def test_an_export_that_cannot_start_is_skipped_and_never_raised(self, tmp_path, monkeypatch, caplog):
+        args, checkpointer, exporter = self._setup(tmp_path)
+
+        def no_space(weights_dir, *, hf_checkpoint):
+            weights_dir.mkdir(parents=True)
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(checkpointer_module, "prepare_engine_weights_dir", no_space)
+
+        assert await self._update(checkpointer, exporter, 1) is None
+        assert not (Path(args.save) / "iter_0000001" / "weights").exists()
+        assert "could not start" in caplog.text
+
+    async def test_a_step_exported_again_replaces_the_old_export(self, tmp_path):
+        """A rollback saves the step again, so its old export no longer matches the checkpoint."""
+        _, checkpointer, exporter = self._setup(tmp_path)
+        export_dir = Path(await self._update(checkpointer, exporter, 5))
+        (export_dir / "stale.safetensors").write_bytes(b"old")
+
+        await self._update(checkpointer, exporter, 5)
+
+        assert not (export_dir / "stale.safetensors").exists() and (export_dir / ".complete").is_file()
 
 
 def test_without_an_installed_checkpointer_the_save_is_periodic(tmp_path):

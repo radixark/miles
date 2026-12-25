@@ -111,12 +111,15 @@ async def test_check_weights_renames_skip_list_to_skip_tensor_list(client, recor
 
 async def test_pull_weights_forwards_the_explicit_checkpoint_dirs(client, recorder):
     """The client holds no args, so both checkpoint dirs arrive as explicit parameters."""
-    await client.pull_weights(target_version=7, local_checkpoint_dir="/local", source_dir="/shared")
+    await client.pull_weights(
+        target_version=7, local_checkpoint_dir="/local", source_dir="/shared", stream_id="stream-a"
+    )
 
     assert recorder.calls[0][2]["json"] == {
         "local_checkpoint_dir": "/local",
         "source_dir": "/shared",
         "target_version": 7,
+        "stream_id": "stream-a",
     }
 
 

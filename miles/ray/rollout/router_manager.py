@@ -7,6 +7,7 @@ from miles.ray.specs.inference import (
     compute_session_server_instance_id,
     session_server_worker_name,
 )
+from miles.rollout.session.auth import resolve_control_token, session_server_auth_enabled
 from miles.rollout.session.types import SessionServerInstance
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
@@ -94,6 +95,9 @@ async def wait_session_server_ready(args, *, provider: BaseWorkerProvider | None
     if args.session_server_workers < 1:
         raise ValueError("--session-server-workers must be at least 1.")
 
+    if session_server_auth_enabled(args):
+        resolve_control_token(args.session_server_auth_token_file)
+
     assert provider is not None
     addrs = [
         named["primary"]
@@ -109,7 +113,7 @@ async def wait_session_server_ready(args, *, provider: BaseWorkerProvider | None
         SessionServerInstance(
             addr=addr.netloc,
             external_addr=_compute_external_addr(args, addr),
-            instance_id=compute_session_server_instance_id(args, instance_index),
+            instance_id=compute_session_server_instance_id(args, str(instance_index)),
         )
         for instance_index, addr in enumerate(addrs)
     ]

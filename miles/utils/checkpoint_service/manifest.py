@@ -26,7 +26,6 @@ logger = logging.getLogger(__name__)
 MANIFEST_DIRNAME = "_manifests"
 LEASES_DIRNAME = "_leases"
 EVALS_DIRNAME = "_evals"
-ENGINE_WEIGHTS_DIRNAME = "weights"
 MANIFEST_VERSION = 1
 _MANIFEST_NAME = re.compile(r"step_(\d{9})\.json")
 STEP_DIRNAME = re.compile(r"step_(\d{9})")

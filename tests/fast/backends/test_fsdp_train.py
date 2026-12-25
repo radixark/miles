@@ -28,7 +28,9 @@ def test_fsdp_train_debug_rollout_only_returns_a_normal_output(monkeypatch):
     monkeypatch.setattr(
         base_module,
         "get_parallel_state",
-        lambda: SimpleNamespace(train_parallel_config=lambda **kwargs: make_train_parallel_config(dp_size=1)),
+        lambda: SimpleNamespace(
+            pp=SimpleNamespace(size=1), train_parallel_config=lambda **kwargs: make_train_parallel_config(dp_size=1)
+        ),
     )
     actor._heartbeat = Mock()
     actor._train_core = Mock()

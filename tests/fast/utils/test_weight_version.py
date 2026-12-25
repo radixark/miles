@@ -23,7 +23,7 @@ def _make_args(**overrides: object) -> Namespace:
         lora_adapter_path=None,
         update_weights_interval=1,
         rollout_num_gpus=1,
-        sglang_enable_prefill_weight_versions=False,
+        require_prefill_weight_versions=False,
     )
     return resolve_parse_boundary_configs(Namespace(**{**parser_defaults(), **values, **overrides}))
 
@@ -143,13 +143,13 @@ class TestAssertSamplesWeightVersionSane:
 
     def test_the_opt_in_flag_requires_the_engine_to_report_prompt_versions(self):
         """Opting in and then seeing nothing means the engine is silent, which would read as a perfectly fresh run."""
-        args = _make_args(sglang_enable_prefill_weight_versions=True)
+        args = _make_args(require_prefill_weight_versions=True)
         with pytest.raises(AssertionError, match="reported no prompt KV versions"):
             assert_samples_weight_version_sane(args, samples=[_make_unstamped_prompt_sample(num_prompt_tokens=3)])
 
     def test_the_opt_in_flag_is_satisfied_once_prompt_versions_arrive(self):
         """An engine that stamps its prompt tokens is exactly what the flag asks for."""
-        args = _make_args(sglang_enable_prefill_weight_versions=True)
+        args = _make_args(require_prefill_weight_versions=True)
 
         assert_samples_weight_version_sane(args, samples=[_make_prefilled_sample(["1", "2"])])
 
@@ -159,7 +159,7 @@ class TestAssertSamplesWeightVersionSane:
 
     def test_a_call_with_an_empty_prompt_reports_nothing_and_is_still_fine(self):
         """A call with no prompt token has nothing to stamp, so its silence is not evidence of a silent engine."""
-        args = _make_args(sglang_enable_prefill_weight_versions=True)
+        args = _make_args(require_prefill_weight_versions=True)
 
         assert_samples_weight_version_sane(args, samples=[_make_unstamped_prompt_sample(num_prompt_tokens=0)])
 
