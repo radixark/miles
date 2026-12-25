@@ -129,6 +129,24 @@ class SessionCoreV2(SessionCore):
         max_seq_len: int | None,
         agent_metadata: dict | None = None,
     ) -> Response:
+        try:
+            return self._collect_samples_from_snapshot(
+                session_id,
+                session,
+                max_seq_len=max_seq_len,
+                agent_metadata=agent_metadata,
+            )
+        finally:
+            session.tree.clear()
+
+    def _collect_samples_from_snapshot(
+        self,
+        session_id: str,
+        session: SessionStateV2,
+        *,
+        max_seq_len: int | None,
+        agent_metadata: dict | None = None,
+    ) -> Response:
         metadata = self._session_metadata(session_id, session)
         fields = COMPUTED_FIELDS_V2
         if session.sampling_support_replay:

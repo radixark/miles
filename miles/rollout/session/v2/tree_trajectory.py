@@ -80,6 +80,14 @@ class SessionTree:
                 parent.children.append(copied)
         return tree
 
+    def clear(self) -> None:
+        """Break parent/children cycles so nodes drop at refcount zero without waiting for cyclic GC."""
+        for node in self.nodes:
+            node.parent = None
+            node.children.clear()
+        self.nodes.clear()
+        self.roots.clear()
+
     def create_node(
         self,
         parent: TrajectoryNode | None,
