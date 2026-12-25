@@ -7,7 +7,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from tests.fast.fixtures.replay_fixtures import reset_routing_replay_manager, wire_replay
+from transformers import Glm4MoeLiteConfig, Glm4MoeLiteForCausalLM
 
+from miles.backends.fsdp_utils.adaptations import routing_replay
+from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
 from miles.backends.fsdp_utils.models.replay_routers import (
     install_glm4_moe_lite_router_replay,
     install_qwen3_router_replay,
@@ -149,135 +152,128 @@ def test_replayed_weights_are_the_probs_at_the_replayed_experts():
     assert torch.allclose(weights.float(), expected, atol=1e-6)
 
 
-class _Gate(nn.Module):
-    def __init__(self, n_routed_experts):
-        super().__init__()
-        self.register_buffer("e_score_correction_bias", torch.zeros(n_routed_experts))
+def _glm_model(norm_topk_prob=True):
+    torch.manual_seed(5417)
+    config = Glm4MoeLiteConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        moe_intermediate_size=8,
+        num_hidden_layers=3,
+        mlp_layer_types=["dense", "sparse", "sparse"],
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        q_lora_rank=8,
+        kv_lora_rank=8,
+        qk_rope_head_dim=4,
+        qk_nope_head_dim=4,
+        v_head_dim=8,
+        n_routed_experts=8,
+        n_group=2,
+        topk_group=1,
+        num_experts_per_tok=2,
+        routed_scaling_factor=1.5,
+        norm_topk_prob=norm_topk_prob,
+    )
+    model = Glm4MoeLiteForCausalLM(config).eval()
+    with torch.no_grad():
+        for layer in model.model.layers[1:]:
+            layer.mlp.gate.e_score_correction_bias.copy_(torch.linspace(0.1, 0.8, 8))
+    return model
 
 
-class _Glm4MoeLiteMoE(nn.Module):
-    """Mirrors transformers 5.12.1 Glm4MoeLiteMoE.route_tokens_to_experts."""
-
-    def __init__(self, n_routed_experts=8, n_group=2, topk_group=1, top_k=2):
-        super().__init__()
-        self.gate = _Gate(n_routed_experts)
-        self.n_routed_experts = n_routed_experts
-        self.n_group = n_group
-        self.topk_group = topk_group
-        self.norm_topk_prob = True
-        self.routed_scaling_factor = 1.5
-        self.top_k = top_k
-
-    def route_tokens_to_experts(self, router_logits):
-        router_logits = router_logits.sigmoid()
-        router_logits_for_choice = router_logits + self.gate.e_score_correction_bias
-        group_scores = (
-            router_logits_for_choice.view(-1, self.n_group, self.n_routed_experts // self.n_group)
-            .topk(2, dim=-1)[0]
-            .sum(dim=-1)
-        )
-        group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
-        group_mask = torch.zeros_like(group_scores)
-        group_mask.scatter_(1, group_idx, 1)
-        score_mask = (
-            group_mask.unsqueeze(-1)
-            .expand(-1, self.n_group, self.n_routed_experts // self.n_group)
-            .reshape(-1, self.n_routed_experts)
-        )
-        scores_for_choice = router_logits_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
-        topk_indices = torch.topk(scores_for_choice, k=self.top_k, dim=-1, sorted=False)[1]
-        topk_weights = router_logits.gather(1, topk_indices)
-        if self.norm_topk_prob:
-            denominator = topk_weights.sum(dim=-1, keepdim=True) + 1e-20
-            topk_weights /= denominator
-        topk_weights = topk_weights * self.routed_scaling_factor
-        return topk_indices, topk_weights
+def _install_glm(model):
+    adapter = resolve_arch_adapter(model.config).routing_replay
+    assert routing_replay.install(model, adapter) == 2
+    replays = routing_replay_manager.replays
+    assert [replay.stream_idx for replay in replays] == [1, 2]
+    return replays
 
 
-def _wire_glm(block):
-    return wire_replay(block, install_glm4_moe_lite_router_replay)
+@pytest.mark.parametrize("experts_implementation", ["eager", "grouped_mm"])
+def test_glm_replay_dispatches_staged_experts(experts_implementation):
+    model = _glm_model()
+    model.set_experts_implementation(experts_implementation)
+    tokens = torch.tensor([[1, 2, 3, 4]])
+    blocks = [layer.mlp for layer in model.model.layers[1:]]
+    dispatched = []
+
+    def capture_dispatch(_module, args):
+        dispatched.append(args[1].detach().clone())
+
+    with torch.no_grad():
+        stock = model(tokens).logits
+        replays = _install_glm(model)
+        torch.testing.assert_close(model(tokens).logits, stock, rtol=0, atol=0)
+
+        for block in blocks:
+            block.experts.register_forward_pre_hook(capture_dispatch)
+        # Each row crosses the two routing groups, while stock can select only one group.
+        forced = [torch.tensor([[0, 7], [1, 6], [2, 5], [3, 4]]), torch.tensor([[1, 5], [2, 6], [3, 7], [0, 4]])]
+        for replay, indices in zip(replays, forced, strict=True):
+            replay.staged_forward_ids = indices.int()
+        with routing_replay.stage(routing_replay.REPLAY_FORWARD):
+            replayed = model(tokens).logits
+
+    for got, expected in zip(dispatched, forced, strict=True):
+        assert got.dtype == torch.long
+        torch.testing.assert_close(_experts(got), _experts(expected))
+    assert not torch.equal(replayed, stock)
+    for block, replay in zip(blocks, replays, strict=True):
+        assert block.gate.routing_replay is replay
 
 
-def test_fallthrough_matches_stock_routing():
-    torch.manual_seed(0)
-    block = _Glm4MoeLiteMoE()
-    logits = torch.randn(5, 8)
-    exp_idx, exp_w = block.route_tokens_to_experts(logits)
-
-    _wire_glm(block)
-    routing_replay_manager.stage = "fallthrough"
-    got_idx, got_w = block.route_tokens_to_experts(logits)
-
-    assert torch.equal(exp_idx, got_idx)
-    assert torch.allclose(exp_w, got_w)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_glm_fallthrough_matches_stock_router(dtype):
+    model = _glm_model()
+    gate = model.model.layers[1].mlp.gate.to(dtype)
+    x = torch.randn(2, 2, 16, dtype=dtype)
+    expected = gate(x)
+    _install_glm(model)
+    for got, want in zip(gate(x), expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
-def test_replay_forward_overrides_expert_selection():
-    torch.manual_seed(0)
-    block = _Glm4MoeLiteMoE()
-    _wire_glm(block)
+@pytest.mark.parametrize("normalize", [True, False])
+def test_glm_replay_weights_and_gradients(normalize):
+    model = _glm_model(norm_topk_prob=normalize)
+    gate = model.model.layers[1].mlp.gate
+    replay, _ = _install_glm(model)
+    x = torch.randn(2, 2, 16, requires_grad=True)
+    forced = torch.tensor([[0, 7], [1, 6], [2, 5], [3, 4]])
+    replay.staged_forward_ids = forced
 
-    routing_replay_manager.stage = "record"
-    recorded, _ = block.route_tokens_to_experts(torch.randn(5, 8))
+    with routing_replay.stage(routing_replay.REPLAY_FORWARD):
+        logits, weights, indices = gate(x)
 
-    routing_replay_manager.clear_all_forward()
-    routing_replay_manager.stage = "replay_forward"
-    replayed, weights = block.route_tokens_to_experts(torch.randn(5, 8))
-
-    assert torch.equal(_experts(replayed), _experts(recorded))
-    assert weights.shape == recorded.shape
-    assert torch.isfinite(weights).all()
-
-
-def test_replayed_weights_gather_from_the_sigmoid_logits():
-    torch.manual_seed(0)
-    block = _Glm4MoeLiteMoE()
-    block.norm_topk_prob = False
-    _wire_glm(block)
-
-    routing_replay_manager.stage = "record"
-    block.route_tokens_to_experts(torch.randn(5, 8))
-    routing_replay_manager.clear_all_forward()
-
-    logits = torch.randn(5, 8)
-    routing_replay_manager.stage = "replay_forward"
-    idx, weights = block.route_tokens_to_experts(logits)
-
-    expected = logits.sigmoid().gather(1, idx) * block.routed_scaling_factor
-    assert torch.allclose(weights, expected, atol=1e-6)
+    torch.testing.assert_close(_experts(indices), _experts(forced))
+    expected_logits = F.linear(x.flatten(0, 1), gate.weight)
+    torch.testing.assert_close(logits, expected_logits)
+    expected = expected_logits.sigmoid().gather(1, indices)
+    if normalize:
+        expected = expected / expected.sum(dim=-1, keepdim=True)
+        torch.testing.assert_close(weights.sum(dim=-1), torch.full((4,), model.config.routed_scaling_factor))
+    torch.testing.assert_close(weights, expected * model.config.routed_scaling_factor)
+    weights[:, 0].sum().backward()
+    for grad in (x.grad, gate.weight.grad):
+        assert grad is not None
+        assert torch.isfinite(grad).all()
+        assert torch.count_nonzero(grad) > 0
 
 
-def test_replay_can_select_experts_outside_the_recomputed_groups():
-    torch.manual_seed(0)
-    block = _Glm4MoeLiteMoE()
-    block.norm_topk_prob = False
-    replay = _wire_glm(block)
+def test_glm_records_and_replays_real_router_choices():
+    model = _glm_model()
+    gate = model.model.layers[1].mlp.gate
+    wire_replay(gate, install_glm4_moe_lite_router_replay)
+    x = torch.randn(4, 16)
 
-    forced = torch.tensor([[0, 7], [7, 0], [1, 6]])
-    replay.recorded.append(forced)
-    routing_replay_manager.stage = "replay_forward"
+    with routing_replay.stage(routing_replay.RECORD):
+        _, _, recorded = gate(x)
 
-    logits = torch.randn(3, 8)
-    idx, weights = block.route_tokens_to_experts(logits)
+    gate.e_score_correction_bias.neg_()
+    _, _, fresh = gate(x)
+    assert not torch.equal(_experts(fresh), _experts(recorded))
 
-    assert torch.equal(_experts(idx), _experts(forced))
-    assert torch.isfinite(weights).all()
-    assert torch.allclose(weights, logits.sigmoid().gather(1, idx) * block.routed_scaling_factor, atol=1e-6)
-
-
-def test_gradients_flow_to_the_router_logits_under_replay():
-    torch.manual_seed(0)
-    block = _Glm4MoeLiteMoE()
-    _wire_glm(block)
-
-    routing_replay_manager.stage = "record"
-    block.route_tokens_to_experts(torch.randn(4, 8))
-    routing_replay_manager.clear_all_forward()
-
-    logits = torch.randn(4, 8, requires_grad=True)
-    routing_replay_manager.stage = "replay_forward"
-    _, weights = block.route_tokens_to_experts(logits)
-    weights.sum().backward()
-
-    assert logits.grad is not None
-    assert torch.isfinite(logits.grad).all()
+    with routing_replay.stage(routing_replay.REPLAY_FORWARD):
+        _, _, replayed = gate(x)
+    torch.testing.assert_close(_experts(replayed), _experts(recorded))
