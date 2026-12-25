@@ -84,10 +84,15 @@ def addrs_of_worker(worker: KubernetesWorkerInfo, *, run: KubernetesRunInfo) -> 
     host = _host_of_pod(worker.pod, namespace=run.namespace)
     ports = worker.pod.worker_metadata.port_infos
     assert ports, f"spec {worker.pod.pool_id} declares no ports, so {worker.name} has no address"
+    hosted_ports = worker.pod.ports
     return {
         port.name: HostAndPort(
             host=host,
-            port=port.effective_static_port(worker_in_pod_index=worker.worker_in_pod_index),
+            port=(
+                hosted_ports[port.name]
+                if hosted_ports is not None
+                else port.effective_static_port(worker_in_pod_index=worker.worker_in_pod_index)
+            ),
         )
         for port in ports
     }

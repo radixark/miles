@@ -14,6 +14,7 @@ import json
 import os
 import socket
 import sys
+import urllib.request
 from pathlib import Path
 
 PROBE_ENV_VAR = "MILES_BACKEND_PARITY_PROBE"
@@ -33,6 +34,20 @@ def record_trainer(args) -> None:
     cells = args.init_expected_num_cells
     record = {**_process_record(), "num_engines": sum(cells.values()) if isinstance(cells, dict) else cells}
     _write(record_dir / f"trainer-rank{dist.get_rank()}.json", record)
+
+
+def record_session_servers(rollout_id, args, samples, rollout_extra_metrics, rollout_time) -> bool:
+    """Query each server from the rollout executor while the deployment is still live."""
+    instances = args.session_server_instances
+    reported = []
+    for instance in instances:
+        with urllib.request.urlopen(f"{instance.url}/health", timeout=10) as response:
+            reported.append(json.load(response)["session_server_instance_id"])
+    _write(
+        Path(os.environ[RECORD_DIR_ENV_VAR]) / "session-servers.json",
+        {"expected": [instance.instance_id for instance in instances], "reported": reported},
+    )
+    return False  # Keep the default rollout logging.
 
 
 def record_engine() -> None:

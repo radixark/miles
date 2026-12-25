@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import Any
 
 from miles.utils.checkpoint_service.manifest import step_name
-from miles.utils.checkpoint_service.upload.object_store import ObjectStore, is_remote_uri, open_object_store
+from miles.utils.checkpoint_service.upload.object_store import (
+    ObjectStore,
+    is_remote_uri,
+    open_object_store,
+    validate_download_range_concurrency,
+)
 from miles.utils.checkpoint_service.upload.remote_layout import (
     find_unverified_objects,
     forget_remote_step,
@@ -40,9 +45,15 @@ def resolve_remote_load(args) -> None:
     if not is_remote_uri(args.load):
         if args.load_download_dir is not None:
             raise ValueError("--load-download-dir is only used with a remote --load (s3:// or gs://).")
+        if args.load_download_range_concurrency is not None:
+            raise ValueError("--load-download-range-concurrency is only used with an s3:// --load.")
         return
     if args.load_download_dir is None:
         raise ValueError(f"--load {args.load} is remote: set --load-download-dir to a directory to download it into.")
+    if args.load_download_range_concurrency is not None:
+        validate_download_range_concurrency(
+            args.load_download_range_concurrency, uri=args.load, name="--load-download-range-concurrency"
+        )
     if args.critic_load is not None:
         raise ValueError("With a remote --load, the critic is restored from the same step; do not set --critic-load.")
     for flag, save_root in (("--save", args.save), ("--critic-save", args.critic_save)):
@@ -51,7 +62,9 @@ def resolve_remote_load(args) -> None:
                 f"--load-download-dir {args.load_download_dir} is inside {flag} {save_root}: the first commit "
                 f"removes its step directories, which have no manifest there. Download outside {flag}."
             )
-    store = open_object_store(args.load, retrier=Retrier())
+    store = open_object_store(
+        args.load, retrier=Retrier(), download_range_concurrency=args.load_download_range_concurrency
+    )
     # only Megatron registers --ckpt-step
     requested_step = vars(args).get("ckpt_step")
     uploads_back = args.save_upload_uri is not None and args.save_upload_uri.rstrip("/") == args.load.rstrip("/")

@@ -1,5 +1,6 @@
 """``fused_lm_head_log_probs_and_entropy`` must equal ``fused_log_probs_and_entropy`` on ``hidden @ weight.T``,
-alone, over NCCL vocab shards and through the losses, without holding more than one tile of logits."""
+alone, over NCCL vocab shards and through the losses, without holding more than one tile of logits. As the MTP
+loss Megatron's ``process_mtp_loss`` asks the output layer for, it must equal Megatron's own loss on the logits."""
 
 import sys
 
@@ -23,6 +24,7 @@ from tests.fast.backends.training_utils.loss.loss_test_utils import (
     make_parallel_state,
 )
 from tests.fast.dist_utils import find_free_port
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from miles.backends.training_utils.loss.hub.fused_log_probs import (
     fused_lm_head_log_probs_and_entropy,
@@ -164,6 +166,40 @@ def test_peak_memory_is_one_tile_not_the_logits():
     print(f"extra peak {extra / 2**20:.0f} MiB; logits would be {logits_bytes / 2**20:.0f} MiB", flush=True)
     assert extra < 3 * tile_bytes + weight_buffers_bytes + hidden_grad_bytes
     assert extra < 0.5 * logits_bytes
+
+
+class _CountHiddenSized(TorchDispatchMode):
+    """Counts the ops whose output has ``shape``."""
+
+    def __init__(self, shape: torch.Size):
+        super().__init__()
+        self.shape, self.count = shape, 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        if isinstance(out, torch.Tensor) and out.shape == self.shape:
+            self.count += 1
+        return out
+
+
+def test_every_rows_hidden_gradient_does_not_grow_with_the_tiles():
+    """A per-tile index_select would write a whole [N, H] gradient per tile: N / tile_rows of them, quadratic in N."""
+    n_rows, hidden_size, vocab = 1_024, 64, 3_000
+    hidden, weight, _, _, _ = _inputs(n_rows, hidden_size, vocab, torch.bfloat16)
+    targets = torch.randint(0, vocab, (n_rows,), device="cuda")
+
+    def hidden_sized_in_backward(rows, tile_rows):
+        h = hidden.clone().requires_grad_(True)
+        log_probs, _ = _lm_head(h, weight, rows, targets, tp_group=None, tile_rows=tile_rows)
+        counter = _CountHiddenSized(h.shape)
+        with counter:
+            log_probs.sum().backward()
+        return counter.count
+
+    every_row = [hidden_sized_in_backward(None, tile_rows) for tile_rows in (256, 64)]
+    by_index = [hidden_sized_in_backward(torch.arange(n_rows, device="cuda"), tile_rows) for tile_rows in (256, 64)]
+    assert every_row[0] == every_row[1], every_row
+    assert by_index[1] > by_index[0], by_index  # the counter sees what the every-row path avoids
 
 
 _LOSS_VOCAB, _LOSS_HIDDEN = 4096, 256
@@ -335,6 +371,119 @@ def test_vocab_shards_over_nccl_match_the_fused_op(padding):
     if torch.cuda.device_count() < _WORLD_SIZE:
         raise RuntimeError(f"requires {_WORLD_SIZE} GPUs, found {torch.cuda.device_count()}")
     mp.spawn(_tp_worker, args=(_WORLD_SIZE, find_free_port(), padding), nprocs=_WORLD_SIZE, join=True)
+
+
+def _mtp_loss_worker(
+    rank: int, world_size: int, port: int, sequence_parallel: bool, detach_heads: bool, mup_scale: float | None
+) -> None:
+    from megatron.core import ModelParallelConfig, parallel_state
+    from megatron.core.tensor_parallel import ColumnParallelLinear, vocab_parallel_cross_entropy
+    from megatron.core.transformer.multi_token_prediction import process_mtp_loss
+
+    from miles.backends.megatron_utils.lm_head import tile_output_layer_cross_entropy
+
+    os.environ["MASTER_ADDR"] = "localhost"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.cuda.set_device(rank)
+    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    # the sequence-parallel layer gathers its input into Megatron's global memory buffer
+    parallel_state.initialize_model_parallel(tensor_model_parallel_size=world_size)
+    try:
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        seq, batch, hidden_size, vocab, depth = 64, 2, 128, 4_096, 2
+        g = torch.Generator(device="cuda").manual_seed(13)
+        # the decoder's output, then each MTP layer's, as process_mtp_loss takes them
+        pieces = torch.randn(1 + depth, seq, batch, hidden_size, device="cuda", generator=g)
+        weight = torch.randn(vocab, hidden_size, device="cuda", generator=g) * hidden_size**-0.5 * 3
+        input_ids = torch.randint(0, vocab, (batch, seq), device="cuda", generator=g)
+        loss_mask = (torch.rand(batch, seq, device="cuda", generator=g) > 0.2).float()
+        span = seq // world_size if sequence_parallel else seq
+        start = rank * span if sequence_parallel else 0
+        local_pieces = pieces[:, start : start + span]  # under sequence parallelism each rank holds its slice
+        upstream = torch.randn(span, batch, hidden_size, device="cuda", generator=g)
+        width = vocab // world_size
+        layer_config = ModelParallelConfig(
+            tensor_model_parallel_size=world_size, sequence_parallel=sequence_parallel, perform_initialization=False
+        )
+        scale = None if mup_scale is None else (lambda logits: logits * mup_scale)
+
+        def megatron_loss(labels, logits):  # LanguageModule.compute_language_model_loss without fusion
+            loss = vocab_parallel_cross_entropy(logits, labels.transpose(0, 1).contiguous(), tp_group=tp_group)
+            return loss.transpose(0, 1).contiguous()
+
+        def run(tiled: bool):
+            layer = ColumnParallelLinear(
+                hidden_size, vocab, config=layer_config, init_method=None, bias=False, tp_group=tp_group
+            ).cuda()
+            with torch.no_grad():
+                layer.weight.copy_(weight[rank * width : (rank + 1) * width])
+            if tiled:
+                tile_output_layer_cross_entropy(layer, vocab_size=None, tile_rows=24, scale_logits=scale)
+            config = SimpleNamespace(
+                mtp_num_layers=depth,
+                mtp_detach_heads=detach_heads,
+                mtp_loss_scaling_factor=0.3,
+                calculate_per_token_loss=False,
+                cross_entropy_loss_fusion=tiled,
+                cross_entropy_fusion_impl="linear" if tiled else "native",
+            )
+            hidden = local_pieces.flatten(0, 1).clone().requires_grad_(True)
+            out = process_mtp_loss(
+                hidden_states=hidden,
+                labels=None,  # as in miles: derived from input_ids
+                loss_mask=loss_mask,
+                output_layer=layer,
+                output_weight=None,
+                runtime_gather_output=None,
+                is_training=False,  # keeps Megatron's loss tracker out of the test
+                compute_language_model_loss=megatron_loss,
+                config=config,
+                tp_group=tp_group,
+                scale_logits_fn=scale,
+                input_ids=input_ids,
+            )
+            out.backward(upstream)
+            return out.detach(), hidden.grad, layer.weight.grad
+
+        ref_out, ref_hidden_grad, ref_weight_grad = run(tiled=False)
+        out, hidden_grad, weight_grad = run(tiled=True)
+
+        torch.testing.assert_close(out, ref_out)
+        # the decoder's slice of the gradient is the upstream alone, and the MTP layers' slices carry their loss
+        torch.testing.assert_close(hidden_grad[:span], ref_hidden_grad[:span])
+        _assert_close_at_scale(hidden_grad[span:], ref_hidden_grad[span:])
+        if detach_heads:
+            assert weight_grad is None and ref_weight_grad is None
+        else:
+            _assert_close_at_scale(weight_grad, ref_weight_grad)
+    finally:
+        parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()
+
+
+def _assert_close_at_scale(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Close relative to the largest entry: the MTP loss is scaled down by its token count, so absolute
+    tolerances would pass gradients that are off by a factor."""
+    scale = expected.abs().max()
+    assert scale > 0
+    torch.testing.assert_close(actual / scale, expected / scale, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("sequence_parallel", "detach_heads", "mup_scale"),
+    [(False, False, None), (True, False, 0.5), (True, True, None)],
+    ids=["tp", "sp_mup", "sp_detached_heads"],
+)
+def test_tiled_mtp_loss_matches_megatrons_loss_on_the_logits(sequence_parallel, detach_heads, mup_scale):
+    """Through Megatron's own process_mtp_loss: its linear branch gets the loss from the tiled output layer."""
+    if torch.cuda.device_count() < _WORLD_SIZE:
+        raise RuntimeError(f"requires {_WORLD_SIZE} GPUs, found {torch.cuda.device_count()}")
+    mp.spawn(
+        _mtp_loss_worker,
+        args=(_WORLD_SIZE, find_free_port(), sequence_parallel, detach_heads, mup_scale),
+        nprocs=_WORLD_SIZE,
+        join=True,
+    )
 
 
 if __name__ == "__main__":

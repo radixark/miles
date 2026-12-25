@@ -1165,7 +1165,7 @@ class TestRocmNeonWorkflow:
         manual = yaml.safe_load((root / ".github/workflows/run-ci-file.yml").read_text())
         rocm = manual["jobs"]["run-rocm-file"]["secrets"]
         assert rocm["AMD_NEON_DATABASE_URL"] == (
-            "${{ needs.resolve-file-run.outputs.head_is_fork != 'true' && secrets.AMD_NEON_DATABASE_URL || '' }}"
+            "${{ needs.resolve-file-run.outputs.same_repo == 'true' && secrets.AMD_NEON_DATABASE_URL || '' }}"
         )
         assert "NEON_DATABASE_URL" not in rocm
         assert "NEON_DATABASE_URL" in manual["jobs"]["run-cuda-file"]["secrets"]

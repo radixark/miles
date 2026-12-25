@@ -88,6 +88,11 @@ VARIANTS: dict[str, list[list[str]]] = {
             "--set-json",
             'run.trainerEngines=[{"name":"t","objectName":"lint-t","replicas":2,"size":2,"command":["python"]}]',
         ],
+        [
+            "--set-json",
+            'run.trainerEngines=[{"name":"t","objectName":"lint-t","size":2,"command":["python"],'
+            '"hostedLayout":"{}"}]',
+        ],
     ],
 }
 

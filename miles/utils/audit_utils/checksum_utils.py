@@ -34,6 +34,11 @@ def merge_inference_engine_ranks(engine_body: dict[str, Any]) -> InferenceEngine
     return merged
 
 
+def diff_inference_engine_checksums(expected: InferenceEngineChecksums, actual: InferenceEngineChecksums) -> list[str]:
+    """Names whose checksum differs, or that only one side has."""
+    return sorted(name for name in expected.keys() | actual.keys() if expected.get(name) != actual.get(name))
+
+
 def _gpu_rank(rank_info: dict[str, Any]) -> int:
     parallelism_info = rank_info["parallelism_info"]
     gpu_ranks = {role_info["rank"] for role_info in parallelism_info}

@@ -16,6 +16,8 @@ REMOTE_SCHEMES = ("s3", "gs")
 DELETE_BATCH_SIZE = 1000
 # read timeout = one part/chunk at this rate; clients apply it to socket inactivity only
 MIN_TRANSFER_RATE_BYTES_PER_S = 4 * 1024 * 1024
+# shared by every file for S3 ranged GETs
+DEFAULT_DOWNLOAD_RANGE_CONCURRENCY = 32
 
 
 @dataclass(frozen=True)
@@ -85,8 +87,22 @@ def transfer_read_timeout_s(num_bytes: int) -> float:
     return num_bytes / MIN_TRANSFER_RATE_BYTES_PER_S + 60
 
 
-def open_object_store(uri: str, *, retrier: Retrier) -> ObjectStore:
+def validate_download_range_concurrency(
+    value: int, *, uri: str | None = None, name: str = "download_range_concurrency"
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+    if uri is not None and split_uri(uri)[0] != "s3":
+        raise ValueError(
+            f"{name} is only supported for s3:// URIs, got {uri!r} (GCS downloads each file in one stream)."
+        )
+    return value
+
+
+def open_object_store(uri: str, *, retrier: Retrier, download_range_concurrency: int | None = None) -> ObjectStore:
     scheme, bucket, prefix = split_uri(uri)
+    if download_range_concurrency is not None:
+        validate_download_range_concurrency(download_range_concurrency, uri=uri)
     # imported here: the cloud SDKs are an optional extra
     try:
         if scheme == "s3":
@@ -95,4 +111,15 @@ def open_object_store(uri: str, *, retrier: Retrier) -> ObjectStore:
             from miles.utils.checkpoint_service.upload.gcs_store import GcsObjectStore as store_class
     except ImportError as error:
         raise ImportError(f"{uri} needs the cloud storage SDKs: pip install 'miles[checkpoint-upload]'") from error
+    if scheme == "s3":
+        return store_class(
+            bucket=bucket,
+            prefix=prefix,
+            retrier=retrier,
+            download_range_concurrency=(
+                DEFAULT_DOWNLOAD_RANGE_CONCURRENCY
+                if download_range_concurrency is None
+                else download_range_concurrency
+            ),
+        )
     return store_class(bucket=bucket, prefix=prefix, retrier=retrier)

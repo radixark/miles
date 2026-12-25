@@ -14,6 +14,7 @@ import urllib.parse
 import aiohttp
 import httpx
 import numpy as np
+import orjson
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,7 @@ NO_RETRY_HEADER = "x-should-retry"
 
 _CONNECT_ATTEMPT_TIMEOUT_SECONDS = 1.0
 _CONNECT_RETRY_INTERVAL_SECONDS = 0.5
+_LARGE_JSON_DECODE_THRESHOLD_BYTES = 65536
 
 
 class ResponseDecodeError(ValueError):
@@ -260,6 +262,25 @@ def _next_actor():
     return actor
 
 
+def _decode_response_json(response):
+    # orjson: multi-MB /generate replies (per-token logprobs, routed_experts) parse faster inline
+    # without stdlib json's slower scanner or GIL-bound thread hops. Keeping the 64 KiB threshold
+    # leaves small replies byte-for-byte on stdlib json; on >= 64 KiB replies, exceptions match
+    # stdlib while integers beyond 64 bits parse as float under orjson (sglang never emits them).
+    content = response.content
+    if len(content) >= _LARGE_JSON_DECODE_THRESHOLD_BYTES:
+        try:
+            return orjson.loads(content)
+        except orjson.JSONDecodeError:
+            # Fall through to response.json() so invalid UTF-8 still raises UnicodeDecodeError (retried by _post),
+            # invalid JSON falls back to response.text, and non-strict JSON (e.g. BOM) stays backward compatible.
+            pass
+    try:
+        return response.json()
+    except json.JSONDecodeError:
+        return response.text
+
+
 async def _post(
     client, url, payload, max_retries=60, action="post", headers=None, response_decoder=None, response_timeout=None
 ):
@@ -286,10 +307,7 @@ async def _post(
                     url, json=payload or {}, headers=headers
                 )  # config-access-exempt: attribute selected at runtime from action
             response.raise_for_status()
-            try:
-                output = response.json()
-            except json.JSONDecodeError:
-                output = response.text
+            output = _decode_response_json(response)
         except Exception as e:
             if isinstance(e, ResponseDecodeError) and not e.retryable:
                 raise
@@ -352,18 +370,21 @@ class PostStatusError(RuntimeError):
         self.body = body
 
 
-async def post_buffer_no_retry(url: str, payload: dict, *, timeout: float) -> np.ndarray:
+async def post_buffer_no_retry(
+    url: str, payload: dict, *, timeout: float, headers: dict[str, str] | None = None
+) -> np.ndarray:
     """POST once and return a writable buffer; bound the whole operation by timeout.
 
     Plain HTTP only. Transport failures remain httpx.TransportError for the rollout
     abort handler; non-2xx responses raise PostStatusError carrying the response body.
     """
-    return await asyncio.wait_for(_post_buffer(url, payload), timeout=timeout)
+    return await asyncio.wait_for(_post_buffer(url, payload, headers=headers), timeout=timeout)
 
 
-async def _post_buffer(url: str, payload: dict) -> np.ndarray:
+async def _post_buffer(url: str, payload: dict, *, headers: dict[str, str] | None = None) -> np.ndarray:
     if urllib.parse.urlsplit(url).scheme != "http":
         raise ValueError(f"post_buffer_no_retry supports http:// only, got {url}")
+    request_headers = {**(headers or {}), "Connection": "close"}
     try:
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=None),
@@ -371,9 +392,7 @@ async def _post_buffer(url: str, payload: dict) -> np.ndarray:
             skip_auto_headers={"Accept-Encoding"},
             cookie_jar=aiohttp.DummyCookieJar(),
         ) as client:
-            async with client.post(
-                url, json=payload, headers={"Connection": "close"}, allow_redirects=False
-            ) as response:
+            async with client.post(url, json=payload, headers=request_headers, allow_redirects=False) as response:
                 if not (200 <= response.status < 300):
                     body = (await response.read()).decode(errors="replace")
                     raise PostStatusError(url, response.status, body)

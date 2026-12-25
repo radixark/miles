@@ -8,7 +8,7 @@ from miles.utils.workers.serving.worker_config import OrchestratorWorkerConfig
 class LauncherArgs(ScalingConfig):
     sglang_scaling: SglangScalingConfig = SglangScalingConfig(groups={})
     cluster_backend: str = "ray"
-    colocate: bool = False
+    kubernetes_colocate_mode: str | None = None
     deploy_component: str = "all"
     deploy_instance_id: str | None = None
     argv: list[str] = []
