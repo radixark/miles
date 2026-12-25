@@ -42,6 +42,7 @@ from miles.utils.workers.worker_spec import (
     LaunchCommandContext,
     NamedHostAndPorts,
     SchedulingSpec,
+    default_omp_num_threads,
 )
 
 _BIND_HOST = "0.0.0.0"
@@ -155,7 +156,7 @@ def _with_default_omp_num_threads(
     # worker's own env is applied over it inside the pod.
     if OMP_NUM_THREADS_ENV_VAR in {**plan.infra_env, **plan.env, **env}:
         return env
-    return {**env, OMP_NUM_THREADS_ENV_VAR: str(scheduling.default_omp_num_threads())}
+    return {**env, OMP_NUM_THREADS_ENV_VAR: str(default_omp_num_threads(scheduling.num_cpus_per_worker))}
 
 
 def _pod_command(

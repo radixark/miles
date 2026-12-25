@@ -27,6 +27,7 @@ tiktoken==0.13.0
 tinker==0.39.2  # SDK wire schema for the tinker gateway proto round-trip tests
 torch==2.11.0
 torchaudio==2.11.0
+torchmonarch==0.8.1  # miles[monarch]: the --cluster-backend monarch tests
 torchvision==0.26.0
 typed-argument-parser>=1.10,<2
 wheel
