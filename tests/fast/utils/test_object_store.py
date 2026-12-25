@@ -1,5 +1,6 @@
 import itertools
 import json
+import os
 import pickle
 import shutil
 import socket
@@ -503,3 +504,35 @@ class TestMooncakeReplicaFailover:
             store.put(value={"tokens": [1]})
         assert caught.value is error
         assert mooncake_reader.put.call_count == 1
+
+
+class TestMooncakeHandshakeDefaults:
+    def test_defaults_applied_when_unset_and_respects_user_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("MC_HANDSHAKE_LISTEN_BACKLOG", raising=False)
+        monkeypatch.delenv("MC_HANDSHAKE_CONNECT_TIMEOUT", raising=False)
+        object_store._apply_mooncake_handshake_defaults()
+        assert os.environ["MC_HANDSHAKE_LISTEN_BACKLOG"] == "4096"
+        assert os.environ["MC_HANDSHAKE_CONNECT_TIMEOUT"] == "30"
+
+        monkeypatch.setenv("MC_HANDSHAKE_LISTEN_BACKLOG", "8192")
+        monkeypatch.setenv("MC_HANDSHAKE_CONNECT_TIMEOUT", "60")
+        object_store._apply_mooncake_handshake_defaults()
+        assert os.environ["MC_HANDSHAKE_LISTEN_BACKLOG"] == "8192"
+        assert os.environ["MC_HANDSHAKE_CONNECT_TIMEOUT"] == "60"
+
+    def test_setup_mooncake_store_applies_handshake_defaults_before_setup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("MC_HANDSHAKE_LISTEN_BACKLOG", raising=False)
+        monkeypatch.delenv("MC_HANDSHAKE_CONNECT_TIMEOUT", raising=False)
+        seen: dict[str, str | None] = {}
+
+        class _FakeStore:
+            def setup(self, _cfg):
+                seen["backlog"] = os.environ.get("MC_HANDSHAKE_LISTEN_BACKLOG")
+                seen["timeout"] = os.environ.get("MC_HANDSHAKE_CONNECT_TIMEOUT")
+                return 0
+
+        monkeypatch.setattr(object_store, "MooncakeDistributedStore", _FakeStore, raising=False)
+        object_store._setup_mooncake_store({})
+        assert seen == {"backlog": "4096", "timeout": "30"}
