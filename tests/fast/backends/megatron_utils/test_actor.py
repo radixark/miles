@@ -284,7 +284,9 @@ class _FakeWeightUpdater:
         assert pool == "rollout"
         return nullcontext()
 
-    def update_weights(self, *, weight_version: int, export_dir: str | None = None) -> None:
+    def update_weights(
+        self, *, weight_version: int, publish_groups: list[frozenset[str]], export_dir: str | None = None
+    ) -> None:
         self.weight_versions.append(weight_version)
         reach_fault_hook(FaultHookName.TRAINER_WEIGHT_UPDATE_BEFORE_SEND)
         if self.error is not None:
@@ -320,6 +322,7 @@ def _update(train_actor: object, *, rollout_id: int | None) -> object:
         engine_gpu_counts=[],
         engine_gpu_offsets=[],
         engine_cell_ids=[],
+        publish_groups=[],
     )
     return train_actor.update_weights(info=info, debug_weight_update_id="update-1", rollout_id=rollout_id)
 

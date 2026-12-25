@@ -437,7 +437,7 @@ class TestPublishedWeightVersion:
         actor._published_weight_version = previous_version
         actor.weight_updater = MagicMock()
         actor.weight_updater.update_weights.return_value = completed
-        info = SimpleNamespace(rollout_engines=[object()])
+        info = SimpleNamespace(publish_groups=[], rollout_engines=[object()])
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
         monkeypatch.setattr(base_module, "clear_memory", lambda: None)
 
@@ -450,7 +450,7 @@ class TestPublishedWeightVersion:
         assert result.failed_cell_ids == ()
         assert actor._published_weight_version == expected_version
         actor.weight_updater.update_weights.assert_called_once_with(
-            weight_version=previous_version + 1, export_dir=None
+            weight_version=previous_version + 1, publish_groups=[], export_dir=None
         )
         if expected_version:
             actor.weight_updater.verify_engine_version.assert_called_once_with(
@@ -474,7 +474,10 @@ class TestPublishedWeightVersion:
         monkeypatch.setattr(base_module, "clear_memory", lambda: clears.append(True))
 
         TorchNativeTrainRayActor.update_weights.__wrapped__(
-            actor, SimpleNamespace(rollout_engines=[]), debug_weight_update_id="update-1", rollout_id=1
+            actor,
+            SimpleNamespace(publish_groups=[], rollout_engines=[]),
+            debug_weight_update_id="update-1",
+            rollout_id=1,
         )
 
         assert len(clears) == int(colocate)
@@ -490,7 +493,10 @@ class TestPublishedWeightVersion:
 
         with pytest.raises(RuntimeError, match="transfer failed"):
             TorchNativeTrainRayActor.update_weights.__wrapped__(
-                actor, SimpleNamespace(rollout_engines=[]), debug_weight_update_id="update-1", rollout_id=1
+                actor,
+                SimpleNamespace(publish_groups=[], rollout_engines=[]),
+                debug_weight_update_id="update-1",
+                rollout_id=1,
             )
 
         assert actor._published_weight_version == 3
@@ -530,7 +536,7 @@ class TestFailedTargetStopsTraining:
         with pytest.raises(ConnectionError) as raised:
             TorchNativeTrainRayActor.update_weights.__wrapped__(
                 actor,
-                SimpleNamespace(rollout_engines=[object(), object()]),
+                SimpleNamespace(publish_groups=[], rollout_engines=[object(), object()]),
                 debug_weight_update_id="update-4",
                 rollout_id=1,
             )

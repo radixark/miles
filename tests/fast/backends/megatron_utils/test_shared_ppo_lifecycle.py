@@ -393,6 +393,7 @@ def test_update_weights_only_uses_temporary_process_groups_when_asleep(actor_mod
         engine_gpu_offsets=[],
         engine_cell_ids=[],
         snapshot_cell_id_to_hashes={},
+        publish_groups=[],
     )
     reload_groups = Mock()
     destroy_groups = Mock()
@@ -924,7 +925,9 @@ class _RecordingWeightUpdater:
     def verify_engine_version(self, rollout_engines: list[Any], *, weight_version: int) -> None:
         pass
 
-    def update_weights(self, weight_version: int, export_dir: str | None = None) -> None:
+    def update_weights(
+        self, weight_version: int, *, publish_groups: list[frozenset[str]], export_dir: str | None = None
+    ) -> None:
         assert self.active_receiver_pool is not None
         self.update_weights_calls += 1
 
@@ -1075,6 +1078,7 @@ def _updatable_engines(
         engine_gpu_offsets=[index * gpu_count for index in range(len(rollout_engines))],
         engine_cell_ids=list(snapshot),
         snapshot_cell_id_to_hashes=snapshot,
+        publish_groups=[frozenset(list(snapshot))],
         receiver_pool=receiver_pool,
     )
 

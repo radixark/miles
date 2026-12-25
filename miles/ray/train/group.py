@@ -12,6 +12,7 @@ from miles.backends.megatron_utils.megatron_config import CRITIC_ROLE
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+from miles.backends.training_utils.weight_update.session import can_publish
 from miles.backends.training_utils.weight_update.weights_export import HF_FORMAT, WeightsExport
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.specs.train import compute_trainer_pool_id
@@ -523,8 +524,13 @@ class TrainerController:
             output = await self._update_weights_on_first_alive_cell(
                 info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id, export_dir=export_dir
             )
-        if info.engine_cell_ids and set(output.failed_cell_ids) == set(info.engine_cell_ids):
-            raise NonRetryableError("No inference cell received the weights")
+        failed_cell_ids = set(output.failed_cell_ids)
+        if not can_publish(info.publish_groups, failed_cell_ids):
+            # A lost group fails the cells of the other groups too, so this cannot tell which one was lost first.
+            raise NonRetryableError(
+                "The weight version is not published: a whole group of inference cells did not receive it. Failed cells, "
+                f"each with its own error in the trainer log: {sorted(failed_cell_ids)}"
+            )
 
         output = replace(
             output,
@@ -532,7 +538,7 @@ class TrainerController:
             debug_weight_update_id=debug_weight_update_id,
         )
 
-        updated_cell_ids = [cell_id for cell_id in info.engine_cell_ids if cell_id not in set(output.failed_cell_ids)]
+        updated_cell_ids = [cell_id for cell_id in info.engine_cell_ids if cell_id not in failed_cell_ids]
         if is_event_logger_initialized():
             get_event_logger().log(
                 WeightUpdateResultEvent,
@@ -582,6 +588,12 @@ class TrainerController:
         alive_cells = [c for c in self._cells if c.is_alive]
         if not alive_cells:
             raise NonRetryableError("No alive cells, therefore cannot update weights")
+        sends_weights = not (self.args.debug_rollout_only or self.args.debug_skip_weight_update)
+        if sends_weights and len(info.publish_groups) > 1 and len(alive_cells) > 1:
+            raise NonRetryableError(
+                "Engines that serve a request together must be updated by one trainer cell, which publishes the version "
+                f"only once all of them have it; {len(alive_cells)} cells would each update a part of them"
+            )
         splitted_infos = [info[sli] for sli in split_evenly(len(info.engine_cell_ids), len(alive_cells))]
         cells_and_splitted_infos = [
             (c, s) for c, s in zip(alive_cells, splitted_infos, strict=True) if s.engine_cell_ids

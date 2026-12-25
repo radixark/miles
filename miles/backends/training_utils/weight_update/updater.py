@@ -28,11 +28,10 @@ from miles.backends.training_utils.weight_update.session import (
     begin_weight_update,
     end_weight_update,
     maybe_pause_engines,
-    maybe_resume_engines,
     pause_pipeline_parallel_engines,
+    publish_and_resume,
     register_lora_adapter,
     resume_engines,
-    set_weight_version,
     weight_update_selector,
 )
 from miles.backends.training_utils.weight_update.utils import record_lora_checksums
@@ -181,16 +180,19 @@ class WeightUpdater:
         return self.protocol.pop_metrics()
 
     @torch.no_grad()
-    def update_weights(self, weight_version: int, export_dir: str | None = None) -> bool:
-        """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA. With ``export_dir``,
-        the weights are also exported there in --save-engine-weights-format (finalize_weights_export)."""
+    def update_weights(
+        self, weight_version: int, *, publish_groups: Sequence[frozenset[str]], export_dir: str | None = None
+    ) -> bool:
+        """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA. The version is published
+        only if a cell of every group in ``publish_groups`` received it. With ``export_dir``, the weights are also exported there in --save-engine-weights-format (finalize_weights_export).
+        """
         writer = self._start_export(export_dir)
         try:
             if not self.protocol.begin_sync(weight_version, self._iter_base_buckets):
                 if writer is not None:
                     writer.close(failed=RuntimeError("the weight update skipped this round"))
                 return False
-            self._sync(weight_version, writer)
+            self._sync(weight_version, writer, publish_groups=publish_groups)
         except BaseException as error:
             if writer is not None:
                 writer.close(failed=error)
@@ -227,7 +229,9 @@ class WeightUpdater:
             self._weights_export = self.protocol.engine_weights_writer(Path(export_dir), export_format)
         return self._weights_export
 
-    def _sync(self, weight_version: int, writer: EngineWeightsWriter | None) -> None:
+    def _sync(
+        self, weight_version: int, writer: EngineWeightsWriter | None, *, publish_groups: Sequence[frozenset[str]]
+    ) -> None:
         protocol = self.protocol
 
         sync_base = not self.is_lora or protocol.needs_base_resync_for_lora
@@ -279,8 +283,9 @@ class WeightUpdater:
             _mark_cells_errored_on_any_rank(cell_updaters)
             if protocol.use_weight_update_session and driver:
                 end_weight_update(cell_updaters, expected_lora_checksums=checksums)
-                set_weight_version(cell_updaters, weight_version)
-                maybe_resume_engines(self.args, cell_updaters)
+                publish_and_resume(
+                    self.args, cell_updaters, weight_version=weight_version, publish_groups=publish_groups
+                )
             _mark_cells_errored_on_any_rank(cell_updaters)
             dist.barrier(group=get_gloo_group())
         protocol.after_engines_resumed()
