@@ -274,6 +274,11 @@ def parse_args(
 
 def _resolve_dsa_indexer_args(args, hf_config) -> None:
     """Populate DSA indexer metadata from *hf_config* for replay stream sizing."""
+    if hf_config.model_type == "deepseek_v41":
+        # V4.1 shares selections across layers. Only index sources emit replay streams.
+        args.rollout_indexer_topk_num_streams = len(hf_config.index_source_layer_ids)
+        args.rollout_indexer_topk_width = hf_config.index_topk
+        return
     if not is_dsa(hf_config):
         return
     getter = getattr(

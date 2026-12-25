@@ -5066,6 +5066,19 @@ def test_hf_validate_args_rejects_indexer_replay_on_packed_thd_for_deepseek_v41(
     hf_validate_args(args, hf_config)
 
 
+def test_v41_replay_sizes_streams_from_index_sources(tmp_path: Path) -> None:
+    from miles.utils.arguments import _resolve_dsa_indexer_args
+    from miles.utils.hf_utils.config import load_hf_config
+
+    text = {"num_hidden_layers": 10, "index_source_layer_ids": [2, 8], "index_topk": 512}
+    config = {"model_type": "deepseek_v41", "text_config": text}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = SimpleNamespace(rollout_indexer_topk_num_streams=None, rollout_indexer_topk_width=None)
+    _resolve_dsa_indexer_args(args, load_hf_config(str(tmp_path)))
+    assert args.rollout_indexer_topk_num_streams == 2
+    assert args.rollout_indexer_topk_width == 512
+
+
 @pytest.mark.parametrize(
     ("num_layers", "dsa_layers", "expected_streams"),
     [
