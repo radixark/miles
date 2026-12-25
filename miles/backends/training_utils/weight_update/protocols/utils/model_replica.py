@@ -27,6 +27,7 @@ from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_
     RolloutEngineRankAssignment,
 )
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
+from miles.platforms import current_platform
 from miles.utils.workers.argv_utils import _record_field_names
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,9 @@ def create_server_args_from_dict(data_dict: dict) -> ServerArgs:
     valid_fields = set(_record_field_names(ServerArgs))
     # /server_info reports watermark secrets as "<redacted>", even unset ones, and a replica never samples.
     filtered_data = {k: v for k, v in data_dict.items() if k in valid_fields and not k.startswith("watermark_")}
+    # /server_info reports the engine's device; the replica runs on the trainer's (e.g. CUDA trainer, XPU engine).
+    if "device" in valid_fields:
+        filtered_data["device"] = current_platform.device_type
     return ServerArgs(**filtered_data)
 
 

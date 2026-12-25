@@ -501,3 +501,16 @@ def test_server_args_leave_out_the_watermark_fields_server_info_redacts(
 
     assert server_args.watermark_config is None
     assert server_args.watermark_key is None
+
+
+def test_server_args_take_the_trainer_device_over_the_engine_one(
+    model_replica_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An XPU engine's device would make a CUDA trainer's replica select XPU streams and kernels."""
+    server_args_type = msgspec.defstruct("ServerArgs", [("model_path", str), ("device", str | None, None)])
+    monkeypatch.setattr(model_replica_module, "ServerArgs", server_args_type)
+    monkeypatch.setattr(model_replica_module, "current_platform", SimpleNamespace(device_type="cuda"))
+
+    server_args = model_replica_module.create_server_args_from_dict({"model_path": "/model", "device": "xpu"})
+
+    assert server_args.device == "cuda"
