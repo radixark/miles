@@ -340,8 +340,24 @@ class TestMooncakeSetupRetry:
         assert len(stores) == len(sleeps) + 1
         object_store.MooncakeBundleTransfer.assert_not_called()
 
-    def test_an_error_setup_raises_is_not_retried(self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Only the error code setup returns is waited out; an exception keeps ending the run at once."""
+    def test_bind_conflict_while_waiting_for_the_master_retries_on_a_fresh_store(
+        self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stores = [
+            Mock(setup=Mock(return_value=-1)),
+            Mock(setup=Mock(side_effect=RuntimeError("bind: Address already in use"))),
+            Mock(setup=Mock(return_value=0)),
+        ]
+        monkeypatch.setattr(object_store, "MooncakeDistributedStore", Mock(side_effect=stores))
+        monkeypatch.setattr(time, "sleep", lambda _: None)
+
+        self._make_store()
+
+        assert [store.setup.call_count for store in stores] == [1, 1, 1]
+        assert object_store.MooncakeBundleTransfer.call_args.args == (stores[-1],)
+
+    def test_setup_fails_fast_on_non_bind_errors(self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An invalid configuration still fails immediately."""
         error = ValueError("unknown protocol")
         create_store = Mock(return_value=Mock(setup=Mock(side_effect=error)))
         monkeypatch.setattr(object_store, "MooncakeDistributedStore", create_store)

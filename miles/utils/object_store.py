@@ -20,7 +20,7 @@ except ImportError:
 from pydantic import AfterValidator, ConfigDict, Field, PlainSerializer
 
 from miles.utils.object_store_config import ObjectStoreBackend as ObjectStoreBackend
-from miles.utils.object_store_config import compute_mooncake_store_config
+from miles.utils.object_store_config import compute_mooncake_store_config, retry_on_mooncake_bind_conflict
 from miles.utils.pydantic_utils import StrictBaseModel
 from miles.utils.retry_utils import retry_until_deadline_sync
 from miles.utils.workers.types import WorkerCommBackend
@@ -200,7 +200,7 @@ class MooncakeObjectStore(BaseObjectStore):
 
         store_config = compute_mooncake_store_config(self._init_kwargs, contribute_segment=contribute_segment)
         store = retry_until_deadline_sync(
-            lambda: _setup_mooncake_store(store_config),
+            lambda: retry_on_mooncake_bind_conflict(lambda: _setup_mooncake_store(store_config)),
             total_seconds=_SETUP_RETRY_SECONDS,
             retry_if=lambda error: str(error).startswith(_SETUP_FAILED),
         )

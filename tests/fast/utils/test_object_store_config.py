@@ -188,6 +188,59 @@ class TestComputeMooncakeInitKwargs:
         }
 
 
+class TestRetryOnMooncakeBindConflict:
+    def test_retries_address_already_in_use_until_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Transient Mooncake TCP bind collisions retry with a short backoff and return the successful client."""
+        sleeps: list[float] = []
+        monkeypatch.setattr(object_store_config.time, "sleep", sleeps.append)
+        attempts = 0
+
+        def create_client() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise RuntimeError("bind: Address already in use")
+            return "ready"
+
+        assert object_store_config.retry_on_mooncake_bind_conflict(create_client, max_attempts=4) == "ready"
+        assert attempts == 3
+        assert len(sleeps) == 2
+
+    def test_stops_after_max_attempts_on_persistent_bind_conflict(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Persistent bind failures still surface once the retry budget is exhausted."""
+        sleeps: list[float] = []
+        monkeypatch.setattr(object_store_config.time, "sleep", sleeps.append)
+        attempts = 0
+
+        def create_client() -> None:
+            nonlocal attempts
+            attempts += 1
+            raise RuntimeError("bind: Address already in use")
+
+        with pytest.raises(RuntimeError, match="Address already in use"):
+            object_store_config.retry_on_mooncake_bind_conflict(create_client, max_attempts=3)
+        assert attempts == 3
+        assert len(sleeps) == 2
+
+    @pytest.mark.parametrize("error", [RuntimeError("master unreachable"), ValueError("bad config")])
+    def test_non_bind_errors_are_not_retried(self, monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+        """Errors other than a Mooncake port bind collision fail immediately."""
+        sleeps: list[float] = []
+        monkeypatch.setattr(object_store_config.time, "sleep", sleeps.append)
+        attempts = 0
+
+        def create_client() -> None:
+            nonlocal attempts
+            attempts += 1
+            raise error
+
+        with pytest.raises(type(error)) as caught:
+            object_store_config.retry_on_mooncake_bind_conflict(create_client, max_attempts=3)
+        assert caught.value is error
+        assert attempts == 1
+        assert sleeps == []
+
+
 def test_object_store_configuration_imports_without_ray() -> None:
     """Launcher configuration can compute Mooncake settings when the Ray runtime is unavailable."""
     run_with_blocked_imports(

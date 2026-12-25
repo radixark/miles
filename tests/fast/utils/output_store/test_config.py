@@ -259,6 +259,58 @@ class TestRunEndSweep:
 
         assert calls[-1] == ("close",)
 
+    def test_sweep_retries_store_setup_on_bind_conflict(self, monkeypatch):
+        """A transient TCP bind conflict during sweep setup retries with a fresh store."""
+        monkeypatch.setattr("miles.utils.object_store_config.time.sleep", lambda _s: None)
+        instances = []
+
+        class FlakyStore:
+            def __init__(self):
+                instances.append(self)
+
+            def setup(self, _config):
+                if len(instances) == 1:
+                    raise RuntimeError("bind: Address already in use")
+                return 0
+
+            def remove_by_regex(self, _pattern, _force):
+                return 2
+
+            def close(self):
+                pass
+
+        store_module = types.ModuleType("mooncake.store")
+        store_module.MooncakeDistributedStore = FlakyStore
+        package = types.ModuleType("mooncake")
+        package.store = store_module
+        monkeypatch.setitem(sys.modules, "mooncake", package)
+        monkeypatch.setitem(sys.modules, "mooncake.store", store_module)
+
+        assert sweep_output_store(make_args(run_uuid="0123456789abcdef")) == 2
+        assert len(instances) == 2
+
+    def test_connect_output_store_retries_on_bind_conflict(self, monkeypatch):
+        """Output store clients retry Mooncake TCP bind collisions on concurrent startup."""
+        monkeypatch.setattr("miles.utils.object_store_config.time.sleep", lambda _s: None)
+        monkeypatch.setenv("MOONCAKE_LOCAL_HOSTNAME", "10.0.0.9")
+        attempts = 0
+
+        def fake_create_backend(_name, _payload):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("bind: Address already in use")
+            return "backend"
+
+        plugin = types.ModuleType("radix_transfer_plugins")
+        plugin.OutputStore = lambda *, backend: types.SimpleNamespace(backend=backend)
+        plugin.create_backend = fake_create_backend
+        monkeypatch.setitem(sys.modules, "radix_transfer_plugins", plugin)
+
+        config = output_store_backend_config(make_args())
+        assert connect_output_store(config).backend == "backend"
+        assert attempts == 2
+
 
 @pytest.mark.parametrize("has_read_slot", [False, True])
 def test_trainer_reads_need_a_plugin_with_read_slots(monkeypatch, has_read_slot):
