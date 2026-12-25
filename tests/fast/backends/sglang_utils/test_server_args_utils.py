@@ -75,6 +75,16 @@ _FIELDS_WITHOUT_A_RENDERABLE_CLI: dict[str, str] = {
     "decode_state_free_radix_default": (
         "Set by model overrides and declared Arg(no_cli=True); sglang registers no CLI option for it."
     ),
+    "disable_mamba_decode_tracking": ("Declared Arg(no_cli=True); sglang registers no CLI option for it."),
+    "_moe_runner_backend_explicitly_set": (
+        "Derived during resolution and declared Arg(no_cli=True); sglang registers no CLI option for it."
+    ),
+    "_speculative_moe_runner_backend_explicitly_set": (
+        "Derived during resolution and declared Arg(no_cli=True); sglang registers no CLI option for it."
+    ),
+    "num_continuous_decode_steps": (
+        "DeprecatedAction (no-op CLI flag in SGLang v1.0.1); ignores CLI value so cannot round-trip."
+    ),
     "cuda_graph_config": (
         "The CLI parses a validated per-phase JSON object while ServerArgs holds a CudaGraphConfig "
         "instance, so no generically rendered token parses back to the same value."
@@ -83,6 +93,11 @@ _FIELDS_WITHOUT_A_RENDERABLE_CLI: dict[str, str] = {
         (
             "watermark_key",
             "watermark_key_b",
+            "watermark_keys",
+            "watermark_ngram_len",
+            "watermark_num_candidates",
+            "watermark_context_history_size",
+            "watermark_skip_first_ngram_calls",
             "watermark_context_window",
             "watermark_mixing_probability",
             "watermark_max_probability",
@@ -154,6 +169,14 @@ class TestServerArgsToArgv:
         argv = server_args_to_argv(_server_args())
         for flag in ("--trust-remote-code", "--model-path", "--host", "--port", "--device"):
             assert argv.count(flag) == 1
+
+    def test_an_explicit_none_moe_a2a_backend_is_rendered(self):
+        """Keep an explicit all-reduce selection distinct from the unspecified backend."""
+        server_args = _server_args()
+        server_args["moe_a2a_backend"] = "none"
+        argv = server_args_to_argv(server_args)
+        assert argv[argv.index("--moe-a2a-backend") + 1] == "none"
+        _assert_roundtrips(server_args)
 
     def test_an_unspecified_device_renders_the_auto_detected_accelerator(self, monkeypatch):
         """An unset low-level device renders the accelerator chosen by ServerArgs instead of the text None."""
@@ -348,7 +371,7 @@ def _sweep_candidates(*, action: argparse.Action, default_value: object) -> list
 
 def _scalar_candidates(*, action: argparse.Action, default_value: object) -> list[object]:
     if action.choices:
-        return [next((choice for choice in action.choices if choice != default_value), default_value)]
+        return [choice for choice in action.choices if choice != default_value] or [default_value]
 
     if action.type is int:
         return [default_value + 1 if isinstance(default_value, int) else 1]

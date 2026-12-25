@@ -120,8 +120,12 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
     # MoE training knobs: override only when explicitly set, else keep the provider's value
     if args.backend.moe_router_bias_update_rate is not None:
         provider.moe_router_bias_update_rate = args.backend.moe_router_bias_update_rate
+    if args.backend.moe_router_load_balancing_type is not None:
+        provider.moe_router_load_balancing_type = args.backend.moe_router_load_balancing_type
     if args.backend.moe_aux_loss_coeff is not None:
         provider.moe_aux_loss_coeff = args.backend.moe_aux_loss_coeff
+    if args.backend.moe_z_loss_coeff is not None:
+        provider.moe_z_loss_coeff = args.backend.moe_z_loss_coeff
     # Most bridge MoE providers default the fusion on; only an explicit --no-moe-permute-fusion turns it off.
     if args.no_moe_permute_fusion:
         provider.moe_permute_fusion = False

@@ -44,28 +44,31 @@ jobs:
             exit 1
           fi
 
-      - name: Require live write permission
+  execute:
+    needs: authorize
+    runs-on: ubuntu-latest
+    environment: neon
+    timeout-minutes: 15
+    steps:
+      # Checked here, not in authorize: "Re-run failed jobs" skips a job that passed.
+      - name: Require live maintain or admin role
         env:
           GH_TOKEN: ${{ github.token }}
           INITIAL_ACTOR: ${{ github.actor }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: |
           for actor in "$INITIAL_ACTOR" "$TRIGGERING_ACTOR"; do
-            permission="$(gh api \
+            # .permission folds maintain into write; .role_name keeps them apart.
+            role="$(gh api \
               -H "X-GitHub-Api-Version: 2026-03-10" \
               "repos/${GITHUB_REPOSITORY}/collaborators/${actor}/permission" \
-              --jq .permission)"
-            if [[ "$permission" != "write" && "$permission" != "admin" ]]; then
-              echo "::error::${actor} has ${permission}, not write/admin permission"
+              --jq .role_name)"
+            if [[ "$role" != "maintain" && "$role" != "admin" ]]; then
+              echo "::error::${actor} has role ${role}, not maintain/admin"
               exit 1
             fi
           done
 
-  execute:
-    needs: authorize
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
       - name: Check out the executor
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:

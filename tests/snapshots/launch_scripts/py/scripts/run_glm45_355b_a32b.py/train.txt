@@ -59,8 +59,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --ref-load /root/local_data/GLM-4.5_torch_dist
   --load /root/shared_data/260101-000000-000/checkpoints
   --save /root/shared_data/260101-000000-000/checkpoints
-  --save-interval 10
-  --save-retain-interval 10 
+  --save-interval 10 
   --label-key label
   --apply-chat-template
   --rollout-shuffle

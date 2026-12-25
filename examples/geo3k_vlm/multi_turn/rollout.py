@@ -5,12 +5,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from examples.geo3k_vlm.multi_turn.base_env import (
-    DEFAULT_ENV_MODULE,
-    BaseInteractionEnv,
-    build_env,
-    load_env_module,
-)
+from examples.geo3k_vlm.multi_turn.base_env import DEFAULT_ENV_MODULE, BaseInteractionEnv, build_env, load_env_module
 
 # When executed as a module: python -m examples.geo3k_vlm.multi_turn.rollout
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput

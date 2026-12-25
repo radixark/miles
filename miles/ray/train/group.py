@@ -11,7 +11,8 @@ from uuid import uuid4
 from miles.backends.megatron_utils.megatron_config import CRITIC_ROLE
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
-from miles.backends.training_utils.weight_update.weights_export import WeightsExport
+from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+from miles.backends.training_utils.weight_update.weights_export import HF_FORMAT, WeightsExport
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.specs.train import compute_trainer_pool_id
 from miles.ray.train.cell import TrainerCell
@@ -88,6 +89,7 @@ class TrainerController:
         self._provider = cell_provider
         self._cell_operations = cell_operations
         self._watcher_disposer: StopWatchFn | None = None
+        self._disposed = False
 
         self._indep_dp_quorum_id = 0
         # the cells whose ranks still write the last save / weights export in the background
@@ -126,6 +128,7 @@ class TrainerController:
 
     async def _wait_expected_num_cells(self, timeout: float = _CELLS_READY_TIMEOUT_SECONDS) -> None:
         async def _check(_remaining: float) -> None:
+            self._raise_if_disposed()
             expected = self._expected_num_cells
             if len(self._cells_by_id) < expected:
                 raise TimeoutError(f"only {len(self._cells_by_id)} of {expected} trainer cells observed")
@@ -181,9 +184,14 @@ class TrainerController:
         return cell
 
     async def dispose(self) -> None:
+        self._disposed = True
         if (disposer := self._watcher_disposer) is not None:
-            await disposer()
             self._watcher_disposer = None
+            await disposer()
+
+    def _raise_if_disposed(self) -> None:
+        if self._disposed:
+            raise RuntimeError("Trainer controller was disposed")
 
     # ------------------------ API :: train ------------------------
 
@@ -353,7 +361,8 @@ class TrainerController:
         configure_logger(
             args, source=TrainerControllerProcessIdentity(trainer_id=self._trainer_id, model_id=args.trainer_model_id)
         )
-        object_store.init_instance(args, contribute_segment=False)
+        await asyncio.to_thread(object_store.init_instance, args, contribute_segment=False)
+        self._raise_if_disposed()
 
         if args.indep_dp:
             self._indep_dp_store, self._indep_dp_store_addr = create_tcp_store()
@@ -376,7 +385,11 @@ class TrainerController:
             owner=FaultHookOwner.TRAINER_CONTROLLER,
         )
 
-        self._watcher_disposer = await self._provider.watch_cells(self._reconcile)
+        stop_watching = await self._provider.watch_cells(self._reconcile)
+        if self._disposed:
+            await stop_watching()
+            raise RuntimeError("Trainer controller was disposed while starting the cell watcher")
+        self._watcher_disposer = stop_watching
         await self._wait_expected_num_cells()
 
         initial_cells = self._cells
@@ -457,7 +470,13 @@ class TrainerController:
                 state="failed", files={}, error=f"cell {cell.cell_id} lost the export into {export_dir}"
             )
         else:
-            no_export = WeightsExport(state="failed", files={}, error=f"a rank ran no export into {export_dir}")
+            ran = [share for share in shares if share is not None]
+            no_export = WeightsExport(
+                state="failed",
+                files={},
+                error=f"a rank ran no export into {export_dir}",
+                format=ran[0].format if ran else HF_FORMAT,
+            )
             export = WeightsExport.merge([no_export if share is None else share for share in shares])
         if export.state != "writing":
             self._weights_export = None
@@ -548,8 +567,10 @@ class TrainerController:
                 export_dir=export_dir if cell is exporting_cell else None,
             )
 
-        # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one
-        outputs = await retry(update_on_first_alive, max_attempts=RETRY_MAX_ATTEMPTS)
+        # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one.
+        # A protocol that cannot change senders gets one attempt, so its failure surfaces as it is.
+        sender_failover = get_weight_transfer_protocol_class(self.args).supports_sender_failover
+        outputs = await retry(update_on_first_alive, max_attempts=RETRY_MAX_ATTEMPTS if sender_failover else 1)
         return _unique(outputs)
 
     async def _update_weights_on_every_alive_cell(

@@ -2,7 +2,6 @@ import re
 from argparse import Namespace
 from typing import TYPE_CHECKING
 
-from miles.platforms import current_platform
 from miles.utils.lora.utils import is_lora_enabled
 
 if TYPE_CHECKING:
@@ -31,8 +30,12 @@ def assert_weight_version_is_published(args: Namespace, *, rollouts_since_publis
     )
 
 
+def samples_must_carry_published_versions(args: Namespace) -> bool:
+    return not (args.debug_rollout_only or args.debug_skip_weight_update or is_lora_enabled(args))
+
+
 def assert_samples_weight_version_sane(args: Namespace, samples: list["Sample"]) -> None:
-    if args.debug_rollout_only or args.debug_skip_weight_update or is_lora_enabled(args):
+    if not samples_must_carry_published_versions(args):
         return
 
     for sample in samples:
@@ -40,7 +43,7 @@ def assert_samples_weight_version_sane(args: Namespace, samples: list["Sample"])
             _assert_span_weight_version_sane(sample=sample, span=span, what="were generated under")
         for span in sample.all_prefill_weight_version_spans:
             _assert_span_weight_version_sane(sample=sample, span=span, what="had their prompt KV computed under")
-        if current_platform.prefill_weight_versions and args.sglang.common_value("enable_prefill_weight_versions"):
+        if args.require_prefill_weight_versions:
             _assert_sample_reports_prefill_weight_versions(sample)
 
 
@@ -50,7 +53,7 @@ def _assert_sample_reports_prefill_weight_versions(sample: "Sample") -> None:
             f"sample index={sample.index} has a generation call whose {call.output_start} prompt tokens carry no "
             f"weight version, while --sglang-enable-prefill-weight-versions is on: the engine reported no prompt "
             f"KV versions. Likely causes are an external engine started without --enable-prefill-weight-versions, "
-            f"a PD prefill worker (which does not report them yet), or an engine running with HiCache"
+            f"a PD router that does not merge prefill_weight_versions, or an engine running with HiCache"
         )
 
 

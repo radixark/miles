@@ -1,5 +1,7 @@
 """TPU v7x through torch_tpu."""
 
+from collections.abc import Callable
+
 import torch
 import torch_tpu  # noqa: F401  registers the tpu device with torch
 
@@ -33,6 +35,7 @@ class TpuPlatform(Platform):
     rollout_kv_cache_dtype = "bfloat16"
     titan_fp8_rowwise = True
     titan_params_on_device = True
+    titan_auto_skip_actor_forward_only = True
     ray_accelerator_resource = "TPU"
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
@@ -46,7 +49,45 @@ class TpuPlatform(Platform):
     def device_name(self) -> str | None:
         return None
 
+    def spmd_safe(self, fn: Callable) -> Callable:
+        return torch.tpu.distributed.spmd_safe(fn)
+
     def optimization_barrier(self, tensor: torch.Tensor) -> torch.Tensor:
         if tensor.device.type == "tpu" and torch.compiler.is_compiling():
             return torch.tpu.ops.optimization_barrier([tensor])[0]
         return tensor
+
+    def profiler_activities(self) -> list[torch.profiler.ProfilerActivity]:
+        # torch_tpu's Kineto plugin records PrivateUse1, which torch_tpu also names ProfilerActivity.TPU
+        return [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.PrivateUse1]
+
+    def profiler_experimental_config(self, args, rank: int) -> torch.profiler._ExperimentalConfig:
+        from torch.tpu.profiler import TpuProfilerConfig
+
+        # the device tracer is on by default; the XProf xplane goes next to torch.profiler's trace, under
+        # --tensorboard-dir/plugins/profile/<time>/<host>_<rank>.xplane.pb, so co-located ranks do not overwrite it.
+        # The config's python_tracer_level overrides the one with_stack sets, so it follows the same flag.
+        return TpuProfilerConfig(
+            run_dir=args.backend.tensorboard_dir,
+            worker_rank=str(rank),
+            python_tracer_level=int(args.backend.pytorch_profiler_collect_callstack),
+        )
+
+    def validate_profiler_args(self, args) -> None:
+        if not args.use_pytorch_profiler:
+            return
+        unsupported = sorted(set(args.profile_target) - {"train_overall"})
+        if unsupported:
+            # the torchtitan trainer drains the microbatch generator before computing, so a per-microbatch window
+            # would count batch fetches; one trace session runs per process, so targets cannot overlap
+            raise ValueError(
+                f"--profile-target {' '.join(unsupported)} is not supported with --use-pytorch-profiler on tpu; "
+                "use --profile-target train_overall"
+            )
+        if args.tensorboard_dir is None:
+            raise ValueError("--use-pytorch-profiler on tpu writes its XProf trace under --tensorboard-dir; set it")
+        if "://" in args.tensorboard_dir:
+            raise ValueError(
+                f"--tensorboard-dir {args.tensorboard_dir}: the XProf trace is written to a local directory; "
+                "use a local or mounted path and copy the trace afterwards"
+            )

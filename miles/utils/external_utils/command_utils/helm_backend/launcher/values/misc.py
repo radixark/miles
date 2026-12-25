@@ -18,6 +18,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_
 from miles.utils.external_utils.command_utils.helm_backend.naming import RunNames
 from miles.utils.object_store_config import MOONCAKE_MASTER_ADDRESS_KEY
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
+from miles.utils.workers.types import KubernetesColocateMode
 
 STATIC_WORKERS_SECTION = "staticWorkers"
 INFERENCE_ENGINES_SECTION = "inferenceEngines"
@@ -53,7 +54,10 @@ class LaunchPlan(FrozenStrictBaseModel):
     # infra.env of the values files, which the chart gives every pod below the pool's own env
     infra_env: dict[str, str] = {}
     launch_record: str | None = None
-    colocate: bool = False
+    # None unless the run colocates
+    colocate_mode: KubernetesColocateMode | None = None
+    # the run's whole args, from which a colocated trainer pod builds the commands of the engines it hosts
+    all_args: dict[str, Any] = {}
     mooncake_plan: MooncakePlan | None = None
     prepare_cmd: dict[str, str] = {}
     extra_manifests: list[str] = []

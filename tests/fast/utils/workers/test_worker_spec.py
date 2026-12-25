@@ -80,6 +80,7 @@ def _make_launch_command_context(**overrides) -> LaunchCommandContext:
         args=None,
         scaling=_make_scaling(),
         cell_index=0,
+        cell_index_in_command="0",
         worker_in_cell_index=0,
         num_workers_per_cell=1,
         gpu_ids=[],
@@ -211,6 +212,7 @@ class TestLaunchCommandContext:
             args=None,
             scaling=_make_scaling(),
             cell_index=0,
+            cell_index_in_command="0",
             worker_in_cell_index=0,
             num_workers_per_cell=1,
             gpu_ids=[],
@@ -495,6 +497,14 @@ class TestLaunchCommandContextPoolAddrs:
         with pytest.raises(ValidationError):
             _make_launch_command_context(spec_addrs={})
 
+    def test_a_context_without_the_cell_index_for_its_command_is_rejected(self):
+        """A default would let a launcher that renders one command per pool give every cell the same index."""
+        kwargs = dict(_make_launch_command_context())
+        del kwargs["cell_index_in_command"]
+
+        with pytest.raises(ValidationError, match="cell_index_in_command"):
+            LaunchCommandContext(**kwargs)
+
     def test_a_context_without_the_pool_map_is_rejected(self):
         """Making the map optional would let a caller that forgot to wire it render commands against nothing."""
         with pytest.raises(ValidationError, match="pool_addrs"):
@@ -502,6 +512,7 @@ class TestLaunchCommandContextPoolAddrs:
                 args=None,
                 scaling=_make_scaling(),
                 cell_index=0,
+                cell_index_in_command="0",
                 worker_in_cell_index=0,
                 num_workers_per_cell=1,
                 gpu_ids=[],
