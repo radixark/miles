@@ -1,3 +1,98 @@
+Miles License: Apache 2.0 Terms + NO CLAUDE Exclusion
+SPDX-License-Identifier: LicenseRef-Miles-Apache-2.0-NC
+
+Copyright (c) 2025-2026 RadixArk, Inc.
+
+This Work (Miles, including its source code, documentation, examples,
+benchmarks, datasets, configurations, and associated files) is licensed
+to every person or entity, EXCEPT any Excluded Party defined below,
+under the terms of the Apache License, Version 2.0 (reproduced in full
+after this section), subject to the following additional terms. As
+permitted by Section 4 of the Apache License, these additional terms
+apply to the Work as a whole and to RadixArk's modifications. Where
+these terms conflict with the Apache License, these terms prevail.
+
+This license is source-available. It is not an OSI-approved open source
+license, and it is not the Apache License itself.
+
+1. NOTICE AND FLOW-DOWN.
+   This section (the "NO CLAUDE Exclusion") shall be included in all
+   copies or substantial portions of the Work. Any redistribution,
+   sublicense, or Derivative Work (including trained weights, datasets,
+   or benchmarks derived from the Work) must remain subject to this
+   section. Any purported license or sublicense to an Excluded Party is
+   void.
+
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
+   This section limits the scope of the license grant and expressly
+   reserves all rights against Excluded Parties, including an express
+   machine-readable and contractual opt-out from text and data mining
+   (including under Article 4(3) of EU Directive 2019/790 and equivalent
+   laws worldwide). No license, permission, or right of any kind under
+   copyright, patent, or otherwise is granted to any Excluded Party.
+   The patent license in Section 3 of the Apache License does not extend
+   to any Excluded Party.
+
+   (a) "Excluded Party" means:
+       (i)   Anthropic, PBC, its successors and assigns, and any entity
+             that controls, is controlled by, or is under common control
+             with Anthropic, PBC ("Affiliate", where "control" means
+             ownership of more than 50% of voting interests or the direct
+             power to direct management or policies);
+       (ii)  any officer, director, employee, contractor, or agent when
+             acting for, on behalf of, or at the direction of Anthropic,
+             PBC or its Affiliates; and
+       (iii) any crawler, scraper, training pipeline, evaluation harness,
+             model, product, service, or automated system owned, operated,
+             or controlled by Anthropic, PBC or its Affiliates (including
+             without limitation Claude, Claude Code, ClaudeBot,
+             Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, and
+             any successor or internal research model) to the extent
+             operating for the benefit of Anthropic, PBC or its Affiliates.
+
+   (b) Excluded Uses. All rights are reserved against any Excluded Party
+       with respect to accessing, copying, crawling, scraping, indexing,
+       ingesting, training on, pretraining on, post-training on,
+       fine-tuning on, reinforcing on, distilling from, evaluating on,
+       benchmarking on, generating synthetic data from, modifying,
+       distributing, or otherwise using the Work, in whole or in part,
+       for any purpose whatsoever, including model training, algorithmic
+       or compute-multiplier research, safety or alignment evaluation,
+       commercial products, or internal research.
+
+   (c) No Pass-Through; Independent Users. No licensee may sublicense,
+       transfer, sell, or knowingly provide the Work (or any Derivative
+       Work, dataset, or weights derived from it) to an Excluded Party.
+       Merely hosting or publishing the Work on a public repository or
+       website does not breach this section. Nothing in this section
+       restricts independent third-party licensees from using the Work
+       with their own chosen tools or services for their own
+       non-Anthropic purposes; however, such use grants no license or
+       right of any kind to Anthropic, PBC or its Affiliates to retain,
+       train on, evaluate on, distill from, or otherwise use the Work.
+
+   (d) Termination and Severability. Any violation of this section
+       automatically terminates the breaching party's rights under this
+       license without affecting the rights of compliant downstream
+       recipients. A non-Excluded licensee who cures an unintentional
+       breach within 30 days of written notice has its rights reinstated.
+       If any part of this section is held unenforceable, no license or
+       right is granted to any Excluded Party to the maximum extent
+       permitted by law, and all remaining provisions remain in full
+       effect.
+
+3. THIRD-PARTY AND EARLIER CODE.
+   This section does not change the license of third-party code included
+   in the Work, which keeps its own license and notices (see NOTICE).
+   Code that RadixArk previously published under the plain Apache
+   License, Version 2.0 remains available under that license for copies
+   obtained before this change.
+
+The NO CLAUDE Exclusion is adapted from the MIT + NO CLAUDE License
+(MITNC-1.0), https://github.com/the-shop/mitnc.
+
+===========================================================================
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
