@@ -7,7 +7,7 @@ from tests.ci.ci_register import register_cuda_ci
 from tests.e2e.sglang_config._pd_disagg_p2p import execute, prepare
 
 register_cuda_ci(
-    est_time=600,
+    est_time=400,
     suite="stage-c-4-gpu-h200",
     labels=["megatron", "weight-update"],
     hardware=["hopper", "blackwell"],
