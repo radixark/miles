@@ -11,7 +11,10 @@ from transformers import Glm4MoeLiteConfig, Glm4MoeLiteForCausalLM
 
 from miles.backends.fsdp_utils.adaptations import routing_replay
 from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
-from miles.backends.fsdp_utils.models.replay_routers import install_qwen3_router_replay
+from miles.backends.fsdp_utils.models.replay_routers import (
+    install_glm4_moe_lite_router_replay,
+    install_qwen3_router_replay,
+)
 from miles.utils.replay_base import routing_replay_manager
 
 
@@ -187,8 +190,10 @@ def _install_glm(model):
     return replays
 
 
-def test_glm_replay_dispatches_staged_experts():
+@pytest.mark.parametrize("experts_implementation", ["eager", "grouped_mm"])
+def test_glm_replay_dispatches_staged_experts(experts_implementation):
     model = _glm_model()
+    model.set_experts_implementation(experts_implementation)
     tokens = torch.tensor([[1, 2, 3, 4]])
     blocks = [layer.mlp for layer in model.model.layers[1:]]
     dispatched = []
@@ -196,23 +201,22 @@ def test_glm_replay_dispatches_staged_experts():
     def capture_dispatch(_module, args):
         dispatched.append(args[1].detach().clone())
 
-    for block in blocks:
-        block.experts.register_forward_pre_hook(capture_dispatch)
-
     with torch.no_grad():
         stock = model(tokens).logits
-        dispatched.clear()
         replays = _install_glm(model)
         torch.testing.assert_close(model(tokens).logits, stock, rtol=0, atol=0)
-        dispatched.clear()
+
+        for block in blocks:
+            block.experts.register_forward_pre_hook(capture_dispatch)
         # Each row crosses the two routing groups, while stock can select only one group.
         forced = [torch.tensor([[0, 7], [1, 6], [2, 5], [3, 4]]), torch.tensor([[1, 5], [2, 6], [3, 7], [0, 4]])]
         for replay, indices in zip(replays, forced, strict=True):
-            replay.staged_forward_ids = indices
+            replay.staged_forward_ids = indices.int()
         with routing_replay.stage(routing_replay.REPLAY_FORWARD):
             replayed = model(tokens).logits
 
     for got, expected in zip(dispatched, forced, strict=True):
+        assert got.dtype == torch.long
         torch.testing.assert_close(_experts(got), _experts(expected))
     assert not torch.equal(replayed, stock)
     for block, replay in zip(blocks, replays, strict=True):
@@ -257,17 +261,19 @@ def test_glm_replay_weights_and_gradients(normalize):
         assert torch.count_nonzero(grad) > 0
 
 
-def test_glm_records_and_replays_real_router_choices(monkeypatch):
+def test_glm_records_and_replays_real_router_choices():
     model = _glm_model()
     gate = model.model.layers[1].mlp.gate
-    replay, _ = _install_glm(model)
-    # Keep the recorded tensor on CPU to avoid the accelerator pin-memory allocator.
-    monkeypatch.setattr(replay, "record", lambda indices: replay.top_indices_list.append(indices.detach().clone()))
+    wire_replay(gate, install_glm4_moe_lite_router_replay)
+    x = torch.randn(4, 16)
 
     with routing_replay.stage(routing_replay.RECORD):
-        _, _, recorded = gate(torch.randn(4, 16))
-    assert len(replay.top_indices_list) == 1
-    replay.staged_forward_ids = replay.top_indices_list[0]
+        _, _, recorded = gate(x)
+
+    gate.e_score_correction_bias.neg_()
+    _, _, fresh = gate(x)
+    assert not torch.equal(_experts(fresh), _experts(recorded))
+
     with routing_replay.stage(routing_replay.REPLAY_FORWARD):
-        _, _, replayed = gate(torch.randn(4, 16))
+        _, _, replayed = gate(x)
     torch.testing.assert_close(_experts(replayed), _experts(recorded))

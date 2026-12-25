@@ -49,7 +49,8 @@ def _glm4_moe_lite_router_forward(self, hidden_states):
         .reshape(-1, self.num_experts)
     )
     scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
-    topk_indices = self._miles_replay_topk(scores_for_choice, self.top_k)
+    # Rollout IDs can be int32. HF's eager experts use one_hot, which requires long indices.
+    topk_indices = self._miles_replay_topk(scores_for_choice, self.top_k).long()
     # Replay can select experts outside the current groups. Gather from the unmasked scores.
     topk_weights = scores.gather(1, topk_indices)
     if self.norm_topk_prob:
