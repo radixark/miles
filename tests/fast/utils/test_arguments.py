@@ -454,6 +454,42 @@ class TestExternalRolloutValidation:
         assert args.rollout_external is False
 
 
+# What the test model needs to train MTP layers at all.
+_MTP_TRAINING_ARGS = ["--enable-mtp-training", "--mtp-num-layers", "1", "--position-embedding-type", "rope"]
+
+
+class TestMtpLrValidation:
+    @pytest.mark.parametrize(
+        ("extra", "message"),
+        [
+            (["--mtp-lr", "1e-5"], "--mtp-lr needs --enable-mtp-training"),
+            (["--enable-mtp-training", "--min-lr", "1e-5", "--mtp-lr", "1e-6"], "--mtp-lr 1e-06 must be at least"),
+            (
+                ["--enable-mtp-training", "--lr-warmup-init", "1e-5", "--mtp-lr", "1e-6"],
+                "--mtp-lr 1e-06 must be at least",
+            ),
+        ],
+    )
+    def test_an_mtp_lr_the_mtp_layers_cannot_follow_is_rejected(self, extra, message):
+        """Without MTP training nothing reads --mtp-lr, and below the warmup start or --min-lr its LR would run
+        backwards."""
+        args = get_megatron_arg_parser().parse_args(extra + REQUIRED_ARGS + ["--num-rollout", "1"])
+
+        with pytest.raises(AssertionError, match=message):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--mtp-lr", "1e-5"],
+            ["--mtp-lr", "1e-5", "--optimizer", "muon"],
+        ],
+    )
+    def test_an_mtp_lr_with_any_optimizer_is_accepted(self, extra):
+        """Megatron pairs saved and live param groups by their max_lr too, so every optimizer resumes with --mtp-lr."""
+        parse_megatron_test_config(*_MTP_TRAINING_ARGS, *extra)
+
+
 class TestEventDirectoryDefaults:
     @staticmethod
     def _parse(extra: list[str]) -> argparse.Namespace:

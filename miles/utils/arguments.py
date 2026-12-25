@@ -16,6 +16,7 @@ from miles.backends.megatron_utils.megatron_config import (
     ACTOR_ROLE,
     CRITIC_ROLE,
     MegatronTrainerConfig,
+    assert_valid_mtp_lr,
     compute_trainer_checkpoint_dir,
     resolve_megatron_config,
     resolve_mtp_num_layers,
@@ -2374,6 +2375,7 @@ def miles_validate_args(args):
                 "--no-mtp-detach-heads: MTP loss gradients flow back into the main model's embedding, "
                 "output layer and hidden states, so the MTP loss also trains the policy"
             )
+    assert_valid_mtp_lr(args)
     resolve_mtp_num_layers(args)
 
     if args.use_rollout_routing_replay:

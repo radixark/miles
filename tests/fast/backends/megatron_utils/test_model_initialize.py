@@ -91,7 +91,10 @@ def _mock_megatron_environment():
             {
                 "DistributedOptimizer": _DummyDistributedOptimizer,
                 "OptimizerConfig": _DummyOptimizerConfig,
+                "ParamGroupOverride": dict,
+                "ParamKey": MagicMock(),
                 "get_megatron_optimizer": MagicMock(),
+                "get_standard_config_overrides": MagicMock(),
                 "Adam": _DummyOptimizer,
                 "CPUAdam": _DummyOptimizer,
             },

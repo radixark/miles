@@ -613,6 +613,17 @@ class TestComputeTrainerArgs:
         with pytest.raises(AssertionError, match="global_batch_size"):
             _model_args(_make_args(path), model_id="a")
 
+    def test_a_policy_whose_min_lr_rises_above_the_mtp_lr_is_refused(self, tmp_path):
+        """Startup checks --mtp-lr against the run's --min-lr, so a policy's own --min-lr is checked again."""
+        path = _write_yaml(
+            {"trainers": [{"model_id": "a", "overrides": {"min_lr": 1e-5}}, {"model_id": "b"}]}, tmp_path
+        )
+        args = _make_args(path, enable_mtp_training=True, mtp_lr=1e-6, min_lr=0.0, lr_warmup_init=0.0)
+
+        assert _model_args(args, model_id="b").mtp_lr == 1e-6
+        with pytest.raises(AssertionError, match="--mtp-lr 1e-06 must be at least"):
+            _model_args(args, model_id="a")
+
 
 _NO_PERMUTE_FLAGS = {"moe_permute_fusion": False, "no_moe_permute_fusion": False}
 
