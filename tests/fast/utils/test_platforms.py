@@ -16,6 +16,32 @@ def test_an_unknown_accelerator_is_refused(monkeypatch):
         platforms._select_platform()
 
 
+def test_sail_is_probed_behind_the_cuda_default(monkeypatch):
+    """SAIL runs on torch.cuda, so only the cuda-family probe can tell it apart from NVIDIA."""
+    monkeypatch.delenv("MILES_ACCELERATOR", raising=False)
+    monkeypatch.setattr(platforms, "_is_sail", lambda: True)
+    platform = platforms._select_platform()
+    assert type(platform).__name__ == "SailPlatform"
+    assert platform.device_type == "cuda"
+    monkeypatch.setattr(platforms, "_is_sail", lambda: False)
+    assert type(platforms._select_platform()) is platforms.Platform
+
+
+def test_is_sail_probes_the_device_node_without_initializing_cuda(monkeypatch):
+    """_select_platform() runs at import, in CPU-only processes too, so a torch.cuda call in the probe would take a
+    context on device 0 of every one of them."""
+
+    def refuse():
+        raise AssertionError("the probe must not touch torch.cuda")
+
+    monkeypatch.setattr(platforms.torch.cuda, "is_available", refuse)
+    monkeypatch.setattr(platforms.torch.cuda, "get_device_name", refuse)
+    monkeypatch.setattr(platforms.os.path, "exists", lambda p: p == "/dev/alixpu")
+    assert platforms._is_sail() is True
+    monkeypatch.setattr(platforms.os.path, "exists", lambda p: False)
+    assert platforms._is_sail() is False
+
+
 def test_a_dynamic_helper_runs_eager_where_the_platform_compiles_static_shapes_only(monkeypatch):
     """The TPU compile backend rejects dynamic shapes, so the helper must stay the plain function there."""
 

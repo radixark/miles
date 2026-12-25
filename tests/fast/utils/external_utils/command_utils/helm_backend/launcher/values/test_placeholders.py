@@ -11,6 +11,7 @@ from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.
 
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values import placeholders
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import LaunchPlan
+from miles.utils.workers.types import KubernetesColocateMode
 from miles.utils.workers.worker_spec import BaseSpec
 
 
@@ -44,7 +45,7 @@ class TestTheWorkerIndex:
             build_values_as_launched([spec], LAYOUT, scaling=SCALING).as_values()
 
 
-COLOCATE_LAYOUT = LAYOUT.model_copy(update={"colocate": True})
+COLOCATE_LAYOUT = LAYOUT.model_copy(update={"colocate_mode": KubernetesColocateMode.PAIRING})
 
 _LARGEST_PLAUSIBLE_CARD_OR_RANK = 1_000_000
 
