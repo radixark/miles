@@ -268,6 +268,34 @@ class TestRpcTransport:
         assert response == HealthResponse()
         assert seen == ["http://testserver/v1/health"]
 
+    @pytest.mark.parametrize("server_url", ["http://testserver", "http://[::1]:8000", "http://testserver/prefix/"])
+    async def test_static_url_cache_and_inline_query_paths(self, server_url: str) -> None:
+        """Static RPC endpoints cache pre-parsed URLs while dynamic call-status URLs stay uncached."""
+        seen: list[httpx.URL] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.url)
+            return httpx.Response(200, json={"status": "ok"}, request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            transport = RpcTransport(
+                server_url=server_url,
+                http_client=client,
+                boot_uuid_pin=BootUuidPin(required=False, worker_cls_name="Worker"),
+            )
+            await transport.request("GET", "/v1/health", seconds=1.0, response_model=HealthResponse, cache_url=True)
+            await transport.request("GET", "/v1/health", seconds=1.0, response_model=HealthResponse, cache_url=True)
+            await transport.request("GET", "/v1/calls/abc?timeout=25.0", seconds=1.0, response_model=HealthResponse)
+
+        stripped = server_url.rstrip("/")
+        assert [str(u) for u in seen] == [
+            f"{stripped}/v1/health",
+            f"{stripped}/v1/health",
+            f"{stripped}/v1/calls/abc?timeout=25.0",
+        ]
+        assert seen[2].params["timeout"] == "25.0"
+        assert list(transport._static_urls) == ["/v1/health"]
+
     async def test_boot_uuid_mismatch_status_raises_server_restarted(self) -> None:
         """A 412 response is mapped to ServerRestartedError."""
 

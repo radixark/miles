@@ -190,6 +190,32 @@ class TestLogStructured:
             log_structured(logger.info, tag="ft", op="x")
         assert caplog.records[0].filename == "test_structured_log.py"
 
+    def test_disabled_logger_level_skips_logfmt_formatting(self, caplog):
+        """A disabled logger method returns before formatting fields so hot DEBUG paths stay cheap."""
+
+        class _ExplodingValue:
+            def __str__(self) -> str:
+                raise AssertionError("disabled log level should not format fields")
+
+        logger = logging.getLogger("t_disabled")
+        with caplog.at_level(logging.INFO, logger="t_disabled"):
+            log_structured(logger.debug, tag="rpc", bad=_ExplodingValue())
+        assert caplog.messages == []
+
+    def test_logger_adapter_and_plain_callable_follow_enabled_checks(self, caplog):
+        """LoggerAdapter respects isEnabledFor while plain callables always receive the formatted line."""
+        logger = logging.getLogger("t_adapter")
+        adapter = logging.LoggerAdapter(logger, {})
+        captured: list[str] = []
+
+        with caplog.at_level(logging.INFO, logger="t_adapter"):
+            log_structured(adapter.debug, tag="rpc", op="skip")
+            log_structured(adapter.info, tag="rpc", op="emit")
+        log_structured(lambda msg, **_kw: captured.append(msg), tag="rpc", op="custom")
+
+        assert caplog.messages == ["rpc op=emit"]
+        assert captured == ["rpc op=custom"]
+
 
 class FakeActor:
     @with_logs

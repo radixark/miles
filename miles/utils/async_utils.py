@@ -187,15 +187,19 @@ class CancellableTasks:
 
     async def gather(self, awaitables: Iterable[Awaitable[_T]], *, timeout: float | None) -> list[_T]:
         tasks: list[asyncio.Future[_T]] = []
+        completed = False
         try:
             for awaitable in awaitables:
                 tasks.append(asyncio.ensure_future(awaitable))
             self._pending.update(tasks)
-            return await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
+            result = await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
+            completed = True
+            return result
         finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            if not completed:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
             self._pending.difference_update(tasks)
 
 

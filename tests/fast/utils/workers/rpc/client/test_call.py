@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import time
 from typing import Any
@@ -7,15 +8,20 @@ from typing import Any
 import httpx
 import pytest
 
-from miles.utils.workers.rpc.client.call import RpcCall, _CallStillPendingError
+from miles.utils.workers.rpc.client.call import EncodedRpcQuery, RpcCall, _CallStillPendingError, encode_rpc_query
 from miles.utils.workers.rpc.client.handle import DEFAULT_CALL_TIMEOUT_SECONDS
 from miles.utils.workers.rpc.client.misc import RETRY_INITIAL_DELAY_SECONDS, RetryableResponseError
 from miles.utils.workers.rpc.common.metadata import RpcMethodSpec, collect_rpc_method_specs
+from miles.utils.workers.rpc.common.protocol import SubmitResponse
+from miles.utils.workers.rpc.common.serialization import RpcSerializer
 
 
 class _Worker:
     def demo(self, a: int) -> int:
         return a
+
+    def other(self, b: str) -> str:
+        return b
 
 
 class _FailingTransport:
@@ -151,3 +157,86 @@ class TestPollLoopDeadline:
 
         assert transport.requests >= 1
         assert elapsed < RETRY_INITIAL_DELAY_SECONDS / 2
+
+
+class _RecordingSubmitTransport:
+    def __init__(self, *, fail_first: int = 0) -> None:
+        self.fail_first = fail_first
+        self.submits: list[dict[str, Any]] = []
+
+    async def request(self, method: str, path: str, *, seconds: float, response_model: type, **kwargs: Any) -> Any:
+        self.submits.append({"method": method, "path": path, **kwargs})
+        if len(self.submits) <= self.fail_first:
+            raise httpx.ConnectError("transient connect failure")
+        return SubmitResponse()
+
+
+class TestEncodedRpcQuery:
+    async def test_pre_encoded_query_reuses_encoding_with_unique_call_ids(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Sharing one EncodedRpcQuery across calls avoids repeating validation and JSON encoding per worker."""
+        spec = _spec()
+        encode_calls = 0
+        original_encode_query = RpcSerializer.encode_query
+
+        def counting_encode_query(self: RpcSerializer, kwargs: dict[str, Any]) -> dict[str, Any]:
+            nonlocal encode_calls
+            encode_calls += 1
+            return original_encode_query(self, kwargs)
+
+        monkeypatch.setattr(RpcSerializer, "encode_query", counting_encode_query)
+        encoded = encode_rpc_query(spec, {"a": 7})
+
+        transport = _RecordingSubmitTransport()
+        for _ in range(3):
+            await RpcCall(
+                spec=spec,
+                encoded_query=encoded,
+                worker_cls_name="_Worker",
+                transport=transport,
+                call_timeout_seconds=30.0,
+            ).submit()
+
+        assert encode_calls == 1
+        assert [submit["headers"] for submit in transport.submits] == [{"Content-Type": "application/json"}] * 3
+        payloads = [json.loads(submit["content"]) for submit in transport.submits]
+        assert all(p["query"] == {"a": 7} for p in payloads)
+        assert len({p["call_id"] for p in payloads}) == 3
+
+    async def test_submit_retries_reuse_encoded_body(
+        self, monkeypatch: pytest.MonkeyPatch, recorded_sleeps: list[float]
+    ) -> None:
+        """Retrying a failed submit re-sends the exact pre-built bytes without re-encoding the query."""
+        spec = _spec()
+        encoded = encode_rpc_query(spec, {"a": 11})
+        encode_body_calls = 0
+        original_encode_body = EncodedRpcQuery.encode_submit_body
+
+        def counting_encode_body(self: EncodedRpcQuery, call_id: str) -> bytes:
+            nonlocal encode_body_calls
+            encode_body_calls += 1
+            return original_encode_body(self, call_id)
+
+        monkeypatch.setattr(EncodedRpcQuery, "encode_submit_body", counting_encode_body)
+        transport = _RecordingSubmitTransport(fail_first=2)
+        await RpcCall(
+            spec=spec, encoded_query=encoded, worker_cls_name="_Worker", transport=transport, call_timeout_seconds=30.0
+        ).submit()
+
+        assert encode_body_calls == 1
+        assert len(recorded_sleeps) == 2
+        assert len({submit["content"] for submit in transport.submits}) == 1 and len(transport.submits) == 3
+
+    def test_mismatched_spec_or_ambiguous_inputs_are_rejected(self) -> None:
+        """RpcCall rejects mismatched query specs and requires exactly one of kwargs or encoded_query."""
+        specs = collect_rpc_method_specs(_Worker)
+        encoded = encode_rpc_query(specs["other"], {"b": "hi"})
+        common = dict(worker_cls_name="_Worker", transport=_FailingTransport(), call_timeout_seconds=30.0)
+
+        with pytest.raises(AssertionError, match="does not match method"):
+            RpcCall(spec=specs["demo"], encoded_query=encoded, **common)
+        with pytest.raises(AssertionError, match="exactly one"):
+            RpcCall(spec=specs["other"], kwargs={"b": "hi"}, encoded_query=encoded, **common)
+        with pytest.raises(AssertionError, match="exactly one"):
+            RpcCall(spec=specs["demo"], **common)
