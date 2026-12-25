@@ -180,8 +180,17 @@ def _hf_weights_on_device(
         device = current_platform.current_device()
         dense = {k: _on_device(v, device) for k, v in state.items() if _GROUPED_EXPERTS not in k}
         yield from sorted(sd_adapter.to_hf(dense).items())
-        for key in sorted(k for k in state if _GROUPED_EXPERTS in k):
-            yield from sorted(sd_adapter.to_hf({key: _on_device(state[key], device)}).items())
+        expert_keys = sorted(k for k in state if _GROUPED_EXPERTS in k)
+        if expert_keys:
+            if adapter_splits_experts_per_rank(sd_adapter):
+                for key in expert_keys:
+                    yield from sorted(sd_adapter.to_hf({key: _on_device(state[key], device)}).items())
+            else:
+                # The adapter's cost is per call, not per tensor (see _local_experts); convert where the shards live
+                # so FSDP CPU offload moves each expert tensor to the device only as it is yielded.
+                converted = sd_adapter.to_hf({key: state[key].detach() for key in expert_keys})
+                for name, tensor in sorted(converted.items()):
+                    yield name, _on_device(tensor, device)
         return
     layout = _StageLayout.from_trainer(trainer, complete_across_pp=complete_across_pp)
 
