@@ -53,6 +53,29 @@ def test_leaves_sharing_an_index_are_numbered_and_carry_their_conversations(reco
     assert records[0]["rollout_log_probs"] == [-0.5, -1.5]
 
 
+def test_tool_calls_are_counted_in_the_conversation_not_the_prompt(recorder):
+    """An agentic sample starts from one user message; its tool results arrive in the conversation."""
+    conversation = [
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "run", "arguments": "{}"}}]},
+        {"role": "tool", "content": "ok"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "run", "arguments": "{}"}}]},
+        {"role": "tool", "content": "ok"},
+        {"role": "assistant", "content": "done"},
+    ]
+    agentic = _sample(5, reward=1.0, messages=conversation)
+    agentic.prompt = conversation[:1]
+    chat_prompt_only = _sample(6, reward=1.0)
+    chat_prompt_only.prompt = [{"role": "user", "content": "q"}, {"role": "tool", "content": "ctx"}]
+    plain = _sample(7, reward=1.0)
+    plain.prompt = "2+2?"
+
+    rollout_sample_reporter.report_rollout_samples([agentic, chat_prompt_only, plain], rollout_id=3, evaluation=False)
+
+    [(_, _, records)] = recorder.steps
+    assert [r["tool_calls"] for r in records] == [2, 1, None]
+
+
 def test_samples_are_not_built_for_observers_that_do_not_take_them(monkeypatch, caplog):
     """An observer without ``rollout_samples`` must not cost the rollout the extraction of every sample."""
 
