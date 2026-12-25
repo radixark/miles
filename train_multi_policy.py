@@ -220,7 +220,8 @@ async def _maybe_save_globally(
             MultiPolicyCheckpointState(leader_model_id=model_id, rollout_ids=dict(rollout_ids)).save(Path(args.save))
 
     if external_save:
-        os.remove(args.save_trigger_sentinel)
+        # the sentinel may already be gone: its writer can remove it during the save
+        Path(args.save_trigger_sentinel).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
