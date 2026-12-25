@@ -1158,6 +1158,63 @@ class TestClusterBackend:
         with pytest.raises(AssertionError, match="--use-distributed-post"):
             miles_validate_args(args)
 
+    def test_a_colocated_kubernetes_run_defaults_to_same_pod(self):
+        """The previous path is unmaintained, so a run lands on it only by naming it."""
+        args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--colocate"])
+
+        miles_validate_args(args)
+
+        assert args.kubernetes_colocate_mode == "same-pod"
+
+    @pytest.mark.parametrize(
+        "backend_args", [["--cluster-backend", "ray", "--colocate"], ["--cluster-backend", "kubernetes"]]
+    )
+    def test_refuses_a_colocate_mode_where_it_has_no_effect(self, backend_args: list[str]):
+        """Only a colocated Kubernetes run reads the mode; elsewhere it would be a silent no-op."""
+        args = self._parse([*backend_args, "--num-rollout", "1", "--kubernetes-colocate-mode", "pairing"])
+
+        with pytest.raises(AssertionError, match="--kubernetes-colocate-mode pairing"):
+            miles_validate_args(args)
+
+    def test_a_debug_rollout_only_run_drops_the_colocate_mode_with_colocate(self):
+        """That run has no trainer to share gpus with, and its command line is the training run's plus one flag."""
+        args = self._parse(
+            [
+                "--cluster-backend",
+                "kubernetes",
+                "--num-rollout",
+                "1",
+                "--colocate",
+                "--kubernetes-colocate-mode",
+                "same-pod",
+                "--debug-rollout-only",
+            ]
+        )
+
+        miles_validate_args(args)
+
+        assert (args.colocate, args.kubernetes_colocate_mode) == (False, None)
+
+    @pytest.mark.parametrize("mode_args", [[], ["--kubernetes-colocate-mode", "same-pod"]])
+    def test_refuses_a_same_pod_run_that_heals_trainer_cells(self, mode_args: list[str]):
+        """Its engines run inside the trainer's pods, so a healed trainer cell would take live engines with it."""
+        args = self._parse(
+            [
+                "--cluster-backend",
+                "kubernetes",
+                "--num-rollout",
+                "1",
+                "--colocate",
+                "--use-fault-tolerance",
+                "--ft-components",
+                "train",
+                *mode_args,
+            ]
+        )
+
+        with pytest.raises(AssertionError, match="--colocate with train fault tolerance"):
+            miles_validate_args(args)
+
     def test_a_kubernetes_run_may_use_the_output_store(self):
         """Its engines name the store their pod address and the in-cluster master, so it has nothing to refuse."""
         args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--use-output-store"])
@@ -3129,6 +3186,38 @@ class TestTitoFixedTemplateConfiguration:
         miles_validate_args(args)
         assert args.chat_template_path is None
         assert args.apply_chat_template_kwargs == {"thinking_effort": "max"}
+
+    @pytest.mark.parametrize(
+        ("family", "parsers"),
+        [
+            ("qwen3", ("qwen3", "qwen")),
+            ("qwen38small", ("qwen3", "qwen3_coder")),
+            ("glm47", ("glm45", "glm47")),
+            ("deepseekv41", ("deepseek-v41", "deepseekv41")),
+        ],
+    )
+    def test_named_family_passes_its_parsers_to_the_engines(self, family, parsers):
+        args = self._parse(["--use-session-server", "--tito-model", family])
+        miles_validate_args(args)
+
+        assert (args.sglang_reasoning_parser, args.sglang_tool_call_parser) == parsers
+        base_args = SglangConfig.parse_args(args)[0].base_args
+        assert (base_args["reasoning_parser"], base_args["tool_call_parser"]) == parsers
+
+    @pytest.mark.parametrize(
+        "flag, value",
+        [("--sglang-reasoning-parser", "glm45"), ("--sglang-tool-call-parser", "glm47")],
+    )
+    def test_named_family_rejects_another_familys_parser(self, flag, value):
+        args = self._parse(["--use-session-server", "--tito-model", "qwen38small", flag, value])
+        with pytest.raises(ValueError, match=f"{flag}='{value}' disagrees with the parser"):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize("family", ["default", "kimi25", "inkling"])
+    def test_family_without_parsers_keeps_the_launch_values(self, family):
+        args = self._parse(["--use-session-server", "--tito-model", family, "--sglang-tool-call-parser", "qwen"])
+        miles_validate_args(args)
+        assert (args.sglang_reasoning_parser, args.sglang_tool_call_parser) == (None, "qwen")
 
     def test_named_family_rejects_custom_template(self):
         args = self._parse(
