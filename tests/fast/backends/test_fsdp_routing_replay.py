@@ -6,7 +6,10 @@ from argparse import Namespace
 from types import SimpleNamespace
 
 import pytest
+import torch
 import torch.nn as nn
+from transformers import Glm4MoeLiteConfig
+from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteMoE
 
 from miles.backends.fsdp_utils.adaptations import routing_replay
 from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
@@ -124,12 +127,38 @@ def test_specs_declare_adapters_for_every_supported_model_type():
     expected = {
         "qwen3_moe": "Qwen3MoeTopKRouter",
         "qwen3_5_moe_text": "Qwen3_5MoeTopKRouter",
-        "glm4_moe_lite": "Glm4MoeLiteMoE",
+        "glm4_moe_lite": "Glm4MoeLiteTopkRouter",
     }
     for model_type, module_cls_name in expected.items():
         adapter = resolve_arch_adapter(SimpleNamespace(model_type=model_type)).routing_replay
         assert adapter is not None, model_type
         assert adapter.module_cls_name == module_cls_name
+
+
+def test_glm_replay_reaches_experts_through_the_real_moe_forward():
+    config = Glm4MoeLiteConfig(
+        hidden_size=4, moe_intermediate_size=8, n_routed_experts=8, n_group=2, topk_group=1, num_experts_per_tok=2
+    )
+    model = _model_with_layers(["dense", "moe"])
+    block = Glm4MoeLiteMoE(config)
+    for param in block.experts.parameters():
+        nn.init.zeros_(param)
+    model.model.layers[1].mlp = block
+    routing_replay_manager.enabled = True
+    assert routing_replay.install(model, resolve_arch_adapter(config).routing_replay) == 1
+    (replay,) = routing_replay_manager.replays
+    assert replay.stream_idx == 1
+
+    # A fresh top-k with topk_group=1 can never dispatch these cross-group pairs.
+    forced = torch.tensor([[0, 7], [1, 6]], dtype=torch.int32)
+    replay.staged_forward_ids = forced
+    received = []
+    block.experts.register_forward_pre_hook(lambda _module, args: received.append(args[1]))
+    with routing_replay.stage(routing_replay.REPLAY_FORWARD):
+        block(torch.randn(1, 2, 4))
+    (dispatched,) = received
+    assert dispatched.dtype == torch.long
+    assert torch.equal(dispatched.sort(dim=-1).values, forced)
 
 
 def test_dense_archs_do_not_resolve_to_a_moe_adapter():
