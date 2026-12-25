@@ -353,6 +353,10 @@ def should_allow_eval(expr: str):
 
 
 def are_equal_under_sympy(ground_truth_normalized: str, given_normalized: str):
+    # An infinite endpoint has too many letters for should_allow_eval, and oo - oo is undefined in sympy.
+    if ground_truth_normalized == given_normalized and ground_truth_normalized in ("inf", "-inf", "+inf", "oo"):
+        return True
+
     are_equal = False
     try:
         expr = f"({ground_truth_normalized})-({given_normalized})"
