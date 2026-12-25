@@ -124,7 +124,7 @@ def test_specs_declare_adapters_for_every_supported_model_type():
     expected = {
         "qwen3_moe": "Qwen3MoeTopKRouter",
         "qwen3_5_moe_text": "Qwen3_5MoeTopKRouter",
-        "glm4_moe_lite": "Glm4MoeLiteMoE",
+        "glm4_moe_lite": "Glm4MoeLiteTopkRouter",
     }
     for model_type, module_cls_name in expected.items():
         adapter = resolve_arch_adapter(SimpleNamespace(model_type=model_type)).routing_replay
