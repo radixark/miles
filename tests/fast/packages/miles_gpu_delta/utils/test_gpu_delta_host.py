@@ -320,25 +320,35 @@ class TestHostSnapshot(unittest.TestCase):
             )
 
     def test_first_nonempty_after_empty_in_place_growth_statvfs_clamp_and_hysteresis_shrink(self):
-        empty_owners = [
-            {
-                "dense": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=1 << 20),
-                "expert": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=len(EXPERT)),
-            },
-            {
-                "foreign": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=len(FOREIGN)),
-                "raw": dict(raw=b"", changed_bytes=0, nbytes=len(RAW)),
-            },
-        ]
-        empty_path, empty_digest = write_publication(self.root / "p-empty", empty_owners, 1, codec="bitcomp-zstd")
+        expert = b"snappy-bytes" * 50
+
+        def make_pub(name, version, dense_bytes):
+            if not dense_bytes:
+                owners = [
+                    {
+                        "dense": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=1 << 20),
+                        "expert": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=len(expert)),
+                        "raw": b"",
+                    },
+                    {"foreign": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=len(FOREIGN))},
+                ]
+            else:
+                owners = [
+                    {"dense": matrix(dense_bytes, nbytes=1 << 20), "expert": matrix(expert), "raw": b""},
+                    {"foreign": matrix(FOREIGN)},
+                ]
+            path, digest = write_publication(self.root / name, owners, version, codec="bitcomp-zstd")
+            return path, digest
+
+        empty_path, empty_digest = make_pub("p-empty", 1, b"")
         # Cold ~64 KiB prepared payload, then +6% drift (reused in place), then overflow (extended in place).
         cold_dense = b"a" * (64 << 10)
         drift_dense = b"b" * (68 << 10)
         grown_dense = b"c" * (160 << 10)
         small_dense = b"s" * (8 << 10)
-        cold_path, cold_digest, cold_exp = fixture(self.root / "p-cold", 2, "bitcomp-zstd", dense=cold_dense)
-        drift_path, drift_digest, drift_exp = fixture(self.root / "p-drift", 3, "bitcomp-zstd", dense=drift_dense)
-        grown_path, grown_digest, grown_exp = fixture(self.root / "p-grow", 4, "bitcomp-zstd", dense=grown_dense)
+        cold_path, cold_digest = make_pub("p-cold", 2, cold_dense)
+        drift_path, drift_digest = make_pub("p-drift", 3, drift_dense)
+        grown_path, grown_digest = make_pub("p-grow", 4, grown_dense)
 
         for engine, hardware in (("shared-policy", False), ("private-policy", True)):
             arena = self.arena(engine)
@@ -360,7 +370,7 @@ class TestHostSnapshot(unittest.TestCase):
                 metadata(2, engine) | dict(manifest_path=str(cold_path), manifest_sha256=cold_digest), t2
             )
             snap2 = arena.prepare_local(pub2, ids, t2, hardware=hardware)
-            self.assertEqual(bytes(snap2.get(TENSOR_IDS["dense"])), cold_exp["dense"])
+            self.assertEqual(bytes(snap2.get(TENSOR_IDS["dense"])), cold_dense)
             expected_cold, _ = worker.grown_capacity(None, t2["host_prepared_cache_arena_bytes"])
             self.assertEqual(t2["host_prepared_cache_capacity_bytes"], expected_cold)
             self.assertEqual(t2["host_prepared_cache_capacity_generation"], 2)
@@ -374,7 +384,7 @@ class TestHostSnapshot(unittest.TestCase):
                 metadata(3, engine) | dict(manifest_path=str(drift_path), manifest_sha256=drift_digest), t3
             )
             snap3 = arena.prepare_local(pub3, ids, t3, hardware=hardware)
-            self.assertEqual(bytes(snap3.get(TENSOR_IDS["dense"])), drift_exp["dense"])
+            self.assertEqual(bytes(snap3.get(TENSOR_IDS["dense"])), drift_dense)
             self.assertEqual(t3["host_prepared_cache_capacity_generation"], 2)
             self.assertEqual(t3["host_prepared_cache_allocation_calls"], 0)
             self.assertEqual(t3["host_rank_mapping_reused"], 1)
@@ -386,7 +396,7 @@ class TestHostSnapshot(unittest.TestCase):
                 metadata(4, engine) | dict(manifest_path=str(grown_path), manifest_sha256=grown_digest), t4
             )
             snap4 = arena.prepare_local(pub4, ids, t4, hardware=hardware)
-            self.assertEqual(bytes(snap4.get(TENSOR_IDS["dense"])), grown_exp["dense"])
+            self.assertEqual(bytes(snap4.get(TENSOR_IDS["dense"])), grown_dense)
             self.assertEqual(t4["host_prepared_cache_capacity_generation"], 3)
             self.assertEqual(pub4.index["prepared"]["file"], cold_file)
             self.assertEqual(pub4.index["prepared"]["identity"][1], cold_ino)
@@ -400,13 +410,13 @@ class TestHostSnapshot(unittest.TestCase):
             # Steps 5..8: 4 consecutive small publications (<= capacity // 4) shrink to a fresh inode on the 4th.
             for idx in range(worker._SHRINK_HYSTERESIS):
                 ver = 5 + idx
-                sp, sd, sexp = fixture(self.root / f"p-small-{engine}-{ver}", ver, "bitcomp-zstd", dense=small_dense)
+                sp, sd = make_pub(f"p-small-{engine}-{ver}", ver, small_dense)
                 ts = {}
                 pubs = arena.prepare_publication(
                     metadata(ver, engine) | dict(manifest_path=str(sp), manifest_sha256=sd), ts
                 )
                 snaps = arena.prepare_local(pubs, ids, ts, hardware=hardware)
-                self.assertEqual(bytes(snaps.get(TENSOR_IDS["dense"])), sexp["dense"])
+                self.assertEqual(bytes(snaps.get(TENSOR_IDS["dense"])), small_dense)
                 if idx < worker._SHRINK_HYSTERESIS - 1:
                     self.assertEqual(ts["host_prepared_cache_capacity_generation"], 3)
                     self.assertEqual(ts["host_prepared_cache_capacity_bytes"], expected_grow)

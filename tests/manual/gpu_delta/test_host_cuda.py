@@ -1042,6 +1042,8 @@ def _shared_policy_consumer(rank, publications, cache, barrier, output):
 
 
 def test_shared_prepared_grows_in_place_and_shrinks_across_cuda_ranks(monkeypatch):
+    import torch
+
     if torch.cuda.device_count() < 2:
         pytest.skip("requires at least 2 CUDA devices")
     context = multiprocessing.get_context("spawn")
