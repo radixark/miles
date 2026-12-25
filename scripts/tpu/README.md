@@ -234,6 +234,10 @@ Operational notes for multi-slice runs:
   and yields `grad_norm=0`), so it is intended for fast connectivity / weight-sync smoke tests
   (`two_step` / `smoke`); for 0.8B convergence runs, raise `--rollout-max-response-len` via
   `--extra-args` or use an easier math dataset such as GSM8K.
+- **Multi-turn agent runs:** `--custom-agent-function-path`, `--agent-prompt-data`,
+  `--use-session-server` and `--tito-model` submit a session-server agent run in place of the math
+  task, and `sglang --tito-model` serves with that family's reasoning and tool-call parsers; the
+  launcher's docstring says what each role needs.
 - **Optimizer offload (`--optimizer-cpu-offload`):** `radixark/miles:dev-tpu` (#5332) includes the
   `torch_tpu` fix for fused AdamW on 0-element FSDP shards; `--optimizer-cpu-offload` (optionally
   with `--extra-args "--titan-params-on-device"` for `HostAdamW`) remains available when extra
