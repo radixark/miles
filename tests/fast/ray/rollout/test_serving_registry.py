@@ -84,7 +84,7 @@ async def test_injected_registry_owns_registration_and_cleanup():
     ]
 
 
-@pytest.mark.parametrize("router", ["sglang", "dynamo"])
+@pytest.mark.parametrize("router", ["sglang", "miles", "dynamo"])
 @pytest.mark.parametrize("debug_rollout_only", [False, True])
 @pytest.mark.parametrize("update_weights", [False, True])
 async def test_registry_is_injected_at_creation_and_isolates_engine_incarnations(
@@ -147,16 +147,23 @@ async def test_registry_is_injected_at_creation_and_isolates_engine_incarnations
                 assert second is not first
                 assert second._session is None
             else:
-                assert first is second is server.serving_registry
+                assert isinstance(first, SGLangServingRegistry)
+                assert first.client is second.client is server.serving_registry.client
+                assert first.api_key == second.api_key == "engine-key"
             await server.remove_cell("cell-0")
-            await server.add_cell(meta.model_copy(update=dict(workers_hash="replacement-incarnation")))
+            await server.add_cell(
+                meta.model_copy(update=dict(workers_hash="replacement-incarnation", sglang_api_key="replacement-key"))
+            )
             replacement = server.all_server_cells["cell-0"].serving_registry
             if config:
                 assert replacement is not first
                 assert replacement._session is None
                 assert replacement.require_trainer_version is (update_weights and not debug_rollout_only)
             else:
-                assert replacement is first
+                assert replacement.client is server.serving_registry.client
+                assert replacement.client.supports_worker_auth is (router == "sglang")
+                assert replacement.api_key == "replacement-key"
+                assert first.api_key == "engine-key"
         finally:
             await server.dispose()
 
@@ -267,3 +274,35 @@ async def test_failed_withdrawal_waits_for_the_other_receivers():
         with pytest.raises(RuntimeError, match="withdraw failed"):
             await task
     cells["slow"].prepare_weight_update.assert_awaited_once()
+
+
+async def test_sglang_serving_registry_passes_the_current_worker_key_to_the_client():
+    client = AsyncMock()
+    base = SGLangServingRegistry(client=client)
+
+    authed_reg = base.for_worker(worker_name="cell-1", api_key="engine-key")
+    assert authed_reg is not base
+    assert authed_reg.client is client
+    assert authed_reg.api_key == "engine-key"
+    await authed_reg.register(
+        worker_url="http://10.0.0.2:30000",
+        worker_type=WorkerType.PREFILL,
+        bootstrap_port=8998,
+    )
+    client.add_worker.assert_awaited_once_with(
+        worker_url="http://10.0.0.2:30000",
+        worker_type=WorkerType.PREFILL,
+        bootstrap_port=8998,
+        api_key="engine-key",
+    )
+
+    client.add_worker.reset_mock()
+    replacement = base.for_worker(worker_name="cell-1-new", api_key="replacement-key")
+    await replacement.register(worker_url="http://10.0.0.2:30000", worker_type=WorkerType.PREFILL, bootstrap_port=8998)
+    client.add_worker.assert_awaited_once_with(
+        worker_url="http://10.0.0.2:30000",
+        worker_type=WorkerType.PREFILL,
+        bootstrap_port=8998,
+        api_key="replacement-key",
+    )
+    assert authed_reg.api_key == "engine-key"

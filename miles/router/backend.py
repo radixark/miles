@@ -57,7 +57,11 @@ class RouterBackend(ABC):
     def serving_registry_factory(
         self, *, provider: "BaseWorkerProvider", model_cfg: "ModelConfig", router_addr: HostAndPort
     ) -> ServingRegistryFactory:
-        return SGLangServingRegistry(client=SGLangRouterApiClient(router_url=router_addr.addr))
+        # The Miles router accepts the same registration shape but never uses worker credentials.
+        client = SGLangRouterApiClient(
+            router_url=router_addr.addr, supports_worker_auth=self.kind == RouterKind.SGLANG
+        )
+        return SGLangServingRegistry(client=client)
 
     def launch_argv(
         self, ctx: LaunchCommandContext, *, model_cfg: "ModelConfig", interpreter_prefix: list[str]

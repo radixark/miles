@@ -865,6 +865,7 @@ class TestMarkWeightsReady:
                     worker_url="http://10.0.0.1:30000",
                     worker_type=WorkerType.REGULAR,
                     bootstrap_port=None,
+                    api_key=None,
                 ),
             )
         ]
