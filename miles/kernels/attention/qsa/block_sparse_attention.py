@@ -54,42 +54,47 @@ def _qsa_bs_fwd_kernel(
     kv_head = pid_h // GROUP
 
     offs_q = pid_t * BQ + tl.arange(0, BQ)
-    offs_d = tl.arange(0, D)
+    offs_q64 = offs_q.to(tl.int64)
+    offs_d = tl.arange(0, D).to(tl.int64)
     q_mask = offs_q < T
 
     q = tl.load(
-        Q + offs_q[:, None] * stride_qt + pid_h * stride_qh + offs_d[None, :],
+        Q + offs_q64[:, None] * stride_qt + pid_h.to(tl.int64) * stride_qh + offs_d[None, :],
         mask=q_mask[:, None],
         other=0.0,
     )
-    lo = tl.load(LO + offs_q, mask=q_mask, other=0)
-    hi = tl.load(HI + offs_q, mask=q_mask, other=-1)
-    blk_base = tl.load(BLKBASE + offs_q, mask=q_mask, other=0)
-    tok_base = tl.load(TOKBASE + offs_q, mask=q_mask, other=0)
+    lo = tl.load(LO + offs_q64, mask=q_mask, other=0)
+    hi = tl.load(HI + offs_q64, mask=q_mask, other=-1)
+    blk_base = tl.load(BLKBASE + offs_q64, mask=q_mask, other=0)
+    tok_base = tl.load(TOKBASE + offs_q64, mask=q_mask, other=0)
 
     m_i = tl.full((BQ,), float("-inf"), tl.float32)
     l_i = tl.zeros((BQ,), tl.float32)
     acc = tl.zeros((BQ, D), tl.float32)
 
     # the tile list is the union over the tile's queries; per-query exactness comes from the mask
-    n_tiles = tl.load(KCNT + pid_t)
+    n_tiles = tl.load(KCNT + pid_t.to(tl.int64))
+    klist_row = pid_t.to(tl.int64) * stride_kl
+    kv_k_off = kv_head.to(tl.int64) * stride_kh
+    kv_v_off = kv_head.to(tl.int64) * stride_vh
     for i in range(0, n_tiles):
-        kt = tl.load(KLIST + pid_t * stride_kl + i)
+        kt = tl.load(KLIST + klist_row + i)
         offs_k = kt * BK + tl.arange(0, BK)
+        offs_k64 = offs_k.to(tl.int64)
         k_in = offs_k < T
 
         # per-token block lookup: a packed sequence's blocks start at its own first token,
         # which need not be a multiple of BLK
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
         sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
+            SEL + offs_q64[:, None] * stride_st + blk.to(tl.int64),
             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
             other=0,
         )
         ok = (sel != 0) & (offs_k[None, :] <= hi[:, None]) & (offs_k[None, :] >= lo[:, None]) & k_in[None, :]
 
         k_tile = tl.load(
-            K + offs_k[:, None] * stride_kt + kv_head * stride_kh + offs_d[None, :],
+            K + offs_k64[:, None] * stride_kt + kv_k_off + offs_d[None, :],
             mask=k_in[:, None],
             other=0.0,
         )
@@ -105,7 +110,7 @@ def _qsa_bs_fwd_kernel(
         acc = acc * alpha[:, None]
 
         v_tile = tl.load(
-            V + offs_k[:, None] * stride_vt + kv_head * stride_vh + offs_d[None, :],
+            V + offs_k64[:, None] * stride_vt + kv_v_off + offs_d[None, :],
             mask=k_in[:, None],
             other=0.0,
         )
@@ -115,12 +120,12 @@ def _qsa_bs_fwd_kernel(
     l_safe = tl.where(l_i == 0.0, 1.0, l_i)
     out = acc / l_safe[:, None]
     tl.store(
-        OUT + offs_q[:, None] * stride_ot + pid_h * stride_oh + offs_d[None, :],
+        OUT + offs_q64[:, None] * stride_ot + pid_h.to(tl.int64) * stride_oh + offs_d[None, :],
         out,
         mask=q_mask[:, None],
     )
     lse = tl.where(m_i == float("-inf"), float("-inf"), m_i + tl.log(l_safe))
-    tl.store(LSE + pid_h * T + offs_q, lse, mask=q_mask)
+    tl.store(LSE + pid_h.to(tl.int64) * T + offs_q64, lse, mask=q_mask)
 
 
 @triton.jit
@@ -164,34 +169,45 @@ def _qsa_bs_dq_kernel(
     kv_head = pid_h // GROUP
 
     offs_q = pid_t * BQ + tl.arange(0, BQ)
-    offs_d = tl.arange(0, D)
+    offs_q64 = offs_q.to(tl.int64)
+    offs_d = tl.arange(0, D).to(tl.int64)
     q_mask = offs_q < T
 
-    q = tl.load(Q + offs_q[:, None] * stride_qt + pid_h * stride_qh + offs_d[None, :], mask=q_mask[:, None], other=0.0)
-    do = tl.load(
-        DO + offs_q[:, None] * stride_ot + pid_h * stride_oh + offs_d[None, :], mask=q_mask[:, None], other=0.0
+    q = tl.load(
+        Q + offs_q64[:, None] * stride_qt + pid_h.to(tl.int64) * stride_qh + offs_d[None, :],
+        mask=q_mask[:, None],
+        other=0.0,
     )
-    lse = tl.load(LSE + pid_h * T + offs_q, mask=q_mask, other=0.0)
-    delta = tl.load(DELTA + pid_h * T + offs_q, mask=q_mask, other=0.0)
+    do = tl.load(
+        DO + offs_q64[:, None] * stride_ot + pid_h.to(tl.int64) * stride_oh + offs_d[None, :],
+        mask=q_mask[:, None],
+        other=0.0,
+    )
+    lse = tl.load(LSE + pid_h.to(tl.int64) * T + offs_q64, mask=q_mask, other=0.0)
+    delta = tl.load(DELTA + pid_h.to(tl.int64) * T + offs_q64, mask=q_mask, other=0.0)
     lse_safe = tl.where(lse == float("-inf"), 0.0, lse)
     alive = lse != float("-inf")
 
-    lo = tl.load(LO + offs_q, mask=q_mask, other=0)
-    hi = tl.load(HI + offs_q, mask=q_mask, other=-1)
-    blk_base = tl.load(BLKBASE + offs_q, mask=q_mask, other=0)
-    tok_base = tl.load(TOKBASE + offs_q, mask=q_mask, other=0)
+    lo = tl.load(LO + offs_q64, mask=q_mask, other=0)
+    hi = tl.load(HI + offs_q64, mask=q_mask, other=-1)
+    blk_base = tl.load(BLKBASE + offs_q64, mask=q_mask, other=0)
+    tok_base = tl.load(TOKBASE + offs_q64, mask=q_mask, other=0)
 
     dq = tl.zeros((BQ, D), tl.float32)
-    n_tiles = tl.load(KCNT + pid_t)
+    n_tiles = tl.load(KCNT + pid_t.to(tl.int64))
+    klist_row = pid_t.to(tl.int64) * stride_kl
+    kv_k_off = kv_head.to(tl.int64) * stride_kh
+    kv_v_off = kv_head.to(tl.int64) * stride_vh
     for i in range(0, n_tiles):
-        kt = tl.load(KLIST + pid_t * stride_kl + i)
+        kt = tl.load(KLIST + klist_row + i)
         offs_k = kt * BK + tl.arange(0, BK)
+        offs_k64 = offs_k.to(tl.int64)
         k_in = offs_k < T
 
         # per-token block lookup, as in the forward kernel
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
         sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
+            SEL + offs_q64[:, None] * stride_st + blk.to(tl.int64),
             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
             other=0,
         )
@@ -203,23 +219,21 @@ def _qsa_bs_dq_kernel(
             & alive[:, None]
         )
 
-        k_tile = tl.load(
-            K + offs_k[:, None] * stride_kt + kv_head * stride_kh + offs_d[None, :], mask=k_in[:, None], other=0.0
-        )
-        v_tile = tl.load(
-            V + offs_k[:, None] * stride_vt + kv_head * stride_vh + offs_d[None, :], mask=k_in[:, None], other=0.0
-        )
+        k_tile = tl.load(K + offs_k64[:, None] * stride_kt + kv_k_off + offs_d[None, :], mask=k_in[:, None], other=0.0)
+        v_tile = tl.load(V + offs_k64[:, None] * stride_vt + kv_v_off + offs_d[None, :], mask=k_in[:, None], other=0.0)
 
         s = tl.dot(q, tl.trans(k_tile)) * scale
-        p = tl.exp(s - lse_safe[:, None])
-        p = tl.where(ok, p, 0.0)
+        s = tl.where(ok, s - lse_safe[:, None], float("-inf"))
+        p = tl.exp(s)
 
         dp = tl.dot(do, tl.trans(v_tile))
         ds = (p * (dp - delta[:, None]) * scale).to(k_tile.dtype)
 
         dq += tl.dot(ds, k_tile)
 
-    tl.store(DQ + offs_q[:, None] * stride_qt + pid_h * stride_qh + offs_d[None, :], dq, mask=q_mask[:, None])
+    tl.store(
+        DQ + offs_q64[:, None] * stride_qt + pid_h.to(tl.int64) * stride_qh + offs_d[None, :], dq, mask=q_mask[:, None]
+    )
 
 
 @triton.jit
@@ -271,31 +285,32 @@ def _qsa_bs_dkdv_kernel(
     split = tl.program_id(1) % num_splits
 
     offs_k = pid_k * BK + tl.arange(0, BK)
-    offs_d = tl.arange(0, D)
+    offs_k64 = offs_k.to(tl.int64)
+    offs_d = tl.arange(0, D).to(tl.int64)
     k_in = offs_k < T
 
-    k_tile = tl.load(
-        K + offs_k[:, None] * stride_kt + kv_head * stride_kh + offs_d[None, :], mask=k_in[:, None], other=0.0
-    )
-    v_tile = tl.load(
-        V + offs_k[:, None] * stride_vt + kv_head * stride_vh + offs_d[None, :], mask=k_in[:, None], other=0.0
-    )
+    kv_k_off = kv_head.to(tl.int64) * stride_kh
+    kv_v_off = kv_head.to(tl.int64) * stride_vh
+    k_tile = tl.load(K + offs_k64[:, None] * stride_kt + kv_k_off + offs_d[None, :], mask=k_in[:, None], other=0.0)
+    v_tile = tl.load(V + offs_k64[:, None] * stride_vt + kv_v_off + offs_d[None, :], mask=k_in[:, None], other=0.0)
     dk = tl.zeros((BK, D), tl.float32)
     dv = tl.zeros((BK, D), tl.float32)
 
-    n_q = tl.load(QCNT + pid_k)
+    n_q = tl.load(QCNT + pid_k.to(tl.int64))
+    qlist_row = pid_k.to(tl.int64) * stride_ql
     for i in range(0, n_q):
-        qt = tl.load(QLIST + pid_k * stride_ql + i)
+        qt = tl.load(QLIST + qlist_row + i)
         offs_q = qt * BQ + tl.arange(0, BQ)
+        offs_q64 = offs_q.to(tl.int64)
         q_mask = offs_q < T
-        lo = tl.load(LO + offs_q, mask=q_mask, other=0)
-        hi = tl.load(HI + offs_q, mask=q_mask, other=-1)
-        blk_base = tl.load(BLKBASE + offs_q, mask=q_mask, other=0)
-        tok_base = tl.load(TOKBASE + offs_q, mask=q_mask, other=0)
+        lo = tl.load(LO + offs_q64, mask=q_mask, other=0)
+        hi = tl.load(HI + offs_q64, mask=q_mask, other=-1)
+        blk_base = tl.load(BLKBASE + offs_q64, mask=q_mask, other=0)
+        tok_base = tl.load(TOKBASE + offs_q64, mask=q_mask, other=0)
 
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
         sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
+            SEL + offs_q64[:, None] * stride_st + blk.to(tl.int64),
             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
             other=0,
         )
@@ -309,24 +324,25 @@ def _qsa_bs_dkdv_kernel(
 
         for gh in range(0, HEADS_PER_SPLIT):
             qh = kv_head * GROUP + split * HEADS_PER_SPLIT + gh
+            qh64 = qh.to(tl.int64)
             q = tl.load(
-                Q + offs_q[:, None] * stride_qt + qh * stride_qh + offs_d[None, :],
+                Q + offs_q64[:, None] * stride_qt + qh64 * stride_qh + offs_d[None, :],
                 mask=q_mask[:, None],
                 other=0.0,
             )
             do = tl.load(
-                DO + offs_q[:, None] * stride_ot + qh * stride_oh + offs_d[None, :],
+                DO + offs_q64[:, None] * stride_ot + qh64 * stride_oh + offs_d[None, :],
                 mask=q_mask[:, None],
                 other=0.0,
             )
-            lse = tl.load(LSE + qh * T + offs_q, mask=q_mask, other=0.0)
-            delta = tl.load(DELTA + qh * T + offs_q, mask=q_mask, other=0.0)
+            lse = tl.load(LSE + qh64 * T + offs_q64, mask=q_mask, other=0.0)
+            delta = tl.load(DELTA + qh64 * T + offs_q64, mask=q_mask, other=0.0)
             okh = ok & (lse[:, None] != float("-inf"))
 
             lse_safe = tl.where(lse == float("-inf"), 0.0, lse)
             sc = tl.dot(q, tl.trans(k_tile)) * scale
-            p = tl.exp(sc - lse_safe[:, None])
-            p = tl.where(okh, p, 0.0)
+            sc = tl.where(okh, sc - lse_safe[:, None], float("-inf"))
+            p = tl.exp(sc)
 
             dp = tl.dot(do, tl.trans(v_tile))
             ds = (p * (dp - delta[:, None]) * scale).to(k_tile.dtype)
@@ -334,8 +350,8 @@ def _qsa_bs_dkdv_kernel(
             dk += tl.dot(tl.trans(ds), q)
             dv += tl.dot(tl.trans(p.to(do.dtype)), do)
 
-    dk_offs = split * stride_split + offs_k[:, None] * stride_kt + kv_head * stride_kh + offs_d[None, :]
-    dv_offs = split * stride_split + offs_k[:, None] * stride_vt + kv_head * stride_vh + offs_d[None, :]
+    dk_offs = split.to(tl.int64) * stride_split + offs_k64[:, None] * stride_kt + kv_k_off + offs_d[None, :]
+    dv_offs = split.to(tl.int64) * stride_split + offs_k64[:, None] * stride_vt + kv_v_off + offs_d[None, :]
     tl.store(DK + dk_offs, dk, mask=k_in[:, None])
     tl.store(DV + dv_offs, dv, mask=k_in[:, None])
 
