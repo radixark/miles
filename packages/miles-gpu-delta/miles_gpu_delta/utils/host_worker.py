@@ -341,23 +341,100 @@ class _MetadataMapping:
 
     def _attach_metadata(self, allocation):
         if self._metadata_capacity != allocation:
+            old = self._metadata_mapping
             self._metadata_mapping = _map_cache(self.directory, allocation)
             self._metadata_capacity = allocation
+            if isinstance(old, mmap.mmap):
+                with contextlib.suppress(BufferError):
+                    old.close()
 
 
 _CAPACITY_ALIGNMENT = 64 << 20
+_COLD_HEADROOM_SHIFT = 3  # +12.5% (1/8) headroom on cold (or from-zero) allocation
+_MIN_GROWTH_HEADROOM_SHIFT = 3  # +12.5% (1/8) floor on growth headroom
+_MAX_GROWTH_HEADROOM_SHIFT = 2  # +25.0% (1/4) cap on growth headroom
+_SHRINK_DIVISOR = 4  # low-utilization threshold: size <= capacity // 4
+_SHRINK_HYSTERESIS = 4  # consecutive low-utilization publications before shrinking
+try:
+    _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+except (AttributeError, OSError, ValueError):
+    _PAGE_SIZE = 4096
 
 
-def grown_capacity(previous, size):
+def _align_up(size, alignment):
+    return (size + alignment - 1) // alignment * alignment
+
+
+def _clamp_capacity(capacity, size, max_capacity):
+    if max_capacity is None or capacity <= max_capacity or max_capacity < size:
+        return capacity
+    aligned_max = max_capacity // _CAPACITY_ALIGNMENT * _CAPACITY_ALIGNMENT
+    if aligned_max >= size:
+        return aligned_max
+    page_aligned = _align_up(size, _PAGE_SIZE)
+    return page_aligned if page_aligned <= max_capacity else size
+
+
+def _available_cache_bytes(directory):
+    try:
+        stat = os.statvfs(directory)
+    except OSError:
+        return None
+    return stat.f_bavail * stat.f_frsize
+
+
+def next_low_streak(previous, size, low_streak):
+    """Advance or reset the consecutive low-utilization counter for hysteresis shrinking."""
+    if previous is not None and previous["capacity"] > 0 and size <= previous["capacity"] // _SHRINK_DIVISOR:
+        return low_streak + 1
+    return 0
+
+
+def grown_capacity(previous, size, max_capacity=None):
     """None when ``previous`` fits ``size``; otherwise the (capacity, generation) of its replacement.
 
-    Cold capacity fits the required extent; growth reserves twice the new extent.
+    Cold capacity (including replacing a zero-capacity allocation) reserves 1/8 (12.5%) headroom
+    rounded up to ``_CAPACITY_ALIGNMENT``. Growth from a non-empty allocation adapts headroom to
+    the observed step delta ``size - previous["capacity"]`` clamped to ``[1/8, 1/4]`` of ``size``
+    so capacity scales uniformly across arena sizes without hardcoded size breakpoints. When
+    ``max_capacity`` is provided and ``size <= max_capacity < capacity``, speculative headroom is
+    clamped so a fitting publication does not fail with ENOSPC.
     """
     if previous is not None and size <= previous["capacity"]:
         return None
-    capacity = size if previous is None else 2 * size
-    capacity = (capacity + _CAPACITY_ALIGNMENT - 1) // _CAPACITY_ALIGNMENT * _CAPACITY_ALIGNMENT
-    return capacity, previous["generation"] + 1 if previous else 1
+    generation = previous["generation"] + 1 if previous else 1
+    if size == 0:
+        return 0, generation
+    if previous is None or previous["capacity"] == 0:
+        headroom = size >> _COLD_HEADROOM_SHIFT
+    else:
+        delta = size - previous["capacity"]
+        headroom = min(size >> _MAX_GROWTH_HEADROOM_SHIFT, max(size >> _MIN_GROWTH_HEADROOM_SHIFT, delta))
+    capacity = _align_up(size + headroom, _CAPACITY_ALIGNMENT)
+    capacity = _clamp_capacity(capacity, size, max_capacity)
+    return capacity, generation
+
+
+def shrunk_capacity(previous, size, low_streak, max_capacity=None):
+    """Return ``(capacity, generation)`` after sustained low utilization, or ``None``.
+
+    Shrinks only after ``_SHRINK_HYSTERESIS`` consecutive publications with
+    ``size <= previous["capacity"] // _SHRINK_DIVISOR`` and when the cold target is strictly
+    smaller than ``previous["capacity"]`` (and fits in ``max_capacity`` when provided).
+    """
+    if (
+        previous is None
+        or previous["capacity"] == 0
+        or low_streak < _SHRINK_HYSTERESIS
+        or size > previous["capacity"] // _SHRINK_DIVISOR
+    ):
+        return None
+    target, _ = grown_capacity(None, size, max_capacity=max_capacity)
+    if target >= previous["capacity"]:
+        return None
+    if max_capacity is not None and target > max_capacity:
+        return None
+    return target, previous["generation"] + 1
 
 
 def arena_layout(sizes):
@@ -367,32 +444,67 @@ def arena_layout(sizes):
     return offsets, int(np.max((offsets + sizes)[sizes != 0], initial=0))
 
 
-def _reserve_cache(directory, previous, size, metrics, kind):
-    grown = grown_capacity(previous, size)
+def _reserve_cache(directory, previous, size, metrics, kind, low_streak=0):
+    avail = _available_cache_bytes(directory)
+    old_capacity = previous["capacity"] if previous is not None else 0
+    can_extend = previous is not None and old_capacity > 0
+    grow_max = (old_capacity + avail) if (can_extend and avail is not None) else avail
+    grown = grown_capacity(previous, size, max_capacity=grow_max)
+    shrinking = False
     if grown is None:
-        return previous
+        streak = next_low_streak(previous, size, low_streak)
+        grown = shrunk_capacity(previous, size, streak, max_capacity=avail)
+        if grown is None:
+            return previous, streak
+        shrinking = True
     capacity, generation = grown
-    path = directory / f"{kind}-{generation}.bin"
     started = time.perf_counter()
-    with path.open("xb+") as target:
-        if capacity:
-            # Reserve pages once per capacity generation; fitting updates never
-            # truncate or resize the retained cache inode. Interleave the shared
-            # prepared arena across online NUMA nodes so all local GPUs see uniform
-            # H2D bandwidth, while keeping encoded shard pages NUMA-local to readers.
-            policy = _numa_interleave() if kind == "prepared" else contextlib.nullcontext()
-            with policy:
-                os.posix_fallocate(target.fileno(), 0, capacity)
-        identity = _identity(os.fstat(target.fileno()))
+    # Interleave the shared prepared arena across online NUMA nodes so all local GPUs see uniform
+    # H2D bandwidth, while keeping encoded shard pages NUMA-local to readers.
+    policy = _numa_interleave() if kind == "prepared" else contextlib.nullcontext()
+    if can_extend and not shrinking:
+        # Grow the retained tmpfs inode in place so only incremental tail pages are allocated,
+        # avoiding an old_capacity + new_capacity transient /dev/shm peak. Existing mappings of
+        # [0, old_capacity) stay valid until ranks remap to the bumped generation and identity.
+        path = directory / previous["file"]
+        delta = capacity - old_capacity
+        with path.open("r+b") as target:
+            if _identity(os.fstat(target.fileno())) != previous["identity"]:
+                raise ValueError("host cache inode or extent changed")
+            if delta:
+                try:
+                    with policy:
+                        os.posix_fallocate(target.fileno(), old_capacity, delta)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.ftruncate(target.fileno(), old_capacity)
+                    raise
+            identity = _identity(os.fstat(target.fileno()))
+        allocated_bytes = delta
+    else:
+        # Cold creation, growth from 0, or shrink: always create a fresh inode so ranks holding
+        # FOLL_PIN mappings on an oversized previous file never experience SIGBUS from ftruncate.
+        path = directory / f"{kind}-{generation}.bin"
+        with path.open("xb+") as target:
+            if capacity:
+                try:
+                    with policy:
+                        os.posix_fallocate(target.fileno(), 0, capacity)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+                    raise
+            identity = _identity(os.fstat(target.fileno()))
+        allocated_bytes = capacity
     metrics[f"host_{kind}_cache_allocation_s"] += time.perf_counter() - started
     metrics[f"host_{kind}_cache_allocation_calls"] += 1
-    metrics[f"host_{kind}_cache_allocation_bytes"] += capacity
+    metrics[f"host_{kind}_cache_allocation_bytes"] += allocated_bytes
     return {
         "file": path.name,
         "generation": generation,
         "capacity": capacity,
         "identity": identity,
-    }
+    }, 0
 
 
 @annotate("gpu_delta.host.sha256_worker")
@@ -570,6 +682,23 @@ def _zstd_helper_loop(directory, lib, cmd_fd, res_fd):
             if not payload:
                 break
             task = orjson.loads(payload)
+            drop_files = task.get("drop_files")
+            if drop_files is not None:
+                drop_set = set(drop_files)
+                if enc_key is not None and enc_key[0] in drop_set:
+                    if enc_mm is not None:
+                        with contextlib.suppress(BufferError, OSError):
+                            enc_mm.close()
+                    enc_mm = enc_key = None
+                    enc_base = 0
+                if prep_key is not None and prep_key[0] in drop_set:
+                    if prep_mm is not None:
+                        with contextlib.suppress(BufferError, OSError):
+                            prep_mm.close()
+                    prep_mm = prep_key = None
+                    prep_base = 0
+                _write_all(res_fd, struct.pack("<QQ", 1, 0))
+                continue
             ek = (task["enc_file"], task["enc_cap"])
             if ek != enc_key:
                 if enc_mm is not None:
@@ -754,6 +883,20 @@ class _ZstdDirectPool:
         if failed:
             raise ValueError("delta outer Zstd decompression failed or output size differs")
         return decode_us_sum / 1e6
+
+    def drop_mappings(self, files):
+        """Drop helper mmaps for replaced/unlinked tmpfs files so idle workers reclaim pages immediately."""
+        if not self._pipes or not files:
+            return
+        payload = orjson.dumps({"drop_files": list(files)})
+        frame = struct.pack("<I", len(payload)) + payload
+        for _, p_wr in self._pipes:
+            _write_all(p_wr, frame)
+        for p_rd, _ in self._pipes:
+            reply = _read_exact(p_rd, 16)
+            if len(reply) != 16:
+                self.close()
+                raise RuntimeError("GPU-delta Zstd helper exited unexpectedly")
 
     def close(self):
         pipes, self._pipes = self._pipes, []
@@ -1078,10 +1221,11 @@ class HostBuilder(_MetadataMapping):
         self._shared_order = self._raw = None
         self._index = None
         self._metadata_mapping = self._metadata_capacity = None
-        self._encoded_capacity = None
+        self._encoded_mapping = self._encoded_capacity = None
         self._encoded_view = memoryview(b"")
-        self._prepared_capacity = None
+        self._prepared_mapping = self._prepared_capacity = None
         self._prepared_view = memoryview(b"")
+        self._low_streaks = {"encoded": 0, "prepared": 0, "metadata": 0}
         # Fork Zstd helpers while single-threaded, before creating any threads.
         self._zstd_pool = _ZstdDirectPool(self.directory, workers, close_fds=close_fds) if fork_zstd else None
         self.pool = HostPayloadPool(workers)
@@ -1128,9 +1272,14 @@ class HostBuilder(_MetadataMapping):
                     _write_record(self.directory, "state", {"token": token, "state": "FAILED", "errno": code})
                 raise
             if previous:
+                dropped_payload = []
                 for kind in ("encoded", "prepared", "metadata"):
                     if previous[kind]["file"] != index[kind]["file"]:
                         (self.directory / previous[kind]["file"]).unlink()
+                        if kind in ("encoded", "prepared") and previous[kind]["capacity"] > 0:
+                            dropped_payload.append(previous[kind]["file"])
+                if dropped_payload and self._zstd_pool is not None and self._zstd_pool.active:
+                    self._zstd_pool.drop_mappings(dropped_payload)
             return {"index": index, "metrics": metrics}
 
     def release(self, token):
@@ -1147,13 +1296,26 @@ class HostBuilder(_MetadataMapping):
         if self._encoded_capacity != allocation:
             with contextlib.suppress(BufferError):
                 self._encoded_view.release()
-            self._encoded_view = memoryview(_map_cache(self.directory, allocation))
+            self._encoded_view = memoryview(b"")
+            old, self._encoded_mapping = self._encoded_mapping, None
+            if isinstance(old, mmap.mmap):
+                with contextlib.suppress(BufferError):
+                    old.close()
+            self._encoded_mapping = _map_cache(self.directory, allocation)
+            self._encoded_view = memoryview(self._encoded_mapping)
             self._encoded_capacity = allocation
 
     def _attach_prepared(self, allocation):
         if self._prepared_capacity != allocation:
-            self._prepared_view.release()
-            self._prepared_view = memoryview(_map_cache(self.directory, allocation))
+            with contextlib.suppress(BufferError):
+                self._prepared_view.release()
+            self._prepared_view = memoryview(b"")
+            old, self._prepared_mapping = self._prepared_mapping, None
+            if isinstance(old, mmap.mmap):
+                with contextlib.suppress(BufferError):
+                    old.close()
+            self._prepared_mapping = _map_cache(self.directory, allocation)
+            self._prepared_view = memoryview(self._prepared_mapping)
             self._prepared_capacity = allocation
 
     def _catalog(self, manifest, previous, raw):
@@ -1184,6 +1346,7 @@ class HostBuilder(_MetadataMapping):
         file_spans,
         encoded_capacity,
         metrics,
+        metadata_low_streak,
         raw_metadata=None,
         raw_catalog=None,
     ):
@@ -1200,12 +1363,13 @@ class HostBuilder(_MetadataMapping):
             len(columns["gaps.offset"]),
         )
         _, _, size = _metadata_layout(counts)
-        allocation = _reserve_cache(
+        allocation, metadata_streak = _reserve_cache(
             self.directory,
             previous["metadata"] if previous else None,
             size,
             metrics,
             "metadata",
+            metadata_low_streak,
         )
         self._attach_metadata(allocation)
         tensors, frames, gaps = _metadata_views(self._metadata_mapping, counts)
@@ -1245,18 +1409,19 @@ class HostBuilder(_MetadataMapping):
         ):
             spans = _outer_frames(jobs[1], file_spans, columns, tensors)
             cuts = self._zstd_pool.plan(encoded_capacity, prepared_size, *spans)
-        return index_updates, columns, tensors, jobs, cuts
+        return index_updates, metadata_streak, columns, tensors, jobs, cuts
 
     @annotate("gpu_delta.host.prepare_shared")
     def _prepare_shared_arena(self, index, previous, file_spans, metrics, prepared_metadata):
         started = time.perf_counter()
         columns, tensors, jobs, cuts = prepared_metadata
-        prepared = _reserve_cache(
+        prepared, prepared_streak = _reserve_cache(
             self.directory,
             previous["prepared"] if previous else None,
             index["prepared_size"],
             metrics,
             "prepared",
+            self._low_streaks["prepared"],
         )
         self._attach_prepared(prepared)
         _prepare_arena(
@@ -1275,6 +1440,7 @@ class HostBuilder(_MetadataMapping):
             prepared_alloc=prepared,
         )
         index.update(prepared=prepared, prepared_build_s=time.perf_counter() - started)
+        return prepared_streak
 
     @annotate("gpu_delta.host.build_publication")
     def _build(self, index, previous, metrics):
@@ -1305,8 +1471,13 @@ class HostBuilder(_MetadataMapping):
             definitions[record["name"]] = record
         build_started = time.perf_counter()
         encoded_bytes = sum(record["nbytes"] for record in definitions.values())
-        encoded = _reserve_cache(
-            self.directory, previous["encoded"] if previous else None, encoded_bytes, metrics, "encoded"
+        encoded, encoded_streak = _reserve_cache(
+            self.directory,
+            previous["encoded"] if previous else None,
+            encoded_bytes,
+            metrics,
+            "encoded",
+            self._low_streaks["encoded"],
         )
         index["encoded"] = encoded
         self._attach_encoded(encoded)
@@ -1325,6 +1496,7 @@ class HostBuilder(_MetadataMapping):
                 file_spans,
                 encoded["capacity"],
                 meta_metrics,
+                self._low_streaks["metadata"],
             )
             sidecar_futures = (metadata_future,)
         else:
@@ -1351,7 +1523,7 @@ class HostBuilder(_MetadataMapping):
         index["build_s"] = time.perf_counter() - build_started
         layout_wait_started = time.perf_counter()
         if metadata_future is not None:
-            index_updates, *meta_result = metadata_future.result()
+            index_updates, metadata_streak, *meta_result = metadata_future.result()
             for key in (
                 "host_metadata_cache_allocation_s",
                 "host_metadata_cache_allocation_calls",
@@ -1359,19 +1531,21 @@ class HostBuilder(_MetadataMapping):
             ):
                 metrics[key] += meta_metrics[key]
         else:
-            index_updates, *meta_result = self._prepare_metadata(
+            index_updates, metadata_streak, *meta_result = self._prepare_metadata(
                 publication,
                 previous,
                 manifest,
                 file_spans,
                 encoded["capacity"],
                 metrics,
+                self._low_streaks["metadata"],
                 meta_raw_future.result(),
                 catalog_future.result(),
             )
         index.update(index_updates)
         metrics["host_prepared_cache_layout_s"] = time.perf_counter() - layout_wait_started
-        self._prepare_shared_arena(index, previous, file_spans, metrics, meta_result)
+        prepared_streak = self._prepare_shared_arena(index, previous, file_spans, metrics, meta_result)
+        self._low_streaks = {"encoded": encoded_streak, "prepared": prepared_streak, "metadata": metadata_streak}
         release_started = time.perf_counter()
         del manifest, content, meta_result
         metrics["host_rank_metadata_release_s"] = time.perf_counter() - release_started
@@ -1385,11 +1559,21 @@ class HostBuilder(_MetadataMapping):
         with contextlib.suppress(BufferError):
             self._encoded_view.release()
         self._encoded_view = memoryview(b"")
-        self._encoded_capacity = None
+        if isinstance(self._encoded_mapping, mmap.mmap):
+            with contextlib.suppress(BufferError):
+                self._encoded_mapping.close()
+        self._encoded_mapping = self._encoded_capacity = None
         with contextlib.suppress(BufferError):
             self._prepared_view.release()
         self._prepared_view = memoryview(b"")
-        self._metadata_mapping = None
+        if isinstance(self._prepared_mapping, mmap.mmap):
+            with contextlib.suppress(BufferError):
+                self._prepared_mapping.close()
+        self._prepared_mapping = self._prepared_capacity = None
+        if isinstance(self._metadata_mapping, mmap.mmap):
+            with contextlib.suppress(BufferError):
+                self._metadata_mapping.close()
+        self._metadata_mapping = self._metadata_capacity = None
 
 
 def _parent_watch(parent_fd):
