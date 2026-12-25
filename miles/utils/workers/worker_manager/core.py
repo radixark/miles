@@ -22,6 +22,7 @@ from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import NodeProbeMixin
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand
 from miles.utils.test_utils.fault_injector.models import FaultHookRecord, ObservedFaultHookTarget
+from miles.utils.tracking_utils import tracking
 from miles.utils.workers.addr_allocator import PortAllocator
 from miles.utils.workers.backend_capability.base import BackendCapability, DeferredBackendCapability
 from miles.utils.workers.cell_operations.base import StaleFaultTargetError
@@ -97,9 +98,7 @@ class WorkerManager:
 
     async def shutdown(self) -> None:
         async with self._membership_lock:
-            await asyncio.gather(
-                *[cell.stop(report_process_end=self.report_process_ends) for cell in self._all_cells()]
-            )
+            await asyncio.gather(*[cell.stop(at_run_end=True) for cell in self._all_cells()])
 
     def observe_fault_target(self, cell_id: str, *, rank: int) -> ObservedFaultHookTarget:
         cell = self._find_cell(cell_id)
@@ -261,10 +260,10 @@ class _CellManager(Generic[SpecT]):
     async def post_setup(self) -> None:
         await self._for_all_actors(lambda a: a.post_setup())
 
-    async def stop(self, *, report_process_end: bool = False) -> None:
+    async def stop(self, *, at_run_end: bool = False) -> None:
         if self.actors is None:
             return
-        await self._for_all_actors(lambda a: a.stop(report_process_end=report_process_end))
+        await self._for_all_actors(lambda a: a.stop(at_run_end=at_run_end))
         # only a cell that still holds processes has anything to release
         if processes := [a.process for a in self.actors if a.process is not None]:
             await self.manager.runtime.release_cell(processes=processes)
@@ -418,17 +417,22 @@ class _BaseActorManager(Generic[SpecT]):
             return False
         return await self.process.probe_is_dead()
 
-    async def stop(self, *, report_process_end: bool = False) -> None:
+    async def stop(self, *, at_run_end: bool = False) -> None:
         if self.process is None:
             return
 
         await self._shutdown_gracefully()
-        # only at the run's end: a stop holds the membership lock, so mid-run a stuck worker would block recovery
-        if report_process_end:
-            await self._report_process_end()
+        # A stop holds the membership lock. Waiting for writers or observers mid-run would stall fault recovery.
+        if at_run_end:
+            await self._finish_tracking()
+            if self.manager.report_process_ends:
+                await self._report_process_end()
         await self.manager.runtime.kill_worker(self.process)
 
     async def _shutdown_gracefully(self) -> None:
+        pass
+
+    async def _finish_tracking(self) -> None:
         pass
 
     async def _report_process_end(self) -> None:
@@ -516,6 +520,13 @@ class _ServeActorRayCommManager(_BaseActorManager[BaseServeSpec]):
     async def post_setup(self) -> None:
         pass
 
+    async def _finish_tracking(self) -> None:
+        # The trainer's last metrics may still be queued in this worker when the driver shuts down.
+        try:
+            await asyncio.wait_for(self.process.call("finish_tracking"), timeout=_SHUTDOWN_TIMEOUT)
+        except Exception as e:
+            logger.warning(f"Failed to finish tracking for {self.name} ({e!r})")
+
 
 @dataclass
 class _ServeActorRpcCommManager(_BaseActorManager[BaseServeSpec]):
@@ -560,6 +571,9 @@ def bootstrapped_worker_class(worker_class_path: str) -> type:
             capability_factory: Callable[[], BackendCapability],
         ) -> None:
             super().__init__(**ctor_kwargs(_ctor_context(context, capability_factory=capability_factory)))
+
+        def finish_tracking(self) -> None:
+            tracking.finish_tracking()
 
         def report_process_end(self) -> None:
             observers.Observers().end_process()
