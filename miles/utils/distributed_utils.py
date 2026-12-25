@@ -193,39 +193,35 @@ def distributed_masked_whiten(
     Returns:
         torch.Tensor: The locally whitened tensor using global statistics.
     """
-    # Calculate local intermediate statistics
-    local_sum = (values * mask).sum()
-    local_sum_sq = ((values**2) * mask).sum()
-    local_mask_sum = mask.sum()
-
-    stats_tensor = torch.tensor(
-        [local_sum, local_sum_sq, local_mask_sum],
-        device=values.device,
-        dtype=torch.float32,
-    )
-
-    # Aggregate via all_reduce within the DP group
-    GeneralPGUtil.create(process_group).all_reduce(stats_tensor, process_group, op=dist.ReduceOp.SUM)
-
-    # Calculate global stats from aggregated results
-    global_sum, global_sum_sq, global_mask_sum = stats_tensor
-
-    if global_mask_sum.item() == 0:
+    reducer = GeneralPGUtil.create(process_group)
+    samples = values.to(torch.promote_types(values.dtype, torch.float32))
+    stats = torch.stack([(samples * mask).sum(), mask.sum(dtype=samples.dtype)]).detach()
+    reducer.all_reduce(stats, process_group, op=dist.ReduceOp.SUM)
+    global_sum, global_mask_sum = stats
+    count = global_mask_sum.item()
+    if count == 0:
         raise ValueError("The global mask sum across all participating GPUs is zero.")
 
+    # E[x²] - E[x]² can go negative in FP32 for nearly constant advantages.
+    # Center first and correct for the rounding error in the first-pass mean.
     global_mean = global_sum / global_mask_sum
-    global_mean_sq = global_sum_sq / global_mask_sum
-    global_var = global_mean_sq - global_mean**2
-
-    # Bessel's correction for unbiased estimate
-    if global_mask_sum.item() >= 2:
-        bessel_correction = global_mask_sum / (global_mask_sum - 1)
-        global_var = global_var * bessel_correction
+    centered = samples - global_mean
+    moments = torch.stack([(centered * mask).sum(), (centered.square() * mask).sum()]).detach()
+    reducer.all_reduce(moments, process_group, op=dist.ReduceOp.SUM)
+    residual, sum_sq = moments
+    correction = residual / global_mask_sum
+    denominator = global_mask_sum - 1 if count >= 2 else global_mask_sum
+    global_var = (sum_sq - residual * correction).clamp_min(0) / denominator
 
     # Whiten local data using global stats
-    whitened_values = (values - global_mean) * torch.rsqrt(global_var + epsilon)
+    whitened_values = (centered - correction) * torch.rsqrt(global_var + epsilon)
 
     if not shift_mean:
-        whitened_values += global_mean
+        whitened_values += global_mean + correction
 
-    return whitened_values
+    if values.dtype == torch.float16:
+        # Masked outliers do not contribute to the variance and can overflow on the cast back.
+        limit = torch.finfo(values.dtype).max
+        whitened_values = torch.where(mask == 0, whitened_values.clamp(-limit, limit), whitened_values)
+
+    return whitened_values.to(values.dtype) if values.is_floating_point() else whitened_values
