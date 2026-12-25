@@ -1,13 +1,15 @@
-"""The training process's platform: what differs between CUDA, TPU (torch_tpu) and Neuron (torch-neuronx), chosen
-once by MILES_ACCELERATOR.
+"""The training process's platform: what differs between CUDA, TPU (torch_tpu), Neuron (torch-neuronx) and XPU,
+chosen once by MILES_ACCELERATOR.
 
 Everything `torch.accelerator` covers (synchronize, empty_cache, memory stats, the device index) is called directly.
 """
 
 import functools
 import os
+from collections.abc import Callable
 
 import torch
+import torch.distributed as dist
 
 
 class Platform:
@@ -48,6 +50,8 @@ class Platform:
     titan_fp8_rowwise = False
     # --titan-params-on-device (host AdamW over device-resident params) is validated on this platform
     titan_params_on_device = False
+    # TorchTitan skips redundant actor scoring by default on this platform
+    titan_auto_skip_actor_forward_only = False
     # Ray cluster resource key advertising accelerator devices on worker nodes
     ray_accelerator_resource = "GPU"
 
@@ -60,6 +64,11 @@ class Platform:
     def current_device(self) -> torch.device:
         return torch.device(self.device_type, torch.accelerator.current_device_index())
 
+    @property
+    def dist_backend(self) -> str:
+        """The collective backend torch pairs with this device: nccl on CUDA/ROCm, xccl on XPU."""
+        return dist.get_default_backend_for_device(self.device_type)
+
     @functools.cache  # noqa: B019 -- one instance per process
     def device_name(self) -> str | None:
         """The CUDA device's marketing name (for peak-FLOPs lookup); None without a CUDA device."""
@@ -69,10 +78,35 @@ class Platform:
         """Keep the compiler from fusing producer/consumer layouts across `tensor` where needed."""
         return tensor
 
+    def profiler_activities(self) -> list[torch.profiler.ProfilerActivity] | None:
+        """--use-pytorch-profiler's torch.profiler activities; None: torch.profiler's default (CPU, and CUDA here)."""
+        return None
+
+    def profiler_experimental_config(self, args, rank: int) -> torch.profiler._ExperimentalConfig | None:
+        """--use-pytorch-profiler's torch.profiler experimental_config for this rank; None: none."""
+        return None
+
+    def validate_profiler_args(self, args) -> None:
+        """Refuse --use-pytorch-profiler setups this platform's tracer cannot record; CUDA takes them all."""
+
+    def spmd_safe(self, fn: Callable) -> Callable:
+        """Lets the platform compile the collectives in `fn` with the code around them. Only for code that issues
+        the same ops, collectives and shapes on every rank."""
+        return fn
+
+
+def _is_sail() -> bool:
+    """SAIL is CUDA-like (torch.cuda, PCCL as "nccl"); its device node names it without initializing the runtime."""
+    return os.path.exists("/dev/alixpu")
+
 
 def _select_platform() -> Platform:
     device_type = os.environ.get("MILES_ACCELERATOR", "cuda")
     if device_type == "cuda":
+        if _is_sail():
+            from miles.platforms.sail import SailPlatform
+
+            return SailPlatform()
         return Platform()
     if device_type == "tpu":
         # imports torch_tpu, which CUDA processes never load
@@ -83,7 +117,11 @@ def _select_platform() -> Platform:
         from miles.platforms.neuron import NeuronPlatform
 
         return NeuronPlatform()
-    raise ValueError(f"MILES_ACCELERATOR={device_type!r}; expected cuda, tpu or neuron")
+    if device_type == "xpu":
+        from miles.platforms.xpu import XpuPlatform
+
+        return XpuPlatform()
+    raise ValueError(f"MILES_ACCELERATOR={device_type!r}; expected cuda, tpu, neuron or xpu")
 
 
 current_platform = _select_platform()

@@ -47,4 +47,6 @@ jobs:
         --test-file ${{ matrix.shell_file }}
         --cadence ${{ inputs.cadence }}
         --labels ${{ inputs.raw_labels }}
-    secrets: inherit
+    secrets:
+      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
+      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}

@@ -15,15 +15,16 @@ Its own flags exist only when it is selected:
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--save-engine-weights-interval N` | off | Also write the engine weights into every Nth step (see below). |
 | `--save-upload-uri s3://...` or `gs://...` | off | Upload every committed step from the driver (see below). |
 | `--save-upload-max-lag-hours H` | off | Stop the run once the oldest step not yet uploaded is older than this. |
 | `--save-upload-drain-timeout-s S` | 1800 | How long the last rollout waits for queued uploads. |
 | `--save-upload-allow-user-credentials` | off | Allow SSO or long-term user credentials instead of a workload identity. |
 | `--load-download-dir DIR` | – | Where a remote `--load` downloads its committed step. |
+| `--load-download-range-concurrency N` | 32 | Concurrent byte-range GET streams shared across files for an `s3://` `--load`. |
 
 It reuses `--save-interval`, `--save-trigger-sentinel`, `--keep-recent-checkpoints`,
-`--keep-checkpoint-every` and `--save-finalize-timeout-s`.
+`--keep-checkpoint-every`, `--save-finalize-timeout-s`, `--save-engine-weights-interval` and
+`--save-engine-weights-format`.
 
 It refuses `--megatron-config` and `--save-retain-interval`, which
 save outside a step's attempt directory, and `--custom-megatron-post-save-hook-path`, which
@@ -88,18 +89,22 @@ from before manifests stay until removed by hand.
 With `--save-engine-weights-interval N` (a multiple of `--save-interval` and
 `--update-weights-interval`), every Nth rollout and the last one (not a
 `--debug-exit-after-rollout` one) also export the weights the rollout engines receive: the weight
-update writes the tensors it streams into `<attempt>/weights/`, next to the config and tokenizer
-of `--hf-checkpoint`. They are already in HF names and the checkpoint's quantized format, so
-`weights/` is an ordinary HF checkpoint with a `model.safetensors.index.json` that any engine
-layout loads.
+update writes them into `<attempt>/weights/`, next to the config and tokenizer of
+`--hf-checkpoint`. The default checkpointer exports the same way, into `iter_N/weights/`, and
+marks a finished export with a `.complete` file instead of a manifest.
 
-Every trainer rank converts the buckets during that update and writes its share (bucket `i` to
-rank `i % world_size`) from host memory in the background. The step commits once the trainer
-parts and the export are both done. A failed export loses only that part: the step commits with
-`"engine_weights": "failed"` and the error in its manifest. LoRA runs are refused and
-`--hf-checkpoint` must be a local directory. The weight transfer must give every rank every
-bucket (a full gather: colocated runs, `ici`, or Megatron's `bridge` iterator); other runs are
-refused at startup.
+`--save-engine-weights-format hf` (the default) writes the tensors the update streams. They are
+already in HF names and the checkpoint's quantized format, so `weights/` is an ordinary HF
+checkpoint with a `model.safetensors.index.json` that any engine layout loads. Every trainer rank
+converts the buckets during that update and writes its share (bucket `i` to rank
+`i % world_size`) from host memory in the background, so the weight transfer must give every rank
+every bucket; the trainers refuse to start otherwise. Any other format is an encoding the weight
+transfer protocol writes itself (its `engine_weights_formats`), and the manifest records it under
+`model.format`.
+
+The step commits once the trainer parts and the export are both done. A failed export loses only
+that part: the step commits with `"engine_weights": "failed"` and the error in its manifest. LoRA
+runs are refused and `--hf-checkpoint` must be a local directory.
 
 An eval service:
 
@@ -114,7 +119,7 @@ An eval service:
    manifest = read_manifest(save, step)
    ```
 
-3. serves `<save>/step_NNNNNNNNN/<attempt>/weights`, adding
+3. serves `<save>/step_NNNNNNNNN/<attempt>/weights` as `model.format` says (`hf`: load it directly), adding
    `--quantization <manifest["model"]["quantization"]>` when the rollout engines quantize on load;
 4. writes each result once with `record_eval_result(save, step, suite="aime", result={...})`,
    which refuses to replace it, then releases its lease.
@@ -152,11 +157,13 @@ At startup the service checks the credentials, uploads, reads back and deletes a
 and reads the bucket's lifecycle rules: an expiration rule over the prefix fails the run, a
 missing `AbortIncompleteMultipartUpload` rule (S3) is a warning. It refuses SSO and long-term user
 credentials, which expire during a long run, unless `--save-upload-allow-user-credentials`. The
-S3 (`boto3[crt]`) and GCS (`google-cloud-storage`) SDKs are an extra:
-`pip install 'miles[checkpoint-upload]'`.
+S3 (`boto3[crt]`) and GCS (`google-cloud-storage`) SDKs are preinstalled in the official training
+images; for standalone installs, add them with `pip install 'miles[checkpoint-upload]'`.
 
 **Remote resume.** Pass the URI as `--load` with `--load-download-dir`: the service downloads the
 newest committed step (or `--ckpt-step`), verifies every file's size and checksum, renames it into
 place and resumes from it; when the newest step fails verification it resumes from the one
-before, with an error in the log. Not on Kubernetes launches or split `--deploy-component` runs,
-which parse the arguments on more than one machine: download once and pass the local directory.
+before, with an error in the log. Raise `--load-download-range-concurrency` (default 32, shared
+across files) when cross-region or high-latency `s3://` links limit per-stream throughput. Not on
+Kubernetes launches or split `--deploy-component` runs, which parse the arguments on more than one
+machine: download once and pass the local directory.

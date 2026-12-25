@@ -16,6 +16,8 @@ must skip the exchange.
 
 import os
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -23,6 +25,8 @@ from tests.ci.ci_register import register_cuda_ci, register_rocm_ci
 
 from miles.kernels.attention.dsa import causal_ranges_compressed, indexer_logits_sbhd
 from miles.kernels.attention.dsa.topk import get_dsa_topk_fn
+from miles.utils.replay_base import IndexerReplayManager
+from miles_plugins.models.deepseek_v4.ops import v4_indexer
 from miles_plugins.models.deepseek_v4.ops.cp_row_balance import RowExchange
 from miles_plugins.models.deepseek_v4.ops.thd_utils import ThdLayout, compressed_cu_seqlens
 from miles_plugins.models.deepseek_v4.ops.v4_indexer import start_row_exchange, topk_for_local_rows
@@ -43,6 +47,32 @@ HEADS, INDEX_DIM, TOPK = 64, 128, 512
 # flashinfer's default top-k breaks exact score ties differently from call to call, so two runs of
 # the same rows can disagree now and then; its deterministic mode (read at call time) does not.
 os.environ["SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC"] = "1"
+
+
+def check_replay_streams():
+    """A pipeline stage can own just the second C4 layer and still needs rollout stream 1."""
+    config = SimpleNamespace(
+        csa_compress_ratios=[0, 0, 4, 128, 4],
+        hidden_size=256,
+        q_lora_rank=None,
+        dsa_indexer_n_heads=HEADS,
+        dsa_indexer_head_dim=INDEX_DIM,
+        dsa_indexer_topk=TOPK,
+        miles_dsa_topk_backend="torch",
+        qk_pos_emb_head_dim=64,
+        fp8=None,
+        init_method=None,
+    )
+    manager = IndexerReplayManager()
+    manager.enabled = True
+    with (
+        patch.object(v4_indexer, "indexer_replay_manager", manager),
+        patch.object(v4_indexer, "TELinear"),
+        patch.object(v4_indexer, "DeepSeekV4Compressor"),
+    ):
+        for layer_id, expected in [(4, 1), (2, 0)]:
+            indexer = v4_indexer.V4Indexer(config, pg_collection=SimpleNamespace(cp=None), layer_id=layer_id)
+            assert indexer.indexer_replay.stream_idx == expected
 
 
 def setup_dist():
@@ -87,9 +117,10 @@ def _unbalanced_unpacked_topk(q, k, weights, rank, topk_fn, clean_logits):
 
 
 def _same_picks(got, expected, topk_backend):
-    if topk_backend in ("torch", "canonical"):
+    if topk_backend == "canonical":
         return torch.equal(got, expected)
-    # flashinfer returns each row's picks unsorted
+    # flashinfer returns each row's picks unsorted, and CUDA torch.topk does not guarantee
+    # stable tie-breaking order across different batch shapes
     return torch.equal(got.sort(dim=-1).values, expected.sort(dim=-1).values)
 
 
@@ -129,6 +160,7 @@ def _topk_backends():
 
 
 def main():
+    check_replay_streams()
     rank, world_size = setup_dist()
     try:
         long_doc = SEQLEN_GLOBAL - 4 * 1000 - 116

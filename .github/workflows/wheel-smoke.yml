@@ -32,6 +32,8 @@ jobs:
     steps:
       - name: Checkout miles
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Resolve dependency refs
         id: resolve-refs
@@ -45,6 +47,7 @@ jobs:
           repository: sgl-project/sglang
           ref: ${{ steps.resolve-refs.outputs.ci_sglang_pr }}
           path: sglang
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -86,10 +89,10 @@ jobs:
       - name: Install the wheel into a clean environment
         shell: bash
         run: |
-          # torch follows sglang's pin (torchtitan needs >=2.14), torchvision follows torch
+          # torch follows sglang's pin (torchtitan needs >=2.14), torchvision and torchaudio follow torch
           python3 -c "import tomllib; deps = tomllib.load(open('sglang/python/pyproject.toml', 'rb'))['project']['dependencies']; print(next(d for d in deps if d.startswith('torch==')))" \
             > "$RUNNER_TEMP/overrides.txt"
-          echo torchvision >> "$RUNNER_TEMP/overrides.txt"
+          printf 'torchvision\ntorchaudio\n' >> "$RUNNER_TEMP/overrides.txt"
           # a release wheel pins a sglang-miles wheel PyPI does not have; sglang is the source tree here
           echo sglang > "$RUNNER_TEMP/excludes.txt"
           uv venv --python 3.12 "$RUNNER_TEMP/venv"

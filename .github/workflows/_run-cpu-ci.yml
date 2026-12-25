@@ -36,6 +36,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           submodules: true
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -45,7 +46,7 @@ jobs:
 
       - name: Configure source paths
         shell: bash
-        run: echo "PYTHONPATH=$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT" >> "$GITHUB_ENV"
+        run: echo "PYTHONPATH=$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$GITHUB_WORKSPACE/packages/miles-gpu-delta:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT" >> "$GITHUB_ENV"
 
       - name: Resolve suite plan
         id: plan
@@ -72,6 +73,7 @@ jobs:
           ref: ${{ github.sha }}
           path: .ci-actions
           sparse-checkout: .github/actions
+          persist-credentials: false
 
       - name: Install uv
         if: ${{ inputs.plan_already_resolved || steps.plan.outputs.has_tests == 'true' }}
@@ -93,6 +95,7 @@ jobs:
           repository: sgl-project/sglang
           ref: ${{ steps.resolve-refs.outputs.ci_sglang_pr }}
           path: sglang
+          persist-credentials: false
 
       - name: Checkout Megatron-LM
         if: ${{ inputs.plan_already_resolved || steps.plan.outputs.has_tests == 'true' }}
@@ -101,6 +104,7 @@ jobs:
           repository: radixark/Megatron-LM
           ref: ${{ steps.resolve-refs.outputs.ci_megatron_pr }}
           path: Megatron-LM
+          persist-credentials: false
 
       - name: Install dependencies
         if: ${{ inputs.plan_already_resolved || steps.plan.outputs.has_tests == 'true' }}
@@ -110,6 +114,9 @@ jobs:
         run: |
           uv pip install -r requirements.txt -r tests/ci/requirements-ci-cpu.txt
           uv pip install -e ./sglang/radix_transfer_plugins --no-deps
+          if [ -d packages/miles-gpu-delta ]; then
+            uv pip install -e packages/miles-gpu-delta --no-deps
+          fi
 
       - name: Install Megatron Bridge override
         if: ${{ (inputs.plan_already_resolved || steps.plan.outputs.has_tests == 'true') && (github.event.inputs.ci_megatron_bridge_pr != '' || contains(github.event.pull_request.body, 'ci-megatron-bridge-pr:')) }}

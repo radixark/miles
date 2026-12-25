@@ -123,9 +123,6 @@ def _execute_train(args: ScriptArgs):
         if args.use_kl_loss:
             ckpt_args += f"--ref-load {args.model_dir}/{args.model_name} "
 
-    if args.train_backend == "megatron":
-        ckpt_args += f"--save-retain-interval {2 if is_debug_mode else 20} "
-
     rollout_args = (
         f"--prompt-data {args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl "
         "--input-key prompt "

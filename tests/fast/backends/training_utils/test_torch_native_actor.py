@@ -51,6 +51,7 @@ class _Profiler:
 
 class _DataIterator:
     def __init__(self):
+        self.rollout_data = {"num_rollouts": [1]}
         self.resets = 0
         self.fetches = 0
 
@@ -60,7 +61,7 @@ class _DataIterator:
 
 
 class _Provider(TorchNativeTrainRayActor):
-    def __init__(self):
+    def __init__(self, *, skip_actor_forward_only: bool = False):
         self.args = SimpleNamespace(
             micro_batch_size=1,
             offload_train=False,
@@ -70,7 +71,9 @@ class _Provider(TorchNativeTrainRayActor):
             qkv_format="thd",
             ci_test=False,
             use_sampling_support_replay=False,
+            score_untrained_samples=False,
             save_debug_train_data=None,
+            skip_actor_forward_only=skip_actor_forward_only,
         )
         self.model_parts = [MagicMock()]
         self.optimizers = [object()]
@@ -122,6 +125,26 @@ def step(monkeypatch):
     return calls
 
 
+def test_score_only_microbatches_reach_both_log_prob_passes_and_no_optimizer_step(step, monkeypatch):
+    actor = _Provider()
+    actor.args.score_untrained_samples = True
+    actor.ref_runner = object()
+    log_probs = MagicMock(side_effect=[{"ref_log_probs": []}, {"log_probs": [torch.tensor([-2.0])]}])
+    monkeypatch.setattr(actor, "_log_probs", log_probs)
+    optimize = MagicMock()
+    monkeypatch.setattr(actor, "_optimizer_steps", optimize)
+    shard = {"num_score_only_microbatches": 1, "rollout_log_probs": [torch.tensor([-3.0])]}
+
+    actor._train_core(rollout_id=3, rollout_data=shard)
+
+    assert [(call.args[0], call.args[2]) for call in log_probs.call_args_list] == [
+        (actor.ref_runner, [2, 1]),
+        (actor.runner, [2, 1]),
+    ]
+    assert optimize.call_args.args[2] == [2]
+    assert shard["train_rollout_logprob_abs_diff"][0].item() == 1.0
+
+
 def test_the_rollout_step_runs_ref_then_actor_then_optimizer_under_the_right_stages(step):
     actor = _Provider()
     actor.ref_runner = object()
@@ -146,6 +169,48 @@ def test_the_rollout_step_runs_ref_then_actor_then_optimizer_under_the_right_sta
     assert step["steps"] == [actor.runner]
     assert rollout_data == {"ref_log_probs": [1], "log_probs": [1], "adv": True}
     assert step["replay"].attach.call_args.kwargs["align"] is actor.align_token_side_channel
+
+
+def test_skip_actor_forward_only_drops_actor_log_probs_and_keeps_ref_and_replay(step):
+    """Skipping the actor pass keeps ref scoring, replay attachment, advantage computation, and training."""
+    actor = _Provider(skip_actor_forward_only=True)
+    actor.ref_runner = object()
+    actor._ref_context = lambda: _recording(step["stages"], "ref")
+    rollout_data = {}
+
+    actor._train_core(rollout_id=3, rollout_data=rollout_data)
+
+    assert step["stages"] == [
+        "attach",
+        "enter:fallthrough",
+        "enter:ref",
+        "exit:ref",
+        "exit:fallthrough",
+        "enter:replay_backward",
+        "exit:replay_backward",
+    ]
+    assert step["log_probs"] == [(actor.ref_runner, "ref_")]
+    assert step["steps"] == [actor.runner]
+    assert rollout_data == {"ref_log_probs": [1], "adv": True}
+
+
+def test_skip_actor_forward_only_rejects_multiple_optimizer_steps(step, monkeypatch):
+    monkeypatch.setattr(
+        base_module, "get_data_iterator", lambda args, parts, data, max_samples_per_microbatch: ([object()], [1, 1])
+    )
+    actor = _Provider(skip_actor_forward_only=True)
+
+    with pytest.raises(AssertionError, match="--skip-actor-forward-only requires 1 optimizer step, got 2"):
+        actor._train_core(rollout_id=0, rollout_data={})
+
+
+def test_skip_actor_forward_only_rejects_prepopulated_actor_log_probs(step):
+    actor = _Provider(skip_actor_forward_only=True)
+
+    with pytest.raises(
+        AssertionError, match="--skip-actor-forward-only requires rollout data without actor log probs"
+    ):
+        actor._train_core(rollout_id=0, rollout_data={"log_probs": [torch.zeros(2)]})
 
 
 @pytest.mark.parametrize("dumps_train_data", [True, False])
@@ -261,29 +326,49 @@ def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
     )
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(base_module, "get_batch", _cpu_batch)
-        patch.setattr(base_module, "aggregate_train_losses", lambda losses: {})
-        patch.setattr(base_module, "log_train_step", lambda **kwargs: None)
+        logged_losses = []
+        patch.setattr(
+            base_module, "log_train_step", lambda **kwargs: logged_losses.append(kwargs["loss_dict"]["loss"])
+        )
         # the gloo ranks have no accelerator to reduce the token counts on
         patch.setattr(base_module.platforms.current_platform, "current_device", lambda: torch.device("cpu"))
-        actor._optimizer_steps(runner, DataIterator(rollout_data, micro_batch_size=1), _NUM_MICROBATCHES, rollout_id=0)
+        # The first sample on each rank belongs to one rollout with 4 + 2 loss tokens.
+        rollout_data.update(
+            num_rollouts=[5, 2],
+            num_trained_rollouts=[3, 2],
+            rollout_mask_sums=[torch.tensor(n) for n in (6, 2 if rank == 0 else 0, 6)],
+        )
+        for per_token in (True, False):
+            actor.args.backend.calculate_per_token_loss = per_token
+            iterator = DataIterator(rollout_data, micro_batch_indices=[[0], [1], [2]])
+            actor._optimizer_steps(runner, iterator, _NUM_MICROBATCHES, rollout_id=0)
 
     samples_per_rank = [_local_samples(r) for r in range(world_size)]
     expected_grads = []
     step_start = 0
-    for microbatches in _NUM_MICROBATCHES:
+    for step_id, microbatches in enumerate(_NUM_MICROBATCHES):
         step_samples = [
             sample
             for rank_samples in samples_per_rank
             for sample in rank_samples[step_start : step_start + microbatches]
         ]
-        expected_grads.append(torch.autograd.grad(_per_token_mean_nll(model, step_samples), model.weight)[0])
+        token_mean = _per_token_mean_nll(model, step_samples)
+        assert logged_losses[step_id] == pytest.approx(token_mean.item())
+        expected_grads.append(torch.autograd.grad(token_mean, model.weight)[0])
         step_start += microbatches
+    # Step one has five rollouts, three trained, with four rows. The partial step has two.
+    first = _per_token_mean_nll(model, [samples_per_rank[0][0], samples_per_rank[1][0]])
+    first += sum(_per_token_mean_nll(model, [rows[1]]) for rows in samples_per_rank)
+    last = sum(_per_token_mean_nll(model, [rows[2]]) for rows in samples_per_rank)
+    expected_grads.extend(torch.autograd.grad(loss, model.weight)[0] for loss in (first / 5, last / 2))
     torch.testing.assert_close(torch.stack(step_grads), torch.stack(expected_grads))
+    assert logged_losses[2:] == pytest.approx([first.item() / 3, last.item() / 2])
 
 
-def test_the_compile_warmup_runs_the_step_passes_but_leaves_the_weights_logs_and_timers_alone(step, monkeypatch):
+@pytest.mark.parametrize("skip", [False, True])
+def test_compile_warmup_preserves_weights_logs_and_timers(step, monkeypatch, skip):
     """--compile-warmup runs a real step's passes on a synthetic shard, and rollout 0 still trains from the same state."""
-    actor = _Provider()
+    actor = _Provider(skip_actor_forward_only=skip)
     actor.ref_runner = object()
     actor._ref_context = lambda: _recording(step["stages"], "ref")
     actor.runner = MagicMock()
@@ -315,12 +400,14 @@ def test_the_compile_warmup_runs_the_step_passes_but_leaves_the_weights_logs_and
     log_train_step.assert_not_called()
     # the gradients are zeroed before the step and freed after it
     assert actor.runner.zero_grad.call_count == 2
-    assert step["log_probs"] == [(actor.ref_runner, "ref_"), (actor.runner, "")]
+    expected = [(actor.ref_runner, "ref_")]
+    if not skip:
+        expected.append((actor.runner, ""))
+    assert step["log_probs"] == expected
     assert Timer().timers == {"train_wait": 1.0}
 
 
-def test_per_token_loss_gradient_is_the_mean_over_every_token_of_the_step():
-    """Torch-native per-token gradients match Megatron's: the step's DP-global token mean, not a token sum."""
+def test_gradients_and_metrics_use_the_step_token_or_rollout_counts():
     run_multiprocess(_train_one_dp_rank)
 
 
@@ -542,3 +629,36 @@ def _finalize_on_ranks_that_disagree(rank, world_size, port):
 
 def test_every_rank_reports_the_same_finalize_state():
     run_multiprocess(_finalize_on_ranks_that_disagree)
+
+
+def test_train_forwards_weight_updater_pop_metrics_to_perf_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TorchNativeTrainRayActor.train() drains weight_updater.pop_metrics() into perf logs (parity with Megatron)."""
+    actor = _Provider()
+    actor._before_train = MagicMock()
+    actor._train_core = MagicMock()
+    actor.output_store = None
+    actor.token_space_processor = None
+    actor.weight_updater = MagicMock()
+    actor.weight_updater.pop_metrics.return_value = {"tpu_sync/d2h_net_s": 1.25}
+
+    recorded: list[dict] = []
+
+    monkeypatch.setattr(TorchNativeTrainRayActor, "train_parallel_config", None)
+    monkeypatch.setattr(base_module, "inverse_timer", _noop_timer)
+    monkeypatch.setattr(base_module, "timer", _noop_timer)
+    monkeypatch.setattr(base_module, "response_layout_type", lambda _args: SimpleNamespace(sample_device="cpu"))
+    monkeypatch.setattr(base_module, "get_rollout_data", lambda **_kwargs: ({}, nullcontext()))
+    monkeypatch.setattr(base_module, "routing_replay", SimpleNamespace(reset=lambda: None))
+    monkeypatch.setattr(base_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(base_module.perf, "log_perf_data_raw", lambda **kwargs: recorded.append(kwargs))
+
+    actor.train(rollout_id=7, rollout_data_ref=None)
+
+    actor.weight_updater.pop_metrics.assert_called_once_with()
+    assert len(recorded) == 1
+    assert recorded[0]["extra_metrics"] == {"tpu_sync/d2h_net_s": 1.25}
+
+    # When weight_updater is None (e.g. debug_train_only), an empty dict is passed without error.
+    actor.weight_updater = None
+    actor.train(rollout_id=8, rollout_data_ref=None)
+    assert recorded[1]["extra_metrics"] == {}

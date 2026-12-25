@@ -3,10 +3,11 @@ from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
-from tests.fast.ray.rollout.conftest import make_args
+from tests.fast.ray.rollout.conftest import make_args, make_serving_registry
 
 from miles.ray.rollout import inference_controller as inference_controller_module
 from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
@@ -136,6 +137,9 @@ class _RecordingServer:
     async def onload(self, tags=None):
         self.onload_tags.append(tags)
 
+    async def prepare_weight_update(self):
+        pass
+
     async def dispose(self):
         self.dispose_count += 1
 
@@ -221,13 +225,16 @@ class _FakeUpdatableCell:
         self.api_client = api_client
         self.marked_ready = 0
         self.marked_errored = 0
+        self.finished_versions: list[str | None] = []
         self.mark_errored_error: Exception | None = None
         self.is_errored = False
         self.is_pending_weights = True
+        self.is_serving = False
         self.is_pending_weights_or_serving = True
 
-    async def mark_weights_ready(self) -> None:
+    async def mark_weights_ready(self, *, weight_version=None) -> None:
         self.marked_ready += 1
+        self.finished_versions.append(weight_version)
 
     async def mark_errored(self) -> None:
         self.marked_errored += 1
@@ -607,6 +614,7 @@ class TestReconcileAfterAFailedInit:
 
         controller = _make_controller({})
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=False, ft_components=[]),
             context_lock=controller.context_lock,
@@ -632,6 +640,7 @@ class TestReconcileAfterAFailedInit:
         """A dropped cell must vanish from the status surface, otherwise the dashboard shows an engine nobody owns."""
         controller = _make_controller({})
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=False, ft_components=[]),
             context_lock=controller.context_lock,
@@ -908,6 +917,7 @@ class TestServersShareTheControllerLock:
         """The controller lock is the very lock its servers require, so reconcile works end to end."""
         controller = _make_controller({})
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=SimpleNamespace(),
             context_lock=controller.context_lock,
@@ -924,6 +934,7 @@ class TestServersShareTheControllerLock:
         """A server wired up with its own lock instead of the controller's is a wiring bug."""
         controller = _make_controller({})
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=SimpleNamespace(),
             context_lock=ContextLock("InferenceController"),
@@ -1861,10 +1872,14 @@ class TestEndUpdateWeightsTakesFailedCellsOutOfService:
 
         updatable = await controller.start_update_weights()
         await controller.end_update_weights(
-            snapshot_cell_id_to_hashes=updatable.snapshot_cell_id_to_hashes, failed_cell_ids=["engine-1"]
+            snapshot_cell_id_to_hashes=updatable.snapshot_cell_id_to_hashes,
+            failed_cell_ids=["engine-1"],
+            weight_version="7",
         )
 
         assert (cells["engine-0"].marked_ready, cells["engine-0"].marked_errored) == (1, 0)
+        assert cells["engine-0"].finished_versions == ["7"]
+        assert cells["engine-1"].finished_versions == []
 
     @pytest.mark.asyncio
     async def test_an_update_that_reached_everything_errors_nothing(self):
@@ -1920,3 +1935,91 @@ class TestRemovedWeightUpdateInterruptionGuards:
     def test_the_controller_module_no_longer_knows_about_failure_modes(self) -> None:
         """Only the removed injection entry point needed a FailureMode here; the worker manager owns it now."""
         assert not hasattr(inference_controller_module, "FailureMode")
+
+
+class TestAdmissionUpdateCompletion:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["admission", "failed-cell-cleanup"])
+    async def test_one_failure_waits_for_healthy_admissions_before_unlocking(self, failure):
+        bad, healthy = _FakeUpdatableCell("bad"), _FakeUpdatableCell("healthy")
+        controller = _make_controller({"actor": _RecordingServer({"bad": bad, "healthy": healthy})})
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def admit_healthy(*, weight_version):
+            started.set()
+            await release.wait()
+            assert controller.context_lock.locked
+
+        healthy.mark_weights_ready = AsyncMock(side_effect=admit_healthy)
+        if failure == "admission":
+            bad.mark_weights_ready = AsyncMock(side_effect=RuntimeError("admission failed"))
+        else:
+            bad.mark_errored_error = RuntimeError("failed-cell cleanup failed")
+        await controller.context_lock.acquire()
+        controller.context_lock.detach()
+        task = asyncio.create_task(
+            controller.end_update_weights(
+                snapshot_cell_id_to_hashes={"bad": "bad", "healthy": "healthy"},
+                failed_cell_ids=["bad"] if failure == "failed-cell-cleanup" else [],
+                weight_version="7",
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert not task.done()
+            assert controller.context_lock.locked
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="failed"):
+            await task
+        healthy.mark_weights_ready.assert_awaited_once_with(weight_version="7")
+        assert bad.marked_errored == 1
+        assert not controller.context_lock.locked
+
+    @pytest.mark.asyncio
+    async def test_cancelled_admission_finishes_cleanup_before_unlocking(self):
+        cell = _FakeUpdatableCell("hash")
+        controller = _make_controller({"actor": _RecordingServer({"cell": cell})})
+        started, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def admit(*, weight_version):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelling.set()
+                await release.wait()
+                assert controller.context_lock.locked
+
+        cell.mark_weights_ready = AsyncMock(side_effect=admit)
+        await controller.context_lock.acquire()
+        controller.context_lock.detach()
+        task = asyncio.create_task(
+            controller.end_update_weights(
+                snapshot_cell_id_to_hashes={"cell": "hash"},
+                failed_cell_ids=[],
+                weight_version="7",
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        try:
+            await asyncio.wait_for(cancelling.wait(), timeout=1)
+            assert controller.context_lock.locked
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cell.marked_errored == 1
+        assert not controller.context_lock.locked
+
+    @pytest.mark.asyncio
+    async def test_failed_withdrawal_does_not_return_engines_for_transfer(self):
+        server = _RecordingServer({"cell": _FakeUpdatableCell("hash")}, update_weights=True)
+        server.prepare_weight_update = AsyncMock(side_effect=RuntimeError("withdrawal not confirmed"))
+        controller = _make_controller({"actor": server})
+        with pytest.raises(RuntimeError, match="withdrawal not confirmed"):
+            await controller.start_update_weights()
+        assert server.engine_cells_calls == 0
+        assert not controller.context_lock.locked

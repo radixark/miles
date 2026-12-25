@@ -105,9 +105,11 @@ The plain command uses the CPU/CUDA registration. A CUDA file runs on Kubernetes
 
 With `--hw rocm`, the resolver uses the file's enabled ROCm registration, and its suite supplies the GPU count for Spur. A file with more than one enabled ROCm registration fails resolution with the suite names. ROCm file runs take their image from the PR body's `ci-rocm-image-tag:`, as ROCm PR CI does, and otherwise use its default image; `ci-image-tag:` applies to CUDA runs only. ROCm file requests use the same access group as CUDA single-file reruns. On pull requests, `run-ci-amd` also [plans file jobs for changed ROCm tests outside the selected regular suites](/developer/ci/platforms/rocm#stages-and-executors) within the changed-file limit.
 
-Merging the PR cancels its unfinished `Rerun Test` runs, including runs waiting for a runner or queued behind another run of the same file. The trusted `cancel-merged-file-ci.yml` workflow matches the PR number in the file run's name; it leaves completed runs and other PRs alone. Closing without merging does not cancel file runs. While the PR is open, repeated requests for the same file retain their existing queue order.
+Merging the PR cancels its unfinished `Rerun Test` runs, including runs waiting for a runner or queued behind another run of the same file. The trusted `cancel-merged-file-ci.yml` workflow matches the PR number in the file run's name and leaves completed runs and other PRs alone. If it requests cancellation for queued runs before they can announce themselves, a separate job posts one summary on the merged PR with up to ten run links. Closing without merging leaves running tests alone. Queued requests must still pass the open-PR check when they start. While the PR is open, repeated requests for the same file retain their existing queue order.
 
-After GitHub confirms the workflow dispatch, the gateway reacts to the original command with 👍. When the dispatched `Rerun Test` workflow starts, that run posts a separate PR comment containing its running state, start time, and exact Actions run link:
+After GitHub accepts the dispatch, the gateway reacts to the original command with 👍. At startup, `Rerun Test` checks that it is running from the default branch and that the requested SHA still heads the open PR. This check also applies to manual dispatches.
+
+If the PR closed or its head changed while queued, the startup check posts a **did not start** comment with the reason and Actions link, then stops before resolving or running the test. For a changed head, request a new run. A successful check posts a running comment instead.
 
 ```text
 ⏳ `tests/e2e/precision/test_hf_attention_cp_relayout.py` is **running** — [workflow run](https://github.com/radixark/miles/actions/runs/<run-id>)
@@ -129,7 +131,7 @@ For ROCm, the reviewed workflow revision supplies the Spur launcher and the exac
 
 Same-repository CUDA runs receive `NEON_DATABASE_URL` and apply the [metric-history gate](/developer/ci/03-metric-history-gate#rollout), so a gate failure also fails the file-run job and its status comment. Fork runs receive no Neon secret and explicitly skip the gate.
 
-The trust boundary ends after the resolver produces that fixed plan. The execution job intentionally installs and runs PR-controlled dependencies, configuration, imports, and test code; it is not a sandbox for hostile PR code. Same-repository and fork heads are accepted from any commenter the policy admits; a fork head's run receives no repository secrets, and the resolver derives fork-ness from the live pull request rather than a dispatch input. The command requires the fixed `run-ci-file.yml` workflow on the default branch. A later push does not change the already dispatched snapshot.
+The trust boundary ends after the resolver produces that fixed plan. The execution job intentionally installs and runs PR-controlled dependencies, configuration, imports, and test code; it is not a sandbox for hostile PR code. Only a confirmed same-repository head receives test secrets. A later push cannot retarget the verified snapshot.
 
 A file run honors the PR body's `ci-megatron-pr`, `ci-sglang-pr`, and `ci-megatron-bridge-pr` pins; CUDA file runs also honor `ci-image-tag`, while CPU file runs use the hosted bare environment. The gateway validates these inputs and forwards the pins for the selected backend. ROCm file runs resolve those refs as CUDA ones do. Without an image pin, CUDA and ROCm comment runs use the PR's published `pr-<N>` or `pr-<N>-rocm10-mi35x` tag from `radixark/miles`; if absent, they use the released `dev` or default ROCm image. An explicit `ci-image-tag` or `ci-rocm-image-tag` pin wins for these comment runs. The run writes no perf baseline, and its result is informational: it does not appear among the PR's required checks.
 
@@ -140,7 +142,7 @@ GitHub's recursion guard suppresses `GITHUB_TOKEN`-triggered events with the doc
 Label commands are the exception: a label added with `GITHUB_TOKEN` would never fire the `pull_request(labeled)` CI workflows, so they stay off until workflow owners complete the following steps and set the repository variable `CI_APP_ENABLED=true`. This switch gates label commands only; wheel publishing uses the same App credentials independently. A label command posted before that fails loudly with a pointer to this document instead of skipping silently.
 
 1. Use the `radixark-miles-ci` GitHub App installed on `radixark/miles` and `radixark/miles-wheels`, with `Issues: write`, `Pull requests: write`, and `Contents: write`. The label workflow requests only `Issues: write` and `Pull requests: write` on `radixark/miles`; [wheel publishing](/developer/ci/06-build-wheels#publish-setup) requests only `Contents: write` on `radixark/miles-wheels`. [Command Identity](/developer/ci/05-command-identity) explains the label token's permissions. The actions-capability and feedback jobs never receive an App token.
-2. Store the App client ID in the `radixark/miles` repository variable `CI_APP_CLIENT_ID` and its private key in the repository secret `CI_APP_PRIVATE_KEY`. Both workflows use these credentials.
+2. Follow [Publish setup](/developer/ci/06-build-wheels#publish-setup) to configure the shared App credentials. Only the authorized label job uses the `publish` environment in the comment workflow.
 3. Protect the final bytes under `.github/workflows/` that implement the command gateway—its workflows, handler, and policy: require code-owner review, enable stale-review dismissal or last-push approval, and explicitly accept administrators who can still bypass the rule as external trust roots.
 4. In the target repository, compare manually adding a test label with adding the same label through the App. Confirm that both trigger the expected CUDA, ROCm, and held-run approval consumers.
    Then run `/clear-labels`; confirm that it removes only the CI control labels and does not start another CUDA, ROCm, or held-run approval workflow.
@@ -192,7 +194,7 @@ The workflows of [`registered`](/developer/ci/07-execution#test-unit-strategies)
 
 These workflows treat `pull_request.closed` (including merges) as cancellation-only: each close event shares its workflow's PR concurrency group, cancels queued or running runs of that workflow, and starts no resolver or test jobs.
 
-They also expose reusable `workflow_call` entry points. Called runs group concurrency by `inputs.ref`, so redispatching the same release branch cancels the older run; each workflow's literal prefix (`pr-test-`, `pr-test-rocm-`) keeps the workflows in separate concurrency groups.
+They also expose reusable `workflow_call` entry points. Called runs group concurrency by `inputs.ref`. Release cuts pass `inputs.release_branch` to `pr-test.yml` as the grouping key so redispatching the same branch cancels the older run even when the commit changes. Each workflow has its own concurrency prefix.
 
 ## Policy resolution
 

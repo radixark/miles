@@ -307,7 +307,7 @@ class TestKubernetesDriverAssembly:
         assert isinstance(provider, KubernetesWorkerProvider)
         assert provider._run is installed_cells_provider(capability)._run
 
-    def test_the_watch_is_scoped_to_this_release_and_its_pools(self, monkeypatch):
+    def test_the_watch_is_scoped_to_this_release(self, monkeypatch):
         """The selector is the only thing keeping one run from healing the cells of another run's release."""
         provider = installed_cells_provider(install(monkeypatch, pods=cell_pods(2)))
         api = fake_pod_api.current()
@@ -320,7 +320,7 @@ class TestKubernetesDriverAssembly:
 
         namespace, selector = api.selectors[0]
         assert namespace == NAMESPACE
-        assert selector == f"{env.INSTANCE_LABEL}={_RELEASE},{env.DEFAULT_LABEL_KEYS.pool_id} in ({POOL})"
+        assert selector == f"{env.INSTANCE_LABEL}={_RELEASE}"
 
     def test_observing_a_cell_yields_rank_ordered_workers_with_handles(self, monkeypatch):
         """This is what a trainer cell is built from, so the order and the handles are the whole product."""

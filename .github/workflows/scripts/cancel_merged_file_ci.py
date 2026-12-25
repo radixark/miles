@@ -28,7 +28,7 @@ def github_request(path, *, method="GET"):
         return json.load(response)
 
 
-def cancel_merged_file_runs(event, request=github_request):
+def cancel_merged_file_runs(event, request=github_request, *, output_path=None):
     if event["action"] != "closed" or event["pull_request"]["merged"] is not True:
         return []
 
@@ -76,6 +76,11 @@ def cancel_merged_file_runs(event, request=github_request):
         except Exception as error:
             print(f"Failed to cancel file run {run_id}: {error}")
             failed.append(run_id)
+    # Runs cancelled in the queue never reach the announcement step. Pass only GitHub run IDs.
+    queued = [run_id for run_id in cancelled if runs[run_id]["status"] != "in_progress"]
+    if queued and output_path:
+        with Path(output_path).open("a", encoding="utf-8") as output:
+            print(f"queued={json.dumps(queued)}", file=output)
     if failed:
         raise RuntimeError(f"Failed to cancel file runs for PR #{pull_number}: {failed}")
     return cancelled
@@ -83,4 +88,4 @@ def cancel_merged_file_runs(event, request=github_request):
 
 if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    cancel_merged_file_runs(event)
+    cancel_merged_file_runs(event, output_path=os.environ["GITHUB_OUTPUT"])

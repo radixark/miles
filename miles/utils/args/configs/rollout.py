@@ -2,6 +2,7 @@ import argparse
 import json
 from typing import Any, Literal
 
+from miles.backends.training_utils.weight_update.protocol_registry import WEIGHT_TRANSFER_MODES
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
 from miles.utils.object_store_config import ObjectStoreBackend
@@ -272,7 +273,7 @@ class RolloutRelatedConfig(BaseConfig):
         str,
         Arg(
             type_parser=None,
-            choices=["broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "tpu-sync"],
+            choices=list(WEIGHT_TRANSFER_MODES),
             help=(
                 "The method to transfer weights to remote rollout engines during update weight. "
                 "'disk-delta' diffs each sync against a CPU snapshot of the previous one and publishes "
@@ -285,10 +286,21 @@ class RolloutRelatedConfig(BaseConfig):
                 "independent multi-slice sglang-torchtpu engines through /plugin_weight_update. "
                 "'http-lora' is LoRA-only: rank 0 hands the adapter to each engine's LoRA load route over "
                 "HTTP (see --http-lora-ship), so the trainer and the engines need not share a vendor, an "
-                "interconnect, or a host."
+                "interconnect, or a host. "
+                "'custom' runs the protocol class named by --custom-weight-transfer-protocol-path."
             ),
         ),
     ] = "broadcast"
+    custom_weight_transfer_protocol_path: A[
+        CustomFunctionConfig | None,
+        Arg(
+            help=(
+                "Import path of a WeightTransferProtocol subclass that moves weights to non-colocated "
+                "rollout engines, for --update-weight-transfer-mode custom. The class may declare its own "
+                "CLI arguments with ``config_class`` and reject unsupported combinations in ``validate_args``."
+            ),
+        ),
+    ] = None
     http_lora_ship: A[
         str,
         Arg(
@@ -427,6 +439,8 @@ class RolloutRelatedConfig(BaseConfig):
 
 
 class RolloutRelatedRolloutOnlyConfig(BaseConfig):
+    require_prefill_weight_versions: bool
+
     # hooks named by --rollout-data-yaml-config datasets, resolved at startup and keyed by path; not a flag
     rollout_dataset_functions: dict[str, CustomFunctionConfig] = {}
     namespaced_radix_cache: A[

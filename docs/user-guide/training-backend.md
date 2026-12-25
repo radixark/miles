@@ -296,7 +296,9 @@ Three extension points override Megatron behavior without forking it:
 | `--custom-megatron-before-train-step-hook-path` | Before every training step |
 
 Typical uses: mixing in an auxiliary loss, instrumenting per-step metrics, clipping weights
-surgically. See [Customization](/user-guide/customization#megatron-hooks).
+surgically. See [Customization](/user-guide/customization#megatron-hooks). A metric of the
+step itself is logged with the step's from `--custom-megatron-train-step-log-function-path`
+([Logging](/user-guide/customization#logging)).
 
 ### Going deeper: bringing in a new architecture
 
@@ -380,10 +382,11 @@ targets are Megatron-only: both `--offload-train-target disk` and
   you do not need that guarantee.
 - `--attn-implementation` picks the `transformers` attention backend: `flash_attention_2` by
   default, with `flash_attention_3`, `sdpa` and `eager` passed straight through.
-  `flash_attention_4` uses the FlashAttention-4 that SGLang installs, so it trains without a
-  `flash-attn` build. It needs the packed-document boundaries from the architecture's adapter:
-  Qwen3, Qwen3-MoE, Qwen3-VL, GLM-4.7-Flash, Qwen3.5, Qwen3.5-MoE and Qwen3-Next pass them; other
-  architectures (no adapter, or remote code) do not and cannot use it yet.
+  `flash_attention_4` uses the FlashAttention-4 package the image installs (`flash-attn-4`), so
+  it trains without a `flash-attn` build. It needs the packed-document boundaries from the
+  architecture's adapter: Qwen3, Qwen3-MoE, Qwen3-VL, GLM-4.7-Flash, Qwen3.5, Qwen3.5-MoE and
+  Qwen3-Next pass them; other architectures (no adapter, or remote code) do not and cannot use it
+  yet.
 - An architecture with fussier numerics can register its own policy, see
   [when an HF model needs help](#going-deeper-when-an-hf-model-needs-help).
 
@@ -593,9 +596,11 @@ well (`--gradient-checkpointing` stays as the FSDP-side spelling).
 
 Two notes on how they behave here:
 
-- **Context parallelism is internal.** The trainer shards the sequence for attention and
-  gathers the logits back before the loss sees them, so the RL loss and its metrics behave
-  exactly as at `cp=1` and cost the same memory.
+- **Context parallelism is internal.** The trainer shards the sequence for attention, and the
+  RL loss and its metrics behave exactly as at `cp=1`. On GPU the logits are gathered back
+  before the loss, so the loss costs the same memory as at `cp=1`. On TPU, policy loss and score
+  centering with the padded layout score each rank’s local rows and gather only the per-row
+  results. Other layouts, including the supervised fine-tuning path, still gather full logits.
 - **Pipeline parallelism needs one shape for the whole run**, so every microbatch is padded
   to `--seq-length`. Weight-tied flavors (qwen3 0.6B / 1.7B / 4B) cannot be pipelined —
   torchtitan refuses, by design.
