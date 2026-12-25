@@ -98,6 +98,30 @@ class TestStripLastOutputTokens:
         s.strip_last_output_tokens(2, tokenizer)
         assert len(s.rollout_indexer_topk) == original_len - 2
 
+    def test_strip_preserves_held_replay_rows_when_stripping_unexpanded_tail(self, tokenizer):
+        """Stripping an unexpanded trailing observation whose next request aborted must not underflow
+        replay arrays that only hold rows up to the previous completed turn."""
+        # Turn 0 completed: prompt [1, 2] + response [3] -> 2 routed_experts rows, 1 topk row.
+        # Then a 2-token observation [4, 5] was appended, and the next turn aborted before running.
+        s = _make_sample([1, 2], [3, 4, 5], log_probs=True, loss_mask=True)
+        held_r3 = numpy.arange(2 * 2 * 2, dtype=numpy.int32).reshape(2, 2, 2)
+        held_idx = numpy.arange(2 * 2 * 3, dtype=numpy.int32).reshape(2, 2, 3)
+        held_topk_ids = numpy.array([[10, 11]], dtype=numpy.int32)
+        held_topk_lp = numpy.array([[-0.1, -0.2]], dtype=numpy.float32)
+        s.rollout_routed_experts = held_r3.copy()
+        s.rollout_indexer_topk = held_idx.copy()
+        s.rollout_topk_token_ids = held_topk_ids.copy()
+        s.rollout_topk_log_probs = held_topk_lp.copy()
+
+        s.strip_last_output_tokens(2, tokenizer)
+
+        assert s.tokens == [1, 2, 3]
+        assert s.response_length == 1
+        numpy.testing.assert_array_equal(s.rollout_routed_experts, held_r3)
+        numpy.testing.assert_array_equal(s.rollout_indexer_topk, held_idx)
+        numpy.testing.assert_array_equal(s.rollout_topk_token_ids, held_topk_ids)
+        numpy.testing.assert_array_equal(s.rollout_topk_log_probs, held_topk_lp)
+
     def test_strip_updates_response_text(self, tokenizer):
         s = _make_sample([1, 2], [3, 4, 5])
         s.strip_last_output_tokens(1, tokenizer)
