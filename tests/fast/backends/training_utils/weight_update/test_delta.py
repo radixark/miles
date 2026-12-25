@@ -303,6 +303,35 @@ def _publish_with_experts_left_on_their_ranks(
         assert protocol.update_weight_metrics["perf/update_weights_density"] > 0
 
 
+def _check_replicated_tensor(rank: int, world_size: int, port: int, *, tmp_path: Path) -> None:
+    init_gloo(rank, world_size, port=port)
+    if rank == 0:
+        safetensors.torch.save_file({"tied": torch.zeros(4)}, tmp_path / "model.safetensors")
+    torch.distributed.barrier()
+
+    with patch(f"{_DELTA_MODULE}.get_gloo_group", return_value=None):
+        for values in [(1, 1), (0, 0), (0, 1), (1, 0), (1, 2)]:
+            protocol = _make_protocol(tmp_path, tmp_path)
+            bucket = [("tied", torch.full((4,), float(values[rank])))]
+            assert protocol.begin_sync(1, lambda bucket=bucket, **kwargs: [bucket])
+            protocol._use_pinned = False
+            protocol.send_bucket(bucket)
+            protocol.after_base_weights()
+
+            if values[0] != values[1]:
+                with pytest.raises(RuntimeError, match="PP-replicated"):
+                    protocol._drop_duplicate_names(None, world_size, rank)
+            else:
+                protocol._drop_duplicate_names(None, world_size, rank)
+                expected = {"tied"} if rank == 0 and values[0] else set()
+                assert protocol._delta.keys() == protocol._checksums.keys() == expected
+
+
+def test_replicated_weights_agree_on_every_rank_before_writing(tmp_path: Path) -> None:
+    """An unchanged copy is still a replica. No rank may advance to the next collective on a mismatch."""
+    run_multiprocess(partial(_check_replicated_tensor, tmp_path=tmp_path), world_size=2)
+
+
 def test_each_rank_publishes_the_experts_it_holds(tmp_path: Path) -> None:
     """Without the EP gather a rank that sends no gathered tensor still diffs and writes its own experts, and
     the engine reconstructs the whole model from every rank's file."""

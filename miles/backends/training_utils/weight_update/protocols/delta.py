@@ -8,7 +8,7 @@ import queue
 import shutil
 import uuid
 from argparse import Namespace
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
@@ -104,6 +104,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         self.checksum_algorithm = args.update_weight_delta_checksum
         self._snapshot: dict[str, np.ndarray] = {}
         self._checkpoint_index: CheckpointIndex | None = None
+        self._replicated_ranks: dict[str, list[int]] = {}
         self._baseline_captured = False
         self._snapshot_file_version = 0
         self._stream_id: str | None = None  # set on rank 0, the only rank that asks engines to pull
@@ -260,11 +261,19 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                 local_error = error
 
         _raise_if_validation_failed(local_error, phase="baseline")
-        # Pinned staging buffers are sized from a host-memory budget, split among the ranks that publish a tensor:
-        # an iterator may yield nothing on a rank its placement would let publish.
-        num_publishing = torch.tensor([int(bool(self._snapshot))])
-        dist.all_reduce(num_publishing, group=get_gloo_group())
-        self._pinned_budget = _PINNED_BUDGET_BYTES // max(1, int(num_publishing.item()))
+        # Every update must emit exactly the baseline names on each rank. Discover
+        # replicas once, including those that will produce no delta on a given step.
+        names_by_rank: list[list[str]] = [[] for _ in range(dist.get_world_size())]
+        dist.all_gather_object(names_by_rank, list(self._snapshot), group=get_gloo_group())
+        ranks_by_name: dict[str, list[int]] = defaultdict(list)
+        for rank, names in enumerate(names_by_rank):
+            for name in names:
+                ranks_by_name[name].append(rank)
+        self._replicated_ranks = {name: ranks for name, ranks in ranks_by_name.items() if len(ranks) > 1}
+
+        # Only ranks whose iterator actually yielded tensors need pinned staging.
+        num_publishing = sum(bool(names) for names in names_by_rank)
+        self._pinned_budget = _PINNED_BUDGET_BYTES // max(1, num_publishing)
 
         if dist.get_rank() == 0:
             check_weight_sync_results(async_utils.wait_futures(pulls), is_lora=False)
@@ -355,17 +364,25 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         must hold each tensor exactly once (the XOR apply is an involution: applied twice it
         reverts), so keep the lowest-rank copy and drop the rest. The replicas are gradient-synced
         and byte-identical; a checksum divergence means the sync is broken — never publish it."""
+        if not self._replicated_ranks:
+            return
+
+        # Only changed tensors have checksums. Among known replicas, a missing
+        # checksum means unchanged. Every rank must agree before the file-count gather.
+        local = {name: self._checksums[name] for name in self._replicated_ranks if name in self._checksums}
         all_checksums: list = [None] * world
-        dist.all_gather_object(all_checksums, self._checksums, group=group)
-        for other_rank, other in enumerate(all_checksums[:rank]):
-            for name in self._delta.keys() & other.keys():
-                if other[name] != self._checksums[name]:
+        dist.all_gather_object(all_checksums, local, group=group)
+        for name, ranks in self._replicated_ranks.items():
+            owner = ranks[0]
+            for other in ranks[1:]:
+                if all_checksums[owner].get(name) != all_checksums[other].get(name):
                     raise RuntimeError(
-                        f"{name!r} published by rank {other_rank} and rank {rank} with different bytes; "
+                        f"{name!r} differs between rank {owner} and rank {other}; "
                         "PP-replicated parameters must stay identical across stages."
                     )
-                del self._delta[name]
-                del self._checksums[name]
+            if rank != owner:
+                self._delta.pop(name, None)
+                self._checksums.pop(name, None)
 
     def _write_delta_files(self) -> None:
         """Write this rank's changed tensors as one canonical model-NNNNN.safetensors, and on rank
