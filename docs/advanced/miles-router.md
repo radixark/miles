@@ -92,6 +92,12 @@ on every recompute; gate weights and KV still follow the current weights.
 
 * A session must stay on one engine: `--router sglang` with the `manual`
   (session-server default) or `consistent_hashing` policy.
+* Supported with both `--use-session-server v1` and `--use-session-server v2`.
+  In `v2`, forcing works with `extra_key` (`--namespaced-radix-cache`).
+  Turns in a session run serially. Each root has its own held routes.
+  A continuation can use the last confirmed generation of that root or an
+  ancestor. Resuming an overwritten sibling drops the group, even when its
+  tokens match. Shared turns count once in the R3 metrics.
 * A turn whose routes the engine no longer holds is refused and its group is
   dropped (`rollout/r3/forcing_refused_turns`). If forcing is not wired at all,
   as with a router or an engine that lacks it, the rollout stops.

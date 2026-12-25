@@ -248,9 +248,19 @@ def _compute_r3_metrics(args, samples: list[Sample]) -> dict[str, float]:
     if not args.use_rollout_routing_replay:
         return {}
     segments = []
+    seen = set()
     for sample in samples:
         lifecycle = sample.metadata.get("lifecycle") or []
-        segments += lifecycle if isinstance(lifecycle, list) else [lifecycle]
+        session_id = sample.metadata.get("session_id")
+        path = (sample.metadata.get("leaf") or {}).get("path_node_ids")
+        for segment in lifecycle if isinstance(lifecycle, list) else [lifecycle]:
+            # Retained v2 leaves can share turns. Truncation can leave only part of a path.
+            if session_id and path and "turn" in segment:
+                key = (session_id, path[segment["turn"] - 1])
+                if key in seen:
+                    continue
+                seen.add(key)
+            segments.append(segment)
     log_dict = {}
     if retractions := [segment["num_retractions"] for segment in segments if "num_retractions" in segment]:
         log_dict["r3/retracted_turn_frac"] = sum(count > 0 for count in retractions) / len(retractions)

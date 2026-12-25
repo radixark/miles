@@ -2739,16 +2739,16 @@ class TestRoutingReplayForcingValidation:
         argv = ["--use-rollout-routing-replay-forcing", *extra, "--num-rollout", "1", *REQUIRED_ARGS]
         miles_validate_args(get_megatron_arg_parser().parse_args(argv))
 
+    @pytest.mark.parametrize("session_version", [[], ["v1"], ["v2"]])
     @pytest.mark.parametrize("policy", [[], ["--sglang-router-policy", "consistent_hashing"]])
-    def test_a_v1_session_layout_that_pins_sessions_passes(self, policy):
-        self._validate([*self._R3_V1, *policy])
+    def test_a_session_layout_that_pins_sessions_passes(self, session_version, policy):
+        self._validate([*self._R3_V1, *session_version, *policy])
 
     @pytest.mark.parametrize(
         ("extra", "reason"),
         [
-            (["--use-session-server"], "and --use-session-server v1"),
-            (["--use-rollout-routing-replay"], "and --use-session-server v1"),
-            ([*_R3_V1, "v2"], "and --use-session-server v1"),
+            (["--use-session-server"], "and --use-session-server"),
+            (["--use-rollout-routing-replay"], "and --use-session-server"),
             ([*_R3_V1, "--router", "miles"], "pins a session to one engine"),
             ([*_R3_V1, "--sglang-router-policy", "round_robin"], "pins a session to one engine"),
         ],
