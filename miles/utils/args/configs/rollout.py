@@ -284,6 +284,8 @@ class RolloutRelatedConfig(BaseConfig):
                 "on the engine). "
                 "'tpu-sync' transfers local FSDP/EP shards over DCN via google/tpu-sync (Raiden) to "
                 "independent multi-slice sglang-torchtpu engines through /plugin_weight_update. "
+                "'tpu-delta' transfers lossless BF16-to-BF16 gap-byteplane + zstd-1 deltas over direct TCP "
+                "to host-mirror sglang-torchtpu receivers through /plugin_weight_update. "
                 "'http-lora' is LoRA-only: rank 0 hands the adapter to each engine's LoRA load route over "
                 "HTTP (see --http-lora-ship), so the trainer and the engines need not share a vendor, an "
                 "interconnect, or a host. "
@@ -424,7 +426,9 @@ class RolloutRelatedConfig(BaseConfig):
     ] = 16
     tpu_sync_registration_timeout: A[
         float,
-        Arg(help="Seconds to wait for trainer and rollout units to register with the tpu-sync controller."),
+        Arg(
+            help="Seconds to wait for trainer and rollout units to register with the tpu-sync / tpu-delta controller."
+        ),
     ] = 120.0
     tpu_sync_release_staging_hbm: A[
         bool,

@@ -1348,8 +1348,12 @@ def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> No
 
 
 def _check_tpu_sync_speculation(args, *, sglang: SglangConfig) -> None:
-    if args.update_weight_transfer_mode == "tpu-sync" and any(sglang.actor_values("speculative_algorithm")):
-        raise ValueError("tpu-sync weight transfer does not support speculative decoding yet.")
+    if args.update_weight_transfer_mode in ("tpu-sync", "tpu-delta") and any(
+        sglang.actor_values("speculative_algorithm")
+    ):
+        raise ValueError(
+            f"{args.update_weight_transfer_mode} weight transfer does not support speculative decoding yet."
+        )
 
 
 def _resolve_require_prefill_weight_versions(args, *, sglang: SglangConfig) -> bool:
