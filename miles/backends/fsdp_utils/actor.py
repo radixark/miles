@@ -167,6 +167,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         self.weight_updater = self._build_weight_updater(self.model, FSDPHfWeightIterator.build)
 
         checkpoint.finalize_load(self, checkpoint_payload)
+        self._check_reference_survives_resume(int(self.args.start_rollout_id))
 
         self.max_tokens_per_gpu = args.max_tokens_per_gpu
 

@@ -312,6 +312,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 resume_from_ckpt=ckpt_load_config.resume_from_ckpt,
                 adapter_no_load_optim=ckpt_load_config.adapter_no_load_optim,
             )
+        self._check_reference_survives_resume(load_output.start_rollout_id)
 
         self._init_training_state()
 
