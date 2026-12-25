@@ -34,6 +34,7 @@ from .hf_weight_iterator import FSDPHfWeightIterator
 from .lr_scheduler import get_lr_scheduler
 from .parallel import create_fsdp_parallel_state
 from .plugins.hf_kernels import HubKernels
+from .sglang_attn_bridge.hf_sglang_triton_patch import apply_sglang_triton_attention_patch, expected_packed_documents
 
 logger = logging.getLogger(__name__)
 
@@ -245,8 +246,6 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         patched_layers = 0
         if use_triton_bridge:
-            from .sglang_attn_bridge.hf_sglang_triton_patch import apply_sglang_triton_attention_patch
-
             patched_layers = apply_sglang_triton_attention_patch(model)
         return model, patched_layers
 
@@ -340,7 +339,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         """No-grad forward. Logits stay in native bf16; the loss path upcasts
         per-response chunks, which avoids a full-vocab fp32 tensor."""
         model_args = self._get_model_inputs_args(batch)
-        with precision_forward_context(self.precision_policy):
+        with precision_forward_context(self.precision_policy), expected_packed_documents(_num_documents(batch)):
             return model(**model_args).logits
 
     def _step_runner(self) -> LinearStepRunner:
@@ -371,7 +370,11 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         model_args = self._get_model_inputs_args(batch)
         replaying = routing_replay_manager.stage == routing_replay.REPLAY_BACKWARD
         replay_stage = routing_replay.stage(routing_replay.REPLAY_FORWARD) if replaying else nullcontext()
-        with replay_stage, precision_forward_context(self.precision_policy):
+        with (
+            replay_stage,
+            precision_forward_context(self.precision_policy),
+            expected_packed_documents(_num_documents(batch)),
+        ):
             return self.model(**model_args).logits
 
     def _zero_grad(self) -> None:
@@ -438,7 +441,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
                 cu_seqlens=batch["cu_seqlens"],
                 cu_seqlens_host=batch["cu_seqlens_host"],
                 max_seqlen=batch["max_seqlen"],
-                num_documents=len(batch["unconcat_tokens"]),
+                num_documents=_num_documents(batch),
             )
         )
 
@@ -446,6 +449,10 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             model_args.update(batch["multimodal_train_inputs"])
 
         return model_args
+
+
+def _num_documents(batch: dict) -> int:
+    return len(batch["unconcat_tokens"])
 
 
 @torch.no_grad()
