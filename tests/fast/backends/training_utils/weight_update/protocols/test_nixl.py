@@ -39,7 +39,7 @@ def test_a_transfer_still_running_after_the_timeout_fails_its_write(
     assignments = assign_rollout_engine_ranks_for_data_replica(
         data_replica_rank=0, data_replica_size=1, engine_gpu_counts=[1]
     )
-    (remote_shard,) = transport.connect(
+    (remote_shard,) = transport.query_shards(
         {"cell-a": make_cell_updater("cell-a", api_client=api)}, ["cell-a"], assignments, ["target"]
     )["target"][0]
     buffer = torch.zeros(4)
@@ -74,7 +74,7 @@ def test_a_reconnect_fails_a_write_still_running_to_a_replaced_agent_and_keeps_i
         data_replica_rank=0, data_replica_size=1, engine_gpu_counts=[1]
     )
     api = make_rollout_api("cell-a", gpu_count=1)
-    (remote_shard,) = transport.connect(
+    (remote_shard,) = transport.query_shards(
         {"cell-a": make_cell_updater("cell-a", api_client=api)}, ["cell-a"], assignments, ["target"]
     )["target"][0]
     buffer = torch.zeros(4)
@@ -84,7 +84,8 @@ def test_a_reconnect_fails_a_write_still_running_to_a_replaced_agent_and_keeps_i
     assert p2p_sender.nixl_agent.transfer_started.wait(timeout=5)
 
     replaced_api = make_rollout_api("cell-a", gpu_count=1, generation=2)
-    transport.connect(
+    transport.reset_connections()
+    transport.query_shards(
         {"cell-a": make_cell_updater("cell-a", api_client=replaced_api)}, ["cell-a"], assignments, ["target"]
     )
 
