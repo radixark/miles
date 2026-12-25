@@ -26,6 +26,7 @@ def _policy_gradient_args(**overrides) -> SimpleNamespace:
         calculate_per_token_loss=False,
         enable_mtp_training=False,
         custom_model_provider_path=None,
+        rollout_data_postprocess_path=None,
         delay_split_train_data_by_dp=False,
         enable_witness=False,
         enable_sample_ownership_checker=False,
@@ -55,6 +56,7 @@ class TestSampleWithoutLossHasNoGradient:
             {"enable_mtp_training": True},
             {"custom_model_provider_path": "pkg.fn"},
             {"loss_type": "custom_loss"},
+            {"rollout_data_postprocess_path": "pkg.postprocess"},
             {"calculate_per_token_loss": True},
             {"delay_split_train_data_by_dp": True, "enable_witness": True},
             {"delay_split_train_data_by_dp": True, "enable_sample_ownership_checker": True},
@@ -264,3 +266,22 @@ class TestRowsOfTrainingSideSchedule:
         shards = split_train_data_by_dp_raw(_training_side_args(), data, dp_size=2)
 
         assert all("num_local_rows_per_step" not in shard and "trained_seq_lens" not in shard for shard in shards)
+
+    @pytest.mark.parametrize("hook, expected_rows", [(None, [0, 2]), ("pkg.postprocess", [0, 1, 2, 3])])
+    def test_a_postprocess_hook_keeps_fully_masked_rows_in_the_shards(
+        self, hook: str | None, expected_rows: list[int]
+    ) -> None:
+        """The hook runs on the trainer and may unmask a row, so the split must not have dropped it already."""
+        policy_args = _policy_gradient_args(rollout_data_postprocess_path=hook)
+        args = _training_side_args(
+            global_batch_size=4,
+            sample_without_loss_has_no_gradient=_sample_without_loss_has_no_gradient(policy_args),
+            zero_advantage_has_no_gradient=_zero_advantage_has_no_gradient(policy_args),
+        )
+        data = _training_side_data([1.0, 0.5, -1.0, -0.5])
+        data["loss_masks"][1] = [0] * 4
+        data["loss_masks"][3] = [0] * 4
+
+        shards = split_train_data_by_dp_raw(args, data, dp_size=2)
+
+        assert sorted(row for shard in shards for row in shard["partition"]) == expected_rows

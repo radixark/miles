@@ -2883,6 +2883,8 @@ def _sample_without_loss_has_no_gradient(args) -> bool:
         # a custom model or loss may add such terms
         or args.custom_model_provider_path is not None
         or args.loss_type == "custom_loss"
+        # the postprocess hook runs after log-probs and may update loss masks on any row
+        or args.rollout_data_postprocess_path is not None
         # the per-token loss is normalized by the tokens the trainer sees, and a fully masked sample counts as one
         or args.calculate_per_token_loss
         # witness ids and sample ownership are allocated for every row before the delayed split
