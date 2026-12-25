@@ -333,8 +333,13 @@ class _Driver:
         )
     )
 
-    async def chat(self, messages, *, label, extra_kwargs=None, need_tool_call=False) -> dict:
-        """Generate the next assistant message, resampling a length cut or, if asked, a reply without calls."""
+    async def chat(
+        self, messages, *, label, extra_kwargs=None, need_tool_call=False, cut_is_model_behavior=False
+    ) -> dict:
+        """Generate the next assistant message, resampling a length cut or, if asked, a reply without calls.
+
+        ``cut_is_model_behavior``: a turn cut on every resample stops the sample instead of failing the run.
+        """
         kwargs = {**self.request_kwargs, **(extra_kwargs or {})}
         rejected = []
         complete_without_call = False
@@ -347,14 +352,16 @@ class _Driver:
                     return self._accept(message)
                 complete_without_call = True
             rejected.append(f"{choice.get('finish_reason')}: {_reply_head(message)!r}")
-        # A turn cut on every resample is no model choice; it fails the run like any other turn.
-        error = _ModelBehaviorError if complete_without_call else AssertionError
+        # A turn cut on every resample fails the run like any other turn, unless the caller knows the model cut it.
+        error = _ModelBehaviorError if complete_without_call or cut_is_model_behavior else AssertionError
         raise error(
             f"{label} exhausted {_MAX_RESAMPLES} resamples (finish_reason='length' or no tool call when one is "
             f"needed); replies: {rejected}"
         )
 
-    async def probe(self, messages, *, label, expected_status, refused_status=_REFUSED) -> dict | None:
+    async def probe(
+        self, messages, *, label, expected_status, refused_status=_REFUSED, cut_is_model_behavior=False
+    ) -> dict | None:
         """Send a continuation the family decides; record its status and return the reply if it was accepted."""
         for retry in range(_MAX_RESAMPLES + 1):
             kwargs = _with_retry_seed(self.request_kwargs, retry)
@@ -364,7 +371,11 @@ class _Driver:
             if status != _ACCEPTED or response["choices"][0].get("finish_reason") != "length":
                 break
         else:
-            raise AssertionError(f"{label} exhausted {_MAX_RESAMPLES} resamples after finish_reason='length'")
+            if not cut_is_model_behavior:
+                raise AssertionError(f"{label} exhausted {_MAX_RESAMPLES} resamples after finish_reason='length'")
+            # the server already answered the probe with its status; only the reply to continue from is missing
+            self.expectations.append({"step": label, "expected_status": expected_status, "actual_status": status})
+            raise _ModelBehaviorError(f"{label} exhausted {_MAX_RESAMPLES} resamples after finish_reason='length'")
         self.expectations.append({"step": label, "expected_status": expected_status, "actual_status": status})
         return None if status != _ACCEPTED else self._accept(response["choices"][0]["message"])
 
@@ -462,8 +473,13 @@ async def _run_spec(driver: _Driver, fixed: FixedTemplate) -> None:
         assert not answer.get("tool_calls"), f"tool_choice='none' still returned tool_calls={answer['tool_calls']}"
     driver.events.append("no_tool_call")
     expected = _ACCEPTED if "tool" in fixed.roles_after_no_tool_call else _REFUSED
+    # A tool message that answers no call can send a model reasoning past the response limit on every resample;
+    # that is the model's doing, and every other turn still fails the run on it.
     reply = await driver.probe(
-        [*messages, answer, _SENTINEL_TOOL_MESSAGE], label=next(steps), expected_status=expected
+        [*messages, answer, _SENTINEL_TOOL_MESSAGE],
+        label=next(steps),
+        expected_status=expected,
+        cut_is_model_behavior=True,
     )
     driver.events.append("probe_tool_after_no_tool_call")
     if reply is None:
@@ -471,11 +487,12 @@ async def _run_spec(driver: _Driver, fixed: FixedTemplate) -> None:
         reply = await driver.chat(messages, label="User after refused tool")
     else:
         messages.extend([answer, _SENTINEL_TOOL_MESSAGE])
+    ends_in_orphan_tool = messages[-1] is _SENTINEL_TOOL_MESSAGE
 
     # Re-sending the request that produced `reply` makes the server roll it back and
     # regenerate; doing it twice covers a rollback right after a rollback.
     for _ in range(2):
-        reply = await driver.chat(messages, label="Rollback")
+        reply = await driver.chat(messages, label="Rollback", cut_is_model_behavior=ends_in_orphan_tool)
         driver.counters["rollback_count"] += 1
         driver.events.append("rollback")
 
