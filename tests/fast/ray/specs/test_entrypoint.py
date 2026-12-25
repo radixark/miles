@@ -74,7 +74,9 @@ class TestComputeSpecs:
                 {"worker_type": "decode", "num_gpus": 8, "num_gpus_per_engine": 4},
             ],
         )
-        args = parse_megatron_test_config("--sglang-config", sglang_config, "--rollout-num-gpus", "16")
+        args = parse_megatron_test_config(
+            "--sglang-config", sglang_config, "--rollout-num-gpus", "16", "--pause-generation-mode", "in_place"
+        )
 
         specs = compute_specs(args)
 

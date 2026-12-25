@@ -397,7 +397,7 @@ def _execute_train(args: ScriptArgs):
             "--sglang-speculative-draft-attention-backend dsa "
         )
     if args.enable_pd:
-        sglang_args += "--prefill-num-servers 1 "
+        sglang_args += "--prefill-num-servers 1 --pause-generation-mode in_place "
     sglang_args += (
         "--sglang-kv-cache-dtype fp8_e4m3 "
         # flashmla_kv decode / flashmla_sparse prefill (GLM-5.2 recipe)

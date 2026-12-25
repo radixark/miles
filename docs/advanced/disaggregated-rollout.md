@@ -94,7 +94,8 @@ network mount. Under `--worker-comm-backend rpc` (the default of
 `init()` RPC, which times out after 3600 s, so discovery there cannot run
 longer than that. If the attached fleet runs PD disaggregation, add
 `--rollout-external-router-pd`, because the router starts before the engines
-are discovered.
+are discovered, and `--pause-generation-mode in_place`, which weight updates
+of prefill and decode engines require.
 
 The engines must be reachable from the miles job and must have server settings
 compatible with the rollout configuration. Because miles retains individual
@@ -133,7 +134,9 @@ and `after_engines_resumed`. Like any custom function, it declares its own CLI f
 with a `config_class` attribute; its `validate_args(args)` classmethod runs during
 argument validation and rejects the flag combinations it does not support. A protocol
 that can update a subset of rollout cells declares `supports_partial_target = True`, which
-rollout fault tolerance requires. One whose receivers cannot continue under a new sender
+rollout fault tolerance requires. One that has been tested with prefill-decode disaggregation
+declares `supports_pd = True`; without it, miles refuses to update prefill and decode engines.
+One whose receivers cannot continue under a new sender
 declares `supports_sender_failover = False`, and a failed sync is then not retried from
 another trainer cell. `--colocate`
 always transfers over CUDA IPC, so it is rejected together with `custom`.

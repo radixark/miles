@@ -29,6 +29,7 @@ class UpdateWeightFromDistributed(WeightTransferProtocol):
     joins_engine_group = True
 
     supports_lora = True
+    supports_pd = True
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)

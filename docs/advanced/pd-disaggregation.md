@@ -20,7 +20,7 @@ PD disaggregation splits them into two pools, each sized for its own workload.
 ## Enable
 
 ```bash
---prefill-num-servers 2
+--prefill-num-servers 2 --pause-generation-mode in_place
 ```
 
 `--prefill-num-servers` is a Miles-native flag added by
@@ -34,6 +34,10 @@ attribute (the YAML `server_groups` config), and also cannot be combined
 with external rollout engines (`--rollout-external-engine-addrs`); a PD
 external fleet declares itself with `--rollout-external-router-pd` instead
 (`arguments.py`).
+
+However PD is configured, a model that receives weight updates needs
+`--pause-generation-mode in_place`, and startup rejects an
+`--update-weight-transfer-mode` that does not support PD.
 
 ## When PD is worth it
 
