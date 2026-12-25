@@ -18,7 +18,7 @@ import torch.distributed as dist
 from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 from miles.backends.training_utils.data.context_parallel import get_sum_of_sample_mean
-from miles.backends.training_utils.loss.hub import advantages, response_layout
+from miles.backends.training_utils.loss.hub import advantages, response_layout, row_log_prob
 from miles.backends.training_utils.loss.hub.advantages import normalize_advantages
 from miles.backends.training_utils.loss.hub.losses import policy_loss_function
 from miles.backends.training_utils.loss.hub.response_layout import (
@@ -218,9 +218,13 @@ def test_policy_loss_matches(monkeypatch, overrides, entropy_coef):
     _assert_both_layouts_match(monkeypatch, policy_loss_function, args, _inputs(args), batch_of)
 
 
+# no gather limit, and one that splits the rows into several gathers with a short last one
+@pytest.mark.parametrize("max_gather_elements", [None, 3 * VOCAB])
 @pytest.mark.parametrize("temperature", [1.0, 0.7])
-def test_row_log_prob_matches_log_softmax(temperature):
+def test_row_log_prob_matches_log_softmax(monkeypatch, temperature, max_gather_elements):
     """Log-probs, entropy and the bf16 logits' gradient match the fp32 log-softmax."""
+    assert PADDED_ROWS % 3 and PADDED_ROWS > 3
+    monkeypatch.setattr(row_log_prob.current_platform, "max_gather_elements", max_gather_elements)
     torch.manual_seed(0)
     logits = (torch.randn(PADDED_ROWS, VOCAB) * 3).to(torch.bfloat16).requires_grad_(True)
     targets = torch.randint(0, VOCAB, (PADDED_ROWS,))
