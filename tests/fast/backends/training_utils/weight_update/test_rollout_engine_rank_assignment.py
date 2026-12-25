@@ -76,9 +76,30 @@ def test_extra_engines_reuse_a_data_replica_already_on_their_rollout_engine_rank
     ]
 
 
+def test_engines_of_different_layouts_never_share_an_assignment():
+    """Rank N of a TP4 prefill engine and of a TP8 decode engine are different shards, so each layout gets its own
+    assignment, shared by both engines of that layout."""
+    assignments = [
+        assign_rollout_engine_ranks_for_data_replica(
+            data_replica_rank, 4, [4, 4, 8, 8], engine_layout_keys=["tp4", "tp4", "tp8", "tp8"]
+        )
+        for data_replica_rank in range(4)
+    ]
+
+    assert assignments == [
+        [
+            RolloutEngineRankAssignment(rollout_engine_rank=rank, rollout_engine_indices=(0, 1), layout_key="tp4"),
+            RolloutEngineRankAssignment(rollout_engine_rank=rank, rollout_engine_indices=(2, 3), layout_key="tp8"),
+            RolloutEngineRankAssignment(rollout_engine_rank=rank + 4, rollout_engine_indices=(2, 3), layout_key="tp8"),
+        ]
+        for rank in range(4)
+    ]
+
+
 _WORLD_SIZE = 4
 _PP_SIZE = 2
 _ENGINE_GPU_COUNTS = [2, 2]
+_ENGINE_LAYOUT_KEYS = ["prefill", "decode"]
 
 
 def _assign_on_every_rank(rank: int, world_size: int, port: int, *, gather_pp: bool) -> None:
@@ -90,7 +111,15 @@ def _assign_on_every_rank(rank: int, world_size: int, port: int, *, gather_pp: b
         parallel_state = SimpleNamespace(pp=GroupInfo(rank=pp_rank, size=_PP_SIZE, group=pp_groups[rank % stride]))
 
         assignments = assign_rollout_engine_ranks(
-            parallel_state, WeightUpdatePlacement(gather_pp=gather_pp), _ENGINE_GPU_COUNTS
+            parallel_state,
+            WeightUpdatePlacement(gather_pp=gather_pp),
+            _ENGINE_GPU_COUNTS,
+            engine_layout_keys=_ENGINE_LAYOUT_KEYS,
+        )
+        assert all(
+            assignment.layout_key == _ENGINE_LAYOUT_KEYS[rollout_engine_ind]
+            for assignment in assignments
+            for rollout_engine_ind in assignment.rollout_engine_indices
         )
 
         gathered: list = [None] * world_size
