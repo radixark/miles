@@ -16,6 +16,7 @@ from megatron.core.tensor_parallel.mappings import (
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import checkpoint_weight_map
 from miles_plugins.models.deepseek_v4.ops.thd_utils import get_q_positions_thd
 
 logger = logging.getLogger(__name__)
@@ -248,6 +249,7 @@ class DeepSeekV41Engram(MegatronModule):
             config.v41_engram_compressed_vocab_size,
         )
         self.pad_id = token_map[config.v41_engram_pad_token_id]
+        self.image_token_id = config.v41_image_token_id
         flat = [p for per_ngram in layout.primes[self.layer_hash_index] for p in per_ngram]
         offsets = np.cumsum([0, *flat[:-1]])
         multipliers = compute_hash_multipliers(layout.layer_ids, layout.max_ngram_size, vocab_size)
@@ -261,7 +263,7 @@ class DeepSeekV41Engram(MegatronModule):
 
     def _load_table(self):
         ckpt = self.config.v41_hf_checkpoint
-        index = json.load(open(os.path.join(ckpt, "model.safetensors.index.json")))["weight_map"]
+        index = checkpoint_weight_map(ckpt)
         end = self.row_start + self.rows_avail
         self.table = _mmap_rows(
             os.path.join(ckpt, index[f"layers.{self.layer_id}.engram.embed.weight"]),
@@ -281,15 +283,20 @@ class DeepSeekV41Engram(MegatronModule):
 
     def hash_ids(self, input_ids: torch.Tensor, seq_positions: torch.Tensor | None = None) -> torch.Tensor:
         """``seq_positions`` [seqlen] counts from each segment's start in a THD-packed stream, so an
-        n-gram never reaches into the previous sample; None counts from the start of each row."""
+        n-gram never reaches into the previous sample; None counts from the start of each row. An image
+        token ends the look-back as a segment start does, so an n-gram never spans an image."""
         batch, seqlen = input_ids.shape
         compressed = self.token_map[input_ids]
+        is_image = None if self.image_token_id is None else input_ids == self.image_token_id
         positions = torch.arange(seqlen, device=input_ids.device).expand(batch, seqlen)
         in_segment = positions if seq_positions is None else seq_positions.expand(batch, seqlen)
         tokens, blocked = [], torch.zeros_like(positions, dtype=torch.bool)
         for shift in range(self.max_ngram_size):
-            source = compressed.gather(1, (positions - shift).clamp_min(0))
+            index = (positions - shift).clamp_min(0)
+            source = compressed.gather(1, index)
             blocked = blocked | (in_segment < shift)
+            if is_image is not None:
+                blocked = blocked | is_image.gather(1, index)
             tokens.append(torch.where(blocked, self.pad_id, source))
         tokens = torch.stack(tokens, dim=-1)
         products = tokens * self.multipliers
@@ -366,6 +373,10 @@ class DeepSeekV41Engram(MegatronModule):
         out = engram_gate(x, kv, self.q_weight, self.k_weight, self.eps, self.clamp_value).view(
             seqlen, bsz, self.hc_mult * self.dim
         )
+        if self.image_token_id is not None:
+            # Image rows take no Engram contribution, as in DeepSeek's reference model.
+            is_image = (input_ids == self.image_token_id).transpose(0, 1).unsqueeze(-1)
+            out = torch.where(is_image, hidden_states, out)
         if self.sequence_parallel:
             out = scatter_to_sequence_parallel_region(out, group=self.tp_group)
         return out

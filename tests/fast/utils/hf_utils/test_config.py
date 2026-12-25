@@ -199,3 +199,63 @@ class TestQwen4MoeAlias:
         assert mapping.model_parameter(f"{layer}1.gate_proj.weight") == f"{layer}gate_up_proj"
         assert mapping.model_parameter(f"{layer}1.down_proj.weight") == f"{layer}down_proj"
         assert f"{layer}gate_up_proj" in mapping.parameter_names
+
+
+class TestDeepseekV41Alias:
+    """The V4.1 alias flattens the released config: text_config holds the decoder, vision_config the tower."""
+
+    def _released_config(self):
+        from huggingface_hub import hf_hub_download
+
+        path = hf_hub_download(
+            "deepseek-ai/DeepSeek-V4.1-Flash", "config.json", revision="314113f8a7dadb388215396ba5fbee2c610a04d6"
+        )
+        with open(path) as f:
+            return json.load(f)
+
+    def _load(self, tmp_path, config):
+        from miles.utils.hf_utils.config import load_hf_config
+
+        _write_config_json(str(tmp_path), config)
+        return load_hf_config(str(tmp_path))
+
+    def test_vision_tower_fields_reach_the_config(self, tmp_path):
+        """Without them the trainer cannot build the tower, and reads the checkpoint as text-only."""
+        released = self._released_config()
+        vision = released["vision_config"]
+        cfg = self._load(tmp_path, released)
+        assert (cfg.vision_n_layers, cfg.vision_dim, cfg.vision_n_heads, cfg.vision_inter_dim) == (
+            vision["num_hidden_layers"],
+            vision["hidden_size"],
+            vision["num_attention_heads"],
+            vision["intermediate_size"],
+        )
+        assert (cfg.vision_patch_size, cfg.vision_rope_theta, cfg.vision_downsample_ratio) == (
+            vision["patch_size"],
+            vision["rope_theta"],
+            vision["downsample_ratio"],
+        )
+        assert cfg.image_token_id == released["image_token_id"]
+
+    def test_decoder_fields_survive_the_flattening(self, tmp_path):
+        """The decoder half must arrive whole: a dropped key would configure the wrong model."""
+        released = self._released_config()
+        text = released["text_config"]
+        cfg = self._load(tmp_path, released)
+        # transformers folds rope_theta into rope_parameters; every other key arrives as an attribute.
+        assert [key for key in text if key != "rope_theta" and not hasattr(cfg, key)] == []
+        assert cfg.rope_parameters["rope_theta"] == text["rope_theta"]
+        assert (cfg.hidden_size, cfg.num_hidden_layers, cfg.engram_layer_ids) == (
+            text["hidden_size"],
+            text["num_hidden_layers"],
+            text["engram_layer_ids"],
+        )
+        assert cfg.model_type == "deepseek_v41" and cfg.architectures == released["architectures"]
+        # Every V4.1 layer is MoE, unlike DeepseekV3Config's default.
+        assert cfg.first_k_dense_replace == 0
+
+    def test_text_only_checkpoint_has_no_vision_tower(self, tmp_path):
+        """A checkpoint cast without its vision tensors must keep the text-only rules."""
+        released = self._released_config()
+        del released["vision_config"]
+        assert self._load(tmp_path, released).vision_n_layers == 0

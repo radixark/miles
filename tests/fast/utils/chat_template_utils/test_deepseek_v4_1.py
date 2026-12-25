@@ -49,3 +49,23 @@ def test_tito_binding(tmp_path):
     tok = _tok_with_model_type(tmp_path, "deepseek_v41")
     tito = DeepSeekV41TITOTokenizer(tok, chat_template_kwargs={"enable_thinking": False})
     assert tito.chat_template_kwargs["thinking"] is False
+
+
+def test_build_prompt_encoding_message_uses_dummy_image_url_without_mutating_caller():
+    """All image part forms map to a dummy image_url for prompt tokenization; caller's messages keep the real images."""
+    dummy = {"type": "image_url", "image_url": {"url": deepseek._DUMMY_IMAGE_URL}}
+    message = {
+        "role": "user",
+        "content": [
+            {"type": "image", "image": "data:image/None;base64,AAA="},
+            {"type": "image_url", "image_url": {"url": "/shared/media/ab/cd1234"}},
+            {"type": "image_url", "image_url": {"url": "data:image/None;base64,AAA="}},
+            {"type": "input_image", "image_url": "data:application/octet-stream;base64,AAA="},
+            {"type": "text", "text": "hi"},
+        ],
+    }
+    encoded = deepseek._build_prompt_encoding_message(message)
+    assert encoded["content"][:4] == [dummy, dummy, dummy, dummy]
+    assert encoded["content"][4] == {"type": "text", "text": "hi"}
+    assert message["content"][0]["type"] == "image"
+    assert message["content"][1]["image_url"]["url"] == "/shared/media/ab/cd1234"

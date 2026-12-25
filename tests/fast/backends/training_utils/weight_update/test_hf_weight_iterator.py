@@ -151,6 +151,13 @@ def _tower_checkpoint(tmp_path, *, indexed: bool):
         "visual.blocks.0.norm1.weight": torch.full((3,), 2.0),
         "model.visual.merger.bias": torch.full((1,), 3.0),
         "audio.encoder.weight": torch.full((2,), 4.0),
+        # DeepSeek-V4.1: the tower, the aligner, the span vectors, and the per-layer image routing bias are frozen;
+        # the text routing bias is trained and owned by Megatron.
+        "vision.blocks.0.attn.wqkv.weight": torch.full((2,), 5.0),
+        "aligner.w1.bias": torch.full((2,), 6.0),
+        "image_start": torch.full((2,), 7.0),
+        "layers.0.ffn.gate.bias_vl": torch.full((2,), 8.0),
+        "layers.0.ffn.gate.bias": torch.full((2,), 9.0),
     }
     save_file(tensors, str(tmp_path / "model-00001-of-00001.safetensors"))
     if indexed:
@@ -172,8 +179,12 @@ def test_only_tower_keys_stream_with_or_without_an_index(tmp_path):
         with patch(f"{_TOWERS_MODULE}.current_platform.current_device", return_value=torch.device("cpu")):
             units = list(checkpoint_towers.iter_checkpoint_tower_units(ckpt, materialize=True))
         assert _tower_names(units) == [
+            "aligner.w1.bias",
             "audio.encoder.weight",
+            "image_start",
+            "layers.0.ffn.gate.bias_vl",
             "model.visual.merger.bias",
+            "vision.blocks.0.attn.wqkv.weight",
             "visual.blocks.0.norm1.weight",
         ]
         assert torch.equal(

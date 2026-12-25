@@ -32,16 +32,36 @@ class _HFConfigAlias:
     normalize_kwargs: str | None = None
 
 
+# DeepSeek-V4.1's vision_config, under the names the trainer's tower reads. The processor's own fields
+# (resize limits) stay out: the trainer preprocesses through SGLang's strategy, which reads its own config.
+_V41_VISION_FIELDS = {
+    "num_hidden_layers": "vision_n_layers",
+    "hidden_size": "vision_dim",
+    "num_attention_heads": "vision_n_heads",
+    "intermediate_size": "vision_inter_dim",
+    "patch_size": "vision_patch_size",
+    "rope_theta": "vision_rope_theta",
+    "downsample_ratio": "vision_downsample_ratio",
+}
+
+
 def _normalize_deepseek_v41_kwargs(kwargs: dict) -> dict:
-    """Flatten the composite HF config (text_config holds the decoder). Every V4.1 layer is MoE, so
-    DeepseekV3Config's first_k_dense_replace=3 default does not apply."""
+    """Flatten the composite HF config: text_config holds the decoder, vision_config the frozen tower.
+
+    Every V4.1 layer is MoE, so DeepseekV3Config's first_k_dense_replace=3 default does not apply.
+    """
     kwargs = dict(kwargs)
     text = kwargs.pop("text_config", None)
-    kwargs.pop("vision_config", None)
+    vision = kwargs.pop("vision_config", None) or {}
     if isinstance(text, dict):
         text = dict(text)
         text.pop("model_type", None)
         kwargs = {**text, **kwargs}
+    for source, target in _V41_VISION_FIELDS.items():
+        if source in vision:
+            kwargs.setdefault(target, vision[source])
+    # A checkpoint cast without its vision tensors has no vision_config, and trains as text-only.
+    kwargs.setdefault("vision_n_layers", 0)
     kwargs.setdefault("first_k_dense_replace", 0)
     return kwargs
 
