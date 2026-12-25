@@ -191,7 +191,7 @@ def run_case(
 @pytest.fixture(autouse=True)
 def fakes(monkeypatch):
     # The real update_sample_with_tool_responses runs; its "messages" are already the token ids.
-    monkeypatch.setattr(tool_call_utils, "tokenize_tool_responses", lambda messages, tokenizer: list(messages))
+    monkeypatch.setattr(tool_call_utils, "tokenize_tool_responses", lambda messages, tokenizer, **_: list(messages))
     fake_store_refs(monkeypatch)
 
 
