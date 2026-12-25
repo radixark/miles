@@ -51,9 +51,9 @@ def test_tito_binding(tmp_path):
     assert tito.chat_template_kwargs["thinking"] is False
 
 
-def test_wire_message_renders_image_parts_as_image_url():
-    """recipe's wire schema validates image URLs/MIME types; all image part forms collapse to the canonical stand-in."""
-    stand_in = {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}
+def test_build_prompt_encoding_message_uses_dummy_image_url_without_mutating_caller():
+    """All image part forms map to a dummy image_url for prompt tokenization; caller's messages keep the real images."""
+    dummy = {"type": "image_url", "image_url": {"url": deepseek._DUMMY_IMAGE_URL}}
     message = {
         "role": "user",
         "content": [
@@ -64,8 +64,8 @@ def test_wire_message_renders_image_parts_as_image_url():
             {"type": "text", "text": "hi"},
         ],
     }
-    wired = deepseek._wire_message(message)
-    assert wired["content"][:4] == [stand_in, stand_in, stand_in, stand_in]
-    assert wired["content"][4] == {"type": "text", "text": "hi"}
-    assert message["content"][0]["type"] == "image"  # the caller's message is untouched
+    encoded = deepseek._build_prompt_encoding_message(message)
+    assert encoded["content"][:4] == [dummy, dummy, dummy, dummy]
+    assert encoded["content"][4] == {"type": "text", "text": "hi"}
+    assert message["content"][0]["type"] == "image"
     assert message["content"][1]["image_url"]["url"] == "/shared/media/ab/cd1234"
