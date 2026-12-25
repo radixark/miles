@@ -72,6 +72,7 @@ _FAMILIES: dict[TITOTokenizerType, _Family] = {
     TITOTokenizerType.DEEPSEEKV32: _Family(_THINKING_OFF),
     TITOTokenizerType.DEEPSEEKV4: _Family(_THINKING_OFF),
     TITOTokenizerType.DEEPSEEKV41: _Family(_THINKING_OFF),
+    TITOTokenizerType.ERGO: _Family(_THINKING_OFF),
 }
 
 
