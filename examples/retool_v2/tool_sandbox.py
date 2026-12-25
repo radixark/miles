@@ -1,12 +1,11 @@
 import asyncio
-import gc
 import os
 import re
-import subprocess
+import shutil
+import sys
 import tempfile
 from contextlib import contextmanager
 from typing import Any
-import psutil
 
 from miles.rollout.rm_hub.math_dapo_utils import compute_score as math_dapo_compute_score
 from miles.utils.types import Sample
@@ -20,74 +19,30 @@ TOOL_CONFIGS = {
     "python_timeout": 120,  # 2 minutes for complex calculations
     "python_memory_limit": "4GB",  # 4GB per Python process
     "python_cpu_limit": 1,
-    # Memory management settings
-    "max_memory_usage": 12288,  # 12GB total (75% of 16GB)
-    "cleanup_threshold": 6144,  # 6GB
-    "aggressive_cleanup_threshold": 3072,  # 3GB
-    "force_cleanup_threshold": 9216,  # 9GB
 }
 
 # Global semaphore for controlling concurrent tool executions
 SEMAPHORE = asyncio.Semaphore(TOOL_CONFIGS["tool_concurrency"])
 
 
-def get_memory_usage() -> float:
-    """Get current memory usage in MB"""
-    process = psutil.Process()
-    return process.memory_info().rss / 1024 / 1024
-
-
-def cleanup_memory():
-    """Force garbage collection to free memory"""
-    gc.collect()
-
-
-def aggressive_cleanup_memory():
-    """More aggressive memory cleanup"""
-    # Force multiple garbage collection cycles
-    for _ in range(3):
-        gc.collect()
-
-    # Clear Python's internal caches
-    import sys
-
-    # Note: sys.intern doesn't have a clear method, so we skip this
-    # Clear module cache if possible
-    # Don't clear all modules, but clear some common ones that might cache data
-    modules_to_clear = ["numpy", "pandas", "matplotlib", "scipy"]
-    for module_name in modules_to_clear:
-        if module_name in sys.modules:
-            module = sys.modules[module_name]
-            if hasattr(
-                module, "clear_cache"
-            ):  # config-access-exempt: loaded optional libraries expose different cache cleanup APIs
-                module.clear_cache()
-
-
-def check_and_cleanup_memory():
-    """Check memory usage and perform appropriate cleanup"""
-    current_memory = get_memory_usage()
-
-    if current_memory > TOOL_CONFIGS["force_cleanup_threshold"]:
-        # Force aggressive cleanup
-        aggressive_cleanup_memory()
-        return f"Warning: High memory usage ({current_memory:.1f}MB), performed aggressive cleanup"
-    elif current_memory > TOOL_CONFIGS["cleanup_threshold"]:
-        # Normal cleanup
-        cleanup_memory()
-        return f"Info: Memory usage ({current_memory:.1f}MB), performed cleanup"
-    elif current_memory > TOOL_CONFIGS["aggressive_cleanup_threshold"]:
-        # Light cleanup
-        gc.collect()
-        return f"Info: Memory usage ({current_memory:.1f}MB), performed light cleanup"
-
-    return None
+async def _terminate_process(process: asyncio.subprocess.Process) -> None:
+    """Kill a running sandbox subprocess and reap it so pipes and temp dirs close cleanly."""
+    if process.returncode is not None:
+        return
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
+    try:
+        await process.communicate()
+    except ProcessLookupError:
+        pass
 
 
 class PythonSandbox:
     """Python code sandbox, provides safe code execution environment"""
 
-    def __init__(self, timeout: int = 10, memory_limit: str = "100MB"):
+    def __init__(self, timeout: float = 10, memory_limit: str = "100MB"):
         self.timeout = timeout
         self.memory_limit = memory_limit
         self.allowed_modules = {
@@ -178,20 +133,12 @@ class PythonSandbox:
         finally:
             # Clean up temporary directory
             try:
-                import shutil
-
                 shutil.rmtree(temp_dir)
             except Exception:
                 pass
 
     async def execute_code(self, code: str) -> str:
         """Execute Python code in sandbox with safety checks"""
-        # Check memory usage before execution
-        current_memory = get_memory_usage()
-        if current_memory > TOOL_CONFIGS["max_memory_usage"]:
-            aggressive_cleanup_memory()
-            return "Error: Memory usage too high, please try again"
-
         # Check code safety
         is_safe, message = self._check_code_safety(code)
         if not is_safe:
@@ -256,37 +203,40 @@ except Exception as e:
             with open(script_path, "w") as f:
                 f.write(wrapped_code)
 
+            process = None
             try:
-                # Use subprocess to run code
-                process = subprocess.Popen(
-                    ["python3", script_path],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                # Run asynchronously so other rollout/tool coroutines stay unblocked
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    script_path,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
                     env=env,
                     cwd=temp_dir,
-                    text=True,
                 )
 
-                # Set timeout
                 try:
-                    stdout, stderr = process.communicate(timeout=self.timeout)
+                    stdout_bytes, stderr_bytes = await asyncio.wait_for(process.communicate(), timeout=self.timeout)
+                    stdout = stdout_bytes.decode("utf-8", errors="replace")
+                    stderr = stderr_bytes.decode("utf-8", errors="replace")
 
                     if process.returncode == 0:
                         result = stdout.strip()
                     else:
                         result = f"Error: Process exited with code {process.returncode}\n{stderr}"
 
-                except subprocess.TimeoutExpired:
-                    process.kill()
+                except asyncio.TimeoutError:
+                    await _terminate_process(process)
                     result = f"Error: Code execution timed out after {self.timeout} seconds"
 
+            except asyncio.CancelledError:
+                if process is not None:
+                    await _terminate_process(process)
+                raise
             except Exception as e:
+                if process is not None:
+                    await _terminate_process(process)
                 result = f"Error: Failed to execute code: {str(e)}"
-
-            # Check memory usage after execution and cleanup if needed
-            cleanup_message = check_and_cleanup_memory()
-            if cleanup_message:
-                print(f"Memory cleanup: {cleanup_message}")
 
             return result
 
