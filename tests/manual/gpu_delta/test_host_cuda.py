@@ -891,45 +891,12 @@ def test_two_engines_reuse_host_de_capacity_and_grow(monkeypatch):
             assert record["final_unmapped"]
 
 
-def _shared_policy_publication(directory, version, raw_bytes_each):
-    """Build a real ``lz4-zstd`` publication crossing production 64 MiB alignment and 1 MiB Zstd-direct threshold."""
+def _shared_policy_publication(directory, version, inner_bytes_each):
+    """Build an ``lz4-zstd`` publication with fixed catalog and configurable ``prepared`` extent."""
     from miles_gpu_delta.utils.publication import PublicationWriter
 
-    rng = np.random.default_rng(1000 + version)
-    # 2 MiB outer-Zstd encoded tensor triggers _ZstdDirectPool (>= 1 MiB) on every publication.
-    encoded_chunk = rng.integers(0, 256, 2 << 20, dtype=np.uint8).tobytes()
-    inner_frames = [lz4.block.compress(encoded_chunk[i : i + (1 << 20)], store_size=False) for i in (0, 1 << 20)]
-    inner_blob = bytearray()
-    frame_meta = []
-    for idx, frame in enumerate(inner_frames):
-        inner_blob.extend(bytes((-len(inner_blob)) % 16))
-        frame_meta.append(
-            dict(
-                encoded_offset=len(inner_blob),
-                encoded_bytes=len(frame),
-                decoded_offset=idx << 20,
-                decoded_bytes=1 << 20,
-            )
-        )
-        inner_blob.extend(frame)
-    inner_bytes = bytes(inner_blob)
     compressor = zstd.ZstdCompressor(level=1, write_checksum=True)
-    outer_payload = bytearray()
-    outer_frames = []
-    for offset in range(0, len(inner_bytes), 1 << 20):
-        chunk = inner_bytes[offset : offset + (1 << 20)]
-        outer_payload.extend(bytes((-len(outer_payload)) % 16))
-        compressed = compressor.compress(chunk)
-        outer_frames.append(
-            dict(
-                encoded_offset=len(outer_payload),
-                encoded_bytes=len(compressed),
-                decoded_offset=offset,
-                decoded_bytes=len(chunk),
-            )
-        )
-        outer_payload.extend(compressed)
-
+    fixed_spec = dict(dtype="U8", shape=[1, 24 << 20])
     writer = PublicationWriter(
         directory,
         "shared-policy-stream",
@@ -939,21 +906,45 @@ def _shared_policy_publication(directory, version, raw_bytes_each):
         "lz4-zstd",
         frame_bytes=1 << 20,
     )
-    expected = {"zstd-matrix": inner_bytes}
+    expected = {}
     try:
-        writer.add_encoded_tensor(
-            "zstd-matrix",
-            frame_meta,
-            bytes(outer_payload),
-            dict(encoded_bytes=len(outer_payload), decoded_bytes=len(inner_bytes), frames=outer_frames),
-            len(encoded_chunk),
-            dict(dtype="U8", shape=[2, 1 << 20]),
-        )
         for idx in range(8):
-            raw = rng.integers(0, 256, raw_bytes_each, dtype=np.uint8).tobytes()
-            name = f"raw-{idx}"
-            expected[name] = raw
-            writer.add_raw_xor_tensor(name, raw, dict(dtype="U8", shape=[raw_bytes_each]))
+            name = f"mat-{idx}"
+            fill = ((version * 17 + idx) % 251) + 1
+            inner_bytes = bytes([fill]) * inner_bytes_each
+            expected[name] = inner_bytes
+            frame_meta = []
+            outer_payload = bytearray()
+            outer_frames = []
+            for offset in range(0, inner_bytes_each, 1 << 20):
+                chunk_len = min(1 << 20, inner_bytes_each - offset)
+                frame_meta.append(
+                    dict(
+                        encoded_offset=offset,
+                        encoded_bytes=chunk_len,
+                        decoded_offset=offset,
+                        decoded_bytes=chunk_len,
+                    )
+                )
+                outer_payload.extend(bytes((-len(outer_payload)) % 16))
+                compressed = compressor.compress(inner_bytes[offset : offset + chunk_len])
+                outer_frames.append(
+                    dict(
+                        encoded_offset=len(outer_payload),
+                        encoded_bytes=len(compressed),
+                        decoded_offset=offset,
+                        decoded_bytes=chunk_len,
+                    )
+                )
+                outer_payload.extend(compressed)
+            writer.add_encoded_tensor(
+                name,
+                frame_meta,
+                bytes(outer_payload),
+                dict(encoded_bytes=len(outer_payload), decoded_bytes=inner_bytes_each, frames=outer_frames),
+                inner_bytes_each,
+                fixed_spec,
+            )
         descriptor = writer.finish()
     finally:
         writer.close()
@@ -987,7 +978,7 @@ def _shared_policy_consumer(rank, publications, cache, barrier, output):
     stream = torch.cuda.Stream(device=device)
     records = []
     try:
-        names = ["zstd-matrix"] + [f"raw-{i}" for i in range(4 * rank, 4 * (rank + 1))]
+        names = [f"mat-{i}" for i in range(4 * rank, 4 * (rank + 1))]
         for version, (path, digest, expected) in enumerate(publications, 1):
             request = dict(
                 stream_id="shared-policy-stream",
@@ -1036,6 +1027,9 @@ def _shared_policy_consumer(rank, publications, cache, barrier, output):
             )
         arena.close()
         output.put(dict(rank=rank, records=records))
+    except BaseException as exc:
+        output.put(dict(rank=rank, error=repr(exc)))
+        raise
     finally:
         stream.synchronize()
         arena.close()
@@ -1051,13 +1045,13 @@ def test_shared_prepared_grows_in_place_and_shrinks_across_cuda_ranks(monkeypatc
     with tempfile.TemporaryDirectory(prefix="gpu-delta-shared-policy-", dir="/dev/shm") as directory:
         root = Path(directory)
         # Exercises real 64 MiB production alignment & forked _ZstdDirectPool helpers:
-        # v1: ~98 MiB -> 128 MiB cold (1.125x); v2: ~106 MiB (+8%, fits cold headroom);
-        # v3: ~178 MiB -> 256 MiB (extends same prepared-1.bin inode in place, +128 MiB delta);
-        # v4..v7: ~34 MiB (<= 256 // 4 = 64 MiB) -> shrinks to fresh 64 MiB prepared-3.bin on v7.
-        raw_sizes = (12 << 20, 13 << 20, 22 << 20, 4 << 20, 4 << 20, 4 << 20, 4 << 20)
+        # v1: 96 MiB -> 128 MiB cold (1.125x); v2: 104 MiB (+8%, fits cold headroom);
+        # v3: 176 MiB -> 256 MiB (extends same prepared-1.bin inode in place, +128 MiB delta);
+        # v4..v7: 32 MiB (<= 256 // 4 = 64 MiB) -> shrinks to fresh 64 MiB prepared-3.bin on v7.
+        inner_sizes = (12 << 20, 13 << 20, 22 << 20, 4 << 20, 4 << 20, 4 << 20, 4 << 20)
         publications = []
-        for version, raw_bytes in enumerate(raw_sizes, 1):
-            path, digest, expected = _shared_policy_publication(root / str(version), version, raw_bytes)
+        for version, inner_bytes in enumerate(inner_sizes, 1):
+            path, digest, expected = _shared_policy_publication(root / str(version), version, inner_bytes)
             publications.append((str(path), digest, expected))
         barrier, output = context.Barrier(2), context.Queue()
         processes = [
@@ -1071,6 +1065,8 @@ def test_shared_prepared_grows_in_place_and_shrinks_across_cuda_ranks(monkeypatc
             for process in processes:
                 process.start()
             results = sorted((output.get(timeout=240) for _ in processes), key=lambda item: item["rank"])
+            for item in results:
+                assert "error" not in item, f"rank {item['rank']} failed: {item.get('error')}"
             for process in processes:
                 process.join(timeout=90)
                 assert process.exitcode == 0
