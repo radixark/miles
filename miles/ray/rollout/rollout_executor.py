@@ -268,9 +268,11 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                 return RolloutDataPack(empty_batch_timeout=True)
             data, metadata = generated
             # No await may sit between the generated batch arriving and its capture: a save in that window
-            self._output_snapshotter.capture(
-                trainer_model_id=trainer_model_id, rollout_id=rollout_id, data=data, metadata=metadata
-            )
+            # must see it. When --save is unset, save() can never run, so skip retaining snapshots in memory.
+            if self.args.save is not None:
+                self._output_snapshotter.capture(
+                    trainer_model_id=trainer_model_id, rollout_id=rollout_id, data=data, metadata=metadata
+                )
         else:
             data, metadata = replay.data, replay.metadata
         # The dp schedule and a custom convert may leave rows out of the train data: collect from the samples.

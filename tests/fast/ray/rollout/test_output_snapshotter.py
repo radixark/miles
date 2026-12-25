@@ -3,9 +3,18 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
+from tests.fast.utils.output_store.test_dropped import sample_owning
 
-from miles.ray.rollout.output_snapshotter import _MAX_RETAINED_OUTPUTS, _RolloutExecutorOutputSnapshotter
-from miles.utils.types import Sample
+from miles.ray.rollout.output_snapshotter import (
+    _MAX_RETAINED_OUTPUTS,
+    _clone_sample,
+    _RolloutExecutorOutputSnapshotter,
+)
+from miles.utils.output_store import dropped
+from miles.utils.output_store.dropped import take_dropped_refs
+from miles.utils.sampling_mask import RolloutSamplingMask
+from miles.utils.types import Sample, WeightVersionSpan, WeightVersionsPerCall
 
 
 def _args(**overrides) -> Namespace:
@@ -218,3 +227,122 @@ class TestCheckpointProgressPruning:
         restored.load(tmp_path)
         assert restored.get(trainer_model_id="solver", rollout_id=4) is None
         assert restored.get(trainer_model_id="verifier", rollout_id=4).data == [Sample(index=4)]
+
+
+class TestFastSampleCloningAndRegeneratedCapture:
+    def test_clone_sample_isolates_mutable_fields_keeps_lambdas_and_shares_replay_arrays(self) -> None:
+        """Fast clone isolates every mutable field, preserves unpicklable metadata, and avoids copying replay arrays."""
+        re_arr = np.arange(24, dtype=np.int32).reshape(4, 2, 3)
+        topk_ids = np.arange(8, dtype=np.int32).reshape(2, 4)
+        topk_lps = np.full((2, 4), -0.5, dtype=np.float32)
+        indexer = np.arange(16, dtype=np.int32).reshape(4, 2, 2)
+        mask = RolloutSamplingMask.from_mask_list([[1, 2], [3]])
+        pixel_values = torch.ones(2, 3)
+        callback = lambda x: x + 1  # noqa: E731
+
+        original = Sample(
+            index=7,
+            prompt=[{"role": "user", "content": "hi"}],
+            tokens=[1, 2, 3, 4, 5],
+            loss_mask=[1, 0],
+            rollout_log_probs=[-0.1, -0.2],
+            teacher_log_probs=[-0.3, -0.4],
+            opd_reverse_kl=[0.01, 0.02],
+            reward={"score": 1.0},
+            metadata={"nested": [1, 2], "fn": callback},
+            train_metadata={"tag": ["a"]},
+            multimodal_inputs={"images": ["a.png"]},
+            multimodal_train_inputs={"pixel_values": pixel_values},
+            weight_versions=[WeightVersionsPerCall(spans=[WeightVersionSpan("0", 0, 5)], output_start=0)],
+            rollout_routed_experts=re_arr,
+            rollout_topk_token_ids=topk_ids,
+            rollout_topk_log_probs=topk_lps,
+            rollout_indexer_topk=indexer,
+            rollout_sampling_mask=mask,
+        )
+        original.spec_info.spec_verify_ct = 3
+        original.prefix_cache_info.cached_tokens = 12
+
+        cloned = _clone_sample(original)
+
+        # Mutate every mutable container on original; cloned must stay unaffected.
+        original.tokens.append(99)
+        original.loss_mask[0] = 0
+        original.rollout_log_probs.append(-9.0)
+        original.teacher_log_probs.append(-9.0)
+        original.opd_reverse_kl.append(9.0)
+        original.prompt.append({"role": "assistant", "content": "mut"})
+        original.reward["score"] = 0.0
+        original.metadata["nested"].append(3)
+        original.train_metadata["tag"].append("b")
+        original.multimodal_inputs["images"].append("b.png")
+        original.multimodal_train_inputs["pixel_values"].zero_()
+        original.weight_versions[0].spans.append(WeightVersionSpan("1", 5, 6))
+        original.spec_info.spec_verify_ct = 99
+        original.prefix_cache_info.cached_tokens = 99
+        original.rollout_routed_experts = None
+
+        assert cloned.tokens == [1, 2, 3, 4, 5]
+        assert cloned.loss_mask == [1, 0]
+        assert cloned.rollout_log_probs == [-0.1, -0.2]
+        assert cloned.teacher_log_probs == [-0.3, -0.4]
+        assert cloned.opd_reverse_kl == [0.01, 0.02]
+        assert cloned.prompt == [{"role": "user", "content": "hi"}]
+        assert cloned.reward == {"score": 1.0}
+        assert cloned.metadata["nested"] == [1, 2]
+        assert cloned.metadata["fn"](41) == 42
+        assert cloned.train_metadata == {"tag": ["a"]}
+        assert cloned.multimodal_inputs == {"images": ["a.png"]}
+        assert torch.equal(cloned.multimodal_train_inputs["pixel_values"], torch.ones(2, 3))
+        assert len(cloned.weight_versions[0].spans) == 1
+        assert cloned.spec_info.spec_verify_ct == 3
+        assert cloned.prefix_cache_info.cached_tokens == 12
+
+        # Large immutable replay buffers are shared without duplicating GBs of memory.
+        assert cloned.rollout_routed_experts is re_arr
+        assert cloned.rollout_topk_token_ids is topk_ids
+        assert cloned.rollout_topk_log_probs is topk_lps
+        assert cloned.rollout_indexer_topk is indexer
+        assert cloned.rollout_sampling_mask is mask
+
+    def test_capture_skips_regenerated_inline_replay_without_ownership_checker(self, tmp_path: Path) -> None:
+        """Under --use-output-store, inline replay batches without store refs are discarded by load() anyway."""
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args(use_output_store=True))
+        inline = Sample(
+            index=7,
+            tokens=list(range(1000)),
+            rollout_routed_experts=np.zeros((999, 2, 2), dtype=np.int32),
+        )
+        snapshotter.capture(trainer_model_id=None, rollout_id=3, data=[inline], metadata={"k": "v"})
+
+        assert snapshotter._snapshots == {}
+        snapshotter.save(tmp_path)
+        restored = _RolloutExecutorOutputSnapshotter(args=_args(use_output_store=True))
+        restored.load(tmp_path)
+        assert restored.get(trainer_model_id=None, rollout_id=3) is None
+
+    def test_capture_keeps_only_lightweight_stubs_for_output_store_ref_batches(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Store-ref batches drop tokens/metadata at capture while preserving ref cleanup on restore."""
+        monkeypatch.setattr(dropped, "_dropped", {})
+        sample = sample_owning("stored-key")
+        sample.index = 7
+        sample.tokens = list(range(1000))
+        sample.loss_mask = [1] * 500
+        sample.rollout_log_probs = [-0.1] * 500
+
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args(use_output_store=True))
+        snapshotter.capture(trainer_model_id=None, rollout_id=4, data=[sample], metadata={"heavy": [1, 2, 3]})
+
+        captured_entry = next(iter(snapshotter._snapshots.values()))
+        assert captured_entry.data[0].tokens == []
+        assert captured_entry.data[0].loss_mask is None
+        assert captured_entry.metadata == {}
+        assert captured_entry.data[0].rollout_store_plan is sample.rollout_store_plan
+
+        snapshotter.save(tmp_path)
+        restored = _RolloutExecutorOutputSnapshotter(args=_args(use_output_store=True))
+        restored.load(tmp_path)
+        assert restored.get(trainer_model_id=None, rollout_id=4) is None
+        assert list(take_dropped_refs()) == ["stored-key"]
