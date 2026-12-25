@@ -5381,21 +5381,20 @@ class TestMultimodalTokenSpaceProcessingArgs:
         with pytest.raises(ValueError, match=match):
             _check_multimodal_token_space_processing_args(args, sglang=sglang)
 
-    @pytest.mark.parametrize("train_backend", ["fsdp", "torchtitan"])
-    def test_a_trainer_that_never_consumes_the_rebuilt_features_is_rejected(self, train_backend):
-        """torchtitan has no consumer of multimodal_train_inputs, so it would train on placeholder tokens alone."""
+    def test_fsdp_token_space_is_rejected(self):
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
             inline_media=False,
             rollout_external_engine_addrs=None,
             hf_checkpoint="/ckpt",
-            train_backend=train_backend,
+            train_backend="fsdp",
         )
 
-        with pytest.raises(ValueError, match="Megatron backend only"):
+        with pytest.raises(ValueError, match="Megatron and torchtitan backends only"):
             _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
 
-    def test_supported_settings_pass(self):
+    @pytest.mark.parametrize("train_backend", ["megatron", "torchtitan"])
+    def test_supported_settings_pass(self, train_backend):
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
             inline_media=False,
@@ -5403,7 +5402,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
             trainer_mm_processor_worker_num=1,
             trainer_mm_io_worker_num=0,
             hf_checkpoint="/ckpt",
-            train_backend="megatron",
+            train_backend=train_backend,
         )
 
         _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))

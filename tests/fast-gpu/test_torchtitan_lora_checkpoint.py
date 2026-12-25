@@ -627,6 +627,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
     trainer = SimpleNamespace(
         step=0,
         model_parts=[],
+        frozen_vision_towers=[],
         optimizers=SimpleNamespace(optimizers=[]),
         align_token_side_channel=None,
         configure_loss_reduction=lambda *, gather_cp_logits: None,
