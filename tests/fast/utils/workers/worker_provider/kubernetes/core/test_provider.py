@@ -313,29 +313,14 @@ class TestWatchCells:
 
 
 class TestWatchedPods:
-    def test_asks_the_apiserver_only_for_the_pools_it_was_built_for(self):
-        """A run holds every pool_id's pods, and streaming all of them into every component would not scale."""
+    def test_watches_the_whole_release_even_when_built_for_some_pools(self):
+        """A pool it was built for can be hosted in another pool's pods, so no pool label can narrow the watch."""
         api = FakePodApi(pods=[make_pod(name="engine-0-0")])
         provider = _provider(api, worker_ports={"engine": {"primary": 8000}, "router": {"primary": 9000}})
 
         asyncio.run(_run_watch(provider, []))
 
-        assert all(
-            selector == f"{SELECTOR},{DEFAULT_LABEL_KEYS.pool_id} in (engine)" for selector in api.selectors
-        ), api.selectors
-
-    def test_names_every_pool_it_watches_in_one_selector(self):
-        """One component may watch several specs, and each extra watch is another stream to the apiserver."""
-        api = FakePodApi(pods=[make_pod(name="engine-0-0")])
-        provider = _provider(
-            api,
-            worker_ports={"engine": {"primary": 8000}, "router": {"primary": 9000}},
-            pool_ids=("router", "engine"),
-        )
-
-        asyncio.run(_run_watch(provider, []))
-
-        assert api.selectors[0] == f"{SELECTOR},{DEFAULT_LABEL_KEYS.pool_id} in (engine,router)"
+        assert set(api.selectors) == {SELECTOR}
 
     def test_a_provider_over_no_pool_asks_for_no_pod_at_all(self):
         """A train-only run still builds the controller, and it must not end up watching the whole release."""

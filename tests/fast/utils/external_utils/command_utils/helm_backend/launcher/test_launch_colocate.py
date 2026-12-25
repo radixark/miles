@@ -1,4 +1,6 @@
+import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +22,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.command_wrap
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import MooncakeInfo
 from miles.utils.external_utils.command_utils.helm_backend.naming import ReleaseName
 from miles.utils.external_utils.command_utils.helm_backend.orchestrator import state as orchestrator_state
-from miles.utils.workers.types import DeployComponent
+from miles.utils.workers.types import DeployComponent, KubernetesColocateMode
 from miles.utils.workers.worker_spec import DEFAULT_RPC_PORT_INFO, PortInfo, SchedulingSpec
 
 RUN_ID = "260101-000000-000"
@@ -124,9 +126,16 @@ def _stub_helm(monkeypatch, *, failing_command: str | None = None) -> list[list[
     return issued
 
 
-def _launch(monkeypatch, sandbox: Path, *, colocate: bool, specs: list[Any], failing_command: str | None = None):
+def _launch(
+    monkeypatch,
+    sandbox: Path,
+    *,
+    colocate_mode: KubernetesColocateMode | None,
+    specs: list[Any],
+    failing_command: str | None = None,
+):
     _stub_helm(monkeypatch, failing_command=failing_command)
-    _stub_launch_inputs(monkeypatch, specs=specs, colocate=colocate)
+    _stub_launch_inputs(monkeypatch, specs=specs, colocate_mode=colocate_mode)
 
     return entrypoint.execute_train(
         request=_request(),
@@ -142,34 +151,103 @@ def _written_values(sandbox: Path) -> dict[str, Any]:
     return yaml.safe_load(written[0].read_text())
 
 
-def _stub_launch_inputs(monkeypatch, *, specs, colocate: bool = False) -> None:
+def _stub_launch_inputs(monkeypatch, *, specs, colocate_mode: KubernetesColocateMode | None = None) -> None:
     monkeypatch.setattr(entrypoint, "compute_specs", lambda args: specs)
     monkeypatch.setattr(
         entrypoint,
         "parse_args",
-        lambda: LauncherArgs(colocate=colocate),
+        lambda: LauncherArgs(kubernetes_colocate_mode=colocate_mode.value if colocate_mode is not None else None),
     )
     monkeypatch.setattr(MooncakeInfo, "plan_of_args", staticmethod(lambda args: None))
     monkeypatch.setattr(entrypoint, "_compute_orchestrator_command", launcher_args_orchestrator_command)
+    monkeypatch.setattr(entrypoint, "_dump_args_for_trainer_pod", lambda args: {"seed": 1234})
     monkeypatch.setattr(entrypoint, "_follow_until_finished", lambda **kwargs: None)
 
 
-class TestColocateReachesTheValues:
-    def test_a_colocated_run_writes_the_colocate_section(self, monkeypatch, tmp_path):
+class TestSamePodModeReachesTheValues:
+    def test_a_colocated_run_hosts_its_engines_in_the_trainer_pods(self, monkeypatch, tmp_path):
+        """The engines share the trainer's gpus, which Kubernetes gives to one pod, so they get no pods of their own."""
+        specs = [
+            _engine(num_cells=4, gpus_per_worker_slot=8, workers_per_cell=1),
+            _trainer(num_cells=1, workers_per_cell=32),
+        ]
+
+        _launch(monkeypatch, tmp_path, colocate_mode=KubernetesColocateMode.SAME_POD, specs=specs)
+
+        run = _written_values(tmp_path)["run"]
+        (trainer,) = run["trainerEngines"]
+        layout = json.loads(trainer["hostedLayout"])
+        assert not run.get("inferenceEngines")
+        assert "colocate" not in run
+        assert (layout["gpus_per_trainer_pod"], layout["pods_per_trainer_cell"]) == (8, 4)
+        assert [pool["pool_id"] for pool in layout["pools"]] == ["inference-engine-0-0"]
+        assert trainer["command"][:3] == [sys.executable, "-m", "miles.utils.workers.serving.hosted_pod"]
+
+    def test_a_disaggregated_colocated_run_hosts_every_pool_at_its_own_offset(self, monkeypatch, tmp_path):
+        """Prefill and decode both sit on the trainer's gpus, and only their offsets say which pods."""
+        specs = [
+            _engine(num_cells=2, gpus_per_worker_slot=8, workers_per_cell=1, name="inference-engine-0-0"),
+            _engine(
+                num_cells=2,
+                gpus_per_worker_slot=8,
+                workers_per_cell=1,
+                name="inference-engine-0-1",
+                gpu_offset=16,
+            ),
+            _trainer(num_cells=1, workers_per_cell=32),
+        ]
+
+        _launch(monkeypatch, tmp_path, colocate_mode=KubernetesColocateMode.SAME_POD, specs=specs)
+
+        (trainer,) = _written_values(tmp_path)["run"]["trainerEngines"]
+        assert [(pool["pool_id"], pool["gpu_offset"]) for pool in json.loads(trainer["hostedLayout"])["pools"]] == [
+            ("inference-engine-0-0", 0),
+            ("inference-engine-0-1", 16),
+        ]
+
+    def test_a_plain_run_keeps_its_engines_in_pods_of_their_own(self, monkeypatch, tmp_path):
+        """A disaggregated run's engines hold their own gpus, so nothing may fold them into the trainer."""
+        specs = [
+            _engine(num_cells=4, gpus_per_worker_slot=8, workers_per_cell=1),
+            _trainer(num_cells=2, workers_per_cell=16),
+        ]
+
+        _launch(monkeypatch, tmp_path, colocate_mode=None, specs=specs)
+
+        run = _written_values(tmp_path)["run"]
+        assert [engine["name"] for engine in run["inferenceEngines"]] == ["inference-engine-0-0"]
+        assert "hostedLayout" not in run["trainerEngines"][0]
+
+    def test_an_unsupported_layout_stops_the_launch(self, monkeypatch, tmp_path):
+        """Engines die with the trainer pods that host them, so a second trainer cell must fail before installing."""
+        specs = [
+            _engine(num_cells=2, gpus_per_worker_slot=8, workers_per_cell=1),
+            _trainer(num_cells=2, workers_per_cell=8),
+        ]
+
+        with pytest.raises(AssertionError, match="one trainer cell"):
+            _launch(monkeypatch, tmp_path, colocate_mode=KubernetesColocateMode.SAME_POD, specs=specs)
+
+
+class TestPairingModeReachesTheValues:
+    def test_a_paired_run_writes_the_colocate_section_and_hosts_no_engine(self, monkeypatch, tmp_path):
         """Everything colocate does hangs off this section, so a launcher that omits it disables the feature."""
         specs = [
             _engine(num_cells=4, gpus_per_worker_slot=8, workers_per_cell=1),
             _trainer(num_cells=2, workers_per_cell=16),
         ]
 
-        _launch(monkeypatch, tmp_path, colocate=True, specs=specs)
+        _launch(monkeypatch, tmp_path, colocate_mode=KubernetesColocateMode.PAIRING, specs=specs)
 
-        colocate = _written_values(tmp_path)["run"]["colocate"]
+        run = _written_values(tmp_path)["run"]
+        colocate = run["colocate"]
 
         assert colocate["namespace"] == NAMESPACE
         assert colocate["release"] == RELEASE
         assert colocate["trainer_pool_id"] == "trainer-engine-actor"
         assert [pool["pool_id"] for pool in colocate["inference_pools"]] == ["inference-engine-0-0"]
+        assert [engine["name"] for engine in run["inferenceEngines"]] == ["inference-engine-0-0"]
+        assert "hostedLayout" not in run["trainerEngines"][0]
 
     def test_a_disaggregated_colocated_run_writes_every_pool_with_its_own_offset(self, monkeypatch, tmp_path):
         """Prefill and decode both sit on the trainer's gpus, and only their offsets say which nodes."""
@@ -185,7 +263,7 @@ class TestColocateReachesTheValues:
             _trainer(num_cells=2, workers_per_cell=16),
         ]
 
-        _launch(monkeypatch, tmp_path, colocate=True, specs=specs)
+        _launch(monkeypatch, tmp_path, colocate_mode=KubernetesColocateMode.PAIRING, specs=specs)
 
         pools = _written_values(tmp_path)["run"]["colocate"]["inference_pools"]
 
@@ -201,7 +279,7 @@ class TestColocateReachesTheValues:
             _trainer(num_cells=2, workers_per_cell=16),
         ]
 
-        _launch(monkeypatch, tmp_path, colocate=False, specs=specs)
+        _launch(monkeypatch, tmp_path, colocate_mode=None, specs=specs)
 
         assert "colocate" not in _written_values(tmp_path)["run"]
 
@@ -213,7 +291,7 @@ class TestColocateReachesTheValues:
         ]
 
         with pytest.raises(pydantic.ValidationError, match="colocate"):
-            _launch(monkeypatch, tmp_path, colocate=True, specs=specs)
+            _launch(monkeypatch, tmp_path, colocate_mode=KubernetesColocateMode.PAIRING, specs=specs)
 
 
 class TestFailedUpgradeKeepsThePreviousVerdict:
@@ -227,7 +305,7 @@ class TestFailedUpgradeKeepsThePreviousVerdict:
         specs = [_trainer(num_cells=1, workers_per_cell=8)]
 
         with pytest.raises(subprocess.CalledProcessError):
-            _launch(monkeypatch, tmp_path, colocate=False, specs=specs, failing_command="helm upgrade")
+            _launch(monkeypatch, tmp_path, colocate_mode=None, specs=specs, failing_command="helm upgrade")
 
         state = orchestrator_state.OrchestratorState.read(state_file)
         assert (state.status, state.exit_code) == (orchestrator_state.OrchestratorStatus.EXITED, 7)
