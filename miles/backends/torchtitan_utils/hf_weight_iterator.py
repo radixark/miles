@@ -120,7 +120,8 @@ def hf_weights(
         if offloaded:
             for part in trainer.model_parts:
                 part.cpu()
-            torch.accelerator.empty_cache()
+            if torch.accelerator.is_available():
+                torch.accelerator.empty_cache()
 
 
 def hf_adapter_weights(trainer, *, complete_across_pp: bool) -> Iterator[tuple[str, torch.Tensor]]:

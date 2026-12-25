@@ -297,12 +297,11 @@ class DistributedOptimizerMembers:
         # all-gather: NCCL sets up that collective's buffers on first use with its own CUDA allocation, which fails
         # when the cache holds the free memory (resuming Inkling 2 Small LoRA on 16 H200 GPUs: "NCCL WARN Cuda failure
         # 'out of memory'" here on all 16 ranks). A fresh run reaches its first all-gather after load_model_state's
-        # clear_memory(). Not clear_memory() itself: its device synchronize fails when no device is visible, while
-        # empty_cache() only returns blocks that are already free and does nothing before the allocator is first used
-        # (CPU tests).
+        # clear_memory(). CPU-only PyTorch builds can raise even when empty_cache checks allocator initialization.
         del pieces_by_param
         gc.collect()
-        torch.accelerator.empty_cache()
+        if torch.accelerator.is_available():
+            torch.accelerator.empty_cache()
         for chunk in self._model:
             chunk.start_param_sync(force_sync=True)
 
