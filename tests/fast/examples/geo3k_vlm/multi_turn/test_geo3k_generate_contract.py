@@ -282,7 +282,9 @@ async def test_a_response_past_max_seq_len_is_trimmed_to_it(monkeypatch: pytest.
     env = SimpleNamespace(reset=Mock(), close=Mock())
     sample = Sample(prompt="question", tokens=[10], loss_mask=[], rollout_log_probs=[])
 
-    async def infer(url, sample, sampling_params, image_data, mm_token_expansion_start_len, *, args):
+    async def infer(
+        url, sample, sampling_params, image_data, mm_token_expansion_start_len, *, args, replay_buffers=None
+    ):
         assert sampling_params["max_new_tokens"] == 3
         sample.tokens = [10, 11, 12]
         return "answer", [20, 21, 22], [-0.1, -0.2, -0.3], "length"
@@ -319,7 +321,9 @@ async def test_an_observation_whose_media_leaves_no_room_is_rolled_back(
     )
     answers = iter([([20], [-0.2]), ([40], [-0.4])])
 
-    async def infer(url, sample, sampling_params, image_data, mm_token_expansion_start_len, *, args):
+    async def infer(
+        url, sample, sampling_params, image_data, mm_token_expansion_start_len, *, args, replay_buffers=None
+    ):
         if sample.tokens == [10, 20, 30, 31]:
             expanded = {"prompt_token_ids": [10, 20, 30, 9, 9, 9, 9, 9, 9, 31]}
             adopt_expanded_prompt_ids(sample, {"return_prompt_token_ids": True}, expanded)

@@ -8,6 +8,7 @@ from copy import deepcopy
 
 from miles.ray.rollout.debug_data import records_conversations
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
+from miles.rollout.generate_utils.chunked_replay import ChunkedReplayBuffers, run_in_rollout_cpu_executor
 from miles.rollout.generate_utils.generate_endpoint_utils import (
     compute_prompt_ids_from_sample,
     compute_request_payload,
@@ -22,7 +23,6 @@ from miles.rollout.generate_utils.tool_call_utils import (
 from miles.router.dynamo.api_client import post_generate
 from miles.utils.function_registry import load_function
 from miles.utils.lifecycle import TrajectoryLifecycle
-from miles.utils.routed_experts import num_forwarded_rows
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:
@@ -46,9 +46,12 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
 
     # ----------------------- Initial prompts -------------------------
 
-    prompt_tokens_ids = compute_prompt_ids_from_sample(input.state, sample, tools=tool_specs)
+    prompt_tokens_ids = await run_in_rollout_cpu_executor(
+        compute_prompt_ids_from_sample, input.state, sample, tools=tool_specs
+    )
 
     sample.tokens = prompt_tokens_ids.copy()
+    replay_buffers = ChunkedReplayBuffers.from_sample(sample)
 
     for _turn in range(args.generate_max_turns):
         # ----------------------- Call inference endpoint -------------------------
@@ -61,7 +64,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             kv_cache_namespace=sample.kv_cache_namespace,
             request_priority=sample.request_priority,
             # padded tool-observation rows are left for this forward to fill
-            routed_experts_start_len=num_forwarded_rows(sample.rollout_routed_experts),
+            routed_experts_start_len=replay_buffers.routed_experts_forwarded_rows,
         )
         if payload is None:
             sample.status = halt_status
@@ -75,7 +78,13 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             tokens = output.get("meta_info", {}).get("completion_tokens", "")
             sink.gen_span(sample, gen_t0, time.time(), turn=_turn + 1, detail=str(tokens))
         await update_sample_from_response(
-            args, sample, payload=payload, output=output, update_loss_mask=True, tokenizer=tokenizer
+            args,
+            sample,
+            payload=payload,
+            output=output,
+            update_loss_mask=True,
+            tokenizer=tokenizer,
+            replay_buffers=replay_buffers,
         )
         if record_trajectory:
             trajectory.append({"role": "assistant", "content": output["text"]})
@@ -94,11 +103,18 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         tool_messages = await execute_tool_calls(tool_calls, execute_tool_function)
         if sink is not None:
             sink.tool_span(sample, tool_t0, time.time(), turn=_turn + 1, detail=f"{len(tool_calls)} calls")
-        update_sample_with_tool_responses(sample, tool_messages, tokenizer=tokenizer)
+        await run_in_rollout_cpu_executor(
+            update_sample_with_tool_responses,
+            sample,
+            tool_messages,
+            tokenizer=tokenizer,
+            replay_buffers=replay_buffers,
+        )
         if record_trajectory:
             trajectory.extend(tool_messages)
             sample.metadata["messages"] = list(trajectory)
 
+    await run_in_rollout_cpu_executor(replay_buffers.materialize, sample)
     return GenerateFnOutput(samples=sample)
 
 

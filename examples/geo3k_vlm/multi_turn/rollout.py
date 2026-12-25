@@ -13,6 +13,7 @@ from examples.geo3k_vlm.multi_turn.base_env import BaseInteractionEnv
 
 # When executed as a module: python -m examples.geo3k_vlm.multi_turn.rollout
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
+from miles.rollout.generate_utils.chunked_replay import ChunkedReplayBuffers, run_in_rollout_cpu_executor
 from miles.rollout.generate_utils.generate_endpoint_utils import (
     adopt_expanded_prompt_ids,
     get_routed_experts_from_response,
@@ -216,7 +217,14 @@ def _prepare_start_state(sample: Sample, state, processor, args: Any, sampling_p
 
 
 async def _run_inference_step(
-    url: str, sample: Sample, sampling_params: dict, image_data, mm_token_expansion_start_len: int | None, *, args
+    url: str,
+    sample: Sample,
+    sampling_params: dict,
+    image_data,
+    mm_token_expansion_start_len: int | None,
+    *,
+    args,
+    replay_buffers: ChunkedReplayBuffers | None = None,
 ):
     payload = {
         "input_ids": sample.tokens,
@@ -228,7 +236,11 @@ async def _run_inference_step(
     if image_data:
         payload["image_data"] = image_data
     record_routed_experts = mm_token_expansion_start_len is not None and args.use_rollout_routing_replay
-    held_rows = 0 if sample.rollout_routed_experts is None else len(sample.rollout_routed_experts)
+    held_rows = (
+        replay_buffers.routed_experts_forwarded_rows
+        if replay_buffers is not None
+        else (0 if sample.rollout_routed_experts is None else len(sample.rollout_routed_experts))
+    )
     if mm_token_expansion_start_len is not None:
         payload.update(token_space_request_fields(mm_token_expansion_start_len))
         payload["return_routed_experts"] = args.use_rollout_routing_replay
@@ -242,10 +254,16 @@ async def _run_inference_step(
     if record_routed_experts and "routed_experts" in output["meta_info"]:
         meta_info = output["meta_info"]
         new_rows = meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1 - held_rows
-        patch = get_routed_experts_from_response(args, output, new_rows)
-        sample.rollout_routed_experts = (
-            patch if sample.rollout_routed_experts is None else np.concatenate([sample.rollout_routed_experts, patch])
-        )
+        patch = await run_in_rollout_cpu_executor(get_routed_experts_from_response, args, output, new_rows)
+        if patch is not None:
+            if replay_buffers is not None:
+                replay_buffers.append_routed_experts(patch)
+            else:
+                sample.rollout_routed_experts = (
+                    patch
+                    if sample.rollout_routed_experts is None
+                    else np.concatenate([sample.rollout_routed_experts, patch])
+                )
     response_text = output["text"]
     if "output_token_logprobs" in output["meta_info"]:
         new_tokens = [item[1] for item in output["meta_info"]["output_token_logprobs"]]
@@ -371,7 +389,15 @@ def _update_budget(budget, consumed: int):
     return budget - consumed
 
 
-def _finalize_sample(sample: Sample, tokenizer, response_tokens, multimodal_train_inputs_buffer):
+def _finalize_sample(
+    sample: Sample,
+    tokenizer,
+    response_tokens,
+    multimodal_train_inputs_buffer,
+    replay_buffers: ChunkedReplayBuffers | None = None,
+):
+    if replay_buffers is not None:
+        replay_buffers.materialize(sample)
     sample.multimodal_train_inputs = _merge_multimodal_train_inputs(multimodal_train_inputs_buffer)
     sample.response = tokenizer.decode(response_tokens, skip_special_tokens=False)
     sample.response_length = len(response_tokens)
@@ -394,9 +420,11 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     current_image_data, response_tokens, budget, multimodal_train_inputs_buffer = _prepare_start_state(
         sample, state, processor, args, sampling_params
     )
+    replay_buffers = ChunkedReplayBuffers.from_sample(sample)
     try:
         env.reset()
         if budget is not None and budget <= 0:
+            await run_in_rollout_cpu_executor(replay_buffers.materialize, sample)
             sample.status = Sample.Status.TRUNCATED
             return GenerateFnOutput(samples=sample)
 
@@ -408,7 +436,13 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
 
             tokens_before_expansion = len(sample.tokens)
             response_text, new_response_tokens, new_response_log_probs, finish_type = await _run_inference_step(
-                url, sample, cur_sampling_params, current_image_data, mm_token_expansion_start_len, args=args
+                url,
+                sample,
+                cur_sampling_params,
+                current_image_data,
+                mm_token_expansion_start_len,
+                args=args,
+                replay_buffers=replay_buffers,
             )
             if num_expanded_tokens := len(sample.tokens) - tokens_before_expansion:
                 # SGLang expanded the prompt, or on a later turn the latest observation inside the response.
@@ -435,7 +469,9 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
                 break
 
             obs_prompt_ids, obs_image_data, obs_multimodal_inputs, obs_multimodal_train_inputs, done = (
-                _process_env_step(env, response_text, state.tokenizer, processor, args, sample.metadata)
+                await run_in_rollout_cpu_executor(
+                    _process_env_step, env, response_text, state.tokenizer, processor, args, sample.metadata
+                )
             )
             if done:
                 sample.status = Sample.Status.COMPLETED
@@ -474,7 +510,14 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
                 break
 
         return GenerateFnOutput(
-            samples=_finalize_sample(sample, state.tokenizer, response_tokens, multimodal_train_inputs_buffer)
+            samples=await run_in_rollout_cpu_executor(
+                _finalize_sample,
+                sample,
+                state.tokenizer,
+                response_tokens,
+                multimodal_train_inputs_buffer,
+                replay_buffers,
+            )
         )
     finally:
         try:
