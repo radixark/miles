@@ -45,6 +45,8 @@ class TorchtitanArgs(FSDPArgs):
     # with --optimizer-cpu-offload: fp32 params and grads stay on the device and only the AdamW update runs on the host,
     # one grad copy down and one param copy up per step (host_adamw.py); without it they live on the host too
     titan_params_on_device: bool = False
+    # read the HF checkpoint with os.preadv of each rank's row ranges instead of mmap page faults (network filesystems)
+    titan_hf_pread_reader: bool = False
 
 
 def build_torchtitan_parser(extra_args_provider=None):

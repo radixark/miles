@@ -633,6 +633,15 @@ state-dict adapter, over IPC when the engines are colocated and over NCCL broadc
 are not. `--fully-async` works, and requires the disaggregated layout, since generation
 continues while training runs.
 
+The HF checkpoint load plans each rank's reads on that rank (no gather of every rank's plan to
+rank 0); ranks then wait for each other up to `--distributed-timeout-minutes`.
+`--titan-hf-pread-reader` reads each rank's row ranges with `os.preadv` (16 threads, 64 MiB
+pieces) instead of torch's mmap reader, whose page faults become many small reads on a network
+filesystem such as gcsfuse. It reads in batches of up to 1 GiB of buffers and 16 open files per
+rank; a single row block larger than 1 GiB is read alone in its own batch. It reads whole rows
+of a tensor sharded on a later dimension, so it can read more bytes than mmap; it does not apply
+to quantized checkpoint readers.
+
 Checkpoints are torchtitan's, written under `--save`; a resumed run picks up the trainer's
 own step counter. Resuming needs `--ci-disable-weight-update-checker` if `--ci-test` is on,
 because that check compares the engine against the original HF checkpoint.

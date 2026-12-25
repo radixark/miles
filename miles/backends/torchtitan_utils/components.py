@@ -1,10 +1,11 @@
 import logging
 from dataclasses import dataclass
+from datetime import timedelta
 
-import torch.distributed.checkpoint as dcp
 from torchtitan.components.checkpointer import MODEL, CheckpointManager
 
 from miles.backends.torchtitan_utils import lora_names
+from miles.backends.torchtitan_utils.hf_checkpoint_load import load_hf_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -12,7 +13,15 @@ logger = logging.getLogger(__name__)
 class TiedCheckpointManager(CheckpointManager):
     @dataclass(kw_only=True, slots=True)
     class Config(CheckpointManager.Config):
-        pass
+        # --titan-hf-pread-reader
+        hf_pread_reader: bool = False
+        # --distributed-timeout-minutes
+        dist_timeout_minutes: int
+
+    def __init__(self, config: Config, **kwargs) -> None:
+        super().__init__(config, **kwargs)
+        self.hf_pread_reader = config.hf_pread_reader
+        self.dist_timeout = timedelta(minutes=config.dist_timeout_minutes)
 
     def _load_checkpoint(self, states, checkpoint_id, *, from_hf, from_quantized):
         if not from_hf:
@@ -35,5 +44,10 @@ class TiedCheckpointManager(CheckpointManager):
                 )
                 hf_state = {k: v for k, v in hf_state.items() if k in available}
 
-        dcp.load(hf_state, storage_reader=self.sd_adapter.get_hf_storage_reader(checkpoint_id, from_quantized))
+        load_hf_checkpoint(
+            hf_state,
+            lambda: self.sd_adapter.get_hf_storage_reader(checkpoint_id, from_quantized),
+            pread=self.hf_pread_reader,
+            timeout=self.dist_timeout,
+        )
         states[MODEL].load_state_dict(self.sd_adapter.from_hf(hf_state, is_quantized_layout=from_quantized))
