@@ -42,6 +42,10 @@ class _FakeController:
         self.port = port
         self.registered: set[str] = set()
         self.transfers: list[dict] = []
+        self.plan_cache_clears = 0
+
+    def clear_plan_cache(self) -> None:
+        self.plan_cache_clears += 1
 
     def get_registered_units(self) -> set[str]:
         return set(self.registered)
@@ -78,6 +82,10 @@ class _FakeSynchronizer:
     def unbind_weights(self) -> None:
         self.bound = None
         self.events.append("unbind")
+
+    def shutdown(self) -> None:
+        self.bound = None
+        self.events.append("shutdown")
 
 
 class _FakeEngine:
@@ -599,6 +607,7 @@ def test_transfer_wait_timeout_marks_cells_errored_or_raises(enable_ft: bool) ->
             assert isinstance(exc_info.value.__cause__, TimeoutError)
     assert created_ws[0].events == ["unbind"]
     assert protocol._collected_weights == []
+    assert protocol.include_checkpoint_towers is True
 
 
 def test_pick_data_endpoint_raises_on_error_and_falls_back_when_empty() -> None:
@@ -647,3 +656,62 @@ def test_bind_registration_failure_unbinds_and_does_not_cache_signature() -> Non
     assert created_ws[0].events == ["unbind"]
     assert protocol._signature is None
     assert protocol._collected_weights == []
+    assert protocol.include_checkpoint_towers is True
+
+
+def test_checkpoint_towers_skipped_after_sync1_and_reset_on_reconnect() -> None:
+    """Sync #1 sends towers, Sync #2 shrinks manifest (re-init + clear_plan_cache + shutdown), Sync #3 reuses, connect resets."""
+    ctrl = _FakeController()
+    eng = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(_tpu_sync_args())
+    assert protocol.include_checkpoint_towers is True
+
+    def _connect() -> None:
+        protocol.connect(
+            rollout_engines=[eng],
+            engine_gpu_counts=[4],
+            engine_gpu_offsets=[0],
+            engine_cell_ids=["cell-0"],
+            parallel_state=None,
+            placement=protocol.required_placement,
+            selector="all",
+        )
+
+    _connect()
+    base = ("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))
+    tower = ("model.visual.blocks.0.weight", torch.ones(2, 2, dtype=torch.bfloat16))
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+
+        # Sync #1: includes tower -> init_receiver called with 2 tensors.
+        assert protocol.include_checkpoint_towers is True
+        _run_sync(protocol, [[base, tower]], version=1)
+        assert protocol.include_checkpoint_towers is False
+        assert len(created_ws) == 1
+        assert ctrl.plan_cache_clears == 0
+        init_calls = [p for h, p in eng.calls if h == "tpu_sync.init_receiver"]
+        assert len(init_calls) == 1 and set(init_calls[0]["weight_shapes"]) == {base[0], tower[0]}
+
+        # Sync #2: skips tower -> shuts down old ws, clears plan cache, re-runs init_receiver with 1 tensor.
+        _run_sync(protocol, [[base]], version=2)
+        assert len(created_ws) == 2
+        assert "shutdown" in created_ws[0].events
+        assert ctrl.plan_cache_clears == 1
+        init_calls = [p for h, p in eng.calls if h == "tpu_sync.init_receiver"]
+        assert len(init_calls) == 2 and set(init_calls[1]["weight_shapes"]) == {base[0]}
+
+        # Sync #3: same manifest -> reuses ws, no extra init_receiver or clear_plan_cache.
+        _run_sync(protocol, [[base]], version=3)
+        assert len(created_ws) == 2
+        assert ctrl.plan_cache_clears == 1
+        assert len([h for h, _ in eng.calls if h == "tpu_sync.init_receiver"]) == 2
+
+        # Reconnect resets tower tracking and triggers full re-registration on next sync.
+        _connect()
+        assert protocol.include_checkpoint_towers is True
+        _run_sync(protocol, [[base, tower]], version=4)
+        assert protocol.include_checkpoint_towers is False
+        assert len([h for h, _ in eng.calls if h == "tpu_sync.init_receiver"]) == 3

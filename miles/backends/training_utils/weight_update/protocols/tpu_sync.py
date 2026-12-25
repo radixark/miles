@@ -119,6 +119,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._controller = None
         self._controller_server = None
         self._receivers_registered = False
+        self._registered_manifest: tuple[tuple[str, tuple[int, ...], str], ...] | None = None
+        self._checkpoint_towers_synced = False
         self._sync_counter = 0
         self._collected_weights: list[_LocalWeight] = []
         self._iter_t0: float | None = None
@@ -139,6 +141,14 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self.is_sender = True
         self._engine_tp_sizes = dict(zip(engine_cell_ids, engine_gpu_counts or (), strict=True))
         self._receivers_registered = False
+        self._registered_manifest = None
+        self._checkpoint_towers_synced = False
+
+    @property
+    def include_checkpoint_towers(self) -> bool:
+        # tpu-sync is strictly disaggregated (protocol_registry routes --colocate to CUDA IPC, and external
+        # engines never offload weights), so frozen checkpoint towers only need to be sent once per connect/reconnect.
+        return not self._checkpoint_towers_synced
 
     def begin_sync(
         self,
@@ -205,6 +215,17 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                     )
             dist.barrier(group=get_gloo_group())
             t_push = time.perf_counter()
+            if not self._checkpoint_towers_synced:
+                # _push() swallows transfer TimeoutError after marking every participating engine errored,
+                # so only mark towers synced when all ranks sent weights and at least one engine remains healthy.
+                synced = [
+                    dist.get_rank() == 0
+                    and bool(local_weights)
+                    and any(not updater.is_errored for updater in self.cell_updaters_of_cell_id.values())
+                ]
+                dist.broadcast_object_list(synced, src=0, group=get_gloo_group())
+                if synced[0]:
+                    self._checkpoint_towers_synced = True
         finally:
             # Release trainer HBM holds immediately after the transfer completes (or fails).
             if self._weights_bound and self._synchronizer is not None:
@@ -260,6 +281,10 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             self._synchronizer.bind_weights(tensors)
             self._weights_bound = True
             return
+        if self._synchronizer is not None:
+            self._synchronizer.shutdown()
+            self._synchronizer = None
+            self._signature = None
         bind_ip = NodeProbeMixin._get_node_ip()
         self._synchronizer = _new_weight_synchronizer(tensors, parallelism=self._parallelism, bind_ip=bind_ip)
         self._weights_bound = True
@@ -290,7 +315,12 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             raise RuntimeError("[tpu-sync] no healthy rollout engines available for weight sync")
         t_init0 = time.perf_counter()
         just_initialized = False
-        if not self._receivers_registered:
+        manifest = tuple((name, tuple(weight_shapes[name]), weight_dtypes[name]) for name in sorted(weight_shapes))
+        if not self._receivers_registered or self._registered_manifest != manifest:
+            if self._receivers_registered:
+                self._controller.clear_plan_cache()
+            self._receivers_registered = False
+            self._registered_manifest = None
             updaters = _call_engines(
                 updaters,
                 "tpu_sync.init_receiver",
@@ -306,6 +336,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 flush_cache=False,
             )
             self._receivers_registered = True
+            self._registered_manifest = manifest
             just_initialized = True
         timings["tpu_sync/init_receiver_s"] = time.perf_counter() - t_init0
 

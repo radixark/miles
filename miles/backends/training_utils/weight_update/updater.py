@@ -251,6 +251,10 @@ class WeightUpdater:
         records_checksums = protocol.is_sender and (driver or not self._hf_weight_iterator.placement.gather_pp)
         with timer("update_weights_implementation"):
             pbar = tqdm(desc=f"[{protocol.group_name}] Update weights", total=0) if protocol.is_sender else None
+            # An HF engine-weights export writes a full checkpoint, so keep frozen towers even if engines have them.
+            include_checkpoint_towers = protocol.include_checkpoint_towers or (
+                writer is not None and writer.consumes_buckets
+            )
             for index, bucket in enumerate(
                 self._hf_weight_iterator.iter_hf_weights(
                     self.weights_getter(),
@@ -258,6 +262,7 @@ class WeightUpdater:
                     adapters=adapters,
                     # an hf export needs the converted tensors on every rank, not only on the senders
                     materialize=protocol.is_sender or (writer is not None and writer.consumes_buckets),
+                    include_checkpoint_towers=include_checkpoint_towers,
                 )
             ):
                 if writer is not None:

@@ -89,7 +89,7 @@ class _StubIterator(HfWeightIteratorBase):
         self._base = base
         self.export_calls = []
 
-    def _iter_hf_param_units(self, weights, *, materialize):
+    def _iter_hf_param_units(self, weights, *, materialize, include_checkpoint_towers: bool = True):
         for pair in self._base:
             yield [pair]
 

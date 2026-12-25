@@ -109,7 +109,7 @@ class TestPpLocalAdapterUnits:
         from miles.backends.megatron_utils.update_weight import hf_weight_iterator as module
 
         class _Stage(module.MegatronHfWeightIteratorBase):
-            def _iter_hf_param_units(self, weights, *, materialize):
+            def _iter_hf_param_units(self, weights, *, materialize, include_checkpoint_towers: bool = True):
                 yield from ()
 
             def _iter_pp_local_lora(self, adapter):
@@ -164,7 +164,7 @@ class TestPpLocalAdapterUnits:
         produced = []
 
         class _Streaming(module.MegatronHfWeightIteratorBase):
-            def _iter_hf_param_units(self, weights, *, materialize):
+            def _iter_hf_param_units(self, weights, *, materialize, include_checkpoint_towers: bool = True):
                 yield from ()
 
             def _iter_pp_local_lora(self, adapter):
@@ -257,7 +257,7 @@ def _stream_pp_adapter_worker(rank: int, world_size: int, port: int) -> None:
                 self.placement = WeightUpdatePlacement(gather_pp=True)
                 self._my_chunks = my_chunks
 
-            def _iter_hf_param_units(self, weights, *, materialize):
+            def _iter_hf_param_units(self, weights, *, materialize, include_checkpoint_towers: bool = True):
                 yield from ()
 
             def _iter_pp_local_lora(self, adapter):
