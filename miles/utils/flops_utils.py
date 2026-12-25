@@ -98,15 +98,22 @@ class ModelFlops:
         """Forward FLOPs of packed sequences of these lengths (causal attention within each)."""
         return _sequence_flops(seq_lens, self.per_token, self.key_terms)
 
-    def train_flops(self, seq_lens: Iterable[int], trains_indexers: bool = False) -> float:
+    def train_flops(
+        self, seq_lens: Iterable[int], trains_indexers: bool = False, trains_weights: bool = True
+    ) -> float:
         """Forward plus backward FLOPs: backward is twice the forward, except for an indexer
-        that has no training loss of its own, which runs forward only."""
+        that has no training loss of its own, which runs forward only. With frozen weights
+        (LoRA, whose adapters are not counted) the per-token work, taken as weight matmuls,
+        skips its weight gradients and costs two forwards; attention over keys still costs three."""
         seq_lens = list(seq_lens)
-        total = 3 * self.fwd_flops(seq_lens)
+        tokens = sum(seq_lens)
+        per_token_passes = 3 if trains_weights else 2
+        total = per_token_passes * tokens * self.per_token + 3 * _sequence_flops(seq_lens, 0.0, self.key_terms)
         if trains_indexers:
             return total
         indexer_per_token = sum(layer.indexer_per_token for layer in self.layers)
-        return total - 2 * _sequence_flops(seq_lens, indexer_per_token, self.indexer_key_terms)
+        indexer_keys = _sequence_flops(seq_lens, 0.0, self.indexer_key_terms)
+        return total - (per_token_passes - 1) * tokens * indexer_per_token - 2 * indexer_keys
 
 
 def _merge_key_terms(terms: Iterable[KeyTerm]) -> dict[tuple[int, int | None], float]:
