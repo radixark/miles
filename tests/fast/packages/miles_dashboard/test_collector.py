@@ -244,6 +244,43 @@ def test_sampler_reconcile_spawns_late_nodes_and_skips_nvml_less(tmp_path, monke
     assert sorted(h for h in killed) == ["handle-id-a2", "handle-id-b"]
 
 
+def test_gpu_nodes_are_the_runs_placement_group_nodes(monkeypatch):
+    """A shared Ray cluster: another job's engine node is not one of this run's lanes."""
+    import sys
+    import types
+
+    from miles_dashboard import collector as collector_mod
+
+    queries = []
+
+    def list_placement_groups(filters, detail):
+        queries.append(filters)
+        job_id = dict((key, value) for key, _, value in filters)["creator_job_id"]
+        groups = {
+            "run-job": [{"bundles": [{"node_id": "train"}, {"node_id": "rollout"}, {"node_id": None}]}],
+            "other-job": [{"bundles": [{"node_id": "other"}]}],
+        }
+        return groups[job_id]
+
+    def node(node_id, gpus=8, alive=True):
+        return {"NodeID": node_id, "NodeManagerAddress": f"ip-{node_id}", "Alive": alive, "Resources": {"GPU": gpus}}
+
+    fake_ray = types.ModuleType("ray")
+    fake_ray.is_initialized = lambda: True
+    fake_ray.get_runtime_context = lambda: SimpleNamespace(get_job_id=lambda: "run-job")
+    fake_ray.nodes = lambda: [node("train"), node("rollout"), node("other"), node("head", gpus=0)]
+    fake_state = types.ModuleType("ray.util.state")
+    fake_state.list_placement_groups = list_placement_groups
+    fake_ray.util = types.ModuleType("ray.util")
+    fake_ray.util.state = fake_state
+    monkeypatch.setitem(sys.modules, "ray", fake_ray)
+    monkeypatch.setitem(sys.modules, "ray.util", fake_ray.util)
+    monkeypatch.setitem(sys.modules, "ray.util.state", fake_state)
+
+    assert collector_mod._default_list_gpu_nodes() == [("train", "ip-train"), ("rollout", "ip-rollout")]
+    assert ("state", "=", "CREATED") in queries[0]
+
+
 class TestConstructorContract:
     def test_a_positional_config_is_rejected(self, tmp_path):
         """The collector is built as a ray actor, so config must be bound by keyword only."""

@@ -79,10 +79,22 @@ def _default_list_gpu_nodes() -> list[tuple[str, str]]:
     ray = sys.modules.get("ray")
     if ray is None or not ray.is_initialized():
         return []
+    from ray.util.state import list_placement_groups
+
+    # only the nodes this run holds: other jobs on a shared Ray cluster (benchmark engines, other runs) are not its lanes
+    run_node_ids = {
+        bundle["node_id"]
+        for group in list_placement_groups(
+            filters=[("creator_job_id", "=", ray.get_runtime_context().get_job_id()), ("state", "=", "CREATED")],
+            detail=True,
+        )
+        for bundle in group["bundles"]
+        if bundle["node_id"]
+    }
     return [
         (node["NodeID"], node["NodeManagerAddress"])
         for node in ray.nodes()
-        if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0
+        if node.get("Alive") and node["NodeID"] in run_node_ids and node.get("Resources", {}).get("GPU", 0) > 0
     ]
 
 
