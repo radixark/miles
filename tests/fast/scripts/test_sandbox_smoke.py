@@ -51,3 +51,14 @@ def test_a_real_harness_requires_a_model_endpoint(smoke, monkeypatch, capsys):
         smoke.main()
     assert excinfo.value.code == 2
     assert "--base-url" in capsys.readouterr().err
+
+
+def test_infrastructure_error_with_none_reward_exits_nonzero_cleanly(smoke, monkeypatch, tmp_path, capsys):
+    async def infra_fail(tasks_dir, task, *, backend, agent, base_url):
+        return {"reward": None, "exit_status": "InfrastructureError"}
+
+    monkeypatch.setitem(smoke.CONNECTORS, "harbor", infra_fail)
+    monkeypatch.setenv("TB2_TASKS_DIR", str(tmp_path))
+    monkeypatch.setattr("sys.argv", ["run.py", "--connector", "harbor", "--backend", "ate-env"])
+    assert smoke.main() == 1
+    assert "InfrastructureError" in capsys.readouterr().out

@@ -125,6 +125,10 @@ optimizer state is several hundred GB, and the end-of-run save will fill
 whatever is there.
 
 `HARBOR_ENV_TYPE` has no default: the backend decides whose quota a run spends.
+External Harbor plugins (such as `ate-env` for
+[Agent Substrate](https://github.com/gke-labs/env-rl)) are loaded through
+Harbor's `EnvironmentConfig.import_path`, either from `PROVIDER_CREDENTIALS` or
+explicitly via `HARBOR_ENV_IMPORT_PATH=module:Class`.
 Backend-specific settings go in `HARBOR_ENV_KWARGS` as a JSON object (Harbor's
 `EnvironmentConfig.kwargs`), e.g. `'{"auto_snapshot": true}'` for Daytona.
 

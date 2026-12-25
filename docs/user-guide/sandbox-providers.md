@@ -12,6 +12,7 @@ one.
 | Sandbox provider | [Harbor](https://github.com/radixark/miles/tree/main/examples/experimental/harbor) | [HUD](https://github.com/radixark/miles/tree/main/examples/experimental/hud) | [NeMo Gym](https://github.com/radixark/miles/tree/main/examples/experimental/nemo-gym) | [OpenEnv](https://github.com/radixark/miles/tree/main/examples/experimental/openenv) |
 |---|:---:|:---:|:---:|:---:|
 | [AgentENV](https://github.com/kvcache-ai/AgentENV) | ✓ | | | [✓](https://github.com/radixark/miles/tree/main/examples/experimental/agentenv) |
+| [Agent Substrate (`ate-env`)](https://github.com/gke-labs/env-rl) | | | | |
 | [Daytona](https://www.daytona.io/) | ✓ | ✓ | ✓ | ✓ |
 | [E2B](https://e2b.dev/) | ✓ | | ✓ | ✓ |
 | [Modal](https://modal.com/) | ✓ | | | ✓ |
@@ -116,3 +117,35 @@ With nothing else set, the SDK talks to the `us-phx-1` region.
 `NOVITA_DOMAIN=sandbox.novita.ai` selects the legacy `us-virginia-1` region;
 `NOVITA_API_URL` and `NOVITA_SANDBOX_URL` override the two endpoints for an
 internal deployment.
+
+## Agent Substrate (`ate-env`)
+
+[Agent Substrate (`env-rl`)](https://github.com/gke-labs/env-rl) runs Harbor
+trials as external plugin environments (`ate_env_harbor:AteEnvEnvironment`) over
+gRPC against an `ate-env-api` server.
+
+```bash
+mkdir -p ~/.config/ate-env && echo <token> > ~/.config/ate-env/token   # or export SUBSTRATE_ENV_AUTH_TOKEN / SUBSTRATE_ENV_AUTH_TOKEN_FILE
+export SUBSTRATE_ENV_API=<ate-env-api-host>:7777
+```
+
+Install the Python client and Harbor plugin alongside Miles's Harbor fork:
+
+```bash
+uv pip install "harbor @ git+https://github.com/harbor-framework/harbor@harbor-miles-v0.20.0"
+uv pip install -e '<env-rl>/clients/python'
+uv pip install --no-deps -e '<env-rl>/integrations/harbor'
+uv pip install dockerfile-parse
+```
+
+Select the provider with `HARBOR_ENV_TYPE=ate-env`. Optional variables forwarded
+by value when set: `SUBSTRATE_ENV_TLS_CA_FILE`, `SUBSTRATE_ENV_TLS_SERVER_NAME`,
+and `SUBSTRATE_ENV_HARBOR_REGISTRY`. Provider kwargs (such as
+`{"build": "none", "worker_selector": "pool=harbor", "public_policy": "allow-all"}`)
+ride in `HARBOR_ENV_KWARGS`. Set `HARBOR_ATE_ENV_WARM=1` to run
+`ate_env_harbor.warm` once during `preflight` before the first rollout.
+
+Host-process agents (`terminus-2`) call the Miles session server directly from
+the rollout worker and need no sandbox egress. In-sandbox agents
+(`mini-swe-agent`, `claude-code`, `opencode`) need `--session-server-external-host`
+and a matching `ate-env-api` egress policy allowing the session server host.
