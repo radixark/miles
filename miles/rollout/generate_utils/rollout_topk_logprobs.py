@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 import pybase64
 
-from miles.rollout.generate_utils.sampling_mask import decode_flat_sampling_mask
+from miles.rollout.generate_utils.sampling_mask import MissingSGLangOutputError, decode_flat_sampling_mask
 from miles.utils.rollout_topk_logprobs import (
     requests_support_logprobs,
     rollout_topk_from_support,
@@ -103,7 +103,7 @@ def append_rollout_topk_logprobs(
 def _decode_flat_output_top_logprobs(meta: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray]:
     """Candidate ids and logprobs `[tokens, width]` from SGLang's base64 `return_flat_raw_output_top_logprobs`."""
     if "output_top_logprobs_val_flat_b64" not in meta:
-        raise ValueError(
+        raise MissingSGLangOutputError(
             "Rollout top-k logprobs collection requires SGLang's base64 flat output top logprobs "
             "(return_flat_raw_output_top_logprobs), behind a router that forwards it"
         )
