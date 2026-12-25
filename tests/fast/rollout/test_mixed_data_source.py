@@ -231,10 +231,31 @@ class TestMixedRolloutDataSource:
         with pytest.raises(ValueError, match="past the end"):
             _make_source(tmp_path, datasets, rollout_max_prompt_len=1).load(tmp_path / "ckpt")
 
+    @pytest.mark.parametrize("scale", [1, 10])
+    def test_equivalent_weights_resume_at_the_same_point_in_the_mix(self, tmp_path, scale):
+        datasets = _two_datasets(tmp_path)
+        for config in datasets.values():
+            config["samples_per_step"] *= scale
+        source = _make_source(tmp_path, datasets)
+        source.get_samples(4)
+        source.save(tmp_path / "ckpt")
+
+        for config in datasets.values():
+            config["samples_per_step"] //= scale
+        resumed = _make_source(tmp_path, datasets)
+        resumed.load(tmp_path / "ckpt")
+
+        for _ in range(8):
+            expected = source.get_samples(1)[0][0]
+            actual = resumed.get_samples(1)[0][0]
+            assert (actual.prompt, actual.index) == (expected.prompt, expected.index)
+
     def test_resume_with_new_weights_keeps_each_position_and_applies_the_new_ratio(self, tmp_path):
         datasets = _two_datasets(tmp_path)
+        datasets["math"]["samples_per_step"] = 30
+        datasets["code"]["samples_per_step"] = 50
         source = _make_source(tmp_path, datasets)
-        source.get_samples(8)
+        source.get_samples(4)
         source.save(tmp_path / "ckpt")
 
         datasets["math"]["samples_per_step"] = 1
@@ -243,7 +264,21 @@ class TestMixedRolloutDataSource:
         resumed.load(tmp_path / "ckpt")
 
         assert (resumed.offsets, resumed.epoch_ids) == (source.offsets, source.epoch_ids)
+        assert resumed.credits == [0, 0]
         assert Counter(_names(resumed.get_samples(100))) == {"math": 50, "code": 50}
+
+    def test_resume_without_saved_weights_keeps_credits(self, tmp_path):
+        datasets = _two_datasets(tmp_path)
+        source = _make_source(tmp_path, datasets)
+        source.get_samples(4)
+        source.save(tmp_path / "ckpt")
+        state = load_simple_checkpoint(directory=tmp_path / "ckpt")
+        del state["weights"]
+        save_simple_checkpoint(directory=tmp_path / "old", data=state)
+
+        resumed = _make_source(tmp_path, datasets)
+        resumed.load(tmp_path / "old")
+        assert resumed.credits == source.credits
 
     @pytest.mark.parametrize(
         "change",
