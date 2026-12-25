@@ -75,6 +75,7 @@ def _args(**overrides) -> Namespace:
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
         titan_params_on_device=False,
+        titan_nan_param_init=False,
         # read by the padded-rows loss layout's startup check on a static-shape platform
         train_backend="torchtitan",
         loss_type="policy_loss",
@@ -471,6 +472,8 @@ def test_lora_flags_torchtitan_cannot_honor_are_rejected(monkeypatch):
         validate_torchtitan_args(_args(lora_rank=8, lora_A_init_method="xavier"))
     with pytest.raises(ValueError, match="no dropout"):
         validate_torchtitan_args(_args(lora_rank=8, lora_dropout=0.05))
+    with pytest.raises(ValueError, match="--titan-nan-param-init"):
+        validate_torchtitan_args(_args(lora_rank=8, titan_nan_param_init=True))
     with pytest.raises(ValueError, match="grad buffers"):
         validate_torchtitan_args(_args(lora_rank=8, colocate_memory_peak_device="gpu"))
     validate_torchtitan_args(_args(lora_rank=8, colocate_memory_peak_device="gpu", lora_train_only=True))
@@ -756,6 +759,7 @@ def _config_args(*, update_weight_transfer_mode: str = "broadcast", **overrides:
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
         titan_params_on_device=False,
+        titan_nan_param_init=False,
         save=None,
         load=None,
         async_save=False,

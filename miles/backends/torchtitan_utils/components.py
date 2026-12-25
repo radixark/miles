@@ -5,6 +5,8 @@ import torch.distributed.checkpoint as dcp
 from torchtitan.components.checkpointer import MODEL, CheckpointManager
 
 from miles.backends.torchtitan_utils import lora_names
+from miles.backends.torchtitan_utils.nan_param_init import unloaded_params
+from miles.utils.distributed_utils import agree_on_failure_context
 
 logger = logging.getLogger(__name__)
 
@@ -12,7 +14,24 @@ logger = logging.getLogger(__name__)
 class TiedCheckpointManager(CheckpointManager):
     @dataclass(kw_only=True, slots=True)
     class Config(CheckpointManager.Config):
-        pass
+        # --titan-nan-param-init: fail unless the load overwrites every NaN-filled param
+        nan_param_init: bool = False
+
+    def __init__(self, config: Config, **kwargs) -> None:
+        super().__init__(config, **kwargs)
+        self.nan_param_init = config.nan_param_init
+
+    def load(self, step: int = -1) -> bool:
+        if not self.nan_param_init:
+            return super().load(step)
+        with agree_on_failure_context(context="checkpoint load"):
+            loaded = super().load(step)
+            missing = unloaded_params(self.states[MODEL].model) if loaded else ["<no checkpoint loaded>"]
+            if missing:
+                raise ValueError(
+                    f"the checkpoint did not write {len(missing)} NaN-initialized parameter(s) (e.g. {missing[:3]})"
+                )
+        return loaded
 
     def _load_checkpoint(self, states, checkpoint_id, *, from_hf, from_quantized):
         if not from_hf:

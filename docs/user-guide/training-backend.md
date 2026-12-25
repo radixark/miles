@@ -633,6 +633,13 @@ state-dict adapter, over IPC when the engines are colocated and over NCCL broadc
 are not. `--fully-async` works, and requires the disaggregated layout, since generation
 continues while training runs.
 
+`--titan-nan-param-init` fills every parameter that has a torchtitan `param_init` with NaN
+instead of its random init, since the HF checkpoint (or the resumed checkpoint) overwrites it
+anyway. On TPU each random-init call with a new (shape, std) is its own compiled program.
+After the load the trainer fails, on every rank, if any parameter still holds a NaN (a NaN in
+the checkpoint itself fails it too); LoRA is refused, since
+its adapters keep their init. Parameters initialized by `reset_parameters` keep their random init.
+
 Checkpoints are torchtitan's, written under `--save`; a resumed run picks up the trainer's
 own step counter. Resuming needs `--ci-disable-weight-update-checker` if `--ci-test` is on,
 because that check compares the engine against the original HF checkpoint.
