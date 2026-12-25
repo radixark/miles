@@ -141,14 +141,27 @@ def build_pa_ragged(gfx, jobs):
     print(f"[aiter] {len(folders)} pa_ragged kernels in {itfs_utils.BUILD_DIR}: {total / 2**20:.0f} MiB", flush=True)
 
 
+def _max_jobs():
+    """MAX_JOBS if set, else the lower of 80% of the cores and one job per 0.5 GiB of available memory.
+
+    aiter's jit.core.check_and_set_ninja_worker did this until ROCm/aiter#5164 removed it.
+    """
+    env = os.environ.get("MAX_JOBS", "")
+    if env.isdigit() and int(env) > 0:
+        return int(env)
+    by_cores = max(1, int(os.cpu_count() * 0.8))
+    with open("/proc/meminfo") as f:
+        avail_kib = next(int(line.split()[1]) for line in f if line.startswith("MemAvailable:"))
+    by_memory = int(avail_kib / 2**20 / 0.5)
+    return max(1, min(by_cores, by_memory))
+
+
 def main():
     gfx = os.environ.get("GPU_ARCHS", "")
     if not gfx.startswith("gfx") or ";" in gfx:
         sys.exit(f"set GPU_ARCHS to the one target arch (got {gfx!r})")
     build_mha_batch_prefill(gfx)
-    # Sizes MAX_JOBS to the host's cores and free memory.
-    core.check_and_set_ninja_worker()
-    build_pa_ragged(gfx, int(os.environ["MAX_JOBS"]))
+    build_pa_ragged(gfx, _max_jobs())
 
 
 if __name__ == "__main__":
