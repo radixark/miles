@@ -11,7 +11,12 @@ from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.module import MegatronModule
 from torch import Tensor
 
-from miles.kernels.attention.qsa import qsa_block_sparse_attention, qsa_sparse_attention
+from miles.kernels.attention.qsa import (
+    cudnn_qsa_indexed_attention,
+    cudnn_qsa_indexed_available,
+    qsa_block_sparse_attention,
+    qsa_sparse_attention,
+)
 from miles.kernels.quant.fake_quant import fake_quant_compressed_kv
 from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import PackedBlockLayout, Qwen38NextQSAIndexer, packed_positions
 
@@ -43,6 +48,10 @@ class Qwen38NextQSACoreAttention(MegatronModule):
             self._owner, "_qsa_block_form", None
         )  # config-access-exempt: the owner attaches sparse-attention state only during its forward
         if query.dim() == 3:
+            if cudnn_qsa_indexed_available(query, key, value, selection):
+                return cudnn_qsa_indexed_attention(query, key, value, selection, self.softmax_scale).reshape(
+                    query.shape[0], -1
+                )
             if block_form is not None:
                 sel_bitmap, lo, hi, blk_base, tok_base, block_first, block_last, blk = block_form
                 return qsa_block_sparse_attention(
