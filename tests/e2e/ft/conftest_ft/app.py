@@ -88,6 +88,7 @@ def run_pipeline(
     dump_dir: str = resolve_dump_dir(test_name, run_id=command_utils.default_config().run_id)
     print(f"Dump directory: {dump_dir}")
 
+    keep_dump_dir = False
     try:
         for phase in effective_phases:
             for side, build_args in (
@@ -117,9 +118,15 @@ def run_pipeline(
                     release_side(request)
 
         if enable_dumper:
-            compare_fn(dump_dir, ft_mode)
+            try:
+                compare_fn(dump_dir, ft_mode)
+            except Exception as e:
+                keep_dump_dir = True
+                e.add_note(f"Comparison dumps kept at {dump_dir}")
+                raise
     finally:
-        shutil.rmtree(dump_dir, ignore_errors=True)
+        if not keep_dump_dir:
+            shutil.rmtree(dump_dir, ignore_errors=True)
 
 
 def create_comparison_app_and_run_ci(
