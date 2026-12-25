@@ -164,7 +164,7 @@ def test_small_batch_rollout_preserves_data(tmp_path, monkeypatch):
             assert sample.response_length == len(expected["tokens"]) - expected["prompt_length"]
             assert sample.rollout_log_probs == expected["log_probs"]
             assert sample.loss_mask == expected["mask"]
-            assert sample.rollout_routed_experts.dtype == np.int32
+            assert sample.rollout_routed_experts.dtype == (np.uint8 if case == 0 else np.int16)
             np.testing.assert_array_equal(sample.rollout_routed_experts, expected["r3"])
     finally:
         try:

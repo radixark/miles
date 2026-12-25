@@ -137,7 +137,7 @@ def validate_samples(samples, specs, sessions):
         assert sample.tokens == expected_tokens
         assert sample.reward == 1.0
         assert sample.rollout_routed_experts.shape == expected_shape
-        assert sample.rollout_routed_experts.dtype == np.int32
+        assert sample.rollout_routed_experts.dtype in (np.uint8, np.int16, np.int32)
         np.testing.assert_array_equal(sample.rollout_routed_experts, expected_r3)
         assert len(sample.rollout_log_probs) == sample.response_length
         assert len(sample.loss_mask) == sample.response_length
