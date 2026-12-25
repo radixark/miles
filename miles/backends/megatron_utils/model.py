@@ -1237,6 +1237,15 @@ def load_model_state(
 
     if opt_param_scheduler is not None and not scheduler_restored:
         if adapter_iteration is not None:
+            # an adapter's iteration is its last completed rollout; its run trained from its first rollout on
+            completed_rollouts = adapter_iteration + 1 - adapter_first_rollout
+        else:
+            # a full checkpoint's is too when the run resumes after it. A run that starts at rollout 0 from it has
+            # trained nothing yet, like one from a release checkpoint (iteration 0): step(0) only refreshes lr/wd
+            resumes_after_iteration = iteration > 0 and (resume_from_ckpt or explicit_selection)
+            completed_rollouts = iteration + 1 if resumes_after_iteration else 0
+        increment = 0
+        if completed_rollouts > 0:
             # the scheduler counts trained samples: a rollout trains whole global batches and trims the rest
             rollout_samples = args.rollout_batch_size * args.n_samples_per_prompt
             if args.use_dynamic_global_batch_size:
@@ -1249,10 +1258,7 @@ def load_model_state(
             else:
                 batch_size = args.backend.global_batch_size
                 num_steps = rollout_samples // batch_size
-            # an adapter's iteration is its last completed rollout; its run trained from its first rollout on
-            increment = (adapter_iteration + 1 - adapter_first_rollout) * (num_steps * batch_size)
-        else:
-            increment = iteration * args.backend.global_batch_size
+            increment = completed_rollouts * (num_steps * batch_size)
         opt_param_scheduler.step(increment=increment)
 
     schedule_first_rollout = adapter_first_rollout
