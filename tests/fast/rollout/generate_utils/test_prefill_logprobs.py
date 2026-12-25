@@ -16,7 +16,9 @@ async def test_recompute_rollout_logprobs_via_prefill_uses_response_tail(monkeyp
         rollout_log_probs=[-9.0, -9.0, -9.0],
         status=Sample.Status.COMPLETED,
     )
-    args = SimpleNamespace(recompute_logprobs_via_prefill=True, lora_rank=0, lora_adapter_path=None)
+    args = SimpleNamespace(
+        recompute_logprobs_via_prefill=True, lora_rank=0, lora_adapter_path=None, rollout_temperature=1.0
+    )
     seen = {}
 
     async def fake_post(url, payload, headers=None):
@@ -58,7 +60,9 @@ async def test_recompute_rollout_logprobs_via_prefill_uses_response_tail(monkeyp
 @pytest.mark.asyncio
 async def test_recompute_rollout_logprobs_via_prefill_checks_token_alignment(monkeypatch):
     sample = Sample(tokens=[10, 11, 20], response_length=1, status=Sample.Status.COMPLETED)
-    args = SimpleNamespace(recompute_logprobs_via_prefill=True, lora_rank=0, lora_adapter_path=None)
+    args = SimpleNamespace(
+        recompute_logprobs_via_prefill=True, lora_rank=0, lora_adapter_path=None, rollout_temperature=1.0
+    )
 
     async def fake_post(url, payload, headers=None):
         return {"meta_info": {"input_token_logprobs": [(None, 11), (-0.1, 999)]}}
@@ -84,6 +88,7 @@ async def test_recompute_samples_flushes_each_batch_and_batches_prefill_score(mo
         recompute_logprobs_via_prefill=True,
         lora_rank=0,
         lora_adapter_path=None,
+        rollout_temperature=1.0,
         **sglang_router_args("round_robin"),
         sglang=make_sglang_config(),
     )
@@ -128,6 +133,7 @@ async def test_recompute_samples_batches_by_logprob_start_len(monkeypatch):
         recompute_logprobs_via_prefill=True,
         lora_rank=0,
         lora_adapter_path=None,
+        rollout_temperature=1.0,
         **sglang_router_args("round_robin"),
         sglang=make_sglang_config(),
     )
@@ -173,3 +179,118 @@ async def test_recompute_samples_batches_by_logprob_start_len(monkeypatch):
     assert calls[1][1]["input_ids"] == [[10, 11, 20], [10, 11, 22]]
     assert calls[3][1]["logprob_start_len"] == 2
     assert calls[3][1]["input_ids"] == [[10, 11, 12, 21]]
+
+
+def _single_args(rollout_temperature):
+    return SimpleNamespace(
+        recompute_logprobs_via_prefill=True,
+        lora_rank=0,
+        lora_adapter_path=None,
+        rollout_temperature=rollout_temperature,
+    )
+
+
+def _single_sample():
+    return Sample(tokens=[10, 11, 20], response_length=1, status=Sample.Status.COMPLETED)
+
+
+@pytest.mark.asyncio
+async def test_prefill_scoring_sends_rollout_temperature_and_checks_echo(monkeypatch):
+    sample = _single_sample()
+    seen = {}
+
+    async def fake_post(url, payload, headers=None):
+        seen["payload"] = payload
+        return {"meta_info": {"input_token_logprobs": [(None, 11), (-0.5, 20)], "input_logprob_temperature": 0.7}}
+
+    monkeypatch.setattr(prefill_logprobs, "post", fake_post)
+
+    await prefill_logprobs.recompute_rollout_logprobs_via_prefill(
+        _single_args(0.7), sample, url="http://localhost/generate", sampling_params={}
+    )
+
+    assert seen["payload"]["input_logprob_temperature"] == 0.7
+    # Decode sampling stays off for the scoring request.
+    assert seen["payload"]["sampling_params"]["temperature"] == 0
+    assert sample.rollout_log_probs == [-0.5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rollout_temperature", [1.0, 0.0])
+async def test_prefill_scoring_omits_temperature_when_trainer_does_not_scale(monkeypatch, rollout_temperature):
+    seen = {}
+
+    async def fake_post(url, payload, headers=None):
+        seen["payload"] = payload
+        return {"meta_info": {"input_token_logprobs": [(None, 11), (-0.5, 20)]}}
+
+    monkeypatch.setattr(prefill_logprobs, "post", fake_post)
+
+    await prefill_logprobs.recompute_rollout_logprobs_via_prefill(
+        _single_args(rollout_temperature), _single_sample(), url="http://localhost/generate", sampling_params={}
+    )
+
+    assert "input_logprob_temperature" not in seen["payload"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("echo", [{}, {"input_logprob_temperature": 1.0}])
+async def test_prefill_scoring_fails_when_engine_ignores_temperature(monkeypatch, echo):
+    sample = _single_sample()
+
+    async def fake_post(url, payload, headers=None):
+        return {"meta_info": {"input_token_logprobs": [(None, 11), (-0.5, 20)], **echo}}
+
+    monkeypatch.setattr(prefill_logprobs, "post", fake_post)
+
+    with pytest.raises(ValueError, match="did not apply input_logprob_temperature=0.7"):
+        await prefill_logprobs.recompute_rollout_logprobs_via_prefill(
+            _single_args(0.7), sample, url="http://localhost/generate", sampling_params={}
+        )
+    assert sample.rollout_log_probs is None
+
+
+@pytest.mark.asyncio
+async def test_batched_prefill_scoring_sends_one_temperature_and_checks_every_echo(monkeypatch):
+    samples = [
+        Sample(tokens=[10, 11, 20], response_length=1, status=Sample.Status.COMPLETED),
+        Sample(tokens=[10, 11, 21], response_length=1, status=Sample.Status.COMPLETED),
+    ]
+    args = SimpleNamespace(
+        recompute_logprobs_via_prefill=True,
+        lora_rank=0,
+        lora_adapter_path=None,
+        rollout_temperature=0.7,
+        **sglang_router_args("round_robin"),
+        sglang=make_sglang_config(),
+    )
+    calls = []
+    echoes = [0.7, None]
+
+    async def fake_post(url, payload, action="post", headers=None):
+        calls.append(payload)
+        if url.endswith("/flush_cache"):
+            return {}
+        return [
+            {
+                "meta_info": {
+                    "input_token_logprobs": [(None, 11), (-float(tokens[-1]), tokens[-1])],
+                    **({} if echo is None else {"input_logprob_temperature": echo}),
+                }
+            }
+            for tokens, echo in zip(payload["input_ids"], echoes, strict=True)
+        ]
+
+    monkeypatch.setattr(prefill_logprobs, "post", fake_post)
+
+    with pytest.raises(ValueError, match="did not apply input_logprob_temperature=0.7"):
+        await prefill_logprobs.recompute_samples_rollout_logprobs_via_prefill(
+            args, samples, url="http://localhost/generate", sampling_params={"max_new_tokens": 32}
+        )
+    assert calls[1]["input_logprob_temperature"] == 0.7
+
+    echoes[1] = 0.7
+    await prefill_logprobs.recompute_samples_rollout_logprobs_via_prefill(
+        args, samples, url="http://localhost/generate", sampling_params={"max_new_tokens": 32}
+    )
+    assert [sample.rollout_log_probs for sample in samples] == [[-20.0], [-21.0]]
