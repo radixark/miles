@@ -27,6 +27,22 @@ from miles.utils.workers.types import WorkerCommBackend
 
 logger = logging.getLogger(__name__)
 
+# Mooncake 0.3.13 SocketHandShakePlugin defaults to listen(fd, 128) and a 5 s connect timeout,
+# which overflows at large trainer scale (e.g. 96 ranks x 8 IB HCAs = 768 simultaneous handshakes).
+# Set higher defaults before importing mooncake so mooncake::globalConfig() picks them up.
+_MOONCAKE_HANDSHAKE_DEFAULTS: dict[str, str] = {
+    "MC_HANDSHAKE_LISTEN_BACKLOG": "4096",
+    "MC_HANDSHAKE_CONNECT_TIMEOUT": "30",
+}
+
+
+def _apply_mooncake_handshake_defaults() -> None:
+    for key, value in _MOONCAKE_HANDSHAKE_DEFAULTS.items():
+        os.environ.setdefault(key, value)
+
+
+_apply_mooncake_handshake_defaults()
+
 _MOONCAKE_IMPORT_ERROR: ImportError | None = None
 
 try:
@@ -245,6 +261,7 @@ class MooncakeObjectStore(BaseObjectStore):
 
 
 def _setup_mooncake_store(store_config: dict[str, Any]) -> Any:
+    _apply_mooncake_handshake_defaults()
     # Every attempt gets a fresh store, since a store whose setup failed is not known to be reusable.
     store = MooncakeDistributedStore()
     if setup_error := store.setup(store_config):
