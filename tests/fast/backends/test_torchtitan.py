@@ -34,6 +34,7 @@ register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 def _args(**overrides) -> Namespace:
     base = dict(
         titan_model_name="qwen3",
+        titan_row_norm_projection=False,
         seq_length=8192,
         micro_batch_size=1,
         use_dynamic_batch_size=False,
@@ -122,6 +123,13 @@ def test_the_sequence_must_cover_the_rotary_tables(monkeypatch):
     with pytest.raises(ValueError, match="no room for a prompt"):
         validate_torchtitan_args(_args(seq_length=8192, max_seq_len=None, rollout_max_response_len=8192))
     validate_torchtitan_args(_args(seq_length=16384, max_seq_len=None, rollout_max_response_len=8192))
+
+
+def test_row_norm_projection_requires_inkling2(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="--titan-row-norm-projection"):
+        validate_torchtitan_args(_args(titan_row_norm_projection=True))
+    validate_torchtitan_args(_args(titan_model_name="inkling2", titan_row_norm_projection=True))
 
 
 def test_an_async_save_of_lora_adapters_is_refused(monkeypatch):
@@ -753,6 +761,7 @@ def _config_args(*, update_weight_transfer_mode: str = "broadcast", **overrides:
         titan_fsdp_gather_once=False,
         titan_moe_capacity_factor=None,
         titan_fsdp_reduce_dtype="float32",
+        titan_row_norm_projection=False,
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
         titan_params_on_device=False,
@@ -2071,7 +2080,7 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
     iterator.placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
     iterator.model_name = "qwen3_5"
     iterator._q_lora_rank = None
-    iterator._engine_dtypes = titan_weight_iterator._checkpoint_dtypes(str(tmp_path))
+    iterator._engine_dtypes = titan_weight_iterator.checkpoint_dtypes(str(tmp_path))
     iterator._owned_towers = None
 
     with (
