@@ -275,7 +275,9 @@ class RolloutRelatedConfig(BaseConfig):
             type_parser=None,
             choices=list(WEIGHT_TRANSFER_MODES),
             help=(
-                "The method to transfer weights to remote rollout engines during update weight. "
+                "The method to transfer weights to rollout engines during update weight. "
+                "'ipc-ep-local' sends only each GPU's routed experts over colocated CUDA IPC "
+                "(raw Megatron Kimi K3.1 MXFP4, ETP=EDP=1, static EP matching each engine's TP). "
                 "'disk-delta' diffs each sync against a CPU snapshot of the previous one and publishes "
                 "only the changed bytes to --update-weight-disk-dir; each engine's /pull_weights applies "
                 "them into a host-local checkpoint that the engine reloads from. "

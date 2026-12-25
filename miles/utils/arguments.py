@@ -30,7 +30,7 @@ from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespa
 from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
-from miles.backends.training_utils.weight_update.protocol_registry import validate_weight_transfer_mode
+from miles.backends.training_utils.weight_update.protocol_registry import EP_LOCAL_MODE, validate_weight_transfer_mode
 from miles.backends.training_utils.weight_update.weights_export import validate_engine_weights_export_args
 from miles.platforms import current_platform
 from miles.ray.placement_group_layout import get_placement_group_layout, resolve_non_gpu_bundle_size
@@ -1440,6 +1440,21 @@ def miles_validate_args(args):
     validate_length_penalty_args(args)
     mode = args.update_weight_transfer_mode
     validate_weight_transfer_mode(args)
+    if mode == EP_LOCAL_MODE and not (
+        args.train_backend == "megatron"
+        and args.megatron_to_hf_mode == "raw"
+        and args.model_name == "kimi_k31"
+        and args.lora_rank <= 0
+        and not args.enable_mtp_training
+        and not args.sglang_speculative_algorithm
+        and args.sglang_pp_size == 1
+        and args.expert_tensor_parallel_size == 1
+        and args.expert_model_parallel_size == args.sglang_ep_size == args.rollout_num_gpus_per_engine > 1
+    ):
+        raise ValueError(
+            f"{EP_LOCAL_MODE} requires raw Megatron Kimi K3.1, no LoRA or speculative decoding, engine PP1, ETP1 and "
+            "matching trainer EP, SGLang EP and engine width"
+        )
     # NCCL has no float8_e8m0fnu type; the packed mode sends the MXFP4 scales as raw bytes. It is the only
     # non-colocated mode validated with MXFP4 routed experts.
     if mode != "broadcast_packed" and not args.colocate and args.rollout_routed_expert_format == "mxfp4":

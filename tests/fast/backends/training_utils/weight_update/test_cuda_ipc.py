@@ -1,6 +1,7 @@
 import asyncio
 from argparse import Namespace
 from collections.abc import Iterator
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -8,8 +9,10 @@ import pytest
 import torch
 
 from miles.backends.training_utils.weight_update.protocols.cuda_ipc import (
+    UpdateWeightFromLocalExperts,
     UpdateWeightFromTensor,
     _send_to_colocated_engine,
+    _validate_local_receiver,
 )
 from miles.utils import async_utils
 
@@ -268,3 +271,90 @@ class TestObservedWorldSize:
         assert protocol.rollout_engines == engines[:3]
         assert protocol.distributed_rollout_engines == engines[3:]
         connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2])
+
+
+class TestLocalExpertIPC:
+    @pytest.fixture
+    def server(self):
+        return dict(
+            tp_size=2,
+            ep_size=2,
+            pp_size=1,
+            dp_size=1,
+            init_expert_location="trivial",
+            ep_num_redundant_experts=0,
+            enable_eplb=False,
+            ep_join_mode=None,
+            elastic_ep_initial_size=None,
+            dwdp_size=1,
+            kt_weight_path=None,
+            speculative_algorithm=None,
+        )
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"enable_eplb": True},
+            {"ep_size": 1},
+            {"tp_size": 4},
+            {"init_expert_location": "random"},
+            {"ep_num_redundant_experts": 2},
+            {"dwdp_size": 2},
+            {"pp_size": 2},
+        ],
+    )
+    def test_rejects_engine_overrides(self, server, override):
+        with pytest.raises(ValueError, match="static expert placement"):
+            _validate_local_receiver(server | override, 2)
+
+    @pytest.fixture
+    def protocol(self, monkeypatch):
+        monkeypatch.setattr(f"{_TENSOR_MODULE}.get_gloo_group", lambda: None)
+        monkeypatch.setattr(f"{_TENSOR_MODULE}.dist.get_world_size", lambda: 4)
+        monkeypatch.setattr(f"{_TENSOR_MODULE}.dist.get_rank", lambda: 0)
+        monkeypatch.setattr(f"{_TENSOR_MODULE}.dist.new_group", MagicMock())
+        monkeypatch.setattr(f"{_TENSOR_MODULE}.dist.all_reduce", MagicMock())
+        return UpdateWeightFromLocalExperts(TestConnect._make_protocol().args)
+
+    def test_connect_needs_one_complete_engine_per_stage(self, protocol, server):
+        async def get_server_info():
+            return server
+
+        engine = SimpleNamespace(get_server_info=get_server_info)
+        layout = dict(
+            rollout_engines=[engine, object()],
+            engine_gpu_counts=[2, 2],
+            engine_gpu_offsets=[0, 2],
+            engine_cell_ids=["a", "b"],
+            parallel_state=SimpleNamespace(ep=SimpleNamespace(size=2)),
+            placement=protocol.required_placement,
+            selector="all",
+        )
+        protocol.connect(**layout)
+        assert protocol.is_sender and protocol._ipc_engine is engine
+        for override in (
+            {"engine_gpu_offsets": [0, 3]},
+            {"engine_gpu_counts": [1, 3]},
+            {"rollout_engines": []},
+            {"engine_cell_ids": ["a", "a"]},
+        ):
+            with pytest.raises(ValueError, match="complete, contiguous"):
+                protocol.connect(**(layout | override))
+
+    @pytest.mark.parametrize("reply", [None, {}, {"success": False}, TimeoutError()])
+    def test_rejects_missing_or_failed_ack(self, protocol, reply):
+        future = Future()
+        if isinstance(reply, Exception):
+            future.set_exception(reply)
+        else:
+            future.set_result(reply)
+        with pytest.raises(RuntimeError, match="IPC failed"):
+            protocol._wait_for_receivers([future])
+
+    def test_stops_all_ranks_when_another_engine_failed(self, protocol, monkeypatch):
+        future = Future()
+        future.set_result({"success": True})
+        protocol._wait_for_receivers([future])
+        monkeypatch.setattr(f"{_TENSOR_MODULE}.dist.all_reduce", lambda ok, **kw: ok.zero_())
+        with pytest.raises(RuntimeError, match="IPC failed"):
+            protocol._wait_for_receivers([future])

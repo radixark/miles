@@ -4434,6 +4434,41 @@ class TestWeightTransferModeSelection:
         args = self._parse(["--update-weight-transfer-mode", "broadcast_packed"])
         assert args.update_weight_transfer_mode == "broadcast_packed"
 
+    def test_ep_local_needs_matching_colocated_experts(self):
+        args = self._parse(
+            [
+                "--update-weight-transfer-mode",
+                "ipc-ep-local",
+                "--model-name",
+                "kimi_k31",
+                "--colocate",
+                "--megatron-to-hf-mode",
+                "raw",
+                "--expert-tensor-parallel-size",
+                "1",
+                "--expert-model-parallel-size",
+                "8",
+                "--sglang-ep-size",
+                "8",
+                "--rollout-num-gpus-per-engine",
+                "8",
+            ]
+        )
+        _set_megatron_parallel_sizes(args)
+        for attr, value in (
+            ("sglang_ep_size", 4),
+            ("sglang_pp_size", 2),
+            ("expert_tensor_parallel_size", 2),
+            ("colocate", False),
+            ("lora_rank", 1),
+            ("model_name", "other"),
+        ):
+            bad = copy.copy(args)
+            setattr(bad, attr, value)
+            with pytest.raises(ValueError, match="ipc-ep-local requires"):
+                miles_validate_args(bad)
+        miles_validate_args(args)
+
     def test_unknown_mode_is_rejected(self):
         with pytest.raises(SystemExit):
             self._parse(["--update-weight-transfer-mode", "typo"])
