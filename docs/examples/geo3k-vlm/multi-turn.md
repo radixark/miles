@@ -90,6 +90,10 @@ python examples/geo3k_vlm/multi_turn/run_geo3k_deepseek_v4_1_multi_turn.py \
   --hf-checkpoint /root/models/DeepSeek-V4.1-bf16-mm
 ```
 
+Over 50 steps on 8× B300, `rollout/raw_reward` rises from 0.842 to 0.929 (5-step means) while `rollout/truncated_ratio` drops from 31.2% to 1.0% and trainer-vs-rollout mismatch stays bounded (`train/train_rollout_logprob_abs_diff` 0.011–0.027 nats, `train/train_rollout_kl` 0.0010–0.0021, zero R3 retracted turns and zero non-assistant TITO mismatches):
+
+![DeepSeek-V4.1 geo3k multi-turn reward and trainer-vs-rollout policy mismatch over 50 steps](https://raw.githubusercontent.com/radixark/miles/main/examples/geo3k_vlm/multi_turn/geo3k_deepseek_v4_1_reward.png)
+
 ## What each file does
 - `examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn.py`: downloads model, sets training/rollout args, and launches the run.
 - `examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn_token_space.py`: the same run for Qwen3.5-35B-A3B in token space.
