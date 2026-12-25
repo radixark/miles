@@ -69,7 +69,7 @@ from miles.utils.workers.connection_config import StaticConnConfig
 from miles.utils.workers.naming import DNS_LABEL_PATTERN
 from miles.utils.workers.serving.utils import override_argv, override_env, override_sys_path
 from miles.utils.workers.serving.worker_config import OrchestratorWorkerConfig
-from miles.utils.workers.types import ClusterBackend, DeployComponent
+from miles.utils.workers.types import ClusterBackend, DeployComponent, KubernetesColocateMode
 from miles.utils.workers.worker_provider.kubernetes.helm.naming import static_cell_addrs
 from miles.utils.workers.worker_spec import RPC_PORT_NAME
 
@@ -152,6 +152,9 @@ def execute_train(
         if deploy_component is DeployComponent.TRAINER
         else {}
     )
+    colocate_mode = (
+        None if args.kubernetes_colocate_mode is None else KubernetesColocateMode(args.kubernetes_colocate_mode)
+    )
     values_path = RunFiles.new_values_file(run_directory=run_directory)
     values_files: list[str | Path] = [*config.helm_values, values_path]
     record_path = RunFiles.new_record_file(run_directory=run_directory)
@@ -167,7 +170,8 @@ def execute_train(
             env=env,
             extra_python_paths=request.extra_python_paths,
             infra_env=infra.env or {},
-            colocate=bool(args.colocate),
+            colocate_mode=colocate_mode,
+            all_args=_dump_args_for_trainer_pod(args) if colocate_mode is KubernetesColocateMode.SAME_POD else {},
             mooncake_plan=_compute_mooncake_plan(args),
             prepare_cmd=request.prepare_cmd,
             extra_manifests=request.extra_manifests,
@@ -404,6 +408,11 @@ def _compute_orchestrator_command(train_script: str, *, args: Any, static_connec
         static_connections=static_connections,
     )
     return ["python", train_script, ORCHESTRATOR_CONFIG_FLAG, config_json_for_argv(payload)]
+
+
+def _dump_args_for_trainer_pod(args: Any) -> dict[str, Any]:
+    # env_report is a path on the launcher's side; the pod reads its own from the environment
+    return args.model_dump(mode="json", exclude={"env_report"})
 
 
 def _generate_wandb_run_id() -> str:

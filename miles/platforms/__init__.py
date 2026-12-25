@@ -95,9 +95,18 @@ class Platform:
         return fn
 
 
+def _is_sail() -> bool:
+    """SAIL is CUDA-like (torch.cuda, PCCL as "nccl"); its device node names it without initializing the runtime."""
+    return os.path.exists("/dev/alixpu")
+
+
 def _select_platform() -> Platform:
     device_type = os.environ.get("MILES_ACCELERATOR", "cuda")
     if device_type == "cuda":
+        if _is_sail():
+            from miles.platforms.sail import SailPlatform
+
+            return SailPlatform()
         return Platform()
     if device_type == "tpu":
         # imports torch_tpu, which CUDA processes never load

@@ -54,7 +54,7 @@ from miles.utils.args.schema import reset_arg
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.config_snapshot.generated_value_registry import generated_value_registry
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
-from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType
+from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType, resolve_reasoning_and_tool_call_parser
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.file_arg_utils import resolve_file_arg
@@ -81,7 +81,14 @@ from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
 from miles.utils.weight_version import samples_must_carry_published_versions
 from miles.utils.workers.argv_utils import with_relax_parser_required_args, with_suppressed_parser_help
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH, DNS_LABEL_PATTERN
-from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend, resolve_worker_comm_backend
+from miles.utils.workers.types import (
+    ClusterBackend,
+    DeployComponent,
+    KubernetesColocateMode,
+    WorkerCommBackend,
+    resolve_kubernetes_colocate_mode,
+    resolve_worker_comm_backend,
+)
 from miles.utils.workers.worker_provider.static import parse_host_and_port
 from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
@@ -1026,6 +1033,24 @@ def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
 _FT_DEFAULT_COMPONENTS: list[str] = ["rollout", "weight_update"]
 
 
+def _resolve_kubernetes_colocate_mode(args: argparse.Namespace) -> None:
+    mode = resolve_kubernetes_colocate_mode(
+        cluster_backend=ClusterBackend(args.cluster_backend),
+        colocate=args.colocate,
+        requested=args.kubernetes_colocate_mode,
+    )
+    args.kubernetes_colocate_mode = None if mode is None else mode.value
+    if mode is KubernetesColocateMode.PAIRING:
+        logger.warning(
+            f"--kubernetes-colocate-mode {mode.value} is unmaintained and may be removed; "
+            f"{KubernetesColocateMode.SAME_POD.value} is the supported mode"
+        )
+    assert not (mode is KubernetesColocateMode.SAME_POD and "train" in args.ft_components), (
+        f"--colocate with train fault tolerance is not supported yet under --kubernetes-colocate-mode {mode.value}: "
+        "healing a trainer cell restarts its pods and the engines in them, and a colocated run cannot yet lose engines"
+    )
+
+
 def _resolve_ft_components(args: argparse.Namespace) -> list[str]:
     if not args.use_fault_tolerance:
         if args.ft_components is not None:
@@ -1471,6 +1496,7 @@ def miles_validate_args(args):
         raise ValueError(f"--train-gc-freeze supports --train-backend megatron only, not {args.train_backend}")
 
     args.ft_components = _resolve_ft_components(args)
+    _resolve_kubernetes_colocate_mode(args)
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (
         "rollout fault tolerance needs a partial-target weight update (--update-weight-transfer-mode p2p or a "
         "custom protocol that declares supports_partial_target, no --colocate): a rollout cell may be stopped "
@@ -1647,6 +1673,14 @@ def miles_validate_args(args):
         user_kwargs = dict(args.apply_chat_template_kwargs or {})
         user_kwargs.update(resolved_kwargs)
         args.apply_chat_template_kwargs = user_kwargs
+
+        # Without its parsers an engine returns reasoning and tool calls as plain content, so an agent sees no
+        # tool call and the episode ends early without an error.
+        args.sglang_reasoning_parser, args.sglang_tool_call_parser = resolve_reasoning_and_tool_call_parser(
+            tito_model,
+            user_reasoning_parser=args.sglang_reasoning_parser,
+            user_tool_call_parser=args.sglang_tool_call_parser,
+        )
 
     if args.chat_template_path is not None:
         if not os.path.isfile(args.chat_template_path):
@@ -1934,6 +1968,7 @@ def miles_validate_args(args):
             args.actor_num_gpus_per_node = min(8, args.rollout_num_gpus)
             args.actor_num_nodes = args.rollout_num_gpus // args.actor_num_gpus_per_node
         args.colocate = False
+        args.kubernetes_colocate_mode = None
         args.offload_train = args.offload_rollout = False
         # The forced value wins over the user's: no trainer runs, so a disk target would only trip
         # its --offload-train requirement on a recipe reused for a rollout-only run.
