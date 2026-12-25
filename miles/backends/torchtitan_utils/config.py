@@ -622,7 +622,7 @@ def _prepare_blocks_for_compile(model: BaseModel.Config) -> None:
             linear.inplace_wgrad_accum = False
 
 
-def _tpu_sync_splits_experts(model: BaseModel.Config) -> bool:
+def _splits_experts_per_rank(model: BaseModel.Config) -> bool:
     """Whether ``model`` has routed experts whose state_dict_adapter splits them per rank."""
     has_routed_experts = any(
         True for layer in model.layers for _ in layer.traverse(RoutedExperts.Config, recurse=True)
@@ -669,12 +669,21 @@ def build_trainer_config(
 
     parallelism = _parallelism_config(args)
     model = build_model_config(args, parallelism=parallelism, hf_assets_path=hf_assets_path)
-    if args.update_weight_transfer_mode == "tpu-sync" and _tpu_sync_splits_experts(model):
+    if args.update_weight_transfer_mode == "tpu-sync" and _splits_experts_per_rank(model):
         adapter_cls = type(model)._owner.state_dict_adapter_cls
         raise ValueError(
             f"tpu-sync weight transfer does not support {adapter_cls.__name__}: its state_dict_adapter splits "
             "MoE routed experts per rank, so trainer ranks emit different HF weight manifests."
         )
+    if args.update_weight_transfer_mode == "ici" and _splits_experts_per_rank(model):
+        shard_group = dist.get_world_size() // args.backend.dp_replicate_size
+        if shard_group != args.rollout_num_gpus_per_engine:
+            raise ValueError(
+                f"ICI weight transfer from an expert shard group of {shard_group} ranks to "
+                f"{args.rollout_num_gpus_per_engine}-device engines regroups grouped experts only, but "
+                f"{type(model)._owner.state_dict_adapter_cls.__name__} splits MoE routed experts per rank; use "
+                f"engines of {shard_group} devices."
+            )
     model.enable_weight_tying = ties_embeddings
     if ties_embeddings:
         logger.info("Checkpoint ties lm_head to the embedding; excluding lm_head.weight from the HF export")

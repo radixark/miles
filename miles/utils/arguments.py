@@ -2045,20 +2045,32 @@ def miles_validate_args(args):
         ), "ICI weight transfer joins one trainer job to the slice; a critic would be a second."
         assert not args.use_fault_tolerance, "ICI weight transfer cannot reconnect a restarted engine to the slice."
         hf_config = load_hf_config(args.hf_checkpoint).get_text_config()
-        is_moe = any(
+        expert_counts = (
             getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
             for name in ("n_routed_experts", "num_experts", "num_local_experts")
         )
-        # trainer rank i sends only its own experts, so engine rank i % k of every engine must own exactly those: an
-        # engine is one expert shard group, all trainer ranks or, under HSDP, one replica's dp_shard ranks
+        num_experts = next((count for count in expert_counts if count), 0)
+        # engine rank j of every k-device engine loads EP shard j of k, sent by trainer rank i (j = i % k): its own
+        # experts when an engine is one expert shard group (all trainer ranks or one HSDP replica's dp_shard ranks),
+        # else gathered from the m shards of a group m engines wide
         trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
         shard_group = trainer_ranks // args.dp_replicate_size
-        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == shard_group, (
-            f"ICI weight transfer of a MoE model needs engines of {shard_group} devices (one per rank of the "
-            f"trainer's expert shard group: {trainer_ranks} trainer ranks / --dp-replicate-size "
-            f"{args.dp_replicate_size}) with --sglang-ep-size {shard_group}, got {args.rollout_num_gpus_per_engine} "
-            f"devices per engine and --sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale "
-            "experts."
+        engine_size = args.rollout_num_gpus_per_engine
+        assert not num_experts or (args.sglang_ep_size == engine_size and shard_group % engine_size == 0), (
+            f"ICI weight transfer of a MoE model needs engines whose devices divide the trainer's expert shard group "
+            f"({trainer_ranks} trainer ranks / --dp-replicate-size {args.dp_replicate_size} = {shard_group}), with "
+            f"--sglang-ep-size equal to them, got {engine_size} devices per engine and --sglang-ep-size "
+            f"{args.sglang_ep_size}; other expert splits would keep stale experts."
+        )
+        # the gather needs an even expert split over the group, and one exchange every rank enters (not PP stages)
+        assert (
+            not num_experts
+            or shard_group == engine_size
+            or (num_experts % shard_group == 0 and args.pipeline_model_parallel_size == 1)
+        ), (
+            f"ICI weight transfer from an expert shard group of {shard_group} ranks to {engine_size}-device engines "
+            f"needs {num_experts} experts divisible by {shard_group} and --pipeline-model-parallel-size 1, got "
+            f"{args.pipeline_model_parallel_size}"
         )
 
     if args.update_weight_transfer_mode == "http-lora":

@@ -60,18 +60,20 @@ class UpdateWeightFromIci(WeightTransferProtocol):
                 f"slice rank offset {shared.rank_offset} (must be 0), trainer ranks {trainer_size}, engine devices "
                 f"{engine_gpu_counts} at offsets {engine_gpu_offsets}, slice size {shared.size}"
             )
-        # startup checked the flags; an external engine's real size can still differ, and then experts go stale. Each
-        # rank sends only its own experts, so every engine must be one expert shard group (all trainer ranks, or
-        # dp_shard under HSDP) and start on a multiple of it, which pairs shard s with the engine's EP rank s
+        # startup checked the flags; an external engine's real size can still differ, and then experts go stale. Every
+        # engine must have k devices, k the --rollout-num-gpus-per-engine the trainer splits its experts by, k
+        # dividing the trainer's expert shard group (all trainer ranks, or dp_shard under HSDP), and start on a
+        # multiple of k: trainer rank i then feeds EP rank i % k from inside its group
         shard_group = trainer_size // self.args.backend.dp_replicate_size
+        k = self.args.rollout_num_gpus_per_engine
         if self.args.sglang.actor_value("ep_size") > 1 and (
-            set(engine_gpu_counts) != {shard_group} or any(offset % shard_group for offset in engine_gpu_offsets)
+            set(engine_gpu_counts) != {k} or shard_group % k or any(offset % k for offset in engine_gpu_offsets)
         ):
             raise ValueError(
-                f"ICI weight transfer of a MoE model needs every engine to have {shard_group} devices (one per rank "
-                f"of the trainer's expert shard group: {trainer_size} trainer ranks / --dp-replicate-size "
-                f"{self.args.backend.dp_replicate_size}) at an offset that is a multiple of {shard_group}, got "
-                f"{engine_gpu_counts} at offsets {engine_gpu_offsets}"
+                f"ICI weight transfer of a MoE model needs engines of one size k = --rollout-num-gpus-per-engine "
+                f"({k}) that divides the trainer's expert shard group ({trainer_size} trainer ranks / "
+                f"--dp-replicate-size {self.args.backend.dp_replicate_size} = {shard_group}), each at an offset "
+                f"that is a multiple of k, got {engine_gpu_counts} at offsets {engine_gpu_offsets}"
             )
         source_of = {dst: (dst - trainer_size) % trainer_size for dst in engine_slice_ranks}
         self.rollout_engines = rollout_engines
