@@ -10,6 +10,7 @@ HTTP-agnostic: the FastAPI adapter (``sessions.py`` + ``server.py``) turns each 
 """
 
 import asyncio
+import ctypes
 import json
 import logging
 import secrets
@@ -54,6 +55,18 @@ from miles.utils.http_utils import NO_RETRY_HEADER
 from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, StorePlanError
 
 logger = logging.getLogger(__name__)
+
+try:
+    _libc_malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
+except (OSError, AttributeError):
+    _libc_malloc_trim = None
+
+
+def _trim_libc_heap() -> None:
+    """Return freed glibc heap arenas to the OS after dropping a multi-turn session."""
+    if _libc_malloc_trim is not None:
+        _libc_malloc_trim(0)
+
 
 JSON_MEDIA_TYPE = "application/json"
 _PROXY_TURN_RETRY_DELAY = 1.0
@@ -453,6 +466,7 @@ class SessionCore:
         finally:
             session.lock.release()
         await self._delete_store_refs(session.store_refs.kept_by_session(samples_received=samples_received))
+        _trim_libc_heap()
         return Response(status_code=204)
 
     async def chat_completions(

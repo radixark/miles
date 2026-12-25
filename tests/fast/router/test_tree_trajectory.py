@@ -3,7 +3,9 @@
 Pure model level (no serving wiring).
 """
 
+import gc
 import sys
+import weakref
 
 import pytest
 
@@ -213,3 +215,22 @@ class TestModel:
         assert early_clock.seq < later.seq
         ap = tree.find_attach_point([SYS, U1, A1, T1, A2, T2])
         assert ap.node is later
+
+    def test_clear_reclaims_branching_nodes_without_cyclic_gc(self):
+        tree = SessionTree()
+        n0 = _commit(tree, None, [SYS, U1, A1])
+        n1 = _commit(tree, n0, [T1, A2])
+        n2 = _commit(tree, n0, [T2, A3])
+        node_refs = [weakref.ref(node) for node in (n0, n1, n2)]
+        del n0, n1, n2
+
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            tree.clear()
+            assert tree.nodes == []
+            assert tree.roots == []
+            assert all(ref() is None for ref in node_refs)
+        finally:
+            if was_enabled:
+                gc.enable()
