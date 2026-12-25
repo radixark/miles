@@ -5,7 +5,7 @@ from typing import Any
 
 import httpx
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
 from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.ray.rollout.serving_registry import ServingRegistryFactory
@@ -118,6 +118,11 @@ class RolloutServer:
     @requires_lock
     def engine_cell_ids(self) -> list[str]:
         return [cell.meta.cell_id for cell in self._cells_by_gpu_offset()]
+
+    @property
+    @requires_lock
+    def engine_worker_types(self) -> list[WorkerType]:
+        return [cell.meta.worker_type for cell in self._cells_by_gpu_offset()]
 
     @property
     @requires_lock

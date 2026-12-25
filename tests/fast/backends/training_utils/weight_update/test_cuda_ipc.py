@@ -79,7 +79,14 @@ class TestConnect:
 
     @staticmethod
     def _connect(
-        protocol: UpdateWeightFromTensor, engines: list, *, rank: int, tp_rank: int
+        protocol: UpdateWeightFromTensor,
+        engines: list,
+        *,
+        rank: int,
+        tp_rank: int,
+        world_size: int = 8,
+        engine_gpu_counts: list[int] = _ENGINE_GPU_COUNTS,
+        engine_gpu_offsets: list[int] = _SPARSE_GPU_OFFSETS,
     ) -> tuple[MagicMock, MagicMock, MagicMock]:
         parallel_state = SimpleNamespace(
             intra_dp_cp=SimpleNamespace(rank=0),
@@ -93,12 +100,12 @@ class TestConnect:
             patch(f"{_TENSOR_MODULE}.disconnect_rollout_engines_from_distributed") as disconnect,
         ):
             dist_mock.get_rank.return_value = rank
-            dist_mock.get_world_size.return_value = 8
+            dist_mock.get_world_size.return_value = world_size
             protocol.connect(
                 engines,
-                engine_gpu_counts=_ENGINE_GPU_COUNTS,
-                engine_gpu_offsets=_SPARSE_GPU_OFFSETS,
-                engine_cell_ids=[f"cell-{i}" for i in range(len(_ENGINE_GPU_COUNTS))],
+                engine_gpu_counts=engine_gpu_counts,
+                engine_gpu_offsets=engine_gpu_offsets,
+                engine_cell_ids=[f"cell-{i}" for i in range(len(engine_gpu_counts))],
                 parallel_state=parallel_state,
                 placement=SimpleNamespace(gather_pp=True),
                 selector="all",
@@ -123,6 +130,7 @@ class TestConnect:
 
         assert protocol.use_distribute is True
         assert protocol.rollout_engines == engines[:3]
+        assert set(protocol.cell_updaters_of_cell_id) == {f"cell-{i}" for i in range(len(engines))}
         assert protocol.distributed_rollout_engines == engines[3:]
         connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2])
         disconnect.assert_not_called()
@@ -132,6 +140,17 @@ class TestConnect:
         assert protocol._ipc_gather_src == expected_gather_src
         assert protocol.is_sender is True
         dist_mock.new_group.assert_not_called()
+
+    def test_placeholder_still_sends_to_remote_receivers_when_it_owns_the_broadcast(self) -> None:
+        engines = [MagicMock(name=f"engine{i}") for i in range(4)]
+        protocol = self._make_protocol()
+        self._connect(protocol, engines, rank=4, tp_rank=0)
+
+        assert protocol._ipc_gather_group is None
+        assert protocol.is_sender is True
+        with patch(f"{_TENSOR_MODULE}.update_weights_from_distributed", return_value=[]) as send:
+            protocol.send_bucket([])
+        send.assert_called_once_with("miles", protocol._model_update_groups, engines[3:], [], selector="all")
 
     def test_connect_clears_ipc_state_for_a_placeholder_rank(self) -> None:
         """A reserved GPU slot that no engine covers drops its stale gather group, or it would enter a collective nobody else joins."""
@@ -145,6 +164,42 @@ class TestConnect:
         assert protocol._ipc_engine is None
         assert protocol.is_sender is False
         connect.assert_not_called()
+
+    @pytest.mark.parametrize("rank", [0, 1], ids=["broadcast_source", "other_rank"])
+    def test_connect_refuses_an_engine_on_gpu_0_that_outgrows_the_trainer_world(self, rank: int) -> None:
+        """NCCL cannot hold trainer rank 0 and an engine on one GPU. Every rank refuses, so none waits in the barrier after connect."""
+        engines = [MagicMock(name=f"engine{i}") for i in range(2)]
+        protocol = self._make_protocol()
+
+        with pytest.raises(ValueError, match="uses 4 GPUs, but a trainer cell has only 2"):
+            self._connect(
+                protocol,
+                engines,
+                rank=rank,
+                tp_rank=rank,
+                world_size=2,
+                engine_gpu_counts=[4, 2],
+                engine_gpu_offsets=[0, 4],
+            )
+
+    def test_connect_accepts_a_remote_engine_that_spans_the_world_edge_past_gpu_0(self) -> None:
+        """An engine that starts inside the trainer world and ends outside it is a remote receiver, as long as GPU 0 is not one of its GPUs."""
+        engines = [MagicMock(name=f"engine{i}") for i in range(3)]
+        protocol = self._make_protocol()
+
+        _dist_mock, connect, _disconnect = self._connect(
+            protocol,
+            engines,
+            rank=0,
+            tp_rank=0,
+            world_size=2,
+            engine_gpu_counts=[1, 2, 1],
+            engine_gpu_offsets=[0, 1, 3],
+        )
+
+        assert protocol.rollout_engines == engines[:1]
+        assert protocol._ipc_engine is engines[0]
+        connect.assert_called_once_with("miles", engines[1:], engine_gpu_counts=[2, 1])
 
 
 class TestColocatedBaseSend:

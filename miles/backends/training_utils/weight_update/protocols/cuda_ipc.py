@@ -97,12 +97,17 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
         self.use_distribute = len(rollout_engines) > colocate_engine_nums
         if self.use_distribute and lora_rollout_enabled(self.args):
             raise NotImplementedError("LoRA weight sync is not supported for hybrid colocated+distributed deployments")
+        # The engine on GPU 0 is larger than this trainer cell: CUDA IPC cannot cover it, and NCCL
+        # refuses to broadcast to it from rank 0 on the same GPU.
+        if engine_gpu_offsets and engine_gpu_offsets[0] == 0 and engine_gpu_counts[0] > total_actor_gpus:
+            raise ValueError(
+                f"The engine on GPU 0 uses {engine_gpu_counts[0]} GPUs, but a trainer cell has only "
+                f"{total_actor_gpus}. It must fit in one trainer cell (TP x PP x CP ranks under --indep-dp)."
+            )
 
         if self.use_distribute:
+            # Only the transport is split. Pause, version and resume cover both sets of recipients.
             self.rollout_engines = rollout_engines[:colocate_engine_nums]
-            self.cell_updaters_of_cell_id = create_rollout_cell_updaters(
-                self.args, self.rollout_engines, engine_cell_ids[:colocate_engine_nums]
-            )
             self.distributed_rollout_engines = rollout_engines[colocate_engine_nums:]
             distributed_gpu_counts = engine_gpu_counts[colocate_engine_nums:]
             self._is_distributed_src_rank = (
@@ -154,9 +159,8 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
 
-        # Every engine-covered rank sends: the per-engine gather_object is
-        # collective among the group's members.
-        self.is_sender = self._ipc_gather_group is not None
+        # The remote broadcast source must send even when it occupies a local placeholder.
+        self.is_sender = self._ipc_gather_group is not None or (self.use_distribute and self._is_distributed_src_rank)
 
         # Remote engines (use_distribute) keep the base as well. Never true unless
         # args.lora_sync_sends_base, which is all the trainer's host backup reads.
