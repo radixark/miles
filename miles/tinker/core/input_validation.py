@@ -50,6 +50,11 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
                 value = loss_fn_config[key]
                 if type(value) not in (int, float) or not math.isfinite(value):
                     raise UserInputError(f"loss_fn_config[{key!r}] must be a finite number")
+    candidate_ids = (
+        _validate_restricted_loss_config(loss_fn_config or {}, config.vocab_size)
+        if payload["loss_fn"] == "restricted_cross_entropy"
+        else None
+    )
     total_tokens = 0
     for index, datum in enumerate(datums):
         validate_token_ids(datum["tokens"], config.vocab_size, f"datum {index}: model_input")
@@ -63,11 +68,15 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
                 raise UserInputError(
                     f"datum {index}: loss_fn {payload['loss_fn']!r} needs loss_fn_inputs[{wire_key!r}]"
                 )
+            if candidate_ids is not None and wire_key in ("weights", "answer_position"):
+                continue
             if len(values) != datum["target_len"]:
                 raise UserInputError(
                     f"datum {index}: loss_fn_inputs[{wire_key!r}] has {len(values)} values "
                     f"for {datum['target_len']} target tokens"
                 )
+        if candidate_ids is not None:
+            _validate_restricted_datum(datum, candidate_ids, index)
         unread = [
             wire_key
             for wire_key, datum_key in LOSS_INPUT_KEYS.items()
@@ -79,6 +88,38 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
             )
     if total_tokens > config.max_tokens_per_request:
         raise UserInputError(f"{total_tokens} tokens exceeds max_tokens_per_request={config.max_tokens_per_request}")
+
+
+def _validate_restricted_loss_config(loss_fn_config: dict, vocab_size: int) -> list[int]:
+    encoded_ids = loss_fn_config.get("candidate_token_ids")
+    if not isinstance(encoded_ids, str):
+        raise UserInputError("restricted_cross_entropy needs loss_fn_config['candidate_token_ids'] as text")
+    try:
+        candidate_ids = [int(token) for token in encoded_ids.split(",")]
+    except ValueError:
+        raise UserInputError("candidate_token_ids must be comma-separated integers") from None
+    if not 2 <= len(candidate_ids) <= 128 or len(set(candidate_ids)) != len(candidate_ids):
+        raise UserInputError("candidate_token_ids must contain 2 to 128 distinct token IDs")
+    validate_token_ids(candidate_ids, vocab_size, "candidate_token_ids")
+    batch_size = loss_fn_config.get("global_batch_size")
+    if type(batch_size) not in (int, float) or not math.isfinite(batch_size) or batch_size <= 0:
+        raise UserInputError("restricted_cross_entropy needs positive numeric global_batch_size")
+    return candidate_ids
+
+
+def _validate_restricted_datum(datum: dict, candidate_ids: list[int], index: int) -> None:
+    distribution = datum["weights"]
+    if (
+        len(distribution) != len(candidate_ids)
+        or any(not math.isfinite(value) or value < 0 for value in distribution)
+        or not math.isclose(sum(distribution), 1.0, abs_tol=1e-5)
+    ):
+        raise UserInputError(f"datum {index}: weights must be a {len(candidate_ids)}-value probability distribution")
+    position = datum["answer_position"]
+    if len(position) != 1 or type(position[0]) is not int or not 0 <= position[0] < datum["target_len"]:
+        raise UserInputError(f"datum {index}: answer_position must be one valid target index")
+    if datum["target_tokens"][position[0]] not in candidate_ids:
+        raise UserInputError(f"datum {index}: selected answer token is not in candidate_token_ids")
 
 
 def validate_sample_payload(payload: dict, config: GatewayConfig) -> None:

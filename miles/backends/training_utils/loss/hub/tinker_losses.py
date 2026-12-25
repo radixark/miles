@@ -8,11 +8,13 @@ Per-datum outputs are gathered across the CP group; the loss stays a local-shard
 from argparse import Namespace
 from collections.abc import Callable
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
 from miles.backends.training_utils.data.context_parallel import get_local_response_loss_masks, slice_log_prob_with_cp
-from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy
+from miles.backends.training_utils.loss.hub.logit_processors import _iter_response_chunks, get_log_probs_and_entropy
+from miles.backends.training_utils.loss.hub.score_centering.selected_log_probs import selected_log_probs_and_entropy
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.types import RolloutBatch
 
@@ -144,6 +146,90 @@ def cross_entropy_loss_function(
     return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
 
 
+def restricted_cross_entropy_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict]:
+    """One-pass cross entropy over the allowed candidate tokens at each datum's answer row."""
+    if args.log_probs_backend == "fused_lm_head":
+        raise ValueError("restricted_cross_entropy needs model logits, not fused_lm_head hidden states")
+    if args.true_on_policy_mode and args.rollout_temperature != 1.0:
+        raise ValueError("restricted_cross_entropy requires unscaled logits at temperature 1")
+    config = batch["loss_fn_config"]
+    candidates = torch.tensor(
+        [int(token) for token in config["candidate_token_ids"].split(",")],
+        dtype=torch.long,
+        device=logits.device,
+    )
+    answer_rows = []
+    answer_targets = []
+    local_answers = []
+    response_lengths = []
+    chunks = _iter_response_chunks(
+        logits,
+        args=args,
+        unconcat_tokens=batch["unconcat_tokens"],
+        total_lengths=batch["total_lengths"],
+        response_lengths=batch["response_lengths"],
+        max_seq_lens=batch.get("max_seq_lens"),
+        include_response_indices=True,
+    )
+    for sample, (chunk, _, response_indices) in enumerate(chunks):
+        response_lengths.append(chunk.size(0))
+        position = int(batch["answer_position"][sample][0])
+        for local_row, response_index in enumerate(response_indices):
+            if response_index == position:
+                answer_rows.append(chunk[local_row])
+                answer_targets.append(int(batch["target_tokens"][sample][position]))
+                local_answers.append((sample, local_row, position))
+                break
+
+    zero = logits[..., :0].sum(dtype=torch.float32)
+    raw_losses = logits.new_zeros(len(response_lengths), dtype=torch.float32)
+    chosen_logprobs = logits.new_zeros(len(response_lengths), dtype=torch.float32)
+    if answer_rows:
+        sample_indices = torch.tensor([sample for sample, _, _ in local_answers], device=logits.device)
+        selected_ids = torch.cat(
+            (
+                torch.tensor(answer_targets, device=logits.device).unsqueeze(1),
+                candidates.unsqueeze(0).expand(len(answer_rows), -1),
+            ),
+            dim=1,
+        )
+        parallel = get_parallel_state()
+        scored, _ = selected_log_probs_and_entropy(
+            torch.stack(answer_rows),
+            selected_ids,
+            group=parallel.tp.group if parallel.tp.size > 1 else None,
+            vocab_size=args.backend.vocab_size if args.train_backend == "megatron" else None,
+            temperature=1.0,
+            sampling_support=True,
+        )
+        weights = torch.as_tensor(
+            np.asarray([batch["loss_weights"][sample] for sample, _, _ in local_answers]),
+            dtype=scored.dtype,
+            device=logits.device,
+        )
+        masks = torch.stack([batch["loss_masks"][sample][position] for sample, _, position in local_answers])
+        raw_losses = raw_losses.index_copy(0, sample_indices, -(weights * scored[:, 1:]).sum(-1) * masks)
+        chosen_logprobs.index_copy_(0, sample_indices, scored[:, 0].detach() * masks)
+
+    raw_loss = raw_losses.sum() + zero
+    reported = torch.cat((raw_losses.detach(), chosen_logprobs.detach()))
+    parallel = get_parallel_state()
+    if parallel.cp.size > 1:
+        dist.all_reduce(reported, group=parallel.cp.group)
+    losses_cpu, chosen_cpu = reported.cpu().split(len(response_lengths))
+    outputs = []
+    for sample, (length, position) in enumerate(zip(batch["response_lengths"], batch["answer_position"], strict=True)):
+        logprobs = torch.zeros(length)
+        logprobs[int(position[0])] = chosen_cpu[sample]
+        outputs.append({"sample_index": batch["sample_indices"][sample], "loss": losses_cpu[sample], "logprobs": logprobs})
+    return raw_loss / float(config["global_batch_size"]), {"loss": raw_loss.detach(), "per_datum": outputs}
+
+
 def importance_sampling_loss_function(
     args: Namespace,
     batch: RolloutBatch,
@@ -238,6 +324,7 @@ def dro_loss_function(
 
 TINKER_LOSS_FUNCTIONS = {
     "cross_entropy": cross_entropy_loss_function,
+    "restricted_cross_entropy": restricted_cross_entropy_loss_function,
     "importance_sampling": importance_sampling_loss_function,
     "ppo": ppo_loss_function,
     "cispo": cispo_loss_function,

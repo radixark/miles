@@ -83,8 +83,9 @@ def serve(args: ScriptArgs):
     # initial config only; AdamParams come per optim_step request
     optimizer_args = "--optimizer adam --lr 1e-4 "
 
+    sequence_parallel_args = "--sequence-parallel " if args.tp > 1 else ""
     perf_args = (
-        f"--tensor-model-parallel-size {args.tp} --sequence-parallel "
+        f"--tensor-model-parallel-size {args.tp} {sequence_parallel_args}"
         "--pipeline-model-parallel-size 1 --context-parallel-size 1 "
         f"--expert-model-parallel-size {args.ep} --expert-tensor-parallel-size 1 "
         "--use-dynamic-batch-size --max-tokens-per-gpu 8192 "
