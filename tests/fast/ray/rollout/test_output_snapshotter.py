@@ -177,6 +177,116 @@ class TestRolloutExecutorOutputSnapshotter:
 
         assert resumed.get(trainer_model_id=None, rollout_id=3).data == [Sample(index=7, tokens=[1])]
 
+    def test_scalar_lists_and_ndarrays_are_isolated_without_copying_owned_arrays(self, tmp_path: Path) -> None:
+        """Scalar lists are shallow-copied; owned numeric arrays are frozen and shared; writable views are copied."""
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
+        owned = np.arange(6, dtype=np.uint8).reshape(2, 3).copy()
+        raw_bytes = np.array([10, 20, 30], dtype=np.int32).tobytes()
+        bytes_view = np.frombuffer(raw_bytes, dtype=np.int32).reshape(1, 3)
+        backing = np.arange(8, dtype=np.float32)
+        writable_view = backing[2:6].reshape(2, 2)
+        ro_backing = np.arange(4, dtype=np.int32)
+        ro_view_of_writable = ro_backing[1:3]
+        ro_view_of_writable.setflags(write=False)
+        obj_arr = np.array([{"k": "v"}], dtype=object)
+
+        sample = Sample(
+            index=1,
+            tokens=[1, 2],
+            loss_mask=[0, 1],
+            rollout_log_probs=[-0.5],
+            teacher_log_probs=[-0.4],
+            opd_reverse_kl=[0.1],
+            rollout_routed_experts=owned,
+            rollout_indexer_topk=bytes_view,
+            rollout_topk_log_probs=writable_view,
+            rollout_topk_token_ids=ro_view_of_writable,
+            metadata={"nested": [1], "obj": obj_arr},
+        )
+        snapshotter.capture(trainer_model_id=None, rollout_id=5, data=[sample], metadata={"m": [1]})
+
+        # Owned numeric arrays and bytes-backed read-only views are shared zero-copy and immutable.
+        captured = snapshotter._snapshots[(None, 5)].data[0]
+        assert captured.rollout_routed_experts is owned
+        assert not owned.flags.writeable
+        with pytest.raises(ValueError, match="read-only"):
+            owned[0, 0] = 99
+        assert captured.rollout_indexer_topk is bytes_view
+        assert not bytes_view.flags.writeable
+
+        # Views backed by a writable buffer (even read-only views) are copied and frozen so base writes stay isolated.
+        backing[:] = -1.0
+        ro_backing[:] = -9
+        np.testing.assert_array_equal(captured.rollout_topk_log_probs, np.array([[2.0, 3.0], [4.0, 5.0]], np.float32))
+        assert not captured.rollout_topk_log_probs.flags.writeable
+        assert captured.rollout_topk_token_ids is not ro_view_of_writable
+        np.testing.assert_array_equal(captured.rollout_topk_token_ids, np.array([1, 2], np.int32))
+        assert not captured.rollout_topk_token_ids.flags.writeable
+
+        # Scalar lists and nested/object metadata are isolated from caller mutations.
+        sample.tokens.append(99)
+        sample.loss_mask.append(0)
+        sample.rollout_log_probs.append(-9.0)
+        sample.teacher_log_probs.append(-9.0)
+        sample.opd_reverse_kl.append(9.0)
+        sample.metadata["nested"].append(2)
+        obj_arr[0]["k"] = "mutated"
+
+        snapshotter.save(tmp_path)
+        restored = _RolloutExecutorOutputSnapshotter(args=_args())
+        restored.load(tmp_path)
+        replayed_entry = restored.get(trainer_model_id=None, rollout_id=5)
+        replayed = replayed_entry.data[0]
+        assert replayed.tokens == [1, 2]
+        assert replayed.loss_mask == [0, 1]
+        assert replayed.rollout_log_probs == [-0.5]
+        assert replayed.teacher_log_probs == [-0.4]
+        assert replayed.opd_reverse_kl == [0.1]
+        assert replayed.metadata["nested"] == [1]
+        assert replayed.metadata["obj"][0]["k"] == "v"
+        np.testing.assert_array_equal(replayed.rollout_routed_experts, np.arange(6, dtype=np.uint8).reshape(2, 3))
+        assert not replayed.rollout_routed_experts.flags.writeable
+
+        # Mutating the replayed entry must not affect the snapshot retained in restored._snapshots for a later save().
+        with pytest.raises(ValueError, match="read-only"):
+            replayed.rollout_routed_experts[0, 0] = 7
+        with pytest.raises(ValueError, match="read-only"):
+            replayed.rollout_indexer_topk[0, 0] = 7
+        with pytest.raises(ValueError, match="read-only"):
+            replayed.rollout_topk_log_probs[0, 0] = 7.0
+        with pytest.raises(ValueError, match="read-only"):
+            replayed.rollout_topk_token_ids[0] = 7
+        replayed.tokens.append(100)
+        replayed.loss_mask.append(0)
+        replayed.rollout_log_probs.append(-10.0)
+        replayed.teacher_log_probs.append(-10.0)
+        replayed.opd_reverse_kl.append(10.0)
+        replayed.metadata["nested"].append(3)
+        replayed.metadata["obj"][0]["k"] = "replayed-mutated"
+        replayed_entry.metadata["m"].append(2)
+        replayed_copy = replayed.rollout_routed_experts.copy()
+        replayed_copy[0, 0] = 42
+        replayed.rollout_routed_experts = replayed_copy
+
+        resaved_dir = tmp_path / "resaved"
+        resaved_dir.mkdir()
+        restored.save(resaved_dir)
+        resumed = _RolloutExecutorOutputSnapshotter(args=_args())
+        resumed.load(resaved_dir)
+        resumed_entry = resumed.get(trainer_model_id=None, rollout_id=5)
+        resumed_sample = resumed_entry.data[0]
+        assert resumed_sample.tokens == [1, 2]
+        assert resumed_sample.loss_mask == [0, 1]
+        assert resumed_sample.rollout_log_probs == [-0.5]
+        assert resumed_sample.teacher_log_probs == [-0.4]
+        assert resumed_sample.opd_reverse_kl == [0.1]
+        assert resumed_sample.metadata["nested"] == [1]
+        assert resumed_sample.metadata["obj"][0]["k"] == "v"
+        assert resumed_entry.metadata == {"m": [1]}
+        np.testing.assert_array_equal(
+            resumed_sample.rollout_routed_experts, np.arange(6, dtype=np.uint8).reshape(2, 3)
+        )
+
 
 class TestCheckpointProgressPruning:
     def test_repeated_restarts_keep_only_unfinished_batches(self, tmp_path: Path) -> None:
