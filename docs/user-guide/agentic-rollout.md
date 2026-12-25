@@ -116,6 +116,44 @@ for their sandbox requests to time out. The contract changes in three ways:
 Cancelling a call cancels the agent inside its process, so cleanup such as closing
 a sandbox still runs; an agent still running two minutes later is stopped.
 
+`--custom-agent-function-mode forkserver` keeps that contract and changes only
+how the process starts. Under `subproc` each call's fresh interpreter imports the
+agent's stack again, and a step starts all its calls at once, so the imports run
+once per sample on the same CPUs before any request reaches the engines. Under
+`forkserver` the rollout process starts a server that imports the agent
+function's module once, then forks a process per call from it. The agent function
+may also name what its server imports beyond its own module, and the answer can
+differ from call to call: a `preload_modules` attribute takes each call's keyword
+arguments and returns the modules to preload:
+
+```python
+async def run_agent(base_url, prompt, request_kwargs, metadata, **kwargs):
+    ...  # the agent function above
+
+
+def _preload(*, metadata, **kwargs) -> list[str]:
+    # a module, or an entry point within one, such as "my_harness.Agent.from_config"
+    return [metadata["harness"]]
+
+
+run_agent.preload_modules = _preload
+```
+
+Each set of modules gets a server of its own, kept for the run, so a run that
+mixes agents forks each from its own server; the same modules in another order
+are another set. Forking a process that runs threads can deadlock it, so if a
+preloaded module starts a Python thread at import, the calls for that set fall
+back to `subproc`,
+with a warning naming the module. Every fork also shares whatever else the
+imports left open, such as a connection or a file, so a preloaded module should
+open those on first use rather than at import. Forks inherit the environment the
+server started with, at the first call for its modules, rather than the rollout
+process's at the time of the call. Only Python's threads are checked: a native
+pool that is not safe to fork, such as an OpenMP pool, started at import can hang
+a fork that uses it. A server that dies is replaced on
+the next call; a module that fails to import fails every call that preloads it
+for the rest of the run.
+
 `--custom-agent-function-mode inline` runs the agent on the rollout's event loop,
 as before; use it for debugging and for agents that keep state across calls.
 

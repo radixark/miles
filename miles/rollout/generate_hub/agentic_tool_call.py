@@ -234,7 +234,8 @@ def _add_arguments(parser: argparse.ArgumentParser):
         choices=AGENT_FUNCTION_MODES,
         default="subproc",
         help="Where each agent call runs: subproc, a child process of its own so one episode's "
-        "blocking step or crash cannot stall the others; or inline, on the rollout's event loop.",
+        "blocking step or crash cannot stall the others; forkserver, the same, forked from a server that "
+        "preloaded the agent's modules; or inline, on the rollout's event loop.",
     )
 
 
