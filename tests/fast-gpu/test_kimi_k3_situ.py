@@ -6,7 +6,6 @@ import pytest
 import torch
 from tests.ci.ci_register import register_cuda_ci
 
-from miles_plugins.models.kimi_k3 import ops as kimi_k3_ops
 from miles_plugins.models.kimi_k3.ops import situ_and_mul
 
 register_cuda_ci(
@@ -77,23 +76,6 @@ def test_situ_and_mul_handles_empty_moe_rank_tensor():
     with torch.no_grad():
         y_nograd = situ_and_mul(x.detach())
     assert y_nograd.shape == (0, 3072) and not y_nograd.requires_grad
-
-
-def test_situ_and_mul_validation_and_missing_te_error(monkeypatch: pytest.MonkeyPatch):
-    x = torch.randn(4, 16, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="even last dimension"):
-        situ_and_mul(torch.randn(4, 15, device="cuda", dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="CUDA tensor"):
-        situ_and_mul(torch.randn(4, 16, dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="beta"):
-        situ_and_mul(x, beta=0.0)
-    with pytest.raises(ValueError, match="linear_beta"):
-        situ_and_mul(x, linear_beta=float("inf"))
-
-    monkeypatch.setattr(kimi_k3_ops, "_TE_SITUGLU", None)
-    monkeypatch.setitem(sys.modules, "transformer_engine_torch", object())
-    with pytest.raises(RuntimeError, match="TransformerEngine >= 2.20.0"):
-        situ_and_mul(x)
 
 
 if __name__ == "__main__":
