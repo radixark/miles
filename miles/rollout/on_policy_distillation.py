@@ -10,6 +10,10 @@ from typing import Any
 import aiohttp
 import torch
 
+from miles.rollout.generate_utils.input_logprob_temperature import (
+    set_input_logprob_temperature,
+    validate_input_logprob_temperature,
+)
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -76,8 +80,7 @@ def _teacher_url_for_sample(args: Namespace, sample: Sample) -> str:
         if DEFAULT_TEACHER_NAME in url_map:
             return url_map[DEFAULT_TEACHER_NAME]
         raise ValueError(
-            f"Sample metadata[{key!r}]={name!r} matches no --opd-teacher-urls name "
-            f"(known: {sorted(url_map)}) and no 'default' entry is configured."
+            f"Sample metadata[{key!r}]={name!r} matches no --opd-teacher-urls name (known: {sorted(url_map)}) and no 'default' entry is configured."
         )
     if DEFAULT_TEACHER_NAME in url_map:
         return url_map[DEFAULT_TEACHER_NAME]
@@ -235,8 +238,7 @@ def _student_top_logprobs(sample: Sample, response_length: int) -> TopLogprobs:
     top_logprobs = sample.metadata.get("opd_student_top_logprobs")
     if top_logprobs is None:
         raise ValueError(
-            "Top-k OPD requires student output_top_logprobs. "
-            "Ensure --opd-log-prob-top-k is set before rollout generation starts."
+            "Top-k OPD requires student output_top_logprobs. Ensure --opd-log-prob-top-k is set before rollout generation starts."
         )
     top_logprobs = top_logprobs[-response_length:] if response_length > 0 else []
     if len(top_logprobs) != response_length:
@@ -400,7 +402,17 @@ def _compute_topk_reverse_kl(
     return torch.tensor(reverse_kls, dtype=torch.float32)
 
 
+async def _post_score(
+    url: str, payload: dict[str, Any], *, temperature: float, timeout_secs: int | float | None
+) -> dict[str, Any]:
+    set_input_logprob_temperature(payload, temperature)
+    response = await _post_json(url, payload, timeout_secs=timeout_secs)
+    validate_input_logprob_temperature(payload, response)
+    return response
+
+
 async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[str, Any]:
+    temperature = args.rollout_temperature
     top_k = _get_opd_top_k(args)
     # Optional per-request timeout so a hung teacher/student scoring call cannot stall
     # the whole rollout (no-op when unset).
@@ -409,7 +421,9 @@ async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[st
     # --rm-url when --opd-teacher-urls is unset).
     teacher_url = _teacher_url_for_sample(args, sample)
     if top_k == 0:
-        return await _post_json(teacher_url, _score_payload(sample.tokens), timeout_secs=request_timeout)
+        return await _post_score(
+            teacher_url, _score_payload(sample.tokens), temperature=temperature, timeout_secs=request_timeout
+        )
 
     strategy = _get_top_k_strategy(args)
     # Per-position scoring requires a patched teacher/student server that understands
@@ -433,7 +447,9 @@ async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[st
         teacher_payload = _score_payload(sample.tokens, top_k=teacher_top_k, token_ids=teacher_token_ids)
     else:
         teacher_payload = _score_payload(sample.tokens, top_k=teacher_top_k)
-    teacher_response = await _post_json(teacher_url, teacher_payload, timeout_secs=request_timeout)
+    teacher_response = await _post_score(
+        teacher_url, teacher_payload, temperature=temperature, timeout_secs=request_timeout
+    )
 
     reward_payload = {"teacher": teacher_response}
     if strategy in STUDENT_ON_TEACHER_STRATEGIES:
@@ -453,8 +469,8 @@ async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[st
                 extra_key=student_extra_key,
                 priority=sample.request_priority,
             )
-        reward_payload["student_on_teacher"] = await _post_json(
-            _student_score_url(args), student_payload, timeout_secs=request_timeout
+        reward_payload["student_on_teacher"] = await _post_score(
+            _student_score_url(args), student_payload, temperature=temperature, timeout_secs=request_timeout
         )
 
     return reward_payload

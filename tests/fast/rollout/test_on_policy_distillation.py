@@ -160,6 +160,7 @@ class TestRewardFuncExtraKey:
     def _args(self) -> Namespace:
         return Namespace(
             opd_log_prob_top_k=2,
+            rollout_temperature=1.0,
             opd_top_k_strategy="only-teacher",
             opd_teacher_urls=None,
             opd_teacher_key="opd_teacher",
@@ -177,7 +178,12 @@ class TestRewardFuncExtraKey:
 
         async def fake_post_json(url, payload, timeout_secs=None):
             posted.append((url, payload))
-            return {"meta_info": {"input_top_logprobs": [None, [_entry(0.5, 2)], [_entry(0.8, 4)]]}}
+            return {
+                "meta_info": {
+                    "input_top_logprobs": [None, [_entry(0.5, 2)], [_entry(0.8, 4)]],
+                    "input_logprob_temperature": payload.get("input_logprob_temperature"),
+                }
+            }
 
         monkeypatch.setattr(on_policy_distillation, "_post_json", fake_post_json)
         return posted
@@ -192,10 +198,12 @@ class TestRewardFuncExtraKey:
         sample.kv_cache_namespace = "train:-:7"
         args = self._args()
         args.opd_topk_per_position = opd_topk_per_position
+        args.rollout_temperature = 0.7
 
         await reward_func(args=args, sample=sample)
 
         assert [url for url, _ in posted] == [self.TEACHER_URL, self.STUDENT_URL]
+        assert all(payload["input_logprob_temperature"] == 0.7 for _, payload in posted)
         assert "extra_key" not in posted[0][1]
         assert posted[1][1]["extra_key"] == "train:-:7"
 
