@@ -8,13 +8,16 @@ live in an external repo).
 """
 
 import torch
+from tests.fast.backends.training_utils.loss.test_training_logprob_reuse import process_group
 
-from miles.backends.training_utils.cp_utils import get_sum_of_sample_mean
-from miles.backends.training_utils.loss import compute_advantages_and_returns
-from miles.backends.training_utils.loss_hub.losses import policy_loss_function
-from miles.backends.training_utils.loss_hub.math_utils import compute_reinforce_loss
+from miles.backends.training_utils.data.context_parallel import get_sum_of_sample_mean
+from miles.backends.training_utils.loss.hub.losses import policy_loss_function
+from miles.backends.training_utils.loss.hub.math_utils import compute_reinforce_loss
+from miles.backends.training_utils.loss.objective import compute_advantages_and_returns
 
 from .loss_test_utils import make_args, make_batch, make_inputs, make_parallel_state, make_rollout_data
+
+__all__ = ["process_group"]
 
 # This module intentionally has no explicit CI registration call: modules under
 # tests/fast are implicitly assigned to the stage-a-cpu suite by the CI collector
@@ -26,7 +29,7 @@ def _sum_of_sample_mean(batch, args):
         batch["total_lengths"],
         batch["response_lengths"],
         batch["loss_masks"],
-        args.calculate_per_token_loss,
+        args.backend.calculate_per_token_loss,
         args.qkv_format,
         batch.get("max_seq_lens"),
     )
@@ -69,7 +72,7 @@ def test_reinforce_advantages_are_reward_broadcast():
         assert torch.allclose(rollout_data["advantages"][i], rollout_data["returns"][i])
 
 
-def test_reinforce_full_path_is_linear_in_advantages_and_zero_at_zero():
+def test_reinforce_full_path_is_linear_in_advantages_and_zero_at_zero(process_group):
     # Integration property: with no IS ratio and entropy off, the reduced pg_loss is
     # linear in the advantages (loss = mean(-A * log pi)), and zero when A == 0.
     make_parallel_state()
@@ -88,7 +91,7 @@ def test_reinforce_full_path_is_linear_in_advantages_and_zero_at_zero():
     assert torch.allclose(run(2.0), 2.0 * base, atol=1e-5)
 
 
-def test_reinforce_full_path_masked_inf_logprob_does_not_poison_loss():
+def test_reinforce_full_path_masked_inf_logprob_does_not_poison_loss(process_group):
     # REINFORCE multiplies raw current-policy log_probs into the loss; an inf at a
     # loss-masked token must be sanitized before the masked reduction (0 * inf = NaN).
     make_parallel_state()
