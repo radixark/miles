@@ -62,7 +62,7 @@ class _StubTITOTokenizer(TITOTokenizer):
         messages: list[dict[str, Any]],
         *,
         add_generation_prompt,
-        tools=None,
+        template_args=None,
         tokenize=False,
     ):
         return self._prefix_text + (self._suffix_text if len(messages) > 1 else "")
