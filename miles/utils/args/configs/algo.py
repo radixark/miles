@@ -183,9 +183,10 @@ class AlgoConfig(BaseConfig):
     advantage_estimator: A[
         str,
         Arg(
-            choices=["grpo", "gspo", "reinforce_plus_plus", "reinforce_plus_plus_baseline", "ppo"],
+            choices=["grpo", "gspo", "reinforce", "reinforce_plus_plus", "reinforce_plus_plus_baseline", "ppo"],
             help=(
-                "Advantage estimator to use. Note: on-policy distillation (OPD) is now orthogonal "
+                "The reinforce estimator uses an unclipped additive policy gradient with group-normalized rewards. "
+                "Note: on-policy distillation (OPD) is now orthogonal "
                 "to the advantage estimator. Use --opd-kl-coef > 0 to enable OPD on top of any estimator."
             ),
         ),

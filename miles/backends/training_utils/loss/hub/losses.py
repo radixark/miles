@@ -12,6 +12,7 @@ from miles.backends.training_utils.loss.hub.math_utils import (
     compute_gspo_kl,
     compute_opsm_mask,
     compute_policy_loss,
+    compute_reinforce_loss,
 )
 from miles.backends.training_utils.loss.hub.response_layout import response_layout
 from miles.backends.training_utils.loss.hub.score_centering_loss import score_centering_loss_function
@@ -229,6 +230,10 @@ def policy_loss_function(
             old_log_probs=clean_old_log_probs,
             ppo_kl=ppo_kl,
             advantages=clean_advantages,
+        )
+    elif args.advantage_estimator == "reinforce":
+        pg_loss, pg_clipfrac = compute_reinforce_loss(
+            clean_advantages, torch.nan_to_num(log_probs, nan=0.0, posinf=0.0, neginf=0.0)
         )
     else:
         pg_loss, pg_clipfrac = compute_policy_loss(

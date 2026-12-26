@@ -357,14 +357,18 @@ def _normalize_rewards_by_rollout(
             shared_rewards.append(sibling_rewards[0])
 
         rollout_rewards = torch.tensor(shared_rewards, dtype=torch.float)
-        normalized_rollout_rewards = rollout_rewards - rollout_rewards.mean()
+        # Plain REINFORCE with one rollout has no group baseline.
+        if args.advantage_estimator == "reinforce" and len(rollout_rewards) == 1:
+            normalized_rollout_rewards = rollout_rewards
+        else:
+            normalized_rollout_rewards = rollout_rewards - rollout_rewards.mean()
         # In all-correct groups the only signal is length. Standardizing it would
         # amplify arbitrarily small penalties into full-strength advantages.
         length_only = unshaped_rewards is not None and all(
             is_correct_reward(unshaped_rewards[row]) for row in prompt_segments
         )
         if (
-            args.advantage_estimator in ["grpo", "gspo"]
+            args.advantage_estimator in ["grpo", "gspo", "reinforce"]
             and args.grpo_std_normalization
             and len(rollout_rewards) > 1
             and not length_only
@@ -398,7 +402,10 @@ def _post_process_rewards(
         rewards = apply_length_penalty(
             args, samples, raw_rewards, reward_group_segments(args, samples, prompt_group_sizes), log_penalties=True
         )
-    if args.advantage_estimator in ["grpo", "gspo", "reinforce_plus_plus_baseline"] and args.rewards_normalization:
+    if (
+        args.advantage_estimator in ["grpo", "gspo", "reinforce", "reinforce_plus_plus_baseline"]
+        and args.rewards_normalization
+    ):
         normalized_rewards = _normalize_rewards_by_rollout(
             args, samples, rewards, prompt_group_sizes, unshaped_rewards=raw_rewards
         )
