@@ -59,6 +59,7 @@ def check_replay_streams():
         dsa_indexer_head_dim=INDEX_DIM,
         dsa_indexer_topk=TOPK,
         miles_dsa_topk_backend="torch",
+        miles_dsa_indexer_query_chunk_size=None,
         qk_pos_emb_head_dim=64,
         fp8=None,
         init_method=None,
@@ -143,6 +144,9 @@ def check_picks(rank, world_size, topk_backend, thd_seq_lens=None, bsz=1):
     balanced = topk_for_local_rows(exchange, k, thd_layout, **options)
 
     picks_equal = _same_picks(balanced, local, topk_backend)
+    if thd_layout is None and bsz == 2:
+        chunked = topk_for_local_rows(kept, k, thd_layout, query_chunk_size=rank_rows - 1, **options)
+        picks_equal = picks_equal and _same_picks(chunked, local, topk_backend)
     if thd_layout is None:
         expected = _unbalanced_unpacked_topk(q, k, weights, rank, topk_fn, clean_logits)
         picks_equal = picks_equal and _same_picks(local, expected, topk_backend)

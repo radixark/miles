@@ -48,6 +48,10 @@ class CustomMegatronPluginsConfig(BaseConfig):
 
 
 class Dsv4MegatronPluginsConfig(BaseConfig):
+    miles_dsa_indexer_query_chunk_size: A[
+        int | None,
+        Arg(help="Limit DeepSeek-V4 indexer score rows per call. Each chunk sees all compressed keys."),
+    ] = None
     dsv4_impl: A[
         str,
         Arg(

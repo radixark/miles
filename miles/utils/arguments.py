@@ -2413,6 +2413,15 @@ def miles_validate_args(args):
                 "under --qkv-format thd, or use --qkv-format bshd."
             )
 
+    if args.miles_dsa_indexer_query_chunk_size is not None:
+        assert args.miles_dsa_indexer_query_chunk_size > 0, "--miles-dsa-indexer-query-chunk-size must be positive"
+        assert not args.use_indexer_replay, "DeepSeek-V4 query chunking does not support indexer replay"
+        assert (
+            args.train_backend == "megatron"
+            and args.dsv4_impl == "miles"
+            and any(t.spec and t.spec[0] == DSV4_SPEC_MODULE for t in trainer_args)
+        ), "--miles-dsa-indexer-query-chunk-size requires the Miles DeepSeek-V4 implementation"
+
     if args.max_seq_len is not None:
         if args.rollout_max_prompt_len is None:
             args.rollout_max_prompt_len = args.max_seq_len - 1
