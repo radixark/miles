@@ -124,7 +124,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
         if args.offload_rollout:
             if args.colocate_memory_peak_device == "gpu":
-                await inference_controller.offload_kv()
+                await inference_controller.offload_kv(drain=True)
                 await actor_model.onload()
                 await inference_controller.offload_weights()
             else:
@@ -133,7 +133,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                     offload_tags.append(GPU_MEMORY_TYPE_KV_CACHE)
                 if "weight" in args.offload_rollout_level:
                     offload_tags.append(GPU_MEMORY_TYPE_WEIGHTS)
-                await inference_controller.offload(tags=offload_tags)
+                await inference_controller.offload(tags=offload_tags, drain=True)
 
         if args.use_critic:
             values = await critic_model.train(rollout_id, rollout_data_pack)
@@ -173,7 +173,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 export_dir=await checkpointer.engine_weights_export_dir(rollout_id),
             )
             if args.offload_rollout:
-                await inference_controller.onload_kv()
+                await inference_controller.onload_kv(resume_generation=True)
             await checkpointer.after_update_weights(rollout_id)
 
         if eval_due:

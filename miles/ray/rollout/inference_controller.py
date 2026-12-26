@@ -163,8 +163,8 @@ class InferenceController:
 
     # TODO may parallelly execute offload/onload across services
     @with_lock
-    async def offload(self, tags: list[str] | None = None) -> None:
-        await self._offload(tags=tags)
+    async def offload(self, tags: list[str] | None = None, *, drain: bool = False) -> None:
+        await self._offload(tags=tags, drain=drain)
 
     @with_lock
     async def onload(self, tags: list[str] | None = None) -> None:
@@ -177,15 +177,17 @@ class InferenceController:
         await self._onload(tags=[GPU_MEMORY_TYPE_WEIGHTS])
 
     @with_lock
-    async def onload_kv(self) -> None:
+    async def onload_kv(self, *, resume_generation: bool = False) -> None:
         await self._onload(tags=[GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_CUDA_GRAPH])
+        if resume_generation:
+            await asyncio.gather(*[srv.resume_after_offload() for srv in self.servers.values()])
 
     @with_lock
-    async def offload_kv(self) -> None:
+    async def offload_kv(self, *, drain: bool = False) -> None:
         tags = [GPU_MEMORY_TYPE_CUDA_GRAPH]
         if "kv_cache" in self.args.offload_rollout_level:
             tags.append(GPU_MEMORY_TYPE_KV_CACHE)
-        await self._offload(tags=tags)
+        await self._offload(tags=tags, drain=drain)
 
     @with_lock
     async def offload_weights(self) -> None:
@@ -194,8 +196,10 @@ class InferenceController:
         await self._offload(tags=[GPU_MEMORY_TYPE_WEIGHTS])
 
     @requires_lock
-    async def _offload(self, tags: list[str] | None):
+    async def _offload(self, tags: list[str] | None, *, drain: bool = False):
         await self._health_monitoring_pause(None)
+        if drain:
+            await asyncio.gather(*[srv.drain_for_offload() for srv in self.servers.values()])
         for srv in self.servers.values():
             await srv.offload(tags=tags)
 

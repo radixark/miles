@@ -162,16 +162,29 @@ class RolloutServer:
             await self.remove_cell(cell_id)
 
     @requires_lock
+    def _offload_cells(self) -> list[ServerCell]:
+        return [cell for cell in self._addressable_cells() if cell.meta.needs_offload]
+
+    @requires_lock
+    async def drain_for_offload(self) -> None:
+        # A synchronous rollout has finished. Stragglers must not be parked
+        # for replay against a released KV cache. Pause all cells before
+        # flushing either side of a disaggregated prefill/decode pair.
+        cells = self._offload_cells()
+        await asyncio.gather(*[cell.pause_generation(mode="abort") for cell in cells])
+        await asyncio.gather(*[cell.flush_cache() for cell in cells])
+
+    @requires_lock
+    async def resume_after_offload(self) -> None:
+        await asyncio.gather(*[cell.continue_generation() for cell in self._offload_cells()])
+
+    @requires_lock
     async def offload(self, tags: list[str] | None = None):
-        return await asyncio.gather(
-            *[cell.offload(tags=tags) for cell in self._addressable_cells() if cell.meta.needs_offload]
-        )
+        return await asyncio.gather(*[cell.offload(tags=tags) for cell in self._offload_cells()])
 
     @requires_lock
     async def onload(self, tags: list[str] | None = None):
-        return await asyncio.gather(
-            *[cell.onload(tags=tags) for cell in self._addressable_cells() if cell.meta.needs_offload]
-        )
+        return await asyncio.gather(*[cell.onload(tags=tags) for cell in self._offload_cells()])
 
     @requires_lock
     async def pause_generation(self, mode: str):

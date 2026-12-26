@@ -108,13 +108,17 @@ class FakeInferenceController:
         self.check_weights_calls.append(kwargs)
         self.events.append("check_weights")
 
-    async def onload_kv(self) -> None:
+    async def onload_kv(self, *, resume_generation: bool = False) -> None:
         self.events.append("onload_kv")
+        if resume_generation:
+            self.events.append("resume_after_offload")
 
     async def onload_weights(self) -> None:
         self.events.append("onload_weights")
 
-    async def offload(self, tags: list[str]) -> None:
+    async def offload(self, tags: list[str], *, drain: bool = False) -> None:
+        if drain:
+            self.events.append("drain_for_offload")
         self.events.append(f"offload:{','.join(tags)}")
 
     async def dispose(self) -> None:
