@@ -129,14 +129,14 @@ GRPO with low-variance KL:
 
 ### 5.3 Rollout & SGLang
 
-| Variant | GPUs per engine | `--sglang-ep-size` | `--sglang-dp-size` | mem fraction |
+| Variant | GPUs per engine | `--sglang-ep-size` | `--sglang-attn-dp-size` | mem fraction |
 |---|---|---|---|---|
 | Full 108-layer | 32 | 32 | 4 | 0.7 |
 | 4-layer slice | 8 | 8 | 2 | 0.6 |
 
 The 550 B model is roughly 1.1 TB in BF16 and **does not fit one 8-GPU engine**,
-so rollout runs 32-GPU engines with EP=32 and DP-attention. The DP size is chosen
-so that `attn_tp = gpus_per_engine / dp_size` lands on 8, satisfying the same
+so rollout runs 32-GPU engines with EP=32 and DP-attention. The attention-DP size is chosen
+so that `attn_tp = gpus_per_engine / attn_dp_size` lands on 8, satisfying the same
 Mamba `n_groups` constraint the training side has. The launcher asserts both
 divisibility rules rather than letting a bad combination fail deep in SGLang.
 
