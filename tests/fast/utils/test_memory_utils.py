@@ -11,6 +11,7 @@ GIB = 1024**3
 @pytest.fixture
 def mock_reset_peak_stats():
     with (
+        patch("miles.utils.memory_utils.torch.accelerator.is_available", return_value=True),
         patch("miles.utils.memory_utils.torch.accelerator.reset_peak_memory_stats") as mock_reset,
         patch("miles.utils.memory_utils.torch.accelerator.max_memory_allocated", return_value=25 * GIB),
         patch("miles.utils.memory_utils.torch.accelerator.max_memory_reserved", return_value=30 * GIB),
@@ -20,6 +21,17 @@ def mock_reset_peak_stats():
 
 
 class TestReportPeakMemory:
+    def test_cpu_only_runs_body_without_touching_memory_stats(self, mock_reset_peak_stats, caplog):
+        with (
+            patch("miles.utils.memory_utils.torch.accelerator.is_available", return_value=False),
+            caplog.at_level(logging.INFO, logger="miles.utils.memory_utils"),
+            report_peak_memory("log_probs"),
+        ):
+            ran = True
+        assert ran
+        mock_reset_peak_stats.assert_not_called()
+        assert "Peak-Memory" not in caplog.text
+
     def test_resets_peak_stats_before_the_body_runs(self, mock_reset_peak_stats):
         with report_peak_memory("actor_train"):
             mock_reset_peak_stats.assert_called_once()

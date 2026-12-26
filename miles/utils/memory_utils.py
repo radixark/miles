@@ -39,6 +39,9 @@ def report_peak_memory(phase: str):
 
     Scopes must not nest: the reset on entry discards an outer scope's peak.
     """
+    if not torch.accelerator.is_available():
+        yield
+        return
     torch.accelerator.reset_peak_memory_stats()
     try:
         yield
