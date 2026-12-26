@@ -1,6 +1,6 @@
 import torch
 
-from miles.backends.training_utils.loss_hub.advantages import compute_advantages
+from miles.backends.training_utils.loss.hub.advantages import compute_advantages
 
 from .loss_test_utils import make_args, make_parallel_state
 
