@@ -3,14 +3,18 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.ray.train import conftest as train_conftest
 from tests.fast.ray.train.conftest import make_deployment_identity
 
 from miles.ray.specs.train import compute_trainer_pool_id
 from miles.ray.train.group import TrainerController
 from miles.ray.train.init_request import TrainerControllerInitRequest
+from miles.utils.workers.worker_manager.client import ManagerWorkerProvider
 from miles.utils.workers.worker_provider.base import CellInfo, CellReconcileFn, StopWatchFn
-from miles.utils.workers.worker_provider.ray import RayWorkerProvider
+from miles.utils.workers.worker_provider.ray import RayWorkerManagerClient
+
+register_cpu_ci(est_time=50, suite="stage-b-cpu", labels=["algorithm"])
 
 pytestmark = pytest.mark.asyncio
 
@@ -18,10 +22,10 @@ _POOL_ID = compute_trainer_pool_id("actor")
 _POLL_INTERVAL_SECONDS = 0.01
 
 
-class _RecordingWorkerProvider(RayWorkerProvider):
+class _RecordingWorkerProvider(ManagerWorkerProvider):
     def __init__(self, *, worker_manager_handle: object, pool_ids: list[str] | None = None) -> None:
         super().__init__(
-            worker_manager_handle=worker_manager_handle,
+            RayWorkerManagerClient(worker_manager_handle),
             pool_ids=pool_ids,
             poll_interval_seconds=_POLL_INTERVAL_SECONDS,
         )

@@ -7,7 +7,12 @@ from collections.abc import Callable, Iterator, Sequence
 import torch
 
 from miles.backends.megatron_utils.misc_utils import strip_param_name_prefix
+from miles.backends.megatron_utils.optimizer_utils import (
+    is_chunked_optimizer_state_offload_enabled,
+    non_stub_optimizers,
+)
 from miles.utils.args.runtime import TrainerConfig
+from miles.utils.bf16_stochastic_rounding import is_bf16_stochastic_rounding_enabled, replay_stochastic_round_copy_back
 from miles.utils.tensor_backper import MainCastContext
 
 logger = logging.getLogger(__name__)
@@ -34,7 +39,9 @@ def build_main_cast_context(args: TrainerConfig, *, model: Sequence[torch.nn.Mod
     )
     return MainCastContext(
         cast_main_to_params=_build_cast_main_to_params_fn(
-            optimizer, precision_aware=args.backend.use_precision_aware_optimizer
+            optimizer,
+            precision_aware=args.backend.use_precision_aware_optimizer,
+            chunked_offload=is_chunked_optimizer_state_offload_enabled(args),
         ),
         model_chunks=model,
         extras_getter=lambda: _named_restore_extras(model),
@@ -43,13 +50,17 @@ def build_main_cast_context(args: TrainerConfig, *, model: Sequence[torch.nn.Mod
     )
 
 
-def _build_cast_main_to_params_fn(optimizer, *, precision_aware: bool) -> Callable[[], None]:
-    dist_opts = optimizer.chained_optimizers
+def _build_cast_main_to_params_fn(
+    optimizer, *, precision_aware: bool, chunked_offload: bool = False
+) -> Callable[[], None]:
+    dist_opts = list(non_stub_optimizers(optimizer))
     if not precision_aware:
 
         def cast_mcore():
             for dist_opt in dist_opts:
                 dist_opt._copy_main_params_to_model_params()
+                if chunked_offload:
+                    dist_opt.offload_optimizer_state_for_forward()
 
         return cast_mcore
 
@@ -71,6 +82,10 @@ def _build_cast_main_to_params_fn(optimizer, *, precision_aware: bool) -> Callab
 @torch.no_grad()
 def _replay_hybrid_device_copy_back(hdo) -> None:
     """Replay HDO's two step post-hooks, which wrote this shard at step end."""
+    if is_bf16_stochastic_rounding_enabled():
+        # The step hook rounded stochastically; rebuild the same BF16 bits it wrote.
+        replay_stochastic_round_copy_back(hdo)
+        return
     for shard_view, cpu_master in hdo.gpu_params_map_cpu_copy.items():
         shard_view.data.copy_(cpu_master.data)
     # The CPU pass above already covered the params present in both maps.

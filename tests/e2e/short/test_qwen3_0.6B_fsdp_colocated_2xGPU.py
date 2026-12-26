@@ -10,8 +10,9 @@ register_cuda_ci(
 )
 register_rocm_ci(
     est_time=3900,
-    suite="nightly-stage-c-2-gpu-mi350",
+    suite="stage-c-2-gpu-mi350",
     labels=["long"],
+    nightly=True,
 )
 
 MODEL_DIR = get_test_model_dir()
@@ -76,7 +77,13 @@ def execute():
         "--adam-beta2 0.98 "
     )
 
-    sglang_args = "--rollout-num-gpus-per-engine 2 " "--sglang-decode-log-interval 1000 " "--sglang-enable-metrics "
+    sglang_args = (
+        "--rollout-num-gpus-per-engine 2 "
+        # FSDP can retain allocator segments after offload. Leave room for sampling when the KV cache resumes.
+        "--sglang-mem-fraction-static 0.75 "
+        "--sglang-decode-log-interval 1000 "
+        "--sglang-enable-metrics "
+    )
 
     fsdp_args = (
         # Set to true for FULL_STATE_DICT mode, false for SHARDED_STATE_DICT mode (default)

@@ -24,4 +24,5 @@ class TestCheckpointRequestBackendBoundaries:
             "no_load_rng": False,
             "finetune": False,
             "ckpt_step": None,
+            "adapter_no_load_optim": False,
         }

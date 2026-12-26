@@ -8,14 +8,18 @@ from typing import Any
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
-from miles.dashboard import hooks as dashboard_hooks
+from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin, InferenceControllerEvalFleet
 from miles.ray.rollout.rollout_server import RolloutServer, create_rollout_servers
 from miles.ray.rollout.router_manager import resolve_router_addrs
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
-from miles.utils import async_utils
+from miles.utils import async_utils, observers
 from miles.utils.args.component_rollout import InferenceRuntimeImmutState
-from miles.utils.audit_utils.checksum_utils import ChecksumCollectionFailure
+from miles.utils.audit_utils.checksum_utils import (
+    ChecksumCollectionFailure,
+    diff_inference_engine_checksums,
+    merge_inference_engine_ranks,
+)
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.context_lock import (
     ContextLock,
@@ -29,7 +33,7 @@ from miles.utils.context_lock import (
 from miles.utils.ft_utils.api_server.models import CellStatus
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger
-from miles.utils.misc import SimpleTicker, partition
+from miles.utils.misc import SimpleTicker
 from miles.utils.retry_utils import retry
 from miles.utils.workers.registration.hub import RegistrationHub
 from miles.utils.workers.registration.models import RegistrationSnapshot
@@ -63,11 +67,13 @@ class InferenceController:
         self._eval_fleet: InferenceControllerEvalFleet | None = None
         self._watcher_disposers: list[StopWatchFn] = []
         self._ticker: SimpleTicker | None = None
+        self._engine_topology_reporter = EngineTopologyReporter()
 
     @lock_exempt
     @init_once
     async def init(self) -> None:
         configure_logger(self.args, source=SimpleProcessIdentity(component="inference_controller"))
+        observers.start_process("inference_controller")
 
         if not self.args.starts_inference_engines:
             return
@@ -86,8 +92,6 @@ class InferenceController:
         self._watcher_disposers.append(await self._engine_provider.watch_cells(self._reconcile))
         self._ticker = SimpleTicker(self._tick_cells, interval_seconds=TICK_INTERVAL_SECONDS)
 
-        dashboard_hooks.register_router(self.args)
-
         await self.wait_expected_num_cells()
 
     # -------------------------- take over -----------------------------
@@ -103,6 +107,12 @@ class InferenceController:
     @with_lock
     async def abort_all(self) -> None:
         await async_utils.gather_and_raise_first([srv.abort_all() for srv in self.servers.values()])
+
+    @with_lock
+    async def abort_model(self, *, model_id: str) -> None:
+        if not model_id or model_id not in self.servers:
+            raise ValueError(f"Unknown inference model for abort: {model_id!r}")
+        await self.servers[model_id].abort_all()
 
     # -------------------------- registration -----------------------------
 
@@ -130,7 +140,7 @@ class InferenceController:
     @with_lock
     async def prepare_rollout(self, rollout_id: int, model_id: str | None = None) -> None:
         await self._health_monitoring_resume(model_id)
-        await dashboard_hooks.register_engines(self.servers, provider=self._engine_provider)
+        await self._engine_topology_reporter.report_if_changed(self.servers, provider=self._engine_provider)
 
     @with_lock
     async def prepare_eval(self, model_id: str | None = None) -> None:
@@ -208,6 +218,14 @@ class InferenceController:
     async def flush_cache(self) -> None:
         await asyncio.gather(*[srv.flush_cache() for srv in self.servers.values()])
 
+    @with_lock
+    async def get_engine_keys(self, model_name: str) -> list[str]:
+        return self.servers[model_name].engine_keys()
+
+    @with_lock
+    async def upsert_lora_adapter(self, model_name: str, lora_name: str, lora_path: str) -> dict[str, str | None]:
+        return await self.servers[model_name].upsert_lora_adapter(lora_name, lora_path)
+
     # -------------------------- engine management -----------------------------
 
     @acquires_lock
@@ -237,6 +255,7 @@ class InferenceController:
                 receiver_pool=receiver_pool,
             )
 
+        await srv.prepare_weight_update()
         return UpdatableEngines(
             rollout_engines=srv.api_clients,
             engine_gpu_counts=srv.engine_gpu_counts,
@@ -259,14 +278,27 @@ class InferenceController:
         failed_cell_ids: Sequence[str],
         checksum_model_id: str | None = None,
         collect_checksums: bool = False,
+        weight_version: str | None = None,
+        replay_checkpoint_dir: str | None = None,
+        replay_weight_version: str | None = None,
     ) -> list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure:
+        updated_cell_ids = sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids))
+        if replay_checkpoint_dir is not None:
+            assert replay_weight_version is not None
+            async with asyncio.timeout(self.args.check_weight_update_replay_timeout):
+                await self._check_weight_update_replay(
+                    model_id=checksum_model_id,
+                    cell_ids=updated_cell_ids,
+                    checkpoint_dir=replay_checkpoint_dir,
+                    weight_version=replay_weight_version,
+                )
+
         checksum_results: list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure = []
         if collect_checksums:
             try:
                 async with asyncio.timeout(self.args.update_weight_engine_request_timeout):
                     checksum_results = await self._collect_update_checksums(
-                        model_id=checksum_model_id,
-                        cell_ids=sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids)),
+                        model_id=checksum_model_id, cell_ids=updated_cell_ids
                     )
             except Exception as error:
                 logger.exception("Could not collect inference engine checksum observation")
@@ -278,11 +310,70 @@ class InferenceController:
             for cell_id, cell in srv.all_server_cells.items()
             if cell_id in snapshot_cell_id_to_hashes and snapshot_cell_id_to_hashes[cell_id] == cell.meta.workers_hash
         ]
-        failed_cells, updated_cells = partition(cells, lambda kv: kv[0] not in failed_cell_ids)
-        await asyncio.gather(*[cell.mark_errored() for _, cell in failed_cells])
-        await asyncio.gather(*[cell.mark_weights_ready() for _, cell in updated_cells if cell.is_pending_weights])
+
+        async def finish_cell(cell_id: str, cell: ServerCell) -> None:
+            if cell_id in failed_cell_ids:
+                await cell.mark_errored()
+            elif cell.is_pending_weights:
+                try:
+                    await cell.mark_weights_ready(weight_version=weight_version)
+                except BaseException as error:
+                    try:
+                        await cell.mark_errored()
+                    except Exception as cleanup_error:
+                        error.add_note(
+                            f"Cleaning up cell {cell_id} after admission failure also failed: {cleanup_error!r}"
+                        )
+                    raise
+
+        await async_utils.gather_and_raise_first(
+            [finish_cell(cell_id, cell) for cell_id, cell in cells],
+            describe_failure=lambda index: f"Completing weight update for cell {cells[index][0]} failed",
+        )
 
         return checksum_results
+
+    @requires_lock
+    async def _check_weight_update_replay(
+        self, *, model_id: str | None, cell_ids: list[str], checkpoint_dir: str, weight_version: str
+    ) -> None:
+        """Reload the version the trainer just synced through the engines' standard load path and require that
+        nothing their kernels read changes: the transfer protocol and the loader must produce the same bytes."""
+        srv = self._get_updatable_server(model_id=model_id)
+        assert srv is not None, "a weight-update replay check needs the engines that were updated"
+
+        async def kernel_state() -> dict[str, dict[str, str]]:
+            bodies = await srv.check_weights(
+                action="kernel_state_checksum", selector=self.args.check_weight_update_selector, cell_ids=cell_ids
+            )
+            return {meta.cell_id: merge_inference_engine_ranks(body) for meta, body in bodies}
+
+        synced = await kernel_state()
+        await srv.reload_weights_from_disk(checkpoint_dir, weight_version, cell_ids)
+        reloaded = await kernel_state()
+
+        assert (
+            synced.keys() == reloaded.keys()
+        ), f"cells changed during the replay: {sorted(synced)} -> {sorted(reloaded)}"
+        mismatches = {
+            cell_id: names
+            for cell_id in synced
+            if (names := diff_inference_engine_checksums(reloaded[cell_id], synced[cell_id]))
+        }
+        if mismatches:
+            raise RuntimeError(
+                f"Weight update to version {weight_version} left the engines with different bytes than a reload "
+                f"of the same weights from {checkpoint_dir}: "
+                + "; ".join(
+                    f"cell {cell_id}: {len(names)} tensors differ, e.g. {names[:20]}"
+                    for cell_id, names in mismatches.items()
+                )
+            )
+
+        logger.info(
+            f"Weight update replay check passed for version {weight_version}: "
+            f"{sum(len(checksums) for checksums in synced.values())} tensors on {len(synced)} cells"
+        )
 
     @requires_lock
     async def _collect_update_checksums(
@@ -509,8 +600,11 @@ def _compute_server_cell_meta_from_info(info: CellInfo) -> ServerCellMetadata:
         num_gpus_per_engine=info.meta["num_gpus_per_engine"],
         gpu_offset=info.meta["gpu_offset"],
         sglang_api_key=info.meta["sglang_api_key"],
+        # a custom worker provider written before admin keys may publish none
+        sglang_admin_api_key=info.meta.get("sglang_admin_api_key"),
         worker_name=info.worker_names[0],
         needs_offload=info.meta["needs_offload"],
         update_weights=info.meta["update_weights"],
+        health_check_timeout_seconds=info.meta["health_check_timeout_seconds"],
         workers_hash=info.workers_hash,
     )

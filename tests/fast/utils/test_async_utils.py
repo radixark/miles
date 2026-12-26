@@ -759,6 +759,22 @@ class TestDisposer:
 
         assert events == ["released"]
 
+    async def test_an_async_exit_teardown_is_awaited_with_the_outcome(self):
+        """An async exit teardown that is not awaited never runs and never sees the outcome."""
+        outcomes: list[bool] = []
+
+        async def close(succeeded: bool) -> None:
+            outcomes.append(succeeded)
+
+        async with Disposer() as disposer:
+            disposer.add_exit(close)
+        with pytest.raises(ValueError):
+            async with Disposer() as disposer:
+                disposer.add_exit(close)
+                raise ValueError("training failed")
+
+        assert outcomes == [True, False]
+
     def test_a_value_that_can_neither_dispose_nor_be_called_is_refused(self):
         """Registering one silently would leave the object it stands for released by nobody."""
         with pytest.raises(AssertionError):

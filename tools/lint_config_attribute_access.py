@@ -21,7 +21,7 @@ def main() -> None:
 def _violations(path: Path) -> list[str]:
     source = path.read_text()
     tree = ast.parse(source)
-    exemptions = _exempted_lines(source)
+    exemptions = exempted_lines(source, _EXEMPTION, rejected_reasons=frozenset({"runtime reflection is required"}))
     violations = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
@@ -33,7 +33,8 @@ def _violations(path: Path) -> list[str]:
     return violations
 
 
-def _exempted_lines(source: str) -> set[int]:
+def exempted_lines(source: str, exemption: str, *, rejected_reasons: frozenset[str] = frozenset()) -> set[int]:
+    """Lines of every statement carrying an `<exemption> <reason>` comment with a reason not rejected."""
     exempted = set()
     statement_start = None
     has_exemption = False
@@ -42,8 +43,8 @@ def _exempted_lines(source: str) -> set[int]:
             if statement_start is None:
                 statement_start = token.start[0]
         if token.type == tokenize.COMMENT and statement_start is not None:
-            _, marker, reason = token.string.partition(_EXEMPTION)
-            has_exemption |= bool(marker and reason.strip() and reason.strip() != "runtime reflection is required")
+            _, marker, reason = token.string.partition(exemption)
+            has_exemption |= bool(marker and reason.strip() and reason.strip() not in rejected_reasons)
         if token.type == tokenize.NEWLINE:
             if has_exemption and statement_start is not None:
                 exempted.update(range(statement_start, token.end[0] + 1))

@@ -8,8 +8,8 @@ def get_data_replica_rank_and_size(parallel_state: ParallelState, placement: Wei
     """(replica_rank, replica_size): this rank's index among the ranks that hold
     identical data after gathering per ``placement``, and their count. Collective."""
     assert (
-        placement.gather_tp and placement.gather_ep
-    ), f"ranks hold identical data only once TP and EP are gathered: {placement}"
+        placement.gather_tp and placement.gather_ep and placement.gather_fsdp
+    ), f"ranks hold identical data only once TP, EP and FSDP are gathered: {placement}"
     if placement.gather_pp:
         return dist.get_rank(), dist.get_world_size()
 

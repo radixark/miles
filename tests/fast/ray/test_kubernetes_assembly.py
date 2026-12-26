@@ -73,10 +73,14 @@ def _data_pack(rollout_id: int) -> RolloutDataPack:
 
 class FakeRolloutExecutor:
     def __init__(self) -> None:
+        self.agent_setup_checked = False
         self.initialized = False
         self.loaded: list[int | None] = []
         self.train_parallel_config: TrainParallelConfig | None = None
         self.eval_fleet_info: EvalFleetInfo | None = None
+
+    async def check_agent_setup(self) -> None:
+        self.agent_setup_checked = True
 
     async def init(self) -> None:
         self.initialized = True
@@ -158,7 +162,7 @@ class FakeTrainerController:
         self.trained.append((rollout_id, rollout_data_pack))
         return []
 
-    async def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
+    async def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
         return None
 
     async def update_weights(self, rollout_id: int | None = None) -> None:
@@ -303,7 +307,7 @@ class TestKubernetesDriverAssembly:
         assert isinstance(provider, KubernetesWorkerProvider)
         assert provider._run is installed_cells_provider(capability)._run
 
-    def test_the_watch_is_scoped_to_this_release_and_its_pools(self, monkeypatch):
+    def test_the_watch_is_scoped_to_this_release(self, monkeypatch):
         """The selector is the only thing keeping one run from healing the cells of another run's release."""
         provider = installed_cells_provider(install(monkeypatch, pods=cell_pods(2)))
         api = fake_pod_api.current()
@@ -316,7 +320,7 @@ class TestKubernetesDriverAssembly:
 
         namespace, selector = api.selectors[0]
         assert namespace == NAMESPACE
-        assert selector == f"{env.INSTANCE_LABEL}={_RELEASE},{env.DEFAULT_LABEL_KEYS.pool_id} in ({POOL})"
+        assert selector == f"{env.INSTANCE_LABEL}={_RELEASE}"
 
     def test_observing_a_cell_yields_rank_ordered_workers_with_handles(self, monkeypatch):
         """This is what a trainer cell is built from, so the order and the handles are the whole product."""
@@ -475,6 +479,7 @@ class TestKubernetesDriverAssembly:
         assert isinstance(result.inference_controller, RpcWorkerHandle)
         assert isinstance(result.rollout_executor, RpcWorkerHandle)
         assert controller.initialized
+        assert executor.agent_setup_checked
         assert executor.initialized
         assert result.num_rollout_per_epoch == 7
         assert args.num_rollout == 21

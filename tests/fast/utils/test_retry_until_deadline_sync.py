@@ -10,7 +10,7 @@ class TestSynchronousRetry:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Retryable failures preserve the successful operation's exact result."""
-        clock = iter([0.0, 0.0, 1.0])
+        clock = iter([0.0, 1.0])
         sleeps: list[float] = []
         attempts: list[int] = []
         result = object()
@@ -48,7 +48,27 @@ class TestSynchronousRetry:
             retry_until_deadline_sync(operation, total_seconds=5, retry_if=lambda error: True, interval_seconds=10)
 
         assert captured.value is error
-        assert sleeps == [2]
+        assert sleeps == [5, 2]
+
+    def test_an_attempt_that_outlasts_the_window_still_gets_its_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A read that blocked for minutes on a vanished peer is retried; the retry is the one that finds the
+        peer's replica gone and reads the surviving one."""
+        now = [0.0]
+        sleeps: list[float] = []
+        attempts: list[int] = []
+        monkeypatch.setattr("miles.utils.retry_utils.time.monotonic", lambda: now[0])
+        monkeypatch.setattr("miles.utils.retry_utils.time.sleep", sleeps.append)
+
+        def operation() -> int:
+            attempts.append(1)
+            if len(attempts) == 1:
+                now[0] += 538.0
+                raise ConnectionError("peer vanished")
+            return 7
+
+        assert retry_until_deadline_sync(operation, total_seconds=120, retry_if=lambda error: True) == 7
+        assert len(attempts) == 2
+        assert sleeps == [1.0]
 
     def test_nonretryable_errors_escape_without_sleeping(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The retry predicate prevents retries for permanent errors."""

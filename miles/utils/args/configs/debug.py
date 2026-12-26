@@ -134,6 +134,28 @@ class DebugConfig(BaseConfig):
     ] = ["train_overall"]
     memory_recorder: A[str, Arg(choices=["torch", "memray"])] = "torch"
     check_weight_update_equal: A[bool, Arg()] = False
+    check_weight_update_replay_dir: A[
+        str | None,
+        Arg(
+            help=(
+                "Check every weight update against the engines' standard load path. After each update the "
+                "trainer exports the same weights as an HF checkpoint under this directory, every updated "
+                "engine reloads it from disk, and the raw bytes of everything the engine's kernels read "
+                "(parameters, buffers and tensors derived from them) must be identical before and after the "
+                "reload. The directory must be visible to the trainer, the rollout hosts and the driver; each "
+                "export is deleted once checked."
+            )
+        ),
+    ] = None
+    check_weight_update_replay_timeout: A[
+        float,
+        Arg(
+            help=(
+                "Seconds allowed for one --check-weight-update-replay-dir check: two kernel-state checksums of every "
+                "updated engine and one reload from disk."
+            )
+        ),
+    ] = 1800.0
     check_weight_update_selector: A[
         str | None,
         Arg(
@@ -176,7 +198,8 @@ class DebugConfig(BaseConfig):
     enable_event_analyzer: A[
         bool,
         Arg(
-            help="Enable event analyzer to run sanity checks (e.g. cross-replica checksum consistency) before each training step."
+            help="Enable event analyzer to run sanity checks (e.g. cross-replica checksum consistency) before each "
+            "training step. Implied by train fault tolerance; turns --log-inference-engine-weight-checksums on."
         ),
     ] = False
     log_inference_engine_weight_checksums: A[
@@ -185,8 +208,9 @@ class DebugConfig(BaseConfig):
             action=argparse.BooleanOptionalAction,
             help="Ask every inference engine for a full weight checksum after each weight update and record it "
             "in the event log. The engines materialize all weights to answer, which costs a large transient "
-            "allocation, so this defaults on only when --save-debug-event-data was passed; the event "
-            "directories --dump-details and --save imply do not count.",
+            "allocation, so this defaults on only under --enable-event-analyzer (implied by train fault tolerance), "
+            "which checks the checksums and refuses to run without them; an event directory alone does not turn "
+            "it on.",
         ),
     ] = None
     enable_sample_ownership_checker: A[
@@ -265,9 +289,8 @@ class DebugConfig(BaseConfig):
         bool,
         Arg(
             help=(
-                "Debug/test only: compute the stored log probabilities through the same grad-enabled fused "
-                "cross entropy the training step uses, then detach the result, so the two invocations of the "
-                "fused kernel take one execution path instead of two."
+                "Debug/test only: compute the stored log probabilities through the same grad-enabled "
+                "cross entropy the training step uses, then detach the result."
             )
         ),
     ] = False

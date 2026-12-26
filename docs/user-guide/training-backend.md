@@ -195,7 +195,7 @@ The layout also decides how `update_weights` gets the weights across. Colocated,
 is on the same device, so the actor hands over CUDA IPC handles and nothing crosses the
 network. Disaggregated, the weights have to travel, and `--update-weight-transfer-mode`
 picks how: `broadcast` (the default) sends each tensor over the training-to-engine process group,
-`broadcast_packed` sends one packed byte buffer per bucket for non-colocated Megatron,
+`broadcast_packed` sends one packed byte buffer per bucket,
 `p2p` uses [RDMA point-to-point](/advanced/p2p-weight-transfer), and
 [`disk-delta`](/advanced/disaggregated-rollout) publishes only the bytes that changed since
 the last sync for each engine to pull.
@@ -324,7 +324,9 @@ Three extension points override Megatron behavior without forking it:
 | `--custom-megatron-before-train-step-hook-path` | Before every training step |
 
 Typical uses: mixing in an auxiliary loss, instrumenting per-step metrics, clipping weights
-surgically. See [Customization](/user-guide/customization#megatron-hooks).
+surgically. See [Customization](/user-guide/customization#megatron-hooks). A metric of the
+step itself is logged with the step's from `--custom-megatron-train-step-log-function-path`
+([Logging](/user-guide/customization#logging)).
 
 ### Going deeper: bringing in a new architecture
 
@@ -408,6 +410,11 @@ targets are Megatron-only: both `--offload-train-target disk` and
   you do not need that guarantee.
 - `--attn-implementation` picks the `transformers` attention backend: `flash_attention_2` by
   default, with `flash_attention_3`, `sdpa` and `eager` passed straight through.
+  `flash_attention_4` uses the FlashAttention-4 package the image installs (`flash-attn-4`), so
+  it trains without a `flash-attn` build. It needs the packed-document boundaries from the
+  architecture's adapter: Qwen3, Qwen3-MoE, Qwen3-VL, GLM-4.7-Flash, Qwen3.5, Qwen3.5-MoE and
+  Qwen3-Next pass them; other architectures (no adapter, or remote code) do not and cannot use it
+  yet.
 - An architecture with fussier numerics can register its own policy, see
   [when an HF model needs help](#going-deeper-when-an-hf-model-needs-help).
 
@@ -617,9 +624,11 @@ well (`--gradient-checkpointing` stays as the FSDP-side spelling).
 
 Two notes on how they behave here:
 
-- **Context parallelism is internal.** The trainer shards the sequence for attention and
-  gathers the logits back before the loss sees them, so the RL loss and its metrics behave
-  exactly as at `cp=1` and cost the same memory.
+- **Context parallelism is internal.** The trainer shards the sequence for attention, and the
+  RL loss and its metrics behave exactly as at `cp=1`. On GPU the logits are gathered back
+  before the loss, so the loss costs the same memory as at `cp=1`. On TPU, policy loss and score
+  centering with the padded layout score each rank’s local rows and gather only the per-row
+  results. Other layouts, including the supervised fine-tuning path, still gather full logits.
 - **Pipeline parallelism needs one shape for the whole run**, so every microbatch is padded
   to `--seq-length`. Weight-tied flavors (qwen3 0.6B / 1.7B / 4B) cannot be pipelined —
   torchtitan refuses, by design.
@@ -635,6 +644,15 @@ Two notes on how they behave here:
 memory is set by the shard, pipeline and tensor degrees together; MoE dispatch buffers do
 *not* shrink with sharding, so adding nodes only helps if it raises the shard degree —
 replication alone does not.
+
+On TPU each transformer block is compiled with `torch.compile(fullgraph=True)`, microbatches are
+padded to `--seq-length`, and `--max-tokens-per-gpu` may not exceed
+`--seq-length` (`miles/backends/torchtitan_utils/arguments.py`). `scripts/tpu/README.md` runs it.
+
+`--titan-fsdp-gather-once` sets torchtitan's `fsdp_reshard_after_forward="never"` and
+`fsdp_defer_gradient_reduction`: FSDP all-gathers the parameters once per pass and
+reduce-scatters the gradients once per step instead of once per microbatch, at the cost of
+holding the full parameters and gradients on every rank. Pipeline parallelism refuses it.
 
 ### 4. Getting weights in and out
 
@@ -663,6 +681,14 @@ weights, gradients and Adam state on the host and steps Adam on the CPU, and
 `--stream-optimizer-state-to-disk` then moves the Adam moments into files; other models pass the
 same policy through torchtitan's parallelize functions but have not been run that way.
 `--offload-train-target=disk` (the rollout-window backup) remains Megatron-only.
+
+**On TPU, `--titan-params-on-device` keeps the weights and gradients on the device.** With
+`--optimizer-cpu-offload`, FSDP otherwise copies each layer's fp32 shard to the device on every microbatch and every
+gradient back. With the flag, the fp32 weights and gradients stay in HBM, and only the AdamW update runs on the host:
+one gradient copy down and one weight copy up per step. On Qwen3-30B-A3B over four v7x devices, the trainer's
+training phase drops from 268 s to 140 s, and HBM peaks at ~90.5 of 103 GB. The flag needs about 8 bytes per
+parameter per FSDP rank of HBM on top of activations. It excludes `--stream-optimizer-state-to-disk`,
+`--offload-train` and a KL reference model (`--kl-coef`, `--use-kl-loss`), and is accepted on TPU only.
 
 **[LoRA](/advanced/lora) covers the Linear projections of `qwen3` models only.** torchtitan's converter adapts a
 projection by name in every layer at once, so MoE routed experts and per-layer target sets
@@ -786,8 +812,7 @@ Any flag `python -m sglang.launch_server` accepts, Miles accepts with a `--sglan
 
 ```bash
 --sglang-ep-size 8
---sglang-enable-dp-attention
---sglang-dp-size 8
+--sglang-attn-dp-size 8
 --sglang-mem-fraction-static 0.7
 --sglang-log-level INFO
 ```

@@ -13,7 +13,7 @@ loop is told cp=1 either way.
 import os
 from dataclasses import dataclass
 
-import miles.utils.external_utils.command_utils.legacy as U
+from miles.utils.external_utils import command_utils
 
 
 @dataclass
@@ -81,6 +81,7 @@ class CaseConfig:
 
 
 def prepare(case: CaseConfig) -> None:
+    U = command_utils.default_config().create_backend()
     U.exec_command_cpu("mkdir -p /root/models /root/datasets")
     U.exec_command_cpu(f"hf download {case.model_repo} --local-dir {case.model_dir}")
     U.hf_download_dataset("zhuzilin/dapo-math-17k")
@@ -99,7 +100,7 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
         "--apply-chat-template "
         "--rollout-shuffle "
         "--rm-type deepscaler "
-        f"--num-rollout {3000 if U.get_env_enable_infinite_run() else case.num_rollout} "
+        f"--num-rollout {3000 if command_utils.get_env_enable_infinite_run() else case.num_rollout} "
         "--rollout-batch-size 8 "
         "--n-samples-per-prompt 4 "
         f"--rollout-max-response-len {case.max_response_len} "
@@ -159,7 +160,7 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
     if case.with_ref:
         misc_args += f"--ref-load {case.model_dir} --use-kl-loss "
     if case.use_output_store:
-        misc_args += U.get_output_store_args()
+        misc_args += command_utils.get_output_store_args()
     if case.transfer_mode is not None:
         misc_args += f"--update-weight-transfer-mode {case.transfer_mode} "
     if case.transfer_mode == "disk-delta":
@@ -177,7 +178,7 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
         f"{optimizer_args} "
         f"{grpo_args} "
         f"{sglang_args} "
-        f"{U.get_default_wandb_args(wandb_file)} "
+        f"{command_utils.get_default_wandb_args(wandb_file)} "
         f"{titan_args} "
         f"{ci_args} "
         f"{misc_args} "
@@ -189,6 +190,7 @@ def execute(case: CaseConfig, *, wandb_file: str) -> None:
     for proxy_var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
         os.environ.pop(proxy_var, None)
 
+    U = command_utils.default_config().create_backend()
     U.execute_train(
         train_args=build_train_args(case, wandb_file=wandb_file),
         num_gpus_per_node=case.num_gpus + (0 if case.colocate else case.rollout_num_gpus),

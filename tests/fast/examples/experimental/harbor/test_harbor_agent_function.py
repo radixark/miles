@@ -1,8 +1,8 @@
 """Offline tests for the in-process Harbor agent function (no Harbor, no sandbox).
 
-The ``harbor`` package is faked in sys.modules (module-local autouse fixture),
-so these tests run where Harbor is not installed. The contract against the
-REAL package lives in test_harbor_contract.py.
+The ``harbor`` and ``e2b`` packages are faked in sys.modules (module-local
+autouse fixtures), so these tests run where Harbor is not installed. The
+contract against the REAL package lives in test_harbor_contract.py.
 """
 
 import asyncio
@@ -21,7 +21,9 @@ class _EnvironmentType(str, enum.Enum):
     DOCKER = "docker"
     DAYTONA = "daytona"
     E2B = "e2b"
+    AGENTENV = "agentenv"
     MODAL = "modal"
+    NOVITA = "novita"
 
 
 def _record(name):
@@ -37,13 +39,20 @@ class FakeTrial:
     created: list = []
     result = None
     run_delay_s = 0.0
+    create_error = None
+    env_factory = None
+    run_hook = None
 
     def __init__(self, config):
         self.config = config
         self.paths = SimpleNamespace(trial_dir=f"/tmp/harbor_trials/{config.task.path.name}")
+        if (factory := type(self).env_factory) is not None:
+            self.agent_environment = factory(config)
 
     @classmethod
     async def create(cls, config):
+        if cls.create_error is not None:
+            raise cls.create_error
         trial = cls(config)
         cls.created.append(trial)
         return trial
@@ -53,6 +62,8 @@ class FakeTrial:
 
         if self.run_delay_s:
             await asyncio.sleep(self.run_delay_s)
+        if (hook := type(self).run_hook) is not None:
+            return await hook(self)
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
@@ -76,7 +87,39 @@ def fake_harbor(monkeypatch):
     FakeTrial.created = []
     FakeTrial.result = None
     FakeTrial.run_delay_s = 0.0
+    FakeTrial.create_error = None
+    FakeTrial.env_factory = None
+    FakeTrial.run_hook = None
     yield FakeTrial
+
+
+class FakeTemplate:
+    """Answers the E2B template lookups the preflight sends; ``error`` makes them fail."""
+
+    looked_up: list = []
+    error = None
+
+    @classmethod
+    def exists(cls, name):
+        cls.looked_up.append(name)
+        if cls.error is not None:
+            raise cls.error
+        return False
+
+
+class _AuthenticationException(Exception):
+    pass
+
+
+@pytest.fixture(autouse=True)
+def fake_e2b(monkeypatch):
+    e2b = types.ModuleType("e2b")
+    e2b.Template = FakeTemplate
+    e2b.ConnectionConfig = lambda: SimpleNamespace(api_url=os.getenv("E2B_API_URL", "https://api.e2b.app"))
+    monkeypatch.setitem(sys.modules, "e2b", e2b)
+    FakeTemplate.looked_up = []
+    FakeTemplate.error = None
+    yield FakeTemplate
 
 
 def run_async(coro):
@@ -151,10 +194,22 @@ def test_daytona_reclaim_timer_outlasts_the_trial_cap(tasks_dir, monkeypatch):
         haf.build_trial_config({"instance_id": "task-1", "agent_name": "mini-swe-agent"}, "http://s/v1", {})
 
 
-def test_reclaim_timers_are_daytona_only(tasks_dir, monkeypatch):
-    monkeypatch.setenv("HARBOR_ENV_TYPE", "e2b")
+@pytest.mark.parametrize("env_type", ["e2b", "agentenv"])
+def test_e2b_max_lifetime_outlasts_the_trial_cap(tasks_dir, monkeypatch, env_type):
+    """A sandbox Harbor keeps renewing must still end soon after the longest
+    trial could, and never while a trial runs."""
+    monkeypatch.setenv("HARBOR_ENV_TYPE", env_type)
+    monkeypatch.setenv("AGENT_TRIAL_TIMEOUT", "1200")
     cfg = haf.build_trial_config({"instance_id": "task-1", "agent_name": "mini-swe-agent"}, "http://s/v1", {})
-    assert cfg.environment.kwargs == {}
+    assert cfg.environment.kwargs == {"max_lifetime_secs": 3000}  # and none of Daytona's reclaim timers
+
+    monkeypatch.setenv("HARBOR_ENV_KWARGS", '{"max_lifetime_secs": 2400}')
+    cfg = haf.build_trial_config({"instance_id": "task-1", "agent_name": "mini-swe-agent"}, "http://s/v1", {})
+    assert cfg.environment.kwargs == {"max_lifetime_secs": 2400}  # the caller's value wins when it is safe
+
+    monkeypatch.setenv("HARBOR_ENV_KWARGS", '{"max_lifetime_secs": 1200}')
+    with pytest.raises(ValueError, match="mid-trial"):
+        haf.build_trial_config({"instance_id": "task-1", "agent_name": "mini-swe-agent"}, "http://s/v1", {})
 
 
 @pytest.mark.parametrize(
@@ -283,6 +338,16 @@ def test_instance_id_must_name_a_task_dir(tasks_dir, bad):
         haf.build_trial_config({"instance_id": bad}, "http://s/v1", {})
 
 
+def test_task_dir_errors_name_every_instance_id_a_trial_would_reject(tasks_dir):
+    """The launcher reports these before the run, in the words a trial would raise them."""
+    errors = haf.task_dir_errors(tasks_dir, ["task-1", "", "../etc", "no-such-task"])
+    assert errors == [
+        "invalid instance_id ''",
+        "invalid instance_id '../etc'",
+        f"no Harbor task dir for 'no-such-task' under {tasks_dir}",
+    ]
+
+
 # --- result mapping --------------------------------------------------------
 
 
@@ -338,6 +403,30 @@ def test_run_returns_the_verdict_and_trial_dir(tasks_dir, fake_harbor):
     assert trial.config.agent.env["OPENAI_API_BASE"] == "http://trainer.tailnet:30000/sessions/s1/v1"
 
 
+@pytest.mark.parametrize(("api_key", "expected"), [(None, "dummy"), ("per-session-secret", "per-session-secret")])
+def test_run_keeps_worker_credentials_out_of_trials(tasks_dir, fake_harbor, monkeypatch, api_key, expected):
+    fake_harbor.result = _verdict(reward=1.0)
+    monkeypatch.setenv("AGENT_API_KEY", "worker-secret")
+
+    run_async(
+        haf.run(
+            "http://trainer.tailnet:30000/sessions/s1",
+            [],
+            {},
+            {"instance_id": "task-1", "agent_name": "terminus-2"},
+            api_key=api_key,
+        )
+    )
+    (terminus_trial,) = fake_harbor.created
+    assert terminus_trial.config.agent.env["OPENAI_API_KEY"] == expected
+    assert terminus_trial.config.agent.kwargs["llm_kwargs"]["api_key"] == expected
+
+    claude_cfg = haf.build_trial_config(
+        {"instance_id": "task-1", "agent_name": "claude-code"}, "http://s/sess/v1", {}, api_key=api_key
+    )
+    assert claude_cfg.agent.env["ANTHROPIC_API_KEY"] == expected
+
+
 def test_run_scores_a_timeout_zero(tasks_dir, fake_harbor, monkeypatch):
     """The trial may still be running (the policy may be what stalls it): a negative sample, not a discard."""
     fake_harbor.result = _verdict()
@@ -348,9 +437,13 @@ def test_run_scores_a_timeout_zero(tasks_dir, fake_harbor, monkeypatch):
     assert out == {"reward": 0.0, "exit_status": "TimeLimitExceeded", "eval_report": {}, "agent_metrics": {}}
 
 
-def test_run_resolves_the_provider_key_file_into_the_sdk_env_var(tasks_dir, fake_harbor, tmp_path, monkeypatch):
+@pytest.mark.parametrize("env_type", ["e2b", "agentenv"])
+def test_run_resolves_the_provider_key_file_into_the_sdk_env_var(
+    tasks_dir, fake_harbor, tmp_path, monkeypatch, env_type
+):
     """The launcher forwards the key by PATH; the SDK reads its own env var, so
     the worker must resolve the file -- the gap the first live e2e run hit."""
+    monkeypatch.setenv("HARBOR_ENV_TYPE", env_type)
     key_file = tmp_path / "api_key"
     key_file.write_text("e2b_test_key\n")
     monkeypatch.delenv("E2B_API_KEY", raising=False)
@@ -376,7 +469,554 @@ def test_run_scores_a_trial_exception_zero(tasks_dir, fake_harbor):
 
 
 def test_run_raises_on_a_missing_task_instead_of_scoring_zero(tasks_dir, fake_harbor):
-    """A config error fails every sample; raising beats training on silent all-zero rewards."""
+    """A missing task dir is not the policy's doing: raising drops the sample instead of training on a zero reward."""
     with pytest.raises(FileNotFoundError):
         run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "missing"}))
     assert fake_harbor.created == []
+
+
+@pytest.mark.parametrize("env_type", ["e2b", "agentenv"])
+def test_preflight_passes_a_working_setup_without_running_a_trial(
+    tasks_dir, fake_harbor, fake_aenv, fake_e2b, monkeypatch, env_type
+):
+    fake_aenv("aenv 0.2.5")
+    monkeypatch.setenv("HARBOR_ENV_TYPE", env_type)
+    run_async(haf.preflight(None))
+    assert fake_harbor.created == []
+    assert len(fake_e2b.looked_up) == 1
+
+
+@pytest.mark.parametrize("env_type", ["e2b", "agentenv"])
+def test_preflight_fails_when_the_e2b_api_refuses_the_request(tasks_dir, fake_aenv, fake_e2b, monkeypatch, env_type):
+    """A wrong endpoint answers 401 just like a bad key, so the error must name the endpoint."""
+    fake_aenv("aenv 0.2.5")
+    monkeypatch.setenv("HARBOR_ENV_TYPE", env_type)
+    monkeypatch.setenv("E2B_API_URL", "https://wrong.example")
+    fake_e2b.error = _AuthenticationException("401: Unauthorized, please check your credentials.")
+    with pytest.raises(RuntimeError, match="https://wrong.example.*401: Unauthorized"):
+        run_async(haf.preflight(None))
+
+
+def test_preflight_sends_no_e2b_request_for_other_backends(tasks_dir, fake_e2b, monkeypatch):
+    """Other backends have no E2B key, so asking the E2B API would fail a working setup."""
+    monkeypatch.setenv("HARBOR_ENV_TYPE", "docker")
+    run_async(haf.preflight(None))
+    assert fake_e2b.looked_up == []
+
+
+@pytest.mark.parametrize(
+    "env, error",
+    [
+        ({"HARBOR_TASKS_DIR": None}, "set HARBOR_TASKS_DIR"),
+        ({"HARBOR_TASKS_DIR": "/nonexistent/tasks"}, "not a directory on this host"),
+        ({"E2B_API_KEY": None, "E2B_API_KEY_FILE": "/nonexistent/api_key"}, "no API key"),
+        ({"HARBOR_ENV_TYPE": "no-such-backend"}, "no-such-backend"),
+        ({"HARBOR_ENV_KWARGS": "{not json"}, "Expecting property name"),
+        # read only by the harnesses with a turn cap, so only a check under each harness catches it
+        ({"HARBOR_AGENT_MAX_ITERATIONS": "ten"}, "invalid literal"),
+    ],
+)
+def test_preflight_fails_a_setup_every_trial_would_fail_on(tasks_dir, monkeypatch, env, error):
+    for var, value in env.items():
+        if value is None:
+            monkeypatch.delenv(var, raising=False)
+        else:
+            monkeypatch.setenv(var, value)
+    with pytest.raises(Exception, match=error):
+        run_async(haf.preflight(None))
+
+
+def test_preflight_fails_a_tasks_dir_with_no_task_in_it(tasks_dir, tmp_path, monkeypatch):
+    """A wrong path or an unfinished clone leaves every row without its task."""
+    clone = tmp_path / "unfinished-clone"
+    (clone / ".git").mkdir(parents=True)
+    monkeypatch.setenv("HARBOR_TASKS_DIR", str(clone))
+    with pytest.raises(FileNotFoundError, match="no Harbor task dir"):
+        run_async(haf.preflight(None))
+
+
+def test_preflight_fails_agentenv_without_aenv(tasks_dir, fake_aenv, monkeypatch):
+    monkeypatch.setenv("HARBOR_ENV_TYPE", "agentenv")
+    with pytest.raises(RuntimeError, match="aenv is not on PATH"):
+        run_async(haf.preflight(None))
+
+
+def test_preflight_fails_when_harbor_cannot_be_imported(tasks_dir, monkeypatch):
+    monkeypatch.setitem(sys.modules, "harbor.trial.trial", None)
+    with pytest.raises(ImportError):
+        run_async(haf.preflight(None))
+
+
+# --- sandbox telemetry -----------------------------------------------------
+
+
+@pytest.fixture
+def sandbox_reports(monkeypatch):
+    """Capture every ``report_sandbox`` call made by ``harbor_agent_function``."""
+    calls: list[dict] = []
+
+    def fake_report_sandbox(
+        sandbox_key,
+        *,
+        task=None,
+        provider=None,
+        sandbox_id=None,
+        status="healthy",
+        error=None,
+    ):
+        calls.append(
+            {
+                "sandbox_key": sandbox_key,
+                "task": task,
+                "provider": provider,
+                "sandbox_id": sandbox_id,
+                "status": status,
+                "error": error,
+            }
+        )
+
+    mod = types.ModuleType("miles.rollout.agentic.sandbox_reporter")
+    mod.report_sandbox = fake_report_sandbox
+    monkeypatch.setitem(sys.modules, "miles.rollout.agentic.sandbox_reporter", mod)
+    return calls
+
+
+class _FakeEnvironment:
+    """Minimal stand-in for Harbor's ``BaseEnvironment`` with scriptable start/exec."""
+
+    def __init__(self, *, sandbox_factory=None, start_error=None, exec_errors=None):
+        self._sandbox = None
+        self._sandbox_factory = sandbox_factory or (lambda: SimpleNamespace(sandbox_id="sbx-123"))
+        self._start_error = start_error
+        self._exec_errors = list(exec_errors or [])
+        self.commands: list[str] = []
+
+    async def start(self, force_build: bool = False):
+        if self._start_error is not None:
+            raise self._start_error
+        self._sandbox = self._sandbox_factory()
+
+    async def exec(self, command: str, **kwargs):
+        self.commands.append(command)
+        if self._exec_errors:
+            err = self._exec_errors.pop(0)
+            if err is not None:
+                raise err
+        return SimpleNamespace(stdout="ok", stderr="", return_code=0)
+
+    async def stop(self, delete: bool = True):
+        self._sandbox = None
+
+
+def _attach_trial_name(monkeypatch, trial_name: str) -> None:
+    """Give fake ``TrialConfig`` instances a deterministic ``trial_name``, like real Harbor."""
+    config_mod = sys.modules["harbor.models.trial.config"]
+    base = _record("TrialConfig")
+    monkeypatch.setattr(config_mod, "TrialConfig", lambda **kw: base(trial_name=trial_name, **kw))
+
+
+def test_run_reports_full_healthy_sandbox_lifecycle_and_retains_sandbox_id_on_teardown(
+    tasks_dir, fake_harbor, sandbox_reports, monkeypatch
+):
+    monkeypatch.setenv("HARBOR_ENV_TYPE", "agentenv")
+    _attach_trial_name(monkeypatch, "task-1__20261221__abc1234")
+    fake_harbor.env_factory = lambda cfg: _FakeEnvironment(
+        sandbox_factory=lambda: SimpleNamespace(sandbox_id="sbx-e2b-42")
+    )
+
+    async def run_trial(trial):
+        await trial.agent_environment.start(force_build=False)
+        await trial.agent_environment.exec("echo setup")
+        await trial.agent_environment.exec("pytest")
+        # Harbor clears env._sandbox during teardown before Trial.run returns
+        await trial.agent_environment.stop(delete=True)
+        return _verdict(reward=1.0)
+
+    fake_harbor.run_hook = run_trial
+
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert out["reward"] == 1.0 and out["exit_status"] == "Submitted"
+    assert sandbox_reports == [
+        {
+            "sandbox_key": "task-1__20261221__abc1234",
+            "task": "task-1",
+            "provider": "agentenv",
+            "sandbox_id": None,
+            "status": "healthy",
+            "error": None,
+        },
+        {
+            "sandbox_key": "task-1__20261221__abc1234",
+            "task": "task-1",
+            "provider": "agentenv",
+            "sandbox_id": "sbx-e2b-42",
+            "status": "healthy",
+            "error": None,
+        },
+        {
+            "sandbox_key": "task-1__20261221__abc1234",
+            "task": "task-1",
+            "provider": "agentenv",
+            "sandbox_id": "sbx-e2b-42",
+            "status": "healthy",
+            "error": None,
+        },
+        {
+            "sandbox_key": "task-1__20261221__abc1234",
+            "task": "task-1",
+            "provider": "agentenv",
+            "sandbox_id": "sbx-e2b-42",
+            "status": "healthy",
+            "error": None,
+        },
+        {
+            "sandbox_key": "task-1__20261221__abc1234",
+            "task": "task-1",
+            "provider": "agentenv",
+            "sandbox_id": "sbx-e2b-42",
+            "status": "finished",
+            "error": None,
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        (SimpleNamespace(sandbox_id="direct-1"), "direct-1"),
+        (SimpleNamespace(_sandbox_id="priv-1"), "priv-1"),
+        (SimpleNamespace(_sandbox=SimpleNamespace(sandbox_id="e2b-1")), "e2b-1"),
+        (SimpleNamespace(_sandbox=SimpleNamespace(object_id="sb-modal-1")), "sb-modal-1"),
+        (SimpleNamespace(_sandbox=SimpleNamespace(id="daytona-1")), "daytona-1"),
+        (SimpleNamespace(_sandbox=None), None),
+        (SimpleNamespace(_sandbox=SimpleNamespace(id=lambda: "not-a-str")), None),
+        (SimpleNamespace(sandbox_id=""), None),
+        (None, None),
+    ],
+    ids=[
+        "direct-attr",
+        "private-attr",
+        "e2b-sandbox-id",
+        "modal-object-id",
+        "daytona-id",
+        "unstarted",
+        "non-string-attr",
+        "empty-string",
+        "none-env",
+    ],
+)
+def test_environment_sandbox_id_handles_each_provider_shape(env, expected):
+    assert haf._environment_sandbox_id(env) == expected
+
+
+@pytest.mark.parametrize(
+    "exc_type",
+    [
+        "EnvironmentStartTimeoutError",
+        "AgentTimeoutError",
+        "NonZeroAgentExitCodeError",
+        "BuildException",
+    ],
+)
+def test_failed_trial_reports_only_exception_type(tasks_dir, fake_harbor, sandbox_reports, exc_type):
+    fake_harbor.result = SimpleNamespace(
+        exception_info=SimpleNamespace(
+            exception_type=exc_type, exception_message="provider output: private-task-data"
+        ),
+        verifier_result=None,
+        agent_result=None,
+    )
+
+    run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert [(r["status"], r["error"]) for r in sandbox_reports] == [
+        ("healthy", None),
+        ("error", exc_type),
+        ("finished", None),
+    ]
+    assert len({r["sandbox_key"] for r in sandbox_reports}) == 1
+
+
+@pytest.mark.parametrize("exc_type", ["MaxSeqLenExceededError", "SingleTurnMaxSeqLenExceededError"])
+def test_run_does_not_mark_sequence_length_truncation_as_a_sandbox_error(
+    tasks_dir, fake_harbor, sandbox_reports, exc_type
+):
+    fake_harbor.result = SimpleNamespace(
+        exception_info=SimpleNamespace(exception_type=exc_type, exception_message="hit max_seq_len"),
+        verifier_result=None,
+        agent_result=None,
+    )
+
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert out["exit_status"] == "SequenceLengthLimitExceeded"
+    assert [(r["status"], r["error"]) for r in sandbox_reports] == [("healthy", None), ("finished", None)]
+
+
+def test_run_reports_error_when_trial_returns_no_verifier_result(tasks_dir, fake_harbor, sandbox_reports):
+    fake_harbor.result = SimpleNamespace(exception_info=None, verifier_result=None, agent_result=None)
+
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert out["exit_status"] == "AgentError"
+    assert [(r["status"], r["error"]) for r in sandbox_reports] == [
+        ("healthy", None),
+        ("error", "AgentError: trial finished without verifier result"),
+        ("finished", None),
+    ]
+
+
+def test_run_reports_env_start_failure_once_even_when_trial_records_it(tasks_dir, fake_harbor, sandbox_reports):
+    fake_harbor.env_factory = lambda cfg: _FakeEnvironment(start_error=RuntimeError("503 overloaded"))
+
+    async def run_trial(trial):
+        try:
+            await trial.agent_environment.start(force_build=False)
+        except Exception as e:
+            return SimpleNamespace(
+                exception_info=SimpleNamespace(exception_type=type(e).__name__, exception_message=str(e)),
+                verifier_result=None,
+                agent_result=None,
+            )
+
+    fake_harbor.run_hook = run_trial
+
+    run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert [(r["status"], r["error"]) for r in sandbox_reports] == [
+        ("healthy", None),
+        ("error", "RuntimeError"),
+        ("finished", None),
+    ]
+
+
+def test_run_recovers_to_healthy_after_transient_exec_error(tasks_dir, fake_harbor, sandbox_reports):
+    fake_harbor.env_factory = lambda cfg: _FakeEnvironment(exec_errors=[OSError("stream reset"), None])
+
+    async def run_trial(trial):
+        await trial.agent_environment.start(force_build=False)
+        with pytest.raises(OSError):
+            await trial.agent_environment.exec("flaky")
+        await trial.agent_environment.exec("retry-ok")
+        return _verdict(reward=1.0)
+
+    fake_harbor.run_hook = run_trial
+
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert out["exit_status"] == "Submitted"
+    assert [(r["status"], r["error"]) for r in sandbox_reports] == [
+        ("healthy", None),
+        ("healthy", None),
+        ("error", "OSError"),
+        ("healthy", None),
+        ("finished", None),
+    ]
+
+
+def test_run_reasserts_trial_error_if_cleanup_exec_ran_after_failure(tasks_dir, fake_harbor, sandbox_reports):
+    fake_harbor.env_factory = lambda cfg: _FakeEnvironment(exec_errors=[OSError("agent died"), None])
+
+    async def run_trial(trial):
+        await trial.agent_environment.start(force_build=False)
+        try:
+            await trial.agent_environment.exec("agent-step")
+        except OSError as e:
+            # Harbor's _recover_outputs can exec cleanup commands after recording the error
+            await trial.agent_environment.exec("rm -f /tmp/tmp.tar.gz")
+            return SimpleNamespace(
+                exception_info=SimpleNamespace(exception_type=type(e).__name__, exception_message=str(e)),
+                verifier_result=None,
+                agent_result=None,
+            )
+
+    fake_harbor.run_hook = run_trial
+
+    run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert [(r["status"], r["error"]) for r in sandbox_reports] == [
+        ("healthy", None),
+        ("healthy", None),
+        ("error", "OSError"),
+        ("healthy", None),
+        ("error", "OSError"),
+        ("finished", None),
+    ]
+
+
+def test_run_reports_timeout_as_error_then_finished(tasks_dir, fake_harbor, sandbox_reports, monkeypatch):
+    fake_harbor.result = _verdict()
+    fake_harbor.run_delay_s = 10
+    monkeypatch.setenv("AGENT_TRIAL_TIMEOUT", "0")
+
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert out["exit_status"] == "TimeLimitExceeded"
+    assert [(r["status"], r["error"]) for r in sandbox_reports] == [
+        ("healthy", None),
+        ("error", "TimeoutError: trial exceeded 0s"),
+        ("finished", None),
+    ]
+
+
+def test_run_reports_trial_create_failure_as_error_then_finished(tasks_dir, fake_harbor, sandbox_reports):
+    fake_harbor.create_error = RuntimeError("task load failed")
+
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert out["exit_status"] == "AgentError"
+    assert [(r["status"], r["error"]) for r in sandbox_reports] == [
+        ("healthy", None),
+        ("error", "RuntimeError"),
+        ("finished", None),
+    ]
+
+
+def test_run_reports_finished_without_error_on_cancellation(tasks_dir, fake_harbor, sandbox_reports):
+    """A cancelled rollout must close its sandbox row instead of leaving it to look stale."""
+
+    async def run_and_cancel():
+        started = asyncio.Event()
+
+        async def hang(trial):
+            started.set()
+            await asyncio.sleep(3600)
+
+        fake_harbor.run_hook = hang
+        task = asyncio.create_task(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    run_async(run_and_cancel())
+    assert [(r["status"], r["error"]) for r in sandbox_reports] == [("healthy", None), ("finished", None)]
+
+
+def test_setup_errors_before_trial_creation_emit_no_sandbox_reports(tasks_dir, fake_harbor, sandbox_reports):
+    with pytest.raises(FileNotFoundError):
+        run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "missing"}))
+    assert sandbox_reports == []
+
+
+def test_sandbox_telemetry_is_nonfatal_when_missing_broken_or_unwrappable(tasks_dir, fake_harbor, monkeypatch):
+    # Standalone environment where miles' sandbox_reporter (and trainer deps) cannot be imported
+    monkeypatch.setitem(sys.modules, "miles.rollout.agentic.sandbox_reporter", None)
+    fake_harbor.result = _verdict(reward=1.0)
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+    assert out["reward"] == 1.0 and out["exit_status"] == "Submitted"
+
+    # Broken report_sandbox must never fail the rollout
+    broken = types.ModuleType("miles.rollout.agentic.sandbox_reporter")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("observer exploded")
+
+    broken.report_sandbox = boom
+    monkeypatch.setitem(sys.modules, "miles.rollout.agentic.sandbox_reporter", broken)
+
+    class _FrozenEnv:
+        __slots__ = ()
+
+        async def start(self, force_build: bool = False):
+            return None
+
+        async def exec(self, command: str):
+            return SimpleNamespace(stdout="", stderr="", return_code=0)
+
+    fake_harbor.env_factory = lambda cfg: _FrozenEnv()
+
+    async def run_frozen(trial):
+        await trial.agent_environment.start()
+        await trial.agent_environment.exec("echo hi")
+        return _verdict(reward=1.0)
+
+    fake_harbor.run_hook = run_frozen
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+    assert out["reward"] == 1.0 and out["exit_status"] == "Submitted"
+
+
+def test_unavailable_native_dependency_does_not_abort_trial(tasks_dir, fake_harbor, monkeypatch):
+    def fail_import(name):
+        raise OSError("optional shared library unavailable")
+
+    module = types.ModuleType("miles.rollout.agentic.sandbox_reporter")
+    module.__getattr__ = fail_import
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    fake_harbor.result = _verdict(reward=1.0)
+
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert out["reward"] == 1.0 and out["exit_status"] == "Submitted"
+
+
+def test_run_reports_flow_through_real_sandbox_reporter_and_sandbox_health(
+    tasks_dir, fake_harbor, tmp_path, monkeypatch
+):
+    """Reports must match Miles' real SandboxReport schema and fold cleanly into SandboxHealth."""
+    pytest.importorskip("miles.rollout.agentic.sandbox_reporter")
+    sandbox_health = pytest.importorskip("miles_dashboard.sandbox_health")
+    from miles.utils import observers as observers_module
+    from miles.utils.misc import SingletonMeta
+    from miles.utils.observers import Observer, Observers
+
+    health = sandbox_health.SandboxHealth(tmp_path / sandbox_health.SNAPSHOT_FILENAME)
+
+    class _HealthObserver(Observer):
+        def sandbox_report(self, report):
+            health.update(sandbox_health.SandboxReport(**report))
+
+    observer = _HealthObserver()
+    monkeypatch.setattr(
+        observers_module,
+        "entry_points",
+        lambda group: [SimpleNamespace(name="health-recorder", load=lambda: lambda: observer)],
+    )
+    monkeypatch.delitem(SingletonMeta._instances, Observers, raising=False)
+    try:
+        monkeypatch.setenv("HARBOR_ENV_TYPE", "agentenv")
+        _attach_trial_name(monkeypatch, "task-1__live__001")
+        fake_harbor.env_factory = lambda cfg: _FakeEnvironment(
+            sandbox_factory=lambda: SimpleNamespace(sandbox_id="sbx-live-9")
+        )
+
+        async def run_ok(trial):
+            await trial.agent_environment.start()
+            await trial.agent_environment.exec("echo hi")
+            await trial.agent_environment.stop()
+            return _verdict(reward=1.0)
+
+        fake_harbor.run_hook = run_ok
+        run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+        row = health.rows["task-1__live__001"]
+        assert (row.task, row.provider, row.sandbox_id, row.status, row.finished, row.last_error) == (
+            "task-1",
+            "agentenv",
+            "sbx-live-9",
+            "finished",
+            True,
+            None,
+        )
+
+        _attach_trial_name(monkeypatch, "task-1__live__002")
+        fake_harbor.run_hook = None
+        fake_harbor.env_factory = None
+        fake_harbor.result = SimpleNamespace(
+            exception_info=SimpleNamespace(
+                exception_type="EnvironmentStartTimeoutError", exception_message="timed out"
+            ),
+            verifier_result=None,
+            agent_result=None,
+        )
+        run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+        err_row = health.rows["task-1__live__002"]
+        assert (err_row.status, err_row.finished, err_row.last_error) == (
+            "error",
+            True,
+            "EnvironmentStartTimeoutError",
+        )
+    finally:
+        SingletonMeta._instances.pop(Observers, None)

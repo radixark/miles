@@ -10,7 +10,13 @@ from tests.fast.utils.workers.serving.registered_serve import serve_config_argv
 from tests.fast.utils.workers.serving.serve_smoke_worker import SmokeServeSpec, SmokeWorkerConfig
 
 from miles.utils.workers.serving import utils as serving_utils
-from miles.utils.workers.serving.utils import override_argv, override_env, parse_serve_worker_config, split_worker_argv
+from miles.utils.workers.serving.utils import (
+    override_argv,
+    override_env,
+    override_sys_path,
+    parse_serve_worker_config,
+    split_worker_argv,
+)
 
 
 def _payload() -> dict:
@@ -38,6 +44,19 @@ class TestOverrideEnv:
 
         assert os.environ[existing_key] == "original"
         assert absent_key not in os.environ
+
+
+class TestOverrideSysPath:
+    def test_puts_the_paths_first_and_restores_the_old_path_after_an_exception(self) -> None:
+        """A Kubernetes launch parses its args with the run's import paths, then leaves the launcher's untouched."""
+        original = list(sys.path)
+
+        with pytest.raises(RuntimeError, match="inside context"):
+            with override_sys_path(["/tree-a", "/tree-b"]):
+                assert sys.path[:2] == ["/tree-a", "/tree-b"]
+                raise RuntimeError("inside context")
+
+        assert sys.path == original
 
 
 class TestSplitWorkerArgv:

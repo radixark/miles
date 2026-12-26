@@ -108,7 +108,7 @@ def test_static_stride_single_step():
     args = make_args(micro_batch_size=2)
     tp = make_tp(dp_size=4)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, *_ = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=16, rollout_indices=rollout_indices
     )
 
@@ -131,7 +131,7 @@ def test_static_balance_multi_step():
     args = make_args(micro_batch_size=2, balance_data=True)
     tp = make_tp(dp_size=2)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, *_ = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=8, rollout_indices=rollout_indices
     )
 
@@ -154,7 +154,7 @@ def test_dynamic_uniform():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
     tp = make_tp(dp_size=2)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, *_ = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=8, rollout_indices=rollout_indices
     )
 
@@ -177,7 +177,7 @@ def test_dynamic_oversized_sample_lands_alone():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
     tp = make_tp(dp_size=2)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, *_ = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=8, rollout_indices=rollout_indices
     )
 
@@ -210,7 +210,7 @@ def test_dynamic_with_vpp_rounds_to_mb_group():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=8)
     tp = make_tp(dp_size=2, vpp_size=2, microbatch_group_size_per_vp_stage=2)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, *_ = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=16, rollout_indices=rollout_indices
     )
 
@@ -235,7 +235,7 @@ def test_rollout_grouping_keeps_samples_together():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=12)
     tp = make_tp(dp_size=1)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, *_ = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=1, rollout_indices=rollout_indices
     )
 
@@ -274,7 +274,7 @@ def test_trims_trailing_rollouts_that_dont_fill_a_step():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=12)
     tp = make_tp(dp_size=1)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, *_ = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=2, rollout_indices=rollout_indices
     )
 
@@ -299,7 +299,7 @@ def test_partial_final_step_opt_in():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=12, allow_partial_train_step=True)
     tp = make_tp(dp_size=1)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, *_ = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=2, rollout_indices=rollout_indices
     )
 
@@ -323,7 +323,7 @@ def test_partial_final_step_skipped_when_below_dp_size():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=12, allow_partial_train_step=True)
     tp = make_tp(dp_size=2)
 
-    _, _, nmb, num_rollouts_per_step = build_dp_schedule(
+    _, _, nmb, num_rollouts_per_step, *_ = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=2, rollout_indices=rollout_indices
     )
 
@@ -364,7 +364,7 @@ def test_randomized_invariants_dynamic():
 
         args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=max_tokens, balance_data=balance)
         tp = make_tp(dp_size=dp_size)
-        partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+        partitions, mbi, nmb, num_rollouts_per_step, *_ = build_dp_schedule(
             args, tp, total_lengths, global_batch_size=gbs, rollout_indices=rollout_indices
         )
 
@@ -398,7 +398,7 @@ def test_balance_by_flops_packs_and_distributes(quadratic_model_flops):
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=600, balance_by_flops=True)
     tp = make_tp(dp_size=2)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, *_ = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=8, rollout_indices=rollout_indices
     )
 
@@ -420,7 +420,7 @@ def test_balance_by_flops_singleton_fallback(quadratic_model_flops):
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=100, balance_by_flops=True)
     tp = make_tp(dp_size=2)
 
-    partitions, mbi, nmb, _ = build_dp_schedule(
+    partitions, mbi, nmb, *_ = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=4, rollout_indices=list(range(4))
     )
     assert sum(nmb) * 2 == 4  # 4 singleton micro_batch over 2 ranks
@@ -460,3 +460,162 @@ def test_flops_workloads_size_from_the_hf_checkpoint_of_either_config(quadratic_
     config = config_cls.model_construct(hf_checkpoint="unused")
 
     assert dp_schedule._calculate_workloads([1, 2, 3], config) == [11.0, 23.0, 36.0]
+
+
+def _rows_of(schedule, *, micro_batches: slice) -> set[int]:
+    return {
+        schedule.partitions[rank][i]
+        for rank, rank_micro_batches in enumerate(schedule.micro_batch_indices)
+        for micro_batch in rank_micro_batches[micro_batches]
+        for i in micro_batch
+    }
+
+
+def test_rows_without_gradient_leave_the_micro_batches_but_stay_in_the_rollout_count():
+    """The loss is normalized by the rollout count, so leaving rows out must not shrink it."""
+    total_lengths = [10] * 8
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+
+    schedule = build_dp_schedule(
+        args,
+        make_tp(dp_size=2),
+        total_lengths,
+        global_batch_size=4,
+        rollout_indices=[0, 0, 1, 1, 2, 2, 3, 3],
+        rows_without_gradient=frozenset({2, 3, 4, 5}),
+    )
+
+    assert schedule.num_rollouts == [4]
+    assert schedule.num_trained_rollouts == [2]
+    assert schedule.num_scored_rollouts == 2
+    assert schedule.num_microbatches == [2]
+    assert schedule.num_score_only_microbatches == 0
+    assert_invariants(
+        schedule.partitions,
+        schedule.micro_batch_indices,
+        schedule.num_microbatches,
+        dp_size=2,
+        expected_global_sample_indices=[0, 1, 6, 7],
+        total_lengths=total_lengths,
+        max_per_bin=10,
+    )
+
+
+def test_untrained_rows_come_back_as_score_only_micro_batches_after_the_trained_ones():
+    """Every rank scores the same number of extra micro-batches, since the ranks forward in lockstep."""
+    total_lengths = [10, 10, 4, 4, 4, 4, 10, 10]
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+
+    schedule = build_dp_schedule(
+        args,
+        make_tp(dp_size=2),
+        total_lengths,
+        global_batch_size=4,
+        rollout_indices=[0, 0, 1, 1, 2, 2, 3, 3],
+        rows_without_gradient=frozenset({2, 3, 4, 5}),
+        score_rows_without_gradient=True,
+    )
+
+    num_trained = sum(schedule.num_microbatches)
+    assert _rows_of(schedule, micro_batches=slice(None, num_trained)) == {0, 1, 6, 7}
+    assert _rows_of(schedule, micro_batches=slice(num_trained, None)) == {2, 3, 4, 5}
+    assert schedule.num_score_only_microbatches == 1
+    assert schedule.num_scored_rollouts == 4
+    assert all(
+        len(rank_micro_batches) == num_trained + schedule.num_score_only_microbatches
+        for rank_micro_batches in schedule.micro_batch_indices
+    )
+
+
+def test_a_step_that_would_leave_a_rank_without_rows_keeps_the_shortest_rows_without_gradient():
+    """Every rank needs a micro-batch per step; a row without gradient costs time there, not correctness."""
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+
+    schedule = build_dp_schedule(
+        args,
+        make_tp(dp_size=2),
+        [10] * 4,
+        global_batch_size=4,
+        rollout_indices=[0, 1, 2, 3],
+        rows_without_gradient=frozenset({0, 1, 2}),
+        score_rows_without_gradient=True,
+    )
+
+    assert schedule.num_trained_rollouts == [2]
+    assert _rows_of(schedule, micro_batches=slice(None, 1)) == {0, 3}
+    assert schedule.num_score_only_microbatches == 1
+
+
+def test_fixed_size_micro_batches_keep_every_row():
+    """Without the token cap a step cannot be repacked, so the static path leaves no row out."""
+    args = make_args(micro_batch_size=2)
+
+    schedule = build_dp_schedule(
+        args,
+        make_tp(dp_size=2),
+        [10] * 8,
+        global_batch_size=8,
+        rollout_indices=list(range(8)),
+        rows_without_gradient=frozenset({0, 1, 2, 3}),
+    )
+
+    assert schedule.num_trained_rollouts == [8]
+    assert _rows_of(schedule, micro_batches=slice(None)) == set(range(8))
+
+
+def test_too_few_rows_with_gradient_to_fill_every_virtual_stage_group_keep_the_shortest_rows_without_gradient():
+    """Each rank needs mb_group micro-batches under VPP, so 3 rows cannot fill 2 ranks x 4 and 5 more stay."""
+    total_lengths = [10] * 16
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=40)
+
+    schedule = build_dp_schedule(
+        args,
+        make_tp(dp_size=2, vpp_size=2, microbatch_group_size_per_vp_stage=4),
+        total_lengths,
+        global_batch_size=16,
+        rollout_indices=list(range(16)),
+        rows_without_gradient=frozenset(range(3, 16)),
+    )
+
+    assert schedule.num_trained_rollouts == [8]
+    assert schedule.num_microbatches == [4]
+
+
+def test_rows_left_out_keep_a_multiple_of_the_alignment_when_every_row_fills_its_micro_batch():
+    """5 rows that each fill a micro-batch cannot be split into 6, so the shortest left-out row stays."""
+    total_lengths = [10, 10, 10, 9, 10, 10, 10, 10]
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+
+    schedule = build_dp_schedule(
+        args,
+        make_tp(dp_size=2),
+        total_lengths,
+        global_batch_size=8,
+        rollout_indices=list(range(8)),
+        rows_without_gradient=frozenset({2, 3, 4}),
+    )
+
+    assert schedule.num_rollouts == [8]
+    assert schedule.num_trained_rollouts == [6]
+    assert _rows_of(schedule, micro_batches=slice(None)) == {0, 1, 3, 5, 6, 7}
+
+
+def test_score_only_rows_that_cannot_fill_every_rank_stay_unscored():
+    """3 rows that each fill a micro-batch cannot give 2 ranks the same count, so one is not scored."""
+    total_lengths = [10] * 9
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+
+    schedule = build_dp_schedule(
+        args,
+        make_tp(dp_size=2),
+        total_lengths,
+        global_batch_size=9,
+        rollout_indices=list(range(9)),
+        rows_without_gradient=frozenset({1, 2, 3}),
+        score_rows_without_gradient=True,
+    )
+
+    num_trained = sum(schedule.num_microbatches)
+    assert len(_rows_of(schedule, micro_batches=slice(None, num_trained))) == 6
+    assert len(_rows_of(schedule, micro_batches=slice(num_trained, None))) == 2
+    assert schedule.num_score_only_microbatches == 1

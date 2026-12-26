@@ -22,6 +22,10 @@ def _build_baseline_args(
 ) -> str:
     return (
         get_common_train_args(mode, dump_dir=dump_dir, num_steps=NUM_STEPS, enable_dumper=enable_dumper)
+        # The target's get_ft_args enables witness, which under the delayed split keeps every row in training
+        # (_sample_without_loss_has_no_gradient); without it the baseline leaves the zero-advantage rows out,
+        # repacks the rest, and its grads drift from the target's past the tolerance on starved experts
+        + "--enable-witness "
         + get_train_env_vars_arg(mode, deterministic=False)
         + _get_live_rollout_args(mode)
     )

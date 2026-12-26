@@ -23,6 +23,7 @@ This lets us simulate 20 seconds of polling in <1ms of real time.
 
 import asyncio
 import inspect
+import json
 import multiprocessing
 import socket
 import subprocess
@@ -35,6 +36,7 @@ from typing import Any, NamedTuple
 from unittest.mock import patch
 
 import httpx
+import orjson
 import pytest
 import ray
 from tests.fast.import_isolation_utils import run_with_blocked_imports
@@ -44,6 +46,7 @@ from miles.utils import http_utils
 from miles.utils.args.component_rollout import InferenceRuntimeMutState
 from miles.utils.http_utils import (
     MILES_PREFER_IPV6_ENV,
+    NO_RETRY_HEADER,
     GeneralHttpClientProvider,
     resolve_ip,
     wait_for_server_ready,
@@ -58,36 +61,76 @@ def _find_free_port() -> int:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
-async def test_post_does_not_retry_permanent_client_errors(status):
+async def test_post_does_not_retry_permanent_client_errors(status, streaming):
     calls = []
 
     def respond(request):
         calls.append(request)
-        return httpx.Response(status, text="invalid request")
+        return httpx.Response(status, stream=_ResponseStream(b"invalid request"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        with pytest.raises(httpx.HTTPStatusError, match=str(status)):
-            await http_utils._post(client, "http://engine/generate", {})
+        with pytest.raises(httpx.HTTPStatusError, match=rf"{status}.*invalid request"):
+            await http_utils._post(
+                client, "http://engine/generate", {}, response_decoder=_decode_json if streaming else None
+            )
     assert len(calls) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [408, 429, 503])
-async def test_post_still_retries_transient_responses(status, monkeypatch):
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_post_does_not_retry_when_no_retry_header_is_set(streaming):
     calls = []
 
     def respond(request):
         calls.append(request)
-        return httpx.Response(status if len(calls) == 1 else 200, json={"ok": True})
+        return httpx.Response(
+            502,
+            headers={NO_RETRY_HEADER: "false"},
+            stream=_ResponseStream(b"backend lost"),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(httpx.HTTPStatusError, match=r"502.*backend lost"):
+            await http_utils._post(
+                client, "http://session/v1/chat/completions", {}, response_decoder=_decode_json if streaming else None
+            )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("status", [408, 429, 503])
+async def test_post_still_retries_transient_responses(status, streaming, monkeypatch):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(status if len(calls) == 1 else 200, stream=_ResponseStream(b'{"ok": true}'))
 
     async def no_wait(_):
         pass
 
     monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        assert await http_utils._post(client, "http://engine/generate", {}) == {"ok": True}
+        assert await http_utils._post(
+            client, "http://engine/generate", {}, response_decoder=_decode_json if streaming else None
+        ) == {"ok": True}
     assert len(calls) == 2
+
+
+class _ResponseStream(httpx.AsyncByteStream):
+    def __init__(self, body: bytes):
+        self.body = body
+
+    async def __aiter__(self):
+        yield self.body
+
+
+async def _decode_json(response):
+    await response.aread()
+    return response.json()
 
 
 def _listen_after_delay(host: str, port: int, delay: float, stop_event: threading.Event):
@@ -762,6 +805,72 @@ def _run_init_ray_distributed_post(
     return _PosterActorInit(actor_class=captured["actor_class"], calls=remote_actor_class.calls)
 
 
+@pytest.mark.asyncio
+async def test_distributed_post_decodes_stream_in_poster_actor(monkeypatch):
+    actor = _run_init_ray_distributed_post(monkeypatch).actor_class(concurrency=1)
+    await actor._client.aclose()
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, stream=_ResponseStream(b'{"ok": true}'))
+
+    def refuse_local_fallback():
+        pytest.fail("distributed decoding unexpectedly fell back to the local client")
+
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [SimpleNamespace(do_post=SimpleNamespace(remote=actor.do_post))])
+    monkeypatch.setattr(http_utils, "_rollout_client", refuse_local_fallback)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        actor._client = client
+        assert await http_utils.post(
+            "http://engine/generate",
+            {"prompt": "hello"},
+            headers={"Authorization": "Bearer test-key"},
+            response_decoder=_decode_json,
+            response_timeout=1,
+        ) == {"ok": True}
+    assert len(requests) == 1
+    assert requests[0].headers["Authorization"] == "Bearer test-key"
+    assert requests[0].content == b'{"prompt":"hello"}'
+
+
+@pytest.mark.asyncio
+async def test_distributed_post_propagates_no_retry_status_error_without_local_fallback(monkeypatch):
+    actor = _run_init_ray_distributed_post(monkeypatch).actor_class(concurrency=1)
+    await actor._client.aclose()
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(502, headers={NO_RETRY_HEADER: "false"}, stream=_ResponseStream(b"backend lost"))
+
+    async def remote_do_post(*args, **kwargs):
+        try:
+            return await actor.do_post(*args, **kwargs)
+        except Exception as exc:
+            # Round-trip through Ray's exception serializer just like an out-of-process poster actor.
+            task_error = ray.exceptions.RayTaskError("do_post", str(exc), exc)
+            raise ray.exceptions.RayTaskError.from_bytes(task_error.to_bytes()).as_instanceof_cause() from None
+
+    def refuse_local_fallback():
+        pytest.fail("no-retry status error unexpectedly fell back to the local client")
+
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [SimpleNamespace(do_post=SimpleNamespace(remote=remote_do_post))])
+    monkeypatch.setattr(http_utils, "_rollout_client", refuse_local_fallback)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        actor._client = client
+        with pytest.raises(httpx.HTTPStatusError, match=r"502.*backend lost") as exc_info:
+            await http_utils.post("http://session/v1/chat/completions", {"messages": []})
+    assert exc_info.value.response.status_code == 502
+    assert exc_info.value.response.headers.get(NO_RETRY_HEADER) == "false"
+    assert exc_info.value.response.text == "backend lost"
+    assert len(requests) == 1
+
+
 class TestPosterActorKeywordOnlyConstruction:
     def test_the_poster_actor_refuses_a_positional_concurrency(self, monkeypatch):
         """Constructing the poster actor positionally must fail so a later parameter cannot silently steal the slot."""
@@ -807,6 +916,7 @@ class TestInitHttpClientConcurrency:
                 engine_count=engine_count, eval_engine_count=eval_engine_count
             ),
             eval_uses_snapshots=eval_uses_snapshots,
+            check_weight_update_replay_dir=None,
             sglang_server_concurrency=512,
             use_distributed_post=False,
         )
@@ -856,3 +966,69 @@ assert wrap_ipv6("::1") == "[::1]"
 assert wrap_ipv6("127.0.0.1") == "127.0.0.1"
 """,
     )
+
+
+class TestDecodeResponseJson:
+    def test_uses_orjson_only_at_or_above_threshold(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        orjson_calls: list[int] = []
+        real_loads = orjson.loads
+
+        def spy_loads(content):
+            orjson_calls.append(len(content))
+            return real_loads(content)
+
+        monkeypatch.setattr(http_utils.orjson, "loads", spy_loads)
+
+        small_payload = {"ok": True, "text": "hi"}
+        small_resp = httpx.Response(200, content=json.dumps(small_payload).encode("utf-8"))
+        assert len(small_resp.content) < http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES
+        assert http_utils._decode_response_json(small_resp) == small_payload
+        assert orjson_calls == []
+
+        large_payload = {"text": "x" * (http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 1024)}
+        large_resp = httpx.Response(200, content=json.dumps(large_payload).encode("utf-8"))
+        assert len(large_resp.content) >= http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES
+        assert http_utils._decode_response_json(large_resp) == large_payload
+        assert orjson_calls == [len(large_resp.content)]
+
+    @pytest.mark.parametrize("size", [16, http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 64])
+    def test_invalid_json_falls_back_to_response_text_identically_across_sizes(self, size: int) -> None:
+        body = b"not-json-" + b"a" * size
+        resp = httpx.Response(200, content=body)
+        assert http_utils._decode_response_json(resp) == resp.text
+
+    @pytest.mark.parametrize("size", [16, http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 64])
+    def test_invalid_utf8_raises_unicode_decode_error_identically_across_sizes(self, size: int) -> None:
+        # Both small and large paths must raise UnicodeDecodeError so _post retries them identically.
+        bad_utf8 = b'{"s": "' + b"\xff" * size + b'"}'
+        resp = httpx.Response(200, content=bad_utf8)
+        with pytest.raises(UnicodeDecodeError):
+            http_utils._decode_response_json(resp)
+
+    def test_non_strict_large_json_with_utf8_bom_falls_back_to_stdlib_json(self) -> None:
+        payload = {"text": "y" * http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES}
+        bom_bytes = b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8")
+        resp = httpx.Response(200, content=bom_bytes)
+        assert http_utils._decode_response_json(resp) == payload
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("size", [16, http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 64])
+    async def test_post_retries_transient_non_utf8_reply_regardless_of_size(
+        self, size: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = []
+        valid_payload = {"text": "z" * size}
+
+        def respond(request):
+            calls.append(request)
+            if len(calls) == 1:
+                return httpx.Response(200, content=b'{"s": "' + b"\xff" * size + b'"}')
+            return httpx.Response(200, content=json.dumps(valid_payload).encode("utf-8"))
+
+        async def no_wait(_):
+            pass
+
+        monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            assert await http_utils._post(client, "http://engine/generate", {}) == valid_payload
+        assert len(calls) == 2

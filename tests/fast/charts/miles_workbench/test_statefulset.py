@@ -72,6 +72,26 @@ class TestWorkbenchStatefulSet:
         assert container(objects)["resources"]["requests"]["cpu"] == 4
         assert container(objects)["resources"]["limits"]["memory"] == "16Gi"
 
+    def test_a_pod_holding_gpus_gets_the_shared_memory_and_rdma_devices_of_a_run_pod(self):
+        """With GPUs the pod runs the training processes itself, whose NCCL needs far more than the 64 MiB default /dev/shm."""
+        objects = render(
+            "--set-string",
+            "resources.limits.nvidia\\.com/gpu=8",
+            "--set",
+            "infra.rdmaResource=rdma/hca_shared_devices_all",
+        )
+
+        assert container(objects)["resources"]["limits"] == {"nvidia.com/gpu": "8", "rdma/hca_shared_devices_all": 1}
+        assert _volume(objects, "dev-shm")["hostPath"] == {"path": "/dev/shm", "type": "Directory"}
+        assert {"name": "dev-shm", "mountPath": "/dev/shm"} in container(objects)["volumeMounts"]
+
+    def test_a_cpu_pod_gets_neither(self):
+        """A pod that only launches runs keeps the node's /dev/shm and RDMA devices for the run pods."""
+        objects = render("--set", "infra.rdmaResource=rdma/hca_shared_devices_all")
+
+        assert container(objects)["resources"]["limits"] == {}
+        assert "dev-shm" not in [volume["name"] for volume in pod_spec(objects)["volumes"]]
+
     def test_the_pod_carries_its_service_account_token(self):
         """helm and kubectl inside the pod act as the chart's ServiceAccount, so its token must be mounted."""
         spec = pod_spec(render())

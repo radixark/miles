@@ -181,7 +181,6 @@ run_mode() {
         --sglang-mem-fraction-static 0.7
         --sglang-ep-size 4
         --sglang-cuda-graph-bs-decode 1 2 4 8 16
-        --sglang-enable-dp-attention
         --sglang-enable-dp-lm-head
     )
     if [ "$mode" = "p2p" ]; then

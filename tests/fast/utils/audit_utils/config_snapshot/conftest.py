@@ -60,6 +60,8 @@ def capture_args(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Namespace:
         session_server_ip=None,
         session_server_port=None,
         session_server_external_host=None,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         session_server_instances=None,
     )
     ConfigSnapshotDumper.configure(args=args, source=SimpleProcessIdentity(component="main"))
@@ -127,6 +129,7 @@ def wandb_capture_args(capture_args: Namespace, wandb_capture_client: Namespace)
         wandb_key=None,
         wandb_random_suffix=False,
         wandb_group="test",
+        wandb_exp_name=None,
         wandb_team=None,
         wandb_project="test",
         wandb_run_id=None,

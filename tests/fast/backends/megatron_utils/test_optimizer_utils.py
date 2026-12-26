@@ -59,8 +59,9 @@ def _reset(
     stream_optimizer_state_to_disk: bool = False,
     chunked_optimizer_state_offload: bool = False,
 ) -> None:
+    megatron_optimizer = pytest.importorskip("megatron.core.optimizer")
     optimizer_utils = pytest.importorskip("miles.backends.megatron_utils.optimizer_utils")
-    monkeypatch.setattr(optimizer_utils, "USING_PYTORCH_OPTIMIZER", using_pytorch_optimizer)
+    monkeypatch.setattr(megatron_optimizer, "USING_PYTORCH_OPTIMIZER", using_pytorch_optimizer)
     optimizer_utils.reset_optimizer_state(
         _chained_optimizer(*members),
         stream_optimizer_state_to_disk=stream_optimizer_state_to_disk,
@@ -266,3 +267,16 @@ class TestWhatAResetRefusesToWalk:
             optimizer_utils.reset_optimizer_state(
                 optimizer, stream_optimizer_state_to_disk=False, chunked_optimizer_state_offload=False
             )
+
+
+def test_non_stub_optimizers_flattens_nested_chains_and_skips_stubs():
+    from miles.backends.megatron_utils.optimizer_utils import non_stub_optimizers
+
+    stub = SimpleNamespace(is_stub_optimizer=True)
+    leaf_a = SimpleNamespace(is_stub_optimizer=False)
+    leaf_b = SimpleNamespace()
+    nested = SimpleNamespace(chained_optimizers=[stub, SimpleNamespace(chained_optimizers=[leaf_a, stub]), leaf_b])
+
+    assert list(non_stub_optimizers(nested)) == [leaf_a, leaf_b]
+    assert list(non_stub_optimizers(leaf_b)) == [leaf_b]
+    assert list(non_stub_optimizers(stub)) == []

@@ -9,8 +9,8 @@ from starlette.responses import Response
 
 from miles.rollout.session.core import (
     JSON_MEDIA_TYPE,
-    ProxyRequest,
     SessionCore,
+    _add_session_priority,
     _chat_client_response,
     _render_json,
     _samples_response,
@@ -20,6 +20,7 @@ from miles.rollout.session.core import (
 from miles.rollout.session.errors import OutputStoreContractError, SessionNotFoundError, TokenizationError
 from miles.rollout.session.request_args import filter_turn_args, parse_chat_request
 from miles.rollout.session.samples.codec import COMPUTED_FIELDS_V2, ROLLOUT_SAMPLING_MASK_FIELDS, encode_samples
+from miles.rollout.session.token_space import adopt_token_space_prompt, prepare_token_space_request
 from miles.rollout.session.types import GetSessionResponse, SessionRecord
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY, build_session_rollout_metrics
 from miles.rollout.session.v2.session_state import (
@@ -178,8 +179,7 @@ class SessionCoreV2(SessionCore):
             return _samples_response(encode_samples([], metadata, empty_reason="all_truncated", fields=fields))
         # Hooks may inspect or mutate session metadata, so publish the
         # authoritative server-owned value only at the wire boundary.
-        if self.config.sglang_speculative_algorithm is not None:
-            metadata[SESSION_ROLLOUT_METRICS_KEY] = build_session_rollout_metrics(session_id, session.tree.nodes)
+        metadata[SESSION_ROLLOUT_METRICS_KEY] = build_session_rollout_metrics(session_id, session.tree.nodes)
         response = _samples_response(encode_samples(samples, metadata, fields=fields))
         session.store_refs.hand_over(samples)
         return response
@@ -199,12 +199,14 @@ class SessionCoreV2(SessionCore):
         if session.closing:
             raise SessionNotFoundError(f"session not found: session_id={session_id}")
 
+        # Decoding, hashing and writing the media would block every other session; the writes need no lock.
+        client_args = await asyncio.to_thread(lambda: self._store_message_media(parse_chat_request(body)))
+
         # --- Phase 1: prepare request (lock held briefly) ---
         async with session.lock:
             if session.closing:
                 raise SessionNotFoundError(f"session not found: session_id={session_id}")
 
-            client_args = parse_chat_request(body)
             prepared, attach_parent = prepare_token_ids_and_request_args(
                 session,
                 client_args,
@@ -215,21 +217,31 @@ class SessionCoreV2(SessionCore):
             request_body, tito_tokenizer = prepared.body, self.registry.tito_tokenizer
             response_intent = prepared.response_intent
             request_messages = request_body.get("messages", [])
-            prompt_token_ids = request_body["input_ids"]
-            logger.debug("Using TITO input_ids: %d tokens", len(prompt_token_ids))
+            logger.debug("Using TITO input_ids: %d tokens", len(request_body["input_ids"]))
 
             checkpoint_token_ids = attach_parent.token_ids if attach_parent is not None else []
-            self._maybe_request_addition_r3(request_body, checkpoint_token_ids, prompt_token_ids)
+            prepare_token_space_request(
+                request_body,
+                checkpoint_token_ids=checkpoint_token_ids,
+                token_space=self.config.multimodal_token_space_processing,
+            )
+            self._maybe_request_addition_r3(request_body, checkpoint_token_ids, request_body["input_ids"])
             _add_session_extra_key(request_body, session)
+            _add_session_priority(request_body, session)
 
             # orjson: the body carries the whole prompt's input_ids on every turn.
             proxy_body = orjson.dumps(request_body)
         # --- lock released ---
 
         # --- Phase 2: proxy to backend (NO lock held) ---
-        headers = {**headers, "X-SMG-Routing-Key": session_id}
-        result = await self.backend.do_proxy(
-            ProxyRequest(method=method, query=query), "v1/chat/completions", body=proxy_body, headers=headers
+        headers = self._with_routing_key(headers, session_id)
+        result = await self._proxy_turn(
+            session,
+            method=method,
+            query=query,
+            body=proxy_body,
+            headers=headers,
+            request_body=request_body,
         )
         await self._take_store_ref(session, request_body, result)
 
@@ -239,6 +251,8 @@ class SessionCoreV2(SessionCore):
             return proxy_result_to_response(result)
 
         response, choice, assistant_message, completion_token_ids = extract_completion(result)
+        adopt_token_space_prompt(request_body, choice)
+        prompt_token_ids = request_body["input_ids"]
         assistant_message = tito_tokenizer.postprocess_completion(
             choice=choice,
             assistant_message=assistant_message,

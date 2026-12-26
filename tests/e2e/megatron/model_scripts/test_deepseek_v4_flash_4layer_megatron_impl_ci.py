@@ -13,7 +13,7 @@ register_cuda_ci(
 )
 register_rocm_ci(
     est_time=900,
-    suite="nightly-stage-c-4-gpu-mi350",
+    suite="stage-c-4-gpu-mi350",
     labels=["megatron", "model-scripts"],
 )
 
@@ -26,7 +26,7 @@ register_ci_gate(metric_key="perf/actor_train_mfu")
 
 
 def _args() -> ScriptArgs:
-    args = ScriptArgs(
+    args = ScriptArgs.from_env(
         model_name="DeepSeek-V4-Flash-FP8-4layer",
         task="gsm8k",
         enable_eval=False,

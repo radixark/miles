@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from starlette.responses import Response
 from tests.fast.fixtures.session_fixtures import make_session_server_config
 from tests.fast.utils.output_store.test_dropped import sample_owning
-from tests.fast.utils.output_store.test_plan import R3, Ref, Spec, fake_store_refs
+from tests.fast.utils.output_store.test_plan import R3, Ref, fake_store_refs, part
 
 from miles.rollout.session import sessions
 from miles.rollout.session.core import SessionCore
@@ -61,7 +61,7 @@ class _Backend:
         if payload.get(OUTPUT_STORE_REQUEST_KEY) and not self.drop_opt_in:
             rows = len(payload["input_ids"]) + len(self.output_ids) - 1
             meta_info[OUTPUT_STORE_REF_KEY] = Ref(
-                f"key-{self.num_calls}", (Spec(R3, "int32", (rows, LAYERS, TOPK)),)
+                f"key-{self.num_calls}", (part(R3, (rows, LAYERS, TOPK)),)
             ).to_builtins()
         choice = {
             "index": 0,
@@ -261,6 +261,10 @@ def test_an_opted_in_response_without_a_ref_breaks_the_store_contract(monkeypatc
         response_store_ref(opted_in, answered("stop"))
     # Aborted in SGLang's waiting queue: nothing was written, so there is no ref to take.
     assert response_store_ref(opted_in, answered("abort")) is None
+    # The Kimi-K3 wire reports that abort as server_interrupted; SGLang's meta_info type still says abort.
+    renamed = {"finish_reason": "server_interrupted", "meta_info": {"finish_reason": {"type": "abort"}}}
+    body = orjson.dumps({"choices": [renamed]})
+    assert response_store_ref(opted_in, {"status_code": 200, "response_body": body}) is None
 
 
 @pytest.mark.parametrize("v2", [False, True], ids=["v1", "v2"])

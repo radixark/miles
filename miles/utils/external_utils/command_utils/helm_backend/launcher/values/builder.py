@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from miles.utils.args.configs.scaling import ScalingConfig
-from miles.utils.external_utils.colocate_pairing.config import PairingConfig
 from miles.utils.external_utils.command_utils.helm_backend import naming
-from miles.utils.external_utils.command_utils.helm_backend.launcher.values.colocate import pairing_config
+from miles.utils.external_utils.command_utils.helm_backend.launcher.values.colocate_placement import (
+    compute_colocate_placement,
+)
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_values_types import (
     AutoUninstallSection,
     MilesRunChartValues,
@@ -59,8 +60,7 @@ def _build_run_values(
             _assert_worker_ports_fit(spec, scaling=scaling)
     addresses = _compute_addresses(specs, plan.release, scaling=scaling)
 
-    colocate = _pairing_config(specs, plan, scaling=scaling)
-    layout_of_pool = {pool.pool_id: pool.layout for pool in colocate.inference_pools} if colocate else {}
+    placement = compute_colocate_placement(specs, plan, scaling=scaling, addresses=addresses)
 
     entries: dict[str, list[PoolEntry]] = {
         STATIC_WORKERS_SECTION: [],
@@ -68,12 +68,14 @@ def _build_run_values(
         TRAINER_ENGINES_SECTION: [],
     }
     for spec in specs:
+        if placement.hosts_in_trainer_pods(spec.name):
+            continue
         section = SECTION_OF_CATEGORY[spec.category]
         entry = build_entry(
             spec,
             plan=plan,
             addresses=addresses,
-            pairing_layout=layout_of_pool.get(spec.name),
+            placement=placement,
             static_connections=static_connections,
             scaling=scaling,
         )
@@ -102,15 +104,10 @@ def _build_run_values(
         inference_engines=entries[INFERENCE_ENGINES_SECTION],
         trainer_engines=entries[TRAINER_ENGINES_SECTION],
         env=dict(plan.env) or None,
+        extra_python_paths=list(plan.extra_python_paths) or None,
         mooncake=MooncakeInfo.section(plan.mooncake_plan) if plan.mooncake_plan is not None else None,
-        colocate=colocate,
+        colocate=placement.pairing,
     )
-
-
-def _pairing_config(specs: list[BaseSpec], plan: LaunchPlan, *, scaling: ScalingConfig) -> PairingConfig | None:
-    if not plan.colocate or not any(SECTION_OF_CATEGORY[spec.category] == INFERENCE_ENGINES_SECTION for spec in specs):
-        return None
-    return pairing_config(specs, plan, scaling=scaling)
 
 
 def _object_names(release: str) -> ObjectNames:

@@ -1,7 +1,7 @@
 import argparse
 
 from miles.utils.args.schema import A, Arg, BaseConfig
-from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend
+from miles.utils.workers.types import ClusterBackend, DeployComponent, KubernetesColocateMode, WorkerCommBackend
 
 
 # Ray
@@ -107,7 +107,7 @@ class ClusterConfig(BaseConfig):
         ),
     ] = None
     rollout_num_gpus_per_engine: A[
-        int, Arg(help="Number of GPUs per inference engine, just like the tp_size in sglang.")
+        int, Arg(help="Number of GPUs per inference engine: SGLang's tp_size times --sglang-pp-size.")
     ] = 1
     num_gpus_per_node: A[
         int,
@@ -127,6 +127,19 @@ class ClusterConfig(BaseConfig):
             )
         ),
     ] = False
+    kubernetes_colocate_mode: A[
+        str | None,
+        Arg(
+            choices=tuple(mode.value for mode in KubernetesColocateMode),
+            help=(
+                "Where the engines of a `--colocate` run go under `--cluster-backend kubernetes`, which gives a "
+                "GPU to one pod: `same-pod` runs them as processes of the trainer pods, so a trainer pod may hold "
+                "any part of a node; `pairing` is the unmaintained previous path, which gives them zero-GPU pods "
+                "on the trainer's nodes and needs a trainer that holds whole nodes. Defaults to `same-pod`; "
+                "refused where it has no effect."
+            ),
+        ),
+    ] = None
     offload: A[bool, Arg(help="Equivalent to --offload-train + --offload-rollout. ")] = False
     offload_train: A[
         bool | None,
@@ -261,6 +274,28 @@ class ClusterConfig(BaseConfig):
             )
         ),
     ] = 256
+    offload_train_retain_host_backup: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "Megatron with --offload-train to cpu: keep torch_memory_saver's pinned host backup allocated across "
+                "offloads. By default every offload allocates and page-locks a fresh host buffer for the whole "
+                "trainer state and every onload frees it, which caps the copies at a few GiB/s; a retained buffer "
+                "moves at the link rate. Holds the trainer state's size in pinned host memory for the whole run."
+            ),
+        ),
+    ] = False
+    train_gc_freeze: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "Megatron: gc.freeze() once the actor is built, so every later full collection (each offload runs "
+                "one) skips the model, optimizer and kernel caches built at init."
+            ),
+        ),
+    ] = False
     colocate_memory_peak_device: A[
         str,
         Arg(

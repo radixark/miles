@@ -15,7 +15,7 @@ import importlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, PretrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
 
@@ -46,6 +46,15 @@ def _normalize_deepseek_v41_kwargs(kwargs: dict) -> dict:
     return kwargs
 
 
+def _normalize_qwen4_moe_kwargs(kwargs: dict) -> dict:
+    """Qwen4 ships the Qwen4Exp schema under new model_type names; point the nested configs back at it."""
+    kwargs = dict(kwargs)
+    for key, sub_model_type in (("text_config", "qwen4_exp_text"), ("vision_config", "qwen4_exp_vision")):
+        if isinstance(kwargs.get(key), dict):
+            kwargs[key] = {**kwargs[key], "model_type": sub_model_type}
+    return kwargs
+
+
 _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
     _HFConfigAlias(
         model_type="deepseek_v32",
@@ -62,6 +71,15 @@ _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
         auto_model_classes=(),
         override_hf_native=True,
         normalize_kwargs="_normalize_deepseek_v41_kwargs",
+    ),
+    _HFConfigAlias(
+        model_type="qwen4_moe",
+        base_module="transformers.models.qwen4_exp.configuration_qwen4_exp",
+        base_class="Qwen4ExpConfig",
+        compat_class_name="Qwen4MoeConfig",
+        # the HF model carries the per-expert -> packed conversion that LoRA adapter naming resolves through
+        auto_model_classes=(AutoModelForImageTextToText,),
+        normalize_kwargs="_normalize_qwen4_moe_kwargs",
     ),
 )
 
@@ -112,6 +130,30 @@ def register_hf_config_aliases() -> None:
         import sglang.srt.configs.inkling  # noqa: F401
     except ImportError:
         pass
+    try:
+        import sglang.srt.configs.inkling2  # noqa: F401
+    except ImportError:
+        pass
+
+    try:
+        import sglang.srt.configs.muse_spark  # noqa: F401
+    except ImportError:
+        pass
+
+    # Ergo exports ship no config code; sglang's config class is the only definition of model_type "ergo"
+    try:
+        from sglang.srt.configs.ergo import ErgoConfig
+
+        AutoConfig.register(ErgoConfig.model_type, ErgoConfig, exist_ok=True)
+    except ImportError:
+        pass
+
+    try:
+        from sglang.srt.configs.beam import BeamConfig
+    except ImportError:
+        pass
+    else:
+        AutoConfig.register("beam", BeamConfig, exist_ok=True)
 
 
 def load_hf_config(
@@ -130,6 +172,9 @@ def load_hf_config(
     """
     register_hf_config_aliases()
     config = AutoConfig.from_pretrained(checkpoint_path, trust_remote_code=trust_remote_code, **autoconfig_kwargs)
+    # MiniMax-M3's remote config class keeps the nested text config as a plain dict
+    if isinstance(getattr(config, "text_config", None), dict):  # config-access-exempt: optional key
+        config.text_config = PretrainedConfig.from_dict(config.text_config)
 
     if overrides:
         for key, value in overrides.items():
@@ -142,6 +187,7 @@ def is_dsa(hf_config) -> bool:
         "deepseek_v32",
         "glm_moe_dsa",
         "glm5_next",
+        "kimi_k31",
     )  # config-access-exempt: model-family schemas differ in optional model_type metadata
 
 

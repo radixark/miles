@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from miles.utils.args.custom_function import CustomFunctionConfig
+from miles.utils.types import RewardSpec
 
 _MISSING = object()
 
@@ -119,6 +120,8 @@ class EvalDatasetConfig:
 
     # per-dataset custom generate function (e.g., for tool calling)
     custom_generate_function_path: CustomFunctionConfig | None = None
+    # set as this dataset's Sample.reward_spec: custom_rm_path wins over --custom-rm-path
+    custom_rm_path: str | None = None
 
     metadata_overrides: dict[str, Any] = field(default_factory=dict)
 
@@ -136,6 +139,10 @@ class EvalDatasetConfig:
             self.tool_key,
             self.metadata_key,
         )
+
+    @property
+    def reward_spec(self) -> RewardSpec | None:
+        return RewardSpec(custom_rm_path=self.custom_rm_path) if self.custom_rm_path is not None else None
 
     def inject_metadata(self, sample_metadata: Any) -> dict[str, Any]:
         """Return updated metadata merging overrides."""

@@ -8,13 +8,14 @@ cross-replica consistency verification.
 
 import logging
 from argparse import Namespace
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.optimizer.optimizer import MegatronOptimizer
 
+from miles.backends.megatron_utils.optimizer_utils import non_stub_optimizers
 from miles.backends.training_utils.weight_update.checksum_utils import hash_tensor_sha256
 
 if TYPE_CHECKING:
@@ -106,7 +107,7 @@ def _collect_optimizer_hashes(
     name_by_tensor_id = _build_name_by_tensor_id(model, skip_no_grad_param=True)
     result: list[OptimizerStateInfo] = []
 
-    for sub_opt in _iter_sub_optimizers(optimizer):
+    for sub_opt in non_stub_optimizers(optimizer):
         inner = sub_opt.optimizer
         assert isinstance(inner, torch.optim.Optimizer), f"Expected torch.optim.Optimizer, got {type(inner)}"
 
@@ -174,14 +175,3 @@ def _transform_tensor_to_hash(obj: Any) -> Any:
     if isinstance(obj, (list, tuple)):
         return type(obj)(_transform_tensor_to_hash(v) for v in obj)
     return obj
-
-
-def _iter_sub_optimizers(optimizer: MegatronOptimizer) -> Iterator[MegatronOptimizer]:
-    """Flatten ChainedOptimizer into individual sub-optimizers."""
-    if hasattr(
-        optimizer, "chained_optimizers"
-    ):  # config-access-exempt: optimizer wrappers differ in chained_optimizers support
-        for sub in optimizer.chained_optimizers:
-            yield from _iter_sub_optimizers(sub)
-    else:
-        yield optimizer

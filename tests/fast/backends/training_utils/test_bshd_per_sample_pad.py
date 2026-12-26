@@ -10,7 +10,7 @@ from miles.backends.training_utils.data import rollout as data_mod
 from miles.backends.training_utils.data.rollout import get_batch, get_rollout_data
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState
 from miles.backends.training_utils.replay import data as replay_data_mod
-from miles.backends.training_utils.replay.data import fill_replay_data
+from miles.backends.training_utils.replay.data import attach_replay_data
 
 
 def _parallel_state(cp_rank: int = 0, cp_size: int = 1, tp_size: int = 1) -> ParallelState:
@@ -91,6 +91,7 @@ def test_rollout_padding_policy(monkeypatch, mode, tp_size, cp_size, compress_ra
         qkv_format="bshd",
         bshd_padding_mode=mode,
         enable_witness=False,
+        multimodal_token_space_processing=False,
         data_pad_size_multiplier=8,
         backend=Namespace(compress_ratios=compress_ratios),
     )
@@ -126,6 +127,7 @@ def test_padding_policy_applies_before_response_field_cp_slicing(monkeypatch, mo
         qkv_format="bshd",
         bshd_padding_mode=mode,
         enable_witness=False,
+        multimodal_token_space_processing=False,
         data_pad_size_multiplier=8,
         backend=Namespace(compress_ratios=[]),
         true_on_policy_mode=False,
@@ -166,19 +168,17 @@ def test_get_batch_bshd_rejects_mixed_padded_lengths(monkeypatch):
         get_batch(_FakeIterator(batch), KEYS, pad_multiplier=8, qkv_format="bshd")
 
 
-def test_fill_replay_data_bshd_rejects_mixed_padded_lengths(monkeypatch):
+def test_replay_bshd_rejects_mixed_padded_lengths(monkeypatch):
     _patch_state(monkeypatch, _parallel_state())
     batch = _make_batch([7, 130], [8, 136])
     batch["routing"] = [torch.zeros(length - 1, 1, 1) for length in batch["total_lengths"]]
-
+    manager = Namespace(data_key="routing", kept_in_train_dump=False)
+    manager.attach = lambda fill, *args, **kwargs: fill(0)
     with pytest.raises(AssertionError, match="mixes padded lengths"):
-        fill_replay_data(
+        attach_replay_data(
+            manager,
             args=Namespace(qkv_format="bshd"),
-            models=None,
-            data_iterator=[_FakeIterator(batch)],
+            data_iterator=[data_mod.DataIterator(batch, micro_batch_size=2)],
             num_microbatches=[1],
             rollout_data=batch,
-            data_key="routing",
-            replay_list=[],
-            register_replay_list_func=lambda *_args, **_kwargs: None,
         )

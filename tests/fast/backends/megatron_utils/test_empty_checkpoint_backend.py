@@ -41,6 +41,7 @@ class TestEmptyCheckpointBackendPolicy:
             role="actor",
             checkpointing_context=None,
             resume_from_ckpt=True,
+            adapter_no_load_optim=False,
         )
 
         assert result.loaded_rollout_id == 0

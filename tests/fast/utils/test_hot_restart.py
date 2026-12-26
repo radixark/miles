@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 import pytest
+from tests.fast.ray.rollout.conftest import make_serving_registry
 
 from miles.ray.rollout.inference_controller import InferenceController
 from miles.ray.rollout.rollout_executor import RolloutExecutor
@@ -40,8 +41,12 @@ _OTHER_TRAINER_ID = "policy_b-actor"
 _INIT_REQUEST = TrainerControllerInitRequest(num_rollout=6, wandb_run_id="wandb", mlflow_run_id=None)
 _STALLED_SECONDS = 5.0
 _SHORT_BUDGET_SECONDS = 0.05
-_BROADCAST_ARGS = Namespace(update_weight_transfer_mode="broadcast", custom_agent_function_path=None)
-_DISK_DELTA_ARGS = Namespace(update_weight_transfer_mode="disk-delta", custom_agent_function_path=None)
+_BROADCAST_ARGS = Namespace(
+    update_weight_transfer_mode="broadcast", custom_agent_function_path=None, rollout_dataset_agent_functions=[]
+)
+_DISK_DELTA_ARGS = Namespace(
+    update_weight_transfer_mode="disk-delta", custom_agent_function_path=None, rollout_dataset_agent_functions=[]
+)
 
 
 class _FakeTrainer:
@@ -555,6 +560,7 @@ class TestEveryCellOfAServerIsAborted:
     @staticmethod
     def _server(cells: list[_AbortingCell]) -> RolloutServer:
         return RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={cell.meta.cell_id: cell for cell in cells},
             args=SimpleNamespace(colocate=True),
             context_lock=ContextLock("InferenceController"),
@@ -596,6 +602,7 @@ class TestEveryServerOfTheFleetIsAborted:
         controller.context_lock = context_lock
         controller.servers = {
             model_name: RolloutServer(
+                serving_registry=make_serving_registry(),
                 all_server_cells={cell.meta.cell_id: cell},
                 args=SimpleNamespace(colocate=True),
                 context_lock=context_lock,

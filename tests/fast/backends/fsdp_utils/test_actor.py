@@ -100,6 +100,7 @@ class TestFSDPModelInputs:
             "cu_seqlens": torch.tensor(cu_seqlens_host, dtype=torch.int32),
             "cu_seqlens_host": cu_seqlens_host,
             "max_seqlen": 3,
+            "unconcat_tokens": [torch.zeros(3, dtype=torch.long), torch.zeros(2, dtype=torch.long)],
         }
 
         model_args = actor._get_model_inputs_args(batch)
@@ -108,15 +109,33 @@ class TestFSDPModelInputs:
         assert model_args["max_length_q"] == 3
         assert model_args["seq_idx"].tolist() == [[0, 0, 0, 1, 1, 2, 2, 2]]
 
+    def test_stock_hf_attention_gets_every_pad_token_as_its_own_segment(self) -> None:
+        """A 4-token pad tail kept as one segment would exceed max_length 3, leaving its rows unwritten."""
+        actor = object.__new__(actor_module.FSDPTrainRayActor)
+        actor.arch_adapter = resolve_arch_adapter(SimpleNamespace(model_type="qwen3"))
+        cu_seqlens_host = (0, 3, 5, 9)
+        batch = {
+            "tokens": torch.zeros(1, 9, dtype=torch.long),
+            "position_ids": torch.tensor([[0, 1, 2, 0, 1, 0, 0, 0, 0]]),
+            "cu_seqlens": torch.tensor(cu_seqlens_host, dtype=torch.int32),
+            "cu_seqlens_host": cu_seqlens_host,
+            "max_seqlen": 4,
+            "unconcat_tokens": [torch.zeros(3, dtype=torch.long), torch.zeros(2, dtype=torch.long)],
+        }
+
+        model_args = actor._get_model_inputs_args(batch)
+
+        assert model_args["cu_seq_lens_q"].tolist() == [0, 3, 5, 6, 7, 8, 9]
+        assert model_args["max_length_q"] == 3
+
 
 class TestFSDPTrainParallelConfigWiring:
-    def test_init_derives_a_config_without_schedule_support_and_train_forwards_it(
+    def test_train_forwards_the_live_dp_layout_and_schedule_support(
         self,
         monkeypatch: pytest.MonkeyPatch,
         fsdp_three_rank_state: ParallelState,
         fsdp_debug_actor: actor_module.FSDPTrainRayActor,
     ) -> None:
-        """FSDP init records its live DP layout without precomputed scheduling and train hands it to the loader."""
         args = make_trainer_args(
             train_backend="fsdp", dumper_enable=False, seed=0, offload_train=False, debug_rollout_only=True
         )
@@ -128,7 +147,9 @@ class TestFSDPTrainParallelConfigWiring:
             rollout_data_ref: object,
             witness_info: object,
             train_parallel_config: TrainParallelConfig,
-            output_store_read: object,
+            output_store: object,
+            sample_device: torch.device | None,
+            token_space_processor: object,
         ) -> tuple[dict[str, list], object]:
             received.append(train_parallel_config)
             return {"tokens": []}, nullcontext()
@@ -142,4 +163,20 @@ class TestFSDPTrainParallelConfigWiring:
         assert received[0].dp_size == fsdp_three_rank_state.effective_dp.size == 3
         assert received[0].cp_size == 1
         assert not received[0].independent_dp
-        assert not received[0].supports_precomputed_schedule
+        assert received[0].supports_precomputed_schedule
+
+    def test_pipeline_stages_keep_their_fixed_microbatch_count(
+        self, fsdp_three_rank_state, fsdp_debug_actor, monkeypatch
+    ):
+        fsdp_three_rank_state.pp = fsdp_three_rank_state.intra_dp
+        monkeypatch.setattr(base_module, "get_parallel_state", lambda: fsdp_three_rank_state)
+        assert not fsdp_debug_actor.train_parallel_config.supports_precomputed_schedule
+
+    @pytest.mark.parametrize("dynamic_shapes, sequence_cap", [(False, None), (True, 8)])
+    def test_fixed_shapes_or_a_sequence_cap_keep_training_side_packing(
+        self, fsdp_three_rank_state, fsdp_debug_actor, monkeypatch, dynamic_shapes, sequence_cap
+    ):
+        monkeypatch.setattr(base_module, "get_parallel_state", lambda: fsdp_three_rank_state)
+        monkeypatch.setattr(base_module.platforms.current_platform, "dynamic_shapes", dynamic_shapes)
+        fsdp_debug_actor.max_samples_per_microbatch = sequence_cap
+        assert not fsdp_debug_actor.train_parallel_config.supports_precomputed_schedule

@@ -105,7 +105,7 @@ def _request(
     )
 
 
-def helm_values_file(sandbox: Path) -> Path:
+def helm_values_file(sandbox: Path, infra_env: dict[str, str] | None = None) -> Path:
     values_file = sandbox / "infra.yaml"
     values_file.write_text(
         yaml.safe_dump(
@@ -120,6 +120,7 @@ def helm_values_file(sandbox: Path) -> Path:
                         }
                     ],
                     "paths": {"runsRoot": f"{sandbox}/cluster-storage/miles_data"},
+                    **({"env": infra_env} if infra_env else {}),
                 }
             }
         )
@@ -135,7 +136,9 @@ def values_file(sandbox: Path) -> Path:
     return run_dir(sandbox) / "values" / f"values-{FROZEN_LAUNCH_TOKEN}.yaml"
 
 
-def record_launch(monkeypatch, sandbox: Path, on_compute_specs=None, **request_overrides) -> list[str]:
+def record_launch(
+    monkeypatch, sandbox: Path, on_compute_specs=None, infra_env: dict[str, str] | None = None, **request_overrides
+) -> list[str]:
     monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-m", "pytest"])
     recorded: list[str] = []
 
@@ -159,7 +162,7 @@ def record_launch(monkeypatch, sandbox: Path, on_compute_specs=None, **request_o
         entrypoint.execute_train(
             request=_request(**request_overrides),
             config=ExecuteTrainConfig(
-                namespace=NAMESPACE, run_id=FROZEN_RUN_ID, helm_values=(str(helm_values_file(sandbox)),)
+                namespace=NAMESPACE, run_id=FROZEN_RUN_ID, helm_values=(str(helm_values_file(sandbox, infra_env)),)
             ),
         )
     return recorded
@@ -307,6 +310,14 @@ class TestKubernetesLaunchSnapshot:
         recorded = format_launch(commands, values_file(tmp_path).read_text(), tmp_path)
 
         assert_matches_snapshot(SNAPSHOT_DIR / "kubernetes_launch.txt", recorded, "kubernetes launcher recording")
+
+    def test_a_thread_count_the_infra_sets_reaches_every_pod_unchanged(self, monkeypatch, tmp_path):
+        """The chart ranks a pool's env above infra.env, so a default written into a pool would override it."""
+        record_launch(monkeypatch, tmp_path, infra_env={"OMP_NUM_THREADS": "8"})
+
+        run = yaml.safe_load(values_file(tmp_path).read_text())["run"]
+        pools = [*run["staticWorkers"], *run["inferenceEngines"], *run["trainerEngines"]]
+        assert [pool.get("env", {}).get("OMP_NUM_THREADS") for pool in pools] == [None, None, None]
 
     def test_the_generated_values_carry_no_infra_section(self, monkeypatch, tmp_path):
         """infra is the user's half of the contract; the launcher writing it would silently override a cluster."""

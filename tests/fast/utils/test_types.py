@@ -678,6 +678,13 @@ class TestKvCacheNamespace:
         assert restored.kv_cache_namespace == "train:-:5"
 
 
+def test_reset_for_retry_keeps_request_priority():
+    s = _make_sample([1, 2], [3, 4])
+    s.request_priority = 0
+    s.reset_for_retry()
+    assert s.request_priority == 0
+
+
 class TestWeightVersionsPerCallFromMetaInfo:
     @pytest.mark.parametrize("prompt_tokens", [36, 68], ids=["image", "audio"])
     def test_expanded_media_prefill_keeps_engine_coordinates_through_roundtrip_and_trimming(

@@ -18,6 +18,7 @@ from aiohttp.helpers import get_env_proxy_for_url
 from fastapi import FastAPI
 from yarl import URL
 
+from miles.rollout.session.auth import resolve_control_token
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.core import ProxyRequest
 from miles.rollout.session.sessions import setup_session_routes
@@ -51,7 +52,12 @@ class SessionServer:
 
     def __init__(self, config: SessionServerConfig):
         self.backend_url = config.backend_url
-        self.app = FastAPI(lifespan=self._lifespan)
+        control_token = (
+            resolve_control_token(config.session_server_auth_token_file) if config.session_server_auth else None
+        )
+        # drop unauthenticated OpenAPI/docs routes
+        app_kwargs = {"docs_url": None, "redoc_url": None, "openapi_url": None} if config.session_server_auth else {}
+        self.app = FastAPI(lifespan=self._lifespan, **app_kwargs)
 
         # Every turn's backend reply is megabytes (per-token logprobs, R3). aiohttp parses it in C;
         # httpx's pure-Python client path took 35-40% of a saturated server's CPU.
@@ -65,10 +71,16 @@ class SessionServer:
         except LookupError:
             self.proxy, self.proxy_auth = None, None
 
-        # `retract` may recompute earlier rows and must return full R3; all other
-        # pause modes preserve prior rows and can request only the appended R3.
-        self.use_addition_r3 = config.pause_generation_mode != "retract"
-        self._core = setup_session_routes(self.app, self, config, use_addition_r3=self.use_addition_r3)
+        # Preserve decode-time routing from earlier turns, even when retract
+        # recomputes their prefix with updated weights.
+        self.use_addition_r3 = True
+        self._core = setup_session_routes(
+            self.app,
+            self,
+            config,
+            use_addition_r3=self.use_addition_r3,
+            control_token=control_token,
+        )
 
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI):
@@ -111,11 +123,18 @@ class SessionServer:
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             logger.warning("Proxy transport error for %s %s: %s", request.method, path, exc)
             error_body = json.dumps({"error": f"backend transport error: {type(exc).__name__}: {exc}"}).encode()
+            if isinstance(exc, aiohttp.ClientConnectorError):
+                transport_error = "connect"
+            elif isinstance(exc, aiohttp.ClientError) and not isinstance(exc, TimeoutError):
+                transport_error = "other"
+            else:
+                transport_error = None
             return {
                 "request_body": body,
                 "response_body": error_body,
                 "status_code": 502,
                 "headers": {"content-type": "application/json"},
+                "transport_error": transport_error,
             }
         return {
             "request_body": body,

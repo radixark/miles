@@ -16,7 +16,7 @@ register_cuda_ci(
     hardware=["hopper", "blackwell"],
     num_gpus=4,
 )
-register_rocm_ci(est_time=1300, suite="nightly-stage-c-4-gpu-mi350", labels=["megatron", "qwen35"])
+register_rocm_ci(est_time=1300, suite="stage-c-4-gpu-mi350", labels=["megatron", "qwen35"])
 
 register_ci_gate(metric_key="train/grad_norm")
 register_ci_gate(metric_key="train/ppo_kl")
@@ -36,8 +36,7 @@ CASE = CaseConfig(
     megatron_dispatcher="alltoall",
     # One TP4 engine: attention TP2 x DP2, EP4.
     rollout_num_gpus_per_engine=4,
-    sglang_dp_size=2,
-    sglang_enable_dp_attention=True,
+    sglang_attn_dp_size=2,
     sglang_ep_size=4,
     use_spec=False,
     enable_mtp_training=False,

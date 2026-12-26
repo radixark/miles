@@ -124,7 +124,6 @@ def _execute_train(args: ScriptArgs):
         f"--load {load_save_path} "
         f"--save {load_save_path} "
         f"--save-interval {2 if args.mode == 'debug_minimal' else 10} "
-        f"--save-retain-interval {2 if args.mode == 'debug_minimal' else 10} "
     )
 
     rollout_args = (
@@ -257,8 +256,7 @@ def _execute_train(args: ScriptArgs):
         sglang_attn_dp_size = sglang_world_size // sglang_attn_tp_size
         sglang_args += (
             f"--sglang-ep-size {sglang_world_size} "
-            "--sglang-enable-dp-attention "
-            f"--sglang-dp-size {sglang_attn_dp_size} "
+            f"--sglang-attn-dp-size {sglang_attn_dp_size} "
             "--sglang-moe-dense-tp-size 1 "
             "--sglang-enable-dp-lm-head "
             "--sglang-moe-runner-backend deep_gemm "

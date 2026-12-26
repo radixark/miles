@@ -13,11 +13,11 @@ def _launch_static_roster(*, monkeypatch: pytest.MonkeyPatch, directory: Path) -
     selected_specs = [router(), trainer(num_cells=1, gpus_per_cell=1)]
     original = test_entrypoint._stub_launch_inputs
 
-    def stub_inputs(patched: pytest.MonkeyPatch, *, specs: list[BaseSpec], colocate: bool = False) -> None:
-        original(patched, specs=selected_specs, colocate=colocate)
+    def stub_inputs(patched: pytest.MonkeyPatch, *, specs: list[BaseSpec], colocate_mode: str | None = None) -> None:
+        original(patched, specs=selected_specs, colocate_mode=colocate_mode)
 
     monkeypatch.setattr(test_entrypoint, "_stub_launch_inputs", stub_inputs)
-    test_entrypoint._record_launch(monkeypatch, directory, ci_run=False)
+    test_entrypoint._record_launch(monkeypatch, directory, ci_runner="")
     values = list(directory.rglob("values-*.yaml"))
     assert len(values) == 1
     return yaml.safe_load(values[0].read_text())

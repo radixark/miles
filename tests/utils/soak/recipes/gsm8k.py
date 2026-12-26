@@ -256,6 +256,7 @@ def get_gsm8k_train_args(
             "--use-fault-tolerance "
             f"--ft-components {' '.join(FT_COMPONENTS)} weight_update "
             "--mini-ft-controller-enable "
+            "--mooncake-replica-num 2 "
         )
 
     ci_args = (

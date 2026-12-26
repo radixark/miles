@@ -3,10 +3,9 @@
 import math
 from typing import Any
 
-import numpy as np
-
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.generate_hub.agentic_tool_call import generate as agentic_generate
+from miles.utils.routed_experts import ROUTED_EXPERTS_DTYPES
 from miles.utils.types import Sample
 
 
@@ -34,7 +33,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
                 input.args.moe_router_topk,
             ):
                 raise ValueError("Missing or misaligned routing replay")
-            if routes.dtype != np.int32 or routes.min() < 0 or routes.max() >= input.args.num_experts:
+            if routes.dtype not in ROUTED_EXPERTS_DTYPES or routes.min() < 0 or routes.max() >= input.args.num_experts:
                 raise ValueError("Invalid routing replay expert indices")
         if sample.metadata["workplace_stop"] in {"truncated", "response_budget", "context_limit", "turn_limit"}:
             sample.status = Sample.Status.TRUNCATED

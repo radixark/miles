@@ -12,6 +12,8 @@ DRIVEN_METHODS = (
     "init",
     "train",
     "save_model",
+    "finalize_save",
+    "finalize_weights_export",
     "export_hf",
     "update_weights",
     "get_deployment_identity",

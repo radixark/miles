@@ -97,10 +97,9 @@ class RunConfig:
     sglang_gpus_per_engine: int = 2
     sglang_mem_fraction: float = 0.8
     sglang_ep_size: int | None = None
-    sglang_dp_size: int | None = None
+    sglang_attn_dp_size: int | None = None
     sglang_moe_dense_tp_size: int | None = None
     sglang_cuda_graph_bs: str | None = None  # e.g. "1 2 4 8 16"
-    sglang_enable_dp_attention: bool = False
     sglang_enable_dp_lm_head: bool = False
     sglang_server_concurrency: int | None = None
     sglang_moe_runner_backend: str | None = None
@@ -112,7 +111,8 @@ class RunConfig:
     sglang_max_running_requests: int | None = None
     sglang_chunked_prefill_size_factor: int | None = None  # multiplied by sglang_world_size
     sglang_watchdog_timeout: int | None = None
-    sglang_disable_cuda_graph: bool = False
+    sglang_disable_decode_cuda_graph: bool = False
+    sglang_disable_prefill_cuda_graph: bool = False
 
     # Misc
     enable_nccl_nvls: bool = False
@@ -254,7 +254,6 @@ RUN_CONFIGS: dict[str, RunConfig] = {
         sglang_mem_fraction=0.7,
         sglang_ep_size=4,
         sglang_cuda_graph_bs="1 2 4 8 16",
-        sglang_enable_dp_attention=True,
         sglang_enable_dp_lm_head=True,
     ),
     "GLM-5_4layer": RunConfig(
@@ -276,9 +275,8 @@ RUN_CONFIGS: dict[str, RunConfig] = {
         sglang_gpus_per_engine=8,
         sglang_mem_fraction=0.70,
         sglang_ep_size=8,
-        sglang_dp_size=8,
+        sglang_attn_dp_size=8,
         sglang_moe_dense_tp_size=1,
-        sglang_enable_dp_attention=True,
         sglang_enable_dp_lm_head=True,
         sglang_nsa=True,
         sglang_page_size=64,
@@ -286,7 +284,8 @@ RUN_CONFIGS: dict[str, RunConfig] = {
         sglang_max_running_requests=512,
         sglang_chunked_prefill_size_factor=2048,
         sglang_watchdog_timeout=3600,
-        sglang_disable_cuda_graph=True,
+        sglang_disable_decode_cuda_graph=True,
+        sglang_disable_prefill_cuda_graph=True,
         extra_env_vars={
             "INDEXER_ROPE_NEOX_STYLE": "0",
             "NVSHMEM_DISABLE_NCCL": "1",
@@ -314,9 +313,8 @@ RUN_CONFIGS: dict[str, RunConfig] = {
         sglang_gpus_per_engine=16,
         sglang_mem_fraction=0.70,
         sglang_ep_size=16,
-        sglang_dp_size=16,
+        sglang_attn_dp_size=16,
         sglang_moe_dense_tp_size=1,
-        sglang_enable_dp_attention=True,
         sglang_enable_dp_lm_head=True,
         sglang_nsa=True,
         sglang_page_size=64,
@@ -324,7 +322,8 @@ RUN_CONFIGS: dict[str, RunConfig] = {
         sglang_max_running_requests=512,
         sglang_chunked_prefill_size_factor=2048,
         sglang_watchdog_timeout=3600,
-        sglang_disable_cuda_graph=True,
+        sglang_disable_decode_cuda_graph=True,
+        sglang_disable_prefill_cuda_graph=True,
         extra_env_vars={
             "INDEXER_ROPE_NEOX_STYLE": "0",
             "NVSHMEM_DISABLE_NCCL": "1",
@@ -353,9 +352,8 @@ RUN_CONFIGS: dict[str, RunConfig] = {
         sglang_gpus_per_engine=64,
         sglang_mem_fraction=0.90,
         sglang_ep_size=64,
-        sglang_dp_size=64,
+        sglang_attn_dp_size=64,
         sglang_moe_dense_tp_size=1,
-        sglang_enable_dp_attention=True,
         sglang_enable_dp_lm_head=True,
         sglang_nsa=True,
         sglang_page_size=64,
@@ -363,7 +361,8 @@ RUN_CONFIGS: dict[str, RunConfig] = {
         sglang_max_running_requests=512,
         sglang_chunked_prefill_size_factor=2048,
         sglang_watchdog_timeout=3600,
-        sglang_disable_cuda_graph=True,
+        sglang_disable_decode_cuda_graph=True,
+        sglang_disable_prefill_cuda_graph=True,
         extra_env_vars={
             "INDEXER_ROPE_NEOX_STYLE": "0",
             "NVSHMEM_DISABLE_NCCL": "1",
@@ -388,7 +387,6 @@ RUN_CONFIGS: dict[str, RunConfig] = {
         sglang_mem_fraction=0.8,
         sglang_ep_size=8,
         sglang_cuda_graph_bs="1 2 4 8 16",
-        sglang_enable_dp_attention=True,
         sglang_enable_dp_lm_head=True,
     ),
     "GLM-4.5-Air": RunConfig(
@@ -413,7 +411,6 @@ RUN_CONFIGS: dict[str, RunConfig] = {
         sglang_mem_fraction=0.8,
         sglang_ep_size=8,
         sglang_cuda_graph_bs="1 2 4 8 16",
-        sglang_enable_dp_attention=True,
         sglang_enable_dp_lm_head=True,
     ),
     "Qwen3-235B-A22B-Instruct-2507": RunConfig(
@@ -441,9 +438,8 @@ RUN_CONFIGS: dict[str, RunConfig] = {
         sglang_gpus_per_engine=32,
         sglang_mem_fraction=0.75,
         sglang_ep_size=32,
-        sglang_dp_size=1,
+        sglang_attn_dp_size=1,
         sglang_cuda_graph_bs="1 2 4 8 16",
-        sglang_enable_dp_attention=True,
         sglang_enable_dp_lm_head=True,
     ),
     "Kimi-K2-Instruct": RunConfig(
@@ -468,10 +464,9 @@ RUN_CONFIGS: dict[str, RunConfig] = {
         sglang_gpus_per_engine=32,
         sglang_mem_fraction=0.7,
         sglang_ep_size=32,
-        sglang_dp_size=8,
+        sglang_attn_dp_size=8,
         sglang_moe_dense_tp_size=1,
         sglang_cuda_graph_bs="1 2 4 8 16",
-        sglang_enable_dp_attention=True,
         sglang_enable_dp_lm_head=True,
         sglang_server_concurrency=1024,
         sglang_moe_runner_backend="triton",
@@ -933,14 +928,12 @@ def cmd_run(
     args.extend(["--sglang-mem-fraction-static", str(cfg.sglang_mem_fraction)])
     if cfg.sglang_ep_size is not None:
         args.extend(["--sglang-ep-size", str(cfg.sglang_ep_size)])
-    if cfg.sglang_dp_size is not None:
-        args.extend(["--sglang-dp-size", str(cfg.sglang_dp_size)])
+    if cfg.sglang_attn_dp_size is not None:
+        args.extend(["--sglang-attn-dp-size", str(cfg.sglang_attn_dp_size)])
     if cfg.sglang_moe_dense_tp_size is not None:
         args.extend(["--sglang-moe-dense-tp-size", str(cfg.sglang_moe_dense_tp_size)])
     if cfg.sglang_cuda_graph_bs:
         args.extend(["--sglang-cuda-graph-bs-decode"] + cfg.sglang_cuda_graph_bs.split())
-    if cfg.sglang_enable_dp_attention:
-        args.append("--sglang-enable-dp-attention")
     if cfg.sglang_enable_dp_lm_head:
         args.append("--sglang-enable-dp-lm-head")
     if cfg.sglang_server_concurrency is not None:
@@ -961,7 +954,7 @@ def cmd_run(
                 "--sglang-dsa-prefill-backend",
                 "flashmla_sparse",
                 "--sglang-attention-backend",
-                "nsa",
+                "dsa",
             ]
         )
         if cfg.sglang_cuda_graph_max_bs is not None:
@@ -973,8 +966,10 @@ def cmd_run(
             args.extend(["--sglang-chunked-prefill-size", str(chunked_size)])
         if cfg.sglang_watchdog_timeout is not None:
             args.extend(["--sglang-watchdog-timeout", str(cfg.sglang_watchdog_timeout)])
-        if cfg.sglang_disable_cuda_graph:
-            args.append("--sglang-disable-cuda-graph")
+        if cfg.sglang_disable_decode_cuda_graph:
+            args.append("--sglang-disable-decode-cuda-graph")
+        if cfg.sglang_disable_prefill_cuda_graph:
+            args.append("--sglang-disable-prefill-cuda-graph")
 
     # P2P-specific SGLang args
     if mode == "p2p":
