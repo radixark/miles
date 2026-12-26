@@ -59,7 +59,7 @@ def load_hf_chat_template(model_id: str) -> str:
         return f.read()
 
 
-def _dict_arguments(args: Any) -> dict:
+def _dict_arguments(args: object) -> dict:
     """Keep malformed arguments renderable by templates that iterate a mapping."""
     if args is None or (isinstance(args, str) and not args):
         return {}
