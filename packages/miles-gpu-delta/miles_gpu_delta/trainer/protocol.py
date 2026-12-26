@@ -217,11 +217,15 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._encoder_pool = self._raw_pool = None
         if self._staging_stream is not None:
             self._staging_stream.synchronize()
+        if self._streaming_publisher is not None:
+            self._streaming_publisher.abort()
+            self._streaming_publisher = None
         for encoder in self._gpu_encoders.values():
             encoder.clear_host_slab()
         if self._writer is not None:
             self._writer.close()
             self._writer = None
+        self._streaming_publisher = None
         self._encoding_jobs = []
         self._direct_gpu.clear()
         self._snapshot = {}
@@ -251,6 +255,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._gpu_batch_count = 0
         self._host_tail_bytes = 0
         self._writer = None
+        self._streaming_publisher = None
         self._encoding_jobs = []
         self._encoding_started = None
         self._direct_gpu.clear()
@@ -399,12 +404,17 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             )
             if self._gpu_batch_names and self._encoder_pool is None:
                 self._encoder_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-encode")
+            if self._gpu_batch_names and isinstance(self._gpu_encoder, gpu_delta_encoder.GpuBatchEncoder):
+                self._streaming_publisher = self._gpu_encoder.open_streaming_publisher(self._writer, self._plan)
             self._ensure_next_snapshot()
         except Exception as error:
             self._error = error
         try:
             _collective_check(self._error, "publication setup")
         except Exception:
+            if self._streaming_publisher is not None:
+                self._streaming_publisher.abort()
+                self._streaming_publisher = None
             if self._writer is not None:
                 self._writer.close()
             raise
@@ -666,14 +676,18 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                         staging_ready = torch.cuda.Event()
                         staging_ready.record(self._staging_stream)
                     ready = staging_ready
-                job = self._encoder_pool.submit(self._encode_ready_batch, tensors, ready)
+                job = self._encoder_pool.submit(self._encode_ready_batch, batch_names, tensors, ready)
                 self._encoding_jobs.append((batch_names, job))
 
-    def _encode_ready_batch(self, tensors, ready):
+    def _encode_ready_batch(self, batch_names, tensors, ready):
         # The worker never enters distributed collectives. The stream dependency
         # orders direct GPU reads and queued H2D after export preparation.
         self._gpu_encoder.stream.wait_event(ready)
-        return self._gpu_encoder.encode_device(tensors)
+        encoded = self._gpu_encoder.encode_device(tensors)
+        if self._streaming_publisher is not None:
+            self._streaming_publisher.submit(batch_names, encoded)
+            return None
+        return encoded
 
     def _finish_encoding(self):
         """Drain inner batches, optionally wrap with Zstd, then publish final bytes."""
@@ -686,24 +700,35 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         try:
             if self._raw_names:
                 raw_job = self._raw_pool.submit(self._write_raw_tensors)
-            for batch_names, job in self._encoding_jobs:
-                result = job.result()
-                names.extend(batch_names)
-                encoded.extend(result)
-                self._gpu_batch_count += 1
-            # Learned updates publish immediately, so the pinned slab can be reused on the next step.
-            finalized = self._gpu_encoder.finish_device(encoded, reuse_host_slab=True)
-            self._bulk_encode_s = time.monotonic() - started
-            for result in finalized:
-                metrics = result[4]
-                self._encode_wall_s += metrics["encode_wall_s"]
+            if self._streaming_publisher is not None:
+                for _, job in self._encoding_jobs:
+                    job.result()
+                    self._gpu_batch_count += 1
+                summary = self._streaming_publisher.finish()
+                self._streaming_publisher = None
+                self._bulk_encode_s = time.monotonic() - started
+                self._encode_wall_s += summary.encode_wall_s
                 for key in self._encoded_transfer_bytes:
-                    self._encoded_transfer_bytes[key] += metrics[key]
-            gpu_delta_publication.write_encoded_batch(
-                self._writer,
-                ((name, result, self._plan[name]) for name, result in zip(names, finalized, strict=True)),
-                self._gpu_encoder.take_last_slab(),
-            )
+                    self._encoded_transfer_bytes[key] += summary.transfer_bytes[key]
+            else:
+                for batch_names, job in self._encoding_jobs:
+                    result = job.result()
+                    names.extend(batch_names)
+                    encoded.extend(result)
+                    self._gpu_batch_count += 1
+                # Learned updates publish immediately, so the pinned slab can be reused on the next step.
+                finalized = self._gpu_encoder.finish_device(encoded, reuse_host_slab=True)
+                self._bulk_encode_s = time.monotonic() - started
+                for result in finalized:
+                    metrics = result[4]
+                    self._encode_wall_s += metrics["encode_wall_s"]
+                    for key in self._encoded_transfer_bytes:
+                        self._encoded_transfer_bytes[key] += metrics[key]
+                gpu_delta_publication.write_encoded_batch(
+                    self._writer,
+                    ((name, result, self._plan[name]) for name, result in zip(names, finalized, strict=True)),
+                    self._gpu_encoder.take_last_slab(),
+                )
         finally:
             if raw_job is not None:
                 # Always drain the one raw writer before closing payloads or
@@ -795,6 +820,12 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                     job.result()
                 except Exception as error:
                     self.record_export_error(error)
+            if self._streaming_publisher is not None:
+                try:
+                    self._streaming_publisher.abort()
+                except Exception as error:
+                    self.record_export_error(error)
+                self._streaming_publisher = None
             try:
                 self._gpu_encoder.stream.synchronize()
             except Exception as error:

@@ -864,17 +864,234 @@ def test_two_engines_reuse_host_de_capacity_and_grow(monkeypatch):
                     process.terminate()
                     process.join(timeout=15)
         assert len({record["updates"][0]["host_cache_id"] for record in records}) == 2
+        from miles_gpu_delta.utils import host_worker
+
         for record in records:
             a, b, c = record["updates"]
-            for row, multiplier in ((a, 1), (c, 2)):
-                alignment = max(1 << 20, row["allocation_granularity"])
-                assert row["metrics"]["host_rank_capacity_bytes"] == (
-                    (multiplier * row["metrics"]["host_rank_arena_bytes"] + alignment - 1) // alignment * alignment
-                )
-            assert a["mapping_pointer"] == b["mapping_pointer"] != c["mapping_pointer"]
+            with monkeypatch.context() as patched:
+                patched.setattr(host_worker, "_CAPACITY_ALIGNMENT", 1 << 20)
+                previous = None
+                for row in (a, c):
+                    expected, generation = host_worker.grown_capacity(
+                        previous, row["metrics"]["host_rank_arena_bytes"]
+                    )
+                    granularity = row["allocation_granularity"]
+                    expected = (expected + granularity - 1) // granularity * granularity
+                    assert row["metrics"]["host_rank_capacity_bytes"] == expected
+                    previous = {"generation": generation, "capacity": expected}
+            assert a["mapping_pointer"] == b["mapping_pointer"]
+            assert b["metrics"]["host_rank_mapping_reused"] == 1
+            assert c["metrics"]["host_rank_allocation_calls"] == 1
+            assert c["metrics"]["host_rank_capacity_bytes"] > a["metrics"]["host_rank_capacity_bytes"]
             assert [row["metrics"]["host_rank_capacity_generation"] for row in record["updates"]] == [1, 1, 2]
             assert all(
                 row["metrics"]["host_rank_arena_bytes"] <= row["metrics"]["host_rank_capacity_bytes"]
                 for row in record["updates"]
             )
             assert record["final_unmapped"]
+
+
+def _shared_policy_publication(directory, version, inner_bytes_each):
+    """Build an ``lz4-zstd`` publication with fixed catalog and configurable ``prepared`` extent."""
+    from miles_gpu_delta.utils.publication import PublicationWriter
+
+    compressor = zstd.ZstdCompressor(level=1, write_checksum=True)
+    fixed_spec = dict(dtype="U8", shape=[1, 24 << 20])
+    writer = PublicationWriter(
+        directory,
+        "shared-policy-stream",
+        version - 1,
+        version,
+        "shared-policy-plan",
+        "lz4-zstd",
+        frame_bytes=1 << 20,
+    )
+    expected = {}
+    try:
+        for idx in range(8):
+            name = f"mat-{idx}"
+            fill = ((version * 17 + idx) % 251) + 1
+            inner_bytes = bytes([fill]) * inner_bytes_each
+            expected[name] = inner_bytes
+            frame_meta = []
+            outer_payload = bytearray()
+            outer_frames = []
+            for offset in range(0, inner_bytes_each, 1 << 20):
+                chunk_len = min(1 << 20, inner_bytes_each - offset)
+                frame_meta.append(
+                    dict(
+                        encoded_offset=offset,
+                        encoded_bytes=chunk_len,
+                        decoded_offset=offset,
+                        decoded_bytes=chunk_len,
+                    )
+                )
+                outer_payload.extend(bytes((-len(outer_payload)) % 16))
+                compressed = compressor.compress(inner_bytes[offset : offset + chunk_len])
+                outer_frames.append(
+                    dict(
+                        encoded_offset=len(outer_payload),
+                        encoded_bytes=len(compressed),
+                        decoded_offset=offset,
+                        decoded_bytes=chunk_len,
+                    )
+                )
+                outer_payload.extend(compressed)
+            writer.add_encoded_tensor(
+                name,
+                frame_meta,
+                bytes(outer_payload),
+                dict(encoded_bytes=len(outer_payload), decoded_bytes=inner_bytes_each, frames=outer_frames),
+                inner_bytes_each,
+                fixed_spec,
+            )
+        descriptor = writer.finish()
+    finally:
+        writer.close()
+    return Path(descriptor["manifest_path"]), descriptor["manifest_sha256"], expected
+
+
+def _shared_policy_consumer(rank, publications, cache, barrier, output):
+    import torch
+
+    from miles_gpu_delta.utils import host as host
+
+    os.environ["GPU_DELTA_HOST_CACHE_DIR"] = cache
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    os.environ["GPU_DELTA_CPU_WORKERS"] = "2"
+    engine = "shared-policy-engine"
+    identity = host.host_cache_id(engine)
+    participants = [
+        dict(
+            engine_id=engine,
+            rank_id=f"{engine}-original-{local}",
+            host_cache_id=identity,
+            pid=200 + local,
+            tp_rank=local,
+            dp_rank=0,
+            pp_rank=0,
+        )
+        for local in range(2)
+    ]
+    arena = host.HostArena(engine, device.index, participants[rank])
+    stream = torch.cuda.Stream(device=device)
+    records = []
+    try:
+        names = [f"mat-{i}" for i in range(4 * rank, 4 * (rank + 1))]
+        for version, (path, digest, expected) in enumerate(publications, 1):
+            request = dict(
+                stream_id="shared-policy-stream",
+                base_stream_id=None if version == 1 else "shared-policy-stream",
+                session_id=f"update-{version}",
+                base_version=version - 1,
+                target_version=version,
+                plan_digest="shared-policy-plan",
+                validate_payload_hash=True,
+                participants=participants,
+                manifest_path=str(path),
+                manifest_sha256=digest,
+            )
+            barrier.wait(timeout=90)
+            metrics = {}
+            publication = arena.prepare_publication(request, metrics)
+            if version == 1:
+                ordinals = {entry["name"]: i for i, entry in enumerate(publication.read_catalog()["tensors"])}
+            selected = [ordinals[name] for name in names]
+            snapshot = arena.prepare_local(publication, selected, metrics, hardware=False)
+            assert arena.shared_allocation is not None and arena.shared_allocation.registered
+            assert arena.tensor.is_pinned()
+            # Exercise real async CUDA H2D copy from the shared pinned tmpfs arena on every step.
+            for name in names:
+                ordinal = ordinals[name]
+                start = int(snapshot.offsets[ordinal])
+                length = int(publication.tensors["prepared_nbytes"][ordinal])
+                with torch.cuda.stream(stream):
+                    gpu_copy = arena.tensor[start : start + length].to(device, non_blocking=True)
+                stream.synchronize()
+                assert bytes(gpu_copy.cpu().numpy()) == expected[name]
+            barrier.wait(timeout=90)
+            prepared_meta = publication.index["prepared"]
+            snapshot.close(True)
+            records.append(
+                dict(
+                    version=version,
+                    file=prepared_meta["file"],
+                    ino=prepared_meta["identity"][1],
+                    capacity=prepared_meta["capacity"],
+                    generation=prepared_meta["generation"],
+                    alloc_bytes=metrics["host_prepared_cache_allocation_bytes"],
+                    alloc_calls=metrics["host_prepared_cache_allocation_calls"],
+                    rank_reused=metrics["host_rank_mapping_reused"],
+                )
+            )
+        arena.close()
+        output.put(dict(rank=rank, records=records))
+    except BaseException as exc:
+        output.put(dict(rank=rank, error=repr(exc)))
+        raise
+    finally:
+        stream.synchronize()
+        arena.close()
+
+
+def test_shared_prepared_grows_in_place_and_shrinks_across_cuda_ranks(monkeypatch):
+    import torch
+
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires at least 2 CUDA devices")
+    context = multiprocessing.get_context("spawn")
+    monkeypatch.setenv("GPU_DELTA_SKIP_PAYLOAD_HASH", "0")
+    with tempfile.TemporaryDirectory(prefix="gpu-delta-shared-policy-", dir="/dev/shm") as directory:
+        root = Path(directory)
+        # Exercises real 64 MiB production alignment & forked _ZstdDirectPool helpers:
+        # v1: 96 MiB -> 128 MiB cold (1.125x); v2: 104 MiB (+8%, fits cold headroom);
+        # v3: 176 MiB -> 256 MiB (extends same prepared-1.bin inode in place, +128 MiB delta);
+        # v4..v7: 32 MiB (<= 256 // 4 = 64 MiB) -> shrinks to fresh 64 MiB prepared-3.bin on v7.
+        inner_sizes = (12 << 20, 13 << 20, 22 << 20, 4 << 20, 4 << 20, 4 << 20, 4 << 20)
+        publications = []
+        for version, inner_bytes in enumerate(inner_sizes, 1):
+            path, digest, expected = _shared_policy_publication(root / str(version), version, inner_bytes)
+            publications.append((str(path), digest, expected))
+        barrier, output = context.Barrier(2), context.Queue()
+        processes = [
+            context.Process(
+                target=_shared_policy_consumer,
+                args=(rank, publications, str(root / "cache"), barrier, output),
+            )
+            for rank in range(2)
+        ]
+        try:
+            for process in processes:
+                process.start()
+            results = sorted((output.get(timeout=240) for _ in processes), key=lambda item: item["rank"])
+            for item in results:
+                assert "error" not in item, f"rank {item['rank']} failed: {item.get('error')}"
+            for process in processes:
+                process.join(timeout=90)
+                assert process.exitcode == 0
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=15)
+
+        owner_rows = results[0]["records"]
+        peer_rows = results[1]["records"]
+        # v1 -> v2: small drift reuses cold allocation without reallocation or re-pinning.
+        assert owner_rows[1]["generation"] == owner_rows[0]["generation"] == 1
+        assert owner_rows[1]["alloc_calls"] == 0 and owner_rows[1]["rank_reused"] == 1
+        assert peer_rows[1]["rank_reused"] == 1
+        # v3: growth extends the exact same tmpfs inode in place and allocates only incremental bytes.
+        assert owner_rows[2]["generation"] == 2
+        assert owner_rows[2]["file"] == owner_rows[0]["file"]
+        assert owner_rows[2]["ino"] == owner_rows[0]["ino"]
+        assert owner_rows[2]["capacity"] > owner_rows[0]["capacity"]
+        assert owner_rows[2]["alloc_bytes"] == owner_rows[2]["capacity"] - owner_rows[0]["capacity"]
+        # v4..v6: stay at generation 2 during hysteresis window; v7 shrinks to a fresh smaller inode.
+        assert [row["generation"] for row in owner_rows[3:6]] == [2, 2, 2]
+        assert owner_rows[6]["generation"] == 3
+        assert owner_rows[6]["capacity"] < owner_rows[2]["capacity"]
+        assert owner_rows[6]["file"] != owner_rows[2]["file"]
+        assert owner_rows[6]["ino"] != owner_rows[2]["ino"]
+        assert [row["generation"] for row in peer_rows] == [1, 1, 2, 2, 2, 2, 3]

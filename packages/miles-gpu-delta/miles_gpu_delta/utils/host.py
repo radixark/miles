@@ -34,7 +34,9 @@ from miles_gpu_delta.utils.host_worker import (
     copy_bytes,
     grown_capacity,
     new_metrics,
+    next_low_streak,
     publication_token,
+    shrunk_capacity,
 )
 from miles_gpu_delta.utils.memory import HostAllocation, HostMapping
 
@@ -266,6 +268,7 @@ class HostArena(_MetadataMapping):
         self.identity = identity
         self.allocation = self.mapping = self.tensor = None
         self.capacity = None
+        self._rank_low_streak = 0
         self.hardware = None
         self.shared_allocation = self.shared_capacity = None
         self._pin_lease = None
@@ -280,16 +283,20 @@ class HostArena(_MetadataMapping):
         return _cache_root(self.engine_id)
 
     def _reserve_rank_arena(self, size, metrics):
-        grown = grown_capacity(self.capacity if self.hardware else None, size)
+        previous = self.capacity if self.hardware else None
+        grown = grown_capacity(previous, size)
         if grown is None:
-            metrics["host_rank_mapping_reused"] = 1
-            return
+            self._rank_low_streak = next_low_streak(previous, size, self._rank_low_streak)
+            grown = shrunk_capacity(previous, size, self._rank_low_streak)
+            if grown is None:
+                metrics["host_rank_mapping_reused"] = 1
+                return
         capacity, generation = grown
         started = time.perf_counter()
-        allocation = None
-        if capacity:
-            allocation = HostAllocation(capacity, self.device)
+        # Release the previous rank-private pinned VMM mapping before reserving its replacement
+        # so growth never peaks at old_capacity + new_capacity.
         self._close_private()
+        allocation = HostAllocation(capacity, self.device) if capacity else None
         self.allocation = allocation
         self.hardware = True
         self.mapping = allocation.view if allocation is not None else None
@@ -529,6 +536,7 @@ class HostArena(_MetadataMapping):
     def _close_private(self):
         if self.hardware:
             self.tensor = self.mapping = self.capacity = None
+        self._rank_low_streak = 0
         if self.allocation is not None:
             self.allocation.close()
             self.allocation = None
@@ -552,6 +560,9 @@ class HostArena(_MetadataMapping):
             self._worker.close()
         self._close_private()
         self._close_shared()
+        if isinstance(self._metadata_mapping, mmap.mmap):
+            with contextlib.suppress(BufferError):
+                self._metadata_mapping.close()
         self._metadata_mapping = self._metadata_capacity = None
         if self._live is not None:
             # Only after the CPU child is reaped: the owner of a later cohort may now reclaim it.
