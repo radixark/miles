@@ -148,6 +148,44 @@ class TestConnect:
 
 
 class TestColocatedBaseSend:
+    @pytest.mark.parametrize("remote", [[], ["remote"], ["first", "second"]])
+    def test_empty_source_preserves_peer_buckets(self, remote):
+        def gather(obj, object_gather_list, **kwargs):
+            assert obj == []
+            object_gather_list[:] = [obj, remote]
+
+        async def record(**kwargs):
+            received.append(kwargs["serialized_named_tensors"])
+            return {"success": True}
+
+        received = []
+        with (
+            patch(f"{_TENSOR_MODULE}.dist") as dist_mock,
+            patch(f"{_TENSOR_MODULE}.FlattenedTensorBucket") as bucket,
+            patch(f"{_TENSOR_MODULE}.MultiprocessingSerializer") as serializer,
+            patch("torch.accelerator.current_device_index", return_value="cpu"),
+        ):
+            bucket.supports_multi_dtypes = True
+            dist_mock.get_rank.return_value = 0
+            dist_mock.get_world_size.return_value = 2
+            dist_mock.gather_object.side_effect = gather
+            serializer.serialize.return_value = "empty"
+            futures, retained = _send_to_colocated_engine(
+                [],
+                ipc_engine=SimpleNamespace(update_weights_from_tensor=record),
+                ipc_gather_src=0,
+                ipc_gather_group=object(),
+            )
+            async_utils.wait_futures(futures)
+            bucket.assert_not_called()
+            assert received == [["empty", item] for item in remote]
+            if remote:
+                assert len(retained) == 1
+                assert retained[0]["flattened_tensor"].numel() == 0
+                assert retained[0]["metadata"] == []
+            else:
+                assert retained == []
+
     def test_bucket_storage_is_released_after_all_ipc_consumers_finish(self) -> None:
         protocol = UpdateWeightFromTensor.__new__(UpdateWeightFromTensor)
         protocol.use_distribute = False

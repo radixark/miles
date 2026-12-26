@@ -4,6 +4,7 @@ from argparse import Namespace
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
+from itertools import zip_longest
 from typing import Any
 
 import torch
@@ -214,7 +215,7 @@ def _send_to_colocated_engine(
     if getattr(
         FlattenedTensorBucket, "supports_multi_dtypes", False
     ):  # config-access-exempt: bucket implementations differ in multi-dtype support
-        converted_named_tensors_by_dtypes = {"dtype": hf_named_tensors}
+        converted_named_tensors_by_dtypes = {"dtype": hf_named_tensors} if hf_named_tensors else {}
     else:
         converted_named_tensors_by_dtypes = {}
         for name, tensor in hf_named_tensors:
@@ -244,11 +245,19 @@ def _send_to_colocated_engine(
 
     futures: list[Future] = []
     if is_gather_src:
-        num_dtypes = len(serialized_named_tensors[0])
+        empty_bucket = None
         ipc_gate = asyncio.Lock()
-        for i in range(num_dtypes):
+        # Every rank must retain its slot in each engine RPC, even if it contributed
+        # fewer dtype buckets than a peer. No columns means no RPC at all.
+        for column in zip_longest(*serialized_named_tensors):
+            if None in column and empty_bucket is None:
+                with _ipc_shareable_allocations():
+                    empty_tensor = torch.empty(0, dtype=torch.uint8, device=torch.accelerator.current_device_index())
+                placeholder = {"flattened_tensor": empty_tensor, "metadata": []}
+                long_live_tensors.append(placeholder)
+                empty_bucket = MultiprocessingSerializer.serialize(placeholder, output_str=True)
             kwargs = {
-                "serialized_named_tensors": [tensors[i] for tensors in serialized_named_tensors],
+                "serialized_named_tensors": [item if item is not None else empty_bucket for item in column],
                 "load_format": "flattened_bucket",
                 "selector": selector,
             }
