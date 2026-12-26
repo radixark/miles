@@ -767,13 +767,17 @@ class TestDistributedPostActors:
 class _PosterActorInit(NamedTuple):
     actor_class: type
     calls: list[tuple[tuple, dict]]
+    lifetimes: list[str | None]
 
 
 class _RecordingRemoteActorClass:
     def __init__(self) -> None:
         self.calls: list[tuple[tuple, dict]] = []
 
-    def options(self, **_options: Any) -> "_RecordingRemoteActorClass":
+        self.lifetimes: list[str | None] = []
+
+    def options(self, **options: Any) -> "_RecordingRemoteActorClass":
+        self.lifetimes.append(options.get("lifetime"))
         return self
 
     def remote(self, *call_args: Any, **call_kwargs: Any) -> object:
@@ -802,7 +806,9 @@ def _run_init_ray_distributed_post(
 
     http_utils._init_ray_distributed_post(SimpleNamespace(num_gpus_per_node=num_gpus_per_node))
 
-    return _PosterActorInit(actor_class=captured["actor_class"], calls=remote_actor_class.calls)
+    return _PosterActorInit(
+        actor_class=captured["actor_class"], calls=remote_actor_class.calls, lifetimes=remote_actor_class.lifetimes
+    )
 
 
 @pytest.mark.asyncio
@@ -907,6 +913,7 @@ class TestPosterActorKeywordOnlyConstruction:
         )
 
         assert init.calls == [((), {"concurrency": 6})] * 4
+        assert init.lifetimes == ["non_detached"] * 4
 
 
 class TestInitHttpClientConcurrency:
