@@ -2,8 +2,14 @@
 
 torch's ``HuggingFaceStorageReader`` reads each item through ``safe_open(...).get_slice`` (mmap), so a rank's load
 is a stream of page faults, each one a small read on a network filesystem such as gcsfuse. This reader keeps torch's
-metadata and planning and replaces ``read_data``: per read item it reads the dim-0 row block it needs (trailing dims
-whole, one contiguous range) in 64 MiB pieces on a thread pool, then narrows the trailing dims in memory.
+metadata and planning and replaces ``read_data``: per read item it reads only the contiguous byte runs that hold the
+requested slice, in 64 MiB pieces on a thread pool, then narrows whatever trailing dims are left in memory.
+
+Runs: let k be the last dim the item narrows (later dims are taken whole). The slice is one run per index of dims
+0..k-1, each covering the dim-k slice. A dim-0 shard is a single run. A shard on a later dim (FSDP shards grouped
+expert weights ``[E, F, D]`` on F once the expert mesh has more ranks than experts) is one run per expert, not the
+whole ``[E', F, D]`` block. Past ``_MAX_RUNS`` runs the split moves to an earlier dim: fewer, longer runs, the rest
+narrowed in memory.
 """
 
 import json
@@ -30,14 +36,55 @@ _BATCH_BYTES = 1 << 30
 # files one batch keeps open; blocks are sorted by file, so most batches open one or two
 _MAX_OPEN_FILES = 16
 _THREADS = 16
+# contiguous byte runs per read item (each is at least one pread)
+_MAX_RUNS = 4096
+
+
+def plan_runs(
+    shape: list[int], offsets: list[int], lengths: list[int], itemsize: int, max_runs: int | None = None
+) -> tuple[int, list[tuple[int, int]], list[int]]:
+    """Byte runs holding the slice ``[offsets, offsets + lengths)`` of a C-ordered tensor of ``shape``.
+
+    Returns ``(split, runs, buf_shape)``: ``runs`` are ``(byte offset in the tensor, byte length)`` in C order and
+    concatenate to a tensor of ``buf_shape = lengths[: split + 1] + shape[split + 1 :]``; the caller still narrows the
+    dims after ``split``. A scalar is one run.
+    """
+    max_runs = _MAX_RUNS if max_runs is None else max_runs
+    shape, offsets, lengths = list(shape), list(offsets), list(lengths)
+    if not shape:
+        return 0, [(0, itemsize)], []
+    split = 0
+    for dim in range(len(shape)):
+        if offsets[dim] != 0 or lengths[dim] != shape[dim]:
+            split = dim
+    while split > 0:
+        num_runs = 1
+        for dim in range(split):
+            num_runs *= lengths[dim]
+        if num_runs <= max_runs:
+            break
+        split -= 1
+    strides = [itemsize] * len(shape)
+    for dim in range(len(shape) - 2, -1, -1):
+        strides[dim] = strides[dim + 1] * shape[dim + 1]
+    run_bytes = lengths[split] * strides[split]
+    starts = [offsets[split] * strides[split]]
+    for dim in range(split - 1, -1, -1):
+        starts = [(offsets[dim] + index) * strides[dim] + start for index in range(lengths[dim]) for start in starts]
+    if any(length == 0 for length in lengths[: split + 1]):
+        starts, run_bytes = [], 0
+    return split, [(start, run_bytes) for start in starts], lengths[: split + 1] + shape[split + 1 :]
 
 
 @dataclass(frozen=True)
 class _RowBlock:
     file_name: str
-    offset: int
+    # (byte offset in the file, byte length) of each contiguous run, in C order
+    runs: tuple[tuple[int, int], ...]
     num_bytes: int
-    num_rows: int
+    # the runs concatenated; dims after ``split`` are narrowed in memory
+    buf_shape: list[int]
+    split: int
     shape: list[int]
     dtype: torch.dtype
 
@@ -55,7 +102,7 @@ class PreadHuggingFaceStorageReader(HuggingFaceStorageReader):
         return self._headers[file_name]
 
     def _row_block(self, req) -> _RowBlock:
-        """The contiguous byte range holding ``req``'s dim-0 rows, every trailing dim whole."""
+        """The byte runs holding ``req``'s slice (``plan_runs``)."""
         info = self.storage_data[req.storage_index]
         data_start, header = self._header(info.relative_path)
         entry = header[req.storage_index.fqn]
@@ -68,12 +115,13 @@ class PreadHuggingFaceStorageReader(HuggingFaceStorageReader):
             raise ValueError(
                 f"{req.storage_index.fqn} in {info.relative_path}: {end - begin} bytes do not match {shape}"
             )
-        first_row, num_rows = (req.storage_offsets[0], req.lengths[0]) if shape else (0, 1)
+        split, runs, buf_shape = plan_runs(shape, list(req.storage_offsets), list(req.lengths), info.dtype.itemsize)
         return _RowBlock(
             file_name=info.relative_path,
-            offset=data_start + begin + first_row * row_bytes,
-            num_bytes=num_rows * row_bytes,
-            num_rows=num_rows,
+            runs=tuple((data_start + begin + start, num_bytes) for start, num_bytes in runs),
+            num_bytes=sum(num_bytes for _, num_bytes in runs),
+            buf_shape=buf_shape,
+            split=split,
             shape=shape,
             dtype=info.dtype,
         )
@@ -98,9 +146,12 @@ class PreadHuggingFaceStorageReader(HuggingFaceStorageReader):
                 for req, block in batch:
                     buf = torch.empty(block.num_bytes, dtype=torch.uint8)
                     view = memoryview(buf.numpy())
-                    for start in range(0, block.num_bytes, _CHUNK_BYTES):
-                        piece = view[start : start + _CHUNK_BYTES]
-                        jobs.append(pool.submit(self._pread_into, fds[block.file_name], piece, block.offset + start))
+                    filled = 0
+                    for run_offset, run_bytes in block.runs:
+                        for start in range(0, run_bytes, _CHUNK_BYTES):
+                            piece = view[filled + start : filled + min(start + _CHUNK_BYTES, run_bytes)]
+                            jobs.append(pool.submit(self._pread_into, fds[block.file_name], piece, run_offset + start))
+                        filled += run_bytes
                     items.append((req, block, buf))
             finally:
                 # no read may still use a descriptor when the stack closes it
@@ -109,8 +160,8 @@ class PreadHuggingFaceStorageReader(HuggingFaceStorageReader):
                 job.result()
 
         for req, block, buf in items:
-            tensor = buf.view(block.dtype).reshape([block.num_rows, *block.shape[1:]] if block.shape else [])
-            for dim in range(1, len(block.shape)):
+            tensor = buf.view(block.dtype).reshape(block.buf_shape)
+            for dim in range(block.split + 1, len(block.shape)):
                 tensor = tensor.narrow(dim, req.storage_offsets[dim], req.lengths[dim])
             target = planner.resolve_tensor(req).detach()
             if target.size() != tensor.size():

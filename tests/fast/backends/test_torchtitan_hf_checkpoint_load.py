@@ -241,3 +241,72 @@ def test_a_base_exception_in_the_read_is_not_turned_into_an_agreement(tmp_path):
     reader.read_data = interrupted
     with pytest.raises(CheckpointException):
         load_hf_checkpoint({"w": torch.zeros(2)}, lambda: reader, pread=False, timeout=_TIMEOUT)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_plan_runs_matches_slicing(seed):
+    import random
+
+    import numpy as np
+
+    rng = random.Random(seed)
+    shape = [rng.randint(1, 7) for _ in range(rng.randint(1, 4))]
+    array = np.arange(int(np.prod(shape)), dtype=np.int32).reshape(shape)
+    raw = array.tobytes()
+    for _ in range(30):
+        offsets, lengths = [], []
+        for size in shape:
+            if rng.random() < 0.4:
+                offsets.append(0), lengths.append(size)
+            else:
+                offset = rng.randint(0, size)
+                offsets.append(offset), lengths.append(rng.randint(0, size - offset))
+        want = array[tuple(slice(o, o + n) for o, n in zip(offsets, lengths, strict=True))]
+        for max_runs in (1, 3, 4096):
+            split, runs, buf_shape = hf_checkpoint_load.plan_runs(shape, offsets, lengths, 4, max_runs=max_runs)
+            assert len(runs) <= max(max_runs, 1) or split == 0
+            got = np.frombuffer(b"".join(raw[s : s + n] for s, n in runs), dtype=np.int32).reshape(buf_shape)
+            for dim in range(split + 1, len(shape)):
+                got = got[(slice(None),) * dim + (slice(offsets[dim], offsets[dim] + lengths[dim]),)]
+            assert np.array_equal(got, want), (shape, offsets, lengths, max_runs)
+            # no run reaches past the last byte the slice needs, and runs never overlap
+            assert all(a + n <= b for (a, n), (b, _) in zip(runs, runs[1:], strict=False))
+
+
+def test_plan_runs_of_a_scalar_and_of_a_dim0_shard_are_one_run():
+    assert hf_checkpoint_load.plan_runs([], [], [], 2) == (0, [(0, 2)], [])
+    assert hf_checkpoint_load.plan_runs([8, 3, 5], [2, 0, 0], [4, 3, 5], 2) == (0, [(60, 120)], [4, 3, 5])
+
+
+def test_a_shard_on_a_later_dim_reads_only_its_own_bytes(tmp_path, monkeypatch):
+    """Grouped expert weights [E, F, D] sharded on F: one run per expert, not the experts' whole block."""
+    experts = torch.randn(8, 12, 5, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
+    safetensors.torch.save_file({"experts": experts}, str(tmp_path / "m.safetensors"))
+    read = []
+    pread_into = PreadHuggingFaceStorageReader._pread_into
+    monkeypatch.setattr(
+        PreadHuggingFaceStorageReader,
+        "_pread_into",
+        staticmethod(lambda fd, buf, offset: (read.append(len(buf)), pread_into(fd, buf, offset))[1]),
+    )
+    reader = PreadHuggingFaceStorageReader(str(tmp_path))
+    reader.storage_data = reader.read_metadata().storage_data
+    (index,) = reader.storage_data
+
+    class Request:
+        # rows 3..4 of every expert, as one rank of a mesh larger than the expert count requests them
+        storage_index, storage_offsets, lengths = index, [0, 3, 0], [8, 2, 5]
+
+    class Plan:
+        items = [Request]
+
+    target = torch.zeros(8, 2, 5, dtype=torch.bfloat16)
+
+    class Planner:
+        resolve_tensor = staticmethod(lambda req: target)
+        commit_tensor = staticmethod(lambda req, tensor: None)
+
+    block = reader._row_block(Request)
+    assert len(block.runs) == 8 and block.num_bytes == 8 * 2 * 5 * 2 and block.buf_shape == [8, 2, 5]
+    reader.read_data(Plan, Planner)
+    assert torch.equal(target, experts[:, 3:5]) and sum(read) == target.numel() * 2
