@@ -1597,7 +1597,11 @@ def miles_validate_args(args):
     if args.session_server_auth and not args.use_session_server:
         raise ValueError("--session-server-auth requires --use-session-server")
 
-    if args.debug_disable_optimizer:
+    # Set checkpoint flags before the immutable trainer and checkpoint requests are built.
+    # LoRA conversion still needs the optimizer's FP32 master parameters.
+    if args.debug_disable_optimizer or (
+        args.num_rollout == 0 and args.train_backend == "megatron" and args.lora_adapter_convert_save is None
+    ):
         args.no_load_optim = True
         args.no_save_optim = True
 
@@ -1848,7 +1852,8 @@ def miles_validate_args(args):
             "stay alive; it cannot be combined with --load-debug-rollout-data (debug_train_only)."
         )
 
-    args.use_critic = args.advantage_estimator == "ppo"
+    # Eval-only needs actor weights for the rollout engines, but no value targets.
+    args.use_critic = args.advantage_estimator == "ppo" and args.num_rollout != 0
     if args.allow_partial_train_step:
         assert args.train_backend == "megatron", (
             "--allow-partial-train-step requires Megatron: torch-native LR decay and TorchTitan resume "

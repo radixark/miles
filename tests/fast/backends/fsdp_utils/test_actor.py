@@ -20,6 +20,13 @@ from miles.utils.init_once import InitOnce
 
 
 class TestFSDPInit:
+    def test_eval_only_skips_optimizer_and_scheduler(self) -> None:
+        actor = object.__new__(actor_module.FSDPTrainRayActor)
+        actor._init_training_state(Namespace(num_rollout=0))
+        assert actor.optimizers == []
+        assert not hasattr(actor, "optimizer")
+        assert not hasattr(actor, "lr_scheduler")
+
     def test_fsdp_init_rejects_an_independent_dp_quorum_store(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """FSDP initialization rejects a non-null independent-DP quorum store address."""
 

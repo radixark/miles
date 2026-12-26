@@ -132,19 +132,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         if args.backend.gradient_checkpointing:
             self.model.gradient_checkpointing_enable()
 
-        if args.backend.optimizer == "adam":
-            self.optimizer = torch.optim.AdamW(
-                self.model.parameters(),
-                lr=args.backend.lr,
-                betas=(args.backend.adam_beta1, args.backend.adam_beta2),
-                eps=args.backend.adam_eps,
-                weight_decay=args.backend.weight_decay,
-            )
-        else:
-            raise ValueError(f"Unsupported optimizer: {args.backend.optimizer}. Supported options: 'adam'")
-
-        # Initialize LR scheduler
-        self.lr_scheduler = get_lr_scheduler(args, self.optimizer)
+        self._init_training_state(args)
 
         self.global_step = 0
         self.micro_step = 0
@@ -162,7 +150,6 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             self.ref_model = self._create_ref_model(args.ref_load)
             self.ref_runner = LinearStepRunner(partial(self._logprob_forward, self.ref_model))
         self.model_parts = [self.model]
-        self.optimizers = [self.optimizer]
 
         self.weight_updater = self._build_weight_updater(self.model, FSDPHfWeightIterator.build)
 
@@ -178,6 +165,26 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         self.prof.on_init_end()
 
         return int(self.args.start_rollout_id)
+
+    def _init_training_state(self, args) -> None:
+        if args.num_rollout == 0:
+            # Checkpoint load skips absent training state; offload iterates this list.
+            self.optimizers = []
+            return
+
+        if args.backend.optimizer == "adam":
+            self.optimizer = torch.optim.AdamW(
+                self.model.parameters(),
+                lr=args.backend.lr,
+                betas=(args.backend.adam_beta1, args.backend.adam_beta2),
+                eps=args.backend.adam_eps,
+                weight_decay=args.backend.weight_decay,
+            )
+        else:
+            raise ValueError(f"Unsupported optimizer: {args.backend.optimizer}. Supported options: 'adam'")
+
+        self.lr_scheduler = get_lr_scheduler(args, self.optimizer)
+        self.optimizers = [self.optimizer]
 
     def _has_image_text_to_text_impl(self) -> bool:
         if not hasattr(
