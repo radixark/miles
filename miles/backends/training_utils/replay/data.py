@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from miles.backends.training_utils.data.context_parallel import CPLayout, take_ranges
+from miles.backends.training_utils.data.context_parallel import CPLayout, bshd_microbatch_length, take_ranges
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.output_store.plan import ForwardSegments, RowRead, StorePlanError, is_segments_column
 from miles.utils.replay_base import BaseReplayManager
@@ -141,7 +141,9 @@ def attach_replay_data(
 
         # Row p replays token p. The final token has no row, so it is padded like the CP padding; the
         # padded positions are masked from loss.
-        max_seq_len = rollout_data["max_seq_lens"][order[index][0]] if qkv_format == "bshd" else None
+        max_seq_len = None
+        if qkv_format == "bshd":
+            max_seq_len = bshd_microbatch_length([rollout_data["max_seq_lens"][j] for j in order[index]])
         pad_size = None if qkv_format == "bshd" else parallel_state.tp.size * args.data_pad_size_multiplier
         layout = CPLayout.build(
             qkv_format=qkv_format,
