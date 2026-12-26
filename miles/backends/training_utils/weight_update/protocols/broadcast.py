@@ -18,6 +18,7 @@ from miles.platforms import current_platform
 from miles.utils import async_utils
 from miles.utils.distributed_lock import create_world_ticket_lock
 from miles.utils.distributed_utils import init_process_group
+from miles.utils.http_utils import wrap_ipv6
 
 
 class UpdateWeightFromDistributed(WeightTransferProtocol):
@@ -128,7 +129,7 @@ def connect_rollout_engines_from_distributed(
         rank_cursor += engine_gpu_counts[i]
     model_update_groups = init_process_group(
         backend=current_platform.dist_backend,
-        init_method=f"tcp://{master_address}:{master_port}",
+        init_method=f"tcp://{wrap_ipv6(master_address)}:{master_port}",
         world_size=world_size,
         rank=0,
         group_name=group_name,
