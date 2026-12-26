@@ -637,7 +637,7 @@ class PublicationWriter:
             self.payload_metrics["matrix_inner_arena_bytes"] += inner_bytes
             self.payload_metrics["matrix_payload_bytes"] += payload_bytes
 
-    def _append(self, payload, sync: bool = True, device_index: int | None = None):
+    def _append(self, payload, sync: bool = False, device_index: int | None = None):
         """Write 16-byte alignment padding and ``payload`` under the lock; return the payload offset."""
         pad = (-self._offset) & 15
         if pad:

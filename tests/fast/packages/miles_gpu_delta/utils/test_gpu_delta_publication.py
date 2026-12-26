@@ -243,22 +243,52 @@ def test_frame_table_and_contiguous_run_merge_match_dict_and_gather_paths(tmp_pa
     )
 
 
-def test_overlapped_write_and_hash_matches_direct_sha256(tmp_path):
-    writer = _writer(tmp_path)
+def test_overlapped_write_and_hash_matches_direct_sha256(tmp_path, monkeypatch):
+    fsync_calls = []
+    real_fsync = os.fsync
+
+    def count_fsync(fd):
+        fsync_calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(publication.os, "fsync", count_fsync)
     payload = bytes(range(251)) * ((5 << 20) // 251)
     size = publication.FRAME_BYTES
     frame = dict(decoded_offset=0, decoded_bytes=size, encoded_offset=0, encoded_bytes=len(payload))
     outer = dict(decoded_bytes=len(payload), encoded_bytes=len(payload), frames=[])
+    slab_dir = tmp_path / "slab"
+    slab_dir.mkdir()
+    writer = _writer(slab_dir)
     try:
         writer.add_encoded_slab(
             [("big", [frame], 0, outer, 1, {"dtype": "U8", "shape": [1, size]})],
             memoryview(payload),
         )
+        assert len(fsync_calls) == 1
         shard = writer.finish_shard()
+        # Final slab already fsynced at EOF; finish_shard skips a duplicate fsync.
+        assert len(fsync_calls) == 1
     finally:
         writer.close()
     assert shard["files"][0]["sha256"] == publication.sha256(payload)
-    assert (tmp_path / shard["files"][0]["name"]).read_bytes() == payload
+    assert (slab_dir / shard["files"][0]["name"]).read_bytes() == payload
+
+    # Per-tensor add_raw_xor_tensor / add_encoded_tensor >= 4 MiB defer fsync to finish_shard().
+    fsync_calls.clear()
+    tensor_dir = tmp_path / "per_tensor"
+    tensor_dir.mkdir()
+    raw_payload = bytes([1]) * (4 << 20)
+    t_writer = _writer(tensor_dir)
+    try:
+        t_writer.add_raw_xor_tensor("raw_big", raw_payload, {"dtype": "U8", "shape": [len(raw_payload)]})
+        t_writer.add_encoded_tensor("enc_big", [frame], payload, outer, 1, {"dtype": "U8", "shape": [1, size]})
+        assert len(fsync_calls) == 0
+        t_shard = t_writer.finish_shard()
+        assert len(fsync_calls) == 1
+    finally:
+        t_writer.close()
+    blob = (tensor_dir / t_shard["files"][0]["name"]).read_bytes()
+    assert t_shard["files"][0]["sha256"] == publication.sha256(blob)
 
 
 def test_concurrent_shards_merge_interleaved_tensor_and_frame_rows(tmp_path):
