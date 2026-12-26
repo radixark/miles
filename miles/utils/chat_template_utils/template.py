@@ -59,6 +59,22 @@ def load_hf_chat_template(model_id: str) -> str:
         return f.read()
 
 
+def _dict_arguments(args: object) -> dict:
+    """Keep malformed arguments renderable by templates that iterate a mapping."""
+    if args is None or (isinstance(args, str) and not args):
+        return {}
+    if isinstance(args, dict):
+        return args
+    if isinstance(args, str):
+        try:
+            decoded = json.loads(args)
+        except (ValueError, RecursionError):
+            return {"_raw_arguments": args}
+        if isinstance(decoded, dict):
+            return decoded
+    return {"_raw_arguments": args}
+
+
 def normalize_tool_arguments(messages: list[dict], format: Literal["dict", "json"]) -> list[dict]:
     """Deep-copy *messages*, normalize assistant ``content: None`` -> "", and coerce
     tool_call ``arguments`` to the form the downstream renderer needs (``format`` picks
@@ -77,8 +93,8 @@ def normalize_tool_arguments(messages: list[dict], format: Literal["dict", "json
                     if not func:
                         continue
                     args = func.get("arguments")
-                    if format == "dict" and isinstance(args, str):
-                        func["arguments"] = json.loads(args)
+                    if format == "dict" and "arguments" in func:
+                        func["arguments"] = _dict_arguments(args)
                     elif format == "json" and isinstance(args, dict):
                         func["arguments"] = json.dumps(args, ensure_ascii=False)
     return normalized
