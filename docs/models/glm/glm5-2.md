@@ -36,7 +36,9 @@ python scripts/run_glm5_2_744b_a40b.py prepare --model-name GLM-5.2 --num-nodes 
 
 ### 3.2 HF → Megatron `torch_dist` conversion
 
-Also handled by `prepare`. Before conversion the launcher validates, via `_validate_glm_checkpoint`, that the checkpoint uses the native GLM-5.2 config (`model_type=glm_moe_dsa`, `architectures=[GlmMoeDsaForCausalLM]`, `num_hidden_layers=78`, no `auto_map`) and fails fast if it does not, then converts it to the `glm5.2-744B-A40B` Megatron model type. The full model converts with PP = 4 (18/20 first/last layer split); the pruned model converts on a single GPU, because DSA's cross-layer index sharing forbids a pipeline stage that starts on a skip layer. Run `prepare-cp` afterwards on every node to copy the converted checkpoint from shared NFS to local disk.
+Also handled by `prepare`. Before conversion the launcher validates, via `_validate_glm_checkpoint`, that the checkpoint uses the native GLM-5.2 config (`model_type=glm_moe_dsa`, `architectures=[GlmMoeDsaForCausalLM]`, `num_hidden_layers=78`, no `auto_map`) and fails fast if it does not, then converts it to the `glm5.2-744B-A40B` Megatron model type. The full model converts with PP = 4 (18/20 first/last layer split); the pruned model converts on a single GPU, because DSA's cross-layer index sharing forbids a pipeline stage that starts on a skip layer. `train` copies the converted checkpoint from shared NFS to node-local disk on every trainer pod before the job starts.
+
+The shared [DSA training implementation selector](/models/glm/glm5#33-dsa-training-implementation) also applies to GLM-5.2. The 8-GPU W4A16 test, `tests/e2e/megatron/test_glm5_2_744b_a40b_5layer_nvfp4_w4a16.py`, uses raw Megatron DSA with cuDNN for conversion and training, with 4 actor GPUs and 4 rollout GPUs. Its native checkpoint is stored separately as `GLM-5.2_5layer-megatron-dsa_torch_dist`.
 
 ## 4. Launch
 
@@ -54,7 +56,7 @@ Full model (≥ 16 nodes):
 python scripts/run_glm5_2_744b_a40b.py full-train --model-name GLM-5.2 --num-nodes 32
 ```
 
-The Typer app exposes four subcommands:
+The Typer app exposes three subcommands:
 
 ```bash
 python scripts/run_glm5_2_744b_a40b.py full-train --model-name GLM-5.2 --num-nodes <N>
@@ -62,10 +64,7 @@ python scripts/run_glm5_2_744b_a40b.py full-train --model-name GLM-5.2 --num-nod
 # Just download model + datasets and convert to Megatron
 python scripts/run_glm5_2_744b_a40b.py prepare    --model-name GLM-5.2 --num-nodes <N>
 
-# Copy converted checkpoint from shared NFS to local disk (run on every node)
-python scripts/run_glm5_2_744b_a40b.py prepare-cp --model-name GLM-5.2 --num-nodes <N>
-
-# Train only (assumes prepare/prepare-cp done)
+# Train only (assumes prepare done)
 python scripts/run_glm5_2_744b_a40b.py train      --model-name GLM-5.2 --num-nodes <N>
 ```
 
@@ -112,16 +111,16 @@ Always-on flags:
 
 # DSA / NSA attention with FP8 KV cache
 --sglang-kv-cache-dtype fp8_e4m3
---sglang-nsa-decode-backend flashmla_kv
---sglang-nsa-prefill-backend flashmla_sparse
---sglang-attention-backend nsa
+--sglang-dsa-decode-backend flashmla_kv
+--sglang-dsa-prefill-backend flashmla_sparse
+--sglang-attention-backend dsa
 --sglang-page-size 64
 
 --sglang-max-running-requests 512   # 256 with --sglang-config balanced
 --sglang-watchdog-timeout 3600
 ```
 
-With PD disaggregation (the multi-node default) the launcher also adds `--sglang-enable-dp-attention --sglang-dp-size <world_size> --sglang-moe-dense-tp-size 1 --sglang-enable-dp-lm-head` and uses SGLang world size 16 (`< 16` nodes) or 64 (`≥ 16` nodes).
+With PD disaggregation (the multi-node default) the launcher also adds `--sglang-attn-dp-size <world_size> --sglang-moe-dense-tp-size 1 --sglang-enable-dp-lm-head` and uses SGLang world size 16 (`< 16` nodes) or 64 (`≥ 16` nodes).
 
 Training runs with these env vars: `SGLANG_NSA_FORCE_MLA=1`, `INDEXER_ROPE_NEOX_STYLE=0`, `NVSHMEM_DISABLE_NCCL=1`.
 
@@ -134,7 +133,7 @@ Adam, `--lr 1e-6 --lr-decay-style constant --weight-decay 0.1 --adam-beta1 0.9 -
 The launcher exposes these as flags:
 
 - `--fp8-rollout` — runs `tools/convert_hf_to_fp8.py --strategy block --block-size 128 128` and feeds the FP8 directory to SGLang (Megatron stays BF16). Combined with `--use-deepep` it also switches SGLang's MoE all-to-all to DeepEP (`--sglang-moe-a2a-backend deepep --sglang-deepep-mode auto`).
-- `--enable-mtp` — adds SGLang EAGLE speculative decoding with `--sglang-speculative-draft-attention-backend nsa`; `low-latency` drafts deeper (num-steps 5, draft-tokens 6) than `balanced` (1, 2). Full model only — the MTP layer is pruned away in the 5-layer variant.
+- `--enable-mtp` — adds SGLang EAGLE speculative decoding with `--sglang-speculative-draft-attention-backend dsa`; `low-latency` drafts deeper (num-steps 5, draft-tokens 6) than `balanced` (1, 2). Full model only — the MTP layer is pruned away in the 5-layer variant.
 - `--enable-pd` (default `True`, forced off on 1 node) — enables prefill/decode disaggregation.
 - `--sglang-config {low-latency, balanced}` — `low-latency` (default) runs TP-8 engines with PD; `balanced` is the GLM-5.2 cookbook serving shape: one 4-GPU engine per node with dp-attention + DeepEP. `balanced` is incompatible with PD and requires GPUs per node divisible by 4.
 - `--use-deepep` (default `True`) — enables Megatron-side DeepEP (`--moe-enable-deepep --moe-token-dispatcher-type flex`); falls back to `alltoall`. On GB300 you must pass `--no-megatron-use-deepep` (known Megatron DeepEP failure; the launcher asserts).
@@ -142,6 +141,7 @@ The launcher exposes these as flags:
 
 ## 6. Pairs Well With
 
+- [GLM-5.3](/models/glm/glm5-3) — same architecture; runs on the GLM-5.2 LoRA launcher.
 - [PD Disaggregation](/advanced/pd-disaggregation) — on by default for multi-node runs.
 - [Low Precision RL](/advanced/low-precision) — opt-in via `--fp8-rollout`.
 - [Speculative Decoding](/advanced/speculative-decoding) — opt-in via `--enable-mtp`.
