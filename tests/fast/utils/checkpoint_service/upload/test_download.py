@@ -14,8 +14,10 @@ from miles.utils.checkpoint_service.upload.remote_layout import (
     list_remote_steps,
     manifest_key,
     read_remote_manifest,
+    record_remote_eval_result,
     tombstone_key,
 )
+from miles.utils.checkpoint_service.upload.retry import StoreError
 
 
 def _remote_with_steps(tmp_path, *steps) -> FakeObjectStore:
@@ -200,6 +202,7 @@ class TestResolveRemoteLoad:
     def test_resuming_into_the_same_uri_deletes_a_step_that_failed_verification(self, tmp_path, monkeypatch):
         """The run saves that step again; its manifest or a tombstone would refuse the upload forever."""
         store = _remote_with_steps(tmp_path, 0, 1)
+        record_remote_eval_result(store, 0, suite="aime", result={"accuracy": 0.5})
         store.objects[read_remote_manifest(store, 1)["files"]["save"][0]["key"]] = b"corrupt"
         monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
 
@@ -207,6 +210,37 @@ class TestResolveRemoteLoad:
 
         assert list_remote_steps(store).committed == [0]
         assert not any("step_000000001" in key for key in store.objects)
+
+    def test_a_damaged_step_with_eval_results_cannot_be_reused(self, tmp_path, monkeypatch):
+        store = _remote_with_steps(tmp_path, 0, 1)
+        record_remote_eval_result(store, 1, suite="aime", result={"accuracy": 0.2})
+        store.objects[read_remote_manifest(store, 1)["files"]["save"][0]["key"]] = b"corrupt"
+        before = store.objects.copy()
+        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
+
+        with pytest.raises(ValueError, match="step 1.*eval results.*--save-upload-uri"):
+            resolve_remote_load(self._args(tmp_path, save_upload_uri="s3://bucket/run"))
+
+        assert store.objects == before
+
+    def test_a_failed_eval_result_check_takes_the_tombstone_back(self, tmp_path, monkeypatch):
+        store = _remote_with_steps(tmp_path, 0, 1)
+        store.objects[read_remote_manifest(store, 1)["files"]["save"][0]["key"]] = b"corrupt"
+        before = store.objects.copy()
+        list_keys = store.list
+
+        def fail_for_evals(prefix):
+            if prefix.startswith("_evals/"):
+                raise StoreError("cannot list eval results")
+            return list_keys(prefix)
+
+        monkeypatch.setattr(store, "list", fail_for_evals)
+        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
+
+        with pytest.raises(StoreError, match="cannot list eval results"):
+            resolve_remote_load(self._args(tmp_path, save_upload_uri="s3://bucket/run"))
+
+        assert store.objects == before
 
     @pytest.mark.parametrize("cause", ["leased", "local"])
     def test_a_failed_step_that_is_leased_or_intact_remotely_stops_the_run(self, tmp_path, monkeypatch, cause):

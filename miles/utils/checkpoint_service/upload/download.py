@@ -85,8 +85,7 @@ def resolve_remote_load(args) -> None:
 def _prepare_to_upload_after(store: ObjectStore, *, uri: str, step: int, rejected: list[int]) -> None:
     """Resuming ``step`` into the URI it came from: the run saves every newer step again, so each must be gone
     remotely or the run stops now. A step that failed verification is deleted when its remote objects are damaged
-    and no reader leases it; one that is intact remotely, or leased, stops the run, since a tombstone would refuse
-    the run's own upload of that step number."""
+    and it has neither a reader lease nor recorded eval results."""
     _refuse_saving_newer_steps_again(store, uri=uri, step=step, deletable=rejected)
     for bad in rejected:
         if not find_unverified_objects(store, read_remote_manifest(store, bad)):

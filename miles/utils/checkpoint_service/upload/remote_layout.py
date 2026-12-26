@@ -241,6 +241,15 @@ def _delete_remote_step(store: ObjectStore, step: int) -> None:
 
 
 def forget_remote_step(store: ObjectStore, step: int) -> None:
-    """Delete ``step`` and then its tombstone, so an upload may commit that step number again."""
+    """Free a tombstoned, unleased step number only if no eval results would carry over to the next upload."""
+    try:
+        if store.list(f"{EVALS_PREFIX}{step_name(step)}/"):
+            raise ValueError(
+                f"Cannot reuse remote step {step} because its eval results would carry over to the new checkpoint. "
+                "Upload to a new --save-upload-uri."
+            )
+    except BaseException:
+        store.delete_many([tombstone_key(step)])
+        raise
     _delete_remote_step(store, step)
     store.delete_many([tombstone_key(step)])
