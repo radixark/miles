@@ -7,11 +7,7 @@ from miles.utils.timer import Timer, inverse_timer, timer
 
 @pytest.fixture
 def fresh_timer():
-    instance = Timer()
-    saved = (instance.timers, instance.start_time, instance.event_sinks)
-    instance.timers, instance.start_time, instance.event_sinks = {}, {}, []
-    yield instance
-    instance.timers, instance.start_time, instance.event_sinks = saved
+    return Timer()
 
 
 def test_sink_receives_interval(fresh_timer):
@@ -66,12 +62,8 @@ def test_sink_with_begin_hears_starts():
             ends.append(name)
 
     timer.event_sinks.append(Sink())
-    try:
-        timer.start("long_phase")
-        assert [name for name, _ in begins] == ["long_phase"]  # visible while open
-        assert ends == []
-        timer.end("long_phase")
-        assert ends == ["long_phase"]
-    finally:
-        timer.event_sinks.clear()
-        timer.reset()
+    timer.start("long_phase")
+    assert [name for name, _ in begins] == ["long_phase"]  # visible while open
+    assert ends == []
+    timer.end("long_phase")
+    assert ends == ["long_phase"]
