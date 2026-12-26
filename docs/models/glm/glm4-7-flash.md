@@ -67,7 +67,7 @@ Defaults (see `ScriptArgs`): `model_org=zai-org`, `model_name=GLM-4.7-Flash`, `n
 |---|---|---|---|---|---|---|
 | 4 | 1 | 1 | 8 | 1 | 32768 | 8 (1 × 8) |
 
-Left to itself the launcher picks `--rollout-num-gpus-per-engine 2` on B200 and 1 on H200; those and the 4 above all divide the model's 20 attention heads. The recipe passes no `--sglang-enable-dp-attention` / `--sglang-dp-size` — the in-source comment notes that DP-attention requires `tp_size % dp_size == 0`.
+Left to itself the launcher picks `--rollout-num-gpus-per-engine 2` on B200 and 1 on H200; those and the 4 above all divide the model's 20 attention heads. The recipe passes no `--sglang-attn-dp-size` — the in-source comment notes that DP-attention requires `tp_size % attn_dp_size == 0`.
 
 ### 5.2 Algorithm
 
