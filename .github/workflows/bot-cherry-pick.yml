@@ -1,4 +1,4 @@
-# doc-dev: docs/ci/04-release.md
+# doc-dev: docs/developer/ci/04-release.md
 name: Bot Cherry Pick to Release Branch
 # Picks a merged main PR (or a raw commit) onto a release branch. Re-dispatch
 # release-branch-cut.yml on the branch afterwards to re-run the full CI.
@@ -26,6 +26,7 @@ jobs:
   cherry-pick:
     if: github.repository == 'radixark/miles'
     runs-on: ubuntu-latest
+    environment: release
     steps:
       - name: Validate inputs
         env:
@@ -80,9 +81,9 @@ jobs:
           # requirements.txt is exempt — CI installs it at runtime and the
           # release build bakes it, so both sides pick the change up.
           if git diff --name-only "${COMMIT_SHA}^1" "$COMMIT_SHA" \
-              | grep -qE '^docker/(Dockerfile|build\.py|install-kube-tools\.sh|verify_transformer_engine\.py)$|^docker/patch/'; then
+              | grep -qE '^docker/(Dockerfile|build\.py|install-kube-tools\.sh|install_checkpoint_upload\.py|verify_transformer_engine\.py)$|^docker/patch/|^setup\.py$'; then
             echo "::error::Commit $COMMIT_SHA touches image-layer files; the frozen CI image cannot represent it. Ship this as a new release (bump + release-branch-cut) instead of a cherry-pick."
-            git diff --name-only "${COMMIT_SHA}^1" "$COMMIT_SHA" | grep -E '^docker/'
+            git diff --name-only "${COMMIT_SHA}^1" "$COMMIT_SHA" | grep -E '^docker/|^setup\.py$'
             exit 1
           fi
 

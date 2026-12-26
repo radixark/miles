@@ -1,0 +1,11 @@
+### 0
+mkdir -p <SANDBOX>/models /root/datasets
+
+### 1
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214
+  --local-dir <SANDBOX>/models/DeepSeek-V4.1-Flash-1214
+
+### 2
+hf download
+  --repo-type dataset zhuzilin/gsm8k
+  --local-dir /root/datasets/gsm8k

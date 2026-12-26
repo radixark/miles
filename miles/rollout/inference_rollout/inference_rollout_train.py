@@ -3,19 +3,24 @@ import logging
 from argparse import Namespace
 from collections.abc import Callable
 
-import sglang_router
-from packaging.version import parse
 from tqdm import tqdm
 
-from miles.rollout.base_types import RolloutFnTrainOutput
-from miles.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter
+from miles.ray.specs.inference import inference_controller_worker_name
+
+from miles.rollout.base_types import RolloutFnTrainOutput, stamp_kv_cache_namespace
+from miles.rollout.filter_hub.base_types import MetricGatherer
+from miles.rollout.filter_hub.common_filters import apply_preput_filters
 from miles.rollout.generate_utils.prefill_logprobs import recompute_samples_rollout_logprobs_via_prefill
 from miles.rollout.generate_utils.sample_utils import reward_log_summary, sample_text_preview
 from miles.rollout.inference_rollout.inference_rollout_common import GenerateState, generate_and_rm_group
 from miles.rollout.submission_scheduler import make_submission_scheduler
 from miles.utils import dumper_utils
-from miles.utils.http_utils import bearer_auth_headers, get, post, router_worker_base_urls
-from miles.utils.misc import as_completed_async, call_agent_abort_hook, load_function
+from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
+from miles.utils.function_registry import load_function
+from miles.utils.http_utils import get, post, router_worker_base_urls
+from miles.utils.misc import as_completed_async, call_agent_abort_hook
+from miles.utils.output_store.dropped import record_dropped_samples
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -27,10 +32,35 @@ async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[li
     assert not state.aborted
     state.aborted = True
 
-    urls = await get_worker_urls(args)
+    # The controller owns the engine addresses and credentials for each model.
+    provider = state.inference_controller_provider
+    if args.dynamo_config is not None and provider is None:
+        raise ValueError("Dynamo abort requires the inference-controller provider")
+    if provider is not None:
+        # Match the router actually used by generation, which may differ from the trainer model.
+        if args.sglang_model_routers is None:
+            raise ValueError("Rollout abort requires resolved per-model routers")
+        router = (args.sglang_router_ip, args.sglang_router_port)
+        model_ids = [name for name, address in args.sglang_model_routers.items() if address == router]
+        if len(model_ids) != 1:
+            raise ValueError(f"Rollout abort requires one model for rollout router {router!r}; got {model_ids}")
+        model_id = model_ids[0]
+        try:
+            await provider.get_handle(inference_controller_worker_name()).abort_model(model_id=model_id)
+        except ValueError:
+            raise
+        except Exception as error:
+            logger.warning(f"Failed to abort inference model {model_id!r}: {error}")
+        urls = []
+    else:
+        urls = await get_worker_urls(args)
     logger.info(f"Abort request for {urls}")
-    worker_headers = bearer_auth_headers(getattr(args, "sglang_api_key", None))
-    await asyncio.gather(*[post(f"{url}/abort_request", {"abort_all": True}, headers=worker_headers) for url in urls])
+    results = await asyncio.gather(
+        *[post(f"{url}/abort_request", {"abort_all": True}) for url in urls], return_exceptions=True
+    )
+    for url, result in zip(urls, results, strict=True):
+        if isinstance(result, Exception):
+            logger.warning(f"Failed to abort worker at {url}: {result}")
 
     # Let the agent integration tear down its in-flight trials so they stop hitting
     # SGLang, instead of running on until their own max_seq_len / timeout.
@@ -40,6 +70,12 @@ async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[li
     aborted_samples = []
     async for group in as_completed_async(pendings):
         if not args.partial_rollout:
+            record_dropped_samples(group)
+            SampleOwnershipRecorder.log_dropped_samples(
+                args=args,
+                samples=[sample for item in group for sample in (item if isinstance(item, list) else [item])],
+                reason="aborted",
+            )
             continue
 
         # for partial rollout, collect the partial samples into the data buffer
@@ -55,20 +91,8 @@ async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[li
 
 
 async def get_worker_urls(args: Namespace):
-    router_headers = bearer_auth_headers(getattr(args, "router_api_key", None))
-    if parse(sglang_router.__version__) <= parse("0.2.1") or args.use_miles_router:
-        response = await get(
-            f"http://{args.sglang_router_ip}:{args.sglang_router_port}/list_workers",
-            headers=router_headers,
-        )
-        urls = response["urls"]
-    else:
-        response = await get(
-            f"http://{args.sglang_router_ip}:{args.sglang_router_port}/workers",
-            headers=router_headers,
-        )
-        urls = [worker["url"] for worker in response["workers"]]
-    return router_worker_base_urls(urls)
+    response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/workers")
+    return router_worker_base_urls([worker["url"] for worker in response["workers"]])
 
 
 def submit_generate_tasks(
@@ -92,7 +116,11 @@ def submit_generate_tasks(
 
 
 async def generate_rollout_async(
-    state: GenerateState, rollout_id: int, data_source: Callable[[int], list[list[Sample]]]
+    state: GenerateState,
+    rollout_id: int,
+    data_source: Callable[[int], list[list[Sample]]],
+    *,
+    kv_cache_namespace: str | None = None,
 ) -> tuple[RolloutFnTrainOutput, list[list[Sample]]]:
     args = state.args
     assert args.rollout_global_dataset
@@ -119,6 +147,7 @@ async def generate_rollout_async(
         while scheduler.has_capacity(pending_groups=len(pendings), group_budget=target_data_size - len(data)):
             # get samples from the buffer and submit the generation requests.
             samples = data_source(args.over_sampling_batch_size)
+            stamp_kv_cache_namespace(samples, namespace=kv_cache_namespace)
             scheduler.on_submit(samples)
             pendings.update(submit_generate_tasks(state, samples, scheduler.sample_done_callback))
 
@@ -129,6 +158,9 @@ async def generate_rollout_async(
         for task in done:
             try:
                 group: list[Sample] = task.result()
+            except NonRetryableError:
+                # A broken contract fails every later group the same way; stop instead of spinning.
+                raise
             except Exception as e:
                 logger.error(f"[rollout] Task raised exception: {e!r}", exc_info=True)
                 continue
@@ -145,9 +177,11 @@ async def generate_rollout_async(
 
             assert len(group) == args.n_samples_per_prompt
             all_data.append(group)
-            dynamic_filter_output = call_dynamic_filter(dynamic_filter, args, group)
-            if not dynamic_filter_output.keep:
-                metric_gatherer.on_dynamic_filter_drop(reason=dynamic_filter_output.reason)
+            filter_output = apply_preput_filters(args, dynamic_filter, group, metric_gatherer=metric_gatherer)
+            if not filter_output.keep:
+                metric_gatherer.on_dynamic_filter_drop(reason=filter_output.reason)
+                record_dropped_samples(group)
+                SampleOwnershipRecorder.log_dropped_groups(args=args, before=group, after=[], reason="dynamic_filter")
                 continue
 
             # add the samples to the data
@@ -155,6 +189,9 @@ async def generate_rollout_async(
             if len(data) < target_data_size:
                 data.append(group)
                 pbar.update(args.n_samples_per_prompt)
+            else:
+                record_dropped_samples(group)
+                SampleOwnershipRecorder.log_dropped_groups(args=args, before=group, after=[], reason="oversampling")
 
     pbar.close()
     sample = data[-1][0][0] if isinstance(data[-1][0], list) else data[-1][0]
@@ -177,8 +214,14 @@ async def generate_rollout_async(
     # reset the global state to prevent effects on the next rollout or eval.
     state.reset()
 
+    before_filter = SampleOwnershipRecorder.flatten_samples(data)
     if f := load_function(args.rollout_sample_filter_path):
         f(args, data)
+    kept = {id(sample) for sample in SampleOwnershipRecorder.flatten_samples(data)}
+    record_dropped_samples(sample for sample in before_filter if id(sample) not in kept)
+    SampleOwnershipRecorder.log_dropped_groups(
+        args=args, before=before_filter, after=data, reason="rollout_sample_filter"
+    )
     # There can be circumstances where users want to process all samples including filtered ones.
     if f := load_function(args.rollout_all_samples_process_path):
         f(args, all_samples, data_source)

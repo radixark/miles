@@ -8,6 +8,7 @@ from miles.rollout.rm_hub.math_utils import (
     grade_answer_verl,
     last_boxed_only_string,
     remove_boxed,
+    should_allow_eval,
 )
 
 
@@ -36,7 +37,9 @@ class TestRemoveBoxed:
             (r"\boxed{42}", "42"),
             (r"\boxed{x^2 + 1}", "x^2 + 1"),
             (r"\boxed{\frac{1}{2}}", r"\frac{1}{2}"),
+            (r"\fbox{7}", "7"),
             ("not boxed", None),
+            (None, None),
         ],
     )
     def test_remove_boxed(self, input_str, expected):
@@ -50,6 +53,8 @@ class TestExtractAnswer:
             (r"The answer is \boxed{42}", "42"),
             (r"So \boxed{\frac{1}{2}}", r"\frac{1}{2}"),
             (r"Multiple \boxed{1} then \boxed{final}", "final"),
+            (r"so the answer is $\fbox{7}$.", "7"),
+            (r"\boxed{1} then \fbox{2}", "1"),
             (r"No boxed here", None),
             ("", None),
         ],
@@ -109,6 +114,23 @@ class TestGradeAnswerSympy:
     def test_grade_answer_sympy(self, given, ground_truth, expected):
         assert grade_answer_sympy(given, ground_truth) == expected
 
+    @pytest.mark.parametrize(
+        "expr", ["9^9^9", "9**9**9", "(1)-(99 ** 99 ** 99)", "9^+9^9", "9**-9**9", "9**(9**9)", "2**1000"]
+    )
+    def test_huge_powers_are_not_evaluated(self, expr):
+        # Every spelling of a huge power must be refused; otherwise sympy evaluates it and stalls the reward worker.
+        assert not should_allow_eval(expr)
+
+    @pytest.mark.parametrize(
+        "given,ground_truth",
+        [("2**(-10)", r"\frac{1}{1024}"), ("x**(1/2)", r"\sqrt{x}"), ("2**10/3", r"\frac{1024}{3}")],
+    )
+    def test_small_star_star_powers_are_still_graded(self, given, ground_truth):
+        assert grade_answer_sympy(given, ground_truth)
+
+    def test_huge_power_answer_is_graded_quickly(self):
+        assert grade_answer_verl(r"\boxed{9**9**9}", r"\frac{1}{3}") is False
+
 
 class TestGradeAnswerVerl:
     @pytest.mark.parametrize(
@@ -118,8 +140,10 @@ class TestGradeAnswerVerl:
             (r"The answer is \boxed{42}", "42", True),
             (r"\boxed{1/2}", r"\frac{1}{2}", True),
             (r"\boxed{wrong}", "42", False),
+            (r"so the answer is $\fbox{42}$.", "42", True),
             ("no boxed", "42", False),
             (r"\boxed{42}", r"\boxed{42}", True),
+            (r"\fbox{42}", r"Therefore, $\fbox{42}$.", True),
             ("", "42", False),
             (r"\boxed{42}", "", False),
             (r"\boxed{42}", None, False),
