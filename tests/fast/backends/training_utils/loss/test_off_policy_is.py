@@ -11,12 +11,16 @@ log-probs, which the policy-loss TIS hook now passes as ``cur_log_probs``.
 from argparse import Namespace
 
 import torch
+from tests.fast.backends.training_utils.loss.test_training_logprob_reuse import process_group
 
-from miles.backends.training_utils.cp_utils import get_sum_of_sample_mean
-from miles.backends.training_utils.loss_hub.corrections import off_policy_is_function, vanilla_tis_function
-from miles.backends.training_utils.loss_hub.losses import policy_loss_function
+from miles.backends.training_utils.data.context_parallel import get_sum_of_sample_mean
+from miles.backends.training_utils.loss.hub.corrections import off_policy_is_function, vanilla_tis_function
+from miles.backends.training_utils.loss.hub.losses import policy_loss_function
+from miles.utils.args.custom_function import CustomFunctionConfig
 
 from .loss_test_utils import make_args, make_batch, make_inputs, make_parallel_state
+
+__all__ = ["process_group"]
 
 # This module intentionally has no explicit CI registration call: modules under
 # tests/fast are implicitly assigned to the stage-a-cpu suite by the CI collector
@@ -79,7 +83,7 @@ def test_off_policy_is_single_sided_when_eps_clip_one():
     assert torch.allclose(metrics["is_clipfrac"], torch.tensor([1.0, 0.0]))
 
 
-def test_hook_passes_cur_log_probs_to_correction():
+def test_hook_passes_cur_log_probs_to_correction(process_group):
     # The policy-loss TIS hook must forward the current grad-carrying log-probs as
     # cur_log_probs. Wiring smoke test through the full path (grpo base): the
     # correction runs and reports its metrics. (reinforce + off_policy_is = CISPO is
@@ -90,7 +94,9 @@ def test_hook_passes_cur_log_probs_to_correction():
         entropy_coef=0.0,
         observe_training_entropy=False,
         use_tis=True,
-        custom_tis_function_path="miles.backends.training_utils.loss_hub.corrections.off_policy_is_function",
+        custom_tis_function_path=CustomFunctionConfig(
+            path="miles.backends.training_utils.loss.hub.corrections.off_policy_is_function"
+        ),
     )
     inputs = make_inputs(seed=1, batch_size=2, prompt_lens=[6, 4], response_lens=[5, 7], vocab_size=32, args=args)
 
@@ -100,7 +106,7 @@ def test_hook_passes_cur_log_probs_to_correction():
         batch["total_lengths"],
         batch["response_lengths"],
         batch["loss_masks"],
-        args.calculate_per_token_loss,
+        False,
         args.qkv_format,
         batch.get("max_seq_lens"),
     )
@@ -114,7 +120,7 @@ def test_hook_passes_cur_log_probs_to_correction():
 
 
 def test_vanilla_tis_ignores_cur_log_probs_kwarg():
-    # The hook now also passes cur_log_probs; existing corrections take **kwargs and
+    # Existing corrections that accept extra kwargs
     # must be unaffected (vanilla TIS uses train_log_probs / rollout_log_probs only).
     train = [torch.tensor([-0.1, -0.2, -0.3])]
     rollout = [torch.tensor([-0.2, -0.2, -0.5])]

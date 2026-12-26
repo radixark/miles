@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import functools
 import logging
-from typing import Any
+from collections.abc import Collection
+from typing import NamedTuple
 
-from miles.utils.flops_utils import calculate_fwd_flops
+from miles.utils.args.runtime import RolloutConfig, TrainerConfig
+from miles.utils.flops_utils import ModelFlops, model_flops_from_hf_config
+from miles.utils.hf_utils.config import load_hf_config
+from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.seqlen_balancing import (
     expand_bins_by_splitting,
     first_fit_decreasing_pack,
@@ -14,37 +19,108 @@ from miles.utils.seqlen_balancing import (
 
 logger = logging.getLogger(__name__)
 
-SCHEDULE_CONFIG_KEYS = ("dp_size", "cp_size", "vpp_size", "microbatch_group_size_per_vp_stage")
+
+class TrainParallelConfig(FrozenStrictBaseModel):
+    dp_size: int
+    cp_size: int
+    vpp_size: int | None
+    microbatch_group_size_per_vp_stage: int | None
+    independent_dp: bool
+    supports_precomputed_schedule: bool
+
+    @property
+    def micro_batch_alignment(self) -> int:
+        """Every step's micro-batch count is a multiple of this: one group per DP rank, of
+        microbatch_group_size_per_vp_stage micro-batches under VPP."""
+        return self.dp_size * (self.microbatch_group_size_per_vp_stage if (self.vpp_size or 1) > 1 else 1)
 
 
-def has_full_schedule_config(train_parallel_config: dict | None) -> bool:
-    """True when the backend advertised every field build_dp_schedule needs."""
-    if not train_parallel_config:
-        return False
-    return all(key in train_parallel_config for key in SCHEDULE_CONFIG_KEYS)
+class DPSchedule(NamedTuple):
+    partitions: list[list[int]]  # (num_ranks, num_local_samples): global sample indices
+    # (num_ranks, num_local_microbatches, num_samples_in_microbatch): indices into partitions[rank]
+    micro_batch_indices: list[list[list[int]]]
+    num_microbatches: list[int]  # (num_steps,): shared micro-batch counts for every rank
+    num_rollouts: list[int]  # (num_steps,): distinct rollout counts
+    # (num_steps,): rollouts with at least one row in the step's micro-batches; the others cannot change the gradient
+    num_trained_rollouts: list[int]
+    # Micro-batches at the end of every rank's micro_batch_indices that are scored but never trained on.
+    num_score_only_microbatches: int
+    # rollouts with at least one row in any micro-batch, which the per-rollout rollout/* means average over
+    num_scored_rollouts: int
 
 
-def _calculate_workloads(step_lengths, args):
-    return [calculate_fwd_flops([sl], args) for sl in step_lengths]
+class DynamicGlobalBatch(NamedTuple):
+    global_batch_size: int  # samples per optimizer step, a multiple of the DP size
+    num_steps: int  # optimizer steps; the samples after num_steps * global_batch_size are dropped
+
+
+def compute_dynamic_global_batch(*, num_samples: int, dp_size: int, steps: int) -> DynamicGlobalBatch:
+    """The batch of a rollout of ``num_samples`` under ``--use-dynamic-global-batch-size``.
+
+    The batch is ``num_samples // steps`` rounded down to a multiple of ``dp_size``, never below ``dp_size``. Rounding
+    down can fit more than ``steps`` batches (7 samples, DP size 2, 2 steps: a batch of 2 fits 3 times), so the step
+    count is capped at ``steps``. A rollout trains ``steps`` steps when ``num_samples >= steps * dp_size``, and
+    otherwise ``num_samples // dp_size`` steps of one sample per DP rank; at most ``steps * dp_size - 1`` samples are
+    dropped. The rollout side trims each rollout with it, and the trainer replays the LR scheduler with it on resume.
+    """
+    assert num_samples >= 0 and dp_size >= 1 and steps >= 1, (num_samples, dp_size, steps)
+    global_batch_size = max((num_samples // (steps * dp_size)) * dp_size, dp_size)
+    return DynamicGlobalBatch(
+        global_batch_size=global_batch_size, num_steps=min(num_samples // global_batch_size, steps)
+    )
+
+
+@functools.cache
+def _model_flops(hf_checkpoint: str) -> ModelFlops | None:
+    hf_config = load_hf_config(hf_checkpoint)
+    try:
+        return model_flops_from_hf_config(hf_config)
+    except Exception as e:
+        logger.warning(f"--balance-by-flops balances by token count, the HF config could not be sized: {e!r}")
+        return None
+
+
+def _calculate_workloads(step_lengths: list[int], args: TrainerConfig | RolloutConfig) -> list[float]:
+    model_flops = _model_flops(args.hf_checkpoint)
+    if model_flops is None:
+        return list(step_lengths)
+    return [model_flops.fwd_flops([sl]) for sl in step_lengths]
+
+
+def rows_left_out(
+    rows: list[int], rows_without_gradient: Collection[int], *, lengths: list[int], multiple_of: int
+) -> set[int]:
+    """The rows without gradient that leave training: the shortest of them stay to keep the row count a multiple
+    of ``multiple_of``, at least one multiple, since every rank needs its micro-batches even without gradient."""
+    without_gradient = [row for row in rows if row in rows_without_gradient]
+    num_trained = len(rows) - len(without_gradient)
+    num_kept = max(-(-num_trained // multiple_of), 1) * multiple_of
+    return set(sorted(without_gradient, key=lambda row: (lengths[row], row))[num_kept - num_trained :])
 
 
 def build_dp_schedule(
-    args: Any,
-    train_parallel_config: dict,
+    args: TrainerConfig | RolloutConfig,
+    train_parallel_config: TrainParallelConfig,
     total_lengths: list[int],
     *,
     global_batch_size: int,
     rollout_indices: list[int],
-) -> tuple[list[list[int]], list[list[list[int]]], list[int], list[int]]:
-    """Compute per-rank ``(partitions, micro_batch_indices, num_microbatches, num_rollouts)``;
-    ``global_batch_size`` counts rollouts, not training samples."""
-    dp_size = train_parallel_config["dp_size"]
-    cp_size = train_parallel_config["cp_size"]
-    vpp_size = train_parallel_config["vpp_size"] or 1
-    mb_group = train_parallel_config["microbatch_group_size_per_vp_stage"]
+    rows_without_gradient: Collection[int] = (),
+    score_rows_without_gradient: bool = False,
+) -> DPSchedule:
+    """Compute ``DPSchedule``;
+    ``global_batch_size`` counts rollouts, not training samples.
+
+    ``rows_without_gradient`` are samples whose loss cannot change the gradient. They stay in their step's
+    rollout count, which normalizes the loss, and are left out of its micro-batches; with
+    ``score_rows_without_gradient`` they come back as forward-only micro-batches after the last step."""
+    dp_size = train_parallel_config.dp_size
+    cp_size = train_parallel_config.cp_size
+    vpp_size = train_parallel_config.vpp_size or 1
+    mb_group = train_parallel_config.microbatch_group_size_per_vp_stage
 
     # micro-batch size per step must divide evenly across dp and vpp
-    align_to = dp_size * (mb_group if vpp_size > 1 else 1)
+    align_to = train_parallel_config.micro_batch_alignment
 
     max_per_bin = None
     if args.use_dynamic_batch_size:
@@ -68,7 +144,7 @@ def build_dp_schedule(
     )
     num_rollouts = [global_batch_size] * num_full_steps
     leftover = len(rollout_ids) - num_full_steps * global_batch_size
-    if leftover and getattr(args, "allow_partial_train_step", False) and args.use_dynamic_batch_size:
+    if leftover and args.allow_partial_train_step and args.use_dynamic_batch_size:
         leftover_samples = sum(len(rollout_id_to_sample_index[rid]) for rid in rollout_ids[-leftover:])
         if leftover_samples >= dp_size:
             num_rollouts.append(leftover)
@@ -78,19 +154,30 @@ def build_dp_schedule(
     partitions: list[list[int]] = [[] for _ in range(dp_size)]
     micro_batch_indices: list[list[list[int]]] = [[] for _ in range(dp_size)]
     num_microbatches: list[int] = []
+    num_trained_rollouts: list[int] = []
+    untrained_indices: list[int] = []
 
     step_start = 0
     for step_i, step_num_rollouts in enumerate(num_rollouts):
         picked_rollouts = rollout_ids[step_start : step_start + step_num_rollouts]
         step_start += step_num_rollouts
         sample_indices = [pos for rid in picked_rollouts for pos in rollout_id_to_sample_index[rid]]
+        # The token cap is what lets a step be repacked after rows leave it. Rows that each fill a micro-batch
+        # can only be split into as many micro-batches as there are rows, so the count stays a multiple of align_to.
+        if args.use_dynamic_batch_size:
+            left_out = rows_left_out(
+                sample_indices, rows_without_gradient, lengths=total_lengths, multiple_of=align_to
+            )
+            untrained_indices += [pos for pos in sample_indices if pos in left_out]
+            sample_indices = [pos for pos in sample_indices if pos not in left_out]
+        num_trained_rollouts.append(len({rollout_indices[pos] for pos in sample_indices}))
         step_lengths = [total_lengths[i] for i in sample_indices]
         assert len(sample_indices) >= dp_size, (
             f"step of {step_num_rollouts} rollouts has {len(sample_indices)} samples < dp_size {dp_size}; "
             f"each step needs at least one sample per rank."
         )
 
-        balance_by_flops = getattr(args, "balance_by_flops", False)
+        balance_by_flops = args.balance_by_flops
         # Shared by FLOPs-balanced packing and FLOPs-balanced distribution below.
         workloads = _calculate_workloads(step_lengths, args) if balance_by_flops else None
         if args.use_dynamic_batch_size:
@@ -152,4 +239,29 @@ def build_dp_schedule(
                 partitions[rank].extend(sample_indices[i] for i in micro_batch)
                 micro_batch_indices[rank].append(list(range(local_start, local_start + len(micro_batch))))
 
-    return partitions, micro_batch_indices, num_microbatches, num_rollouts
+    num_score_only_microbatches = 0
+    if score_rows_without_gradient and len(untrained_indices) >= dp_size:
+        # rows that each fill a micro-batch give every rank the same count only in multiples of dp_size
+        untrained_indices = untrained_indices[: len(untrained_indices) // dp_size * dp_size]
+        lengths = [total_lengths[i] for i in untrained_indices]
+        score_micro_batches = first_fit_decreasing_pack(lengths, max_per_bin)
+        target = max((len(score_micro_batches) + dp_size - 1) // dp_size * dp_size, dp_size)
+        expand_bins_by_splitting(score_micro_batches, target, lengths)
+        assert len(score_micro_batches) == target, f"{len(untrained_indices)} rows cannot fill {target} micro-batches"
+        num_score_only_microbatches = target // dp_size
+        weights = [sum(lengths[i] for i in micro_batch) for micro_batch in score_micro_batches]
+        for rank, micro_batch_ids in enumerate(get_seqlen_balanced_partitions(weights, dp_size, equal_size=True)):
+            for k in micro_batch_ids:
+                local_start = len(partitions[rank])
+                partitions[rank].extend(untrained_indices[i] for i in score_micro_batches[k])
+                micro_batch_indices[rank].append(list(range(local_start, local_start + len(score_micro_batches[k]))))
+
+    return DPSchedule(
+        partitions=partitions,
+        micro_batch_indices=micro_batch_indices,
+        num_microbatches=num_microbatches,
+        num_rollouts=num_rollouts,
+        num_trained_rollouts=num_trained_rollouts,
+        num_score_only_microbatches=num_score_only_microbatches,
+        num_scored_rollouts=len({rollout_indices[pos] for partition in partitions for pos in partition}),
+    )

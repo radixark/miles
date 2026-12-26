@@ -1,6 +1,7 @@
 import base64
 import inspect
 import io
+import json
 import logging
 import os
 from collections.abc import Mapping
@@ -11,7 +12,7 @@ from huggingface_hub import hf_hub_download
 from tokenizers import Tokenizer as RawTokenizer
 from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerBase, ProcessorMixin
 
-from miles.utils.hf_config import register_hf_config_aliases
+from miles.utils.hf_utils.config import register_hf_config_aliases
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +24,9 @@ def _fix_v5_tokenizer_components(tokenizer: PreTrainedTokenizerBase, model_name_
     # fix the loaded tokenizer decodes Metaspace ▁ instead of ByteLevel Ġ/Ċ
     # and diverges from the sglang-served tokenizer.  Mirrors sglang's
     # _fix_v5_tokenizer_components (hf_transformers_utils.py).
-    backend = getattr(tokenizer, "_tokenizer", None)
+    backend = getattr(
+        tokenizer, "_tokenizer", None
+    )  # config-access-exempt: processor capabilities vary across tokenizer and modality implementations
     if backend is None:
         return
 
@@ -81,6 +84,11 @@ def load_tokenizer(name_or_path: str, chat_template_path: str | None = None, **k
         return _TOKENIZER_CACHE[cache_key]
 
     register_hf_config_aliases()
+    if _declares_ergo_tokenizer(name_or_path):
+        from miles_plugins.models.ergo.tokenizer import ErgoTrainTokenizer
+
+        assert chat_template_path is None, "Ergo's chat framing is token-level; it takes no chat template file"
+        return ErgoTrainTokenizer.from_pretrained(name_or_path)
     tokenizer = AutoTokenizer.from_pretrained(name_or_path, **kwargs)
     _fix_v5_tokenizer_components(tokenizer, name_or_path)
     if chat_template_path:
@@ -95,6 +103,12 @@ def load_tokenizer(name_or_path: str, chat_template_path: str | None = None, **k
     if cache_key is not None:
         _TOKENIZER_CACHE[cache_key] = tokenizer
     return tokenizer
+
+
+def _declares_ergo_tokenizer(name_or_path: str) -> bool:
+    """Ergo ships a SentencePiece model whose CONTROL pieces no transformers tokenizer class keeps apart."""
+    config_path = Path(name_or_path) / "tokenizer_config.json"
+    return config_path.is_file() and json.loads(config_path.read_text()).get("tokenizer_class") == "ErgoTokenizer"
 
 
 def build_processor_kwargs(multimodal_inputs: dict | None = None) -> dict:
@@ -120,7 +134,9 @@ def processor_requires_medias(processor) -> bool:
         params = inspect.signature(processor).parameters
         return "medias" in params and "text" in params
     except (TypeError, ValueError):
-        return hasattr(processor, "media_processor")
+        return hasattr(
+            processor, "media_processor"
+        )  # config-access-exempt: processor capabilities vary across tokenizer and modality implementations
 
 
 def call_processor(processor, text, multimodal_inputs: dict | None = None):
@@ -145,12 +161,18 @@ def extract_multimodal_train_inputs(processor_output: Mapping[str, Any]) -> dict
 
 
 def load_processor(name_or_path: str, **kwargs):
-    from miles.utils.chat_template_utils.inkling import is_inkling_checkpoint
+    from miles.utils.chat_template_utils.inkling import is_inkling2_checkpoint, is_inkling_checkpoint
 
     if is_inkling_checkpoint(name_or_path):
         from miles_plugins.models.inkling.mm_processor import InklingTrainProcessor
 
         return InklingTrainProcessor(name_or_path)
+    if is_inkling2_checkpoint(name_or_path):
+        from miles_plugins.models.inkling2.mm_processor import Inkling2TrainProcessor
+
+        return Inkling2TrainProcessor(name_or_path)
+    if _declares_ergo_tokenizer(name_or_path):
+        return None
 
     try:
         proc = AutoProcessor.from_pretrained(name_or_path, **kwargs)
@@ -165,14 +187,39 @@ def load_processor(name_or_path: str, **kwargs):
     return proc
 
 
+_VISION_CONTENT_TYPES = ("image", "image_url", "video")
+
+
+def _has_vision_content(prompt) -> bool:
+    """Whether chat messages carry an image or video item, as qwen_vl_utils detects them."""
+    conversations = [prompt] if prompt and isinstance(prompt[0], dict) else prompt
+    return any(
+        isinstance(item, dict)
+        and (any(key in item for key in _VISION_CONTENT_TYPES) or item.get("type") in _VISION_CONTENT_TYPES)
+        for conversation in conversations
+        for message in conversation
+        if isinstance(message.get("content"), list)
+        for item in message["content"]
+    )
+
+
 def process_vision_info(prompt, processor):
-    if hasattr(processor, "extract_media"):
+    if hasattr(
+        processor, "extract_media"
+    ):  # config-access-exempt: processor capabilities vary across tokenizer and modality implementations
         return processor.extract_media(prompt)
+
+    # AutoProcessor returns a processor for any checkpoint with a preprocessor config, so text-only
+    # prompts reach here too; they need neither qwen_vl_utils nor an image processor.
+    if not _has_vision_content(prompt):
+        return {"images": None, "videos": None}
 
     # TODO: temporary solution, will write image utils for miles later
     from qwen_vl_utils import process_vision_info as qwen_process_vision_info
 
-    if hasattr(processor.image_processor, "patch_size"):
+    if hasattr(
+        processor.image_processor, "patch_size"
+    ):  # config-access-exempt: processor capabilities vary across tokenizer and modality implementations
         image_patch_size = processor.image_processor.patch_size
     else:
         logger.info(f"Using default patch size: {DEFAULT_PATCH_SIZE}")
