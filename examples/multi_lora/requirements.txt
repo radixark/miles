@@ -1,0 +1,2 @@
+tinker==0.39.2
+tinker-cookbook[math-rl]==0.5.9

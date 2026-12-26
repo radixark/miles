@@ -21,22 +21,116 @@ delays (5s / 10s / 20s) without actually waiting.  The trick:
 This lets us simulate 20 seconds of polling in <1ms of real time.
 """
 
+import asyncio
+import inspect
+import json
 import multiprocessing
 import socket
+import subprocess
+import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from typing import Any, NamedTuple
 from unittest.mock import patch
 
 import httpx
+import orjson
 import pytest
+import ray
+from tests.fast.import_isolation_utils import run_with_blocked_imports
+from tests.fast.utils.fake_ray_ids import fake_ray_node_id
 
-from miles.utils.http_utils import _post, wait_for_server_ready
+from miles.utils import http_utils
+from miles.utils.args.component_rollout import InferenceRuntimeMutState
+from miles.utils.http_utils import (
+    MILES_PREFER_IPV6_ENV,
+    NO_RETRY_HEADER,
+    GeneralHttpClientProvider,
+    resolve_ip,
+    wait_for_server_ready,
+    wait_tcp_ready_async,
+)
 
 
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+async def test_post_does_not_retry_permanent_client_errors(status, streaming):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(status, stream=_ResponseStream(b"invalid request"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(httpx.HTTPStatusError, match=rf"{status}.*invalid request"):
+            await http_utils._post(
+                client, "http://engine/generate", {}, response_decoder=_decode_json if streaming else None
+            )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_post_does_not_retry_when_no_retry_header_is_set(streaming):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(
+            502,
+            headers={NO_RETRY_HEADER: "false"},
+            stream=_ResponseStream(b"backend lost"),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(httpx.HTTPStatusError, match=r"502.*backend lost"):
+            await http_utils._post(
+                client, "http://session/v1/chat/completions", {}, response_decoder=_decode_json if streaming else None
+            )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("status", [408, 429, 503])
+async def test_post_still_retries_transient_responses(status, streaming, monkeypatch):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(status if len(calls) == 1 else 200, stream=_ResponseStream(b'{"ok": true}'))
+
+    async def no_wait(_):
+        pass
+
+    monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        assert await http_utils._post(
+            client, "http://engine/generate", {}, response_decoder=_decode_json if streaming else None
+        ) == {"ok": True}
+    assert len(calls) == 2
+
+
+class _ResponseStream(httpx.AsyncByteStream):
+    def __init__(self, body: bytes):
+        self.body = body
+
+    async def __aiter__(self):
+        yield self.body
+
+
+async def _decode_json(response):
+    await response.aread()
+    return response.json()
 
 
 def _listen_after_delay(host: str, port: int, delay: float, stop_event: threading.Event):
@@ -48,6 +142,90 @@ def _listen_after_delay(host: str, port: int, delay: float, stop_event: threadin
     srv.listen(1)
     stop_event.wait()
     srv.close()
+
+
+def _addrinfo_of(records: dict[int, list[str]]):
+    def _getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        ips = records.get(family)
+        if not ips:
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        return [(family, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in ips]
+
+    return _getaddrinfo
+
+
+def _refuse_lookup(*_args, **_kwargs):
+    raise AssertionError("a name lookup ran for a host that needs none")
+
+
+class TestResolveIp:
+    def test_an_ipv4_literal_passes_through_without_a_lookup(self, monkeypatch):
+        """A literal already is what a socket address parser wants, so resolving it would only add a failure mode."""
+        monkeypatch.setattr(socket, "getaddrinfo", _refuse_lookup)
+
+        assert resolve_ip("10.0.0.7") == "10.0.0.7"
+
+    def test_a_wildcard_literal_passes_through(self, monkeypatch):
+        """Kubernetes binds every command worker on the wildcard, which no lookup could produce."""
+        monkeypatch.setattr(socket, "getaddrinfo", _refuse_lookup)
+
+        assert resolve_ip("0.0.0.0") == "0.0.0.0"
+        assert resolve_ip("::") == "[::]"
+
+    def test_an_ipv6_literal_keeps_its_brackets(self, monkeypatch):
+        """A socket address parser needs the brackets to tell the address from the port."""
+        monkeypatch.setattr(socket, "getaddrinfo", _refuse_lookup)
+
+        assert resolve_ip("[fd00::7]") == "[fd00::7]"
+        assert resolve_ip("fd00::7") == "[fd00::7]"
+
+    def test_a_hostname_resolves_to_its_first_non_loopback_address(self, monkeypatch):
+        """Ray hands out the hostname a slurm node was started with, and the router cannot bind on a name."""
+        monkeypatch.delenv(MILES_PREFER_IPV6_ENV, raising=False)
+        monkeypatch.setattr(socket, "getaddrinfo", _addrinfo_of({socket.AF_INET: ["127.0.1.1", "10.0.0.7"]}))
+
+        assert resolve_ip("node1234") == "10.0.0.7"
+
+    def test_ipv4_is_the_only_family_by_default(self, monkeypatch):
+        """A dual-stack name binds the v4 address unless the deployment asks for v6."""
+        monkeypatch.delenv(MILES_PREFER_IPV6_ENV, raising=False)
+        monkeypatch.setattr(
+            socket, "getaddrinfo", _addrinfo_of({socket.AF_INET: ["10.0.0.7"], socket.AF_INET6: ["fd00::7"]})
+        )
+
+        assert resolve_ip("node1234") == "10.0.0.7"
+
+    def test_ipv6_is_preferred_when_the_environment_asks_for_it(self, monkeypatch):
+        """MILES_PREFER_IPV6 picks the v6 address of a dual-stack name."""
+        monkeypatch.setenv(MILES_PREFER_IPV6_ENV, "1")
+        monkeypatch.setattr(
+            socket, "getaddrinfo", _addrinfo_of({socket.AF_INET: ["10.0.0.7"], socket.AF_INET6: ["fd00::7"]})
+        )
+
+        assert resolve_ip("node1234") == "[fd00::7]"
+
+    def test_a_v6_only_request_never_falls_back_to_v4(self, monkeypatch):
+        """A deployment that asked for v6 has a v4 that does not route, so a silent v4 bind would be unreachable."""
+        monkeypatch.setenv(MILES_PREFER_IPV6_ENV, "1")
+        monkeypatch.setattr(socket, "getaddrinfo", _addrinfo_of({socket.AF_INET: ["10.0.0.7"]}))
+
+        with pytest.raises(socket.gaierror):
+            resolve_ip("node1234")
+
+    def test_a_name_that_only_reaches_loopback_fails_loudly(self, monkeypatch):
+        """Binding on loopback would start a router nothing else can reach, so the launch must fail instead."""
+        monkeypatch.delenv(MILES_PREFER_IPV6_ENV, raising=False)
+        monkeypatch.setattr(socket, "getaddrinfo", _addrinfo_of({socket.AF_INET: ["127.0.1.1"]}))
+
+        with pytest.raises(RuntimeError, match="node1234"):
+            resolve_ip("node1234")
+
+    def test_an_unknown_name_fails_loudly(self, monkeypatch):
+        """An unresolvable name has no address to bind, so the lookup error propagates as is."""
+        monkeypatch.setattr(socket, "getaddrinfo", _addrinfo_of({}))
+
+        with pytest.raises(socket.gaierror):
+            resolve_ip("node1234")
 
 
 # ---------------------------------------------------------------------------
@@ -102,6 +280,44 @@ class TestWaitForServerReady:
 
         with pytest.raises(RuntimeError, match="process died"):
             wait_for_server_ready("127.0.0.1", port, process=proc, timeout=5)
+
+    def test_raises_when_subprocess_dies(self) -> None:
+        """Subprocess exits before port is ready and raises immediately."""
+        process: subprocess.Popen[bytes] = subprocess.Popen([sys.executable, "-c", "raise SystemExit(2)"])
+        process.wait(timeout=5)
+
+        with pytest.raises(RuntimeError, match="process died"):
+            wait_for_server_ready("127.0.0.1", 0, process=process, timeout=5)
+
+    def test_waits_for_a_live_subprocess_to_open_its_port(self) -> None:
+        """A still-running subprocess counts as alive, so a port opened later is awaited."""
+        port = _find_free_port()
+        stop = threading.Event()
+        process: subprocess.Popen[bytes] = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        listener = threading.Thread(target=_listen_after_delay, args=("127.0.0.1", port, 1.0, stop))
+        listener.daemon = True
+        listener.start()
+
+        try:
+            wait_for_server_ready("127.0.0.1", port, process=process, timeout=10)
+            assert process.poll() is None
+        finally:
+            stop.set()
+            process.kill()
+            process.wait(timeout=5)
+
+    def test_raises_when_subprocess_exits_while_waiting_for_port(self) -> None:
+        """A subprocess alive at the first poll but exiting later fails as a dead process."""
+        port = _find_free_port()
+        process: subprocess.Popen[bytes] = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])
+
+        try:
+            assert process.poll() is None
+            with pytest.raises(RuntimeError, match="process died"):
+                wait_for_server_ready("127.0.0.1", port, process=process, timeout=30)
+        finally:
+            process.kill()
+            process.wait(timeout=5)
 
 
 # ---------------------------------------------------------------------------
@@ -197,66 +413,656 @@ class TestWaitForServerReadySimulatedDelays:
         assert fake_time[0] >= timeout
 
 
-class _FakeResponse:
-    """Minimal stand-in for an httpx.Response that always succeeds."""
+class _FakeWriter:
+    """Minimal stand-in for the writer half of an opened connection."""
 
-    def raise_for_status(self):
+    def __init__(self) -> None:
+        self.closed: bool = False
+        self.wait_closed_awaited: bool = False
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        self.wait_closed_awaited = True
+
+
+class TestWaitTcpReadyAsync:
+    async def test_retries_the_timeout_exception_exported_by_asyncio(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Python 3.10's distinct asyncio timeout must be treated as a refused attempt."""
+
+        class LegacyAsyncioTimeout(Exception):
+            pass
+
+        attempts = 0
+        writer = _FakeWriter()
+
+        async def fake_wait_for(awaitable: Any, *, timeout: float) -> tuple[object, _FakeWriter]:
+            nonlocal attempts
+            awaitable.close()
+            attempts += 1
+            if attempts == 1:
+                raise LegacyAsyncioTimeout
+            return object(), writer
+
+        monkeypatch.setattr(http_utils.asyncio, "TimeoutError", LegacyAsyncioTimeout)
+        monkeypatch.setattr(http_utils.asyncio, "wait_for", fake_wait_for)
+        monkeypatch.setattr(http_utils, "_CONNECT_RETRY_INTERVAL_SECONDS", 0)
+
+        await wait_tcp_ready_async("127.0.0.1", 23456, timeout=30)
+
+        assert attempts == 2
+        assert writer.wait_closed_awaited
+
+    async def test_a_successful_probe_waits_until_its_writer_is_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A successful probe returns only after its connection writer finishes closing."""
+        writer = _FakeWriter()
+
+        async def fake_open_connection(host: str, port: int) -> tuple[object, _FakeWriter]:
+            return object(), writer
+
+        monkeypatch.setattr(http_utils.asyncio, "open_connection", fake_open_connection)
+
+        await wait_tcp_ready_async("127.0.0.1", 23456, timeout=30)
+
+        assert writer.closed
+        assert writer.wait_closed_awaited
+
+    async def test_keeps_retrying_until_the_port_accepts(self, monkeypatch):
+        """Readiness depends on the endpoint alone, retrying while it refuses connections."""
+        attempts: list[tuple[str, int]] = []
+        writer = _FakeWriter()
+
+        async def fake_open_connection(host, port):
+            attempts.append((host, port))
+            if len(attempts) < 3:
+                raise OSError("Connection refused")
+            return object(), writer
+
+        monkeypatch.setattr(http_utils, "_CONNECT_RETRY_INTERVAL_SECONDS", 0)
+        monkeypatch.setattr(http_utils.asyncio, "open_connection", fake_open_connection)
+
+        await wait_tcp_ready_async("[2001:db8::7]", 23456, timeout=30)
+
+        assert attempts == [("2001:db8::7", 23456)] * 3
+        assert writer.closed
+
+    async def test_gives_up_when_the_deadline_passes(self, monkeypatch):
+        """A port that never opens fails with a timeout instead of blocking forever."""
+
+        async def fake_open_connection(host, port):
+            raise OSError("Connection refused")
+
+        monkeypatch.setattr(http_utils, "_CONNECT_RETRY_INTERVAL_SECONDS", 0)
+        monkeypatch.setattr(http_utils.asyncio, "open_connection", fake_open_connection)
+
+        with pytest.raises(RuntimeError, match="Server at 127.0.0.1:23456 not ready after 0.05s"):
+            await wait_tcp_ready_async("127.0.0.1", 23456, timeout=0.05)
+
+    async def test_a_connection_that_never_answers_is_one_refused_attempt(self, monkeypatch):
+        """A syn that hangs must not hold the whole budget; each attempt has its own small timeout."""
+        attempts: list[tuple[str, int]] = []
+
+        async def fake_open_connection(host, port):
+            attempts.append((host, port))
+            await asyncio.sleep(10)
+
+        monkeypatch.setattr(http_utils, "_CONNECT_ATTEMPT_TIMEOUT_SECONDS", 0.01)
+        monkeypatch.setattr(http_utils, "_CONNECT_RETRY_INTERVAL_SECONDS", 0)
+        monkeypatch.setattr(http_utils.asyncio, "open_connection", fake_open_connection)
+
+        with pytest.raises(RuntimeError, match="not ready"):
+            await wait_tcp_ready_async("127.0.0.1", 23456, timeout=0.05)
+
+        assert len(attempts) > 1
+
+    async def test_it_returns_once_the_port_accepts(self):
+        """The async probe must still answer the question the blocking one answered."""
+
+        async def _close_immediately(reader, writer) -> None:
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(_close_immediately, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        try:
+            await asyncio.wait_for(wait_tcp_ready_async("127.0.0.1", port, timeout=5), timeout=5)
+        finally:
+            server.close()
+            await asyncio.wait_for(server.wait_closed(), timeout=5)
+
+    async def test_a_closed_port_leaves_the_event_loop_free(self):
+        """The blocking probe froze the whole startup loop for up to two minutes per router."""
+        ticks = 0
+
+        async def _tick() -> None:
+            nonlocal ticks
+            for _ in range(5):
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        ticker = asyncio.create_task(_tick())
+        with pytest.raises(RuntimeError, match="not ready after"):
+            await wait_tcp_ready_async("127.0.0.1", _find_free_port(), timeout=1.2)
+        await asyncio.wait_for(ticker, timeout=1)
+
+        assert ticks == 5
+
+    async def test_it_gives_up_when_the_deadline_passes(self):
+        """A port that never opens must fail the caller rather than be awaited forever."""
+        port = _find_free_port()
+
+        with pytest.raises(RuntimeError, match=f"Server at 127.0.0.1:{port} not ready after 0.2s"):
+            await wait_tcp_ready_async("127.0.0.1", port, timeout=0.2)
+
+    async def test_a_bracketed_ipv6_host_is_unwrapped_before_connecting(self):
+        """Addresses come in wrapped for urls, and the socket layer rejects the brackets."""
+        connected: list[str] = []
+
+        async def _fake_open_connection(host: str, port: int):
+            connected.append(host)
+            raise ConnectionRefusedError
+
+        with patch("miles.utils.http_utils.asyncio.open_connection", side_effect=_fake_open_connection):
+            with pytest.raises(RuntimeError):
+                await wait_tcp_ready_async("[::1]", 23456, timeout=0.01)
+
+        assert connected == ["::1"]
+
+
+class TestGeneralHttpClientProvider:
+    """The provider hands out one httpx client per event loop."""
+
+    async def test_the_same_loop_gets_the_same_client(self):
+        """Two calls on one loop must share one connection pool."""
+        assert GeneralHttpClientProvider.client() is GeneralHttpClientProvider.client()
+
+    async def test_a_different_loop_gets_a_different_client(self):
+        """A client's connections belong to the loop that opened them; reusing it elsewhere fails."""
+        mine = GeneralHttpClientProvider.client()
+        others: list[object] = []
+
+        async def _on_the_other_loop():
+            return GeneralHttpClientProvider.client()
+
+        thread = threading.Thread(target=lambda: others.append(asyncio.run(_on_the_other_loop())))
+        thread.start()
+        thread.join(timeout=10)
+
+        assert others and others[0] is not mine
+
+    def test_calling_it_off_loop_fails_loudly(self):
+        """Building the client outside a loop would bind it to whichever loop ran next."""
+        with pytest.raises(RuntimeError):
+            GeneralHttpClientProvider.client()
+
+    async def test_the_client_has_no_read_timeout_but_finite_connect_write_and_pool_deadlines(self):
+        """A weight-update request blocks until the collective forms, but a stuck peer, a full send
+        buffer or an exhausted pool must never block a control-path caller forever."""
+        timeout = GeneralHttpClientProvider.client().timeout
+
+        assert timeout.read is None
+        assert timeout.connect == 10.0
+        assert timeout.write == 60.0
+        assert timeout.pool == 60.0
+
+    async def test_the_pool_is_configured_without_a_connection_cap(self):
+        """A capped pool queues the last requests behind the collective waiting for them."""
+        assert GeneralHttpClientProvider._LIMITS.max_connections is None
+        assert GeneralHttpClientProvider._LIMITS.max_keepalive_connections is None
+
+    async def test_more_requests_than_httpxs_default_cap_reach_the_server_at_once(self):
+        """101 engines must all arrive before the caller joins the collective, and httpx caps
+        connections at 100 by default."""
+        num_requests = 101
+        arrived = _ArrivalGate()
+        server = _BlockingHttpServer(arrived)
+
+        try:
+            client = GeneralHttpClientProvider.client()
+            requests = [asyncio.create_task(client.get(server.url)) for _ in range(num_requests)]
+
+            deadline = time.monotonic() + 60
+            while arrived.count < num_requests:
+                assert time.monotonic() < deadline, (
+                    f"only {arrived.count}/{num_requests} requests reached the server; the rest are "
+                    "queued behind the connection cap"
+                )
+                await asyncio.sleep(0.01)
+
+            arrived.release()
+            assert [response.status_code for response in await asyncio.gather(*requests)] == [200] * num_requests
+        finally:
+            arrived.release()
+            server.close()
+
+
+class TestGeneralHttpClientTimeoutPolicy:
+    """Only the read deadline of the shared client may be unbounded."""
+
+    async def test_read_is_the_only_deadline_left_unbounded(self):
+        """A peer that stops draining the socket must not be able to block a caller forever."""
+        timeout = GeneralHttpClientProvider.client().timeout
+
+        assert [name for name, seconds in timeout.as_dict().items() if seconds is None] == ["read"]
+
+    async def test_the_bounded_deadlines_are_positive_and_small_enough_to_fire(self):
+        """A zero deadline fails every request and an astronomical one is no deadline at all."""
+        deadlines = GeneralHttpClientProvider.client().timeout.as_dict()
+
+        for name in ("connect", "write", "pool"):
+            assert deadlines[name] is not None and 0 < deadlines[name] <= 300, name
+
+    async def test_the_bounded_deadlines_track_the_class_constants(self):
+        """Retuning a timeout constant must move the client's deadline instead of silently desyncing."""
+        timeout = GeneralHttpClientProvider.client().timeout
+
+        assert timeout.connect == GeneralHttpClientProvider._CONNECT_TIMEOUT
+        assert timeout.write == GeneralHttpClientProvider._WRITE_TIMEOUT
+        assert timeout.pool == GeneralHttpClientProvider._POOL_TIMEOUT
+
+    async def test_every_request_carries_the_bounded_deadlines_down_to_the_transport(self):
+        """Deadlines bound a stuck peer only if httpx hands them to the transport on each request."""
+        recorded = _RecordingTransport()
+        timeout = GeneralHttpClientProvider.client().timeout
+
+        async with httpx.AsyncClient(timeout=timeout, transport=recorded) as client:
+            await client.post("http://weight-update.invalid/update_weights", json={})
+
+        assert recorded.deadlines == timeout.as_dict()
+        assert recorded.deadlines["write"] is not None
+        assert recorded.deadlines["pool"] is not None
+
+    async def test_a_client_built_on_another_loop_keeps_the_same_deadlines(self):
+        """Every event loop gets a fresh client, and each one must carry the same timeout policy."""
+        mine = GeneralHttpClientProvider.client().timeout.as_dict()
+        theirs: list[dict[str, float | None]] = []
+
+        async def _on_the_other_loop() -> dict[str, float | None]:
+            return GeneralHttpClientProvider.client().timeout.as_dict()
+
+        thread = threading.Thread(target=lambda: theirs.append(asyncio.run(_on_the_other_loop())))
+        thread.start()
+        thread.join(timeout=10)
+
+        assert theirs == [mine]
+
+
+class _ArrivalGate:
+    def __init__(self):
+        self.count = 0
+        self._lock = threading.Lock()
+        self._released = threading.Event()
+
+    def wait_for_release(self) -> None:
+        with self._lock:
+            self.count += 1
+        self._released.wait(timeout=60)
+
+    def release(self) -> None:
+        self._released.set()
+
+
+class _BlockingHttpServer:
+    def __init__(self, gate: _ArrivalGate):
+        handler = self._make_handler(gate)
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}/health_generate"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    @staticmethod
+    def _make_handler(gate: _ArrivalGate):
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                gate.wait_for_release()
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        return _Handler
+
+
+class _RecordingTransport(httpx.AsyncBaseTransport):
+    def __init__(self) -> None:
+        self.deadlines: dict[str, float | None] | None = None
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.deadlines = request.extensions["timeout"]
+        return httpx.Response(200)
+
+
+class TestDistributedPostActors:
+    def test_the_poster_actor_is_constructed_with_keyword_arguments(self, monkeypatch):
+        """A positional handoff silently binds to the wrong parameter once the actor grows another one."""
+        recorded: list[tuple[tuple, dict]] = []
+
+        class _FakeActorClass:
+            def options(self, **_options):
+                return self
+
+            def remote(self, *call_args, **call_kwargs):
+                recorded.append((call_args, call_kwargs))
+                return object()
+
+        monkeypatch.setattr(ray, "nodes", lambda: [{"NodeID": fake_ray_node_id(0), "Alive": True}])
+        monkeypatch.setattr(ray, "remote", lambda _cls: _FakeActorClass())
+        monkeypatch.setattr(http_utils, "_post_actors", [])
+        monkeypatch.setattr(http_utils, "_client_concurrency", 7)
+
+        http_utils._init_ray_distributed_post(SimpleNamespace(num_gpus_per_node=2))
+
+        assert recorded == [((), {"concurrency": 8})] * 2
+
+
+class _PosterActorInit(NamedTuple):
+    actor_class: type
+    calls: list[tuple[tuple, dict]]
+
+
+class _RecordingRemoteActorClass:
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple, dict]] = []
+
+    def options(self, **_options: Any) -> "_RecordingRemoteActorClass":
+        return self
+
+    def remote(self, *call_args: Any, **call_kwargs: Any) -> object:
+        self.calls.append((call_args, call_kwargs))
+        return object()
+
+
+def _run_init_ray_distributed_post(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    num_gpus_per_node: int = 1,
+    client_concurrency: int = 7,
+    nodes: list[dict] | None = None,
+) -> _PosterActorInit:
+    captured: dict[str, type] = {}
+    remote_actor_class = _RecordingRemoteActorClass()
+
+    def _fake_remote(cls: type) -> _RecordingRemoteActorClass:
+        captured["actor_class"] = cls
+        return remote_actor_class
+
+    monkeypatch.setattr(ray, "nodes", lambda: nodes or [{"NodeID": fake_ray_node_id(0), "Alive": True}])
+    monkeypatch.setattr(ray, "remote", _fake_remote)
+    monkeypatch.setattr(http_utils, "_post_actors", [])
+    monkeypatch.setattr(http_utils, "_client_concurrency", client_concurrency)
+
+    http_utils._init_ray_distributed_post(SimpleNamespace(num_gpus_per_node=num_gpus_per_node))
+
+    return _PosterActorInit(actor_class=captured["actor_class"], calls=remote_actor_class.calls)
+
+
+@pytest.mark.asyncio
+async def test_distributed_post_decodes_stream_in_poster_actor(monkeypatch):
+    actor = _run_init_ray_distributed_post(monkeypatch).actor_class(concurrency=1)
+    await actor._client.aclose()
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, stream=_ResponseStream(b'{"ok": true}'))
+
+    def refuse_local_fallback():
+        pytest.fail("distributed decoding unexpectedly fell back to the local client")
+
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [SimpleNamespace(do_post=SimpleNamespace(remote=actor.do_post))])
+    monkeypatch.setattr(http_utils, "_rollout_client", refuse_local_fallback)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        actor._client = client
+        assert await http_utils.post(
+            "http://engine/generate",
+            {"prompt": "hello"},
+            headers={"Authorization": "Bearer test-key"},
+            response_decoder=_decode_json,
+            response_timeout=1,
+        ) == {"ok": True}
+    assert len(requests) == 1
+    assert requests[0].headers["Authorization"] == "Bearer test-key"
+    assert requests[0].content == b'{"prompt":"hello"}'
+
+
+@pytest.mark.asyncio
+async def test_distributed_post_propagates_no_retry_status_error_without_local_fallback(monkeypatch):
+    actor = _run_init_ray_distributed_post(monkeypatch).actor_class(concurrency=1)
+    await actor._client.aclose()
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(502, headers={NO_RETRY_HEADER: "false"}, stream=_ResponseStream(b"backend lost"))
+
+    async def remote_do_post(*args, **kwargs):
+        try:
+            return await actor.do_post(*args, **kwargs)
+        except Exception as exc:
+            # Round-trip through Ray's exception serializer just like an out-of-process poster actor.
+            task_error = ray.exceptions.RayTaskError("do_post", str(exc), exc)
+            raise ray.exceptions.RayTaskError.from_bytes(task_error.to_bytes()).as_instanceof_cause() from None
+
+    def refuse_local_fallback():
+        pytest.fail("no-retry status error unexpectedly fell back to the local client")
+
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [SimpleNamespace(do_post=SimpleNamespace(remote=remote_do_post))])
+    monkeypatch.setattr(http_utils, "_rollout_client", refuse_local_fallback)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        actor._client = client
+        with pytest.raises(httpx.HTTPStatusError, match=r"502.*backend lost") as exc_info:
+            await http_utils.post("http://session/v1/chat/completions", {"messages": []})
+    assert exc_info.value.response.status_code == 502
+    assert exc_info.value.response.headers.get(NO_RETRY_HEADER) == "false"
+    assert exc_info.value.response.text == "backend lost"
+    assert len(requests) == 1
+
+
+class TestPosterActorKeywordOnlyConstruction:
+    def test_the_poster_actor_refuses_a_positional_concurrency(self, monkeypatch):
+        """Constructing the poster actor positionally must fail so a later parameter cannot silently steal the slot."""
+        actor_class = _run_init_ray_distributed_post(monkeypatch).actor_class
+
+        with pytest.raises(TypeError):
+            actor_class(7)
+
+    def test_every_poster_actor_constructor_parameter_is_keyword_only(self, monkeypatch):
+        """No poster actor constructor parameter may be positionally bindable."""
+        actor_class = _run_init_ray_distributed_post(monkeypatch).actor_class
+
+        parameters = list(inspect.signature(actor_class.__init__).parameters.values())[1:]
+
+        assert [parameter.kind for parameter in parameters] == [inspect.Parameter.KEYWORD_ONLY] * len(parameters)
+        assert parameters
+
+    def test_the_recorded_poster_keywords_bind_to_the_actor_constructor(self, monkeypatch):
+        """The keywords the call site sends must name real poster actor constructor parameters."""
+        init = _run_init_ray_distributed_post(monkeypatch)
+        signature = inspect.signature(init.actor_class.__init__)
+
+        for call_args, call_kwargs in init.calls:
+            assert call_args == ()
+            signature.bind(object(), *call_args, **call_kwargs)
+
+    def test_the_poster_actor_is_constructed_by_keyword_on_every_node_slot(self, monkeypatch):
+        """Every actor created across nodes and per-node slots receives its concurrency by keyword."""
+        init = _run_init_ray_distributed_post(
+            monkeypatch,
+            num_gpus_per_node=2,
+            client_concurrency=10,
+            nodes=[{"NodeID": fake_ray_node_id(0), "Alive": True}, {"NodeID": fake_ray_node_id(1), "Alive": True}],
+        )
+
+        assert init.calls == [((), {"concurrency": 6})] * 4
+
+
+class TestInitHttpClientConcurrency:
+    def _args(self, *, engine_count: int = 0, eval_engine_count: int = 0, eval_uses_snapshots: bool = True):
+        return SimpleNamespace(
+            inference_runtime_mut_state=InferenceRuntimeMutState(
+                engine_count=engine_count, eval_engine_count=eval_engine_count
+            ),
+            eval_uses_snapshots=eval_uses_snapshots,
+            check_weight_update_replay_dir=None,
+            sglang_server_concurrency=512,
+            use_distributed_post=False,
+        )
+
+    def _init(self, monkeypatch, args):
+        monkeypatch.setattr(http_utils, "_http_clients", {})
+        monkeypatch.setattr(http_utils, "_client_concurrency", 0)
+        http_utils.init_http_client(args)
+
+        async def _create_client() -> httpx.AsyncClient | None:
+            if http_utils._client_concurrency == 0:
+                return None
+            client = http_utils._rollout_client()
+            await client.aclose()
+            return client
+
+        return http_utils._client_concurrency, asyncio.run(_create_client())
+
+    def test_external_snapshot_eval_without_in_job_gpus_gets_one_engine_of_connections(self, monkeypatch):
+        concurrency, client = self._init(monkeypatch, self._args())
+        assert client is not None
+        assert concurrency == 512
+
+    def test_train_only_eval_fleet_sizes_the_pool_from_the_fleet(self, monkeypatch):
+        args = self._args(eval_engine_count=4 // 2)
+        concurrency, client = self._init(monkeypatch, args)
+        assert client is not None
+        assert concurrency == 512 * 4 // 2
+
+    def test_in_job_gpu_sizing_is_unchanged(self, monkeypatch):
+        args = self._args(engine_count=8 // 2, eval_uses_snapshots=False)
+        concurrency, _ = self._init(monkeypatch, args)
+        assert concurrency == 512 * 8 // 2
+
+    def test_no_client_without_gpus_or_snapshot_eval(self, monkeypatch):
+        _, client = self._init(monkeypatch, self._args(eval_uses_snapshots=False))
+        assert client is None
+
+
+def test_http_utilities_import_without_router_logging_initialization() -> None:
+    """General HTTP helpers remain available without importing the router logging dependency graph."""
+    run_with_blocked_imports(
+        blocked_prefixes=("miles.utils.logging_utils",),
+        script="""
+from miles.utils.http_utils import wrap_ipv6
+assert wrap_ipv6("::1") == "[::1]"
+assert wrap_ipv6("127.0.0.1") == "127.0.0.1"
+""",
+    )
+
+
+class TestDecodeResponseJson:
+    def test_uses_orjson_only_at_or_above_threshold(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        orjson_calls: list[int] = []
+        real_loads = orjson.loads
+
+        def spy_loads(content):
+            orjson_calls.append(len(content))
+            return real_loads(content)
+
+        monkeypatch.setattr(http_utils.orjson, "loads", spy_loads)
+
+        small_payload = {"ok": True, "text": "hi"}
+        small_resp = httpx.Response(200, content=json.dumps(small_payload).encode("utf-8"))
+        assert len(small_resp.content) < http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES
+        assert http_utils._decode_response_json(small_resp) == small_payload
+        assert orjson_calls == []
+
+        large_payload = {"text": "x" * (http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 1024)}
+        large_resp = httpx.Response(200, content=json.dumps(large_payload).encode("utf-8"))
+        assert len(large_resp.content) >= http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES
+        assert http_utils._decode_response_json(large_resp) == large_payload
+        assert orjson_calls == [len(large_resp.content)]
+
+    @pytest.mark.parametrize("size", [16, http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 64])
+    def test_invalid_json_falls_back_to_response_text_identically_across_sizes(self, size: int) -> None:
+        body = b"not-json-" + b"a" * size
+        resp = httpx.Response(200, content=body)
+        assert http_utils._decode_response_json(resp) == resp.text
+
+    @pytest.mark.parametrize("size", [16, http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 64])
+    def test_invalid_utf8_raises_unicode_decode_error_identically_across_sizes(self, size: int) -> None:
+        # Both small and large paths must raise UnicodeDecodeError so _post retries them identically.
+        bad_utf8 = b'{"s": "' + b"\xff" * size + b'"}'
+        resp = httpx.Response(200, content=bad_utf8)
+        with pytest.raises(UnicodeDecodeError):
+            http_utils._decode_response_json(resp)
+
+    def test_non_strict_large_json_with_utf8_bom_falls_back_to_stdlib_json(self) -> None:
+        payload = {"text": "y" * http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES}
+        bom_bytes = b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8")
+        resp = httpx.Response(200, content=bom_bytes)
+        assert http_utils._decode_response_json(resp) == payload
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("size", [16, http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 64])
+    async def test_post_retries_transient_non_utf8_reply_regardless_of_size(
+        self, size: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = []
+        valid_payload = {"text": "z" * size}
+
+        def respond(request):
+            calls.append(request)
+            if len(calls) == 1:
+                return httpx.Response(200, content=b'{"s": "' + b"\xff" * size + b'"}')
+            return httpx.Response(200, content=json.dumps(valid_payload).encode("utf-8"))
+
+        async def no_wait(_):
+            pass
+
+        monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            assert await http_utils._post(client, "http://engine/generate", {}) == valid_payload
+        assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError])
+async def test_generation_is_not_replayed_after_lost_reply(error, monkeypatch):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        raise error("lost response", request=request)
+
+    async def no_wait(_):
         pass
 
-    def json(self):
-        return {"ok": True}
-
-
-class _FakeClient:
-    """Async httpx-like client whose POST raises a configured error N times."""
-
-    def __init__(self, error, fail_times):
-        self._error = error
-        self._fail_times = fail_times
-        self.calls = 0
-
-    async def post(self, url, json=None, headers=None):
-        self.calls += 1
-        if self.calls <= self._fail_times:
-            raise self._error
-        return _FakeResponse()
+    monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(error):
+            await http_utils._post(client, "http://engine/v1/generate/?a=1", {}, max_retries=2)
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_non_idempotent_does_not_retry_post_send_error():
-    """A post-send error on a non-idempotent call must not retry (no double-generate)."""
-    client = _FakeClient(httpx.ReadTimeout("server still generating"), fail_times=99)
-    with patch("miles.utils.http_utils.asyncio.sleep"):
-        with pytest.raises(httpx.ReadTimeout):
-            await _post(client, "http://x/generate", {"input_ids": [1]}, max_retries=60, idempotent=False)
-    assert client.calls == 1, "non-idempotent /generate must not re-send after a post-send error"
+async def test_generation_actor_failure_does_not_fall_back_to_local(monkeypatch):
+    class Actor:
+        class do_post:
+            @staticmethod
+            async def remote(*args, **kwargs):
+                raise RuntimeError("lost actor reply")
 
-
-@pytest.mark.asyncio
-async def test_non_idempotent_still_retries_connect_error():
-    """A pre-send connection error is safe to retry even for non-idempotent calls."""
-    client = _FakeClient(httpx.ConnectError("connection refused"), fail_times=3)
-    with patch("miles.utils.http_utils.asyncio.sleep"):
-        out = await _post(client, "http://x/generate", {"input_ids": [1]}, max_retries=60, idempotent=False)
-    assert out == {"ok": True}
-    assert client.calls == 4, "should retry the 3 connect failures then succeed"
-
-
-@pytest.mark.asyncio
-async def test_idempotent_retries_post_send_error():
-    """Idempotent calls keep the original behaviour: retry any HTTP error."""
-    client = _FakeClient(httpx.ReadTimeout("transient"), fail_times=2)
-    with patch("miles.utils.http_utils.asyncio.sleep"):
-        out = await _post(client, "http://x/health", {}, max_retries=60, idempotent=True)
-    assert out == {"ok": True}
-    assert client.calls == 3, "idempotent path should retry the 2 failures then succeed"
-
-
-@pytest.mark.asyncio
-async def test_programming_error_is_not_retried():
-    """Non-HTTP errors (e.g. a bug) must fail fast, not retry max_retries times."""
-    client = _FakeClient(ValueError("bug"), fail_times=99)
-    with patch("miles.utils.http_utils.asyncio.sleep"):
-        with pytest.raises(ValueError):
-            await _post(client, "http://x/health", {}, max_retries=60, idempotent=True)
-    assert client.calls == 1, "a programming error must not be retried"
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [Actor()])
+    monkeypatch.setattr(http_utils, "_rollout_client", lambda: pytest.fail("unexpected replay"))
+    with pytest.raises(RuntimeError, match="lost actor reply"):
+        await http_utils.post("http://engine/generate", {})

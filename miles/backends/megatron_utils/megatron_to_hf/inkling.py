@@ -48,13 +48,25 @@ class _PieceAccumulator:
 _ACC = _PieceAccumulator()
 
 
+def inkling_piece_group(name: str) -> str | None:
+    """The HF tensor ``name`` is one piece of (``_ACC``'s groups), or None."""
+    m = re.match(r"decoder\.layers\.(\d+)\.(.+)", strip_param_name_prefix(name))
+    if m is None:
+        return None
+    layer, rest = m.groups()
+    if rest in ("mlp.router.weight", "mlp.router.shared_gate"):
+        return f"inkling.{layer}.gate"
+    sm = re.match(r"mlp\.shared_experts\.experts\.\d+\.(linear_fc1|linear_fc2)\.weight", rest)
+    return None if sm is None else f"inkling.{layer}.shared_{sm.group(1)}"
+
+
 def _qkv_tp_size(args):
     try:
         from miles.backends.training_utils.parallel import get_parallel_state
 
         return get_parallel_state().tp.size
     except Exception:
-        return getattr(args, "tensor_model_parallel_size", 1) or 1
+        return args.backend.tensor_model_parallel_size or 1
 
 
 def _qkv_blocks_from_gathered(args, layer_idx: int, param: torch.Tensor):
@@ -206,28 +218,3 @@ def convert_inkling_to_hf(args, name, param):
             return [(hp + "mlp.shared_experts.shared_w2_weight", torch.stack(out, dim=0))]
 
     raise ValueError(f"convert_inkling_to_hf: unhandled param name {name!r} (rest={rest!r})")
-
-
-def get_inkling_atomic_update_groups(args):
-    """Keep each accumulated group in one weight-sync bucket so the accumulator completes before flush."""
-    from ..update_weight.common import AtomicUpdateGroup
-
-    ns = _text_cfg(args)["n_shared_experts"]
-
-    groups = []
-    for which in ("linear_fc1", "linear_fc2"):
-        groups.append(
-            AtomicUpdateGroup(
-                key=f"inkling_shared_{which}",
-                suffixes=tuple(f".mlp.shared_experts.experts.{e}.{which}.weight" for e in range(ns)),
-                optional=True,
-            )
-        )
-    groups.append(
-        AtomicUpdateGroup(
-            key="inkling_gate",
-            suffixes=(".mlp.router.weight", ".mlp.router.shared_gate"),
-            optional=True,
-        )
-    )
-    return groups
