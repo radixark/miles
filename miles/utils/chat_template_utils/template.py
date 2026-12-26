@@ -17,8 +17,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Collection
-from typing import Any, Literal
+from typing import Literal
 
 from huggingface_hub import hf_hub_download
 from jinja2 import TemplateError
@@ -61,30 +60,18 @@ def load_hf_chat_template(model_id: str) -> str:
 
 
 def _dict_arguments(args: Any) -> dict:
-    """Coerce tool_call ``arguments`` to a mapping for HF-Jinja rendering.
-
-    OpenAI wire responses carry ``function.arguments`` as a JSON string; Qwen-family
-    templates expect a mapping and iterate ``arguments|items``. Decode echoed wire
-    strings back to dicts at the render boundary, but never let adversarial args
-    crash render/data-load:
-
-    - already a ``dict`` -> passthrough.
-    - ``str`` -> guarded ``json.loads`` (empty -> ``{}``); a ``JSONDecodeError`` or a
-      value that decodes to a non-dict (list/number) is preserved under
-      ``_raw_arguments`` so it still renders.
-    - ``None`` -> ``{}`` (no arguments).
-    - any other native non-dict -> preserved under ``_raw_arguments``.
-    """
+    """Keep malformed arguments renderable by templates that iterate a mapping."""
+    if args is None or (isinstance(args, str) and not args):
+        return {}
     if isinstance(args, dict):
         return args
     if isinstance(args, str):
         try:
-            decoded = json.loads(args or "{}")
-        except json.JSONDecodeError:
+            decoded = json.loads(args)
+        except (ValueError, RecursionError):
             return {"_raw_arguments": args}
-        return decoded if isinstance(decoded, dict) else {"_raw_arguments": args}
-    if args is None:
-        return {}
+        if isinstance(decoded, dict):
+            return decoded
     return {"_raw_arguments": args}
 
 
@@ -93,9 +80,7 @@ def normalize_tool_arguments(messages: list[dict], format: Literal["dict", "json
     tool_call ``arguments`` to the form the downstream renderer needs (``format`` picks
     the direction; never mutates the input):
     - ``"dict"``: JSON string -> dict, for HF-Jinja templates (they index args as objects).
-      Adversarial args (empty, malformed, or decoding to a non-dict / ``None``) are
-      coerced to a mapping rather than crashing render — see ``_dict_arguments``.
-    - ``"json"``: dict -> JSON string, for the DeepSeek DSML encoders (they ``json.loads`` them).
+    - ``"json"``: dict -> JSON string, for encoders that consume JSON strings directly (DeepSeek DSML, Kimi K3 XTML).
     """
     normalized = copy.deepcopy(messages)
     for msg in normalized:
@@ -115,34 +100,27 @@ def normalize_tool_arguments(messages: list[dict], format: Literal["dict", "json
     return normalized
 
 
-def extract_tool_dicts(tools: list[dict] | None) -> list[dict] | None:
+# Building the adapter generates its schema; every turn canonicalizes tools, so build it once.
+_TOOLS_ADAPTER = TypeAdapter(list[Tool])
+
+
+def extract_tool_dicts(
+    tools: list[dict] | None, *, exclude_unset: bool = False, by_alias: bool = False
+) -> list[dict] | None:
     """Canonicalize tools via Pydantic, returning full Tool model dumps.
 
     Matches SGLang's ``_process_messages`` (``serving_chat.py`` lines 343-344):
     ``tools = [item.model_dump() for item in request.tools]`` — each tool is
     a full ``Tool`` model dump (``{"type": "function", "function": {...}}``).
+    Pass ``exclude_unset=True, by_alias=True`` for chat encoders such as Kimi K3
+    whose serving adapter omits unset optional fields.
     """
     if not tools:
         return None
 
     wrapped = [t if isinstance(t, dict) and "function" in t else {"type": "function", "function": t} for t in tools]
-    validated = TypeAdapter(list[Tool]).validate_python(wrapped)
-    return [tool.model_dump() for tool in validated]
-
-
-def merge_chat_template_kwargs(
-    base: dict[str, Any],
-    overrides: dict[str, Any],
-    *,
-    alias_keys: Collection[str] = (),
-) -> dict[str, Any]:
-    """Merge one config layer, replacing base aliases as a group."""
-    merged = dict(base)
-    if any(key in overrides for key in alias_keys):
-        for key in alias_keys:
-            merged.pop(key, None)
-    merged.update(overrides)
-    return merged
+    validated = _TOOLS_ADAPTER.validate_python(wrapped)
+    return [tool.model_dump(exclude_unset=exclude_unset, by_alias=by_alias) for tool in validated]
 
 
 def apply_chat_template_from_str(
@@ -210,16 +188,20 @@ def apply_chat_template(
             **kwargs,
         )
 
-    if inkling.is_inkling(tokenizer):
+    inkling2 = inkling.is_inkling2(tokenizer)
+    if inkling.is_inkling(tokenizer) or inkling2:
         # the fixed template needs parsed tool-call arguments and handles the
-        # thinking-effort line, tool_calls, and the end-sampling token itself
+        # thinking-effort line, tool_calls, and the end-sampling token itself;
+        # Inkling2 renders no generation prefix (the model emits its own message header)
+        # and, like SGLang's Inkling2 renderer, no inferred function name on tool-call or tool-result headers
+        kwargs.setdefault("tool_name_headers", not inkling2)
         return tokenizer.apply_chat_template(
             normalize_tool_arguments(messages, "dict"),
             chat_template=inkling.fixed_chat_template(),
             tokenize=tokenize,
             tools=extract_tool_dicts(tools),
             return_dict=False,
-            add_generation_prompt=add_generation_prompt,
+            add_generation_prompt=add_generation_prompt and not inkling2,
             **kwargs,
         )
 
