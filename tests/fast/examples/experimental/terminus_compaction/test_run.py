@@ -20,7 +20,7 @@ def args():
         model_dir="/models",
         output_dir="/output",
         session_server_ip="0.0.0.0",
-        router_external_host="trainer.example",
+        session_server_external_host="trainer.example",
         agent_server_url="http://agent.example:11000",
     )
 
@@ -46,7 +46,6 @@ def test_recipe_records_dashboard_traces_and_honors_gpu_count(args, monkeypatch)
 
     assert _value(argv, "--dump-details") == "/output/260101-example/details"
     assert _value(argv, "--num-gpus-per-node") == "8"
-    assert "--use-miles-dashboard" in argv
     assert "--use-rollout-entropy" in argv
     assert "--observe-training-entropy" in argv
     assert "--log-multi-turn" in argv
@@ -64,19 +63,17 @@ def test_agent_runtime_environment_reuses_harbor_adapters(args):
     env = run._extra_env_vars(args)
 
     assert env == {
+        "MILES_DASHBOARD": "1",
         "PYTHONPATH": str(REPO_ROOT / "examples" / "swe-agent-harbor-docker"),
         "AGENT_SERVER_URL": "http://agent.example:11000",
         "AGENT_MODEL_NAME": "model",
         "AGENT_TRIAL_TIMEOUT": "7200",
-        "MILES_ROUTER_EXTERNAL_HOST": "trainer.example",
     }
 
 
 def test_agent_runtime_environment_omits_optional_hosts(args):
-    args.router_external_host = ""
     args.miles_host_ip = ""
 
     env = run._extra_env_vars(args)
 
-    assert "MILES_ROUTER_EXTERNAL_HOST" not in env
     assert "MILES_HOST_IP" not in env

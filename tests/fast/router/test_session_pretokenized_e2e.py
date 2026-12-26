@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 import pytest
 import requests
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.router.session_pretokenized_test_utils import (
     ScriptedBackendTurn,
     ScriptedChatBackend,
@@ -29,6 +30,8 @@ from tests.fast.router.session_pretokenized_test_utils import (
 
 from miles.utils.chat_template_utils import TITOTokenizerType, resolve_fixed_chat_template
 from miles.utils.test_utils.mock_trajectories import LongChainTrajectory, build_trajectory
+
+register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,18 @@ FIXED_TEMPLATE_SMOKE_CONFIGS: tuple[FixedTemplateSmokeConfig, ...] = (
         hf_checkpoint="Qwen/Qwen3.6-35B-A3B",
         chat_template_path=resolve_fixed_chat_template(TITOTokenizerType.QWEN36)[0],
         tito_model=TITOTokenizerType.QWEN36.value,
+    ),
+    FixedTemplateSmokeConfig(
+        name="qwen3.8-small-fixed",
+        hf_checkpoint="Qwen/Qwen3.8-27B",
+        chat_template_path=resolve_fixed_chat_template(TITOTokenizerType.QWEN38_SMALL)[0],
+        tito_model=TITOTokenizerType.QWEN38_SMALL.value,
+    ),
+    FixedTemplateSmokeConfig(
+        name="qwen4-exp-fixed",
+        hf_checkpoint="Qwen/Qwen3.8-Flash-Next",
+        chat_template_path=resolve_fixed_chat_template(TITOTokenizerType.QWEN4_EXP)[0],
+        tito_model=TITOTokenizerType.QWEN4_EXP.value,
     ),
     FixedTemplateSmokeConfig(
         name="qwen3-thinking2507-fixed",

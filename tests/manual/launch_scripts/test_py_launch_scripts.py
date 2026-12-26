@@ -55,21 +55,41 @@ def _nemotron_checkpoint(sandbox: Path) -> dict[str, object]:
 
 
 _SCRIPTS_WHOSE_DEFAULTS_ARE_UNSUPPORTED: dict[str, Callable[[Path], dict[str, object]]] = {
+    "scripts/amd/run_glm5_2_744b_a40b.py": lambda sandbox: _glm_checkpoint(sandbox, "GLM-5.2_5layer", 5),
     "scripts/run_deepseek_v4.py": lambda sandbox: {"model_name": "DeepSeek-V4-Flash-FP8-4layer"},
+    # convert_checkpoint locks a file under model_dir, which must be writable while recording
+    "scripts/run_deepseek_v4_1.py": lambda sandbox: {
+        "model_name": "DeepSeek-V4.1-Flash-1214",
+        "model_dir": str(sandbox / "models"),
+    },
+    "scripts/run_ergo.py": lambda sandbox: {"model_dir": str(sandbox / "models")},
     "scripts/run_glm5_744b_a40b.py": lambda sandbox: _glm_checkpoint(sandbox, "GLM-5", 78),
     "scripts/run_glm5_2_744b_a40b.py": lambda sandbox: _glm_checkpoint(sandbox, "GLM-5.2", 78),
     "scripts/run_inkling.py": lambda sandbox: {"model_name": "Inkling-4layer"},
+    # convert_checkpoint locks a file under model_dir, which must be writable while recording
+    "scripts/run_kimi_k3.py": lambda sandbox: {"model_dir": str(sandbox / "models"), "skip_saving": True},
+    # test_prepare_waits_for_shared_checkpoint_conversion covers the real cache lock.
+    "scripts/run_mimo_v2_6_flash.py": lambda sandbox: {"model_dir": str(sandbox / "models")},
+    # Its prepare takes the same lock through run_mimo_v2_6_flash._prepare_checkpoint.
+    "scripts/run_mimo_v2_6_flash_tinker.py": lambda sandbox: {"model_dir": str(sandbox / "models")},
     "scripts/run_nemotron_3_nano_4b_fsdp.py": _nemotron_checkpoint,
     "scripts/run_nemotron_3_ultra_550b_a55b.py": lambda sandbox: {
         "model_name": "NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16-4layer"
+    },
+    "scripts/tpu/run_multislice_tpu_sync.py": lambda _sandbox: {
+        "head_ip": "10.0.0.1",
+        "rollout_hosts": "10.0.1.1",
+        "node_rank": 1,
     },
 }
 
 # The machine each recording represents. Launchers default --hardware to whatever node they run on, so the
 # suite pins one; FROZEN_HARDWARE covers the rest.
 _HARDWARE_A_RECORDING_REPRESENTS = {
+    "scripts/amd/run_gpt_oss_20b_lora.py": "MI355X",
     "scripts/amd/run_qwen3_30b_a3b.py": "MI355X",
     "scripts/amd/run_qwen3_4b.py": "MI355X",
+    "scripts/amd/run_qwen3_4b_lora.py": "MI355X",
     "scripts/run_deepseek_v32.py": "B200",
     "scripts/run_glm45_355b_a32b.py": "GB200",
     "scripts/run_joy_ai_llm_flash.py": "B200",
@@ -79,7 +99,6 @@ _HARDWARE_A_RECORDING_REPRESENTS = {
 }
 
 _ENTRYPOINTS_DISABLED_BY_THEIR_OWN_DEFAULTS = {
-    ("scripts/run_deepseek_v4.py", "prepare_mxfp8"),
     ("scripts/run_deepseek_v4.py", "prepare_fp8"),
 }
 
@@ -132,7 +151,7 @@ class TestHostFilesystemIsFrozen:
             assert not Path("/root/models/some-checkpoint/model.safetensors.index.json").exists()
 
     def test_the_checkout_stays_visible(self, tmp_path):
-        """A launcher resolves its own model args script out of the checkout, so hiding it breaks every launcher."""
+        """A launcher resolves its own model args script out of the checkout, so hiding it breaks every entrypoint."""
         with host_filesystem_frozen(tmp_path):
             assert (REPO_ROOT / "pyproject.toml").exists()
             assert (REPO_ROOT / "scripts" / "models").exists()
@@ -180,10 +199,26 @@ class TestDiscovery:
 
         assert not redundant
 
+    def test_every_discovered_entrypoint_has_a_golden_and_vice_versa(self):
+        """A removed entrypoint leaves its golden behind, and a new one would otherwise go unrecorded."""
+        expected = {f"{rel}/{entrypoint}.txt" for rel, entrypoint in _CASES}
+        recorded = {path.relative_to(_SNAPSHOT_DIR).as_posix() for path in _SNAPSHOT_DIR.rglob("*.txt")}
+
+        assert expected == recorded
+
+    def test_the_snapshot_tree_holds_nothing_outside_the_three_recorded_families(self):
+        """A whole orphan directory would sit under tests/snapshots/launch_scripts with nobody checking it."""
+        root = _SNAPSHOT_DIR.parent
+        families = {root / name for name in ("py", "sh", "self_executing")}
+
+        assert set(root.iterdir()) == families
+
     def test_every_environment_knob_a_model_script_reads_is_frozen(self):
         """The snapshots now pin expanded model args, so a developer's exported override would fail them."""
         knobs = set()
-        for script in sorted((REPO_ROOT / "scripts" / "models").iterdir()):
+        # model_args_utils holds the helpers model scripts call, so its knobs reach the args too.
+        helpers = REPO_ROOT / "miles" / "utils" / "external_utils" / "model_args_utils.py"
+        for script in [*sorted((REPO_ROOT / "scripts" / "models").iterdir()), helpers]:
             if not script.is_file():
                 continue
             text = script.read_text()

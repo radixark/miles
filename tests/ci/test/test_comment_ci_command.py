@@ -6,6 +6,7 @@ import urllib.parse
 from pathlib import Path
 
 import pytest
+import yaml
 from tests.ci.ci_register import register_cpu_ci
 from tests.ci.labels import KNOWN_LABELS
 
@@ -196,6 +197,7 @@ def policy(
     *,
     permissions=("write", "admin"),
     user_ids=(),
+    prior_user_ids=(),
     labels=("run-ci-short", "bypass-fastfail"),
     repo_permissions=("write", "admin"),
     author_associations=("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"),
@@ -214,7 +216,7 @@ def policy(
             },
             "prior_contributor_access": {
                 "repository_permissions": frozenset(repo_permissions),
-                "user_ids": frozenset(),
+                "user_ids": frozenset(prior_user_ids),
                 "author_associations": frozenset(author_associations),
             },
         },
@@ -268,9 +270,24 @@ def workflow_run(
         "/run-ci",
         "/run-ci ",
         "/run-ci tests/e2e/test_a.py",
+        "/run-on-blackwell extra",
+        "/run-on-",
         "/rerun-test",
         "/rerun-test ",
         "/rerun-test tests/e2e/test_a.py extra",
+        "/rerun-test tests/e2e/test_a.py --hw cuda",
+        "/rerun-test tests/e2e/test_a.py --hw rocm extra",
+        "/rerun-test tests/e2e/test_a.py\n--hw rocm",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend k8s",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend Ray",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend auto",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend",
+        "/rerun-test tests/e2e/test_a.py --backend ray",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend ray extra",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend ray --cluster-backend ray",
+        "/rerun-test tests/e2e/test_a.py --hw rocm --cluster-backend ray",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend ray --hw rocm",
+        "/rerun-test tests/e2e/test_a.py\n--cluster-backend ray",
         "/rerun-test tests/e2e/test_a.py\n/run-ci-short",
         "please /rerun-test tests/e2e/test_a.py",
         "/rerun-test tests/unit/test_a.py",
@@ -292,8 +309,9 @@ def test_command_parser_rejects_non_exact_commands(body):
         HANDLER.parse_command(body)
 
 
-def test_command_parser_accepts_one_exact_command_with_outer_whitespace():
-    assert HANDLER.parse_command(" \n/run-ci-a_B.c-d\t") == HANDLER.AddLabel("run-ci-a_B.c-d")
+@pytest.mark.parametrize("label", ["run-ci-a_B.c-d", "run-on-blackwell"])
+def test_command_parser_accepts_one_exact_command_with_outer_whitespace(label):
+    assert HANDLER.parse_command(f" \n/{label}\t") == HANDLER.AddLabel(label)
 
 
 def test_command_parser_accepts_exact_bypass_fastfail_command():
@@ -323,6 +341,34 @@ def test_command_parser_accepts_exact_rerun_command_with_outer_whitespace():
 )
 def test_command_parser_accepts_run_file_command(body, test_file):
     assert HANDLER.parse_command(body) == HANDLER.RunTestFile(test_file)
+
+
+@pytest.mark.parametrize("body", [f"{RUN_FILE_BODY} --hw rocm", f" \n{RUN_FILE_BODY} --hw rocm\t"])
+def test_rocm_file_command_uses_the_shared_request_type(body):
+    request = HANDLER.parse_command(body)
+
+    assert type(request) is HANDLER.RunTestFile
+    assert request == HANDLER.RunTestFile(RUN_FILE_PATH, "rocm")
+
+
+@pytest.mark.parametrize("backend", ["kubernetes", "ray"])
+def test_cluster_backend_file_command_uses_the_shared_request_type(backend):
+    request = HANDLER.parse_command(f" \n{RUN_FILE_BODY}  --cluster-backend  {backend}\t")
+
+    assert type(request) is HANDLER.RunTestFile
+    assert request == HANDLER.RunTestFile(RUN_FILE_PATH, "auto", backend)
+
+
+def test_cluster_backend_grammar_names_every_ci_backend():
+    from tests.ci.hardware import CLUSTER_BACKENDS
+
+    assert f"--cluster-backend +({'|'.join(CLUSTER_BACKENDS)})" in HANDLER.RUN_FILE_COMMAND_PATTERN.pattern
+    accepted = {
+        backend
+        for backend in (*CLUSTER_BACKENDS, "auto", "k8s")
+        if HANDLER.RUN_FILE_COMMAND_PATTERN.fullmatch(f"{RUN_FILE_BODY} --cluster-backend {backend}")
+    }
+    assert accepted == set(CLUSTER_BACKENDS)
 
 
 @pytest.mark.parametrize("body", ["", "ordinary review comment", "/Clear-labels", "/unknown-command"])
@@ -358,15 +404,16 @@ def test_unknown_request_type_fails_closed():
 
 def raw_policy():
     return {
-        "version": 3,
+        "version": 4,
         "groups": {
             "add_label_access": {
                 "repository_permissions": ["write", "admin"],
-                "user_ids": [],
+                "users": [],
             },
             "repo_write_access": {"repository_permissions": ["write", "admin"]},
             "prior_contributor_access": {
                 "repository_permissions": ["write", "admin"],
+                "users": [],
                 "author_associations": ["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"],
             },
         },
@@ -471,12 +518,10 @@ def test_policy_parser_rejects_legacy_or_nonstandard_schema(tmp_path, text, mess
 @pytest.mark.parametrize(
     ("path_parts", "value", "message"),
     [
-        (("version",), 2, "version must be 3"),
+        (("version",), 3, "version must be 4"),
         (("groups", "add_label_access", "repository_permissions"), [True], "only write or admin"),
         (("groups", "add_label_access", "repository_permissions"), ["read"], "only write or admin"),
         (("groups", "add_label_access", "repository_permissions"), ["write", "write"], "duplicate permissions"),
-        (("groups", "add_label_access", "user_ids"), [True], "only positive integers"),
-        (("groups", "add_label_access", "user_ids"), [123, 123], "duplicate user IDs"),
         (("groups", "prior_contributor_access", "author_associations"), [], "non-empty array"),
         (("groups", "prior_contributor_access", "author_associations"), [True], "only GitHub author associations"),
         (
@@ -493,7 +538,7 @@ def test_policy_parser_rejects_legacy_or_nonstandard_schema(tmp_path, text, mess
         (("commands", "add_label", "allowed_labels"), ["run-ci-short", "run-ci-short"], "duplicate labels"),
         (("commands", "add_label", "group"), "missing", "unknown group"),
         (("commands", "clear_labels", "unexpected"), True, "invalid fields"),
-        (("groups", "repo_write_access", "user_ids"), [123], "invalid fields"),
+        (("groups", "repo_write_access", "users"), [{"id": 123, "login": "actor"}], "invalid fields"),
         (("groups", "repo_write_access", "author_associations"), ["MEMBER"], "invalid fields"),
         (("groups", "add_label_access", "author_associations"), ["MEMBER"], "invalid fields"),
     ],
@@ -510,6 +555,43 @@ def test_policy_parser_rejects_invalid_group_command_or_resource(tmp_path, path_
         HANDLER.load_policy(path)
 
 
+def test_policy_parser_loads_independent_users_for_both_customizable_tiers(tmp_path):
+    raw = raw_policy()
+    raw["groups"]["add_label_access"]["users"] = [{"id": 111, "login": "alice"}]
+    raw["groups"]["prior_contributor_access"]["users"] = [{"id": 222, "login": "bob"}]
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(raw))
+
+    loaded = HANDLER.load_policy(path)
+
+    assert loaded["groups"]["add_label_access"]["user_ids"] == {111}
+    assert loaded["groups"]["prior_contributor_access"]["user_ids"] == {222}
+
+
+@pytest.mark.parametrize(
+    ("group", "body"),
+    [
+        ("add_label_access", "/run-ci-short"),
+        ("prior_contributor_access", RUN_FILE_BODY),
+    ],
+)
+def test_user_login_is_display_only_for_authorization(tmp_path, group, body):
+    raw = raw_policy()
+    raw["groups"][group]["users"] = [{"id": ACTOR_ID, "login": "stale-login"}]
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(raw))
+    api = FakeAPI(pull(), permission="none")
+
+    result = HANDLER.authorize_policy(
+        event(body=body, author_association="FIRST_TIMER"),
+        HANDLER.load_policy(path),
+        api,
+    )
+
+    assert result[0:2] == (123, ACTOR_ID)
+    assert api.calls == []
+
+
 @pytest.mark.parametrize("section", ["groups", "commands"])
 def test_policy_parser_rejects_unknown_group_or_command(tmp_path, section):
     raw = raw_policy()
@@ -521,9 +603,9 @@ def test_policy_parser_rejects_unknown_group_or_command(tmp_path, section):
         HANDLER.load_policy(path)
 
 
-def test_non_label_commands_cannot_use_a_group_with_explicit_user_ids(tmp_path):
+def test_repo_write_command_cannot_use_a_group_with_explicit_user_ids(tmp_path):
     raw = raw_policy()
-    raw["groups"]["add_label_access"]["user_ids"] = [ACTOR_ID]
+    raw["groups"]["add_label_access"]["users"] = [{"id": ACTOR_ID, "login": "actor"}]
     raw["commands"]["clear_labels"]["group"] = "add_label_access"
     path = tmp_path / "policy.json"
     path.write_text(json.dumps(raw))
@@ -531,16 +613,36 @@ def test_non_label_commands_cannot_use_a_group_with_explicit_user_ids(tmp_path):
         HANDLER.load_policy(path)
 
 
-def test_checked_in_policy_exposes_exact_labels_and_add_label_access_group():
+def test_checked_in_policy_exposes_exact_labels_and_access_groups():
     loaded = HANDLER.load_policy(POLICY_PATH)
     labels = loaded["commands"]["add_label"]["allowed_labels"]
     assert labels == {f"run-ci-{key}" for key in KNOWN_LABELS} | {
         "bypass-fastfail",
         "run-ci-image",
+        # Scope, dispatch and cluster-backend labels: consumed by ci_policy, not KNOWN_LABELS.
+        "run-ci-blackwell-only",
+        "run-on-hopper",
+        "run-on-blackwell",
+        "run-on-kubernetes",
+        "run-on-ray",
     }
     assert loaded["groups"]["add_label_access"] == {
         "repository_permissions": WRITE_PERMISSIONS,
-        "user_ids": frozenset(),
+        "user_ids": frozenset(
+            {
+                82826991,
+                59716405,
+                101526713,
+                106564213,
+                185285563,
+                295988875,
+                258897383,
+                109944218,
+                214322989,
+                13900043,
+                195740905,
+            }
+        ),
         "author_associations": frozenset(),
     }
     assert loaded["groups"]["repo_write_access"] == {
@@ -627,6 +729,29 @@ def test_add_label_access_user_id_preflight_does_not_require_repository_permissi
     assert api.calls == []
 
 
+@pytest.mark.parametrize(
+    ("body", "request_type"),
+    [
+        (RUN_FILE_BODY, HANDLER.RunTestFile),
+        (f"{RUN_FILE_BODY} --hw rocm", HANDLER.RunTestFile),
+        (f"{RUN_FILE_BODY} --cluster-backend ray", HANDLER.RunTestFile),
+        ("/rerun-failed-ci", HANDLER.RerunFailedCI),
+    ],
+)
+def test_prior_contributor_access_user_id_preflight_does_not_require_repository_permission(body, request_type):
+    api = FakeAPI(pull(), permission="none")
+
+    result = HANDLER.authorize_policy(
+        event(body=body, author_association="FIRST_TIMER"),
+        policy(prior_user_ids=(ACTOR_ID,)),
+        api,
+    )
+
+    assert result[0:2] == (123, ACTOR_ID)
+    assert type(result[2]) is request_type
+    assert api.calls == []
+
+
 @pytest.mark.parametrize("body", ["/clear-labels", "/rerun-failed-ci"])
 def test_add_label_access_user_id_cannot_clear_or_rerun(body):
     api = FakeAPI(pull(labels=("run-ci-short",)), permission="read")
@@ -668,6 +793,8 @@ def test_repository_writer_clears_only_ci_control_labels(permission):
                 "run-ci",
                 "run-ci-all",
                 "run-ci-historical",
+                "run-on-blackwell",
+                "run-on-hopper",
                 "nightly",
                 "bypass-fastfail",
                 "documentation",
@@ -686,6 +813,8 @@ def test_repository_writer_clears_only_ci_control_labels(permission):
         "run-ci-all",
         "run-ci-historical",
         "run-ci-short",
+        "run-on-blackwell",
+        "run-on-hopper",
     ]
     assert result == {
         "actor_id": ACTOR_ID,
@@ -1420,6 +1549,35 @@ def test_label_mutation_api_failure_is_not_retried(monkeypatch, operation, excep
     assert attempts == [15]
 
 
+def test_http_error_names_the_request_and_accepted_permissions(monkeypatch):
+    def urlopen(_request, *, timeout):
+        raise urllib.error.HTTPError(
+            "url", 403, "forbidden", {"X-Accepted-GitHub-Permissions": "pull_requests=write"}, None
+        )
+
+    monkeypatch.setattr(HANDLER.urllib.request, "urlopen", urlopen)
+    with pytest.raises(HANDLER.CommentCommandError) as excinfo:
+        HANDLER.GitHubAPI("secret-token").add_label(123, "run-ci-short")
+    message = str(excinfo.value)
+    assert message == (
+        "GitHub API returned HTTP 403 for POST /repos/radixark/miles/issues/123/labels; "
+        "accepted permissions: pull_requests=write"
+    )
+    assert "secret-token" not in message
+
+
+def test_http_error_without_accepted_permissions_still_names_the_request(monkeypatch):
+    def urlopen(_request, *, timeout):
+        raise urllib.error.HTTPError("url", 404, "missing", {}, None)
+
+    monkeypatch.setattr(HANDLER.urllib.request, "urlopen", urlopen)
+    with pytest.raises(HANDLER.CommentCommandError) as excinfo:
+        HANDLER.GitHubAPI("secret-token").get_permission("actor")
+    assert str(excinfo.value) == (
+        "GitHub API returned HTTP 404 for GET /repos/radixark/miles/collaborators/actor/permission"
+    )
+
+
 def test_unconfirmed_mutation_response_fails_without_rollback():
     api = FakeAPI(pull())
     api.add_label = lambda _pull_number, _label: []
@@ -1569,6 +1727,86 @@ def test_repository_writer_dispatches_a_file_run(permission):
     }
 
 
+def test_rocm_file_command_dispatches_the_requested_backend():
+    api = FakeAPI(pull(), permission="write")
+    HANDLER.process_event(event(body=f"{RUN_FILE_BODY} --hw rocm"), policy(), api)
+
+    assert api.dispatch_calls == [
+        (
+            "run-ci-file.yml",
+            "main",
+            {"pull_number": "123", "head_sha": HEAD_SHA, "test_file": RUN_FILE_PATH, "hw": "rocm"},
+        )
+    ]
+
+
+@pytest.mark.parametrize("backend", ["kubernetes", "ray"])
+def test_cluster_backend_file_command_dispatches_the_requested_backend(backend):
+    target = pull()
+    target["body"] = "ci-image-tag: pr-42"
+    api = FakeAPI(target, permission="write")
+    HANDLER.process_event(event(body=f"{RUN_FILE_BODY} --cluster-backend {backend}"), policy(), api)
+
+    assert api.dispatch_calls == [
+        (
+            "run-ci-file.yml",
+            "main",
+            {
+                "pull_number": "123",
+                "head_sha": HEAD_SHA,
+                "test_file": RUN_FILE_PATH,
+                "cluster_backend": backend,
+                "ci_image_tag": "pr-42",
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body", "image_tag"),
+    [
+        ("ci-image-tag: pr-42\nci-sglang-pr: #77", None),
+        (
+            "ci-image-tag: pr-42\nci-rocm-image-tag: miles-rocm10-mi35x-20261113\nci-sglang-pr: #77",
+            "miles-rocm10-mi35x-20261113",
+        ),
+    ],
+)
+def test_rocm_file_command_forwards_the_rocm_image_pin_only(body, image_tag):
+    target = pull()
+    target["body"] = body
+    api = FakeAPI(target, permission="write")
+    HANDLER.process_event(event(body=f"{RUN_FILE_BODY} --hw rocm"), policy(), api)
+    inputs = api.dispatch_calls[0][2]
+    assert inputs.get("ci_image_tag") == image_tag
+    assert inputs["ci_sglang_pr"] == "#77"
+
+
+@pytest.mark.parametrize("selector", ["", " --hw rocm"])
+@pytest.mark.parametrize("grant", ["association", "prior_user", "label_user", "none"])
+def test_fork_file_commands_use_the_same_access_group(selector, grant):
+    api = FakeAPI(pull(head_repository_id=HANDLER.REPOSITORY_ID + 1), permission="read")
+    request = event(
+        body=f"{RUN_FILE_BODY}{selector}",
+        author_association="CONTRIBUTOR" if grant == "association" else "FIRST_TIMER",
+    )
+    access = policy(
+        prior_user_ids=(ACTOR_ID,) if grant == "prior_user" else (),
+        user_ids=(ACTOR_ID,) if grant == "label_user" else (),
+    )
+
+    if grant in ("label_user", "none"):
+        with pytest.raises(HANDLER.CommentCommandError, match="not authorized"):
+            HANDLER.process_event(request, access, api)
+        assert api.dispatch_calls == []
+        return
+
+    HANDLER.process_event(request, access, api)
+
+    assert api.permission_calls == []
+    assert api.dispatch_calls[0][2].get("hw", "auto") == ("rocm" if selector else "auto")
+
+
 def test_file_run_main_reports_the_dispatched_run_without_writing_an_output(monkeypatch, tmp_path, capsys):
     api = FakeAPI(pull())
     output_path = tmp_path / "github-output"
@@ -1587,9 +1825,13 @@ def test_file_run_main_reports_the_dispatched_run_without_writing_an_output(monk
     assert not output_path.exists()
 
 
-def test_file_run_forwards_validated_pr_body_pins():
+@pytest.mark.parametrize("bridge_ref", ["#41", "bridge", "v0.7.0", "8cd3466d14d2337c8492827b3712482c2b3e4866"])
+def test_file_run_forwards_validated_pr_body_pins(bridge_ref):
     target = pull()
-    target["body"] = "Summary line\nci-image-tag: pr-42\nci-megatron-pr: #77\nci-sglang-pr: feature/pin-x\n"
+    target["body"] = (
+        "Summary line\nci-image-tag: pr-42\nci-megatron-pr: #77\nci-sglang-pr: feature/pin-x\n"
+        f"ci-megatron-bridge-pr: {bridge_ref}\n"
+    )
     api = FakeAPI(target)
 
     HANDLER.process_event(event(body=RUN_FILE_BODY), policy(), api)
@@ -1602,12 +1844,13 @@ def test_file_run_forwards_validated_pr_body_pins():
         "ci_image_tag": "pr-42",
         "ci_megatron_pr": "#77",
         "ci_sglang_pr": "feature/pin-x",
+        "ci_megatron_bridge_pr": bridge_ref,
     }
 
 
 @pytest.mark.parametrize(
     "line",
-    ["ci-image-tag: -bad", "ci-megatron-pr: $(reboot)", "ci-sglang-pr: bad;ref"],
+    ["ci-image-tag: -bad", "ci-megatron-pr: $(reboot)", "ci-sglang-pr: bad;ref", "ci-megatron-bridge-pr: $(reboot)"],
 )
 def test_file_run_rejects_an_invalid_pr_body_pin(line):
     target = pull()
@@ -1725,6 +1968,26 @@ def test_first_time_contributor_cannot_dispatch_a_file_run(author_association):
     assert api.dispatch_calls == []
 
 
+def test_prior_contributor_access_user_id_dispatches_a_file_run():
+    api = FakeAPI(pull(), permission="none")
+
+    result = HANDLER.process_event(
+        event(body=RUN_FILE_BODY, author_association="FIRST_TIMER"),
+        policy(prior_user_ids=(ACTOR_ID,)),
+        api,
+    )
+
+    assert api.permission_calls == []
+    assert api.dispatch_calls == [
+        (
+            "run-ci-file.yml",
+            "main",
+            {"pull_number": "123", "head_sha": HEAD_SHA, "test_file": RUN_FILE_PATH},
+        )
+    ]
+    assert result["decision"] == "ALLOW_FILE_RUN_DISPATCHED"
+
+
 @pytest.mark.parametrize("body", ["/run-ci-short", "/clear-labels"])
 def test_contributor_association_grants_no_label_command(body):
     api = FakeAPI(pull(labels=("run-ci-short",)), permission="read")
@@ -1738,12 +2001,45 @@ def test_contributor_association_grants_no_label_command(body):
     assert api.dispatch_calls == []
 
 
+@pytest.mark.parametrize("body", ["/run-ci-short", "/clear-labels"])
+def test_prior_contributor_access_user_id_grants_no_label_command(body):
+    api = FakeAPI(pull(labels=("run-ci-short",)), permission="none")
+
+    with pytest.raises(HANDLER.CommentCommandError, match="not authorized"):
+        HANDLER.process_event(
+            event(body=body, author_association="FIRST_TIMER"),
+            policy(prior_user_ids=(ACTOR_ID,)),
+            api,
+        )
+
+    assert api.add_calls == []
+    assert api.remove_calls == []
+    assert api.rerun_calls == []
+    assert api.dispatch_calls == []
+
+
 def test_contributor_reruns_failed_ci_without_a_permission_lookup():
     api = FakeAPI(pull(), permission="none")
     workflow_file, workflow_path = HANDLER.RERUN_WORKFLOWS[0]
     api.workflow_runs[workflow_file] = [workflow_run(workflow_path)]
 
     result = HANDLER.process_event(event(body="/rerun-failed-ci", author_association="CONTRIBUTOR"), policy(), api)
+
+    assert api.permission_calls == []
+    assert api.rerun_calls == [10]
+    assert result["decision"] == "ALLOW_RERUN_REQUESTED"
+
+
+def test_prior_contributor_access_user_id_reruns_failed_ci():
+    api = FakeAPI(pull(), permission="none")
+    workflow_file, workflow_path = HANDLER.RERUN_WORKFLOWS[0]
+    api.workflow_runs[workflow_file] = [workflow_run(workflow_path)]
+
+    result = HANDLER.process_event(
+        event(body="/rerun-failed-ci", author_association="FIRST_TIMER"),
+        policy(prior_user_ids=(ACTOR_ID,)),
+        api,
+    )
 
     assert api.permission_calls == []
     assert api.rerun_calls == [10]
@@ -2105,7 +2401,7 @@ def test_announce_posts_a_running_status_comment_keyed_to_the_run(monkeypatch):
     api = FakeAPI(pull())
     monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
 
-    result = HANDLER.announce_file_run(api, file_run_status("announce"))
+    result = HANDLER.announce_file_run(api, file_run_status("announce"), head_sha=HEAD_SHA)
 
     pull_number, body = api.comment_calls[0]
     assert pull_number == 123
@@ -2113,10 +2409,41 @@ def test_announce_posts_a_running_status_comment_keyed_to_the_run(monkeypatch):
     assert result == {
         "comment_id": NEW_COMMENT_ID,
         "decision": "FILE_RUN_ANNOUNCED",
+        "same_repo": True,
         "pull_number": 123,
         "run_id": WORKFLOW_RUN_ID,
         "test_file": RUN_FILE_PATH,
     }
+
+
+@pytest.mark.parametrize(
+    ("rocm_result", "decision"),
+    [("success", "FILE_RUN_PASSED"), ("failure", "FILE_RUN_FAILED"), ("cancelled", "FILE_RUN_CANCELLED")],
+)
+def test_report_consumes_rocm_result(monkeypatch, rocm_result, decision):
+    api = FakeAPI(pull())
+    monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
+    status = file_run_status(
+        FILE_RUN_CUDA_RESULT="skipped",
+        FILE_RUN_ROCM_RESULT=rocm_result,
+        FILE_RUN_SUITE="stage-c-2-gpu-mi350",
+    )
+    result = HANDLER.report_file_run(api, status, EXISTING_COMMENT_ID)
+    assert result["decision"] == decision
+    assert "stage-c-2-gpu-mi350" in api.update_calls[0][1]
+
+
+def test_report_explains_rocm_timeout_rejection(monkeypatch):
+    api = FakeAPI(pull())
+    monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
+    status = file_run_status(
+        FILE_RUN_RESOLVE_RESULT="failure",
+        FILE_RUN_CUDA_RESULT="skipped",
+        FILE_RUN_ROCM_TIMEOUT="30000/9900",
+    )
+    result = HANDLER.report_file_run(api, status, EXISTING_COMMENT_ID)
+    assert result["decision"] == "FILE_RUN_FAILED"
+    assert "The ROCm file needs 30000 s but the Spur file budget is 9900 s" in api.update_calls[0][1]
 
 
 def test_report_updates_the_announced_comment_with_the_result_and_duration(monkeypatch):
@@ -2173,7 +2500,7 @@ def test_report_updates_the_announced_comment_with_the_result_and_duration(monke
             {"FILE_RUN_CUDA_RESULT": "skipped", "FILE_RUN_CPU_RESULT": "skipped"},
             "FILE_RUN_FAILED",
             "\u274c",
-            "No execution job ran: the resolved plan selected neither the CUDA nor the CPU job.",
+            "No CPU, CUDA, or ROCm execution job ran.",
         ),
     ],
 )
@@ -2274,19 +2601,63 @@ def test_status_mode_needs_no_event_and_loads_no_policy(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["decision"] == "FILE_RUN_PASSED"
 
 
-def test_announce_mode_writes_the_created_comment_id(monkeypatch, tmp_path, capsys):
-    api = FakeAPI(pull())
+@pytest.mark.parametrize("repo_id, same_repo", [(HANDLER.REPOSITORY_ID, "true"), (999, "false")])
+def test_announce_mode_binds_comment_and_credentials_to_live_head(monkeypatch, tmp_path, capsys, repo_id, same_repo):
+    api = FakeAPI(pull(head_repository_id=repo_id))
     output_path = tmp_path / "github-output"
     monkeypatch.setattr(HANDLER, "GitHubAPI", lambda _token: api)
     monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
     monkeypatch.setenv("CI_COMMAND_API_TOKEN", "status-token")
     monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
-    for name, value in file_run_env("announce").items():
+    for name, value in file_run_env("announce", FILE_RUN_HEAD_SHA=HEAD_SHA).items():
         monkeypatch.setenv(name, value)
 
     assert HANDLER.main() == 0
-    assert output_path.read_text() == f"comment_id={NEW_COMMENT_ID}\n"
+    assert output_path.read_text() == f"comment_id={NEW_COMMENT_ID}\nsame_repo={same_repo}\n"
     assert json.loads(capsys.readouterr().out)["decision"] == "FILE_RUN_ANNOUNCED"
+
+
+@pytest.mark.parametrize(
+    "target, reason",
+    [
+        (pull(state="closed"), "PR is closed"),
+        (pull(head_sha="b" * 40), "Request a new file run"),
+        (pull(head_repository_id=999, head_sha="b" * 40), "Request a new file run"),
+    ],
+)
+def test_obsolete_file_run_posts_one_terminal_notice_without_outputs(monkeypatch, tmp_path, target, reason):
+    api = FakeAPI(target)
+    monkeypatch.setattr(HANDLER, "GitHubAPI", lambda _token: api)
+    monkeypatch.setenv("CI_COMMAND_API_TOKEN", "status-token")
+    output = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    for name, value in file_run_env("announce", FILE_RUN_HEAD_SHA=HEAD_SHA).items():
+        monkeypatch.setenv(name, value)
+
+    assert HANDLER.main() == 1
+    assert not output.exists()
+    [(pr, body)] = api.comment_calls
+    assert pr == 123
+    assert all(text in body for text in (RUN_FILE_PATH, "did not start", reason, WORKFLOW_RUN_URL, RUN_MARKER))
+    assert "**running**" not in body
+    assert not api.update_calls
+
+
+@pytest.mark.parametrize(
+    "target, head_sha, error",
+    [
+        (pull(head_repository_id=None), HEAD_SHA, "head repository ID"),
+        ({**pull(state="closed"), "number": 999}, HEAD_SHA, "wrong pull request"),
+        ({**pull(state="closed"), "base": {"repo": {}}}, HEAD_SHA, "base repository"),
+        (pull(), None, "SHA"),
+        (pull(), "not-a-sha", "SHA"),
+    ],
+)
+def test_invalid_file_dispatch_stops_before_posting(target, head_sha, error):
+    api = FakeAPI(target)
+    with pytest.raises(HANDLER.CommentCommandError, match=error):
+        HANDLER.announce_file_run(api, file_run_status("announce"), head_sha=head_sha)
+    assert not api.comment_calls
 
 
 def test_status_mode_reports_a_handler_error_as_a_failed_step(monkeypatch, capsys):
@@ -2306,6 +2677,21 @@ def test_the_gateway_no_longer_owns_a_reply_path():
     assert not hasattr(HANDLER, "_write_workflow_run_url")
 
 
+def test_only_authorized_label_commands_use_the_publish_environment():
+    jobs = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"]
+    assert [name for name, job in jobs.items() if "environment" in job] == ["issues-command"]
+    issues = jobs["issues-command"]
+    assert issues["environment"] == "publish"
+    assert issues["needs"] == "handle-command"
+    assert issues["if"] == "needs.handle-command.outputs.capability == 'issues'"
+    checkout, mint, execute = issues["steps"]
+    assert checkout == jobs["handle-command"]["steps"][0] == jobs["actions-command"]["steps"][0]
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert mint["with"]["private-key"] == "${{ secrets.CI_APP_PRIVATE_KEY }}"
+    assert execute["env"]["CI_COMMAND_API_TOKEN"] == "${{ steps.issues-token.outputs.token }}"
+
+
 def test_workflow_runs_only_trusted_code_with_minimal_permissions():
     workflow = WORKFLOW_PATH.read_text()
     assert "issue_comment:\n    types: [created]" in workflow
@@ -2314,21 +2700,21 @@ def test_workflow_runs_only_trusted_code_with_minimal_permissions():
     assert "ref: ${{ github.sha }}" in workflow
     assert "persist-credentials: false" in workflow
     assert "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683" in workflow
-    # The command App exists only for the issues capability: label mutations
+    # This gateway mints a CI App token only for the issues capability: label mutations
     # made with GITHUB_TOKEN would never trigger the labeled CI workflows.
     assert workflow.count("actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1") == 1
-    assert workflow.count("client-id: ${{ vars.CI_COMMAND_APP_CLIENT_ID }}") == 1
-    assert workflow.count("private-key: ${{ secrets.CI_COMMAND_APP_PRIVATE_KEY }}") == 1
+    assert workflow.count("client-id: ${{ vars.CI_APP_CLIENT_ID }}") == 1
+    assert workflow.count("private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}") == 1
     assert "permission-issues: write" in workflow
     assert "permission-actions" not in workflow
     assert "CI_COMMAND_API_TOKEN: ${{ github.token }}" in workflow
     assert "CI_COMMAND_API_TOKEN: ${{ steps.issues-token.outputs.token }}" in workflow
-    assert "CI_COMMAND_APP_TOKEN" not in workflow
+    assert "CI_APP_TOKEN" not in workflow
     assert workflow.index("CI_COMMAND_PREFLIGHT") < workflow.index("actions/create-github-app-token@")
     # The actions capability never waits on the App gate; label commands fail
     # loudly when the App is not enabled instead of skipping silently.
-    assert "vars.CI_COMMAND_APP_ENABLED != 'true'" in workflow
-    assert "vars.CI_COMMAND_APP_ENABLED == 'true'" not in workflow
+    assert "vars.CI_APP_ENABLED != 'true'" in workflow
+    assert "vars.CI_APP_ENABLED == 'true'" not in workflow
     assert "steps.authorize.outputs.capability != 'none'" in workflow
     assert "steps.authorize.outputs.capability != 'issues'" in workflow
     assert "steps.authorize.outputs.capability != 'actions'" in workflow
@@ -2339,17 +2725,19 @@ def test_workflow_runs_only_trusted_code_with_minimal_permissions():
     assert "group: comment-ci-actions-${{ github.event.issue.number }}" in workflow
     assert "cancel-in-progress: false" in workflow
     assert "queue: max" in workflow
-    handle_job = workflow.split("  handle-command:", 1)[1].split("  actions-command:", 1)[0]
+    handle_job = workflow.split("  handle-command:", 1)[1].split("  issues-command:", 1)[0]
     actions_job = workflow.split("  actions-command:", 1)[1].split("  acknowledge-command:", 1)[0]
     acknowledge_job = workflow.split("  acknowledge-command:", 1)[1]
     issues_token = workflow.split("- name: Mint the issues-scoped App token", 1)[1].split(
         "- name: Authorize and run the issues command", 1
     )[0]
-    assert "permission-issues: write" in issues_token
-    assert "Require the command App for label commands" in handle_job
-    assert handle_job.index("Require the command App for label commands") < handle_job.index(
-        "Mint the issues-scoped App token"
-    )
+    # Exact indented lines, so a commented-out key cannot satisfy the check.
+    assert "\n          permission-issues: write\n" in issues_token
+    assert "\n          permission-pull-requests: write\n" in issues_token
+    assert "permission-pull-requests: read" not in issues_token
+    assert "permission-contents" not in issues_token
+    assert "Require the CI App for label commands" in handle_job
+    assert "create-github-app-token" not in handle_job
     # Each GITHUB_TOKEN job scopes its own permissions; only the actions job
     # may dispatch or rerun, and only the acknowledgement job may write issues.
     assert ("permissions:\n      contents: read\n      actions: write\n      pull-requests: read") in actions_job

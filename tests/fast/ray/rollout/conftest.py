@@ -2,129 +2,79 @@ from __future__ import annotations
 
 import textwrap
 from argparse import Namespace
-from typing import Any
-from unittest.mock import MagicMock
+from collections.abc import AsyncIterator
+from typing import Any, TypeVar
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import ray
+from tests.fast.fixtures.rollout_args_fixtures import make_args
 
+from miles.ray.rollout.serving_registry import SGLangServingRegistry
+from miles.ray.specs.inference import inference_controller_worker_name
 from miles.utils import object_store
+from miles.utils.args.component_rollout import InferenceRuntimeImmutState
+from miles.utils.args.configs.router import RouterConfig
+from miles.utils.args.custom_function import CustomFunctionConfig
+from miles.utils.args.runtime import AllConfig, InferenceControllerConfig, RolloutConfig
 from miles.utils.types import Sample
 
 
-def fake_actor_handle() -> MagicMock:
-    """MagicMock that passes ``isinstance(x, ray.actor.ActorHandle)``.
-
-    Setting ``_spec_class`` directly (rather than ``spec=...``) keeps
-    arbitrary-attribute auto-creation working so ``actor.shutdown.remote(...)``
-    chains still resolve — ``ActorHandle`` routes its methods via
-    ``__getattr__`` and they don't show up as class attributes."""
-    m = MagicMock()
-    m._spec_class = ray.actor.ActorHandle
-    return m
+def make_serving_registry(router=None) -> SGLangServingRegistry:
+    return SGLangServingRegistry(client=router if router is not None else AsyncMock())
 
 
-def make_args(**overrides: Any) -> Namespace:
-    """Args namespace covering every field touched by ``miles/ray/rollout/``.
-    Adding a new field is fine; deleting one likely breaks tests."""
-    defaults: dict[str, Any] = dict(
-        # rollout core
-        rollout_num_gpus=8,
-        rollout_num_gpus_per_engine=1,
-        eval_num_gpus=0,
-        eval_num_gpus_per_engine=1,
-        eval_uses_snapshots=False,
-        num_gpus_per_node=8,
-        rollout_batch_size=8,
-        n_samples_per_prompt=4,
-        n_samples_per_eval_prompt=4,
-        rollout_max_response_len=512,
-        rollout_temperature=1.0,
-        over_sampling_batch_size=None,
-        rollout_global_dataset=False,
-        num_rollout=1,
-        # batch / training
-        global_batch_size=8,
-        use_dynamic_global_batch_size=False,
-        wandb_always_use_train_step=False,
-        disable_rollout_trim_samples=False,
-        balance_data=False,
-        delay_split_train_data_by_dp=False,
-        # object store
-        object_store_backend="ray",
-        mooncake_store_init_kwargs=None,
-        mooncake_replica_num=1,
-        # advantage / reward
-        advantage_estimator="grpo",
-        rewards_normalization=True,
-        grpo_std_normalization=False,
-        reward_key=None,
-        log_reward_category=None,
-        log_passrate=False,
-        # placement / colocation
-        debug_train_only=False,
-        debug_rollout_only=False,
-        colocate=False,
-        update_weight_transfer_mode="broadcast",
-        actor_num_nodes=1,
-        actor_num_gpus_per_node=8,
-        critic_num_nodes=0,
-        critic_num_gpus_per_node=0,
-        use_critic=False,
-        critic_train_only=False,
-        # sglang router
-        sglang_router_ip=None,
-        sglang_router_port=None,
-        sglang_router_policy=None,
-        sglang_router_request_timeout_secs=600,
-        sglang_dp_size=1,
-        sglang_speculative_algorithm=None,
-        sglang_config=None,
-        sglang_model_routers=None,
-        prefill_num_servers=None,
-        # routers / session server
-        use_miles_router=False,
-        use_session_server=False,
-        session_server_ip=None,
-        session_server_port=None,
-        session_server_workers=32,
-        # external rollout
-        rollout_external=False,
-        rollout_external_engine_addrs=None,
-        # offload / fault tolerance
-        offload_rollout=False,
-        use_fault_tolerance=False,
-        rollout_health_check_interval=10.0,
-        rollout_health_check_timeout=30.0,
-        # checkpoint / data source
-        hf_checkpoint="/fake/model",
-        rollout_function_path="miles.rollout.sglang_rollout.generate_rollout",
-        eval_function_path="miles.rollout.sglang_rollout.eval_generate_rollout",
-        data_source_path="miles.data.dummy.DummyDataSource",
-        custom_reward_post_process_path=None,
-        custom_convert_samples_to_train_data_path=None,
-        custom_rollout_log_function_path=None,
-        custom_eval_rollout_log_function_path=None,
-        # debug data
-        save_debug_rollout_data=None,
-        save_debug_trajectory_data=None,
-        load_debug_rollout_data=None,
-        load_debug_rollout_data_subsample=None,
-        ci_inject_rollout_data_path=None,
-        ci_inject_rollout_data_start_rollout_id=None,
-        ci_inject_rollout_data_min_match_ratio=0.9,
-        # event checkpointing (event_logger.restore/snapshot in RolloutManager)
-        save_debug_event_data=None,
-        load=None,
-        save=None,
-        # CI
-        ci_test=False,
-        # dumper (sglang debug dumper integration)
-        dumper_enable=False,
-        dumper_inference=False,
-    )
-    defaults.update(overrides)
-    return Namespace(**defaults)
+def make_rollout_config(**overrides: Any) -> RolloutConfig:
+    """The typed config the rollout executor receives, sliced from ``make_args``."""
+    return _slice_config(RolloutConfig, make_args(**overrides))
+
+
+def make_inference_controller_config(args: Namespace) -> InferenceControllerConfig:
+    """The typed config the inference controller receives, sliced from a ``make_args`` namespace."""
+    return _slice_config(InferenceControllerConfig, args)
+
+
+def _slice_config(config_class: type[_LeafConfigT], args: Namespace) -> _LeafConfigT:
+    values = vars(args) | _RESOLVED_ROLLOUT_FIELDS | RouterConfig.from_args(args)
+    for name in _CUSTOM_FUNCTION_FIELDS:
+        if isinstance(path := values[name], str):
+            values[name] = CustomFunctionConfig(path=path)
+    return config_class.model_validate({name: values[name] for name in config_class.model_fields if name in values})
+
+
+_LeafConfigT = TypeVar("_LeafConfigT", RolloutConfig, InferenceControllerConfig)
+
+_RESOLVED_ROLLOUT_FIELDS: dict[str, Any] = dict(
+    ci_enable_metrics_capture=False,
+    eval_datasets=[],
+    ckpt_step=None,
+    num_layers=None,
+    raw_fsdp=None,
+    raw_torchtitan=None,
+    lora_A_init_method="xavier",
+    lora_B_init_method="zero",
+    lora_sync_sends_base=True,
+)
+
+_CUSTOM_FUNCTION_FIELDS = [
+    name
+    for name, field in AllConfig.model_fields.items()
+    if field.annotation in {CustomFunctionConfig, CustomFunctionConfig | None}
+]
+
+
+class FakeInferenceTopologyProvider:
+    """Serves the inference controller the rollout executor asks for the observed engine topology."""
+
+    def __init__(self, state: InferenceRuntimeImmutState) -> None:
+        self._state = state
+
+    def get_handle(self, worker_name: str) -> FakeInferenceTopologyProvider:
+        assert worker_name == inference_controller_worker_name()
+        return self
+
+    async def get_inference_runtime_immut_state(self) -> InferenceRuntimeImmutState:
+        return self._state
 
 
 def make_sample(
@@ -190,7 +140,7 @@ def make_sglang_config_yaml(
     update_weights: bool | None = None,
     model_path: str | None = None,
 ) -> str:
-    """Render a small SglangConfig YAML for from_yaml() round-trip tests."""
+    """Render a small SglangConfig YAML for from_file_arg() round-trip tests."""
     server_groups = server_groups or [{"worker_type": "regular", "num_gpus": 8, "num_gpus_per_engine": 1}]
     lines = ["sglang:", f"  - name: {name}"]
     if model_path is not None:
@@ -204,6 +154,34 @@ def make_sglang_config_yaml(
         if "num_gpus_per_engine" in g:
             lines.append(f"        num_gpus_per_engine: {g['num_gpus_per_engine']}")
     return "\n".join(lines) + "\n"
+
+
+def make_args_with_sglang_config(tmp_path, *, server_groups: list[dict] | None = None, **overrides: Any) -> Namespace:
+    """Args namespace pointed at a freshly written sglang config file."""
+    config_path = tmp_path / "sglang.yaml"
+    config_path.write_text(make_sglang_config_yaml(server_groups=server_groups))
+    return make_args(sglang_config=str(config_path), **overrides)
+
+
+# --------------------------- server cell fixtures ---------------------------
+
+_tracked_server_cells: list[Any] = []
+
+
+def track_server_cell(cell: Any) -> Any:
+    """Register a cell for teardown. ``ServerCell.__del__`` asserts that every cell was disposed."""
+    _tracked_server_cells.append(cell)
+    return cell
+
+
+@pytest.fixture
+async def dispose_tracked_server_cells() -> AsyncIterator[None]:
+    """Dispose every cell registered through ``track_server_cell`` during the test."""
+    _tracked_server_cells.clear()
+    yield
+    for cell in _tracked_server_cells:
+        await cell.dispose()
+    _tracked_server_cells.clear()
 
 
 # --------------------------- ray fixtures ---------------------------
@@ -233,76 +211,72 @@ def _autouse_reset_object_store(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _autouse_subprocess_leak_check():
-    """Catch leaked router / session-server multiprocessing children."""
+def _autouse_subprocess_leak_check(monkeypatch):
+    """Catch leaked router / session-server children (multiprocessing and Popen)."""
     import multiprocessing
+
+    from miles.utils.workers import process_utils
+
+    launched: list = []
+    real_launch = process_utils.launch_bound_subprocess
+
+    def _recording_launch(argv, *, envs):
+        process = real_launch(argv, envs=envs)
+        launched.append(process)
+        return process
+
+    monkeypatch.setattr(process_utils, "launch_bound_subprocess", _recording_launch)
 
     before = {p.pid for p in multiprocessing.active_children()}
     yield
-    after = {p.pid for p in multiprocessing.active_children()}
-    leaked = after - before
-    if leaked:
+    leaked_mp = {p.pid for p in multiprocessing.active_children()} - before
+    leaked_popen = [p for p in launched if p.poll() is None]
+    if leaked_mp or leaked_popen:
         # Tear down leaked children to avoid cascading test failures.
         for p in multiprocessing.active_children():
-            if p.pid in leaked:
+            if p.pid in leaked_mp:
                 try:
                     p.terminate()
                     p.join(timeout=2)
                 except Exception:
                     pass
-        raise AssertionError(f"Subprocess leaked from previous test: pids={leaked}")
+        for p in leaked_popen:
+            process_utils.terminate_process_tree(p)
+        raise AssertionError(
+            f"Subprocess leaked from previous test: mp={leaked_mp} popen={[p.pid for p in leaked_popen]}"
+        )
 
 
 def dedent(s: str) -> str:
     return textwrap.dedent(s).lstrip("\n")
 
 
-def make_dataclass_group(
-    *,
-    num_engines: int = 2,
-    num_gpus_per_engine: int = 1,
-    gpu_offset: int = 0,
-):
-    """Build a ``ServerGroup`` with ``pg=None`` (no actor scheduling). Each
-    engine starts unallocated."""
-    from miles.ray.rollout.server_engine import ServerEngine
-    from miles.ray.rollout.server_group import ServerGroup
-
-    args = make_args(num_gpus_per_node=8)
-    engines = [ServerEngine() for _ in range(num_engines)]
-    return ServerGroup(
-        args=args,
-        pg=None,
-        all_engines=engines,
-        num_gpus_per_engine=num_gpus_per_engine,
-        has_new_engines=False,
-        gpu_offset=gpu_offset,
-        update_weights=True,
-    )
+FAKE_SERVICE_PORT_START = 20000
 
 
 def fake_engine(host: str = "10.0.0.1", port_seed: int = 30000) -> MagicMock:
-    """MagicMock that mimics ``SGLangEngine`` enough for ``addr_allocator``.
+    """MagicMock that mimics the engine ``CommandActor`` enough for ``addr_allocator``.
 
-    Mocks ``_get_current_node_ip_and_free_port.remote(start_port, consecutive)``
-    with a deterministic ``max(seq, start_port)`` counter so allocator tests
-    can predict and assert on port assignment."""
+    Mocks ``_get_free_port_block.remote(start_port, count)`` with a
+    deterministic ``max(seq, start_port)`` counter so allocator tests can
+    predict and assert on port assignment. A node without a cursor starts at
+    20000, where the service port range starts on a host with the default
+    ephemeral range. ``_get_node_ip.remote()`` is the
+    node-ip probe, which the cell awaits, so it returns an awaitable just like
+    a real ``ObjectRef``. It also passes ``isinstance(x, ray.actor.ActorHandle)``
+    so it can be handed to ``mark_allocated_uninitialized``."""
     e = MagicMock()
+    e._spec_class = ray.actor.ActorHandle
     e._port_cursor = port_seed
 
-    def _alloc(start_port: int = 15000, consecutive: int = 1):
-        port = max(e._port_cursor, start_port)
-        e._port_cursor = port + consecutive
-        return (host, port)
+    async def _alloc(start_port: int | None = None, count: int = 1):
+        port = max(e._port_cursor, FAKE_SERVICE_PORT_START if start_port is None else start_port)
+        e._port_cursor = port + count
+        return port
 
-    e._get_current_node_ip_and_free_port.remote.side_effect = lambda **kw: _alloc(**kw)
+    async def _probe():
+        return host
+
+    e._get_free_port_block.remote.side_effect = _alloc
+    e._get_node_ip.remote.side_effect = _probe
     return e
-
-
-@pytest.fixture
-def patch_ray_get(monkeypatch):
-    """Make ``ray.get(remote_call(...))`` return the MagicMock's value directly,
-    so allocator tests don't need a real Ray cluster."""
-    import miles.ray.rollout.addr_allocator as mod
-
-    monkeypatch.setattr(mod.ray, "get", lambda x: x)

@@ -4,8 +4,6 @@ from scripts.run_nemotron_3_ultra_550b_a55b import ScriptArgs, _execute_train, _
 from tests.ci.ci_register import register_cuda_ci
 from tests.ci.metric_history import register_ci_gate
 
-import miles.utils.external_utils.command_utils as U
-
 # Smoke test for the Nemotron-3-Ultra (nemotron_h: hybrid Mamba2 + Attention + latent-MoE)
 # training script. It runs a 4-layer slice on a single 8-GPU H200 node and only verifies that
 # the training script is functional, not model accuracy.
@@ -17,14 +15,12 @@ import miles.utils.external_utils.command_utils as U
 # Megatron -> SGLang weight equality check, which is the main thing this test guards.
 
 
-# TODO: need to bump megatron-bridge
 register_cuda_ci(
-    est_time=900,
+    est_time=500,
     suite="stage-c-8-gpu-h200",
     labels=["megatron", "model-scripts"],
-    disabled="Megatron's Mamba mixer exposes conv1d as conv1d_weight/conv1d_bias parameters, "
-    "which the pinned Megatron-Bridge maps only under the conv1d.* module name, so the "
-    "weight sync silently skips them. Upstream Bridge accepts both — re-enable after bumping it.",
+    hardware=["hopper", "blackwell"],
+    num_gpus=8,
 )
 
 register_ci_gate(metric_key="train/grad_norm")
@@ -32,10 +28,11 @@ register_ci_gate(metric_key="train/ppo_kl")
 register_ci_gate(metric_key="train/train_rollout_logprob_abs_diff")
 register_ci_gate(metric_key="train/train_rollout_kl")
 register_ci_gate(metric_key="rollout/raw_reward")
+register_ci_gate(metric_key="perf/actor_train_mfu")
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         hardware="H200",
         model_org="CharyZeng",
         model_name="NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16-4layer",
@@ -52,6 +49,7 @@ def _args() -> ScriptArgs:
 
 
 def prepare(args: ScriptArgs):
+    U = args.create_backend()
     U.exec_command_cpu(f"mkdir -p {args.output_dir}")
     _prepare_download(args)
 
