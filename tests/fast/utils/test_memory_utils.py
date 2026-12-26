@@ -11,9 +11,9 @@ GIB = 1024**3
 @pytest.fixture
 def mock_reset_peak_stats():
     with (
-        patch("miles.utils.memory_utils.torch.cuda.reset_peak_memory_stats") as mock_reset,
-        patch("miles.utils.memory_utils.torch.cuda.max_memory_allocated", return_value=25 * GIB),
-        patch("miles.utils.memory_utils.torch.cuda.max_memory_reserved", return_value=30 * GIB),
+        patch("miles.utils.memory_utils.torch.accelerator.reset_peak_memory_stats") as mock_reset,
+        patch("miles.utils.memory_utils.torch.accelerator.max_memory_allocated", return_value=25 * GIB),
+        patch("miles.utils.memory_utils.torch.accelerator.max_memory_reserved", return_value=30 * GIB),
         patch("miles.utils.memory_utils.dist.get_rank", return_value=0),
     ):
         yield mock_reset
