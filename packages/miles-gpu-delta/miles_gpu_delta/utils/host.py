@@ -560,6 +560,9 @@ class HostArena(_MetadataMapping):
             self._worker.close()
         self._close_private()
         self._close_shared()
+        if isinstance(self._metadata_mapping, mmap.mmap):
+            with contextlib.suppress(BufferError):
+                self._metadata_mapping.close()
         self._metadata_mapping = self._metadata_capacity = None
         if self._live is not None:
             # Only after the CPU child is reaped: the owner of a later cohort may now reclaim it.

@@ -7,19 +7,23 @@ These publications are not checkpoint patches for the disk-delta loader.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import hashlib
 import json
 import math
 import os
 import re
 import struct
+import sys
 import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from types import MappingProxyType
 
@@ -27,7 +31,31 @@ import numpy as np
 import orjson
 from miles_gpu_delta.utils.checkpoint_digest import checkpoint_content_digest
 from safetensors.numpy import load as load_columns
-from safetensors.numpy import save as save_columns
+
+_SYNC_FILE_RANGE_WRITE = 2
+
+
+@cache
+def _sync_file_range_fn():
+    """Bind Linux ``sync_file_range`` for non-blocking async writeback hints on streaming chunks."""
+    if sys.platform != "linux":
+        return None
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).sync_file_range
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def _initiate_async_writeback(fd: int, offset: int, nbytes: int) -> None:
+    """Best-effort non-blocking hint to start background storage writeback for ``[offset, offset + nbytes)``."""
+    fn = _sync_file_range_fn()
+    if fn is not None and nbytes > 0:
+        with contextlib.suppress(OSError, AttributeError):
+            fn(fd, offset, nbytes, _SYNC_FILE_RANGE_WRITE)
+
 
 FRAME_BYTES = 1 << 20
 MAX_FRAME_BYTES = 4 << 20
@@ -419,12 +447,63 @@ def _write_exclusive(path: Path, content: bytes) -> None:
         os.fsync(output.fileno())
 
 
+class FrameTable(Sequence):
+    """Columnar ``<i8`` frame-span table exposing the ``list[dict]`` sequence contract lazily."""
+
+    __slots__ = ("encoded_offset", "encoded_bytes", "decoded_offset", "decoded_bytes")
+
+    def __init__(
+        self,
+        encoded_offset: np.ndarray,
+        encoded_bytes: np.ndarray,
+        decoded_offset: np.ndarray,
+        decoded_bytes: np.ndarray,
+    ):
+        self.encoded_offset = encoded_offset
+        self.encoded_bytes = encoded_bytes
+        self.decoded_offset = decoded_offset
+        self.decoded_bytes = decoded_bytes
+
+    def __len__(self) -> int:
+        return int(len(self.encoded_bytes))
+
+    def __bool__(self) -> bool:
+        return bool(len(self.encoded_bytes))
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        length = len(self)
+        if index < 0:
+            index += length
+        if not 0 <= index < length:
+            raise IndexError(index)
+        return {
+            "encoded_offset": int(self.encoded_offset[index]),
+            "encoded_bytes": int(self.encoded_bytes[index]),
+            "decoded_offset": int(self.decoded_offset[index]),
+            "decoded_bytes": int(self.decoded_bytes[index]),
+        }
+
+    def __eq__(self, other):
+        if isinstance(other, FrameTable):
+            return (
+                np.array_equal(self.encoded_offset, other.encoded_offset)
+                and np.array_equal(self.encoded_bytes, other.encoded_bytes)
+                and np.array_equal(self.decoded_offset, other.decoded_offset)
+                and np.array_equal(self.decoded_bytes, other.decoded_bytes)
+            )
+        if isinstance(other, list):
+            return len(self) == len(other) and all(a == b for a, b in zip(self, other, strict=True))
+        return NotImplemented
+
+
 def _spec_metadata(name, spec, encoding):
     optional = {key: spec[key] for key in ("format", "checkpoint_dtype") if key in spec}
     return tensor_metadata(name, spec["dtype"], spec["shape"], encoding=encoding, **optional)
 
 
-def write_encoded_batch(writer, items, slab):
+def write_encoded_batch(writer, items, slab, sync: bool = True):
     """Publish finalized (name, encoder result, spec) rows, including unchanged tensors."""
     if slab is None:
         for name, result, spec in items:
@@ -437,6 +516,7 @@ def write_encoded_batch(writer, items, slab):
                 for (name, (frames, _, outer, changed, _), spec), offset in zip(items, offsets, strict=True)
             ),
             payload,
+            sync=sync,
         )
 
 
@@ -491,6 +571,7 @@ class PublicationWriter:
         self._filename = f"owner-{owner:05d}.bin"
         self._file = (self.directory / self._filename).open("xb")
         self._offset = 0
+        self._synced_offset = -1
         self._lock = threading.Lock()
         self._entries: dict[str, dict] = {}
         self._hash_pool: ThreadPoolExecutor | None = None
@@ -524,18 +605,21 @@ class PublicationWriter:
             self._entries[name] = entry
         return entry
 
-    def add_encoded_slab(self, items, slab):
+    def add_encoded_slab(self, items, slab, sync: bool = True, device_index: int | None = None):
         """Write one pre-aligned owner matrix slab in a single write/hash call.
 
         ``items`` yields ``(name, frames, slab_offset, outer, changed_bytes, spec)`` where
         every nonempty tensor already sits at a 16-byte-aligned ``slab_offset`` inside ``slab``
         with zero inter-tensor padding, matching consecutive ``add_encoded_tensor`` calls bit-for-bit.
+        Pass ``sync=False`` for intermediate streaming chunks so non-blocking async storage writeback
+        overlaps subsequent encoding without intermediate ``fsync`` barriers; ``finish_shard()``
+        always performs the final ``fsync``.
         """
         with self._lock:
             base_offset = 0
             if len(slab):
                 started = time.monotonic()
-                base_offset = self._append(slab)
+                base_offset = self._append(slab, sync=sync, device_index=device_index)
                 self.payload_metrics["matrix_hash_write_s"] += time.monotonic() - started
             inner_bytes = 0
             payload_bytes = 0
@@ -553,7 +637,7 @@ class PublicationWriter:
             self.payload_metrics["matrix_inner_arena_bytes"] += inner_bytes
             self.payload_metrics["matrix_payload_bytes"] += payload_bytes
 
-    def _append(self, payload):
+    def _append(self, payload, sync: bool = True, device_index: int | None = None):
         """Write 16-byte alignment padding and ``payload`` under the lock; return the payload offset."""
         pad = (-self._offset) & 15
         if pad:
@@ -563,29 +647,50 @@ class PublicationWriter:
                 self._hash.update(padding)
             self._offset += pad
         offset = self._offset
-        if self._hash is not None and len(payload) >= (4 << 20):
+        nbytes = len(payload)
+        end_offset = offset + nbytes
+        if self._hash is not None and nbytes >= (4 << 20):
             if self._hash_pool is None:
-                self._hash_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-sha256")
+                if device_index is not None:
+                    from miles_gpu_delta.utils.transfer import bind_thread_to_device_numa
+
+                    self._hash_pool = ThreadPoolExecutor(
+                        max_workers=1,
+                        thread_name_prefix="gpu-delta-sha256",
+                        initializer=bind_thread_to_device_numa,
+                        initargs=(device_index,),
+                    )
+                else:
+                    self._hash_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-sha256")
             hash_future = self._hash_pool.submit(self._hash.update, payload)
             try:
                 self._file.write(payload)
-                if len(payload) >= (64 << 20):
-                    # Overlap bulk storage flush+fsync with single-threaded SHA-256 over the slab.
+                if sync:
+                    # Overlap storage flush+fsync with single-threaded SHA-256 over the slab.
                     self._file.flush()
                     os.fsync(self._file.fileno())
+                    self._synced_offset = end_offset
+                else:
+                    self._file.flush()
+                    _initiate_async_writeback(self._file.fileno(), offset, nbytes)
             finally:
                 hash_future.result()
         else:
             self._file.write(payload)
+            if not sync and nbytes >= (4 << 20):
+                self._file.flush()
+                _initiate_async_writeback(self._file.fileno(), offset, nbytes)
             if self._hash is not None:
                 self._hash.update(payload)
-        self._offset = offset + len(payload)
+        self._offset = end_offset
         return offset
 
     def finish_shard(self, *, include_tensors: bool = True) -> dict:
         with self._lock:
-            self._file.flush()
-            os.fsync(self._file.fileno())
+            if self._synced_offset != self._offset:
+                self._file.flush()
+                os.fsync(self._file.fileno())
+                self._synced_offset = self._offset
             size = self._offset
             self._file.close()
             if self._hash_pool is not None:
@@ -619,6 +724,40 @@ class PublicationWriter:
                 self._hash_pool = None
 
 
+def _compute_owner_runs(
+    shard_counts: tuple[int, ...], order: np.ndarray
+) -> tuple[tuple[int, int, int, int], ...] | None:
+    """Decompose ``order`` into owner-local contiguous slice runs when runs are much sparser than rows."""
+    n = len(order)
+    if not n:
+        return ()
+    breaks = np.flatnonzero(np.diff(order) != 1) + 1
+    if (len(breaks) + len(shard_counts)) * 8 >= n:
+        return None
+    row_ends = np.cumsum(np.asarray(shard_counts, dtype=np.intp))
+    row_starts = row_ends - np.asarray(shard_counts, dtype=np.intp)
+    dst_starts = np.empty(len(breaks) + 1, dtype=np.intp)
+    dst_starts[0] = 0
+    dst_starts[1:] = breaks
+    dst_ends = np.empty_like(dst_starts)
+    dst_ends[:-1] = breaks
+    dst_ends[-1] = n
+    runs: list[tuple[int, int, int, int]] = []
+    for d0, d1 in zip(dst_starts.tolist(), dst_ends.tolist(), strict=True):
+        s0 = int(order[d0])
+        rem = d1 - d0
+        pos = d0
+        while rem > 0:
+            owner_idx = int(np.searchsorted(row_ends, s0, side="right"))
+            owner_end = int(row_ends[owner_idx])
+            take = min(rem, owner_end - s0)
+            runs.append((owner_idx, s0 - int(row_starts[owner_idx]), pos, take))
+            s0 += take
+            pos += take
+            rem -= take
+    return tuple(runs)
+
+
 @dataclass(frozen=True)
 class CachedCatalog:
     """Reusable static catalog serialization and merge order for fixed owner inventories."""
@@ -628,6 +767,7 @@ class CachedCatalog:
     order: np.ndarray | None
     catalog_bytes: bytes
     catalog_sha256: str
+    owner_runs: tuple[tuple[int, int, int, int], ...] | None = None
 
 
 def build_cached_catalog(plan_digest: str, shards: Iterable[Mapping]) -> CachedCatalog:
@@ -640,12 +780,14 @@ def build_cached_catalog(plan_digest: str, shards: Iterable[Mapping]) -> CachedC
         raise ValueError("Duplicate canonical tensor ownership")
     if len(shards) == 1:
         order = None
+        owner_runs = None
     else:
         order_list = sorted(range(len(names)), key=names.__getitem__)
         tensors = [tensors[index] for index in order_list]
         order = np.asarray(order_list, dtype=np.intp)
+        owner_runs = _compute_owner_runs(shard_counts, order)
     catalog_bytes = orjson.dumps({"plan_digest": plan_digest, "tensors": tensors}, option=orjson.OPT_SORT_KEYS)
-    return CachedCatalog(plan_digest, shard_counts, order, catalog_bytes, sha256(catalog_bytes))
+    return CachedCatalog(plan_digest, shard_counts, order, catalog_bytes, sha256(catalog_bytes), owner_runs)
 
 
 def seal_publication(directory, shards: Iterable[Mapping], *, cached_catalog: CachedCatalog | None = None) -> dict:
@@ -670,15 +812,42 @@ def seal_publication(directory, shards: Iterable[Mapping], *, cached_catalog: Ca
         raise ValueError("Duplicate owner payload path")
     files.sort(key=lambda entry: entry["name"])
     file_ids = {entry["name"]: index for index, entry in enumerate(files)}
-    if len(shards) == 1:
-        columns = shards[0]["columns"]
-    else:
+    if len(shards) > 1:
         if cached_catalog.order is None:
             raise ValueError("Missing cached catalog merge order for multiple shards")
-        columns = _merge_columns(shards, file_ids, cached_catalog.order)
-    return _write_publication_metadata(
-        Path(directory), metadata, files, cached_catalog.catalog_bytes, cached_catalog.catalog_sha256, columns
-    )
+        if sum(shard_counts) != len(cached_catalog.order):
+            raise ValueError(
+                f"Merged shard row count {sum(shard_counts)} differs from merge order length {len(cached_catalog.order)}"
+            )
+    target_dir = Path(directory)
+    # All validation passed: overlap catalog.json write+fsync with column merge and metadata.safetensors emit.
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="gpu-delta-seal") as pool:
+        catalog_future = pool.submit(_write_exclusive, target_dir / "catalog.json", cached_catalog.catalog_bytes)
+        try:
+            if len(shards) == 1:
+                columns = shards[0]["columns"]
+            else:
+                columns = _merge_columns(shards, file_ids, cached_catalog.order, owner_runs=cached_catalog.owner_runs)
+            metadata_record = _write_metadata_safetensors(target_dir / "metadata.safetensors", columns, pool)
+        finally:
+            catalog_future.result()
+    records = {
+        "catalog": {
+            "file": "catalog.json",
+            "nbytes": len(cached_catalog.catalog_bytes),
+            "sha256": cached_catalog.catalog_sha256,
+        },
+        "metadata": metadata_record,
+    }
+    content = orjson.dumps(metadata | {"files": files, **records}, option=orjson.OPT_SORT_KEYS)
+    temporary = target_dir / "manifest.json.pending"
+    _write_exclusive(temporary, content)
+    os.link(temporary, target_dir / "manifest.json")
+    temporary.unlink()
+    return metadata | {
+        "manifest_path": str((target_dir / "manifest.json").resolve()),
+        "manifest_sha256": sha256(content),
+    }
 
 
 _CATALOG_FIELDS = ("name", "dtype", "shape", "nbytes", "encoding", "byte_order", "format", "checkpoint_dtype")
@@ -699,6 +868,49 @@ def catalog_entry(metadata):
     return {key: metadata[key] for key in _CATALOG_FIELDS if key in metadata}
 
 
+def _concat_i8_chunks(chunks: list[np.ndarray], scalars: list[int]) -> np.ndarray:
+    if scalars:
+        chunks.append(np.asarray(scalars, dtype="<i8"))
+        scalars.clear()
+    if not chunks:
+        return np.empty(0, dtype="<i8")
+    if len(chunks) == 1:
+        arr = chunks[0]
+        return (
+            arr
+            if (arr.dtype == np.dtype("<i8") and arr.flags.c_contiguous)
+            else np.ascontiguousarray(arr, dtype="<i8")
+        )
+    return np.concatenate(chunks).astype("<i8", copy=False)
+
+
+def _append_frame_records(records, chunks, scalars) -> int:
+    """Append either a columnar ``FrameTable`` or a sequence of frame dicts into chunk/scalar accumulators."""
+    enc_off_c, enc_len_c, dec_off_c, dec_len_c = chunks
+    enc_off_s, enc_len_s, dec_off_s, dec_len_s = scalars
+    if isinstance(records, FrameTable):
+        if enc_off_s:
+            enc_off_c.append(np.asarray(enc_off_s, dtype="<i8"))
+            enc_len_c.append(np.asarray(enc_len_s, dtype="<i8"))
+            dec_off_c.append(np.asarray(dec_off_s, dtype="<i8"))
+            dec_len_c.append(np.asarray(dec_len_s, dtype="<i8"))
+            enc_off_s.clear()
+            enc_len_s.clear()
+            dec_off_s.clear()
+            dec_len_s.clear()
+        enc_off_c.append(records.encoded_offset)
+        enc_len_c.append(records.encoded_bytes)
+        dec_off_c.append(records.decoded_offset)
+        dec_len_c.append(records.decoded_bytes)
+        return len(records)
+    for frame in records:
+        enc_off_s.append(frame["encoded_offset"])
+        enc_len_s.append(frame["encoded_bytes"])
+        dec_off_s.append(frame["decoded_offset"])
+        dec_len_s.append(frame["decoded_bytes"])
+    return len(records)
+
+
 def _owner_columns(entries, filename):
     """Build the numeric columns in catalog order while the owner's frame records are local."""
     t_changed = []
@@ -709,16 +921,14 @@ def _owner_columns(entries, filename):
     t_frame_end = []
     t_outer_end = []
     t_gap_end = []
-    f_enc_off = []
-    f_enc_len = []
-    f_dec_off = []
-    f_dec_len = []
-    o_enc_off = []
-    o_enc_len = []
-    o_dec_off = []
-    o_dec_len = []
+    f_chunks = ([], [], [], [])
+    f_scalars = ([], [], [], [])
+    o_chunks = ([], [], [], [])
+    o_scalars = ([], [], [], [])
     g_off = []
     g_len = []
+    f_total = 0
+    o_total = 0
     for entry in entries:
         raw = is_raw_encoding(entry["encoding"])
         payload = entry.get("raw" if raw else "outer")
@@ -737,33 +947,61 @@ def _owner_columns(entries, filename):
             t_inner.append(0)
         frames = entry["frames"]
         if frames:
-            for frame in frames:
-                f_enc_off.append(frame["encoded_offset"])
-                f_enc_len.append(frame["encoded_bytes"])
-                f_dec_off.append(frame["decoded_offset"])
-                f_dec_len.append(frame["decoded_bytes"])
+            f_total += _append_frame_records(frames, f_chunks, f_scalars)
         if payload and not raw:
             outer_frames = payload.get("frames")
             if outer_frames:
-                for frame in outer_frames:
-                    o_enc_off.append(frame["encoded_offset"])
-                    o_enc_len.append(frame["encoded_bytes"])
-                    o_dec_off.append(frame["decoded_offset"])
-                    o_dec_len.append(frame["decoded_bytes"])
-        t_frame_end.append(len(f_enc_off))
-        t_outer_end.append(len(o_enc_off))
+                o_total += _append_frame_records(outer_frames, o_chunks, o_scalars)
+        t_frame_end.append(f_total)
+        t_outer_end.append(o_total)
         if not raw:
-            cursor = 0
-            for frame in frames:
-                dec_off = frame["decoded_offset"]
-                if cursor < dec_off:
-                    g_off.append(cursor)
-                    g_len.append(dec_off - cursor)
-                cursor = dec_off + frame["decoded_bytes"]
             nbytes = entry["nbytes"]
-            if cursor < nbytes:
-                g_off.append(cursor)
-                g_len.append(nbytes - cursor)
+            if isinstance(frames, FrameTable):
+                k = len(frames)
+                if k == 0:
+                    if nbytes > 0:
+                        g_off.append(0)
+                        g_len.append(nbytes)
+                elif k == 1:
+                    d0 = int(frames.decoded_offset[0])
+                    dl = int(frames.decoded_bytes[0])
+                    if d0 > 0:
+                        g_off.append(0)
+                        g_len.append(d0)
+                    if d0 + dl < nbytes:
+                        g_off.append(d0 + dl)
+                        g_len.append(nbytes - d0 - dl)
+                else:
+                    dec_len = frames.decoded_bytes
+                    # Non-overlapping sorted frames in [0, nbytes] have zero gaps iff their lengths sum to nbytes.
+                    if int(dec_len.sum()) < nbytes:
+                        dec_off = frames.decoded_offset
+                        first_off = int(dec_off[0])
+                        if first_off > 0:
+                            g_off.append(0)
+                            g_len.append(first_off)
+                        ends = dec_off + dec_len
+                        gap_idx = np.flatnonzero(ends[:-1] < dec_off[1:])
+                        if gap_idx.size:
+                            for gi in gap_idx.tolist():
+                                s = int(ends[gi])
+                                g_off.append(s)
+                                g_len.append(int(dec_off[gi + 1]) - s)
+                        last_end = int(ends[-1])
+                        if last_end < nbytes:
+                            g_off.append(last_end)
+                            g_len.append(nbytes - last_end)
+            else:
+                cursor = 0
+                for frame in frames:
+                    dec_off = frame["decoded_offset"]
+                    if cursor < dec_off:
+                        g_off.append(cursor)
+                        g_len.append(dec_off - cursor)
+                    cursor = dec_off + frame["decoded_bytes"]
+                if cursor < nbytes:
+                    g_off.append(cursor)
+                    g_len.append(nbytes - cursor)
         t_gap_end.append(len(g_off))
     return {
         "tensors.changed_bytes": np.asarray(t_changed, dtype="<i8"),
@@ -774,26 +1012,78 @@ def _owner_columns(entries, filename):
         "tensors.frame_end": np.asarray(t_frame_end, dtype="<i8"),
         "tensors.outer_end": np.asarray(t_outer_end, dtype="<i8"),
         "tensors.gap_end": np.asarray(t_gap_end, dtype="<i8"),
-        "frames.encoded_offset": np.asarray(f_enc_off, dtype="<i8"),
-        "frames.encoded_bytes": np.asarray(f_enc_len, dtype="<i8"),
-        "frames.decoded_offset": np.asarray(f_dec_off, dtype="<i8"),
-        "frames.decoded_bytes": np.asarray(f_dec_len, dtype="<i8"),
-        "outer_frames.encoded_offset": np.asarray(o_enc_off, dtype="<i8"),
-        "outer_frames.encoded_bytes": np.asarray(o_enc_len, dtype="<i8"),
-        "outer_frames.decoded_offset": np.asarray(o_dec_off, dtype="<i8"),
-        "outer_frames.decoded_bytes": np.asarray(o_dec_len, dtype="<i8"),
+        "frames.encoded_offset": _concat_i8_chunks(f_chunks[0], f_scalars[0]),
+        "frames.encoded_bytes": _concat_i8_chunks(f_chunks[1], f_scalars[1]),
+        "frames.decoded_offset": _concat_i8_chunks(f_chunks[2], f_scalars[2]),
+        "frames.decoded_bytes": _concat_i8_chunks(f_chunks[3], f_scalars[3]),
+        "outer_frames.encoded_offset": _concat_i8_chunks(o_chunks[0], o_scalars[0]),
+        "outer_frames.encoded_bytes": _concat_i8_chunks(o_chunks[1], o_scalars[1]),
+        "outer_frames.decoded_offset": _concat_i8_chunks(o_chunks[2], o_scalars[2]),
+        "outer_frames.decoded_bytes": _concat_i8_chunks(o_chunks[3], o_scalars[3]),
         "gaps.offset": np.asarray(g_off, dtype="<i8"),
         "gaps.nbytes": np.asarray(g_len, dtype="<i8"),
     }
 
 
-def _merge_columns(shards, file_ids, order):
+_UNSET_OWNER_RUNS = object()
+
+
+def _merge_columns(shards, file_ids, order, owner_runs=_UNSET_OWNER_RUNS):
     """Interleave owner rows in global name order and keep each tensor's variable-length runs together."""
     owners = [shard["columns"] for shard in shards]
-    total_rows = sum(len(owner["tensors.changed_bytes"]) for owner in owners)
+    shard_counts = tuple(len(owner["tensors.changed_bytes"]) for owner in owners)
+    total_rows = sum(shard_counts)
     if total_rows != len(order):
         raise ValueError(f"Merged shard row count {total_rows} differs from merge order length {len(order)}")
+    if owner_runs is _UNSET_OWNER_RUNS:
+        owner_runs = _compute_owner_runs(shard_counts, order) if total_rows else ()
+    owner_fids = [file_ids[shard["files"][0]["name"]] for shard in shards]
     merged = {}
+    if owner_runs is not None:
+        for key in ("changed_bytes", "payload_offset", "payload_nbytes", "inner_nbytes"):
+            column = "tensors." + key
+            out = np.empty(total_rows, dtype="<i8")
+            for o_idx, ls0, d0, rl in owner_runs:
+                out[d0 : d0 + rl] = owners[o_idx][column][ls0 : ls0 + rl]
+            merged[column] = out
+        pfile = np.empty(total_rows, dtype="<i8")
+        for o_idx, ls0, d0, rl in owner_runs:
+            src = owners[o_idx]["tensors.payload_file"][ls0 : ls0 + rl]
+            pfile[d0 : d0 + rl] = np.where(src >= 0, owner_fids[o_idx], -1)
+        merged["tensors.payload_file"] = pfile
+        for end, group, fields in (
+            ("tensors.frame_end", "frames.", _FRAME_FIELDS),
+            ("tensors.outer_end", "outer_frames.", _FRAME_FIELDS),
+            ("tensors.gap_end", "gaps.", ("offset", "nbytes")),
+        ):
+            owner_ends = [owner[end] for owner in owners]
+            total_items = sum(int(e[-1]) if len(e) else 0 for e in owner_ends)
+            if total_items == 0:
+                merged[end] = np.zeros(total_rows, dtype="<i8")
+                for key in fields:
+                    merged[group + key] = np.empty(0, dtype="<i8")
+                continue
+            owner_counts = [np.diff(e, prepend=0) for e in owner_ends]
+            ordered_counts = np.empty(total_rows, dtype="<i8")
+            item_runs = []
+            dst_pos = 0
+            for o_idx, ls0, d0, rl in owner_runs:
+                ordered_counts[d0 : d0 + rl] = owner_counts[o_idx][ls0 : ls0 + rl]
+                f0 = int(owner_ends[o_idx][ls0 - 1]) if ls0 > 0 else 0
+                f1 = int(owner_ends[o_idx][ls0 + rl - 1])
+                fl = f1 - f0
+                if fl:
+                    item_runs.append((o_idx, f0, dst_pos, fl))
+                    dst_pos += fl
+            merged[end] = np.cumsum(ordered_counts)
+            for key in fields:
+                column = group + key
+                out = np.empty(total_items, dtype="<i8")
+                for o_idx, f0, d0, fl in item_runs:
+                    out[d0 : d0 + fl] = owners[o_idx][column][f0 : f0 + fl]
+                merged[column] = out
+        return merged
+
     for key in ("changed_bytes", "payload_offset", "payload_nbytes", "inner_nbytes"):
         column = "tensors." + key
         merged[column] = np.concatenate([owner[column] for owner in owners])[order]
@@ -810,40 +1100,58 @@ def _merge_columns(shards, file_ids, order):
         ("tensors.gap_end", "gaps.", ("offset", "nbytes")),
     ):
         counts = np.concatenate([np.diff(owner[end], prepend=0) for owner in owners])
+        total_items = int(counts.sum())
+        if total_items == 0:
+            merged[end] = np.zeros(total_rows, dtype="<i8")
+            for key in fields:
+                merged[group + key] = np.empty(0, dtype="<i8")
+            continue
         starts = np.cumsum(counts) - counts
         counts = counts[order]
         ends = merged[end] = np.cumsum(counts)
         # Each output run is a contiguous slice from the concatenated owner rows.
         source_offsets = starts[order] - (ends - counts)
-        indices = np.arange(counts.sum()) + np.repeat(source_offsets, counts)
+        indices = np.arange(total_items) + np.repeat(source_offsets, counts)
         for key in fields:
             column = group + key
             merged[column] = np.concatenate([owner[column] for owner in owners])[indices]
     return merged
 
 
-def _write_publication_metadata(directory, header, files, catalog_bytes, catalog_sha256, columns):
-    """Seal the catalog and numeric columns, then link the manifest into place."""
-    metadata_bytes = save_columns(columns)
+def _write_metadata_safetensors(path: Path, columns: Mapping[str, np.ndarray], pool: ThreadPoolExecutor) -> dict:
+    """Stream `<i8` safetensors directly from column arrays while computing SHA-256 in parallel."""
+    keys = sorted(columns)
+    arrays = [np.ascontiguousarray(columns[key], dtype="<i8") for key in keys]
+    header = {}
+    offset = 0
+    for key, arr in zip(keys, arrays, strict=True):
+        end = offset + arr.nbytes
+        header[key] = {"dtype": "I64", "shape": list(arr.shape), "data_offsets": [offset, end]}
+        offset = end
+    header_bytes = orjson.dumps(header, option=orjson.OPT_SORT_KEYS)
+    pad = (-len(header_bytes)) & 7
+    if pad:
+        header_bytes += b" " * pad
+    prefix = struct.pack("<Q", len(header_bytes)) + header_bytes
+    views = [prefix] + [memoryview(arr).cast("B") for arr in arrays if arr.nbytes]
+    total_bytes = len(prefix) + offset
 
-    def _emit_metadata():
-        _write_exclusive(directory / "metadata.safetensors", metadata_bytes)
-        return {"file": "metadata.safetensors", "nbytes": len(metadata_bytes), "sha256": sha256(metadata_bytes)}
+    def _hash_views():
+        digest = hashlib.sha256()
+        for view in views:
+            digest.update(view)
+        return digest.hexdigest()
 
-    # Overlap fsync of catalog.json and metadata.safetensors + metadata SHA-256.
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-seal") as pool:
-        meta_future = pool.submit(_emit_metadata)
-        _write_exclusive(directory / "catalog.json", catalog_bytes)
-        records = {
-            "catalog": {"file": "catalog.json", "nbytes": len(catalog_bytes), "sha256": catalog_sha256},
-            "metadata": meta_future.result(),
-        }
-    content = orjson.dumps(header | {"files": files, **records}, option=orjson.OPT_SORT_KEYS)
-    temporary = directory / "manifest.json.pending"
-    _write_exclusive(temporary, content)
-    os.link(temporary, directory / "manifest.json")
-    temporary.unlink()
-    return header | {"manifest_path": str((directory / "manifest.json").resolve()), "manifest_sha256": sha256(content)}
+    hash_future = pool.submit(_hash_views)
+    try:
+        with path.open("xb") as output:
+            for view in views:
+                output.write(view)
+            output.flush()
+            os.fsync(output.fileno())
+    finally:
+        meta_sha256 = hash_future.result()
+    return {"file": path.name, "nbytes": total_bytes, "sha256": meta_sha256}
 
 
 def read_publication_metadata(path):
