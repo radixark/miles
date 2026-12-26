@@ -33,8 +33,18 @@ def _gather_copies(tokens_MD: torch.Tensor, token_indices_C: torch.Tensor) -> to
 
 
 def _sum_copies(rows_CD: torch.Tensor, token_indices_C: torch.Tensor, num_tokens: int) -> torch.Tensor:
-    sum_MD = rows_CD.new_zeros(num_tokens, rows_CD.shape[-1], dtype=torch.promote_types(rows_CD.dtype, torch.float32))
-    return sum_MD.index_add_(0, token_indices_C, rows_CD.to(sum_MD.dtype)).to(rows_CD.dtype)
+    """The buffer rows summed per token, in fp32; a token with no buffer row sums to zero.
+
+    Every token also gets one explicit zero row, so the scatter-add writes all ``num_tokens`` rows. Under a capacity
+    factor most tokens have no row in a rank's buffer; on torch_tpu, with microbatches that were mostly padding, the
+    sum then held non-finite values in a block of padding-token rows. With the zero rows it does not.
+    """
+    dtype = torch.promote_types(rows_CD.dtype, torch.float32)
+    sum_MD = rows_CD.new_zeros(num_tokens, rows_CD.shape[-1], dtype=dtype)
+    zero_rows_MD = rows_CD.new_zeros(num_tokens, rows_CD.shape[-1], dtype=dtype)
+    every_token_M = torch.arange(num_tokens, dtype=token_indices_C.dtype, device=token_indices_C.device)
+    rows = torch.cat([rows_CD.to(dtype), zero_rows_MD])
+    return sum_MD.index_add_(0, torch.cat([token_indices_C, every_token_M]), rows).to(rows_CD.dtype)
 
 
 class _GatherCopies(torch.autograd.Function):

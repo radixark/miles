@@ -186,3 +186,45 @@ def test_gather_and_sum_copies_accumulate_bf16_in_fp32():
     tokens = torch.zeros((1, 1), dtype=torch.bfloat16, requires_grad=True)
     _GatherCopies.apply(tokens, indices).backward(rows)
     assert torch.equal(tokens.grad, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_tokens_without_a_buffer_row_sum_to_exact_zero_and_get_zero_gradient(dtype):
+    """A capped buffer holds no row of most tokens: their sum and the gradient they receive are exact zeros."""
+    from miles.backends.torchtitan_utils.allgather_token_dispatcher import _GatherCopies, _SumCopies
+
+    num_tokens = 7
+    indices = torch.tensor([5, 1, 5, 2], dtype=torch.int32)  # tokens 0, 3, 4, 6 have no row
+    rows = torch.arange(1, 13, dtype=torch.float32).reshape(4, 3).to(dtype).requires_grad_()
+    expected = torch.zeros(num_tokens, 3, dtype=torch.float32)
+    expected.index_add_(0, indices, rows.detach().float())
+
+    summed = _SumCopies.apply(rows, indices, num_tokens)
+    assert summed.dtype == dtype and torch.equal(summed, expected.to(dtype))
+    assert torch.equal(summed[[0, 3, 4, 6]], torch.zeros(4, 3, dtype=dtype))
+    grad_out = torch.arange(num_tokens * 3, dtype=torch.float32).reshape(num_tokens, 3).to(dtype) + 1
+    summed.backward(grad_out)
+    assert torch.equal(rows.grad, grad_out[indices])  # each row's grad is its token's, whatever the other rows
+
+    tokens = torch.ones(num_tokens, 3, dtype=dtype, requires_grad=True)
+    _GatherCopies.apply(tokens, indices).backward(rows.detach())
+    assert torch.equal(tokens.grad, expected.to(dtype))
+    assert torch.equal(tokens.grad[[0, 3, 4, 6]], torch.zeros(4, 3, dtype=dtype))
+
+
+def test_sum_copies_writes_every_token_row(monkeypatch):
+    """The scatter-add names every token, so no row of the sum is left to the backend's handling of unwritten rows."""
+    from miles.backends.torchtitan_utils import allgather_token_dispatcher
+
+    written = []
+    index_add_ = torch.Tensor.index_add_
+
+    def recording_index_add_(self, dim, index, source):
+        written.append((self.shape[0], set(index.tolist())))
+        return index_add_(self, dim, index, source)
+
+    monkeypatch.setattr(torch.Tensor, "index_add_", recording_index_add_)
+    rows = torch.ones(3, 2, dtype=torch.bfloat16)
+    allgather_token_dispatcher._sum_copies(rows, torch.tensor([4, 4, 1], dtype=torch.int32), 6)
+    ((num_rows, indices),) = written
+    assert num_rows == 6 and indices == set(range(6))
