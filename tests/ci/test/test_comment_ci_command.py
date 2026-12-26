@@ -1,3 +1,4 @@
+import datetime
 import importlib.util
 import json
 import urllib.error
@@ -5,6 +6,7 @@ import urllib.parse
 from pathlib import Path
 
 import pytest
+import yaml
 from tests.ci.ci_register import register_cpu_ci
 from tests.ci.labels import KNOWN_LABELS
 
@@ -33,7 +35,42 @@ RUN_FILE_PATH = "tests/e2e/precision/test_hf_attention_cp_relayout.py"
 WORKFLOW_RUN_ID = 987654321
 WORKFLOW_RUN_API_URL = f"https://api.github.com/repos/radixark/miles/actions/runs/{WORKFLOW_RUN_ID}"
 WORKFLOW_RUN_URL = f"https://github.com/radixark/miles/actions/runs/{WORKFLOW_RUN_ID}"
-WORKFLOW_REPLY = f"Started `{RUN_FILE_BODY}`.\n\n[View workflow run]({WORKFLOW_RUN_URL})"
+RUN_MARKER = f"<!-- rerun-test-run:{WORKFLOW_RUN_ID} -->"
+RUN_STARTED_AT = "2026-08-23T09:25:25Z"
+# 3m11s after RUN_STARTED_AT, the shape of a real 4-GPU file run.
+REPORT_NOW = datetime.datetime(2026, 8, 23, 9, 28, 36, tzinfo=datetime.timezone.utc)
+NEW_COMMENT_ID = 4242
+EXISTING_COMMENT_ID = 777
+ANNOUNCE_BODY = (
+    f"⏳ `{RUN_FILE_PATH}` is **running** — [workflow run]({WORKFLOW_RUN_URL})\n\n"
+    "Started at 2026-08-23 09:28:36 UTC; elapsed time and the result will be recorded "
+    f"here when it finishes.\n\n{RUN_MARKER}"
+)
+
+
+def file_run_env(mode, **overrides):
+    environ = {
+        "CI_COMMAND_FILE_RUN_STATUS": mode,
+        "FILE_RUN_PULL_NUMBER": "123",
+        "FILE_RUN_TEST_FILE": RUN_FILE_PATH,
+        "FILE_RUN_RUN_ID": str(WORKFLOW_RUN_ID),
+    }
+    if mode == "report":
+        environ.update(
+            {
+                "FILE_RUN_COMMENT_ID": str(EXISTING_COMMENT_ID),
+                "FILE_RUN_SUITE": "stage-c-4-gpu-h200",
+                "FILE_RUN_RESOLVE_RESULT": "success",
+                "FILE_RUN_CUDA_RESULT": "success",
+                "FILE_RUN_CPU_RESULT": "skipped",
+            }
+        )
+    environ.update(overrides)
+    return environ
+
+
+def file_run_status(mode="report", **overrides):
+    return HANDLER._file_run_status_inputs(file_run_env(mode, **overrides))[1]
 
 
 class FakeAPI:
@@ -55,6 +92,9 @@ class FakeAPI:
         self.dispatch_calls = []
         self.reaction_calls = []
         self.comment_calls = []
+        self.update_calls = []
+        self.run_calls = []
+        self.workflow_run = {"run_started_at": RUN_STARTED_AT}
         self.head_pulls = [pull]
 
     def get_pull(self, pull_number):
@@ -104,9 +144,19 @@ class FakeAPI:
     def create_issue_comment(self, pull_number, body):
         self.calls.append(("create_issue_comment", pull_number, body))
         self.comment_calls.append((pull_number, body))
+        return NEW_COMMENT_ID
+
+    def update_issue_comment(self, comment_id, body):
+        self.calls.append(("update_issue_comment", comment_id, body))
+        self.update_calls.append((comment_id, body))
+
+    def get_workflow_run(self, run_id):
+        self.calls.append(("get_workflow_run", run_id))
+        self.run_calls.append(run_id)
+        return self.workflow_run
 
 
-def event(*, body="/run-ci-short", actor_id=ACTOR_ID):
+def event(*, body="/run-ci-short", actor_id=ACTOR_ID, author_association="NONE"):
     return {
         "action": "created",
         "repository": {"id": HANDLER.REPOSITORY_ID, "full_name": HANDLER.REPOSITORY},
@@ -114,6 +164,7 @@ def event(*, body="/run-ci-short", actor_id=ACTOR_ID):
         "comment": {
             "id": 5678,
             "body": body,
+            "author_association": author_association,
             "user": {"id": actor_id, "login": "actor", "type": "User"},
         },
         "sender": {"id": actor_id, "login": "actor", "type": "User"},
@@ -146,18 +197,27 @@ def policy(
     *,
     permissions=("write", "admin"),
     user_ids=(),
+    prior_user_ids=(),
     labels=("run-ci-short", "bypass-fastfail"),
     repo_permissions=("write", "admin"),
+    author_associations=("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"),
 ):
     return {
         "groups": {
             "add_label_access": {
                 "repository_permissions": frozenset(permissions),
                 "user_ids": frozenset(user_ids),
+                "author_associations": frozenset(),
             },
             "repo_write_access": {
                 "repository_permissions": frozenset(repo_permissions),
                 "user_ids": frozenset(),
+                "author_associations": frozenset(),
+            },
+            "prior_contributor_access": {
+                "repository_permissions": frozenset(repo_permissions),
+                "user_ids": frozenset(prior_user_ids),
+                "author_associations": frozenset(author_associations),
             },
         },
         "commands": {
@@ -166,8 +226,8 @@ def policy(
                 "allowed_labels": frozenset(labels),
             },
             "clear_labels": {"group": "repo_write_access"},
-            "rerun_failed_ci": {"group": "repo_write_access"},
-            "run_test_file": {"group": "repo_write_access"},
+            "rerun_failed_ci": {"group": "prior_contributor_access"},
+            "run_test_file": {"group": "prior_contributor_access"},
         },
     }
 
@@ -210,9 +270,24 @@ def workflow_run(
         "/run-ci",
         "/run-ci ",
         "/run-ci tests/e2e/test_a.py",
+        "/run-on-blackwell extra",
+        "/run-on-",
         "/rerun-test",
         "/rerun-test ",
         "/rerun-test tests/e2e/test_a.py extra",
+        "/rerun-test tests/e2e/test_a.py --hw cuda",
+        "/rerun-test tests/e2e/test_a.py --hw rocm extra",
+        "/rerun-test tests/e2e/test_a.py\n--hw rocm",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend k8s",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend Ray",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend auto",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend",
+        "/rerun-test tests/e2e/test_a.py --backend ray",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend ray extra",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend ray --cluster-backend ray",
+        "/rerun-test tests/e2e/test_a.py --hw rocm --cluster-backend ray",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend ray --hw rocm",
+        "/rerun-test tests/e2e/test_a.py\n--cluster-backend ray",
         "/rerun-test tests/e2e/test_a.py\n/run-ci-short",
         "please /rerun-test tests/e2e/test_a.py",
         "/rerun-test tests/unit/test_a.py",
@@ -234,8 +309,9 @@ def test_command_parser_rejects_non_exact_commands(body):
         HANDLER.parse_command(body)
 
 
-def test_command_parser_accepts_one_exact_command_with_outer_whitespace():
-    assert HANDLER.parse_command(" \n/run-ci-a_B.c-d\t") == HANDLER.AddLabel("run-ci-a_B.c-d")
+@pytest.mark.parametrize("label", ["run-ci-a_B.c-d", "run-on-blackwell"])
+def test_command_parser_accepts_one_exact_command_with_outer_whitespace(label):
+    assert HANDLER.parse_command(f" \n/{label}\t") == HANDLER.AddLabel(label)
 
 
 def test_command_parser_accepts_exact_bypass_fastfail_command():
@@ -265,6 +341,34 @@ def test_command_parser_accepts_exact_rerun_command_with_outer_whitespace():
 )
 def test_command_parser_accepts_run_file_command(body, test_file):
     assert HANDLER.parse_command(body) == HANDLER.RunTestFile(test_file)
+
+
+@pytest.mark.parametrize("body", [f"{RUN_FILE_BODY} --hw rocm", f" \n{RUN_FILE_BODY} --hw rocm\t"])
+def test_rocm_file_command_uses_the_shared_request_type(body):
+    request = HANDLER.parse_command(body)
+
+    assert type(request) is HANDLER.RunTestFile
+    assert request == HANDLER.RunTestFile(RUN_FILE_PATH, "rocm")
+
+
+@pytest.mark.parametrize("backend", ["kubernetes", "ray"])
+def test_cluster_backend_file_command_uses_the_shared_request_type(backend):
+    request = HANDLER.parse_command(f" \n{RUN_FILE_BODY}  --cluster-backend  {backend}\t")
+
+    assert type(request) is HANDLER.RunTestFile
+    assert request == HANDLER.RunTestFile(RUN_FILE_PATH, "auto", backend)
+
+
+def test_cluster_backend_grammar_names_every_ci_backend():
+    from tests.ci.hardware import CLUSTER_BACKENDS
+
+    assert f"--cluster-backend +({'|'.join(CLUSTER_BACKENDS)})" in HANDLER.RUN_FILE_COMMAND_PATTERN.pattern
+    accepted = {
+        backend
+        for backend in (*CLUSTER_BACKENDS, "auto", "k8s")
+        if HANDLER.RUN_FILE_COMMAND_PATTERN.fullmatch(f"{RUN_FILE_BODY} --cluster-backend {backend}")
+    }
+    assert accepted == set(CLUSTER_BACKENDS)
 
 
 @pytest.mark.parametrize("body", ["", "ordinary review comment", "/Clear-labels", "/unknown-command"])
@@ -300,13 +404,18 @@ def test_unknown_request_type_fails_closed():
 
 def raw_policy():
     return {
-        "version": 2,
+        "version": 4,
         "groups": {
             "add_label_access": {
                 "repository_permissions": ["write", "admin"],
-                "user_ids": [],
+                "users": [],
             },
             "repo_write_access": {"repository_permissions": ["write", "admin"]},
+            "prior_contributor_access": {
+                "repository_permissions": ["write", "admin"],
+                "users": [],
+                "author_associations": ["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"],
+            },
         },
         "commands": {
             "add_label": {
@@ -314,8 +423,8 @@ def raw_policy():
                 "allowed_labels": ["run-ci-short", "bypass-fastfail"],
             },
             "clear_labels": {"group": "repo_write_access"},
-            "rerun_failed_ci": {"group": "repo_write_access"},
-            "run_test_file": {"group": "repo_write_access"},
+            "rerun_failed_ci": {"group": "prior_contributor_access"},
+            "run_test_file": {"group": "prior_contributor_access"},
         },
     }
 
@@ -409,17 +518,29 @@ def test_policy_parser_rejects_legacy_or_nonstandard_schema(tmp_path, text, mess
 @pytest.mark.parametrize(
     ("path_parts", "value", "message"),
     [
-        (("version",), 1, "version must be 2"),
+        (("version",), 3, "version must be 4"),
         (("groups", "add_label_access", "repository_permissions"), [True], "only write or admin"),
         (("groups", "add_label_access", "repository_permissions"), ["read"], "only write or admin"),
         (("groups", "add_label_access", "repository_permissions"), ["write", "write"], "duplicate permissions"),
-        (("groups", "add_label_access", "user_ids"), [True], "only positive integers"),
-        (("groups", "add_label_access", "user_ids"), [123, 123], "duplicate user IDs"),
+        (("groups", "prior_contributor_access", "author_associations"), [], "non-empty array"),
+        (("groups", "prior_contributor_access", "author_associations"), [True], "only GitHub author associations"),
+        (
+            ("groups", "prior_contributor_access", "author_associations"),
+            ["read"],
+            "only GitHub author associations",
+        ),
+        (
+            ("groups", "prior_contributor_access", "author_associations"),
+            ["MEMBER", "MEMBER"],
+            "duplicate author associations",
+        ),
         (("commands", "add_label", "allowed_labels"), ["unsafe label"], "invalid exact CI label"),
         (("commands", "add_label", "allowed_labels"), ["run-ci-short", "run-ci-short"], "duplicate labels"),
         (("commands", "add_label", "group"), "missing", "unknown group"),
         (("commands", "clear_labels", "unexpected"), True, "invalid fields"),
-        (("groups", "repo_write_access", "user_ids"), [123], "invalid fields"),
+        (("groups", "repo_write_access", "users"), [{"id": 123, "login": "actor"}], "invalid fields"),
+        (("groups", "repo_write_access", "author_associations"), ["MEMBER"], "invalid fields"),
+        (("groups", "add_label_access", "author_associations"), ["MEMBER"], "invalid fields"),
     ],
 )
 def test_policy_parser_rejects_invalid_group_command_or_resource(tmp_path, path_parts, value, message):
@@ -434,6 +555,43 @@ def test_policy_parser_rejects_invalid_group_command_or_resource(tmp_path, path_
         HANDLER.load_policy(path)
 
 
+def test_policy_parser_loads_independent_users_for_both_customizable_tiers(tmp_path):
+    raw = raw_policy()
+    raw["groups"]["add_label_access"]["users"] = [{"id": 111, "login": "alice"}]
+    raw["groups"]["prior_contributor_access"]["users"] = [{"id": 222, "login": "bob"}]
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(raw))
+
+    loaded = HANDLER.load_policy(path)
+
+    assert loaded["groups"]["add_label_access"]["user_ids"] == {111}
+    assert loaded["groups"]["prior_contributor_access"]["user_ids"] == {222}
+
+
+@pytest.mark.parametrize(
+    ("group", "body"),
+    [
+        ("add_label_access", "/run-ci-short"),
+        ("prior_contributor_access", RUN_FILE_BODY),
+    ],
+)
+def test_user_login_is_display_only_for_authorization(tmp_path, group, body):
+    raw = raw_policy()
+    raw["groups"][group]["users"] = [{"id": ACTOR_ID, "login": "stale-login"}]
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(raw))
+    api = FakeAPI(pull(), permission="none")
+
+    result = HANDLER.authorize_policy(
+        event(body=body, author_association="FIRST_TIMER"),
+        HANDLER.load_policy(path),
+        api,
+    )
+
+    assert result[0:2] == (123, ACTOR_ID)
+    assert api.calls == []
+
+
 @pytest.mark.parametrize("section", ["groups", "commands"])
 def test_policy_parser_rejects_unknown_group_or_command(tmp_path, section):
     raw = raw_policy()
@@ -445,9 +603,9 @@ def test_policy_parser_rejects_unknown_group_or_command(tmp_path, section):
         HANDLER.load_policy(path)
 
 
-def test_non_label_commands_cannot_use_a_group_with_explicit_user_ids(tmp_path):
+def test_repo_write_command_cannot_use_a_group_with_explicit_user_ids(tmp_path):
     raw = raw_policy()
-    raw["groups"]["add_label_access"]["user_ids"] = [ACTOR_ID]
+    raw["groups"]["add_label_access"]["users"] = [{"id": ACTOR_ID, "login": "actor"}]
     raw["commands"]["clear_labels"]["group"] = "add_label_access"
     path = tmp_path / "policy.json"
     path.write_text(json.dumps(raw))
@@ -455,24 +613,51 @@ def test_non_label_commands_cannot_use_a_group_with_explicit_user_ids(tmp_path):
         HANDLER.load_policy(path)
 
 
-def test_checked_in_policy_exposes_exact_labels_and_add_label_access_group():
+def test_checked_in_policy_exposes_exact_labels_and_access_groups():
     loaded = HANDLER.load_policy(POLICY_PATH)
     labels = loaded["commands"]["add_label"]["allowed_labels"]
     assert labels == {f"run-ci-{key}" for key in KNOWN_LABELS} | {
         "bypass-fastfail",
         "run-ci-image",
+        # Scope, dispatch and cluster-backend labels: consumed by ci_policy, not KNOWN_LABELS.
+        "run-ci-blackwell-only",
+        "run-on-hopper",
+        "run-on-blackwell",
+        "run-on-kubernetes",
+        "run-on-ray",
     }
     assert loaded["groups"]["add_label_access"] == {
         "repository_permissions": WRITE_PERMISSIONS,
-        "user_ids": frozenset(),
+        "user_ids": frozenset(
+            {
+                82826991,
+                59716405,
+                101526713,
+                106564213,
+                185285563,
+                295988875,
+                258897383,
+                109944218,
+                214322989,
+                13900043,
+                195740905,
+            }
+        ),
+        "author_associations": frozenset(),
     }
     assert loaded["groups"]["repo_write_access"] == {
         "repository_permissions": WRITE_PERMISSIONS,
         "user_ids": frozenset(),
+        "author_associations": frozenset(),
+    }
+    assert loaded["groups"]["prior_contributor_access"] == {
+        "repository_permissions": WRITE_PERMISSIONS,
+        "user_ids": frozenset(),
+        "author_associations": frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}),
     }
     assert loaded["commands"]["clear_labels"] == {"group": "repo_write_access"}
-    assert loaded["commands"]["rerun_failed_ci"] == {"group": "repo_write_access"}
-    assert loaded["commands"]["run_test_file"] == {"group": "repo_write_access"}
+    assert loaded["commands"]["rerun_failed_ci"] == {"group": "prior_contributor_access"}
+    assert loaded["commands"]["run_test_file"] == {"group": "prior_contributor_access"}
     assert all(HANDLER.LABEL_PATTERN.fullmatch(label) for label in labels)
 
 
@@ -544,6 +729,29 @@ def test_add_label_access_user_id_preflight_does_not_require_repository_permissi
     assert api.calls == []
 
 
+@pytest.mark.parametrize(
+    ("body", "request_type"),
+    [
+        (RUN_FILE_BODY, HANDLER.RunTestFile),
+        (f"{RUN_FILE_BODY} --hw rocm", HANDLER.RunTestFile),
+        (f"{RUN_FILE_BODY} --cluster-backend ray", HANDLER.RunTestFile),
+        ("/rerun-failed-ci", HANDLER.RerunFailedCI),
+    ],
+)
+def test_prior_contributor_access_user_id_preflight_does_not_require_repository_permission(body, request_type):
+    api = FakeAPI(pull(), permission="none")
+
+    result = HANDLER.authorize_policy(
+        event(body=body, author_association="FIRST_TIMER"),
+        policy(prior_user_ids=(ACTOR_ID,)),
+        api,
+    )
+
+    assert result[0:2] == (123, ACTOR_ID)
+    assert type(result[2]) is request_type
+    assert api.calls == []
+
+
 @pytest.mark.parametrize("body", ["/clear-labels", "/rerun-failed-ci"])
 def test_add_label_access_user_id_cannot_clear_or_rerun(body):
     api = FakeAPI(pull(labels=("run-ci-short",)), permission="read")
@@ -585,6 +793,8 @@ def test_repository_writer_clears_only_ci_control_labels(permission):
                 "run-ci",
                 "run-ci-all",
                 "run-ci-historical",
+                "run-on-blackwell",
+                "run-on-hopper",
                 "nightly",
                 "bypass-fastfail",
                 "documentation",
@@ -603,6 +813,8 @@ def test_repository_writer_clears_only_ci_control_labels(permission):
         "run-ci-all",
         "run-ci-historical",
         "run-ci-short",
+        "run-on-blackwell",
+        "run-on-hopper",
     ]
     assert result == {
         "actor_id": ACTOR_ID,
@@ -1337,6 +1549,35 @@ def test_label_mutation_api_failure_is_not_retried(monkeypatch, operation, excep
     assert attempts == [15]
 
 
+def test_http_error_names_the_request_and_accepted_permissions(monkeypatch):
+    def urlopen(_request, *, timeout):
+        raise urllib.error.HTTPError(
+            "url", 403, "forbidden", {"X-Accepted-GitHub-Permissions": "pull_requests=write"}, None
+        )
+
+    monkeypatch.setattr(HANDLER.urllib.request, "urlopen", urlopen)
+    with pytest.raises(HANDLER.CommentCommandError) as excinfo:
+        HANDLER.GitHubAPI("secret-token").add_label(123, "run-ci-short")
+    message = str(excinfo.value)
+    assert message == (
+        "GitHub API returned HTTP 403 for POST /repos/radixark/miles/issues/123/labels; "
+        "accepted permissions: pull_requests=write"
+    )
+    assert "secret-token" not in message
+
+
+def test_http_error_without_accepted_permissions_still_names_the_request(monkeypatch):
+    def urlopen(_request, *, timeout):
+        raise urllib.error.HTTPError("url", 404, "missing", {}, None)
+
+    monkeypatch.setattr(HANDLER.urllib.request, "urlopen", urlopen)
+    with pytest.raises(HANDLER.CommentCommandError) as excinfo:
+        HANDLER.GitHubAPI("secret-token").get_permission("actor")
+    assert str(excinfo.value) == (
+        "GitHub API returned HTTP 404 for GET /repos/radixark/miles/collaborators/actor/permission"
+    )
+
+
 def test_unconfirmed_mutation_response_fails_without_rollback():
     api = FakeAPI(pull())
     api.add_label = lambda _pull_number, _label: []
@@ -1486,7 +1727,87 @@ def test_repository_writer_dispatches_a_file_run(permission):
     }
 
 
-def test_file_run_main_writes_the_confirmed_workflow_url(monkeypatch, tmp_path, capsys):
+def test_rocm_file_command_dispatches_the_requested_backend():
+    api = FakeAPI(pull(), permission="write")
+    HANDLER.process_event(event(body=f"{RUN_FILE_BODY} --hw rocm"), policy(), api)
+
+    assert api.dispatch_calls == [
+        (
+            "run-ci-file.yml",
+            "main",
+            {"pull_number": "123", "head_sha": HEAD_SHA, "test_file": RUN_FILE_PATH, "hw": "rocm"},
+        )
+    ]
+
+
+@pytest.mark.parametrize("backend", ["kubernetes", "ray"])
+def test_cluster_backend_file_command_dispatches_the_requested_backend(backend):
+    target = pull()
+    target["body"] = "ci-image-tag: pr-42"
+    api = FakeAPI(target, permission="write")
+    HANDLER.process_event(event(body=f"{RUN_FILE_BODY} --cluster-backend {backend}"), policy(), api)
+
+    assert api.dispatch_calls == [
+        (
+            "run-ci-file.yml",
+            "main",
+            {
+                "pull_number": "123",
+                "head_sha": HEAD_SHA,
+                "test_file": RUN_FILE_PATH,
+                "cluster_backend": backend,
+                "ci_image_tag": "pr-42",
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body", "image_tag"),
+    [
+        ("ci-image-tag: pr-42\nci-sglang-pr: #77", None),
+        (
+            "ci-image-tag: pr-42\nci-rocm-image-tag: miles-rocm10-mi35x-20261113\nci-sglang-pr: #77",
+            "miles-rocm10-mi35x-20261113",
+        ),
+    ],
+)
+def test_rocm_file_command_forwards_the_rocm_image_pin_only(body, image_tag):
+    target = pull()
+    target["body"] = body
+    api = FakeAPI(target, permission="write")
+    HANDLER.process_event(event(body=f"{RUN_FILE_BODY} --hw rocm"), policy(), api)
+    inputs = api.dispatch_calls[0][2]
+    assert inputs.get("ci_image_tag") == image_tag
+    assert inputs["ci_sglang_pr"] == "#77"
+
+
+@pytest.mark.parametrize("selector", ["", " --hw rocm"])
+@pytest.mark.parametrize("grant", ["association", "prior_user", "label_user", "none"])
+def test_fork_file_commands_use_the_same_access_group(selector, grant):
+    api = FakeAPI(pull(head_repository_id=HANDLER.REPOSITORY_ID + 1), permission="read")
+    request = event(
+        body=f"{RUN_FILE_BODY}{selector}",
+        author_association="CONTRIBUTOR" if grant == "association" else "FIRST_TIMER",
+    )
+    access = policy(
+        prior_user_ids=(ACTOR_ID,) if grant == "prior_user" else (),
+        user_ids=(ACTOR_ID,) if grant == "label_user" else (),
+    )
+
+    if grant in ("label_user", "none"):
+        with pytest.raises(HANDLER.CommentCommandError, match="not authorized"):
+            HANDLER.process_event(request, access, api)
+        assert api.dispatch_calls == []
+        return
+
+    HANDLER.process_event(request, access, api)
+
+    assert api.permission_calls == []
+    assert api.dispatch_calls[0][2].get("hw", "auto") == ("rocm" if selector else "auto")
+
+
+def test_file_run_main_reports_the_dispatched_run_without_writing_an_output(monkeypatch, tmp_path, capsys):
     api = FakeAPI(pull())
     output_path = tmp_path / "github-output"
     monkeypatch.setattr(HANDLER, "load_json", lambda _path: event(body=RUN_FILE_BODY))
@@ -1498,13 +1819,19 @@ def test_file_run_main_writes_the_confirmed_workflow_url(monkeypatch, tmp_path, 
     monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
 
     assert HANDLER.main() == 0
-    assert output_path.read_text() == f"workflow_run_url={WORKFLOW_RUN_URL}\n"
+    # The dispatched run URL stays in the audit record; the dispatched run now
+    # owns the pull-request status comment, so no job output carries it.
     assert json.loads(capsys.readouterr().out)["workflow_run_url"] == WORKFLOW_RUN_URL
+    assert not output_path.exists()
 
 
-def test_file_run_forwards_validated_pr_body_pins():
+@pytest.mark.parametrize("bridge_ref", ["#41", "bridge", "v0.7.0", "8cd3466d14d2337c8492827b3712482c2b3e4866"])
+def test_file_run_forwards_validated_pr_body_pins(bridge_ref):
     target = pull()
-    target["body"] = "Summary line\nci-image-tag: pr-42\nci-megatron-pr: #77\nci-sglang-pr: feature/pin-x\n"
+    target["body"] = (
+        "Summary line\nci-image-tag: pr-42\nci-megatron-pr: #77\nci-sglang-pr: feature/pin-x\n"
+        f"ci-megatron-bridge-pr: {bridge_ref}\n"
+    )
     api = FakeAPI(target)
 
     HANDLER.process_event(event(body=RUN_FILE_BODY), policy(), api)
@@ -1517,12 +1844,13 @@ def test_file_run_forwards_validated_pr_body_pins():
         "ci_image_tag": "pr-42",
         "ci_megatron_pr": "#77",
         "ci_sglang_pr": "feature/pin-x",
+        "ci_megatron_bridge_pr": bridge_ref,
     }
 
 
 @pytest.mark.parametrize(
     "line",
-    ["ci-image-tag: -bad", "ci-megatron-pr: $(reboot)", "ci-sglang-pr: bad;ref"],
+    ["ci-image-tag: -bad", "ci-megatron-pr: $(reboot)", "ci-sglang-pr: bad;ref", "ci-megatron-bridge-pr: $(reboot)"],
 )
 def test_file_run_rejects_an_invalid_pr_body_pin(line):
     target = pull()
@@ -1534,12 +1862,58 @@ def test_file_run_rejects_an_invalid_pr_body_pin(line):
     assert api.dispatch_calls == []
 
 
-def test_file_run_rejects_fork_prs_before_authorization():
-    api = FakeAPI(pull(head_repository_id=HANDLER.REPOSITORY_ID + 1))
+@pytest.mark.parametrize("permission", ["read", "triage", "none"])
+def test_fork_file_run_without_contributor_tier_or_write_is_denied(permission):
+    api = FakeAPI(pull(head_repository_id=HANDLER.REPOSITORY_ID + 1), permission=permission)
 
-    with pytest.raises(HANDLER.CommentCommandError, match="same-repository"):
+    with pytest.raises(HANDLER.CommentCommandError, match="not authorized"):
         HANDLER.process_event(event(body=RUN_FILE_BODY), policy(), api)
+    assert api.dispatch_calls == []
+
+
+@pytest.mark.parametrize("permission", ["write", "admin"])
+def test_repository_writer_dispatches_a_fork_file_run(permission):
+    api = FakeAPI(pull(head_repository_id=HANDLER.REPOSITORY_ID + 1), permission=permission)
+
+    result = HANDLER.process_event(event(body=RUN_FILE_BODY), policy(), api)
+
+    assert api.list_pull_calls == [("fork-owner", HEAD_REF)]
+    assert api.dispatch_calls == [
+        (
+            "run-ci-file.yml",
+            "main",
+            {"pull_number": "123", "head_sha": HEAD_SHA, "test_file": RUN_FILE_PATH},
+        )
+    ]
+    assert result["decision"] == "ALLOW_FILE_RUN_DISPATCHED"
+
+
+@pytest.mark.parametrize("author_association", ["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"])
+def test_prior_contributor_dispatches_a_fork_file_run_without_a_permission_lookup(author_association):
+    api = FakeAPI(pull(head_repository_id=HANDLER.REPOSITORY_ID + 1), permission="none")
+
+    result = HANDLER.process_event(event(body=RUN_FILE_BODY, author_association=author_association), policy(), api)
+
     assert api.permission_calls == []
+    assert api.list_pull_calls == [("fork-owner", HEAD_REF)]
+    assert result["decision"] == "ALLOW_FILE_RUN_DISPATCHED"
+
+
+@pytest.mark.parametrize("author_association", ["FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE", "MANNEQUIN"])
+def test_first_time_contributor_cannot_dispatch_a_fork_file_run(author_association):
+    api = FakeAPI(pull(head_repository_id=HANDLER.REPOSITORY_ID + 1), permission="read")
+
+    with pytest.raises(HANDLER.CommentCommandError, match="not authorized"):
+        HANDLER.process_event(event(body=RUN_FILE_BODY, author_association=author_association), policy(), api)
+    assert api.dispatch_calls == []
+
+
+def test_fork_file_run_requires_one_unique_head_pull():
+    api = FakeAPI(pull(head_repository_id=HANDLER.REPOSITORY_ID + 1))
+    api.head_pulls = []
+
+    with pytest.raises(HANDLER.CommentCommandError, match="exactly one pull request"):
+        HANDLER.process_event(event(body=RUN_FILE_BODY), policy(), api)
     assert api.dispatch_calls == []
 
 
@@ -1558,6 +1932,130 @@ def test_add_label_access_user_id_cannot_dispatch_a_file_run():
     with pytest.raises(HANDLER.CommentCommandError, match="not authorized"):
         HANDLER.process_event(event(body=RUN_FILE_BODY), policy(user_ids=(ACTOR_ID,)), api)
     assert api.dispatch_calls == []
+
+
+@pytest.mark.parametrize("author_association", ["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"])
+def test_prior_contributor_dispatches_a_file_run_without_a_permission_lookup(author_association):
+    api = FakeAPI(pull(), permission="none")
+
+    result = HANDLER.process_event(
+        event(body=RUN_FILE_BODY, author_association=author_association),
+        policy(),
+        api,
+    )
+
+    assert api.permission_calls == []
+    assert api.dispatch_calls == [
+        (
+            "run-ci-file.yml",
+            "main",
+            {"pull_number": "123", "head_sha": HEAD_SHA, "test_file": RUN_FILE_PATH},
+        )
+    ]
+    assert result["decision"] == "ALLOW_FILE_RUN_DISPATCHED"
+
+
+@pytest.mark.parametrize("author_association", ["FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE", "MANNEQUIN"])
+def test_first_time_contributor_cannot_dispatch_a_file_run(author_association):
+    api = FakeAPI(pull(), permission="read")
+
+    with pytest.raises(HANDLER.CommentCommandError, match="not authorized"):
+        HANDLER.process_event(
+            event(body=RUN_FILE_BODY, author_association=author_association),
+            policy(),
+            api,
+        )
+    assert api.dispatch_calls == []
+
+
+def test_prior_contributor_access_user_id_dispatches_a_file_run():
+    api = FakeAPI(pull(), permission="none")
+
+    result = HANDLER.process_event(
+        event(body=RUN_FILE_BODY, author_association="FIRST_TIMER"),
+        policy(prior_user_ids=(ACTOR_ID,)),
+        api,
+    )
+
+    assert api.permission_calls == []
+    assert api.dispatch_calls == [
+        (
+            "run-ci-file.yml",
+            "main",
+            {"pull_number": "123", "head_sha": HEAD_SHA, "test_file": RUN_FILE_PATH},
+        )
+    ]
+    assert result["decision"] == "ALLOW_FILE_RUN_DISPATCHED"
+
+
+@pytest.mark.parametrize("body", ["/run-ci-short", "/clear-labels"])
+def test_contributor_association_grants_no_label_command(body):
+    api = FakeAPI(pull(labels=("run-ci-short",)), permission="read")
+
+    with pytest.raises(HANDLER.CommentCommandError, match="not authorized"):
+        HANDLER.process_event(event(body=body, author_association="CONTRIBUTOR"), policy(), api)
+
+    assert api.add_calls == []
+    assert api.remove_calls == []
+    assert api.rerun_calls == []
+    assert api.dispatch_calls == []
+
+
+@pytest.mark.parametrize("body", ["/run-ci-short", "/clear-labels"])
+def test_prior_contributor_access_user_id_grants_no_label_command(body):
+    api = FakeAPI(pull(labels=("run-ci-short",)), permission="none")
+
+    with pytest.raises(HANDLER.CommentCommandError, match="not authorized"):
+        HANDLER.process_event(
+            event(body=body, author_association="FIRST_TIMER"),
+            policy(prior_user_ids=(ACTOR_ID,)),
+            api,
+        )
+
+    assert api.add_calls == []
+    assert api.remove_calls == []
+    assert api.rerun_calls == []
+    assert api.dispatch_calls == []
+
+
+def test_contributor_reruns_failed_ci_without_a_permission_lookup():
+    api = FakeAPI(pull(), permission="none")
+    workflow_file, workflow_path = HANDLER.RERUN_WORKFLOWS[0]
+    api.workflow_runs[workflow_file] = [workflow_run(workflow_path)]
+
+    result = HANDLER.process_event(event(body="/rerun-failed-ci", author_association="CONTRIBUTOR"), policy(), api)
+
+    assert api.permission_calls == []
+    assert api.rerun_calls == [10]
+    assert result["decision"] == "ALLOW_RERUN_REQUESTED"
+
+
+def test_prior_contributor_access_user_id_reruns_failed_ci():
+    api = FakeAPI(pull(), permission="none")
+    workflow_file, workflow_path = HANDLER.RERUN_WORKFLOWS[0]
+    api.workflow_runs[workflow_file] = [workflow_run(workflow_path)]
+
+    result = HANDLER.process_event(
+        event(body="/rerun-failed-ci", author_association="FIRST_TIMER"),
+        policy(prior_user_ids=(ACTOR_ID,)),
+        api,
+    )
+
+    assert api.permission_calls == []
+    assert api.rerun_calls == [10]
+    assert result["decision"] == "ALLOW_RERUN_REQUESTED"
+
+
+@pytest.mark.parametrize("author_association", [None, True, "", "collaborator", "EVERYONE"])
+def test_event_parser_rejects_an_invalid_author_association(author_association):
+    invalid = event(body=RUN_FILE_BODY)
+    if author_association is None:
+        del invalid["comment"]["author_association"]
+    else:
+        invalid["comment"]["author_association"] = author_association
+
+    with pytest.raises(HANDLER.CommentCommandError, match="author association is invalid"):
+        HANDLER.parse_event(invalid)
 
 
 def test_create_workflow_dispatch_requests_and_returns_exact_run_details(monkeypatch):
@@ -1689,27 +2187,28 @@ def test_create_issue_comment_uses_exact_endpoint_and_confirms_body(monkeypatch)
             return False
 
         def read(self):
-            return json.dumps({"body": WORKFLOW_REPLY}).encode("utf-8")
+            return json.dumps({"body": ANNOUNCE_BODY, "id": NEW_COMMENT_ID}).encode("utf-8")
 
     def urlopen(request, *, timeout):
         requests.append((request, timeout))
         return Response()
 
     monkeypatch.setattr(HANDLER.urllib.request, "urlopen", urlopen)
-    HANDLER.GitHubAPI("secret-token").create_issue_comment(123, WORKFLOW_REPLY)
+    assert HANDLER.GitHubAPI("secret-token").create_issue_comment(123, ANNOUNCE_BODY) == NEW_COMMENT_ID
 
     request, timeout = requests[0]
     assert request.full_url == "https://api.github.com/repos/radixark/miles/issues/123/comments"
     assert request.method == "POST"
-    assert json.loads(request.data.decode("utf-8")) == {"body": WORKFLOW_REPLY}
+    assert json.loads(request.data.decode("utf-8")) == {"body": ANNOUNCE_BODY}
     assert timeout == 15
 
 
 @pytest.mark.parametrize(
     ("status", "body", "message"),
     [
-        (200, {"body": WORKFLOW_REPLY}, "expected 201"),
-        (201, {"body": "wrong"}, "did not confirm"),
+        (200, {"body": ANNOUNCE_BODY, "id": NEW_COMMENT_ID}, "expected 201"),
+        (201, {"body": "wrong", "id": NEW_COMMENT_ID}, "did not confirm"),
+        (201, {"body": ANNOUNCE_BODY}, "comment ID"),
     ],
 )
 def test_create_issue_comment_rejects_unconfirmed_response_without_retry(
@@ -1741,7 +2240,7 @@ def test_create_issue_comment_rejects_unconfirmed_response_without_retry(
 
     monkeypatch.setattr(HANDLER.urllib.request, "urlopen", urlopen)
     with pytest.raises(HANDLER.CommentCommandError, match=message):
-        HANDLER.GitHubAPI("secret-token").create_issue_comment(123, WORKFLOW_REPLY)
+        HANDLER.GitHubAPI("secret-token").create_issue_comment(123, ANNOUNCE_BODY)
     assert attempts == 1
 
 
@@ -1898,72 +2397,324 @@ def test_acknowledge_mode_rejects_a_command_without_a_success_reaction(monkeypat
     assert api.calls == []
 
 
-def test_reply_event_posts_the_exact_workflow_link_only_for_run_test_file():
+def test_announce_posts_a_running_status_comment_keyed_to_the_run(monkeypatch):
     api = FakeAPI(pull())
+    monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
 
-    result = HANDLER.reply_event(event(body=RUN_FILE_BODY), api, WORKFLOW_RUN_URL)
+    result = HANDLER.announce_file_run(api, file_run_status("announce"), head_sha=HEAD_SHA)
 
-    assert api.comment_calls == [(123, WORKFLOW_REPLY)]
+    pull_number, body = api.comment_calls[0]
+    assert pull_number == 123
+    assert body == ANNOUNCE_BODY
     assert result == {
-        "actor_id": ACTOR_ID,
-        "decision": "ALLOW_WORKFLOW_REPLY_CONFIRMED",
+        "comment_id": NEW_COMMENT_ID,
+        "decision": "FILE_RUN_ANNOUNCED",
+        "same_repo": True,
         "pull_number": 123,
-        "workflow_run_url": WORKFLOW_RUN_URL,
+        "run_id": WORKFLOW_RUN_ID,
+        "test_file": RUN_FILE_PATH,
     }
 
 
 @pytest.mark.parametrize(
-    ("body", "workflow_run_url", "message"),
+    ("rocm_result", "decision"),
+    [("success", "FILE_RUN_PASSED"), ("failure", "FILE_RUN_FAILED"), ("cancelled", "FILE_RUN_CANCELLED")],
+)
+def test_report_consumes_rocm_result(monkeypatch, rocm_result, decision):
+    api = FakeAPI(pull())
+    monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
+    status = file_run_status(
+        FILE_RUN_CUDA_RESULT="skipped",
+        FILE_RUN_ROCM_RESULT=rocm_result,
+        FILE_RUN_SUITE="stage-c-2-gpu-mi350",
+    )
+    result = HANDLER.report_file_run(api, status, EXISTING_COMMENT_ID)
+    assert result["decision"] == decision
+    assert "stage-c-2-gpu-mi350" in api.update_calls[0][1]
+
+
+def test_report_explains_rocm_timeout_rejection(monkeypatch):
+    api = FakeAPI(pull())
+    monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
+    status = file_run_status(
+        FILE_RUN_RESOLVE_RESULT="failure",
+        FILE_RUN_CUDA_RESULT="skipped",
+        FILE_RUN_ROCM_TIMEOUT="30000/9900",
+    )
+    result = HANDLER.report_file_run(api, status, EXISTING_COMMENT_ID)
+    assert result["decision"] == "FILE_RUN_FAILED"
+    assert "The ROCm file needs 30000 s but the Spur file budget is 9900 s" in api.update_calls[0][1]
+
+
+def test_report_updates_the_announced_comment_with_the_result_and_duration(monkeypatch):
+    api = FakeAPI(pull())
+    monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
+
+    result = HANDLER.report_file_run(api, file_run_status(), EXISTING_COMMENT_ID)
+
+    assert api.comment_calls == []
+    comment_id, body = api.update_calls[0]
+    assert comment_id == EXISTING_COMMENT_ID
+    assert body == (
+        f"\u2705 `{RUN_FILE_PATH}` **passed** on `stage-c-4-gpu-h200` in 3m11s "
+        f"\u2014 [workflow run]({WORKFLOW_RUN_URL})\n\n{RUN_MARKER}"
+    )
+    assert result == {
+        "comment_id": EXISTING_COMMENT_ID,
+        "decision": "FILE_RUN_PASSED",
+        "duration": "3m11s",
+        "pull_number": 123,
+        "run_id": WORKFLOW_RUN_ID,
+        "test_file": RUN_FILE_PATH,
+    }
+
+
+@pytest.mark.parametrize(
+    ("overrides", "decision", "icon", "explanation"),
     [
-        ("/rerun-failed-ci", WORKFLOW_RUN_URL, "does not define a workflow reply"),
-        (RUN_FILE_BODY, "https://example.invalid/actions/runs/1", "workflow run URL is invalid"),
+        (
+            {"FILE_RUN_CUDA_RESULT": "failure"},
+            "FILE_RUN_FAILED",
+            "\u274c",
+            "The execution job failed; inspect the workflow run for the failing step.",
+        ),
+        (
+            {"FILE_RUN_RESOLVE_RESULT": "failure", "FILE_RUN_CUDA_RESULT": "skipped"},
+            "FILE_RUN_FAILED",
+            "\u274c",
+            "The run never started: resolving the test file's execution plan failed.",
+        ),
+        (
+            {"FILE_RUN_CUDA_RESULT": "cancelled"},
+            "FILE_RUN_CANCELLED",
+            "\u26aa",
+            "The run was cancelled.",
+        ),
+        (
+            {"FILE_RUN_RESOLVE_RESULT": "cancelled", "FILE_RUN_CUDA_RESULT": "skipped"},
+            "FILE_RUN_CANCELLED",
+            "\u26aa",
+            "The run was cancelled.",
+        ),
+        (
+            {"FILE_RUN_CUDA_RESULT": "skipped", "FILE_RUN_CPU_RESULT": "skipped"},
+            "FILE_RUN_FAILED",
+            "\u274c",
+            "No CPU, CUDA, or ROCm execution job ran.",
+        ),
     ],
 )
-def test_reply_event_fails_closed_before_posting(body, workflow_run_url, message):
+def test_report_never_calls_a_non_passing_run_a_pass(monkeypatch, overrides, decision, icon, explanation):
     api = FakeAPI(pull())
+    monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
 
-    with pytest.raises(HANDLER.CommentCommandError, match=message):
-        HANDLER.reply_event(event(body=body), api, workflow_run_url)
+    result = HANDLER.report_file_run(api, file_run_status(**overrides), EXISTING_COMMENT_ID)
+
+    body = api.update_calls[0][1]
+    assert body.startswith(icon)
+    assert "**passed**" not in body
+    assert explanation in body
+    assert result["decision"] == decision
+
+
+def test_report_reads_the_run_start_from_the_api_not_from_an_input(monkeypatch):
+    api = FakeAPI(pull())
+    api.workflow_run = {"run_started_at": "2026-08-23T08:25:25Z"}
+    monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
+
+    result = HANDLER.report_file_run(api, file_run_status(), EXISTING_COMMENT_ID)
+
+    assert api.run_calls == [WORKFLOW_RUN_ID]
+    assert result["duration"] == "1h03m11s"
+
+
+@pytest.mark.parametrize(
+    "workflow_run",
+    [
+        {},
+        {"created_at": RUN_STARTED_AT},
+        {"run_started_at": ""},
+        {"run_started_at": "not-a-timestamp"},
+        {"run_started_at": "2026-08-23T09:25:25"},
+        {"run_started_at": 17},
+        "nope",
+    ],
+)
+def test_report_fails_closed_on_an_unusable_run_start(monkeypatch, workflow_run):
+    api = FakeAPI(pull())
+    api.workflow_run = workflow_run
+    monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
+
+    with pytest.raises(HANDLER.CommentCommandError):
+        HANDLER.report_file_run(api, file_run_status(), EXISTING_COMMENT_ID)
+    assert api.update_calls == []
     assert api.comment_calls == []
 
 
-def test_reply_mode_posts_without_loading_policy(monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("seconds", "formatted"),
+    [(0, "0s"), (9, "9s"), (59, "59s"), (60, "1m00s"), (191, "3m11s"), (3600, "1h00m00s"), (3791, "1h03m11s")],
+)
+def test_duration_formatting_is_stable(seconds, formatted):
+    assert HANDLER._format_duration(seconds) == formatted
+
+
+def test_negative_duration_is_a_hard_error():
+    with pytest.raises(HANDLER.CommentCommandError, match="negative"):
+        HANDLER._format_duration(-1)
+
+
+@pytest.mark.parametrize(
+    ("mode", "overrides", "message"),
+    [
+        ("announce", {"CI_COMMAND_FILE_RUN_STATUS": "publish"}, "announce or report"),
+        ("announce", {"FILE_RUN_PULL_NUMBER": "0"}, "pull request number"),
+        ("announce", {"FILE_RUN_PULL_NUMBER": "12a"}, "pull request number"),
+        ("announce", {"FILE_RUN_PULL_NUMBER": ""}, "pull request number"),
+        ("announce", {"FILE_RUN_RUN_ID": "-1"}, "workflow run ID"),
+        ("announce", {"FILE_RUN_TEST_FILE": "tests/../etc/passwd"}, "test file is invalid"),
+        ("announce", {"FILE_RUN_TEST_FILE": ""}, "test file is invalid"),
+        ("report", {"FILE_RUN_SUITE": "stage a cpu; rm -rf /"}, "suite is invalid"),
+        ("report", {"FILE_RUN_RESOLVE_RESULT": "exploded"}, "resolve result is invalid"),
+        ("report", {"FILE_RUN_CPU_RESULT": "success"}, "two executing jobs"),
+        ("report", {"FILE_RUN_COMMENT_ID": ""}, "comment ID"),
+        ("report", {"FILE_RUN_COMMENT_ID": "0"}, "comment ID"),
+    ],
+)
+def test_file_run_status_inputs_fail_closed(mode, overrides, message):
+    with pytest.raises(HANDLER.CommentCommandError, match=message):
+        HANDLER._file_run_status_inputs(file_run_env(mode, **overrides))
+
+
+def test_status_mode_needs_no_event_and_loads_no_policy(monkeypatch, capsys):
     api = FakeAPI(pull())
-    monkeypatch.setattr(HANDLER, "load_json", lambda _path: event(body=RUN_FILE_BODY))
+    monkeypatch.setattr(HANDLER, "load_json", lambda _path: pytest.fail("no event payload may be read"))
     monkeypatch.setattr(HANDLER, "load_policy", lambda _path: pytest.fail("policy must not be loaded"))
     monkeypatch.setattr(HANDLER, "GitHubAPI", lambda _token: api)
-    monkeypatch.setenv("GITHUB_EVENT_PATH", "event.json")
-    monkeypatch.setenv("CI_COMMAND_API_TOKEN", "reply-token")
-    monkeypatch.setenv("CI_COMMAND_REPLY", "true")
-    monkeypatch.setenv("CI_COMMAND_WORKFLOW_RUN_URL", WORKFLOW_RUN_URL)
+    monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+    monkeypatch.setenv("CI_COMMAND_API_TOKEN", "status-token")
+    for name, value in file_run_env("report").items():
+        monkeypatch.setenv(name, value)
 
     assert HANDLER.main() == 0
-    assert api.calls == [("create_issue_comment", 123, WORKFLOW_REPLY)]
-    assert json.loads(capsys.readouterr().out)["workflow_run_url"] == WORKFLOW_RUN_URL
+    assert json.loads(capsys.readouterr().out)["decision"] == "FILE_RUN_PASSED"
+
+
+@pytest.mark.parametrize("repo_id, same_repo", [(HANDLER.REPOSITORY_ID, "true"), (999, "false")])
+def test_announce_mode_binds_comment_and_credentials_to_live_head(monkeypatch, tmp_path, capsys, repo_id, same_repo):
+    api = FakeAPI(pull(head_repository_id=repo_id))
+    output_path = tmp_path / "github-output"
+    monkeypatch.setattr(HANDLER, "GitHubAPI", lambda _token: api)
+    monkeypatch.setattr(HANDLER, "_utc_now", lambda: REPORT_NOW)
+    monkeypatch.setenv("CI_COMMAND_API_TOKEN", "status-token")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
+    for name, value in file_run_env("announce", FILE_RUN_HEAD_SHA=HEAD_SHA).items():
+        monkeypatch.setenv(name, value)
+
+    assert HANDLER.main() == 0
+    assert output_path.read_text() == f"comment_id={NEW_COMMENT_ID}\nsame_repo={same_repo}\n"
+    assert json.loads(capsys.readouterr().out)["decision"] == "FILE_RUN_ANNOUNCED"
+
+
+@pytest.mark.parametrize(
+    "target, reason",
+    [
+        (pull(state="closed"), "PR is closed"),
+        (pull(head_sha="b" * 40), "Request a new file run"),
+        (pull(head_repository_id=999, head_sha="b" * 40), "Request a new file run"),
+    ],
+)
+def test_obsolete_file_run_posts_one_terminal_notice_without_outputs(monkeypatch, tmp_path, target, reason):
+    api = FakeAPI(target)
+    monkeypatch.setattr(HANDLER, "GitHubAPI", lambda _token: api)
+    monkeypatch.setenv("CI_COMMAND_API_TOKEN", "status-token")
+    output = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    for name, value in file_run_env("announce", FILE_RUN_HEAD_SHA=HEAD_SHA).items():
+        monkeypatch.setenv(name, value)
+
+    assert HANDLER.main() == 1
+    assert not output.exists()
+    [(pr, body)] = api.comment_calls
+    assert pr == 123
+    assert all(text in body for text in (RUN_FILE_PATH, "did not start", reason, WORKFLOW_RUN_URL, RUN_MARKER))
+    assert "**running**" not in body
+    assert not api.update_calls
+
+
+@pytest.mark.parametrize(
+    "target, head_sha, error",
+    [
+        (pull(head_repository_id=None), HEAD_SHA, "head repository ID"),
+        ({**pull(state="closed"), "number": 999}, HEAD_SHA, "wrong pull request"),
+        ({**pull(state="closed"), "base": {"repo": {}}}, HEAD_SHA, "base repository"),
+        (pull(), None, "SHA"),
+        (pull(), "not-a-sha", "SHA"),
+    ],
+)
+def test_invalid_file_dispatch_stops_before_posting(target, head_sha, error):
+    api = FakeAPI(target)
+    with pytest.raises(HANDLER.CommentCommandError, match=error):
+        HANDLER.announce_file_run(api, file_run_status("announce"), head_sha=head_sha)
+    assert not api.comment_calls
+
+
+def test_status_mode_reports_a_handler_error_as_a_failed_step(monkeypatch, capsys):
+    monkeypatch.setattr(HANDLER, "GitHubAPI", lambda _token: pytest.fail("token is validated first"))
+    monkeypatch.setenv("CI_COMMAND_API_TOKEN", "status-token")
+    for name, value in file_run_env("report", FILE_RUN_TEST_FILE="not-a-test").items():
+        monkeypatch.setenv(name, value)
+
+    assert HANDLER.main() == 1
+    assert "::error::file run test file is invalid" in capsys.readouterr().out
+
+
+def test_the_gateway_no_longer_owns_a_reply_path():
+    # The run itself reports progress and the result; a second static comment
+    # from the gateway would duplicate it.
+    assert not hasattr(HANDLER, "reply_event")
+    assert not hasattr(HANDLER, "_write_workflow_run_url")
+
+
+def test_only_authorized_label_commands_use_the_publish_environment():
+    jobs = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"]
+    assert [name for name, job in jobs.items() if "environment" in job] == ["issues-command"]
+    issues = jobs["issues-command"]
+    assert issues["environment"] == "publish"
+    assert issues["needs"] == "handle-command"
+    assert issues["if"] == "needs.handle-command.outputs.capability == 'issues'"
+    checkout, mint, execute = issues["steps"]
+    assert checkout == jobs["handle-command"]["steps"][0] == jobs["actions-command"]["steps"][0]
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert mint["with"]["private-key"] == "${{ secrets.CI_APP_PRIVATE_KEY }}"
+    assert execute["env"]["CI_COMMAND_API_TOKEN"] == "${{ steps.issues-token.outputs.token }}"
 
 
 def test_workflow_runs_only_trusted_code_with_minimal_permissions():
     workflow = WORKFLOW_PATH.read_text()
     assert "issue_comment:\n    types: [created]" in workflow
-    assert "vars.CI_COMMAND_APP_ENABLED == 'true'" in workflow
     assert "github.event.comment.body" not in workflow
     assert "permissions:\n  contents: read" in workflow
     assert "ref: ${{ github.sha }}" in workflow
     assert "persist-credentials: false" in workflow
     assert "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683" in workflow
-    assert workflow.count("actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1") == 4
-    assert "client-id: ${{ vars.CI_COMMAND_APP_CLIENT_ID }}" in workflow
-    assert "private-key: ${{ secrets.CI_COMMAND_APP_PRIVATE_KEY }}" in workflow
+    # This gateway mints a CI App token only for the issues capability: label mutations
+    # made with GITHUB_TOKEN would never trigger the labeled CI workflows.
+    assert workflow.count("actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1") == 1
+    assert workflow.count("client-id: ${{ vars.CI_APP_CLIENT_ID }}") == 1
+    assert workflow.count("private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}") == 1
     assert "permission-issues: write" in workflow
-    assert workflow.count("permission-actions: write") == 1
-    assert "permission-pull-requests: read" in workflow
+    assert "permission-actions" not in workflow
     assert "CI_COMMAND_API_TOKEN: ${{ github.token }}" in workflow
     assert "CI_COMMAND_API_TOKEN: ${{ steps.issues-token.outputs.token }}" in workflow
-    assert "CI_COMMAND_API_TOKEN: ${{ steps.actions-token.outputs.token }}" in workflow
-    assert "CI_COMMAND_API_TOKEN: ${{ steps.reaction-token.outputs.token }}" in workflow
-    assert "CI_COMMAND_API_TOKEN: ${{ steps.reply-token.outputs.token }}" in workflow
-    assert "CI_COMMAND_APP_TOKEN" not in workflow
+    assert "CI_APP_TOKEN" not in workflow
     assert workflow.index("CI_COMMAND_PREFLIGHT") < workflow.index("actions/create-github-app-token@")
+    # The actions capability never waits on the App gate; label commands fail
+    # loudly when the App is not enabled instead of skipping silently.
+    assert "vars.CI_APP_ENABLED != 'true'" in workflow
+    assert "vars.CI_APP_ENABLED == 'true'" not in workflow
     assert "steps.authorize.outputs.capability != 'none'" in workflow
     assert "steps.authorize.outputs.capability != 'issues'" in workflow
     assert "steps.authorize.outputs.capability != 'actions'" in workflow
@@ -1974,36 +2725,33 @@ def test_workflow_runs_only_trusted_code_with_minimal_permissions():
     assert "group: comment-ci-actions-${{ github.event.issue.number }}" in workflow
     assert "cancel-in-progress: false" in workflow
     assert "queue: max" in workflow
+    handle_job = workflow.split("  handle-command:", 1)[1].split("  issues-command:", 1)[0]
     actions_job = workflow.split("  actions-command:", 1)[1].split("  acknowledge-command:", 1)[0]
-    acknowledge_job = workflow.split("  acknowledge-command:", 1)[1].split("  reply-command:", 1)[0]
-    reply_job = workflow.split("  reply-command:", 1)[1]
+    acknowledge_job = workflow.split("  acknowledge-command:", 1)[1]
     issues_token = workflow.split("- name: Mint the issues-scoped App token", 1)[1].split(
         "- name: Authorize and run the issues command", 1
     )[0]
-    actions_token = workflow.split("- name: Mint the actions-scoped App token", 1)[1].split(
-        "- name: Authorize and run the actions command", 1
-    )[0]
-    reaction_token = workflow.split("- name: Mint the reaction-scoped App token", 1)[1].split(
-        "- name: Acknowledge the successful command", 1
-    )[0]
-    reply_token = workflow.split("- name: Mint the reply-scoped App token", 1)[1].split(
-        "- name: Reply with the workflow run", 1
-    )[0]
-    assert "permission-issues: write" in issues_token
-    assert "permission-actions: write" not in issues_token
-    assert "permission-actions: write" in actions_token
-    assert "permission-issues: write" not in actions_token
-    assert "permission-issues: write" in reaction_token
-    assert "permission-actions: write" not in reaction_token
-    assert "permission-pull-requests: read" not in reaction_token
-    assert "permission-issues: write" in reply_token
-    assert "permission-actions: write" not in reply_token
-    assert "permission-pull-requests: read" not in reply_token
+    # Exact indented lines, so a commented-out key cannot satisfy the check.
+    assert "\n          permission-issues: write\n" in issues_token
+    assert "\n          permission-pull-requests: write\n" in issues_token
+    assert "permission-pull-requests: read" not in issues_token
+    assert "permission-contents" not in issues_token
+    assert "Require the CI App for label commands" in handle_job
+    assert "create-github-app-token" not in handle_job
+    # Each GITHUB_TOKEN job scopes its own permissions; only the actions job
+    # may dispatch or rerun, and only the acknowledgement job may write issues.
+    assert ("permissions:\n      contents: read\n      actions: write\n      pull-requests: read") in actions_job
+    assert "issues: write" not in actions_job
+    assert "create-github-app-token" not in actions_job
+    assert "CI_COMMAND_API_TOKEN: ${{ github.token }}" in actions_job
+    # The acknowledgement job targets a comment on a pull request, and issues-API calls
+    # whose target issue is a PR are gated on pull-requests scope.
+    assert "permissions:\n      contents: read\n      issues: write\n      pull-requests: write" in acknowledge_job
+    assert "actions: write" not in acknowledge_job
+    assert "create-github-app-token" not in acknowledge_job
     assert workflow.index("Authorize and run the actions command") < workflow.index(
         "Acknowledge the successful command"
     )
-    assert "Mint the reaction-scoped App token" not in actions_job
-    assert "permission-issues: write" not in actions_job
     assert "CI_COMMAND_ACKNOWLEDGE" not in actions_job
     assert "needs: [handle-command, actions-command]" in acknowledge_job
     assert (
@@ -2012,20 +2760,12 @@ def test_workflow_runs_only_trusted_code_with_minimal_permissions():
         "      needs.handle-command.outputs.success_reaction == '+1'"
     ) in acknowledge_job
     assert "always()" not in acknowledge_job
-    assert "permission-issues: write" in acknowledge_job
     assert 'CI_COMMAND_ACKNOWLEDGE: "true"' in acknowledge_job
-    assert "workflow_run_url: ${{ steps.run-command.outputs.workflow_run_url }}" in actions_job
-    assert "id: run-command" in actions_job
     assert "CI_COMMAND_REPLY" not in actions_job
-    assert "needs: actions-command" in reply_job
-    assert (
-        "if: >-\n"
-        "      needs.actions-command.result == 'success' &&\n"
-        "      needs.actions-command.outputs.workflow_run_url != ''"
-    ) in reply_job
-    assert "always()" not in reply_job
-    assert 'CI_COMMAND_REPLY: "true"' in reply_job
-    assert "CI_COMMAND_WORKFLOW_RUN_URL: ${{ needs.actions-command.outputs.workflow_run_url }}" in reply_job
+    assert "workflow_run_url:" not in actions_job
+    assert "reply-command:" not in workflow
+    assert "CI_COMMAND_REPLY" not in workflow
+    assert "CI_COMMAND_WORKFLOW_RUN_URL" not in workflow
     assert "pull_request_target" not in workflow
     assert "github.event.pull_request.head" not in workflow
     assert "pip install" not in workflow
