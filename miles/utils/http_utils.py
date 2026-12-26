@@ -281,6 +281,14 @@ def _decode_response_json(response):
         return response.text
 
 
+def _generation_post(url, action, response_decoder):
+    return (
+        action == "post"
+        and response_decoder is None
+        and urllib.parse.urlsplit(url).path.rstrip("/").endswith("/generate")
+    )
+
+
 async def _post(
     client, url, payload, max_retries=60, action="post", headers=None, response_decoder=None, response_timeout=None
 ):
@@ -310,6 +318,11 @@ async def _post(
             output = _decode_response_json(response)
         except Exception as e:
             if isinstance(e, ResponseDecodeError) and not e.retryable:
+                raise
+            # A read failure can follow successful submission. A fresh sample would duplicate work.
+            if _generation_post(url, action, response_decoder) and isinstance(
+                e, (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)
+            ):
                 raise
             retry_count += 1
 
@@ -555,6 +568,9 @@ async def post(
             # A completed decoder failure is not an actor outage; do not replay it locally.
             raise
         except Exception as e:
+            # A lost actor reply cannot tell us whether the engine accepted the request.
+            if _generation_post(url, action, response_decoder):
+                raise
             if (
                 response_decoder is not None and isinstance(e, (TimeoutError, httpx.HTTPError))
             ) or _is_no_retry_status_error(e):
