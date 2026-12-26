@@ -5,7 +5,7 @@ from typing import Protocol
 import torch
 
 from miles.backends.training_utils.data.context_parallel import all_gather_with_cp
-from miles.backends.training_utils.loss.hub.corrections import truncated_importance_sampling
+from miles.backends.training_utils.loss.hub.corrections import off_policy_is_function, truncated_importance_sampling
 from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy, get_values
 from miles.backends.training_utils.loss.hub.math_utils import (
     compute_approx_kl,
@@ -283,7 +283,11 @@ def policy_loss_function(
                 "parallel_state": parallel_state,
                 "max_seq_lens": max_seq_lens,
             }
-            pg_loss, modified_response_masks, tis_metrics = load_function(x)(**tis_kwargs)
+            tis_func = load_function(x)
+            # Only this hook needs the current policy. Keep existing custom TIS signatures intact.
+            if tis_func is off_policy_is_function:
+                tis_kwargs["cur_log_probs"] = layout.per_sample(log_probs)
+            pg_loss, modified_response_masks, tis_metrics = tis_func(**tis_kwargs)
 
             # [decouple IS and rejection] modified masks correct the numerator only;
             # denominators stay the precomputed rollout_mask_sums.
