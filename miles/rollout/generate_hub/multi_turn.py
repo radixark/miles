@@ -12,6 +12,7 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
     compute_prompt_ids_from_sample,
     compute_request_payload,
     compute_routing_headers,
+    truncate_to_max_seq_len,
     update_sample_from_response,
 )
 from miles.rollout.generate_utils.tool_call_utils import (
@@ -98,6 +99,13 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         if record_trajectory:
             trajectory.extend(tool_messages)
             sample.metadata["messages"] = list(trajectory)
+
+        # max_new_tokens bounds only the generated tokens, so a long tool observation can
+        # carry the sample past --max-seq-len. Trim it the same way the single-turn path
+        # does (sglang_rollout) so the sample never exceeds the limit -- whether the next
+        # turn finds no budget or the loop exits here at --generate-max-turns. The helper
+        # marks the sample TRUNCATED when it trims; the next turn's budget check then stops.
+        truncate_to_max_seq_len(args, sample, tokenizer)
 
     return GenerateFnOutput(samples=sample)
 
