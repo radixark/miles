@@ -149,3 +149,36 @@ def test_mxfp4_experts_require_expert_tensor_parallel_size_1(monkeypatch: pytest
     config = SimpleNamespace(context_parallel_size=1, expert_tensor_parallel_size=2)
     with pytest.raises(AssertionError, match="expert-tensor-parallel-size 1"):
         kimi_k3_model.get_kimi_k3_spec(args, config, vp_stage=None)
+
+
+def test_get_kimi_k31_spec_selects_native_dsa_and_resolves_flashinfer_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from miles_plugins.models.kimi_k31 import model as kimi_k31_model
+
+    captured = {}
+
+    def _fake_get_kimi_k3_spec(args, config, vp_stage, mla_attention):
+        captured["mla_attention"] = mla_attention
+        return "built-spec"
+
+    monkeypatch.setattr(
+        kimi_k31_model,
+        "load_hf_config",
+        lambda _path: SimpleNamespace(text_config=SimpleNamespace(dsa_config=_dsa_config([4]))),
+    )
+    monkeypatch.setattr(kimi_k31_model, "get_kimi_k3_spec", _fake_get_kimi_k3_spec)
+    envs = SimpleNamespace(
+        SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK=SimpleNamespace(get=lambda: "small"),
+        SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC=SimpleNamespace(get=lambda: False),
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.environ", SimpleNamespace(envs=envs))
+
+    args = SimpleNamespace(hf_checkpoint="/k31", miles_dsa_topk_backend="flashinfer", dsa_impl="megatron")
+    config = SimpleNamespace(num_layers=4, dsa_indexer_topk_backend="flashinfer")
+    assert kimi_k31_model.get_kimi_k31_spec(args, config, vp_stage=None) == "built-spec"
+    assert captured["mla_attention"] is kimi_k31_model.KimiK31NativeDSAAttention
+    assert config.dsa_indexer_topk_tie_break == 1
+    assert config.dsa_indexer_topk_deterministic is False

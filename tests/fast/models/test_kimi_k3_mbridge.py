@@ -88,7 +88,7 @@ def test_kimi_k31_bridge_indexer_mapping_matches_megatron_to_hf():
     from miles_plugins.mbridge.kimi_k31 import KimiK31Bridge
 
     bridge = object.__new__(KimiK31Bridge)
-    for mcore_suffix in KimiK31Bridge._INDEXER_MAPPING:
+    for mcore_suffix in (*KimiK31Bridge._INDEXER_MAPPING, *KimiK31Bridge._NATIVE_INDEXER_MAPPING):
         mcore_name = f"decoder.layers.3.{mcore_suffix}"
         from_bridge = bridge._weight_name_mapping_mcore_to_hf(mcore_name)
         from_converter = [

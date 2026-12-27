@@ -37,6 +37,17 @@ def test_kimi_k31_indexer_parameters_map_to_hf_names():
     for leaf in ("wq_b.weight", "wk.weight", "k_norm.weight", "k_norm.bias", "weights_proj.weight"):
         converted = _convert(f"module.module.decoder.layers.3.self_attention.indexer.{leaf}", shape=(2, 2))
         assert [name for name, _param in converted] == [f"language_model.model.layers.3.self_attn.indexer.{leaf}"]
+    for native_leaf, hf_leaf in (
+        ("linear_wq_b.weight", "wq_b.weight"),
+        ("linear_wk.weight", "wk.weight"),
+        ("k_norm.weight", "k_norm.weight"),
+        ("k_norm.bias", "k_norm.bias"),
+        ("linear_weights_proj.weight", "weights_proj.weight"),
+    ):
+        converted = _convert(
+            f"module.module.decoder.layers.3.self_attention.core_attention.indexer.{native_leaf}", shape=(2, 2)
+        )
+        assert [name for name, _param in converted] == [f"language_model.model.layers.3.self_attn.indexer.{hf_leaf}"]
 
 
 def test_quantize_params_dequantizes_mxfp4_uint8_experts_for_bf16_target():

@@ -137,8 +137,11 @@ class KimiK3Attention(MegatronModule):
         self.g_proj = self._column_linear(hidden_size, self.num_heads * self.v_head_dim)
         self.o_proj = self._row_linear(self.num_heads * self.v_head_dim, hidden_size)
 
+        self.core_attention = self._init_core_attention(config)
+
+    def _init_core_attention(self, config):
         # Megatron's MLA core carries CP and varlen; only its module assumes the rotated 64-wide field K3 lacks
-        self.core_attention = TEDotProductAttention(
+        return TEDotProductAttention(
             config=self.config,
             layer_number=self.layer_idx + 1,
             attn_mask_type=AttnMaskType.causal,
