@@ -1,6 +1,9 @@
 import copy
 
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm
+from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
+    get_transformer_block_with_experimental_attention_variant_spec,
+)
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
@@ -45,11 +48,17 @@ def configure_kimi_k3(config) -> None:
 def build_kimi_k3_spec(config, vp_stage=None, mla_attention=KimiK3Attention, *, mxfp4_experts: bool = False):
     assert config.virtual_pipeline_model_parallel_size is None, "Kimi K3 does not support VPP yet"
 
-    block_spec = get_gpt_decoder_block_spec(
-        config,
-        use_transformer_engine=True,
-        vp_stage=vp_stage,
-    )
+    if config.experimental_attention_variant is not None:
+        block_spec = get_transformer_block_with_experimental_attention_variant_spec(
+            config,
+            vp_stage=vp_stage,
+        )
+    else:
+        block_spec = get_gpt_decoder_block_spec(
+            config,
+            use_transformer_engine=True,
+            vp_stage=vp_stage,
+        )
     # layer_specs holds only this stage's layers; moe_layer_freq is indexed globally
     layer_offset = get_transformer_layer_offset(config, vp_stage)
     layer_specs = []

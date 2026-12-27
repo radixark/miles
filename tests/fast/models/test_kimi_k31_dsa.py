@@ -182,3 +182,48 @@ def test_get_kimi_k31_spec_selects_native_dsa_and_resolves_flashinfer_policy(
     assert captured["mla_attention"] is kimi_k31_model.KimiK31NativeDSAAttention
     assert config.dsa_indexer_topk_tie_break == 1
     assert config.dsa_indexer_topk_deterministic is False
+
+
+def test_build_kimi_k3_spec_routes_experimental_attention_variant_to_experimental_block_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from megatron.core.transformer.spec_utils import ModuleSpec
+    from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
+    from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
+
+    from miles_plugins.models.kimi_k31.model import KimiK31NativeDSAAttention
+
+    calls = []
+
+    def _make_fake_block_spec():
+        fake_mlp = SimpleNamespace(keywords={"submodules": SimpleNamespace(linear_fc1=object())})
+        layers = [
+            ModuleSpec(
+                module=TransformerLayer,
+                submodules=TransformerLayerSubmodules(mlp=fake_mlp),
+            )
+            for _ in range(4)
+        ]
+        return TransformerBlockSubmodules(layer_specs=layers, layer_norm=object())
+
+    monkeypatch.setattr(kimi_k3_model, "get_transformer_layer_offset", lambda _config, _vp_stage: 0)
+    monkeypatch.setattr(
+        kimi_k3_model,
+        "get_transformer_block_with_experimental_attention_variant_spec",
+        lambda config, vp_stage=None: (calls.append("experimental"), _make_fake_block_spec())[1],
+    )
+    monkeypatch.setattr(
+        kimi_k3_model,
+        "get_gpt_decoder_block_spec",
+        lambda config, use_transformer_engine=True, vp_stage=None: (calls.append("gpt"), _make_fake_block_spec())[1],
+    )
+
+    config = SimpleNamespace(
+        virtual_pipeline_model_parallel_size=None,
+        experimental_attention_variant="dsa",
+        kimi_kda_layers=(1, 2, 3),
+        moe_layer_freq=[0, 1, 1, 1],
+    )
+    block_spec = kimi_k3_model.build_kimi_k3_spec(config, mla_attention=KimiK31NativeDSAAttention)
+    assert calls == ["experimental"]
+    assert block_spec.layer_specs[3].submodules.self_attention.module is KimiK31NativeDSAAttention
