@@ -64,6 +64,7 @@ def _mm_args(hf_checkpoint, *, backend_overrides=None, **overrides):
         qkv_format="thd",
         megatron_to_hf_mode="raw",
         enable_witness=False,
+        allgather_cp=False,
         backend=SimpleNamespace(**backend),
     )
     return SimpleNamespace(**(args | overrides))
@@ -74,7 +75,6 @@ def _mm_args(hf_checkpoint, *, backend_overrides=None, **overrides):
     [
         ({"multimodal_token_space_processing": False}, None, "--multimodal-token-space-processing"),
         ({"qkv_format": "bshd"}, None, "--qkv-format thd"),
-        ({}, {"context_parallel_size": 2}, "--context-parallel-size 1"),
         ({"megatron_to_hf_mode": "bridge"}, None, "--megatron-to-hf-mode raw"),
         ({}, {"mtp_num_layers": 1}, "MTP re-embeds"),
         ({"enable_witness": True}, None, "witness"),
@@ -97,6 +97,14 @@ def test_multimodal_provider_rejects_unsupported_settings(tmp_path, override, ba
     check_multimodal_setup(_mm_args(checkpoint))
     with pytest.raises(ValueError, match=re.escape(message)):
         check_multimodal_setup(_mm_args(checkpoint, backend_overrides=backend_overrides, **override))
+
+
+def test_images_with_context_parallel_need_allgather_cp(tmp_path):
+    # allgather CP gives each rank one contiguous chunk, which the image rows are placed into; zigzag does not.
+    checkpoint = _mm_checkpoint(tmp_path)
+    check_multimodal_setup(_mm_args(checkpoint, backend_overrides={"context_parallel_size": 2}, allgather_cp=True))
+    with pytest.raises(ValueError, match="--allgather-cp"):
+        check_multimodal_setup(_mm_args(checkpoint, backend_overrides={"context_parallel_size": 2}))
 
 
 def test_images_accept_a_checkpoint_without_an_index(tmp_path):

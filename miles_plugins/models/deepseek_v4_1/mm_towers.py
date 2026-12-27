@@ -34,9 +34,9 @@ def check_multimodal_setup(args) -> None:
     if args.qkv_format != "thd":
         raise ValueError("DeepSeek-V4.1 image rows are placed into a THD-packed stream only: use --qkv-format thd.")
     backend = args.backend
-    if backend.context_parallel_size != 1:
+    if backend.context_parallel_size > 1 and not args.allgather_cp:
         raise ValueError(
-            "DeepSeek-V4.1 image rows are placed without context-parallel offsets: use --context-parallel-size 1."
+            "DeepSeek-V4.1 image rows follow the allgather CP chunk: add --allgather-cp to use context parallelism."
         )
     if args.megatron_to_hf_mode != "raw":
         raise ValueError("the trainer places the DeepSeek-V4.1 image rows under --megatron-to-hf-mode raw only.")
