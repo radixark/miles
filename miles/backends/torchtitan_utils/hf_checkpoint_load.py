@@ -40,8 +40,8 @@ _THREADS = 16
 _MAX_RUNS = 4096
 
 
-def plan_runs(
-    shape: list[int], offsets: list[int], lengths: list[int], itemsize: int, max_runs: int | None = None
+def _plan_runs(
+    shape: list[int], offsets: list[int], lengths: list[int], itemsize: int, *, max_runs: int
 ) -> tuple[int, list[tuple[int, int]], list[int]]:
     """Byte runs holding the slice ``[offsets, offsets + lengths)`` of a C-ordered tensor of ``shape``.
 
@@ -49,10 +49,11 @@ def plan_runs(
     concatenate to a tensor of ``buf_shape = lengths[: split + 1] + shape[split + 1 :]``; the caller still narrows the
     dims after ``split``. A scalar is one run.
     """
-    max_runs = _MAX_RUNS if max_runs is None else max_runs
     shape, offsets, lengths = list(shape), list(offsets), list(lengths)
     if not shape:
         return 0, [(0, itemsize)], []
+    if 0 in lengths:
+        return len(shape) - 1, [], lengths
     split = 0
     for dim in range(len(shape)):
         if offsets[dim] != 0 or lengths[dim] != shape[dim]:
@@ -71,13 +72,11 @@ def plan_runs(
     starts = [offsets[split] * strides[split]]
     for dim in range(split - 1, -1, -1):
         starts = [(offsets[dim] + index) * strides[dim] + start for index in range(lengths[dim]) for start in starts]
-    if any(length == 0 for length in lengths[: split + 1]):
-        starts, run_bytes = [], 0
     return split, [(start, run_bytes) for start in starts], lengths[: split + 1] + shape[split + 1 :]
 
 
 @dataclass(frozen=True)
-class _RowBlock:
+class _SliceRuns:
     file_name: str
     # (byte offset in the file, byte length) of each contiguous run, in C order
     runs: tuple[tuple[int, int], ...]
@@ -101,8 +100,8 @@ class PreadHuggingFaceStorageReader(HuggingFaceStorageReader):
                 self._headers[file_name] = (8 + size, json.loads(f.read(size)))
         return self._headers[file_name]
 
-    def _row_block(self, req) -> _RowBlock:
-        """The byte runs holding ``req``'s slice (``plan_runs``)."""
+    def _slice_runs(self, req) -> _SliceRuns:
+        """The byte runs holding ``req``'s slice (``_plan_runs``)."""
         info = self.storage_data[req.storage_index]
         data_start, header = self._header(info.relative_path)
         entry = header[req.storage_index.fqn]
@@ -115,8 +114,10 @@ class PreadHuggingFaceStorageReader(HuggingFaceStorageReader):
             raise ValueError(
                 f"{req.storage_index.fqn} in {info.relative_path}: {end - begin} bytes do not match {shape}"
             )
-        split, runs, buf_shape = plan_runs(shape, list(req.storage_offsets), list(req.lengths), info.dtype.itemsize)
-        return _RowBlock(
+        split, runs, buf_shape = _plan_runs(
+            shape, list(req.storage_offsets), list(req.lengths), info.dtype.itemsize, max_runs=_MAX_RUNS
+        )
+        return _SliceRuns(
             file_name=info.relative_path,
             runs=tuple((data_start + begin + start, num_bytes) for start, num_bytes in runs),
             num_bytes=sum(num_bytes for _, num_bytes in runs),
@@ -170,7 +171,7 @@ class PreadHuggingFaceStorageReader(HuggingFaceStorageReader):
             planner.commit_tensor(req, target)
 
     def read_data(self, plan, planner) -> Future:
-        blocks = sorted(((req, self._row_block(req)) for req in plan.items), key=lambda rb: rb[1].file_name)
+        blocks = sorted(((req, self._slice_runs(req)) for req in plan.items), key=lambda rb: rb[1].file_name)
         with ThreadPoolExecutor(self.thread_count) as pool:
             batch, batch_bytes, batch_files = [], 0, set()
             for req, block in blocks:

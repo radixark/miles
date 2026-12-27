@@ -263,7 +263,7 @@ def test_plan_runs_matches_slicing(seed):
                 offsets.append(offset), lengths.append(rng.randint(0, size - offset))
         want = array[tuple(slice(o, o + n) for o, n in zip(offsets, lengths, strict=True))]
         for max_runs in (1, 3, 4096):
-            split, runs, buf_shape = hf_checkpoint_load.plan_runs(shape, offsets, lengths, 4, max_runs=max_runs)
+            split, runs, buf_shape = hf_checkpoint_load._plan_runs(shape, offsets, lengths, 4, max_runs=max_runs)
             assert len(runs) <= max(max_runs, 1) or split == 0
             got = np.frombuffer(b"".join(raw[s : s + n] for s, n in runs), dtype=np.int32).reshape(buf_shape)
             for dim in range(split + 1, len(shape)):
@@ -274,8 +274,8 @@ def test_plan_runs_matches_slicing(seed):
 
 
 def test_plan_runs_of_a_scalar_and_of_a_dim0_shard_are_one_run():
-    assert hf_checkpoint_load.plan_runs([], [], [], 2) == (0, [(0, 2)], [])
-    assert hf_checkpoint_load.plan_runs([8, 3, 5], [2, 0, 0], [4, 3, 5], 2) == (0, [(60, 120)], [4, 3, 5])
+    assert hf_checkpoint_load._plan_runs([], [], [], 2, max_runs=1) == (0, [(0, 2)], [])
+    assert hf_checkpoint_load._plan_runs([8, 3, 5], [2, 0, 0], [4, 3, 5], 2, max_runs=1) == (0, [(60, 120)], [4, 3, 5])
 
 
 def test_a_shard_on_a_later_dim_reads_only_its_own_bytes(tmp_path, monkeypatch):
@@ -306,7 +306,36 @@ def test_a_shard_on_a_later_dim_reads_only_its_own_bytes(tmp_path, monkeypatch):
         resolve_tensor = staticmethod(lambda req: target)
         commit_tensor = staticmethod(lambda req, tensor: None)
 
-    block = reader._row_block(Request)
+    block = reader._slice_runs(Request)
     assert len(block.runs) == 8 and block.num_bytes == 8 * 2 * 5 * 2 and block.buf_shape == [8, 2, 5]
     reader.read_data(Plan, Planner)
     assert torch.equal(target, experts[:, 3:5]) and sum(read) == target.numel() * 2
+
+
+def test_an_empty_slice_and_a_run_limit_below_the_expert_count_still_load(tmp_path, monkeypatch):
+    experts = torch.randn(8, 12, 5, generator=torch.Generator().manual_seed(1)).to(torch.bfloat16)
+    safetensors.torch.save_file({"experts": experts}, str(tmp_path / "m.safetensors"))
+    monkeypatch.setattr(hf_checkpoint_load, "_MAX_RUNS", 3)  # 8 experts: the split falls back to dim 0
+    monkeypatch.setattr(hf_checkpoint_load, "_CHUNK_BYTES", 16)
+    reader = PreadHuggingFaceStorageReader(str(tmp_path))
+    reader.storage_data = reader.read_metadata().storage_data
+    (index,) = reader.storage_data
+    for offsets, lengths in (([0, 3, 0], [8, 2, 5]), ([2, 0, 1], [3, 12, 0]), ([0, 12, 0], [8, 0, 5])):
+
+        class Request:
+            storage_index, storage_offsets = index, offsets
+
+        Request.lengths = lengths
+        target = torch.full(lengths, float("nan"), dtype=torch.bfloat16)
+
+        class Plan:
+            items = [Request]
+
+        class Planner:
+            resolve_tensor = staticmethod(lambda req, target=target: target)
+            commit_tensor = staticmethod(lambda req, tensor: None)
+
+        reader.read_data(Plan, Planner)
+        want = experts[tuple(slice(o, o + n) for o, n in zip(offsets, lengths, strict=True))]
+        assert torch.equal(target, want), (offsets, lengths)
+    assert len(reader._slice_runs(Request).runs) == 0 and reader._slice_runs(Request).num_bytes == 0
