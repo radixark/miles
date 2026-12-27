@@ -289,11 +289,25 @@ The receiver takes the codec and frame size (a positive integer of at most 4 MiB
 environment variable or default (the user guide lists the codecs). Frames for the
 decompression engine (DE) must fit the device's compressed and decoded limits, and all
 paths validate geometry, alignment and capacity. Streams can change codec
-without changing their canonical plan; native decoders are cached by inner codec.
+without changing their canonical plan; decoders are cached by inner codec (and gap byte
+width for `gap` / `gap-zstd`).
+
+Gap frames run on CUDA SMs through Triton kernels in `codec.GapDecoder`, never on DE. The
+number of gap byte planes (`1` for `<= 256 B`, `2` for `<= 64 KiB`, `3` for `<= 4 MiB`) is
+derived from the authenticated manifest's `frame_bytes`. Preparation refuses a gap frame that
+is not whole `(gap_bytes + 1)`-byte changes, holds more changes than decoded bytes, exceeds
+the width's frame limit, or (for dense fallback) decodes to an output that is not 16-byte
+aligned. Eligible CUDA targets (1D contiguous, 2D row-strided, or arbitrary ND strictly
+nested strided canonical slices mapped to 1D/2D/ND affine CUDA destinations, including
+interleaved and block-scaled MoE weights) filter to overlapping frames before H2D transfer,
+validate them in place during the decode step, check the batch status kernel, and
+scatter-XOR only changed bytes directly into live weights behind the sticky error gate
+without allocating a dense decoded mask; non-eligible or CPU targets fall back per batch
+to dense decoding into the decoded slot. A change past the frame, a repeated position or a
+zero value sets that frame's status before any weight in the batch is modified.
 
 Wrapped matrix frames use independent GPU-compressed outer Zstd chunks with at
-most 1 MiB output. CPU workers unwrap them into shared host storage. Plain
-LZ4/Bitcomp has an empty outer `frames` list and equal encoded/decoded extents;
+most 1 MiB output. CPU workers unwrap them into shared host storage. Plain LZ4/Bitcomp/gap has an empty outer `frames` list and equal encoded/decoded extents;
 workers copy the inner compressed bytes. DE reads its host arena directly;
 CUDA decoders receive batch-sized H2D copies through two GPU slots.
 There is no full-publication HBM copy.

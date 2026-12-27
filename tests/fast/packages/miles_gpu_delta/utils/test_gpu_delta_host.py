@@ -934,15 +934,16 @@ def test_a_failed_reclaim_leaks_the_dead_cohort_and_never_fails_the_attach(tmp_p
     assert sorted(path.name for path in tmp_path.iterdir() if path.is_dir()) == ["dead", "own"]
 
 
-@pytest.mark.parametrize("codec", ["snappy-zstd", "lz4-zstd", "lz4"])
+@pytest.mark.parametrize("codec", ["snappy-zstd", "lz4-zstd", "lz4", "gap", "gap-zstd"])
 def test_bounded_jobs_decode_raw_and_compressed_bytes_exactly(codec, tmp_path):
     expected = {f"t{i}": bytes([i % 251]) * (31 + i * 31) for i in range(97)}
     # Both owners get a two-chunk tensor, with and without a Zstd content size.
     expected["t33"] = bytes(range(256)) * 4096 + bytes(range(19))
     expected["t34"] = expected["t33"][::-1]
+    wrapped = codec.endswith("-zstd")
     owners = [{}, {}]
     for i, (name, value) in enumerate(expected.items()):
-        owners[int(i % 3 == 0)][name] = matrix(value, wrapped=codec != "lz4", write_content_size=i != 33)
+        owners[int(i % 3 == 0)][name] = matrix(value, wrapped=wrapped, write_content_size=i != 33)
     expected |= {"raw": b"raw-target-value", "raw-large": bytes(range(256)) * 256}
     owners[0]["raw"], owners[1]["raw-large"] = expected["raw"], expected["raw-large"]
     path, _ = write_publication(tmp_path / "publication", owners, codec=codec)
@@ -967,9 +968,9 @@ def test_bounded_jobs_decode_raw_and_compressed_bytes_exactly(codec, tmp_path):
                 memoryview(destination), tensors, jobs, encoded, file_spans, columns, pool, metrics, codec
             )
         assert submit.call_count == 4 * pool.workers
-        assert metrics["host_rank_outer_zstd_tensors"] == (0 if codec == "lz4" else 97)
-        assert metrics["host_rank_encoded_copy_tensors"] == (97 if codec == "lz4" else 0)
-        if codec == "lz4":
+        assert metrics["host_rank_outer_zstd_tensors"] == (97 if wrapped else 0)
+        assert metrics["host_rank_encoded_copy_tensors"] == (0 if wrapped else 97)
+        if not wrapped:
             decode.assert_not_called()
             assert metrics["host_rank_encoded_copy_bytes"] == sum(
                 len(v) for k, v in expected.items() if not k.startswith("raw")

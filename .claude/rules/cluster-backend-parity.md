@@ -48,11 +48,16 @@ Kubernetes'.
   variable silently on Kubernetes or on another node.
 - **Name `--hardware` where a launch may run on Kubernetes.** `auto` detects
   from a GPU of the driver, and a Kubernetes driver has none.
-- **A colocated trainer on Kubernetes holds whole nodes.** The colocate
-  pairing puts each engine on the node GPU the trainer's index names, which is
-  the trainer pod's GPU only when that pod holds every GPU of its node. So
-  there the trainer's GPUs per node (`--actor-num-gpus-per-node`) must equal
-  `--num-gpus-per-node`, the node's GPU count; the launch refuses any other count.
+- **A colocated engine on Kubernetes runs inside the trainer's pods.** A GPU
+  belongs to one pod there, so the engines that share the trainer's GPUs are
+  processes of the trainer pods, and a trainer pod may hold any part of a
+  node. An engine either fits in one trainer pod or spans whole ones: when it
+  is wider than a trainer pod, pass `--num-gpus-per-node` equal to the
+  trainer's GPUs per pod (`--actor-num-gpus-per-node`). The launch refuses
+  more than one trainer cell and train fault tolerance, since the engines
+  restart with the trainer pods that host them. This is the default,
+  `--kubernetes-colocate-mode same-pod`; do not write a launcher or test for
+  the other mode, `pairing`, which is unmaintained.
 - **A multi-node command on Ray needs a running cluster:** an external one
   (`MILES_SCRIPT_EXTERNAL_RAY=1`) or the one an earlier `execute_train`
   started.
