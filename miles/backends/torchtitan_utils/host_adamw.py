@@ -6,6 +6,8 @@ live only on the host; the device optimizer's state holds them as host-backed DT
 save and load read and write them in place.
 """
 
+import ctypes
+import gc
 import logging
 
 import torch
@@ -27,6 +29,16 @@ def _as_param_dtensor(local: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
     return DTensor(local, param._spec, requires_grad=False) if isinstance(param, DTensor) else local
 
 
+def _return_freed_heap() -> None:
+    """Collect garbage and hand glibc's freed heap back to the OS; a no-op on another libc."""
+    gc.collect()
+    try:
+        malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
+    except (OSError, AttributeError):
+        return
+    malloc_trim(0)
+
+
 class HostAdamW:
     """Takes over `optimizer.step` and `optimizer.load_state_dict`; the optimizer keeps its params and hyperparams.
 
@@ -41,6 +53,7 @@ class HostAdamW:
         self.state = {p: self._host_state(p) for p in self.params}
         self.masters: dict[torch.Tensor, torch.Tensor] = {}
         self.host: torch.optim.AdamW | None = None
+        self._returned_first_step_heap = False
         optimizer.step = self.step
         optimizer.load_state_dict = self.load_state_dict
 
@@ -96,6 +109,10 @@ class HostAdamW:
             master.grad = grad
         for p in live:
             _local(p).copy_(self.masters[p], non_blocking=True)
+        if not self._returned_first_step_heap:
+            # the first step's freed heap stays resident and later steps reuse it without growing it
+            self._returned_first_step_heap = True
+            _return_freed_heap()
         return None
 
     @torch.no_grad()
