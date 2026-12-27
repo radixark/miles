@@ -22,11 +22,7 @@ from tests.ci.ci_register import register_cuda_ci
 
 from miles.utils.replay_base import indexer_replay_manager
 from miles_plugins.models.kimi_k3.model import configure_kimi_k3
-from miles_plugins.models.kimi_k31.model import (
-    KimiK31DSAAttention,
-    KimiK31NativeDSAAttention,
-    configure_kimi_k31_dsa,
-)
+from miles_plugins.models.kimi_k31.model import KimiK31DSAAttention, KimiK31NativeDSAAttention, configure_kimi_k31_dsa
 
 register_cuda_ci(est_time=100, suite="stage-b-2-gpu-h200", labels=["precision"], hardware=["hopper"], num_gpus=2)
 
@@ -227,7 +223,9 @@ def main():
                 out, dx, grads = _run(layer, _zigzag(x, rank, world), _zigzag(grad, rank, world), params)
             finally:
                 dsa_cudnn_kernels.run_fused_dsa_attention = orig_fused
-            assert fused_calls == [True], f"Kimi-K3.1 native Megatron cuDNN CP={world} must hit fused path: {fused_calls}"
+            assert fused_calls == [
+                True
+            ], f"Kimi-K3.1 native Megatron cuDNN CP={world} must hit fused path: {fused_calls}"
         else:
             layer = KimiK31DSAAttention(_config(cp=world), layer_number=4, cp_comm_type="p2p").cuda()
             layer.load_state_dict(state)

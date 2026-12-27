@@ -65,9 +65,7 @@ def _cudnn_flash_mla_padded_heads(local_num_heads: int, config) -> int:
 class KimiK31NativeDSAIndexer(DSAIndexer):
     """Native Megatron DSAIndexer specialization for Kimi-K3.1 (NoPE, no Hadamard rotation)."""
 
-    def forward_before_topk(
-        self, x: torch.Tensor, qr: torch.Tensor, packed_seq_params: PackedSeqParams | None = None
-    ):
+    def forward_before_topk(self, x: torch.Tensor, qr: torch.Tensor, packed_seq_params: PackedSeqParams | None = None):
         del packed_seq_params
         if self.config.sequence_parallel and self.pg_collection.tp.size() > 1:
             x = gather_from_sequence_parallel_region(x, group=self.pg_collection.tp)

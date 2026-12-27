@@ -78,9 +78,7 @@ def normalize_dsa_args(args: Namespace, hf_config) -> None:
         if dsa_config is None:
             raise ValueError("--dsa-impl megatron for Kimi-K3.1 requires text_config.dsa_config")
         if dsa_config.get("index_topk_freq", 1) != 1:
-            raise ValueError(
-                f"Kimi-K3.1 DSA requires index_topk_freq=1, got {dsa_config.get('index_topk_freq')!r}"
-            )
+            raise ValueError(f"Kimi-K3.1 DSA requires index_topk_freq=1, got {dsa_config.get('index_topk_freq')!r}")
         if dsa_config.get("index_rope_dim", 0) != 0:
             raise ValueError(
                 f"Kimi-K3.1 DSA requires index_rope_dim=0 (NoPE), got {dsa_config.get('index_rope_dim')!r}"
