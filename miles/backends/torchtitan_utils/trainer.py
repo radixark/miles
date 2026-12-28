@@ -173,7 +173,12 @@ class TitanTrainer(Configurable):
             pad = self.padded_length(tokens.shape[0]) - tokens.shape[0]
             if pad:
                 tokens = torch.nn.functional.pad(tokens, (0, pad), value=0)
-                positions = torch.cat([positions, torch.arange(pad, device=positions.device, dtype=positions.dtype)])
+                tail = torch.arange(pad, device=positions.device, dtype=positions.dtype)
+                if (
+                    size := getattr(self.model_parts[0], "padding_document_size", None)
+                ) is not None:  # config-access-exempt: Only short-context policies declare a padding document limit.
+                    tail = tail.remainder(size)
+                positions = torch.cat([positions, tail])
             if self.config.true_on_policy:
                 from miles.backends.torchtitan_utils import true_on_policy
 
@@ -371,7 +376,12 @@ class TitanTrainer(Configurable):
             for module in model.modules()
             if isinstance(module, TpuFlashInnerAttention)
         }
-        num_graphs = (3 if self.config.true_on_policy else 2) * max(len(windows), 1) * num_passes
+        graphs_per_pass = (3 if self.config.true_on_policy else 2) * max(len(windows), 1)
+        for model in self.model_parts:
+            # A policy can require more distinct graphs than the generic block and window count predicts.
+            variants = getattr(model, "compiled_block_variants", 0)  # config-access-exempt: Optional policy hint.
+            graphs_per_pass = max(graphs_per_pass, variants)
+        num_graphs = graphs_per_pass * num_passes
         torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, num_graphs)
         if self.parallelism.ep_enabled:
             # RoutedExperts.forward pushes and pops the EP mesh on a Python list inside the compiled checkpointed
