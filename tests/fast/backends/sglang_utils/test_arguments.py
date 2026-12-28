@@ -99,6 +99,8 @@ def test_true_on_policy_rejects_speculative_decoding(true_on_policy_mode: bool) 
     args.true_on_policy_mode = true_on_policy_mode
     args.recompute_logprobs_via_prefill = False
     args.use_session_server = False
+    args.sglang_router_policy = None
+    args.sglang_router_ip = None
 
     if true_on_policy_mode:
         with pytest.raises(ValueError, match="does not support speculative decoding"):
