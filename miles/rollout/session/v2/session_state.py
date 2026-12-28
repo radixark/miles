@@ -23,6 +23,7 @@ derived, never stored.
 import asyncio
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -80,8 +81,14 @@ class SessionStateV2:
     # Why a turn showed routing replay forcing is not wired; /samples fails with it too.
     forcing_contract_error: str | None = None
 
-    def reserve_forcing_key(self, session_id: str, parent: TrajectoryNode | None, start_len: int) -> str:
-        """Reserve the parent's held routes until the engine response and tree commit both succeed."""
+    def reserve_forcing_key(
+        self, session_id: str, parent: TrajectoryNode | None, start_len: int
+    ) -> tuple[str, Callable[[], None]]:
+        """Reserve the parent's held routes until the engine response and tree commit both succeed.
+
+        Returns the key and the callback that restores the prior reservation when a turn is rejected
+        before the engine runs it.
+        """
         if start_len == 0:
             # A root retry can generate the same tokens with different routes, even on a different worker.
             key = session_id if not self.forcing_tips else uuid.uuid4().hex
@@ -94,8 +101,16 @@ class SessionStateV2:
                 raise RoutingReplayForcingRefusedError(
                     f"session {session_id} cannot confirm held routes for generation {parent.seq}"
                 )
+        had_tip, tip_before = key in self.forcing_tips, self.forcing_tips.get(key)
         self.forcing_tips[key] = None
-        return key
+
+        def restore_forcing_tip() -> None:
+            if had_tip:
+                self.forcing_tips[key] = tip_before
+            else:
+                del self.forcing_tips[key]
+
+        return key, restore_forcing_tip
 
     def snapshot(self) -> "SessionStateV2":
         """Capture the committed tree for collection. Caller holds the lock."""

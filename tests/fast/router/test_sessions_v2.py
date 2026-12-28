@@ -909,6 +909,135 @@ class TestRoutingReplayForcingV2:
             assert result.session_metadata[FORCING_REFUSED_TURNS_KEY] == 1
 
     @staticmethod
+    def _engine_status(status: int):
+        async def log_and_fail(self, request, compute_fn):
+            self.request_log.append(await request.json())
+            return JSONResponse(content={"error": "context too long"}, status_code=status)
+
+        return patch.object(MockSGLangServer, "_handle_generate_like_request", new=log_and_fail)
+
+    def test_a_continuation_rejected_before_generation_keeps_its_confirmed_tip(self):
+        """An agent retrying a context-overflow 400 on the same history keeps its confirmed held-route tip."""
+        with _serve_router(self.FORCING) as env:
+            session_id = _create_session(env.url)
+            first = _post_chat(env.url, session_id, {"messages": self.MESSAGES})
+            messages = [*self.MESSAGES, first.json()["choices"][0]["message"], {"role": "user", "content": "go on"}]
+            with self._engine_status(400):
+                assert _post_chat(env.url, session_id, {"messages": messages, "max_tokens": 64}).status_code == 400
+            retry = _post_chat(env.url, session_id, {"messages": messages, "max_tokens": 8})
+            assert retry.status_code == 200, retry.text
+            rejected, accepted = env.backend.request_log[-2:]
+            assert rejected["routed_experts_session_key"] == accepted["routed_experts_session_key"] == session_id
+            assert rejected["routed_experts_start_len"] == accepted["routed_experts_start_len"] > 0
+            result = self._collect(env.url, session_id)
+            assert len(result.samples) == 1
+            assert FORCING_REFUSED_TURNS_KEY not in result.session_metadata
+
+    def test_a_first_turn_rejected_before_generation_keeps_the_session_key(self):
+        with _serve_router(self.FORCING) as env:
+            session_id = _create_session(env.url)
+            with self._engine_status(400):
+                assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 400
+            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 200
+            assert [body["routed_experts_session_key"] for body in env.backend.request_log] == [session_id] * 2
+
+    def test_a_continuation_with_an_unknown_outcome_is_refused_before_dispatch(self):
+        """A 5xx after dispatch may have written the held routes, so the root's tip stays unconfirmed."""
+        with _serve_router(self.FORCING) as env:
+            session_id = _create_session(env.url)
+            first = _post_chat(env.url, session_id, {"messages": self.MESSAGES})
+            messages = [*self.MESSAGES, first.json()["choices"][0]["message"], {"role": "user", "content": "go on"}]
+            with self._engine_status(500):
+                assert _post_chat(env.url, session_id, {"messages": messages}).status_code == 500
+            num_engine_requests = len(env.backend.request_log)
+            assert _post_chat(env.url, session_id, {"messages": messages}).status_code == 503
+            assert len(env.backend.request_log) == num_engine_requests
+            result = self._collect(env.url, session_id)
+            assert result.samples == []
+            assert result.session_metadata[FORCING_REFUSED_TURNS_KEY] == 1
+
+    def test_compaction_handoff_isolates_roots_after_context_overflow(self):
+        """Reactive compaction (400 overflow -> summary on root 0 -> questions on root 1 -> answers on root 0 -> handoff on root 1) preserves both roots' routes."""
+        replies = iter(["step1", "step2", "summary", "questions", "answers", "done"])
+        original = MockSGLangServer._compute_chat_completions_response
+        held = {}
+        forced_by_key: dict[str, list] = {}
+
+        def reply(server, payload):
+            response = original(server, payload)
+            meta = response["choices"][0]["meta_info"]
+            key = payload["routed_experts_session_key"]
+            start = payload["routed_experts_start_len"]
+            end = len(payload["input_ids"]) + meta["completion_tokens"] - 1
+            if start:
+                forced_by_key.setdefault(key, []).append(held[key][:start].copy())
+            rows = np.full(end - start, len(server.request_log), dtype=np.int32)
+            held[key] = np.concatenate([held[key][:start], rows]) if start else rows
+            meta["routed_experts"] = base64.b64encode(rows).decode()
+            return response
+
+        picker_path = "miles.rollout.session.v2.picker_hub.drop_same_prompt_retries"
+        with (
+            function_registry.temporary(picker_path, _keep_all_picker),
+            _serve_router({**self.FORCING, "num_layers": 1}) as env,
+            patch.object(env.backend, "process_fn", new=lambda _: ProcessResult(text=next(replies))),
+            patch.object(MockSGLangServer, "_compute_chat_completions_response", new=reply),
+        ):
+            session_id = _create_session(env.url)
+            sys_msg = {"role": "system", "content": "you are an agent"}
+            u1 = {"role": "user", "content": "solve task"}
+            t1_resp = _post_chat(env.url, session_id, {"messages": [sys_msg, u1]})
+            assert t1_resp.status_code == 200
+            a1 = t1_resp.json()["choices"][0]["message"]
+
+            u2 = {"role": "user", "content": "next step"}
+            t2_resp = _post_chat(env.url, session_id, {"messages": [sys_msg, u1, a1, u2]})
+            assert t2_resp.status_code == 200
+            a2 = t2_resp.json()["choices"][0]["message"]
+
+            # Next turn hits context-window 400, triggering reactive unwind back to a1 + summary prompt.
+            with self._engine_status(400):
+                overflow = _post_chat(
+                    env.url,
+                    session_id,
+                    {"messages": [sys_msg, u1, a1, u2, a2, {"role": "user", "content": "too long"}]},
+                )
+            assert overflow.status_code == 400
+
+            sum_req = {"role": "user", "content": "summarize"}
+            sum_resp = _post_chat(env.url, session_id, {"messages": [sys_msg, u1, a1, sum_req]})
+            assert sum_resp.status_code == 200
+            sum_msg = sum_resp.json()["choices"][0]["message"]
+
+            # Compaction questions start a second root [sys, questions] without overwriting root 0.
+            q_req = {"role": "user", "content": "ask questions about summary"}
+            q_resp = _post_chat(env.url, session_id, {"messages": [sys_msg, q_req]})
+            assert q_resp.status_code == 200
+            q_msg = q_resp.json()["choices"][0]["message"]
+
+            # Compaction answers resume root 0 from sum_msg.
+            ans_req = {"role": "user", "content": "answer questions"}
+            ans_resp = _post_chat(env.url, session_id, {"messages": [sys_msg, u1, a1, sum_req, sum_msg, ans_req]})
+            assert ans_resp.status_code == 200
+
+            # Post-compaction work resumes root 1 from q_msg.
+            handoff_req = {"role": "user", "content": "continue from answers"}
+            handoff_resp = _post_chat(env.url, session_id, {"messages": [sys_msg, q_req, q_msg, handoff_req]})
+            assert handoff_resp.status_code == 200
+
+            q_key = env.backend.request_log[-3]["routed_experts_session_key"]
+            ans_key = env.backend.request_log[-2]["routed_experts_session_key"]
+            handoff_key = env.backend.request_log[-1]["routed_experts_session_key"]
+            assert ans_key == session_id
+            assert q_key == handoff_key != session_id
+            assert len(forced_by_key[session_id]) == 3
+            assert len(forced_by_key[q_key]) == 1
+
+            reply_samples = self._collect(env.url, session_id)
+            assert reply_samples.empty_reason is None
+            assert len(reply_samples.samples) == 3
+
+    @staticmethod
     def _engine_reply(abort_message, counters):
         original_reply = MockSGLangServer._compute_chat_completions_response
 
