@@ -52,8 +52,17 @@ if a['name'].startswith('sglang_router-') and a['name'].endswith('.whl')))") && 
     curl -fsSL -o "/tmp/$(basename "$url")" "$url" && \
     pip install --no-deps --force-reinstall /tmp/sglang_router-*.whl && rm /tmp/sglang_router-*.whl
 
+# wget for older Ray/KubeRay exec readiness probes
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wget && \
+    rm -rf /var/lib/apt/lists/*
+
 COPY docker/install-kube-tools.sh /tmp/install-kube-tools.sh
 RUN bash /tmp/install-kube-tools.sh "${TARGETARCH}" && rm -f /tmp/install-kube-tools.sh
+
+RUN --mount=type=bind,source=docker/install_checkpoint_upload.py,target=/tmp/install_checkpoint_upload.py \
+    --mount=type=bind,source=setup.py,target=/tmp/setup.py \
+    python3 /tmp/install_checkpoint_upload.py /tmp/setup.py
 
 # torch's xccl backend loads the oneCCL libraries the torch-xpu wheels install into the venv
 ENV LD_LIBRARY_PATH="${VIRTUAL_ENV}/lib:${LD_LIBRARY_PATH}"
