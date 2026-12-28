@@ -94,7 +94,8 @@ network mount. Under `--worker-comm-backend rpc` (the default of
 `init()` RPC, which times out after 3600 s, so discovery there cannot run
 longer than that. If the attached fleet runs PD disaggregation, add
 `--rollout-external-router-pd`, because the router starts before the engines
-are discovered.
+are discovered, and `--pause-generation-mode in_place`, which weight updates
+of prefill and decode engines require.
 
 The engines must be reachable from the miles job and must have server settings
 compatible with the rollout configuration. Because miles retains individual
@@ -113,7 +114,7 @@ miles-managed path:
 | `broadcast_packed` | Pack each weight bucket into one byte buffer and issue one NCCL broadcast | Non-colocated runs with SGLang mixed-dtype flattened-bucket support; trades contiguous bucket storage for fewer collectives |
 | `p2p` | Convert and re-shard weights, then write them directly to rollout-rank memory over RDMA | miles-managed, in-cluster jobs with direct rank-to-rank connectivity; see [P2P Weight Transfer](/advanced/p2p-weight-transfer) |
 | `disk-delta` | Publish changed canonical checkpoint bytes to shared storage, let rollout hosts materialize them locally, then reload | Trainer and rollout cannot share an NCCL fabric, or model-sized full-weight transfer dominates the update |
-| `custom` | Whatever the `WeightTransferProtocol` subclass named by `--custom-weight-transfer-protocol-path` implements | A transport that lives outside miles |
+| `custom` | Whatever the `WeightTransferProtocol` subclass named by `--custom-weight-transfer-protocol-path` implements | A transport that lives outside miles (for example the `miles-gpu-delta` plugin; see [GPU-Delta Weight Transfer](/advanced/gpu-delta-weight-transfer)) |
 
 These are weight synchronization choices, not different rollout APIs. In the
 broadcast and P2P modes, miles transfers tensors into known engine ranks directly.
@@ -133,7 +134,9 @@ and `after_engines_resumed`. Like any custom function, it declares its own CLI f
 with a `config_class` attribute; its `validate_args(args)` classmethod runs during
 argument validation and rejects the flag combinations it does not support. A protocol
 that can update a subset of rollout cells declares `supports_partial_target = True`, which
-rollout fault tolerance requires. One whose receivers cannot continue under a new sender
+rollout fault tolerance requires. One that has been tested with prefill-decode disaggregation
+declares `supports_pd = True`; without it, miles refuses to update prefill and decode engines.
+One whose receivers cannot continue under a new sender
 declares `supports_sender_failover = False`, and a failed sync is then not retried from
 another trainer cell. `--colocate`
 always transfers over CUDA IPC, so it is rejected together with `custom`.
@@ -349,6 +352,7 @@ requires a brief engine pause.
 - [Fully Async RL](/user-guide/fully-async)
 - [Training Backends](/user-guide/training-backend)
 - [P2P Weight Transfer](/advanced/p2p-weight-transfer)
+- [GPU-Delta Weight Transfer](/advanced/gpu-delta-weight-transfer)
 - [PD Disaggregation](/advanced/pd-disaggregation)
 - [Stitch: open-source disaggregated rollout service](https://github.com/modal-projects/stitch)
 

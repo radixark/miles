@@ -25,12 +25,12 @@ def _infra_file(tmp_path: Path, name: str, values: dict[str, Any]) -> str:
     return str(path)
 
 
-def _stub_launch_inputs(monkeypatch, *, specs, colocate: bool = False) -> None:
+def _stub_launch_inputs(monkeypatch, *, specs, colocate_mode: str | None = None) -> None:
     monkeypatch.setattr(entrypoint, "compute_specs", lambda args: specs)
     monkeypatch.setattr(
         entrypoint,
         "parse_args",
-        lambda: LauncherArgs(colocate=colocate),
+        lambda: LauncherArgs(kubernetes_colocate_mode=colocate_mode),
     )
     monkeypatch.setattr(MooncakeInfo, "plan_of_args", staticmethod(lambda args: None))
     monkeypatch.setattr(entrypoint, "_compute_orchestrator_command", launcher_args_orchestrator_command)
