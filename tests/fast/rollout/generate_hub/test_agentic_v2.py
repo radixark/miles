@@ -431,7 +431,7 @@ async def test_agent_failure_retries_whole_group_without_reward(monkeypatch, ses
     prompt_group = [Sample(index=i, prompt="same task") for i in range(8)]
     group = [output] + [Sample(status=Sample.Status.COMPLETED, reward=0.0) for _ in range(7)]
     recycled = []
-    buffer = DefaultDataBuffer(DataBufferConstructorInput(args=inp.args, unused_handler_fn=recycled.append))
+    buffer = DefaultDataBuffer(DataBufferConstructorInput(args=inp.args, unused_handler_fn=lambda group, reason: recycled.append(group)))
     entry = DataBufferInput(prompt_group=prompt_group, group=group)
     await buffer.put(entry)
     metrics = buffer.get_metrics()
@@ -439,7 +439,7 @@ async def test_agent_failure_retries_whole_group_without_reward(monkeypatch, ses
     assert metrics["rollout/fully_async/queue_size"] == int(not agent_fails)
     assert recycled == ([prompt_group] if agent_fails else [])
     if not agent_fails:
-        assert await buffer.get() is entry
+        assert await buffer.get(num_groups=1) == [entry]
 
 
 @pytest.mark.asyncio
