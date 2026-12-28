@@ -2050,10 +2050,12 @@ def miles_validate_args(args):
             for name in ("n_routed_experts", "num_experts", "num_local_experts")
         )
         # trainer rank i sends only its own experts, so engine rank i % k of every engine must own exactly those: an
-        # engine is one expert shard group, all trainer ranks or, under HSDP, one replica's dp_shard ranks
+        # engine is one expert shard group, all trainer ranks or, under HSDP, one replica's dp_shard ranks; a
+        # train-only run (--debug-train-only, set by --load-debug-rollout-data) never updates engine weights
         trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
         shard_group = trainer_ranks // args.dp_replicate_size
-        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == shard_group, (
+        receives_weights = is_moe and not args.debug_train_only
+        assert not receives_weights or args.sglang_ep_size == args.rollout_num_gpus_per_engine == shard_group, (
             f"ICI weight transfer of a MoE model needs engines of {shard_group} devices (one per rank of the "
             f"trainer's expert shard group: {trainer_ranks} trainer ranks / --dp-replicate-size "
             f"{args.dp_replicate_size}) with --sglang-ep-size {shard_group}, got {args.rollout_num_gpus_per_engine} "

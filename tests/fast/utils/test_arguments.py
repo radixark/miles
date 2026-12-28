@@ -5718,6 +5718,30 @@ class TestNonGpuWholeHostArgValidation:
         ici_config, _ = parse_args_and_get_parser()
         assert ici_config.update_weight_transfer_mode == "ici"
 
+    @pytest.mark.parametrize("train_only", [False, True], ids=["engines", "train_only"])
+    def test_ici_moe_engine_layout_applies_only_when_engines_receive_the_weights(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, train_only: bool
+    ) -> None:
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:30108")
+        argv = self._torchtitan_argv(
+            tmp_path,
+            *("--actor-num-nodes", "1", "--actor-num-gpus-per-node", "8", "--num-gpus-per-node", "8"),
+            *(["--load-debug-rollout-data", str(tmp_path / "{rollout_id}.pt")] if train_only else []),
+            mode="ici",
+        )
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "qwen3_moe", "num_hidden_layers": 2, "num_experts": 8})
+        )
+        monkeypatch.setattr(sys, "argv", argv)
+        if train_only:
+            # no engine starts, so no engine layout has to match the trainer's expert shards
+            assert parse_args_and_get_parser()[0].debug_train_only
+        else:
+            with pytest.raises(AssertionError, match="ICI weight transfer of a MoE model needs engines of 8 devices"):
+                parse_args_and_get_parser()
+
 
 class TestPerEngineStartupChecks:
     """Server groups may override a setting, so a startup check looks at every group that receives the weights."""
