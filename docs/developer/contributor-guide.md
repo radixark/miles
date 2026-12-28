@@ -241,7 +241,9 @@ Before marking a PR ready for review:
 A new PR comment that starts with `/run-lint` runs the hooks in CI and pushes the autofixes
 back to your branch, which is the quick way out of a red `pre-commit` job. It runs only when
 the commenter has write access and the PR is open from a branch in this repository; on a
-fork PR, run `pre-commit run --all-files` yourself.
+fork PR, run `pre-commit run --all-files` yourself. If the branch changed in the same second
+as your comment or later, review the latest commit and post `/run-lint` again. The bot only
+pushes fixes if the branch still points to the commit it checked.
 
 ## Issue triage
 

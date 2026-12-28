@@ -56,15 +56,14 @@ def _validate_impl(args: Namespace) -> None:
 
 def assert_checkpoint_is_current(load_dir: str) -> None:
     """Reject DeepSeek-V4 checkpoints from before the weights took Megatron's names."""
-    from torch.distributed.checkpoint import FileSystemReader
-
     from miles.backends.training_utils.checkpoint.tracker import tracked_checkpoint_dir
+    from miles.utils.msc_utils import storage_is_dir, storage_reader
 
     path = tracked_checkpoint_dir(load_dir)
-    if not path.is_dir():
+    if not storage_is_dir(path):
         return
 
-    if any("self_attention.wq_a." in key for key in FileSystemReader(path).read_metadata().state_dict_metadata):
+    if any("self_attention.wq_a." in key for key in storage_reader(str(path)).read_metadata().state_dict_metadata):
         raise ValueError(
             f"{load_dir} was written before the DeepSeek-V4 weights took Megatron's names and "
             "would load half-initialized. Re-convert it from the HuggingFace checkpoint."

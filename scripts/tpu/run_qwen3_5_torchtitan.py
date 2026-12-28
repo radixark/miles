@@ -31,6 +31,10 @@ from typing import Literal
 
 import typer
 from scripts.tpu.torchtitan_launch import (
+    QWEN35_ENGINE_ARGS,
+    QWEN35_ENGINE_ENV,
+    QWEN35_FP8_ENGINE_ENV,
+    QWEN35_TITAN_FP8_FILTER,
     ScriptArgs,
     TitanTpuModel,
     execute_train,
@@ -40,15 +44,10 @@ from scripts.tpu.torchtitan_launch import (
 
 from miles.utils.external_utils import command_utils
 
-# warmup compiles the smallest extend buckets only for the multimodal variant, so a short text-only extend (a
-# prefix-cache hit) recompiles and fails_on_recompile kills the schedulers
-_ENGINE_ARGS = "--tpu-compile-tokens 128 256 512 1024 2048 "
-# an empty ladder skips the vision tower's precompile (~14 of ~17 startup minutes); rollouts are text only
-_ENGINE_ENV = "SGLANG_TPU_VIT_PRECOMPILE_SIZES='' "
-# 27B has 48 linear-attention value heads, so GDN in_proj_ba has 2 * 48 / 4 = 24 rows per TP4 rank (% 16 != 0)
-_27B_FP8_ENGINE_ENV = "SGLANG_FP8_IGNORED_LAYERS=in_proj_ba,in_proj_b,in_proj_a "
-# the trainer keeps the same GDN gate projections in BF16 (torchtitan's layers.N.attention.in_proj_a / in_proj_b)
-_27B_TITAN_FP8_FILTER = "in_proj_a in_proj_b"
+_ENGINE_ARGS = QWEN35_ENGINE_ARGS
+_ENGINE_ENV = QWEN35_ENGINE_ENV
+_27B_FP8_ENGINE_ENV = QWEN35_FP8_ENGINE_ENV
+_27B_TITAN_FP8_FILTER = QWEN35_TITAN_FP8_FILTER
 # true on-policy serves the language model alone: the vision tower's linears have a bias, which the engine's
 # batch-invariant matmul does not take. The engine then compiles token-id extend programs only, and its warmup
 # request, which carries an image, is skipped.

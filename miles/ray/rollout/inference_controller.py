@@ -7,7 +7,7 @@ from typing import Any
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
 from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin, InferenceControllerEvalFleet
 from miles.ray.rollout.rollout_server import RolloutServer, create_rollout_servers
@@ -33,7 +33,7 @@ from miles.utils.context_lock import (
 from miles.utils.ft_utils.api_server.models import CellStatus
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger
-from miles.utils.misc import SimpleTicker, partition
+from miles.utils.misc import SimpleTicker
 from miles.utils.retry_utils import retry
 from miles.utils.workers.registration.hub import RegistrationHub
 from miles.utils.workers.registration.models import RegistrationSnapshot
@@ -197,6 +197,9 @@ class InferenceController:
     async def _offload(self, tags: list[str] | None):
         await self._health_monitoring_pause(None)
         for srv in self.servers.values():
+            if srv.update_weights:
+                # Withdraw while the worker is still healthy, before releasing any region.
+                await srv.prepare_weight_update()
             await srv.offload(tags=tags)
 
     @requires_lock
@@ -255,6 +258,7 @@ class InferenceController:
                 receiver_pool=receiver_pool,
             )
 
+        await srv.prepare_weight_update()
         return UpdatableEngines(
             rollout_engines=srv.api_clients,
             engine_gpu_counts=srv.engine_gpu_counts,
@@ -264,6 +268,10 @@ class InferenceController:
                 cell_id: cell.meta.workers_hash for cell_id, cell in srv.normal_server_cells.items()
             },
             receiver_pool=receiver_pool,
+            engine_worker_types=srv.engine_worker_types,
+            kv_offloaded_cell_ids=frozenset(
+                cell_id for cell_id, cell in srv.normal_server_cells.items() if self.args.colocate and cell.kv_released
+            ),
         )
 
     @lock_exempt
@@ -277,6 +285,7 @@ class InferenceController:
         failed_cell_ids: Sequence[str],
         checksum_model_id: str | None = None,
         collect_checksums: bool = False,
+        weight_version: str | None = None,
         replay_checkpoint_dir: str | None = None,
         replay_weight_version: str | None = None,
     ) -> list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure:
@@ -308,9 +317,26 @@ class InferenceController:
             for cell_id, cell in srv.all_server_cells.items()
             if cell_id in snapshot_cell_id_to_hashes and snapshot_cell_id_to_hashes[cell_id] == cell.meta.workers_hash
         ]
-        failed_cells, updated_cells = partition(cells, lambda kv: kv[0] not in failed_cell_ids)
-        await asyncio.gather(*[cell.mark_errored() for _, cell in failed_cells])
-        await asyncio.gather(*[cell.mark_weights_ready() for _, cell in updated_cells if cell.is_pending_weights])
+
+        async def finish_cell(cell_id: str, cell: ServerCell) -> None:
+            if cell_id in failed_cell_ids:
+                await cell.mark_errored()
+            elif cell.is_pending_weights:
+                try:
+                    await cell.mark_weights_ready(weight_version=weight_version)
+                except BaseException as error:
+                    try:
+                        await cell.mark_errored()
+                    except Exception as cleanup_error:
+                        error.add_note(
+                            f"Cleaning up cell {cell_id} after admission failure also failed: {cleanup_error!r}"
+                        )
+                    raise
+
+        await async_utils.gather_and_raise_first(
+            [finish_cell(cell_id, cell) for cell_id, cell in cells],
+            describe_failure=lambda index: f"Completing weight update for cell {cells[index][0]} failed",
+        )
 
         return checksum_results
 
@@ -546,12 +572,18 @@ class UpdatableEngines:
     engine_cell_ids: list[str]
     snapshot_cell_id_to_hashes: dict[str, str]
     receiver_pool: str = "rollout"
+    engine_worker_types: list[WorkerType] | None = None
+    kv_offloaded_cell_ids: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         num_engines = len(self.rollout_engines)
         assert (
             len(self.engine_gpu_counts) == len(self.engine_gpu_offsets) == len(self.engine_cell_ids) == num_engines
         ), "Per-engine metadata lists must be aligned with the rollout engines"
+        if self.engine_worker_types is not None:
+            assert (
+                len(self.engine_worker_types) == num_engines
+            ), "engine_worker_types must be aligned with the rollout engines"
         assert len(set(self.engine_cell_ids)) == num_engines, "Each engine must name its own cell"
         assert set(self.snapshot_cell_id_to_hashes) == set(
             self.engine_cell_ids
@@ -569,6 +601,8 @@ class UpdatableEngines:
             engine_cell_ids=cell_ids,
             snapshot_cell_id_to_hashes={c: self.snapshot_cell_id_to_hashes[c] for c in cell_ids},
             receiver_pool=self.receiver_pool,
+            kv_offloaded_cell_ids=self.kv_offloaded_cell_ids.intersection(cell_ids),
+            engine_worker_types=None if self.engine_worker_types is None else self.engine_worker_types[s],
         )
 
 

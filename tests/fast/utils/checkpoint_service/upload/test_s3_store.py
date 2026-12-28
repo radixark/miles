@@ -2,7 +2,9 @@
 contacted."""
 
 import io
-from concurrent.futures import CancelledError
+import threading
+import time
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from types import SimpleNamespace
 
 import boto3
@@ -12,6 +14,7 @@ from botocore.response import StreamingBody
 from botocore.validate import ParamValidator
 
 from miles.utils.checkpoint_service.upload import s3_store
+from miles.utils.checkpoint_service.upload.object_store import open_object_store
 from miles.utils.checkpoint_service.upload.retry import FatalStoreError, Retrier, RetryableStoreError, StoreError
 from miles.utils.checkpoint_service.upload.s3_store import S3ObjectStore, s3_lifecycle_problems
 
@@ -89,19 +92,34 @@ class StubS3Client:
         return {"Status": "Enabled"}
 
 
-@pytest.fixture
-def stub(monkeypatch):
+def _stub_session(monkeypatch):
     client = StubS3Client()
     credentials = SimpleNamespace(method="iam-role", get_frozen_credentials=lambda: SimpleNamespace(token="t"))
-    sessions = []
+    sessions: list[int] = []
+    client_configs = []
+
+    def make_client(*_, config=None, **__):
+        client_configs.append(config)
+        return client
 
     def session():
         sessions.append(1)
-        return SimpleNamespace(client=lambda *_, **__: client, get_credentials=lambda: credentials)
+        return SimpleNamespace(client=make_client, get_credentials=lambda: credentials)
 
     monkeypatch.setattr(s3_store.boto3, "Session", session)
+    return SimpleNamespace(client=client, credentials=credentials, sessions=sessions, client_configs=client_configs)
+
+
+@pytest.fixture
+def stub(monkeypatch):
+    s3_session = _stub_session(monkeypatch)
     store = S3ObjectStore(bucket="bucket", prefix="runs/a", retrier=Retrier(sleep=lambda _: None))
-    return SimpleNamespace(client=client, store=store, credentials=credentials, sessions=sessions)
+    return SimpleNamespace(
+        client=s3_session.client,
+        store=store,
+        credentials=s3_session.credentials,
+        sessions=s3_session.sessions,
+    )
 
 
 class TestUpload:
@@ -397,3 +415,113 @@ def test_the_local_checksum_is_a_base64_crc64nvme(tmp_path):
 def test_bytes_corrupted_in_transit_are_retried(code):
     """Resending the part fixes it; a fatal error would disable uploads for ten minutes."""
     assert isinstance(s3_store._classify(code, status=400, message=code), RetryableStoreError)
+
+
+class TestDownloadRangeConcurrency:
+    @pytest.mark.parametrize(
+        "concurrency, expected_workers, expected_pool",
+        [
+            (None, 32, 48),
+            (128, 128, 144),
+            (256, 256, 272),
+            (4, 4, 48),
+        ],
+        ids=["default-32", "raised-128", "raised-256", "lowered-keeps-pool-floor"],
+    )
+    def test_pool_workers_and_connection_pool_size_follow_concurrency(
+        self, monkeypatch, concurrency, expected_workers, expected_pool
+    ):
+        """A higher range concurrency without matching max_pool_connections stalls behind urllib3's pool;
+        a lower one must not shrink the shared client pool below the default."""
+        s3_session = _stub_session(monkeypatch)
+        kwargs = {} if concurrency is None else {"download_range_concurrency": concurrency}
+
+        store = S3ObjectStore(bucket="bucket", prefix="runs/a", retrier=Retrier(sleep=lambda _: None), **kwargs)
+
+        assert store._ranges._max_workers == expected_workers
+        assert s3_session.client_configs[-1].max_pool_connections == expected_pool
+
+    def test_credential_refresh_preserves_scaled_connection_pool(self, monkeypatch):
+        """Refreshing expired credentials recreates the client; it must keep the raised pool size."""
+        s3_session = _stub_session(monkeypatch)
+        store = S3ObjectStore(
+            bucket="bucket", prefix="runs/a", retrier=Retrier(sleep=lambda _: None), download_range_concurrency=128
+        )
+        s3_session.client.faults["HeadObject"] = [_client_error("ExpiredToken", 400, "HeadObject")]
+
+        assert store.head("k") is None
+        assert [config.max_pool_connections for config in s3_session.client_configs] == [144, 144]
+
+    def test_concurrent_file_downloads_share_one_range_concurrency_cap(self, monkeypatch, tmp_path):
+        """File-level concurrency in download.py must not multiply with range concurrency."""
+        s3_session = _stub_session(monkeypatch)
+        monkeypatch.setattr(s3_store, "_RANGE_BYTES", 4)
+        for name in ("a", "b"):
+            s3_session.client.objects[f"runs/a/{name}"] = b"0123456789abcdef"
+
+        lock = threading.Lock()
+        active = peak = 0
+        barrier = threading.Barrier(2, timeout=2)
+        real_get_object = s3_session.client.get_object
+
+        def tracked_get_object(**params):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                barrier.wait()
+                time.sleep(0.02)
+                return real_get_object(**params)
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(s3_session.client, "get_object", tracked_get_object)
+        store = S3ObjectStore(
+            bucket="bucket", prefix="runs/a", retrier=Retrier(sleep=lambda _: None), download_range_concurrency=2
+        )
+
+        with ThreadPoolExecutor(max_workers=2) as files:
+            futures = [files.submit(store.download_file, name, tmp_path / name) for name in ("a", "b")]
+            for future in futures:
+                future.result()
+
+        assert peak == 2, f"expected shared cap of 2 concurrent range GETs across 2 files, saw {peak}"
+        for name in ("a", "b"):
+            assert (tmp_path / name).read_bytes() == b"0123456789abcdef"
+
+    @pytest.mark.parametrize(
+        "invalid_concurrency",
+        [0, -1, True, False, 1.5, "32", None],
+        ids=["zero", "negative", "bool-true", "bool-false", "float", "str", "none"],
+    )
+    def test_invalid_concurrency_is_rejected_before_opening_session(self, monkeypatch, invalid_concurrency):
+        s3_session = _stub_session(monkeypatch)
+
+        with pytest.raises(ValueError, match="download_range_concurrency must be a positive integer"):
+            S3ObjectStore(
+                bucket="bucket",
+                prefix="runs/a",
+                retrier=Retrier(sleep=lambda _: None),
+                download_range_concurrency=invalid_concurrency,
+            )
+
+        assert s3_session.sessions == [], "invalid concurrency must fail before creating a boto3 session"
+
+    def test_open_object_store_forwards_concurrency_for_s3_and_refuses_gcs(self, monkeypatch):
+        s3_session = _stub_session(monkeypatch)
+
+        default_store = open_object_store("s3://bucket/runs/a", retrier=Retrier(sleep=lambda _: None))
+        custom_store = open_object_store(
+            "s3://bucket/runs/a", retrier=Retrier(sleep=lambda _: None), download_range_concurrency=128
+        )
+
+        assert default_store._ranges._max_workers == 32
+        assert custom_store._ranges._max_workers == 128
+        assert [config.max_pool_connections for config in s3_session.client_configs] == [48, 144]
+
+        with pytest.raises(ValueError, match="only supported for s3://"):
+            open_object_store(
+                "gs://bucket/runs/a", retrier=Retrier(sleep=lambda _: None), download_range_concurrency=64
+            )

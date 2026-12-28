@@ -32,3 +32,21 @@ class TestBridgeOptionalConfig:
         assert provider.pipeline_model_parallel_layout == ("Et*2|t*6L" if explicit else "Et*4|t*4L")
         assert provider.moe_router_bias_update_rate == (0.0 if explicit else 0.5)
         assert provider.moe_aux_loss_coeff == (0.0 if explicit else 0.6)
+
+    @pytest.mark.parametrize("explicit", [False, True])
+    def test_router_losses_replace_the_provider_values_only_when_stated(self, explicit: bool) -> None:
+        """An omitted router-loss flag is None (miles nulls Megatron-LM's defaults), so it keeps the provider's value."""
+        provider = SimpleNamespace(
+            moe_router_load_balancing_type="global_aux_loss", moe_aux_loss_coeff=0.001, moe_z_loss_coeff=None
+        )
+        args = _runtime_args(
+            moe_router_load_balancing_type="seq_aux_loss" if explicit else None,
+            moe_aux_loss_coeff=0.01 if explicit else None,
+            moe_z_loss_coeff=0.0001 if explicit else None,
+        )
+
+        _apply_bridge_runtime_config(provider, args)
+
+        assert provider.moe_router_load_balancing_type == ("seq_aux_loss" if explicit else "global_aux_loss")
+        assert provider.moe_aux_loss_coeff == (0.01 if explicit else 0.001)
+        assert provider.moe_z_loss_coeff == (0.0001 if explicit else None)

@@ -3,7 +3,7 @@ import json
 import pytest
 
 from miles.utils.env_report.redaction import _redact, redact_arg, redact_argv, redact_env_vars, redact_server_info
-from miles.utils.workers.env_vars import WORKER_METADATA_ENV_VAR
+from miles.utils.workers.env_vars import HOSTED_LAYOUT_ENV_VAR, WORKER_METADATA_ENV_VAR
 
 
 class TestRedactArgv:
@@ -239,3 +239,14 @@ class TestWorkerMetadataEnvironment:
 
         assert result == {WORKER_METADATA_ENV_VAR: _redact(payload), "CUSTOM_METADATA": ordinary, "RANK": "3"}
         assert original[WORKER_METADATA_ENV_VAR] == payload
+
+    def test_the_engine_keys_a_colocated_trainer_pod_carries_are_redacted(self) -> None:
+        """That pod's layout holds the metadata of every engine it hosts, and with it their SGLang api keys."""
+        static_meta = {"values": {"sglang_api_key": "engine-secret", "sglang_admin_api_key": "admin-secret"}}
+        layout = json.dumps({"gpus_per_trainer_pod": 2, "pools": [{"worker_metadata": {"static_meta": static_meta}}]})
+
+        result = json.loads(redact_env_vars({HOSTED_LAYOUT_ENV_VAR: layout})[HOSTED_LAYOUT_ENV_VAR])
+
+        values = result["pools"][0]["worker_metadata"]["static_meta"]["values"]
+        assert values == {"sglang_api_key": _redact("engine-secret"), "sglang_admin_api_key": _redact("admin-secret")}
+        assert result["gpus_per_trainer_pod"] == 2
