@@ -153,6 +153,23 @@ def indexer_logits_sbhd(
     return out
 
 
+def select_topk_sbhd(q, k, weights, cu_ks, cu_ke, *, index_topk, topk_fn, clean_logits, query_chunk_size=None):
+    """Select [batch, rows, topk] picks. Only the query axis is split, keeping global key bounds."""
+    count = min(index_topk, k.size(0))
+    rows, batch = q.shape[:2]
+
+    def select(start, end):
+        starts, ends = cu_ks[start:end], cu_ke[start:end]
+        scores = indexer_logits_sbhd(q[start:end], k, weights[start:end], starts, ends, clean_logits=clean_logits)
+        picks = topk_fn(score_rows(scores), count, starts.repeat(batch), ends.repeat(batch))
+        return picks.reshape(batch, end - start, count)
+
+    if query_chunk_size is None or query_chunk_size >= rows:
+        return select(0, rows)
+    # Keep only the indices between chunks. Each score buffer dies on return from select.
+    return torch.cat([select(i, min(i + query_chunk_size, rows)) for i in range(0, rows, query_chunk_size)], dim=1)
+
+
 def gather_topk_scores(logits, topk_indices, dim=-1):
     valid_mask = topk_indices != -1
     safe_indices = topk_indices.clamp(min=0).to(torch.int64)

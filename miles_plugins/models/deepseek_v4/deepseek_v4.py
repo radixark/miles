@@ -201,6 +201,8 @@ class DeepSeekV4Attention(MegatronModule):
                         config=config, pg_collection=pg_collection, layer_id=layer_id
                     )
                 else:
+                    if config.miles_dsa_indexer_query_chunk_size is not None:
+                        raise ValueError("DeepSeek V4 query chunking requires V4_INDEXER_IMPL=tilelang")
                     if topk_backend not in ("canonical", "torch"):
                         raise ValueError(
                             "DeepSeek V4 miles DSA topk backend is only supported with V4_INDEXER_IMPL=tilelang; "
@@ -460,6 +462,7 @@ def get_dsv4_spec(args, config, vp_stage):
         return get_transformer_block_with_experimental_attention_variant_spec(config, vp_stage=vp_stage)
 
     config.miles_dsa_topk_backend = args.miles_dsa_topk_backend
+    config.miles_dsa_indexer_query_chunk_size = args.miles_dsa_indexer_query_chunk_size
     _orig_get_spec = _eav_specs.get_experimental_attention_variant_module_spec
 
     def _patched_get_spec(config, backend=None):
