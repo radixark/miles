@@ -108,9 +108,9 @@ class Step5Indexer(MegatronModule):
         # a scalable-softmax scale no kernel reads; SGLang loads it with the indexer, so exports must carry it
         self.ssmax_s = _frozen(torch.zeros(config.num_attention_heads))
         for name in FP32_PARAMS:
-            mark_keep_in_fp32(getattr(self, name))
+            mark_keep_in_fp32(self.get_parameter(name))
         for name in TP_SHARDED_PARAMS:
-            set_tensor_model_parallel_attributes(getattr(self, name), is_parallel=True, dim=0, stride=1)
+            set_tensor_model_parallel_attributes(self.get_parameter(name), is_parallel=True, dim=0, stride=1)
 
     @torch.no_grad()
     def select_regions(self, hidden_states: torch.Tensor, packed_seq_params: PackedSeqParams) -> RegionSelection:
@@ -142,7 +142,7 @@ class Step5Indexer(MegatronModule):
             tensor = tensors[checkpoint_name]
             if name in TP_SHARDED_PARAMS:
                 tensor = tensor.chunk(tp_size)[tp_rank]
-            param = getattr(self, name)
+            param = self.get_parameter(name)
             assert tensor.shape == param.shape, f"{checkpoint_name}: checkpoint {tuple(tensor.shape)}, {param.shape}"
             with torch.no_grad():
                 param.copy_(tensor)
