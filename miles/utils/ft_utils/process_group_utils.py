@@ -10,6 +10,7 @@ import torch.distributed as dist
 from torch._C._distributed_c10d import AllgatherOptions
 from torch.distributed.distributed_c10d import _get_object_coll_device, _object_to_tensor, _tensor_to_object
 
+from miles.platforms import current_platform
 from miles.utils.test_utils.det_process_group import DET_NCCL_BACKEND_NAME, det_all_reduce
 
 
@@ -114,6 +115,9 @@ class GeneralPGUtil:
     def gather_object(self, obj: Any, object_gather_list: list[Any] | None, group: dist.ProcessGroup) -> None:
         raise NotImplementedError
 
+    def all_gather_object(self, object_list: list[Any], obj: Any, group: dist.ProcessGroup) -> None:
+        raise NotImplementedError
+
 
 class _NativePGUtil(GeneralPGUtil):
     def get_rank(self, group: dist.ProcessGroup) -> int:
@@ -126,6 +130,10 @@ class _NativePGUtil(GeneralPGUtil):
         dist.all_reduce(tensor, op=op, group=group)
 
     def reduce(self, tensor: torch.Tensor, group: dist.ProcessGroup, op: dist.ReduceOp) -> None:
+        if not current_platform.rooted_reduce:
+            # all_reduce leaves the same value on the root
+            dist.all_reduce(tensor, op=op, group=group)
+            return
         dist.reduce(tensor, dst=dist.get_global_rank(group, 0), op=op, group=group)
 
     def broadcast(self, tensor: torch.Tensor, group: dist.ProcessGroup) -> None:
@@ -149,6 +157,9 @@ class _NativePGUtil(GeneralPGUtil):
 
     def gather_object(self, obj: Any, object_gather_list: list[Any] | None, group: dist.ProcessGroup) -> None:
         dist.gather_object(obj, object_gather_list, dst=dist.get_global_rank(group, 0), group=group)
+
+    def all_gather_object(self, object_list: list[Any], obj: Any, group: dist.ProcessGroup) -> None:
+        dist.all_gather_object(object_list, obj, group=group)
 
 
 def _check_wait(work: dist._Work, op_name: str) -> None:
@@ -224,6 +235,9 @@ class _RawPGUtil(GeneralPGUtil):
 
     def gather_object(self, obj: Any, object_gather_list: list[Any] | None, group: dist.ProcessGroup) -> None:
         _gather_object_via_util(self, obj, object_gather_list, group)
+
+    def all_gather_object(self, object_list: list[Any], obj: Any, group: dist.ProcessGroup) -> None:
+        _all_gather_object_via_util(self, object_list, obj, group)
 
 
 class MultiPGUtil:
@@ -336,6 +350,34 @@ def _gather_object_via_util(
         object_gather_list[i] = _tensor_to_object(tensor, tensor_size, group)
 
     # --- End: adapted from PyTorch v2.11.0 gather_object ---
+
+
+def _all_gather_object_via_util(
+    util: GeneralPGUtil,
+    object_list: list[Any],
+    obj: Any,
+    group: dist.ProcessGroup,
+) -> None:
+    """all_gather_object implemented using GeneralPGUtil primitives for standalone PGs (e.g. torchft)."""
+    group_size = util.get_size(group)
+    assert len(object_list) == group_size
+    current_device = _get_object_coll_device(group)
+    input_tensor, local_size = _object_to_tensor(obj, current_device, group)
+
+    object_sizes_tensor = torch.zeros(group_size, dtype=torch.long, device=current_device)
+    object_size_list = [object_sizes_tensor[i].unsqueeze(dim=0) for i in range(group_size)]
+    util.all_gather(object_size_list, local_size, group=group)
+    max_object_size = int(max(object_size_list).item())
+    input_tensor.resize_(max_object_size)
+
+    coalesced_output_tensor = torch.empty(max_object_size * group_size, dtype=torch.uint8, device=current_device)
+    output_tensors = [
+        coalesced_output_tensor[max_object_size * i : max_object_size * (i + 1)] for i in range(group_size)
+    ]
+    util.all_gather(output_tensors, input_tensor, group=group)
+
+    for i, tensor in enumerate(output_tensors):
+        object_list[i] = _tensor_to_object(tensor.type(torch.uint8), object_size_list[i], group)
 
 
 def collective_bool_and(*, value: bool, group: dist.ProcessGroup) -> bool:

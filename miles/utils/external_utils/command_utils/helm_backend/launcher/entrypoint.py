@@ -35,7 +35,7 @@ from miles.utils.external_utils.command_utils.common import (
 )
 from miles.utils.external_utils.command_utils.helm_backend import naming
 from miles.utils.external_utils.command_utils.helm_backend.launcher import manifest_diff
-from miles.utils.external_utils.command_utils.helm_backend.launcher.command_wrapper import CI_LABEL, Helm, Kubectl
+from miles.utils.external_utils.command_utils.helm_backend.launcher.command_wrapper import Helm, Kubectl, ci_selector
 from miles.utils.external_utils.command_utils.helm_backend.launcher.hot_restart import (
     compute_orchestrator_object_key,
     plan_hot_restart,
@@ -67,9 +67,9 @@ from miles.utils.run_uuid import generate_run_uuid, validate_run_uuid
 from miles.utils.workers.argv_utils import ORCHESTRATOR_CONFIG_FLAG, config_json_for_argv
 from miles.utils.workers.connection_config import StaticConnConfig
 from miles.utils.workers.naming import DNS_LABEL_PATTERN
-from miles.utils.workers.serving.utils import override_argv, override_env
+from miles.utils.workers.serving.utils import override_argv, override_env, override_sys_path
 from miles.utils.workers.serving.worker_config import OrchestratorWorkerConfig
-from miles.utils.workers.types import ClusterBackend, DeployComponent
+from miles.utils.workers.types import ClusterBackend, DeployComponent, KubernetesColocateMode
 from miles.utils.workers.worker_provider.kubernetes.helm.naming import static_cell_addrs
 from miles.utils.workers.worker_spec import RPC_PORT_NAME
 
@@ -107,7 +107,8 @@ def execute_train(
     run_uuid = _resolve_run_uuid(config, installed_payload=installed_payload)
     env = train_env_vars(request, {}, config=config)
     chart = chart_dir(repo_base_dir=repo_base_dir)
-    shared_root = InfraInfo.shared_root(InfraInfo.load(chart, list(config.helm_values)), namespace=namespace)
+    infra = InfraInfo.load(chart, list(config.helm_values))
+    shared_root = InfraInfo.shared_root(infra, namespace=namespace)
     worker_argv, args = _compute_train_argv(
         request,
         run_uuid=run_uuid,
@@ -127,12 +128,12 @@ def execute_train(
     run_directory = RunFiles.run_dir(shared_root=shared_root, run_id=run_id)
 
     scaling = ScalingConfig.slice_from(args)
-    with override_env(env):
+    with override_env(env), override_sys_path(request.extra_python_paths):
         specs = compute_specs(args)
         static_connections = compute_static_connections(specs, scaling=scaling)
 
-    if config.ci_run:
-        _uninstall_leftover_ci_releases(namespace, keep_run_id=run_id)
+    if config.ci_runner:
+        _uninstall_leftover_ci_releases(namespace, ci_runner=config.ci_runner, keep_run_id=run_id)
     Helm.build_dependencies(chart)
 
     orchestrator_command = (
@@ -151,6 +152,9 @@ def execute_train(
         if deploy_component is DeployComponent.TRAINER
         else {}
     )
+    colocate_mode = (
+        None if args.kubernetes_colocate_mode is None else KubernetesColocateMode(args.kubernetes_colocate_mode)
+    )
     values_path = RunFiles.new_values_file(run_directory=run_directory)
     values_files: list[str | Path] = [*config.helm_values, values_path]
     record_path = RunFiles.new_record_file(run_directory=run_directory)
@@ -164,7 +168,10 @@ def execute_train(
             orchestrator_command=orchestrator_command,
             worker_argv=worker_argv,
             env=env,
-            colocate=bool(args.colocate),
+            extra_python_paths=request.extra_python_paths,
+            infra_env=infra.env or {},
+            colocate_mode=colocate_mode,
+            all_args=_dump_args_for_trainer_pod(args) if colocate_mode is KubernetesColocateMode.SAME_POD else {},
             mooncake_plan=_compute_mooncake_plan(args),
             prepare_cmd=request.prepare_cmd,
             extra_manifests=request.extra_manifests,
@@ -244,7 +251,7 @@ def execute_train(
         namespace=namespace,
         chart=chart,
         values_files=values_files,
-        ci_run=config.ci_run,
+        ci_runner=config.ci_runner,
     )
 
     if not deploys_orchestration_script:
@@ -376,7 +383,9 @@ def _compute_train_argv(
     if ci_event_root is not None and not ArgvManipulator.is_defined(argv, "--ci-event-root"):
         argv = ArgvManipulator.set(argv, "--ci-event-root", str(ci_event_root))
 
-    with override_argv(argv), override_env(env):
+    # parsing imports every custom function the args name, and the pods find those on extra_python_paths;
+    # sglang and Megatron are imported before this, so the parser stays the image's even when a path leads with its own
+    with override_argv(argv), override_env(env), override_sys_path(request.extra_python_paths):
         args = parse_args()
     assert LAUNCHER_REPORT_ENV_VAR not in args.train_env_vars
 
@@ -399,6 +408,11 @@ def _compute_orchestrator_command(train_script: str, *, args: Any, static_connec
         static_connections=static_connections,
     )
     return ["python", train_script, ORCHESTRATOR_CONFIG_FLAG, config_json_for_argv(payload)]
+
+
+def _dump_args_for_trainer_pod(args: Any) -> dict[str, Any]:
+    # env_report is a path on the launcher's side; the pod reads its own from the environment
+    return args.model_dump(mode="json", exclude={"env_report"})
 
 
 def _generate_wandb_run_id() -> str:
@@ -484,8 +498,8 @@ def _belongs_to_run(release: str, *, run_id: str) -> bool:
         return False
 
 
-def _uninstall_leftover_ci_releases(namespace: str, *, keep_run_id: str) -> list[str]:
-    listed = Helm.list_releases(namespace=namespace, selector=f"{CI_LABEL}=true")
+def _uninstall_leftover_ci_releases(namespace: str, *, ci_runner: str, keep_run_id: str) -> list[str]:
+    listed = Helm.list_releases(namespace=namespace, selector=ci_selector(ci_runner))
     releases = [release for release in listed if not _belongs_to_run(release, run_id=keep_run_id)]
     for release in releases:
         logger.info(f"Uninstalling the leftover ci release {release} before this run installs its own")

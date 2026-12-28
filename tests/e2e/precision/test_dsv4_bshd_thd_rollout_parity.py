@@ -22,7 +22,7 @@ from miles.utils.types import Sample
 register_cuda_ci(
     est_time=1100, suite="stage-c-4-gpu-h200", labels=["precision", "long"], hardware=["hopper"], num_gpus=4
 )
-register_rocm_ci(est_time=800, suite="nightly-stage-c-4-gpu-mi350", labels=["precision", "long"])
+register_rocm_ci(est_time=800, suite="stage-c-4-gpu-mi350", labels=["precision", "long"], nightly=True)
 
 _MODEL_NAME = "DeepSeek-V4-Flash-FP8-4layer"
 _NUM_GPUS = 4
@@ -55,7 +55,7 @@ async def deterministic_index_reward(
 
 
 def _prepare_args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         run_id="prepare",
         model_name=_MODEL_NAME,
         dsv4_impl="miles",
@@ -73,6 +73,8 @@ def _common_extra_args(*, te_precision_config_path: Path, micro_batch_size: int)
         "--ci-test --no-enable-sample-ownership-checker "
         "--check-weight-update-allow-quant-error "
         "--ci-disable-logprobs-checker "
+        # the compared train-data log_probs come from the actor's forward-only pass
+        "--no-skip-actor-forward-only "
         "--wandb-mode disabled "
         "--num-rollout 1 "
         f"--rollout-batch-size {_NUM_PROMPTS} "
@@ -96,7 +98,7 @@ def _run_args(
     extra_args: str,
     debug_train: bool,
 ) -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         run_id=run_id,
         model_name=_MODEL_NAME,
         dsv4_impl="miles",

@@ -107,6 +107,7 @@ class TestNestedHookEntries:
             load_debug_rollout_data=None,
             debug_train_only=False,
             eval_uses_snapshots=False,
+            check_weight_update_replay_dir=None,
             starts_inference_engines=False,
             rollout_function_path=_hook("train", train_setting=1),
             eval_function_path=_hook("eval", eval_setting=2),
