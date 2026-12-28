@@ -47,7 +47,7 @@ During dependency setup, those platforms use the selected checkouts and install 
 
 ### Fork credentials
 
-On [`registered`](#test-unit-strategies) platforms, PR runs test the merge commit ([TPU](/developer/ci/platforms/tpu) `smoke` jobs instead test `pull_request.head.sha` and fail closed on forks). GitHub withholds repository secrets from fork `pull_request` runs; fork-head single-file reruns also withhold repository credentials (see [command identity](/developer/ci/05-command-identity)), while executor-held credentials and cluster access live in each executor's **Trust boundary** slot.
+On [`registered`](#test-unit-strategies) platforms, PR runs test the merge commit ([TPU](/developer/ci/platforms/tpu) `smoke` jobs instead test `pull_request.head.sha` and fail closed on forks). GitHub withholds repository secrets from fork `pull_request` runs; the execution jobs of fork-head single-file reruns also withhold repository credentials (see [command identity](/developer/ci/05-command-identity)), while executor-held credentials and cluster access live in each executor's **Trust boundary** slot.
 
 ## Platform slots
 

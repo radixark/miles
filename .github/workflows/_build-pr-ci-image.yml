@@ -8,6 +8,11 @@ on:
         description: PR image architecture, a key of PR_IMAGE_ARCHES in docker/image_inputs.py
         required: true
         type: string
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
     outputs:
       built:
         description: Whether this call built and pushed a PR-scoped image

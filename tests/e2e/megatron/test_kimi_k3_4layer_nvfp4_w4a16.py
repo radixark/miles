@@ -6,6 +6,7 @@ from pathlib import Path
 from safetensors import safe_open
 from safetensors.torch import save_file
 from tests.ci.ci_register import register_cuda_ci
+from tests.utils.gpu_delta import check_gpu_delta_performance
 
 from miles.utils.external_utils import command_utils
 
@@ -64,6 +65,8 @@ KIMI_K3_ENV = {
     # Kimi-K3 DCP + DSPARK requires static ragged verify mode.
     "SGLANG_RAGGED_VERIFY_MODE": "static",
     "NVSHMEM_DISABLE_NCCL": "1",
+    # Copy rank-local MoE slices into contiguous CPU buffers before H2D during weight loading.
+    "SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D": "1",
 }
 
 # Fake QDQ supplies NVFP4 expert weights; TE runs BF16 forward and backward GEMMs.
@@ -218,6 +221,9 @@ def execute():
     ckpt_args = (
         f"--hf-checkpoint {MODEL_DIR}/{NVFP4_MODEL_NAME}/ "
         f"--ref-load {MODEL_DIR}/{BF16_MODEL_NAME}_torch_dist "
+        f"--save /root/shared_data/{RUN_ID}/checkpoints --save-interval 2 "
+        "--save-engine-weights-interval 2 "
+        "--save-engine-weights-format gpu-delta "
         "--megatron-to-hf-mode raw "
         "--model-name kimi_k3 "
     )
@@ -231,7 +237,8 @@ def execute():
         "--rollout-shuffle "
         "--balance-data "
         "--rm-type deterministic_random "
-        "--num-rollout 2 "
+        # Three rollouts: v1 initial sync (no-op), v2 cold delta, v3 warm delta for the perf gate.
+        "--num-rollout 3 "
         "--rollout-batch-size 4 "
         "--n-samples-per-prompt 4 "
         "--rollout-max-response-len 256 "
@@ -269,7 +276,7 @@ def execute():
         "--optimizer adam "
         "--lr 1e-6 "
         "--lr-decay-style constant "
-        "--weight-decay 0.1 "
+        "--weight-decay 0.0 "
         "--adam-beta1 0.9 "
         "--adam-beta2 0.98 "
         "--chunked-optimizer-state-offload "
@@ -290,10 +297,14 @@ def execute():
         f"--sglang-dcp-size {ROLLOUT_GPUS_PER_ENGINE} "
         "--sglang-dcp-replicate-q-proj "
         "--sglang-enable-fp32-lm-head "
+        "--sglang-bf16-gemm-backend cutedsl "
+        "--sglang-disable-flashinfer-autotune "
         "--sglang-cuda-graph-backend-prefill breakable "
-        "--sglang-cuda-graph-max-bs-decode 256 "
-        "--sglang-max-running-requests 64 "
+        "--sglang-max-running-requests 16 "
         f"--sglang-chunked-prefill-size {2048 * ROLLOUT_GPUS_PER_ENGINE} "
+        # Prefetch checkpoint shards once into shared OS page cache across ranks.
+        "--sglang-weight-loader-prefetch-checkpoints "
+        "--sglang-weight-loader-prefetch-num-threads 4 "
         "--sglang-watchdog-timeout 3600 "
         # Frozen DSPARK drafter retains its shipped BF16 weights without conversion.
         "--sglang-speculative-algorithm DSPARK "
@@ -326,7 +337,10 @@ def execute():
         "--attention-softmax-in-fp32 "
         "--moe-router-use-torch-mm "
         "--attention-backend flash "
-        "--update-weight-transfer-mode broadcast_packed "
+        "--update-weight-transfer-mode custom "
+        "--custom-weight-transfer-protocol-path miles_gpu_delta.trainer.protocol.UpdateWeightFromGpuDelta "
+        f"--update-weight-disk-dir /root/delta-updates/{RUN_ID}/gpu_delta "
+        "--custom-update-weight-post-write-path tests.utils.gpu_delta.assert_gpu_delta_weights_changed "
         f"--update-weight-buffer-size {2 * 1024 ** 3} "
         "--actor-num-nodes 1 "
         f"--actor-num-gpus-per-node {ACTOR_NUM_GPUS} "
@@ -373,6 +387,15 @@ def execute():
         megatron_model_type=MODEL_TYPE,
         megatron_path=MEGATRON_PATH,
         extra_env_vars=extra_env_vars,
+    )
+    check_gpu_delta_performance(
+        U,
+        f"/root/delta-updates/{RUN_ID}/gpu_delta",
+        max_prepare_s=0.6,
+        max_pause_s=0.07,
+        max_apply_and_resume_s=0.1,
+        max_encoding_stage_wall_s=0.75,
+        checkpoint_dir=f"/root/shared_data/{RUN_ID}/checkpoints",
     )
 
 

@@ -406,17 +406,19 @@ class SGLangApiClient:
             payload["names"] = names
         return await self._make_request("weights_checker", payload)
 
-    async def pull_weights(self, target_version: int, local_checkpoint_dir: str, source_dir: str):
+    async def pull_weights(self, target_version: int, local_checkpoint_dir: str, source_dir: str, stream_id: str):
         """Have the engine sync every host it spans to target_version: each host pulls the
         published weights (a full checkpoint copied as-is, or deltas verified per-tensor and
         applied onto the local checkpoint) into its local checkpoint dir. The engine reloads
-        it afterwards via update_weights_from_disk."""
+        it afterwards via update_weights_from_disk. ``stream_id`` names the publisher whose
+        version numbers these are; a host holding another stream's checkpoint re-seeds it."""
         return await self._make_request(
             "pull_weights",
             {
                 "local_checkpoint_dir": local_checkpoint_dir,
                 "source_dir": source_dir,
                 "target_version": target_version,
+                "stream_id": stream_id,
             },
         )
 

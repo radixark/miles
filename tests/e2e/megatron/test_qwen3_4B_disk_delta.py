@@ -107,6 +107,7 @@ def execute():
         "--update-weight-transfer-mode disk-delta "
         "--update-weight-disk-dir /root/delta-updates "
         "--update-weight-local-checkpoint-dir /root/delta-local-ckpt "
+        "--check-weight-update-replay-dir /root/delta-replay-check "
     )
 
     train_args = (

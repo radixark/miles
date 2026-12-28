@@ -1,6 +1,7 @@
 import base64
 import inspect
 import io
+import json
 import logging
 import os
 from collections.abc import Mapping
@@ -83,6 +84,11 @@ def load_tokenizer(name_or_path: str, chat_template_path: str | None = None, **k
         return _TOKENIZER_CACHE[cache_key]
 
     register_hf_config_aliases()
+    if _declares_ergo_tokenizer(name_or_path):
+        from miles_plugins.models.ergo.tokenizer import ErgoTrainTokenizer
+
+        assert chat_template_path is None, "Ergo's chat framing is token-level; it takes no chat template file"
+        return ErgoTrainTokenizer.from_pretrained(name_or_path)
     tokenizer = AutoTokenizer.from_pretrained(name_or_path, **kwargs)
     _fix_v5_tokenizer_components(tokenizer, name_or_path)
     if chat_template_path:
@@ -97,6 +103,12 @@ def load_tokenizer(name_or_path: str, chat_template_path: str | None = None, **k
     if cache_key is not None:
         _TOKENIZER_CACHE[cache_key] = tokenizer
     return tokenizer
+
+
+def _declares_ergo_tokenizer(name_or_path: str) -> bool:
+    """Ergo ships a SentencePiece model whose CONTROL pieces no transformers tokenizer class keeps apart."""
+    config_path = Path(name_or_path) / "tokenizer_config.json"
+    return config_path.is_file() and json.loads(config_path.read_text()).get("tokenizer_class") == "ErgoTokenizer"
 
 
 def build_processor_kwargs(multimodal_inputs: dict | None = None) -> dict:
@@ -149,12 +161,18 @@ def extract_multimodal_train_inputs(processor_output: Mapping[str, Any]) -> dict
 
 
 def load_processor(name_or_path: str, **kwargs):
-    from miles.utils.chat_template_utils.inkling import is_inkling_checkpoint
+    from miles.utils.chat_template_utils.inkling import is_inkling2_checkpoint, is_inkling_checkpoint
 
     if is_inkling_checkpoint(name_or_path):
         from miles_plugins.models.inkling.mm_processor import InklingTrainProcessor
 
         return InklingTrainProcessor(name_or_path)
+    if is_inkling2_checkpoint(name_or_path):
+        from miles_plugins.models.inkling2.mm_processor import Inkling2TrainProcessor
+
+        return Inkling2TrainProcessor(name_or_path)
+    if _declares_ergo_tokenizer(name_or_path):
+        return None
 
     try:
         proc = AutoProcessor.from_pretrained(name_or_path, **kwargs)

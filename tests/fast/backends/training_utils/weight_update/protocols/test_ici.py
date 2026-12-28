@@ -361,7 +361,8 @@ def test_an_engine_failure_on_rank_0_stops_every_rank(membership):
     bucket = [("lm_head.weight", torch.zeros(2, 3, dtype=torch.bfloat16))]
 
     def other_rank_failed(flag, **kwargs):
-        flag.zero_()
+        if membership.backend.sends:
+            flag[0] = 0
 
     rank_1 = _connected_protocol(_Engine(), rank=1)
     with (
@@ -377,4 +378,76 @@ def test_an_engine_failure_on_rank_0_stops_every_rank(membership):
     with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced, pytest.raises(RuntimeError):
         rank_0.send_bucket(bucket)
     [(flag,), _] = reduced.call_args
-    assert flag.item() == 0
+    assert flag.tolist() == [0, 1]
+
+
+def test_ici_pipeline_prepares_one_bucket_ahead_and_drains_before_finalize(membership):
+    engine = _Engine()
+    protocol = _connected_protocol(engine, rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        assert protocol.begin_sync(1, iter_buckets=None)
+        protocol.send_bucket(bucket)
+        reduced.assert_called_once()  # first pack, no engine result yet
+        protocol.send_bucket(bucket)
+        assert reduced.call_count == 2
+        protocol.after_base_weights()
+        assert reduced.call_count == 3
+        assert protocol.begin_sync(2, iter_buckets=None)
+        protocol.after_base_weights()
+        assert reduced.call_count == 3
+
+
+@pytest.mark.parametrize("last_bucket", [False, True])
+def test_ici_pipeline_checks_failed_load_before_sending_more_or_finishing(membership, last_bucket):
+    engine = _FailingEngine()
+    protocol = _connected_protocol(engine, rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        protocol.begin_sync(1, iter_buckets=None)
+        protocol.send_bucket(bucket)
+        with pytest.raises(RuntimeError):
+            if last_bucket:
+                protocol.after_base_weights()
+            else:
+                protocol.send_bucket(bucket)
+        assert len(membership.backend.sends) == 1
+        assert reduced.call_count == 2
+
+
+def test_ici_pipeline_drains_the_previous_load_if_packing_fails(membership):
+    protocol = _connected_protocol(_Engine(), rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        protocol.begin_sync(1, iter_buckets=None)
+        protocol.send_bucket(bucket)
+        with pytest.raises(RuntimeError, match="Previous ICI bucket"):
+            protocol.begin_sync(2, iter_buckets=None)
+        with patch.object(tpu_shared_slice, "pack", side_effect=ValueError("bad dtype")):
+            with pytest.raises(ValueError, match="bad dtype"):
+                protocol.send_bucket(bucket)
+        assert len(membership.backend.sends) == 1
+        assert reduced.call_args.args[0].tolist() == [1, 0]
+        assert protocol.begin_sync(2, iter_buckets=None)
+        protocol.after_base_weights()
+
+
+@pytest.mark.parametrize("sent", [0, 1])
+def test_ici_pipeline_stops_before_posting_a_receive_if_a_peer_cannot_pack(membership, sent):
+    engine = _Engine()
+    protocol = _connected_protocol(engine, rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        protocol.begin_sync(1, iter_buckets=None)
+        if sent:
+            protocol.send_bucket(bucket)
+        reduced.side_effect = lambda status, **kwargs: status[1].zero_()
+        with pytest.raises(RuntimeError, match="another trainer rank failed to pack"):
+            protocol.send_bucket(bucket)
+        assert len(membership.backend.sends) == sent
+        assert sum(method == "update_weights_from_distributed" for method, _ in engine.calls) == sent
+        assert protocol.begin_sync(2, iter_buckets=None)
