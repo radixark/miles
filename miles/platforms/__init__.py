@@ -22,6 +22,8 @@ class Platform:
     triton_kernels = True
     # FlexAttention compiles to a block-sparse kernel here
     flex_attention = True
+    # Tile packed Gemma attention to bound the memory used by long sequences.
+    tile_gemma_attention = False
     # a multimodal model's encoders train here; elsewhere the trainer builds its language model alone
     trains_multimodal_encoders = True
     # the process group has a rooted reduce

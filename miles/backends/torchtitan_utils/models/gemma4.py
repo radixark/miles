@@ -5,9 +5,11 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.base.module import Module
 from torchtitan.models.base.state_dict_adapter import StateDictAdapter
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4RMSNorm,
     Gemma4TextConfig,
@@ -15,6 +17,7 @@ from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4TextExperts,
     Gemma4TextRotaryEmbedding,
     Gemma4TextRouter,
+    eager_attention_forward,
 )
 
 from miles.backends.torchtitan_utils.models.text import (
@@ -22,8 +25,50 @@ from miles.backends.torchtitan_utils.models.text import (
     TextDecoder,
     TextRouter,
     packed_mask,
+    packed_mask_block,
     validate_text_config,
 )
+from miles.platforms import current_platform
+
+_RECOMPUTE_TOKENS = 16384
+
+
+def _attention_tile(module, q, k, v, row_ids, col_ids, row_pos, col_pos, scaling):
+    # Build the quadratic mask inside the checkpoint so backward retains only 1D metadata.
+    mask = packed_mask_block(row_ids, col_ids, row_pos, col_pos, q.dtype, module.sliding_window)
+    out, _ = eager_attention_forward(module, q, k, v, mask, scaling=scaling)
+    return out
+
+
+def _packed_attention(module, q, k, v, segments, *, scaling, dropout, **kwargs):
+    if dropout or q.shape[0] != 1:
+        raise ValueError("Packed Gemma attention needs one token stream and zero dropout")
+    # Preserve HF's BF16 score rounding before softmax, especially with Gemma's unit scale.
+    window = module.sliding_window
+    tile = 1024
+    t = torch.arange(q.size(2), device=q.device)
+    outputs = []
+    for i in range(0, q.size(2), tile):
+        rows = slice(i, i + tile)
+        cols = slice(max(0, i - window) if window else 0, i + tile)
+        args = (
+            module,
+            q[:, :, rows],
+            k[:, :, cols],
+            v[:, :, cols],
+            segments[rows],
+            segments[cols],
+            t[rows],
+            t[cols],
+            scaling,
+        )
+        if torch.is_grad_enabled() and q.size(2) > _RECOMPUTE_TOKENS:
+            # Both the 16-head and 32-head variants would retain all tiles' softmax outputs.
+            out = checkpoint(_attention_tile, *args, use_reentrant=False)
+        else:
+            out = _attention_tile(*args)
+        outputs.append(out)
+    return torch.cat(outputs, dim=1), None
 
 
 class GemmaWeights(StateDictAdapter):
@@ -112,12 +157,15 @@ class GemmaDecoder(TextDecoder):
     def forward(self, tokens, positions):
         cfg = self.config.text
         x = self.tok_embeddings(tokens)[None] * math.sqrt(cfg.hidden_size)
+        segments = None
+        if cfg._attn_implementation == "miles_tpu_packed":
+            segments = torch.arange(tokens.numel(), device=tokens.device, dtype=torch.int32) - positions.int()
         for block, kind in zip(self.layers.values(), cfg.layer_types, strict=True):
-            window = cfg.sliding_window if kind == "sliding_attention" else None
+            window = block.self_attn.sliding_window
             x = block(
                 x,
                 position_embeddings=self.rope(x, positions[None], kind),
-                attention_mask=packed_mask(positions, x.dtype, window),
+                attention_mask=segments if segments is not None else packed_mask(positions, x.dtype, window),
                 shared_kv_states={},
             )
         logits = self.lm_head(self.norm(x)[0]).float()
@@ -133,6 +181,9 @@ def build_model_config(
         raise ValueError("Expected tied Gemma 4 without shared KV or per-layer embeddings")
     validate_text_config(text, seq_len, {"sliding_attention", "full_attention"})
     text._attn_implementation = "eager"
+    if current_platform.tile_gemma_attention and not text.attention_dropout:
+        ALL_ATTENTION_FUNCTIONS.register("miles_tpu_packed", _packed_attention)
+        text._attn_implementation = "miles_tpu_packed"
     return GemmaDecoder.Config(
         text=text, layers=[Module.Config() for _ in text.layer_types], max_context_length=seq_len
     )
