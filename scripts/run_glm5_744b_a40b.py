@@ -342,7 +342,7 @@ def _execute_train(args: ScriptArgs):
             "--sglang-speculative-num-draft-tokens 4 "
         )
     if args.enable_pd:
-        sglang_args += "--prefill-num-servers 1 "
+        sglang_args += "--prefill-num-servers 1 --pause-generation-mode in_place "
     sglang_args += (
         # use flashmla backend for better precision
         "--sglang-dsa-decode-backend flashmla_sparse "
