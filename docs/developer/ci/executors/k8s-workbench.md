@@ -16,7 +16,7 @@ Several runners may share a namespace and a node; Kubernetes gives each job's po
 
 - the releases labelled with its name: a job labels its driver and its runs with its runner's name and removes only releases that carry that name;
 - its staged trees under `MILES_K8S_CI_SOURCE_ROOT` and its recipe `shared_data` directory, which its infra values mount into its pods;
-- its directory of the node's `/dev/shm`, which its infra values mount as every pod's `/dev/shm` (`infra.devShm.subPath`) and the runner mounts at `MILES_K8S_CI_DEV_SHM`: a job clears it once no pod of the runner is left, before installing its driver, and again in its cleanup step.
+- its directory of the node's `/dev/shm`, which its infra values mount as the `/dev/shm` of every pod that hosts no engines (`infra.devShm.subPath`; a pod that hosts engines has its own) and the runner mounts at `MILES_K8S_CI_DEV_SHM`: a job clears it once no pod of the runner is left, before installing its driver, and again in its cleanup step.
 
 Models, datasets, and JIT caches stay shared on the team storage.
 
@@ -53,7 +53,7 @@ GitHub withholds repository secrets (`WANDB_API_KEY`, `NEON_DATABASE_URL`) on fo
 
 ## Operations
 
-The node's default container runtime is `nvidia` and accepts `NVIDIA_VISIBLE_DEVICES` from unprivileged pods: a colocated inference pod holds no GPU and sees its trainer's GPUs through `NVIDIA_VISIBLE_DEVICES=all`, which `charts/miles-run` sets on it.
+The node's default container runtime is `nvidia` and accepts `NVIDIA_VISIBLE_DEVICES` from unprivileged pods, since the charts set no `runtimeClassName`: the device plugin names a pod's GPUs in that variable, and under `--kubernetes-colocate-mode pairing` `charts/miles-run` sets it to `all` on a colocated inference pod, which holds no GPU and has to see its trainer's.
 
 The runner pod supplies what is specific to the cluster: `git`, `kubectl`, `helm`, and `curl` on `PATH`, HTTPS access to `github.com` for the tree check and to `auth.docker.io` and `registry-1.docker.io` for the image pin, the user pods run as (root, so the next job can replace trees a pod wrote into), and
 

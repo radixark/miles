@@ -96,8 +96,7 @@ jobs:
       SCRATCH_DIR: .ci-scratch
       # The oldest commit every tree this workflow runs must contain: older trees mislabel their runs or
       # use the wrong GPUs on a node that runners share. See docs/developer/ci/executors/k8s-workbench.md.
-      # PLACEHOLDER: set to the merge commit of the partial-node colocate fix before this merges.
-      MILES_K8S_MIN_TREE: PLACEHOLDER-merge-commit-of-the-partial-node-colocate-fix
+      MILES_K8S_MIN_TREE: de8d34868ad3a0044e2e823724f9f89f8c01070f
     steps:
       - name: Checkout repository
         id: checkout
