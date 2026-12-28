@@ -2108,7 +2108,7 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
             list(iterator.iter_hf_weights(None))
 
 
-@pytest.mark.parametrize("model", ["qwen3_5", "qwen3_6", "qwen3_8"])
+@pytest.mark.parametrize("model", ["qwen3_5", "qwen3_6", "qwen3_8", "gemma4"])
 def test_tpu_tiled_head(on_tpu, monkeypatch, model):
     monkeypatch.setattr(platforms.current_platform, "device_type", "tpu")
     validate_torchtitan_args(_tpu_args(titan_model_name=model, log_probs_backend="fused_lm_head", entropy_coef=0.0))

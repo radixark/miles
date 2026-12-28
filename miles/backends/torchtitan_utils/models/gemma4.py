@@ -126,6 +126,11 @@ class GemmaBlock(Gemma4TextDecoderLayer, Module):
 
 class GemmaDecoder(TextDecoder):
     state_dict_adapter_cls = GemmaWeights
+    _skip_lm_head = False
+
+    @property
+    def lm_head_softcap(self):
+        return self.config.text.final_logit_softcapping
 
     @dataclass(kw_only=True, slots=True)
     class Config(TextDecoder.Config):
@@ -168,8 +173,11 @@ class GemmaDecoder(TextDecoder):
                 attention_mask=segments if segments is not None else packed_mask(positions, x.dtype, window),
                 shared_kv_states={},
             )
-        logits = self.lm_head(self.norm(x)[0]).float()
-        cap = cfg.final_logit_softcapping
+        hidden = self.norm(x)[0]
+        if self._skip_lm_head:
+            return hidden
+        logits = self.lm_head(hidden).float()
+        cap = self.lm_head_softcap
         return torch.tanh(logits / cap) * cap if cap else logits
 
 

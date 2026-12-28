@@ -162,7 +162,7 @@ def _validate_tiled_lm_head(args) -> None:
     option = "--log-probs-backend fused_lm_head"
     if current_platform.device_type != "tpu" or not padded_rows_enabled(args) or args.loss_type != "policy_loss":
         raise ValueError(f"{option} on torchtitan needs TPU padded rows and --loss-type policy_loss")
-    if args.titan_model_name not in ("qwen3_5", "qwen3_6", "qwen3_8"):
+    if args.titan_model_name not in ("qwen3_5", "qwen3_6", "qwen3_8", "gemma4"):
         raise ValueError(f"{option} does not cover the {args.titan_model_name} output layer")
     if args.tensor_model_parallel_size != 1 or args.context_parallel_size != 1:
         raise ValueError(f"{option} needs the whole vocabulary and all token rows on one rank (TP=CP=1)")
