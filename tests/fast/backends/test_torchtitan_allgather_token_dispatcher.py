@@ -70,8 +70,7 @@ def _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD, kept_TK):
 
 
 def _ep_mesh_without_python_rank(world_size: int):
-    """The EP mesh, refusing `get_local_rank`: the dispatch reads its EP rank from a tensor, so every EP rank compiles
-    one program (a Python int would be a constant in each rank's own)."""
+    """The EP mesh, refusing `get_local_rank`: a Python EP rank would be a constant in each rank's compiled program."""
     mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
 
     def no_python_rank(*args, **kwargs):

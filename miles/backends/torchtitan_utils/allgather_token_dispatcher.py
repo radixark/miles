@@ -9,8 +9,7 @@ from torchtitan.models.common.moe.token_dispatcher import BaseEPTokenDispatcher,
 
 # Module-level (not an nn.Module attribute) so torch.compile lifts it as a graph input instead of baking a constant.
 _valid_tokens_T: torch.Tensor | None = None
-# this rank's EP rank as an int32 [1] tensor, set once by the trainer; a graph input for the same reason, so every EP
-# rank compiles one program where a Python int would bake the rank's expert offset into each rank's own program
+# this rank's EP rank ([1] int32, set by the trainer): a graph input, so every EP rank compiles the same program
 _ep_rank_I: torch.Tensor | None = None
 
 
@@ -137,6 +136,7 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
             is_valid_N = valid_all_T.unsqueeze(1).expand(-1, self.top_k).reshape(-1).to(torch.bool)
 
         # other ranks' experts sort after this rank's, as id num_local_experts
+        assert _ep_rank_I is not None, "set_ep_rank was not called"
         local_ids_N = expert_ids_all_N - _ep_rank_I * num_local_experts
         is_local_unsorted_N = (local_ids_N >= 0) & (local_ids_N < num_local_experts)
         sort_ids_N = torch.where(is_local_unsorted_N, local_ids_N, num_local_experts)

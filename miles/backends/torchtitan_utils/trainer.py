@@ -106,9 +106,9 @@ class TitanTrainer(Configurable):
             self.engine.parallelism_context = parallelism
         self.engine.initialize(hf_assets_path=config.hf_assets_path)
         self.parallelism = self.engine.parallelism_context
-        if self.parallelism.ep_enabled:
-            set_ep_rank(self.parallelism.get_mesh("ep").get_local_rank(), self.engine.device)
         self.model_parts = self.engine.model_parts
+        if any(isinstance(m, AllGatherTokenDispatcher) for part in self.model_parts for m in part.modules()):
+            set_ep_rank(self.parallelism.get_mesh("ep").get_local_rank(), self.engine.device)
         if not platforms.current_platform.premul_sum_reduce:
             _force_sum_reduction(self.model_parts)
         if config.true_on_policy:
