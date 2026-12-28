@@ -320,6 +320,10 @@ def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
     meta_info = output["meta_info"]
     if (routed_experts := meta_info.get("routed_experts")) is None:
         return None
+    if (meta_info.get("prompt_tokens") is None or meta_info.get("completion_tokens") is None) and (
+        (meta_info.get("finish_reason") or {}).get("type") == "abort"
+    ):
+        return None
     start = payload.get("routed_experts_start_len", 0)
     # The engine's token count: it may expand multimodal prompts beyond sample.tokens.
     num_tokens = meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1 - start

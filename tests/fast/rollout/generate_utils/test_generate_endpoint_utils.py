@@ -311,3 +311,55 @@ def test_routed_experts_cover_the_prompt_the_engine_served():
     asyncio.run(update_sample_from_response(args, sample, {"input_ids": sample.tokens}, output))
 
     assert sample.rollout_routed_experts.shape == (served_prompt_tokens + len(response) - 1, layers, topk)
+
+
+@pytest.mark.parametrize(
+    "token_counts",
+    [
+        {"completion_tokens": 0},
+        {"prompt_tokens": 3},
+        {},
+        {"prompt_tokens": None, "completion_tokens": 0},
+    ],
+)
+def test_abort_routed_experts_without_token_counts_is_discarded(token_counts):
+    layers, topk = 2, 3
+    sample = Sample(prompt="", tokens=[1, 2, 3])
+    rows = np.zeros(2 * layers * topk, dtype=np.int32)
+    output = {
+        "text": "",
+        "meta_info": {
+            "output_token_logprobs": [],
+            "finish_reason": {"type": "abort"},
+            "routed_experts": pybase64.b64encode(rows.tobytes()).decode(),
+            **token_counts,
+        },
+    }
+    args = SimpleNamespace(
+        rollout_top_logprobs_num=0, sglang=make_sglang_config(speculative_algorithm=None), num_layers=layers
+    )
+
+    asyncio.run(update_sample_from_response(args, sample, {"input_ids": sample.tokens}, output))
+
+    assert sample.rollout_routed_experts is None
+    assert sample.status == Sample.Status.ABORTED
+
+
+def test_non_abort_routed_experts_without_token_counts_raises():
+    layers, topk = 2, 3
+    sample = Sample(prompt="", tokens=[1, 2, 3])
+    rows = np.zeros(2 * layers * topk, dtype=np.int32)
+    output = {
+        "text": "",
+        "meta_info": {
+            "output_token_logprobs": [(-0.5, 7, None)],
+            "finish_reason": {"type": "stop"},
+            "routed_experts": pybase64.b64encode(rows.tobytes()).decode(),
+        },
+    }
+    args = SimpleNamespace(
+        rollout_top_logprobs_num=0, sglang=make_sglang_config(speculative_algorithm=None), num_layers=layers
+    )
+
+    with pytest.raises(KeyError, match="prompt_tokens"):
+        asyncio.run(update_sample_from_response(args, sample, {"input_ids": sample.tokens}, output))
