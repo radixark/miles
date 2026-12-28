@@ -62,11 +62,7 @@ class KubernetesWorkerProvider(BaseWorkerProvider):
             reflector = KubernetesReflector(
                 kube_client=await watching.enter_async_context(_kubernetes_pod_api()),
                 namespace=self._run.namespace,
-                label_selector=_watched_pods_selector(
-                    base_selector=self._run.label_selector,
-                    pool_label_key=self._run.label_keys.pool_id,
-                    pool_ids=self._pool_ids,
-                ),
+                label_selector=_watched_pods_selector(base_selector=self._run.label_selector, pool_ids=self._pool_ids),
             )
             self._loop = await watching.enter_async_context(
                 ReconcileLoop(
@@ -94,19 +90,24 @@ class KubernetesWorkerProvider(BaseWorkerProvider):
     def pod_names_of_cell(self, cell_id: str) -> list[str]:
         return [pod.name for pod in self._pods_of_cell(cell_id)]
 
+    def is_hosted_cell(self, cell_id: str) -> bool:
+        return any(pod.ports is not None for pod in self._pods_of_cell(cell_id))
+
     def _cell_ids_of_pod(self, pod: Pod) -> frozenset[str]:
-        parsed = pod_view.parse_pod(pod, self._run.label_keys)
-        if parsed is None or not parsed.worker_metadata.dynamic_pool:
-            return frozenset()
-        if not _pod_matches(parsed, pool_ids=self._pool_ids, category=self._category):
-            return frozenset()
-        return frozenset({parsed.cell_id})
+        return frozenset(
+            view.cell_id
+            for view in pod_view.parse_pod_views(pod, self._run.label_keys)
+            if view.worker_metadata.dynamic_pool
+            and _pod_matches(view, pool_ids=self._pool_ids, category=self._category)
+        )
 
     def _workers_of_cell(self, cell_id: str) -> list[cell_view.KubernetesWorkerInfo]:
         return cell_view.workers_of_pods(self._pods_of_cell(cell_id), run=self._run)
 
     def _pods_of_cell(self, cell_id: str) -> list[pod_view.ParsedPod]:
-        return pod_view.parse_pods(self._loop_or_fail().get_by_parent(cell_id), keys=self._run.label_keys)
+        return pod_view.parse_pods(
+            self._loop_or_fail().get_by_parent(cell_id), keys=self._run.label_keys, cell_id=cell_id
+        )
 
     def _loop_or_fail(self) -> ReconcileLoop:
         assert self._loop is not None, "watch_cells must be running before the cells can be read"
@@ -119,13 +120,12 @@ async def _kubernetes_pod_api() -> AsyncIterator[KubernetesAsyncioPodApi]:
         yield KubernetesAsyncioPodApi(core_v1_api=api)
 
 
-def _watched_pods_selector(*, base_selector: str, pool_label_key: str, pool_ids: list[str] | None) -> str:
-    if pool_ids is None:
-        return base_selector
-    if not pool_ids:
+def _watched_pods_selector(*, base_selector: str, pool_ids: list[str] | None) -> str:
+    # A pool's workers can be hosted in the pods of another pool, whose label a selector on the wanted pools
+    # would miss, so the pools are told apart only after each pod is read.
+    if pool_ids is not None and not pool_ids:
         return f"{base_selector},{_NO_POD_CARRIES_THIS_LABEL}"
-    wanted = ",".join(sorted(pool_ids))
-    return f"{base_selector},{pool_label_key} in ({wanted})"
+    return base_selector
 
 
 _NO_POD_CARRIES_THIS_LABEL = "never-matches.invalid/watches-nothing"

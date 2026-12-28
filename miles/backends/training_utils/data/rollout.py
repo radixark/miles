@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from miles.backends.training_utils.data.context_parallel import (
     CPLayout,
+    allgather_cp_rows,
     natural_to_local_cp_rows,
     slice_log_prob_with_cp,
     slice_with_cp,
@@ -441,7 +442,16 @@ def get_batch(
                     cp_size=cp_size,
                     cp_rank=parallel_state.cp.rank,
                 )
-            return positions + sample_offsets[sample_index]
+            if qkv_format == "bshd":
+                return positions + sample_offsets[sample_index]
+            # allgather CP holds one contiguous chunk of the padded stream; the pad sits at the end, so the
+            # natural offsets stay valid there.
+            return allgather_cp_rows(
+                positions,
+                sample_offset=sample_offsets[sample_index],
+                cp_rank=parallel_state.cp.rank,
+                local_len=cu_seqlens_host[-1] // cp_size,
+            )
 
         multimodal_data = {}  # key -> concatenated tensor
         multimodal_num_items = {}  # key -> list of item counts per sequence

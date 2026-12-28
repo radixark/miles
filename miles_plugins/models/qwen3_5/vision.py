@@ -14,7 +14,6 @@ vision features the rollout engines saw:
 Parameter names are the HF ones under ``model.visual.``, so the checkpoint loads unchanged.
 """
 
-import functools
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +25,7 @@ from torch import nn
 from transformers.activations import ACT2FN
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import load_checkpoint_towers
+from miles_plugins.models.flash_attn_varlen import get_device_flash_attn_varlen_func
 
 
 @dataclass(frozen=True)
@@ -87,7 +87,7 @@ class _Attention(nn.Module):
         # Deferred: SGLang is only importable where it is installed.
         from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb
 
-        flash_attn_varlen_func = _flash_attn_varlen_func()
+        flash_attn_varlen_func = get_device_flash_attn_varlen_func()
 
         q, k, v = self.qkv(x).split(self.num_heads * self.head_dim, dim=-1)
         q = q.reshape(-1, self.num_heads, self.head_dim)
@@ -104,26 +104,6 @@ class _Attention(nn.Module):
             max_seqlen_k=max_seqlen,
         )
         return self.proj(out.reshape(x.shape[0], -1))
-
-
-@functools.cache
-def _flash_attn_varlen_func():
-    """The varlen flash-attention of the device's generation: FA3 on Hopper, FA4 on Blackwell.
-
-    SGLang's prebuilt FA3 and vendored FA4 have no backward; the pip packages have one, so the tower can be
-    unfrozen. The FA3 package is SGLang's build; the FA4 package is not (SGLang's is a fork).
-    """
-    major, _ = torch.cuda.get_device_capability()
-    if major == 9:
-        from flash_attn_interface import flash_attn_varlen_func
-
-        return flash_attn_varlen_func
-    if major == 10:
-        from flash_attn.cute.interface import flash_attn_varlen_func
-
-        # FA4 returns (out, lse); FA3 returns out alone.
-        return lambda *args, **kwargs: flash_attn_varlen_func(*args, **kwargs)[0]
-    raise RuntimeError(f"the Qwen3.5 vision tower needs FA3 (SM90) or FA4 (SM100); got SM{major}x")
 
 
 class _MLP(nn.Module):
