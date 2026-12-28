@@ -15,6 +15,21 @@ To enable P2P weight transfer, add the following flag to your training command:
 
 The rollout engines publish their weight addresses for the writes with `--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine`, and the writes go over Mooncake. To write over NIXL instead, add `--p2p-transport nixl` and start the rollout engines with `--sglang-remote-instance-weight-loader-start-seed-via-nixl`. `SGLANG_REMOTE_INSTANCE_NIXL_BACKEND` picks the NIXL plugin on both sides (default `UCX`).
 
+> **Allocator settings.** Keep `expandable_segments:False` on rollout engines.
+> In multi-block RDMA transfers, globally enabling expandable segments can cause
+> memory registration errors on Mooncake or remote access errors on NIXL.
+> If training needs this setting, scope `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
+> to the trainer with `--train-env-vars`.
+
+### Heterogeneous Disaggregated PD
+
+See the [PD guide](/advanced/pd-disaggregation) for the required flags and a
+TP4 prefill / TP8 decode configuration. Both engines have a rank zero, but
+one needs a quarter of a TP-sharded tensor and the other needs an eighth.
+
+Both Mooncake and NIXL can carry the weight updates. The KV transfer backend is
+a separate choice.
+
 ## How It Works
 
 The default weight transfer mode in miles is `broadcast`: after training, updated weights are broadcast via NCCL to all rollout engine ranks. This works but does not fully utilize the available bandwidth, as redundant copies of the same weights are transferred to multiple ranks.
@@ -49,7 +64,7 @@ Both broadcast and P2P modes share the same bucketed weight-update pipeline in `
 
 | Component | File | Description |
 |---|---|---|
-| **Rollout engine rank assignment** | `protocols/utils/rollout_engine_rank_assignment.py` | Decides which rollout engine ranks each training rank sends weights to, for the rollout engines the rollout manager passes in (`engine_gpu_counts`). Senders are the training ranks that hold the same weights: those of one PP stage, or all ranks when PP is gathered (Megatron Bridge). Every (rollout engine, rollout engine rank) gets exactly one sender. First every sender gets one, so all of them send in parallel; the rest go to a sender that already sends the same rollout engine rank, so it prepares those weights once and sends them to several rollout engines. |
+| **Rollout engine rank assignment** | `protocols/utils/rollout_engine_rank_assignment.py` | Decides which rollout engine ranks each training rank sends weights to, for the rollout engines the rollout manager passes in (`engine_gpu_counts`). Senders are the training ranks that hold the same weights: those of one PP stage, or all ranks when PP is gathered (Megatron Bridge). Every (rollout engine, rollout engine rank) gets exactly one sender. First every sender gets one, so all of them send in parallel; the rest go to a sender that already sends the same layout and rollout engine rank, so it prepares those weights once and sends them to several rollout engines. |
 | **Model replica** | `protocols/utils/model_replica.py` | An sglang model of the target rank's layout, built on `meta` with no parameter storage and brought, one module at a time on the GPU, to the state the engine loads updates into: its startup postprocess, then the restore every update session begins with. Its `weight_loader` functions re-shard all-gathered HF weights into the exact bytes the target rank expects, loaded into a transfer buffer. `ModelReplicas` keeps one replica per shard layout (the rank's parallelism and the sglang arguments that change its bytes and may differ between server groups, such as quantization and MoE and GEMM backends) for the whole trainer process, so a reconnect rebuilds only the connections to the new engines. Rollout engines whose expert placement a replica cannot reproduce (redundant experts, a non-trivial `init_expert_location`, EPLB, elastic EP, DWDP, KTransformers) are rejected at connect. |
 | **Transfer buffers** | `protocols/utils/transfer_buffers.py` | Two pinned host buffers per sender, sized to the larger of `--update-weight-buffer-size` and the largest complete parameter group, including alignment. Parameters sharing HF inputs stay in one group. Buffers are registered once per trainer process and reused only after every write reading them has returned; a write that failed or is still running after `--p2p-transfer-timeout` fails the update there. |
 | **Speculative draft** | `p2p.py`, `protocols/utils/model_replica.py` | With MTP training and same-model EAGLE, senders update both `target` and `draft` roles. Each runner receives every weight its own loader loads, as in the engine's own weight updates; a weight both loaders load into storage the draft shares with the target is written twice with the same bytes. Draft replicas use the engine's speculative MoE settings. Multi-layer EAGLE, separate draft checkpoints and a draft MoE runner or a2a backend other than the target's are rejected at connect, since sglang reloads a draft under the target's MoE backends. |
