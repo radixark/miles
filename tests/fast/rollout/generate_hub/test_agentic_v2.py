@@ -421,7 +421,7 @@ async def test_agent_failure_retries_whole_group_without_reward(monkeypatch, ses
     )
     inp.state.aborted = False
     inp.state.generate_fn_semaphore = asyncio.Semaphore(1)
-    inp.state.generate_function = agentic_tool_call.generate
+    inp.state.generate_function_for = lambda path: agentic_tool_call.generate
     output = await inference_rollout_common.generate_and_rm(inp.state, inp.sample, {})
     rm.assert_not_awaited()
     assert sample.status == (Sample.Status.ABORTED if agent_fails else Sample.Status.COMPLETED)
