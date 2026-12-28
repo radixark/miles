@@ -18,12 +18,7 @@ import local_sandbox
 import make_tasks
 import pytest
 from tests.ci.ci_register import register_cpu_ci
-from tests.fast.fixtures.generation_fixtures import (
-    MODEL_NAME,
-    compute_generate_args,
-    make_args,
-    with_session_server,
-)
+from tests.fast.fixtures.generation_fixtures import MODEL_NAME, compute_generate_args, make_args, with_session_server
 
 from miles.rollout.base_types import GenerateFnInput
 from miles.rollout.inference_rollout.inference_rollout_common import GenerateState

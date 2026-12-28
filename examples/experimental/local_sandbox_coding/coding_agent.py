@@ -304,7 +304,7 @@ async def preflight(args) -> None:
         report = await sandbox.run_tests(sandbox.workspace, VISIBLE_TEST_PATTERN)
         if (report.passed, report.total) != (1, 1):
             raise RuntimeError(f"the test runner does not run in the {isolation} sandbox: {report}")
-        prompt_data = getattr(args, "prompt_data", None)
+        prompt_data = args.prompt_data if args is not None else None
         exposed = prompt_data and (await sandbox.run(["head", "-c", "1", prompt_data], timeout_s=30)).exit_code == 0
     finally:
         sandbox.close()
