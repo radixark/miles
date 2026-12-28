@@ -137,6 +137,17 @@ def test_large_packages_are_protected_without_a_name_allowlist(monkeypatch, size
 
 @pytest.mark.parametrize(
     "output",
+    [
+        "Using Python 3.12.16 environment at: /opt/sglang\nWould make no changes\n",
+        "Using Python 3.12.16 environment at: /opt/sglang\nWould update installer metadata\n",
+    ],
+)
+def test_noop_uv_plans_report_no_package_changes(output):
+    assert reconcile_dependencies.uv_changes(output) == set()
+
+
+@pytest.mark.parametrize(
+    "output",
     ["", "Resolved 1 package", "Would install 2 packages\n + torch==2.0\n", "Would uninstall 1 package\n"],
 )
 def test_unrecognized_or_truncated_plans_cannot_pass_the_gate(output):

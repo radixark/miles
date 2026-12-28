@@ -13,7 +13,8 @@ from tests.fast.utils.checkpoint_service.upload.upload_fixtures import (
 )
 
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
-from miles.backends.training_utils.weight_update.weights_export import WeightsExport
+from miles.backends.training_utils.weight_update import weights_export as engine_weights_export
+from miles.backends.training_utils.weight_update.weights_export import WeightsExport, prepare_engine_weights_dir
 from miles.ray.checkpointer import SAVE_OWNER_FILE, CheckpointerContext
 from miles.utils.args.runtime import OrchestratorConfig
 from miles.utils.checkpoint_service import committer as checkpoint_committer
@@ -61,6 +62,7 @@ def _args(tmp_path, **overrides) -> SimpleNamespace:
         run_uuid="run",
         save_hf=None,
         hf_checkpoint=None,
+        save_engine_weights_format="hf",
         custom_checkpointer_path=SimpleNamespace(path=_PLUGIN_PATH),
     )
     return SimpleNamespace(**{**defaults, **overrides})
@@ -545,6 +547,7 @@ class TestEngineWeightsPart:
         assert manifest["model"] == {
             "engine_weights": "saved",
             "error": None,
+            "format": "hf",
             "hf_checkpoint": args.hf_checkpoint,
             "weights_dir": "weights",
             "quantization": None,
@@ -557,7 +560,7 @@ class TestEngineWeightsPart:
         for name in ("config.json", "tokenizer.json", "model.safetensors", "model.safetensors.index.json"):
             (base / name).write_text("{}")
 
-        checkpoint_committer._create_engine_weights_dir(tmp_path / "weights", hf_checkpoint=str(base))
+        prepare_engine_weights_dir(tmp_path / "weights", hf_checkpoint=str(base))
 
         assert sorted(path.name for path in (tmp_path / "weights").iterdir()) == ["config.json", "tokenizer.json"]
 
@@ -596,7 +599,7 @@ class TestEngineWeightsPart:
         self, tmp_path, monkeypatch
     ):
         args, committer, exporter = self._setup(tmp_path, outcome="failed")
-        monkeypatch.setattr(checkpoint_committer.shutil, "rmtree", lambda *_, **__: None)
+        monkeypatch.setattr(engine_weights_export.shutil, "rmtree", lambda *_, **__: None)
 
         await committer.after_train(0)
         await _update_weights(committer, exporter, 0)
@@ -666,7 +669,7 @@ class TestEngineWeightsPart:
         def no_space(weights_dir, *, hf_checkpoint):
             raise OSError(28, "No space left on device")
 
-        monkeypatch.setattr(checkpoint_committer, "_create_engine_weights_dir", no_space)
+        monkeypatch.setattr(checkpoint_committer, "prepare_engine_weights_dir", no_space)
 
         await committer.after_train(0)
         await _update_weights(committer, exporter, 0)

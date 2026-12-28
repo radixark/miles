@@ -27,7 +27,7 @@ from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.process_identity import TrainProcessIdentity
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
-from miles.utils.distributed_utils import init_gloo_group, one_rank_at_a_time
+from miles.utils.distributed_utils import init_gloo_group, one_rank_per_node_at_a_time
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.flops_utils import ModelFlops, model_flops_from_hf_config
 from miles.utils.ft_utils.heartbeat_utils import HeartbeatStatus, SimpleHeartbeat
@@ -178,7 +178,10 @@ class TrainRayActor(NodeProbeMixin):
         return lambda seq_lens: model_flops.train_flops(seq_lens, trains_indexers) / dist.get_world_size() / 1e12
 
     def load_hf_assets(self, *, with_processor: bool = False) -> None:
-        with one_rank_at_a_time():
+        # A hub id downloads into a cache that may be shared across nodes, so it keeps one global turn per rank.
+        # A local directory usually downloads nothing (an `auto_map` naming another hub repo still does), so only
+        # ranks on one node, which share its Hugging Face modules cache, take turns.
+        with one_rank_per_node_at_a_time(per_node=os.path.isdir(self.args.hf_checkpoint)):
             self.hf_config = load_hf_config(self.args.hf_checkpoint)
             self.tokenizer = load_tokenizer(
                 self.args.hf_checkpoint, chat_template_path=self.args.chat_template_path, trust_remote_code=True
@@ -238,22 +241,19 @@ class TrainRayActor(NodeProbeMixin):
 
         current_platform.bind_device_before_process_group(int(os.environ.get("LOCAL_RANK", 0)))
 
+        backend = args.backend.distributed_backend or current_platform.dist_backend
         if args.debug_deterministic_collective:
             register_det_nccl_backend()
-            assert args.backend.distributed_backend == DET_NCCL_BACKEND_NAME
+            assert backend == DET_NCCL_BACKEND_NAME
             logger.info("Deterministic collectives: training world uses the det_nccl backend")
 
         # FSDP2's CPU offload steps the optimizer on host tensors, which needs a CPU backend alongside the device's
-        backend = args.backend.distributed_backend
         if (
             args.train_backend in ("fsdp", "torchtitan")
             and args.backend.optimizer_cpu_offload
             and args.backend.fsdp_cpu_backend
         ):
-            backend = (
-                f"cpu:{args.backend.fsdp_cpu_backend},"
-                f"{current_platform.device_type}:{args.backend.distributed_backend}"
-            )
+            backend = f"cpu:{args.backend.fsdp_cpu_backend},{current_platform.device_type}:{backend}"
             logger.info(f"FSDP CPU offload enabled, using hybrid backend: {backend}")
 
         with override_env({"TORCH_NCCL_DUMP_ON_TIMEOUT": "0"} if args.indep_dp else {}):

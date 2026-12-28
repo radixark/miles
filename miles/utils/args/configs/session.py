@@ -55,6 +55,27 @@ class SessionConfig(BaseConfig):
             )
         ),
     ] = None
+    session_server_auth: A[
+        bool,
+        Arg(
+            help=(
+                "Require authentication on session servers. Control routes (session lifecycle, "
+                "samples, health, raw proxy) require a control token read on each node from "
+                "--session-server-auth-token-file, MILES_SESSION_SERVER_AUTH_TOKEN, or "
+                "MILES_SESSION_SERVER_AUTH_TOKEN_FILE; inference routes require the per-session "
+                "API key returned by POST /sessions."
+            )
+        ),
+    ] = False
+    session_server_auth_token_file: A[
+        str | None,
+        Arg(
+            help=(
+                "Path to a file readable on every node containing the session server control token. "
+                "Setting this implies --session-server-auth."
+            )
+        ),
+    ] = None
     tito_model: A[
         str,
         Arg(

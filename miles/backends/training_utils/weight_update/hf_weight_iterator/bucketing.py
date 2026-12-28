@@ -67,6 +67,36 @@ def assemble_atomic_update_groups(
         ), f"Atomic update group {group.key} matched no params (suffixes {group.suffixes})"
 
 
+class ReplicaSpread:
+    """Assigns each unit of a stream to one of ``num_replicas`` ranks that all see the same stream: the least
+    loaded one by bytes, with the members of an atomic update group on one rank. Replicas that feed it the
+    same units in the same order reach the same assignment."""
+
+    def __init__(self, num_replicas: int, atomic_update_groups: list[AtomicUpdateGroup]) -> None:
+        self._loads = [0] * num_replicas
+        self._atomic_update_groups = atomic_update_groups
+        self._replica_of_group: dict[tuple[str, str], int] = {}
+
+    def assign(self, unit: list[tuple[str, torch.Tensor]]) -> int:
+        group = next(
+            (
+                (name[: -len(suffix)], group.key)
+                for name, _tensor in unit
+                for group in self._atomic_update_groups
+                for suffix in group.suffixes
+                if name.endswith(suffix)
+            ),
+            None,
+        )
+        replica = self._replica_of_group.get(group) if group is not None else None
+        if replica is None:
+            replica = self._loads.index(min(self._loads))
+            if group is not None:
+                self._replica_of_group[group] = replica
+        self._loads[replica] += sum(tensor.nbytes for _name, tensor in unit)
+        return replica
+
+
 def pack_units_by_size(
     hf_param_units: Iterable[list[tuple[str, torch.Tensor]]],
     max_bytes: int,

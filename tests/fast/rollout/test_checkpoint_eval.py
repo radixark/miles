@@ -26,6 +26,7 @@ def make_args(**overrides) -> Namespace:
         eval_num_gpus=1,
         eval_num_gpus_per_engine=1,
         eval_uses_snapshots=True,
+        check_weight_update_replay_dir=None,
         eval_function_path=None,
         debug_train_only=False,
         offload_train=False,
@@ -415,6 +416,7 @@ def dispatcher_env():
 def make_dispatcher(eval_dispatch, manager, actor_model, **arg_overrides):
     dispatcher_defaults = dict(
         eval_uses_snapshots=True,
+        check_weight_update_replay_dir=None,
         eval_hf_dir="/dev/shm/eval_hf",
         eval_max_in_flight=2,
         eval_overflow_policy="backpressure",

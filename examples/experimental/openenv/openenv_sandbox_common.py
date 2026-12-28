@@ -291,8 +291,11 @@ class SandboxBackend:
         prompt: Any,
         request_kwargs: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
+        api_key: str | None = None,
         **kwargs,
     ) -> dict[str, Any] | None:
         """Run one OpenEnv tbench2 episode in its own sandbox (training entry)."""
         oaf = _agent_function()
-        return await oaf.run_for_training(base_url, prompt, request_kwargs, metadata, self.run_episode)
+        return await oaf.run_for_training(
+            base_url, prompt, request_kwargs, metadata, self.run_episode, api_key=api_key
+        )

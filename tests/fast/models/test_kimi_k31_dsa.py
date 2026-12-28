@@ -119,6 +119,7 @@ def test_frozen_experts_are_mxfp4_guards_conversion_peer_recovery_critic_and_sna
             trainer_role="actor",
             save_hf=None,
             eval_uses_snapshots=False,
+            check_weight_update_replay_dir=None,
             eval_hf_dir=None,
         )
         return SimpleNamespace(**(base | overrides))
