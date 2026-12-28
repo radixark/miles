@@ -5,6 +5,15 @@ from tests.utils.dirs import get_test_data_dir, get_test_model_dir
 from miles.utils.external_utils import command_utils
 
 
+def check_decode_versions(rollout_id, args, samples, rollout_extra_metrics, rollout_time) -> bool:
+    # Fresh weights start at version 0. Each synchronous rollout trains exactly one global batch.
+    assert samples
+    for sample in samples:
+        versions = {span.version for span in sample.all_weight_version_spans}
+        assert versions == {str(rollout_id)}, f"{rollout_id=} {versions=}"
+    return False
+
+
 def run_pd_training(*, test_file: str, num_gpus: int, layout_args: str, train_script: str) -> None:
     backend = command_utils.default_config().create_backend()
     model = "Qwen2.5-0.5B-Instruct"
@@ -29,7 +38,7 @@ def run_pd_training(*, test_file: str, num_gpus: int, layout_args: str, train_sc
             "--accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 "
             "--tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 "
             "--use-dynamic-batch-size --max-tokens-per-gpu 4096 "
-            "--actor-num-nodes 1 --rollout-num-gpus-per-engine 1 "
+            "--actor-num-nodes 1 "
             "--pause-generation-mode in_place --namespaced-radix-cache "
             "--sglang-disaggregation-transfer-backend mooncake_tcp "
             "--sglang-mem-fraction-static 0.3 --sglang-max-running-requests 32 "
