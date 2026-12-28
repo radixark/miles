@@ -490,3 +490,79 @@ def test_coalesced_and_unaligned_snapshots_roundtrip_through_packed_slab():
         frames, payload, outer, _, _ = result
         assert slab[offset : offset + len(payload)] == payload
         np.testing.assert_array_equal(_decode(frames, payload, outer, old.numpy(), encoder.codec), current.numpy())
+
+
+def _vm_rss_bytes() -> int:
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1]) * 1024
+    raise RuntimeError("VmRSS not found in /proc/self/status")
+
+
+def test_pinned_host_slab_avoids_rounding_unpins_in_place_and_reclaims_rss():
+    from miles_gpu_delta.utils.memory import PinnedHostSlab
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    tensor_bytes = 24 << 20  # 24 MiB -> CachingHostAllocator rounds each to 32 MiB (+33.3%).
+    count = 32
+    logical_bytes = count * tensor_bytes
+
+    baseline_rss = _vm_rss_bytes()
+    slab = PinnedHostSlab(logical_bytes, device_index=device.index, pin=True)
+    try:
+        views = [slab.tensor[i * tensor_bytes : (i + 1) * tensor_bytes] for i in range(count)]
+        assert slab.registered and slab.tensor.is_pinned() and views[0].is_pinned() and views[-1].is_pinned()
+        views[0][:8].copy_(torch.arange(8, dtype=torch.uint8))
+        views[-1][-8:].copy_(torch.arange(8, 16, dtype=torch.uint8))
+        pinned_delta = _vm_rss_bytes() - baseline_rss
+        # Must stay close to 1.0x logical (no 1.33x power-of-2 rounding waste).
+        assert pinned_delta < int(logical_bytes * 1.08), f"Unexpected RSS overhead: {pinned_delta} vs {logical_bytes}"
+
+        slab.unpin()
+        assert not slab.registered and not slab.tensor.is_pinned()
+        assert views[0][:8].tolist() == list(range(8))
+        assert views[-1][-8:].tolist() == list(range(8, 16))
+        del views
+    finally:
+        slab.close()
+
+    after_close_delta = _vm_rss_bytes() - baseline_rss
+    assert after_close_delta < (64 << 20), f"Slab RSS not returned to OS after close: {after_close_delta}"
+
+
+def test_recovery_payload_pageable_base_does_not_leak_caching_host_allocator():
+    device = torch.device("cuda", torch.cuda.current_device())
+    encoder = gpu_delta_encoder.GpuBatchEncoder(device, codec="gap-zstd")
+    rng = np.random.default_rng(42)
+    # 6 x 24 MiB matrices (would round to 6 x 32 = 192 MiB in CachingHostAllocator if pin_memory() were used).
+    nbytes = 24 << 20
+    base_np = [rng.integers(0, 256, nbytes, dtype=np.uint8) for _ in range(6)]
+    base = {f"m{i}": torch.from_numpy(arr) for i, arr in enumerate(base_np)}  # Pageable (unpinned).
+    target_slab = gpu_delta_encoder.PinnedHostSlab(6 * nbytes, device_index=device.index, pin=True)
+    try:
+        target = {}
+        for i, arr in enumerate(base_np):
+            view = target_slab.tensor[i * nbytes : (i + 1) * nbytes]
+            np.copyto(view.numpy(), arr)
+            view[0] ^= 7
+            target[f"m{i}"] = view
+        batches = [["m0", "m1", "m2"], ["m3", "m4", "m5"]]
+        # Warm encoder metadata buffers first.
+        _ = gpu_delta_encoder.RecoveryPayload.encode(encoder, batches, (), base, target)
+        stats_before = torch.cuda.host_memory_stats()
+        rss_before = _vm_rss_bytes()
+        payload = gpu_delta_encoder.RecoveryPayload.encode(encoder, batches, (), base, target)
+        stats_after = torch.cuda.host_memory_stats()
+        rss_after = _vm_rss_bytes()
+        assert len(payload.matrices) == 6
+        # Staging slab + wire slab must bypass CachingHostAllocator completely.
+        assert stats_after["allocated_bytes.allocated"] == stats_before["allocated_bytes.allocated"]
+        assert stats_after["num_host_alloc"] == stats_before["num_host_alloc"]
+        # Staging slab (72 MiB) must have been unmapped immediately; only the small compressed wire slab remains.
+        assert rss_after - rss_before < (32 << 20)
+        # Returned wire slab must already be unpinned after D2H.
+        wire_view = payload.slab[0]
+        assert not torch.frombuffer(wire_view, dtype=torch.uint8).is_pinned()
+        del payload
+    finally:
+        target_slab.close()

@@ -790,7 +790,7 @@ def test_healthy_updates_skip_recovery_encoding(tmp_path, single_rank, monkeypat
     encode.assert_not_called()
     assert protocol.update_weight_metrics["perf/update_weights_wire_bytes"] == 4
     assert protocol.update_weight_metrics["perf/gpu_delta/recovery_owner_encode_s"] == 0
-    assert protocol._hf_snapshot["w"].tolist() == [1, 2, 3, 4]
+    assert protocol._hf_snapshot is None
     assert protocol._recovery_payload is None
     assert not (protocol._stream_dir / "recovery_v000002").exists()
 
@@ -1073,7 +1073,139 @@ def test_replacement_engine_gets_an_anchor_relative_recovery(tmp_path, single_ra
     assert calls[:2] == [(("engine-00000",), 1, 2), (("engine-00001",), 0, 2)]
     assert model_versions[1:3] == [str(model_version), str(model_version)]
     assert loads == [(0, 2, "gap-zstd")]
-    assert protocol._hf_snapshot["w"].tolist() == [1, 2, 3, 4]
+    assert protocol._hf_snapshot is None
+
+
+@pytest.mark.parametrize(
+    "env_value,save_format,save_interval,expect_kept",
+    [
+        (None, None, None, False),
+        ("auto", "gpu-delta", 1, True),
+        ("auto", "gpu-delta", None, False),
+        ("1", None, None, True),
+        ("0", "gpu-delta", 1, False),
+    ],
+)
+def test_keep_hf_base_policy_contiguous_slabs_and_in_place_unpin(
+    tmp_path, single_rank, monkeypatch, env_value, save_format, save_interval, expect_kept
+):
+    if env_value is None:
+        monkeypatch.delenv("GPU_DELTA_KEEP_HF_BASE", raising=False)
+    else:
+        monkeypatch.setenv("GPU_DELTA_KEEP_HF_BASE", env_value)
+    monkeypatch.setenv("GPU_DELTA_INITIAL_SYNC_CODEC", "bitcomp-zstd")
+    monkeypatch.setenv("GPU_DELTA_CODEC", "gap-zstd")
+
+    m1 = np.arange(18, dtype=np.uint8).reshape(3, 6)
+    m2 = np.arange(20, 40, dtype=np.uint8).reshape(4, 5)
+    v1 = np.array([1, 2, 3, 4], dtype=np.uint8)
+    safetensors.numpy.save_file({"m1": m1, "m2": m2, "v1": v1}, tmp_path / "model.safetensors")
+    (tmp_path / "config.json").write_text('{"architectures": ["DeepseekV3ForCausalLM"], "num_hidden_layers": 1}')
+
+    protocol = gpu_delta.UpdateWeightFromGpuDelta(
+        Namespace(
+            hf_checkpoint=str(tmp_path),
+            run_uuid="run",
+            update_weight_transfer_mode="custom",
+            sglang=SimpleNamespace(models=[]),
+            update_weight_disk_dir=str(tmp_path / "delta"),
+            custom_update_weight_post_write_path=None,
+            update_weight_buffer_size=1024,
+            update_weight_engine_request_timeout=1,
+            ft_components=[],
+            pause_generation_mode="retract",
+            save_engine_weights_format=save_format,
+            save_engine_weights_interval=save_interval,
+        )
+    )
+    assert protocol._keep_hf_base is expect_kept
+    protocol.get_export_plan()
+    protocol.is_sender = True
+    protocol._receivers = gpu_delta.gpu_delta_session.EngineIdentities((), ())
+    protocol._engine_cell_ids = ()
+    protocol.cell_updaters_of_cell_id = {}
+    initial_encoder = Mock(codec="bitcomp-zstd", frame_bytes=64, finalization_metrics={})
+    protocol._gpu_encoders["bitcomp-zstd"] = initial_encoder
+
+    def init_buckets(materialize):
+        assert materialize
+        yield [
+            ("m1", torch.from_numpy(m1)),
+            ("v1", torch.from_numpy(v1)),
+            ("m2", torch.from_numpy(m2)),
+        ]
+
+    protocol._capture_baseline(init_buckets)
+    # All owned tensors share one contiguous slab laid out in batch-then-raw order at 16-byte offsets.
+    assert list(protocol._snapshot) == ["m1", "m2", "v1"]
+    storages = {tensor.untyped_storage().data_ptr() for tensor in protocol._snapshot.values()}
+    assert len(storages) == 1
+    assert protocol._snapshot["m2"].data_ptr() - protocol._snapshot["m1"].data_ptr() == 32  # align_up(18, 16)
+    assert protocol._snapshot["v1"].data_ptr() - protocol._snapshot["m2"].data_ptr() == 32  # align_up(20, 16)
+
+    protocol._ensure_next_snapshot()
+    next_storages = {tensor.untyped_storage().data_ptr() for tensor in protocol._next_snapshot.values()}
+    assert len(next_storages) == 1 and next_storages != storages
+
+    unpin_calls = []
+    startup_slab = protocol._snapshot_slab
+    orig_unpin = startup_slab.unpin
+    monkeypatch.setattr(startup_slab, "unpin", lambda: (unpin_calls.append(True), orig_unpin())[1])
+
+    protocol._target_version = 1
+    protocol._source_step = 1
+    protocol._commit_baseline(active=[])
+    initial_encoder.clear_host_slab.assert_called_once_with()
+
+    if expect_kept:
+        assert protocol._hf_snapshot is not None and protocol._hf_snapshot_slab is startup_slab
+        assert unpin_calls == [True]
+        assert protocol._next_snapshot == {} and protocol._next_snapshot_slab is None
+        np.testing.assert_array_equal(protocol._hf_snapshot["m1"].numpy(), m1.reshape(-1))
+    else:
+        assert protocol._hf_snapshot is None and protocol._hf_snapshot_slab is None
+        assert unpin_calls == []
+        # Startup slab is recycled into _next_snapshot: only 2 slabs total.
+        assert protocol._next_snapshot_slab is startup_slab
+    protocol.close()
+
+
+def test_close_drains_pools_and_streams_before_closing_slabs():
+    protocol = gpu_delta.UpdateWeightFromGpuDelta(Namespace(custom_update_weight_post_write_path=None))
+    events = []
+    enc_pool, raw_pool = Mock(), Mock()
+    enc_pool.shutdown.side_effect = lambda wait=True: events.append(("enc_pool", wait))
+    raw_pool.shutdown.side_effect = lambda wait=True: events.append(("raw_pool", wait))
+    staging_stream = Mock()
+    staging_stream.synchronize.side_effect = lambda: events.append(("staging_sync",))
+    encoder = Mock()
+    encoder.clear_host_slab.side_effect = lambda: events.append(("encoder_clear",))
+    snap_slab, next_slab = Mock(), Mock()
+    snap_slab.close.side_effect = lambda: events.append(("snap_close",))
+    next_slab.close.side_effect = lambda: events.append(("next_close",))
+
+    protocol._encoder_pool = enc_pool
+    protocol._raw_pool = raw_pool
+    protocol._staging_stream = staging_stream
+    protocol._gpu_encoders["gap-zstd"] = encoder
+    protocol._snapshot_slab = snap_slab
+    protocol._next_snapshot_slab = next_slab
+    protocol._snapshot = {"a": torch.zeros(4, dtype=torch.uint8)}
+    protocol._next_snapshot = {"a": torch.zeros(4, dtype=torch.uint8)}
+
+    protocol.close()
+
+    assert events == [
+        ("enc_pool", True),
+        ("raw_pool", True),
+        ("staging_sync",),
+        ("encoder_clear",),
+        ("snap_close",),
+        ("next_close",),
+    ]
+    assert protocol._encoder_pool is None and protocol._raw_pool is None
+    assert protocol._snapshot_slab is None and protocol._next_snapshot_slab is None
+    assert protocol._snapshot == {} and protocol._next_snapshot == {}
 
 
 def test_participant_reply_order_does_not_change_engine_incarnation(tmp_path):
