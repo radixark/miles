@@ -1,6 +1,5 @@
 import asyncio
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -39,9 +38,6 @@ class _LegacyGenerateState:
     def __init__(self) -> None:
         self.aborted = False
         self.semaphore = asyncio.Semaphore(1)
-
-    def dp_rank_context(self) -> AbstractContextManager[None]:
-        return nullcontext()
 
 
 async def _no_op(*args, **kwargs) -> None:
@@ -106,12 +102,11 @@ class TestLegacyRolloutSampleOwnership:
         args = make_args(
             enable_sample_ownership_checker=True,
             partial_rollout=partial_rollout,
-            use_miles_router=True,
             sglang_router_ip="127.0.0.1",
             sglang_router_port=30000,
         )
         monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: state)
-        monkeypatch.setattr(sglang_rollout, "get", lambda _url: _return({"urls": []}))
+        monkeypatch.setattr(sglang_rollout, "get", lambda _url: _return({"workers": []}))
         monkeypatch.setattr(sglang_rollout, "call_agent_abort_hook", _no_op)
         set_event_logger(EventLogger(log_dir=tmp_path, source=SimpleProcessIdentity(component="rollout_executor")))
 

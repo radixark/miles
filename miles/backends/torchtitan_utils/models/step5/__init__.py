@@ -2,31 +2,28 @@ from dataclasses import dataclass
 from functools import partial
 
 from torch import nn
-from torchtitan.distributed.pipeline_parallel import pipeline_llm
-from torchtitan.models.common import Embedding, Linear
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.models.common import Embedding, Linear, Sigmoid
 from torchtitan.models.common.config_utils import make_moe_config, make_routed_experts_config, make_router_config
 from torchtitan.models.common.moe import MoE
-from torchtitan.protocols.model_spec import ModelSpec
 
 from miles.backends.torchtitan_utils.models.step5.layers import (
     Step5Attention,
     Step5FeedForward,
     Step5FinalRMSNorm,
-    Step5GroupedExperts,
+    Step5SwiGLU,
     Step5Indexer,
     Step5RMSNorm,
     Step5SlidingWindowAttention,
     Step5SparseAttention,
 )
 from miles.backends.torchtitan_utils.models.step5.model import Step5Block, Step5Model
-from miles.backends.torchtitan_utils.models.step5.parallelize import parallelize_step5
-from miles.backends.torchtitan_utils.models.step5.state_dict_adapter import Step5StateDictAdapter
 from miles_plugins.models.step5.indexer_ops import INDEXER_HEAD_DIM, INDEXER_ROPE_DIM
 from miles_plugins.models.step5.layer_math import FULL_ATTENTION_ROPE, SLIDING_WINDOW_ROPE, SWIGLU_LIMIT
 from miles_plugins.models.step5.region_selection import REGION_SIZE, TOP_REGIONS
 from miles_plugins.models.step5.region_selector import INDEXER_NUM_HEADS, INDEXER_ROPE
 
-__all__ = ["build_model_config", "model_registry"]
+__all__ = ["build_model_config"]
 
 _EXPERTS_INIT = {name: partial(nn.init.trunc_normal_, std=0.02) for name in ("w1_EFD", "w2_EDF", "w3_EFD")}
 _ROPE = {"sliding_attention": SLIDING_WINDOW_ROPE, "full_attention": FULL_ATTENTION_ROPE}
@@ -149,22 +146,16 @@ def _ffn(arch: _Architecture, hidden_dim: int) -> Step5FeedForward.Config:
     )
 
 
-def _moe(arch: _Architecture) -> MoE.Config:
+def _moe(arch: _Architecture, *, enable_ep: bool) -> MoE.Config:
     routed = make_routed_experts_config(
         dim=arch.dim,
         hidden_dim=arch.moe_hidden_dim,
         num_experts=arch.num_experts,
         top_k=arch.top_k,
         param_init=_EXPERTS_INIT,
-        comm_backend="standard",
+        enable_ep=enable_ep,
     )
-    routed.inner_experts = Step5GroupedExperts.Config(
-        dim=arch.dim,
-        hidden_dim=arch.moe_hidden_dim,
-        num_experts=arch.num_experts,
-        param_init=_EXPERTS_INIT,
-        swiglu_limit=SWIGLU_LIMIT,
-    )
+    routed.activation_fn = Step5SwiGLU.Config(swiglu_limit=SWIGLU_LIMIT)
     return make_moe_config(
         num_experts=arch.num_experts,
         router=make_router_config(
@@ -172,11 +163,13 @@ def _moe(arch: _Architecture) -> MoE.Config:
             num_experts=arch.num_experts,
             gate_param_init={"weight": partial(nn.init.trunc_normal_, std=0.02)},
             top_k=arch.top_k,
-            score_func="sigmoid",
+            score_func=Sigmoid.Config(),
             route_norm=True,
             route_scale=arch.route_scale,
         ),
         routed_experts=routed,
+        enable_sp=False,
+        load_balance_coeff=1e-3,
         shared_experts=_ffn(arch, arch.shared_hidden_dim),
     )
 
@@ -204,20 +197,26 @@ def _attention(arch: _Architecture, *, layer_type: str) -> Step5Attention.Config
     return Step5SparseAttention.Config(**common, indexer=indexer)
 
 
-def _block(arch: _Architecture, index: int) -> Step5Block.Config:
+def _block(arch: _Architecture, index: int, *, enable_ep: bool) -> Step5Block.Config:
     moe = index in arch.moe_layers
     return Step5Block.Config(
         attention_norm=Step5RMSNorm.Config(dim=arch.dim, eps=arch.norm_eps),
         ffn_norm=Step5RMSNorm.Config(dim=arch.dim, eps=arch.norm_eps),
         attention=_attention(arch, layer_type=arch.layer_types[index]),
         feed_forward=None if moe else _ffn(arch, arch.dense_hidden_dim),
-        moe=_moe(arch) if moe else None,
+        moe=_moe(arch, enable_ep=enable_ep) if moe else None,
     )
 
 
-def build_model_config(hf_config) -> Step5Model.Config:
+def build_model_config(flavor: str, *, parallelism: ParallelismConfig, seq_len: int, attn_backend: str = "flex", hf_config) -> Step5Model.Config:
     arch = _Architecture.from_hf_config(hf_config)
+    if parallelism.tensor_parallel_degree > 1:
+        raise NotImplementedError("Step5 on torchtitan does not support tensor parallelism yet")
+    if seq_len > arch.max_position_embeddings:
+        raise ValueError(f"--seq-length {seq_len} exceeds max_position_embeddings {arch.max_position_embeddings}")
     return Step5Model.Config(
+        max_context_length=seq_len,
+        cp_load_balancer=parallelism.context_parallel_load_balancer,
         dim=arch.dim,
         vocab_size=arch.vocab_size,
         max_position_embeddings=arch.max_position_embeddings,
@@ -225,19 +224,7 @@ def build_model_config(hf_config) -> Step5Model.Config:
         tok_embeddings=Embedding.Config(num_embeddings=arch.vocab_size, embedding_dim=arch.dim),
         norm=Step5FinalRMSNorm.Config(rms=Step5RMSNorm.Config(dim=arch.dim, eps=arch.norm_eps)),
         lm_head=_linear(arch.dim, arch.vocab_size),
-        layers=[_block(arch, index) for index in range(len(arch.layer_types))],
+        layers=[_block(arch, index, enable_ep=parallelism.expert_parallel_degree > 1) for index in range(len(arch.layer_types))],
     )
 
 
-def model_registry(flavor: str, attn_backend: str = "flex", *, hf_config) -> ModelSpec:
-    """Sized from the checkpoint's config.json, as Megatron is; ``flavor`` only names the run."""
-    return ModelSpec(
-        name="step5",
-        flavor=flavor,
-        model=build_model_config(hf_config),
-        parallelize_fn=parallelize_step5,
-        pipelining_fn=pipeline_llm,
-        # the router bias only steers selection and stays as released, as Megatron's update rate of 0 keeps it
-        post_optimizer_build_fn=None,
-        state_dict_adapter=Step5StateDictAdapter,
-    )

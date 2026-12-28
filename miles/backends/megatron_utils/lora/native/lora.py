@@ -8,10 +8,10 @@ import torch.nn as nn
 
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.hf_adapter import export_lora_hf_named, load_lora_adapter_hf
+from miles.backends.megatron_utils.lora.native.modules.linear import assert_every_adapter_slotted
 from miles.backends.megatron_utils.lora.native.naming import ConverterNaming
 from miles.backends.megatron_utils.lora.native.registry import resolve_checkpoint_spec
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext, LoRAArchSpec
-from miles.backends.megatron_utils.megatron_to_hf import converter_model_name
 from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.hf_utils.weight_mapping import build_hf_namespace_predicate
 
@@ -31,6 +31,8 @@ def apply_native_lora(model, args):
     wrapped = sum(_attach_layer(layer, arch_spec, context) for layer in model.decoder.layers)
     if arch_spec.lm_head is not None:
         wrapped += arch_spec.lm_head.attach(model, args, context)
+    if context.lora.num_slots is not None:
+        assert_every_adapter_slotted([model])
 
     trainable = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
     total = sum(parameter.numel() for parameter in model.parameters())
@@ -64,6 +66,10 @@ def wrap_model_provider_with_lora(provider_func, args):
 def _resolve_attach_context(args, transformer_config, arch_spec: LoRAArchSpec) -> AttachContext:
     from megatron.core import parallel_state as ps
 
+    # megatron_to_hf pulls in sglang's quantization kernels, which probe the GPU at import time on ROCm.
+    # Keep it out of module scope so argument parsing can import this package on a GPU-less host.
+    from miles.backends.megatron_utils.megatron_to_hf import converter_model_name
+
     tp_size = ps.get_tensor_model_parallel_world_size()
     naming = arch_spec.declared_naming or ConverterNaming(
         args,
@@ -90,11 +96,15 @@ def _attach_layer(layer: nn.Module, arch_spec: LoRAArchSpec, context: AttachCont
         f"{type(attention).__name__}; the built attention module does not match the registered architecture."
     )
     wrapped = arch_spec.attention.attach(attention, layer, context)
+    if arch_spec.linear_attention is not None:
+        wrapped += arch_spec.linear_attention.attach(attention, layer, context)
 
     # the MLP layout applies to a dense MLP or an MLP-shaped shared expert, not to the MoE block itself
     mlp = layer.mlp
     wrapped += arch_spec.mlp.attach(mlp, layer, context)
-    shared = getattr(mlp, "shared_experts", None)  # absent on dense layers and MoEs without shared experts
+    shared = getattr(
+        mlp, "shared_experts", None
+    )  # absent on dense layers and MoEs without shared experts  # config-access-exempt: dense and MoE MLP modules expose different shared_experts structures
     if shared is not None:
         wrapped += arch_spec.mlp.attach(shared, layer, context)
     if arch_spec.experts is not None:
@@ -104,7 +114,9 @@ def _attach_layer(layer: nn.Module, arch_spec: LoRAArchSpec, context: AttachCont
 
 def _require_grad_on_first_activation(model) -> nn.Module | None:
     """Make a frozen embedding output require grad in training so recomputation enters each block."""
-    embedding = getattr(model, "embedding", None)
+    embedding = getattr(
+        model, "embedding", None
+    )  # config-access-exempt: only pipeline stages containing embeddings expose this module
     if embedding is None:
         return None
 

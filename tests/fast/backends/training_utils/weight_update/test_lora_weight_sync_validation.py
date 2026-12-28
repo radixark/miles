@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
@@ -46,6 +47,7 @@ class _FakeEngineResult:
 
 def _make_args(**overrides):
     defaults = dict(
+        sglang=make_sglang_config(attn_dp_size=1),
         lora_rank=32,
         lora_alpha=32,
         lora_dropout=0.0,
@@ -57,8 +59,8 @@ def _make_args(**overrides):
         actor_num_nodes=1,
         actor_num_gpus_per_node=1,
         pause_generation_mode="retract",
-        sglang_speculative_algorithm=None,
         enable_mtp_training=False,
+        save_engine_weights_interval=None,
     )
     defaults.update(overrides)
     return Namespace(**defaults)

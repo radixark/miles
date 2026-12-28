@@ -8,12 +8,11 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
-from torch.distributed.tensor import DTensor
 from torch.nn.attention.varlen import varlen_attn
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.protocols.module import Module
+from torchtitan.models.common.activation import BinaryActivationFn
+from torchtitan.models.base.module import Module
 
 from miles.backends.torchtitan_utils.models.step5.packed_sequence import PackedSequence
 from miles.kernels.activation.swiglu_fp32 import swiglu_fp32
@@ -224,10 +223,16 @@ class Step5FeedForward(FeedForward):
 
     @dataclass(kw_only=True, slots=True)
     class Config(FeedForward.Config):
+        w1: Linear.Config
+        w2: Linear.Config
+        w3: Linear.Config
         swiglu_limit: float
 
     def __init__(self, config: Config):
-        super().__init__(config)
+        super().__init__()
+        self.w1 = config.w1.build()
+        self.w2 = config.w2.build()
+        self.w3 = config.w3.build()
         self.swiglu_limit = config.swiglu_limit
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -235,27 +240,16 @@ class Step5FeedForward(FeedForward):
         return self.w2(swiglu_fp32(gate_up, limit=self.swiglu_limit))
 
 
-class Step5GroupedExperts(GroupedExperts):
-    """The routed experts with Step5's clamped FP32 SwiGLU."""
-
+class Step5SwiGLU(BinaryActivationFn):
     @dataclass(kw_only=True, slots=True)
-    class Config(GroupedExperts.Config):
+    class Config(BinaryActivationFn.Config):
         swiglu_limit: float
 
     def __init__(self, config: Config):
-        super().__init__(config)
-        self.swiglu_limit = config.swiglu_limit
+        self.limit = config.swiglu_limit
 
-    def forward(self, x_RD: torch.Tensor, num_tokens_per_expert_E: torch.Tensor) -> torch.Tensor:
-        w1_EFD, w2_EDF, w3_EFD = (
-            w.to_local() if isinstance(w, DTensor) else w for w in (self.w1_EFD, self.w2_EDF, self.w3_EFD)
-        )
-        offsets_E = torch.cumsum(num_tokens_per_expert_E, dim=0, dtype=torch.int32)
-        x_RD_bf16 = x_RD.bfloat16()
-        gate_RF = self._grouped_mm(A=x_RD_bf16, B_t=w1_EFD.bfloat16().transpose(-2, -1), offs=offsets_E)
-        up_RF = self._grouped_mm(A=x_RD_bf16, B_t=w3_EFD.bfloat16().transpose(-2, -1), offs=offsets_E)
-        h_RF = swiglu_fp32(torch.cat([gate_RF, up_RF], dim=-1), limit=self.swiglu_limit)
-        return self._grouped_mm(A=h_RF, B_t=w2_EDF.bfloat16().transpose(-2, -1), offs=offsets_E).type_as(x_RD)
+    def _activation_fn(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        return swiglu_fp32(torch.cat([gate, up], dim=-1), limit=self.limit)
 
 
 def _frozen(*shape: int) -> nn.Parameter:

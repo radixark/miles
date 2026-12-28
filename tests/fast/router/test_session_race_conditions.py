@@ -64,7 +64,6 @@ def _router_env(process_fn, *, latency: float = 0.0):
                 backend_url=backend.url,
                 hf_checkpoint=HF_CHECKPOINT,
                 chat_template_path=None,
-                sglang_speculative_algorithm=None,
                 pause_generation_mode="retract",
             )
             server_obj = SessionServer(config)

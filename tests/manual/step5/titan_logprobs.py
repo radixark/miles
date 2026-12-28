@@ -13,6 +13,7 @@ import json
 import torch
 import torch.distributed.checkpoint as dcp
 
+from torchtitan.config.parallelism import ParallelismConfig
 from miles.backends.torchtitan_utils.models.step5 import build_model_config
 from miles.backends.torchtitan_utils.models.step5.layers import Step5RMSNorm
 from miles.backends.torchtitan_utils.models.step5.state_dict_adapter import Step5StateDictAdapter
@@ -20,7 +21,8 @@ from miles.utils.hf_utils.config import load_hf_config
 
 
 def _load(hf_checkpoint: str):
-    config = build_model_config(load_hf_config(hf_checkpoint))
+    hf_config = load_hf_config(hf_checkpoint)
+    config = build_model_config("step5", parallelism=ParallelismConfig(), seq_len=hf_config.text_config.max_position_embeddings, hf_config=hf_config)
     with torch.device("meta"):
         model = config.build()
     model.to_empty(device="cuda")

@@ -14,7 +14,7 @@ from megatron.core.enums import ModelType
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.training.checkpointing import load_checkpoint
 from megatron.training.training import get_model
-from tools.convert_hf_to_torch_dist import add_conversion_args, get_args
+from tools.convert_hf_to_torch_dist import get_args
 
 import miles_plugins.mbridge  # noqa: F401
 from mbridge import AutoBridge
@@ -26,7 +26,6 @@ from miles.utils.logging_utils import configure_logger_raw
 
 
 def _add_parity_args(parser):
-    add_conversion_args(parser)
     parser.add_argument("--golden", required=True, help="output of golden_logprobs.py")
     parser.add_argument("--report", required=True)
     return parser
@@ -94,14 +93,14 @@ def main() -> None:
     _load_weights(model, args)
     model[0].eval()
 
-    golden = torch.load(args.golden)
+    golden = torch.load(args.backend.golden)
     report = []
     for prompt in golden["results"]:
         report.append(_compare(prompt, _logprobs(model[0], prompt["ids"], golden["vocab"])))
         if dist.get_rank() == 0:
             print(json.dumps(report[-1]), flush=True)
     if dist.get_rank() == 0:
-        with open(args.report, "w") as f:
+        with open(args.backend.report, "w") as f:
             json.dump(report, f, indent=2)
     dist.destroy_process_group()
 

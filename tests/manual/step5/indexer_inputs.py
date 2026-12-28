@@ -15,7 +15,7 @@ from megatron.core.utils import get_attr_wrapped_model
 from megatron.training.checkpointing import load_checkpoint
 from megatron.training.training import get_model
 from tokenizers import Tokenizer
-from tools.convert_hf_to_torch_dist import add_conversion_args, get_args
+from tools.convert_hf_to_torch_dist import get_args
 
 import miles_plugins.mbridge  # noqa: F401
 from mbridge import AutoBridge
@@ -35,7 +35,6 @@ class _Captured(Exception):
 
 
 def _add_capture_args(parser):
-    add_conversion_args(parser)
     parser.add_argument("--text-files", nargs="*", default=[], help="glob patterns; one prompt per pattern")
     parser.add_argument("--out", required=True)
     return parser
@@ -45,7 +44,7 @@ def _prompts(args) -> dict[str, list[int]]:
     generator = torch.Generator().manual_seed(20260929)
     prompts = {f"random-{n}": torch.randint(_LOW, _HIGH, (n,), generator=generator).tolist() for n in _RANDOM_LENGTHS}
     tokenizer = Tokenizer.from_file(os.path.join(args.hf_checkpoint, "tokenizer.json"))
-    for index, pattern in enumerate(args.text_files):
+    for index, pattern in enumerate(args.backend.text_files):
         ids = []
         for path in sorted(glob.glob(pattern, recursive=True)):
             with open(path, errors="replace") as f:
@@ -115,9 +114,9 @@ def main() -> None:
     prompts = _prompts(args)
     hidden = {name: _attention_input(model[0], layer, ids) for name, ids in prompts.items()}
     if dist.get_rank() == 0:
-        torch.save({"layer_index": layer.layer_number - 1, "ids": prompts, "hidden": hidden}, args.out)
+        torch.save({"layer_index": layer.layer_number - 1, "ids": prompts, "hidden": hidden}, args.backend.out)
         print(
-            f"wrote {args.out}: layer {layer.layer_number - 1}, "
+            f"wrote {args.backend.out}: layer {layer.layer_number - 1}, "
             + ", ".join(f"{k} {v.shape}" for k, v in hidden.items())
         )
     dist.destroy_process_group()

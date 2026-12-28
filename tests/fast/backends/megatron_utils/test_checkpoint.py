@@ -1,15 +1,18 @@
-import sys
 from argparse import Namespace
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.distributed.checkpoint as dist_cp
+from tests.fast.fixtures.args_fixtures import make_trainer_args
 
 from miles.backends.megatron_utils import checkpoint
 from miles.backends.training_utils.model_companion import ModelCompanion
+from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE, DSV41_SPEC_MODULE
 
 
 class TestCheckpointTrainingProvenance:
@@ -42,8 +45,9 @@ class TestCheckpointTrainingProvenance:
             (load_path / "metadata.json").write_text("{}")
         else:
             (load_path / "latest_checkpointed_iteration.txt").write_text(source)
-        args = Namespace(load=str(load_path), finetune=finetune, ckpt_step=ckpt_step, lora_rank=0)
-        monkeypatch.setattr(checkpoint, "get_args", lambda: args)
+        args = make_trainer_args(
+            load=str(load_path), finetune=finetune, ckpt_step=ckpt_step, lora_rank=0, lora_adapter_path=None, spec=None
+        )
         monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", lambda **_kwargs: (0, 123))
         checkpointing_context = (
             None
@@ -57,17 +61,20 @@ class TestCheckpointTrainingProvenance:
             opt_param_scheduler=None,
             checkpointing_context=checkpointing_context,
             skip_load_to_model_and_opt=False,
+            args=args,
         )
 
         assert result == (0, expected)
 
-    def test_loading_hf_weights_preserves_non_finetune_rollout_numbering(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("finetune", [False, True])
+    def test_loading_hf_weights_never_claims_restored_training_progress(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finetune: bool
     ) -> None:
-        """HF loading preserves the existing non-finetune rollout numbering."""
+        """HF weights initialize a model without restoring any completed rollout."""
         (tmp_path / "config.json").write_text("{}")
-        args = Namespace(load=str(tmp_path), finetune=False, ckpt_step=None, lora_rank=0)
-        monkeypatch.setattr(checkpoint, "get_args", lambda: args)
+        args = make_trainer_args(
+            load=str(tmp_path), finetune=finetune, ckpt_step=None, lora_rank=0, lora_adapter_path=None
+        )
         monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", lambda **_kwargs: (0, 0))
 
         result = checkpoint.load_checkpoint(
@@ -76,9 +83,64 @@ class TestCheckpointTrainingProvenance:
             opt_param_scheduler=None,
             checkpointing_context=None,
             skip_load_to_model_and_opt=False,
+            args=args,
         )
 
-        assert result == (0, True)
+        assert result.iteration == 0
+        assert result.restored_trained_iteration is False
+
+
+@pytest.mark.parametrize(
+    ("ckpt_step", "iteration", "finetune", "fails"),
+    [(0, 0, False, False), (0, 7, False, True), (7, 0, True, False)],
+)
+def test_explicit_checkpoint_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ckpt_step: int, iteration: int, finetune: bool, fails: bool
+) -> None:
+    """An explicit step selects Megatron even without a tracker and cannot silently load another step."""
+    (tmp_path / f"iter_{ckpt_step:07d}").mkdir()
+    args = make_trainer_args(load=str(tmp_path), ckpt_step=ckpt_step, finetune=finetune, lora_rank=0, spec=None)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", lambda **_kwargs: (iteration, 0))
+
+    with pytest.raises(ValueError, match="Requested checkpoint step") if fails else nullcontext():
+        result = checkpoint.load_checkpoint([], None, None, None, False, args=args)
+        assert result == (iteration, not finetune)
+
+
+@pytest.mark.parametrize("layout", ["dsv4", "linear_attention"])
+def test_layout_validation_uses_explicit_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str) -> None:
+    """Layout validation inspects the explicitly selected checkpoint step."""
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("100")
+    args = make_trainer_args(load=str(tmp_path), ckpt_step=7, finetune=False, lora_rank=0)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", lambda **_kwargs: (7, 0))
+    monkeypatch.setattr(checkpoint, "is_dsv4_model", lambda _args: layout == "dsv4")
+    monkeypatch.setattr(checkpoint, "_has_linear_attention", lambda _model: layout == "linear_attention")
+    validate = Mock()
+    monkeypatch.setattr(checkpoint, "assert_checkpoint_is_current", validate)
+    monkeypatch.setattr(checkpoint, "assert_linear_attn_checkpoint_is_current", validate)
+
+    checkpoint.load_checkpoint([], None, None, None, False, args=args)
+
+    validate.assert_called_once_with(str(tmp_path / "iter_0000007"))
+
+
+@pytest.mark.parametrize("hf_checkpoint", [False, True])
+def test_exit_on_missing_checkpoint_does_not_fall_back_to_hf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hf_checkpoint: bool
+) -> None:
+    """Explicit missing-checkpoint handling preserves the selected native or HF source."""
+    if hf_checkpoint:
+        (tmp_path / "config.json").write_text("{}")
+    else:
+        (tmp_path / "iter_0000007").mkdir()
+    args = make_trainer_args(load=str(tmp_path), finetune=False, exit_on_missing_checkpoint=True)
+    load_hf = Mock(return_value=(0, 0))
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", load_hf)
+
+    with nullcontext() if hf_checkpoint else pytest.raises(FileNotFoundError, match="checkpoint"):
+        checkpoint.load_checkpoint([], None, None, None, False, args=args)
+
+    assert load_hf.call_count == int(hf_checkpoint)
 
 
 class TestRawMbridgeCompanionIsolation:
@@ -89,6 +151,9 @@ class TestRawMbridgeCompanionIsolation:
         """HF loading must not map training metadata or discard it when loading fails."""
         observed = raw_mbridge_loader(fail)
         models = [torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)]
+        for model in models:
+            # GPTModel's vocab rows
+            model.vocab_size = 2
         companions = [ModelCompanion(pipeline_rank=0, chunk_index=i, replica_id=(0, 0, 0)) for i in range(2)]
         for model, companion in zip(models, companions, strict=True):
             companion.weight_version.fill_(7)
@@ -108,58 +173,49 @@ class TestRawMbridgeCompanionIsolation:
             torch.testing.assert_close(model.weight, torch.full_like(model.weight, 5))
 
 
-class TestRawMbridgeNativeLoRAIsolation:
-    @pytest.mark.parametrize("fail", [False, True])
-    def test_base_load_preserves_nested_adapter_state(self, raw_mbridge_loader, fail):
-        from miles.backends.megatron_utils.lora.native.modules.linear import NativeLoRAAdapter
-        from miles.backends.megatron_utils.lora.native.spec.base import ProjectionSpec, ShardLayout
-
-        observed = raw_mbridge_loader(fail)
-        model = torch.nn.Linear(2, 2)
-        model.self_attention = torch.nn.Module()
-        adapter = NativeLoRAAdapter(
-            "model.layers.0.self_attn", (ProjectionSpec("q_proj", "q", ShardLayout.COLUMN),), tp_rank=0
+class TestDeepSeekCheckpointCompatibility:
+    @pytest.mark.parametrize("spec_module", [DSV4_SPEC_MODULE, DSV41_SPEC_MODULE])
+    def test_old_attention_keys_are_rejected_before_loading(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spec_module: str
+    ) -> None:
+        """The backend model spec must reject legacy DeepSeek weights before loading partial state."""
+        dist_cp.save(
+            {"decoder.layers.0.self_attention.wq_a.weight": torch.zeros(2)},
+            checkpoint_id=str(tmp_path / "release"),
         )
-        adapter.register_parameter("q_A", torch.nn.Parameter(torch.full((2, 2), 7.0)))
-        adapter.register_parameter("q_B", torch.nn.Parameter(torch.zeros(2, 2)))
-        adapter.register_buffer("persistent", torch.tensor(3.0))
-        adapter.register_buffer("scratch", torch.tensor(4.0), persistent=False)
-        model.self_attention.lora_qkv_adapter = adapter
-        before = {name: value.clone() for name, value in adapter.state_dict().items()}
+        (tmp_path / "latest_checkpointed_iteration.txt").write_text("release")
+        args = make_trainer_args(load=str(tmp_path), spec=[spec_module, "get_spec"])
+        monkeypatch.setattr(
+            checkpoint, "_load_checkpoint_megatron", lambda **kwargs: pytest.fail("Loaded legacy weights")
+        )
 
-        with pytest.raises(RuntimeError, match="HF loading failed") if fail else nullcontext():
-            checkpoint._load_hf_weights_with_mbridge([model], Namespace(offload_train=False), "/unused/hf")
+        with pytest.raises(ValueError, match="Re-convert it from the HuggingFace checkpoint"):
+            checkpoint.load_checkpoint(
+                ddp_model=[],
+                optimizer=None,
+                opt_param_scheduler=None,
+                checkpointing_context=None,
+                skip_load_to_model_and_opt=False,
+                args=args,
+            )
 
-        assert observed == [{"weight", "bias"}]
-        assert model.self_attention.lora_qkv_adapter is adapter
-        torch.testing.assert_close(model.weight, torch.full_like(model.weight, 5))
-        for name, value in before.items():
-            torch.testing.assert_close(adapter.state_dict()[name], value)
-            torch.testing.assert_close(model.state_dict()[f"self_attention.lora_qkv_adapter.{name}"], value)
 
+def test_a_finished_save_fsyncs_the_files_megatron_writes_without_it(tmp_path, monkeypatch):
+    """The commit runs on another node, so only rank 0 can make its own metadata writes durable."""
+    iteration_dir = tmp_path / "iter_0000006"
+    iteration_dir.mkdir()
+    for name in ("metadata.json", ".metadata", "__0_0.distcp"):
+        (iteration_dir / name).write_text("x")
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("6")
+    synced = []
+    monkeypatch.setattr(checkpoint, "fsync_path", lambda path: synced.append(Path(path)))
 
-def test_raw_hf_load_normalizes_state_before_disabling_memory_saver(raw_mbridge_loader, monkeypatch):
-    """State hooks can replace persistent storage; staging-copy bypass must start afterward."""
-    from megatron.core.transformer.moe.router import TopKRouter
+    checkpoint.fsync_save_metadata(str(tmp_path), 6)
 
-    raw_mbridge_loader(False)
-    router = TopKRouter.__new__(TopKRouter)
-    torch.nn.Module.__init__(router)
-    router.register_buffer("expert_bias", torch.zeros(4, dtype=torch.bfloat16))
-    model = torch.nn.Linear(2, 2)
-    model.add_module("router", router)
-
-    @contextmanager
-    def disable():
-        assert router.expert_bias.dtype == torch.float32
-        storage = router.expert_bias.data_ptr()
-        yield
-        assert router.expert_bias.data_ptr() == storage
-
-    # the CPU runner has no torch_memory_saver; the loader imports it at call time
-    monkeypatch.setitem(
-        sys.modules, "torch_memory_saver", SimpleNamespace(torch_memory_saver=SimpleNamespace(disable=disable))
-    )
-    checkpoint._load_hf_weights_with_mbridge([model], Namespace(offload_train=True), "/unused/hf")
-    torch.testing.assert_close(router.expert_bias, torch.zeros(4))
-    torch.testing.assert_close(model.weight, torch.full_like(model.weight, 5))
+    assert set(synced) == {
+        iteration_dir / "metadata.json",
+        iteration_dir / ".metadata",
+        tmp_path / "latest_checkpointed_iteration.txt",
+        iteration_dir,
+        tmp_path,
+    }

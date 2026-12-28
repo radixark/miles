@@ -94,7 +94,8 @@ def _checkpoint_text_keys() -> set[str]:
 def _model_config(**overrides):
     from miles.backends.torchtitan_utils.models.step5 import build_model_config
 
-    return build_model_config(SimpleNamespace(text_config=SimpleNamespace(**{**_TEXT_CONFIG, **overrides})))
+    from torchtitan.config.parallelism import ParallelismConfig
+    return build_model_config("step5", parallelism=ParallelismConfig(), seq_len=1024, hf_config=SimpleNamespace(text_config=SimpleNamespace(**{**_TEXT_CONFIG, **overrides})))
 
 
 def test_the_model_is_sized_from_the_checkpoint_config():
@@ -117,27 +118,29 @@ def test_the_model_is_sized_from_the_checkpoint_config():
     assert (attention.n_heads, attention.n_kv_heads, attention.head_dim) == (64, 4, 192)
     assert model.layers[0].feed_forward.w1.out_features == hf["intermediate_size"]
     moe = model.layers[1].moe
-    assert (moe.num_experts, moe.routed_experts.inner_experts.hidden_dim) == (352, hf["moe_intermediate_size"])
+    assert (moe.num_experts, moe.routed_experts.w13.out_features) == (352, hf["moe_intermediate_size"])
     assert moe.shared_experts.w1.out_features == hf["share_expert_dim"]
-    assert (moe.router.top_k, moe.router.score_func, moe.router.route_norm, moe.router.route_scale) == (
+    assert (moe.router.top_k, type(moe.router.score_func).__qualname__, moe.router.route_norm, moe.router.route_scale) == (
         8,
-        "sigmoid",
+        "Sigmoid.Config",
         True,
         3.0,
     )
-    assert moe.routed_experts.inner_experts.swiglu_limit == moe.shared_experts.swiglu_limit == 7.0
+    assert moe.routed_experts.activation_fn.swiglu_limit == moe.shared_experts.swiglu_limit == 7.0
 
 
 def test_every_trained_tensor_maps_onto_exactly_the_checkpoint_text_keys():
-    from miles.backends.torchtitan_utils.models.step5.state_dict_adapter import from_hf_name, to_hf_name
+    from miles.backends.torchtitan_utils.models.step5.state_dict_adapter import Step5StateDictAdapter
 
     config = _model_config()
     with torch.device("meta"):
         model = config.build()
-    names = list(model.state_dict())
-    hf_names = [to_hf_name(name) for name in names]
-    assert set(hf_names) == _checkpoint_text_keys()
-    assert [from_hf_name(name) for name in hf_names] == names
+    adapter = Step5StateDictAdapter(config, None)
+    state = model.state_dict()
+    hf = adapter.to_hf(state)
+    assert set(hf) == _checkpoint_text_keys()
+    restored = adapter.from_hf(hf)
+    assert {k: v.shape for k, v in restored.items()} == {k: v.shape for k, v in state.items()}
 
 
 def test_a_checkpoint_variant_the_package_does_not_implement_is_refused():
@@ -205,3 +208,15 @@ def test_context_parallel_window_spans_give_each_query_exactly_its_window(window
                 document_start = max(b for b in bounds if b <= position)
                 assert aligned == position
                 assert visible == set(range(max(document_start, position - window + 1), position + 1))
+
+
+def test_routed_gate_and_up_keep_their_expert_axis_and_order():
+    from miles.backends.torchtitan_utils.models.step5.state_dict_adapter import Step5StateDictAdapter
+
+    adapter = Step5StateDictAdapter(_model_config(), None)
+    name = "layers.1.moe.routed_experts.w13.weight"
+    weights = torch.arange(2 * 2 * 3 * 4).reshape(2, 2, 3, 4)
+    hf = adapter.to_hf({name: weights})
+    torch.testing.assert_close(hf["model.layers.1.moe.gate_proj.weight"], weights[:, 0])
+    torch.testing.assert_close(hf["model.layers.1.moe.up_proj.weight"], weights[:, 1])
+    torch.testing.assert_close(adapter.from_hf(hf)[name], weights)

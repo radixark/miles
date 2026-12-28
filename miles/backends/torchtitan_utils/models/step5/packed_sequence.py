@@ -11,8 +11,8 @@ import torch
 import torch.distributed as dist
 from torch.distributed._functional_collectives import all_gather_single_autograd
 from torch.distributed.device_mesh import DeviceMesh
-from torchtitan.distributed.context_parallel import cp_shard
-from torchtitan.models.common.attention import VarlenMetadata, create_varlen_metadata_for_document
+from torchtitan.distributed.context_parallel import HeadTailCPLoadBalancer
+from torchtitan.models.common.attention import VarlenAttentionMetadata, create_varlen_metadata_for_document
 
 
 @dataclass(frozen=True)
@@ -25,11 +25,17 @@ class ContextParallelLayout:
     restore_indices: torch.Tensor
 
     @classmethod
-    def build(cls, mesh: DeviceMesh, *, load_balancer: str, seq_len: int, device) -> "ContextParallelLayout":
+    def build(cls, mesh: DeviceMesh, *, load_balancer: HeadTailCPLoadBalancer.Config | None, seq_len: int, device) -> "ContextParallelLayout":
         group = mesh.get_group()
-        sequence_order = torch.arange(seq_len, device=device).unsqueeze(0)
-        (local,), _ = cp_shard(mesh, (sequence_order,), None, load_balancer)
-        local_indices = local.flatten()
+        order = torch.arange(seq_len, device=device)
+        size, rank = mesh.size(), mesh.get_local_rank()
+        if load_balancer is None:
+            local_indices = order.view(size, -1)[rank]
+        elif isinstance(load_balancer, HeadTailCPLoadBalancer.Config):
+            chunks = order.view(2 * size, -1)
+            local_indices = torch.cat((chunks[rank], chunks[-rank - 1]))
+        else:
+            raise NotImplementedError("Step5 needs contiguous or head-tail context parallelism")
         return cls(
             group=group,
             local_indices=local_indices,
@@ -44,7 +50,7 @@ class PackedSequence:
     the spans are the documents themselves)."""
 
     cu_seqlens: torch.Tensor
-    window: VarlenMetadata
+    window: VarlenAttentionMetadata
     window_key_indices: torch.Tensor | None = None
     cp_layout: ContextParallelLayout | None = None
 
@@ -73,17 +79,17 @@ def build_packed_sequence(
 ) -> PackedSequence:
     """``positions`` ``[1, T]`` restart at 0 on each document; ``window`` keys end at the query, inclusive."""
     if cp_layout is None:
-        masks = create_varlen_metadata_for_document(positions, include_host_offsets=True)
+        masks = create_varlen_metadata_for_document(positions.flatten())
         return PackedSequence(cu_seqlens=masks.cu_seq_q, window=masks)
     with torch.no_grad():
         gathered = _gather_tokens(positions.flatten(), cp_layout.group)
         positions = gathered.index_select(0, cp_layout.restore_indices).unsqueeze(0)
-    masks = create_varlen_metadata_for_document(positions, include_host_offsets=True)
+    masks = create_varlen_metadata_for_document(positions.flatten())
     query_spans, key_spans = _window_spans(masks.cu_seq_q, cp_layout.local_indices, window=window)
     device = positions.device
     return PackedSequence(
         cu_seqlens=masks.cu_seq_q,
-        window=VarlenMetadata(
+        window=VarlenAttentionMetadata(
             cu_seq_q=_offsets(query_spans, device),
             cu_seq_k=_offsets(key_spans, device),
             max_q=max(end - start for start, end in query_spans),

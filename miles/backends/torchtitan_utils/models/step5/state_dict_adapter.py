@@ -14,7 +14,7 @@ from safetensors import safe_open
 from torch.distributed.checkpoint import HuggingFaceStorageReader
 from torch.distributed.checkpoint.planner import ReadItem
 from torch.distributed.checkpoint.quantized_hf_storage import QuantizedHuggingFaceStorageReader
-from torchtitan.protocols.state_dict_adapter import StateDictAdapter
+from torchtitan.models.base.state_dict_adapter import StateDictAdapter
 
 from miles_plugins.models.step5.region_selector import CHECKPOINT_NAMES as INDEXER_CHECKPOINT_NAMES
 
@@ -40,9 +40,9 @@ _LAYER = {
     "moe.shared_experts.w1.weight": "share_expert.gate_proj.weight",
     "moe.shared_experts.w3.weight": "share_expert.up_proj.weight",
     "moe.shared_experts.w2.weight": "share_expert.down_proj.weight",
-    "moe.routed_experts.inner_experts.w1_EFD": "moe.gate_proj.weight",
-    "moe.routed_experts.inner_experts.w3_EFD": "moe.up_proj.weight",
-    "moe.routed_experts.inner_experts.w2_EDF": "moe.down_proj.weight",
+    "moe.routed_experts.w1_EFD": "moe.gate_proj.weight",
+    "moe.routed_experts.w3_EFD": "moe.up_proj.weight",
+    "moe.routed_experts.w2.weight": "moe.down_proj.weight",
 }
 
 _TITAN_LAYER = re.compile(r"layers\.(\d+)\.(.+)")
@@ -71,14 +71,16 @@ def from_hf_name(name: str) -> str:
 
 class Step5StateDictAdapter(StateDictAdapter):
     def to_hf(self, state_dict: dict) -> dict:
-        return {to_hf_name(name): tensor for name, tensor in state_dict.items()}
+        logical = self._native_fused_linears_to_hf(state_dict, split_routed_experts=True)
+        return {to_hf_name(name): tensor for name, tensor in logical.items()}
 
     def from_hf(self, hf_state_dict: dict) -> dict:
-        return {from_hf_name(name): tensor for name, tensor in hf_state_dict.items()}
+        logical = {from_hf_name(name): tensor for name, tensor in hf_state_dict.items()}
+        return self._native_fused_linears_from_hf(logical, fuse_routed_experts=True)
 
-    def get_hf_storage_reader(self, path: str, from_quantized: bool = False) -> HuggingFaceStorageReader:
+    def get_hf_storage_reader(self, path: str, from_quantized: bool = False, *, thread_count: int | None = None) -> HuggingFaceStorageReader:
         # the released checkpoint is quantized whether or not the trainer was told so
-        return PackedFp8StorageReader(path)
+        return PackedFp8StorageReader(path, thread_count=1 if thread_count is None else thread_count)
 
 
 class PackedFp8StorageReader(QuantizedHuggingFaceStorageReader):

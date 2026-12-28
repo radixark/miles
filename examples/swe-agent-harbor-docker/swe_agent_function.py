@@ -60,9 +60,21 @@ def _get_agent_server_client() -> httpx.AsyncClient:
     if _agent_server_client is None:
         socket_options = [
             (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
-            (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPIDLE", 4), 60),
-            (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPINTVL", 5), 30),
-            (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPCNT", 6), 5),
+            (
+                socket.IPPROTO_TCP,
+                getattr(socket, "TCP_KEEPIDLE", 4),
+                60,
+            ),  # config-access-exempt: TCP keepalive constant names vary across supported host platforms
+            (
+                socket.IPPROTO_TCP,
+                getattr(socket, "TCP_KEEPINTVL", 5),
+                30,
+            ),  # config-access-exempt: TCP keepalive constant names vary across supported host platforms
+            (
+                socket.IPPROTO_TCP,
+                getattr(socket, "TCP_KEEPCNT", 6),
+                5,
+            ),  # config-access-exempt: TCP keepalive constant names vary across supported host platforms
         ]
         # httpx ignores AsyncClient(limits=...) when transport= is given, so the pool
         # limits must live on the transport. Each in-flight trial holds one connection
@@ -84,6 +96,7 @@ async def run(
     prompt: Any,
     request_kwargs: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    api_key: str | None = None,
     **kwargs,
 ) -> dict[str, Any] | None:
     """Run a single task instance via the Harbor agent server."""
@@ -107,6 +120,8 @@ async def run(
         "model": f"openai/{model_name}",
         "sampling_params": request_kwargs,
     }
+    if api_key:
+        request["api_key"] = api_key
 
     max_seq_len = metadata.get("max_seq_len")
     if max_seq_len is not None:
@@ -155,9 +170,13 @@ async def abort(args) -> None:
     """
     agent_server_url = os.getenv("AGENT_SERVER_URL", os.getenv("SWE_AGENT_URL"))
 
-    instances = getattr(args, "session_server_instances", None) or []
+    instances = (
+        getattr(args, "session_server_instances", None) or []
+    )  # config-access-exempt: abort accepts parent configs with instance lists and legacy child configs with only a singular id
     instance_ids = {instance.instance_id for instance in instances if instance.instance_id}
-    singular = getattr(args, "session_server_instance_id", None)  # back-compat / child path
+    singular = getattr(
+        args, "session_server_instance_id", None
+    )  # back-compat / child path  # config-access-exempt: legacy child configs carry a singular id absent from the parent SessionConfig
     if singular:
         instance_ids.add(singular)
 

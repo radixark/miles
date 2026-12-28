@@ -18,6 +18,7 @@ from miles.utils import logging_utils
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.logging_utils import configure_logger, configure_strict_async_warnings
 from miles.utils.workers.ray_worker_manager import RayWorkerManager
+from miles.utils.workers.worker_manager.core import WorkerManager
 
 SPECS_PACKAGE = "miles.ray.specs"
 
@@ -32,7 +33,7 @@ def _worker_class_paths() -> list[str]:
             if name.endswith("_WORKER_CLASS"):
                 paths.add(value)
             elif name.endswith("_CLASSES") and isinstance(value, dict):
-                paths.update(value.values())
+                paths.update(path for path in value.values() if isinstance(path, str))
 
     assert paths, f"no worker classes found in {SPECS_PACKAGE}"
     return sorted(paths)
@@ -64,7 +65,7 @@ class TestConfigureLogger:
 
     def _configure(self, **overrides) -> None:
         configure_logger(
-            argparse.Namespace(save_debug_event_data=None),
+            argparse.Namespace(save_debug_event_data=None, ci_test=False, ci_disable_config_snapshot=False),
             source=SimpleProcessIdentity(component="main"),
             **overrides,
         )
@@ -153,7 +154,7 @@ class TestServedWorkerLogging:
         [
             ("miles.ray.rollout.inference_controller", "inference_controller"),
             ("miles.ray.rollout.rollout_executor", "rollout_executor"),
-            ("miles.utils.workers.ray_worker_manager", "worker_manager"),
+            (WorkerManager.__module__, "worker_manager"),
         ],
     )
     def test_each_process_names_itself_as_the_component_it_is(self, module_path: str, component: str) -> None:
