@@ -15,8 +15,8 @@ source /sgl-workspace/sglang/benchmark/tpu/common_env.sh && SGLANG_TPU_SHARED_SL
   --base-gpu-id 4
   --gpu-id-step 1
   --mem-fraction-static 0.7
-  --max-running-requests 128
-  --torch-compile-max-bs 128
+  --max-running-requests 32
+  --torch-compile-max-bs 32
   --ep-size 4
   --tpu-compile-tokens 128 256 512 1024 2048
   --host 0.0.0.0
