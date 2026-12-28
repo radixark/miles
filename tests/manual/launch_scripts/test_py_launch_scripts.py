@@ -76,6 +76,7 @@ _SCRIPTS_WHOSE_DEFAULTS_ARE_UNSUPPORTED: dict[str, Callable[[Path], dict[str, ob
     "scripts/run_nemotron_3_ultra_550b_a55b.py": lambda sandbox: {
         "model_name": "NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16-4layer"
     },
+    "scripts/run_step5.py": lambda sandbox: {"model_dir": str(sandbox / "models")},
     "scripts/tpu/run_multislice_tpu_sync.py": lambda _sandbox: {
         "head_ip": "10.0.0.1",
         "rollout_hosts": "10.0.1.1",
