@@ -166,6 +166,16 @@ class RolloutRelatedConfig(BaseConfig):
             ),
         ),
     ] = None
+    custom_sample_context_path: A[
+        CustomFunctionConfig | None,
+        Arg(
+            help=(
+                "Dotted path of a function (state, sample, evaluation) returning an async context manager. Each "
+                "sample's generation and reward run inside it, so it can hold a resource from before the "
+                "generation until the sample is graded."
+            ),
+        ),
+    ] = None
 
     # update weight
     rollout_routed_expert_format: A[

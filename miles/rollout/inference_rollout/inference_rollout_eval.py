@@ -8,11 +8,7 @@ from tqdm import tqdm
 
 from miles.rollout.base_types import stamp_kv_cache_namespace
 from miles.rollout.generate_utils.generate_endpoint_utils import router_routes_by_key
-from miles.rollout.inference_rollout.inference_rollout_common import (
-    GenerateState,
-    compute_sampling_params,
-    generate_and_rm,
-)
+from miles.rollout.inference_rollout.inference_rollout_common import GenerateState, compute_sampling_params, run_sample
 from miles.utils.data import Dataset
 from miles.utils.eval_config import EvalDatasetConfig
 from miles.utils.misc import as_completed_async
@@ -109,7 +105,7 @@ async def eval_rollout_single_dataset(
                 sampling_params["sampling_seed"] = args.rollout_seed + j
             tasks.append(
                 asyncio.create_task(
-                    generate_and_rm(
+                    run_sample(
                         state,
                         sample,
                         sampling_params=sampling_params,

@@ -23,6 +23,7 @@ from miles.rollout.generate_utils.generate_endpoint_utils import apply_sample_ma
 from miles.rollout.inference_rollout.compatibility import load_generate_function
 from miles.rollout.rm_hub import async_rm, batched_async_rm
 from miles.utils.async_utils import DynamicLimitSemaphore
+from miles.utils.function_registry import load_function
 from miles.utils.lifecycle import TrajectoryLifecycle
 from miles.utils.output_store.dropped import record_dropped_samples
 from miles.utils.processing_utils import load_processor, load_tokenizer
@@ -54,6 +55,7 @@ class GenerateState:
 
         self.generate_function = load_generate_function(args.custom_generate_function_path) or generate
         self.sample_generate_functions: dict[str, Any] = {}
+        self.sample_context = load_function(args.custom_sample_context_path)
 
         self.reset()
 
@@ -67,6 +69,16 @@ class GenerateState:
 
     def reset(self) -> None:
         self.aborted = False
+
+
+async def run_sample(
+    state: GenerateState, sample: Sample, sampling_params: dict[str, Any], evaluation: bool = False
+) -> Sample | list[Sample]:
+    """Generate and grade one sample, inside ``--custom-sample-context-path``'s context when one is set."""
+    if state.sample_context is None:
+        return await generate_and_rm(state, sample, sampling_params, evaluation=evaluation)
+    async with state.sample_context(state, sample, evaluation):
+        return await generate_and_rm(state, sample, sampling_params, evaluation=evaluation)
 
 
 async def generate_and_rm(
@@ -182,7 +194,7 @@ async def generate_and_rm_group(
         current_sampling_params = sampling_params.copy()
         if args.sglang.common_value("enable_deterministic_inference"):
             current_sampling_params["sampling_seed"] = args.rollout_seed + idx
-        task = asyncio.create_task(generate_and_rm(state, sample, current_sampling_params, evaluation=evaluation))
+        task = asyncio.create_task(run_sample(state, sample, current_sampling_params, evaluation=evaluation))
         if sample_done_callback is not None:
             # fires on success, exception, and cancellation, so in-flight accounting is conserved
             task.add_done_callback(lambda _task: sample_done_callback())
