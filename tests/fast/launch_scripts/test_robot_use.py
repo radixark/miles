@@ -54,7 +54,7 @@ def test_custom_checkpoint_uses_explicit_qwen4_profile(submit):
     argv, _ = submit(coder, **model, async_train="fully", extra_args="--ref-load /converted")
     assert any(arg.endswith("/train_async.py") for arg in argv)
     for flag, value in {
-        "--custom-model-provider-path": "miles_plugins.models.qwen3_8_next.model_provider.qwen4_mm_model_provider",
+        "--custom-model-provider-path": "miles_plugins.models.qwen3_8_next.mm_towers.qwen4_mm_model_provider",
         "--tito-model": "qwen4exp",
         "--model-name": "qwen4_exp",
         "--expert-model-parallel-size": "4",

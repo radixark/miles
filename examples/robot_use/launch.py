@@ -34,7 +34,7 @@ _QWEN35 = _Profile(
 )
 _QWEN4 = _Profile(
     "qwen4exp",
-    "miles_plugins.models.qwen3_8_next.model_provider.qwen4_mm_model_provider",
+    "miles_plugins.models.qwen3_8_next.mm_towers.qwen4_mm_model_provider",
     # One THD sequence per microbatch keeps the PLE and mRoPE boundaries aligned.
     "--expert-model-parallel-size {train_gpus} --expert-tensor-parallel-size 1 "
     "--micro-batch-size 1 --grad-reduce-in-bf16 --no-rope-fusion "
