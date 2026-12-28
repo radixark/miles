@@ -23,10 +23,15 @@ _GET_REQUEST_TIMEOUT_SECONDS = 30.0
 _CREATE_REQUEST_TIMEOUT_SECONDS = 60.0
 
 
+def ci_selector(ci_runner: str) -> str:
+    """The label a CI release carries, which is also the selector that finds that runner's releases."""
+    return f"{CI_LABEL}={ci_runner}"
+
+
 class Helm:
     @staticmethod
-    def run_raw(*arguments: str) -> subprocess.CompletedProcess[str]:
-        return run_process(["helm", *arguments], capture_output=True, check=False)
+    def run_raw(*arguments: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        return run_process(["helm", *arguments], capture_output=True, check=False, timeout=timeout)
 
     @staticmethod
     def upgrade(
@@ -35,15 +40,20 @@ class Helm:
         namespace: str,
         chart: str | Path,
         values_files: list[str | Path],
-        ci_run: bool,
+        ci_runner: str,
+        timeout: float | None = None,
     ) -> None:
-        _run(Helm.upgrade_command(release, namespace, chart, values_files, ci_run=ci_run), capture_output=False)
+        _run(
+            Helm.upgrade_command(release, namespace, chart, values_files, ci_runner=ci_runner),
+            capture_output=False,
+            timeout=timeout,
+        )
 
     @staticmethod
     def render_upgrade(*, release: str, namespace: str, chart: str | Path, values_files: list[str | Path]) -> Manifest:
         rendered = _run(
             [
-                *Helm.upgrade_command(release, namespace, chart, values_files, ci_run=False),
+                *Helm.upgrade_command(release, namespace, chart, values_files, ci_runner=""),
                 "--dry-run",
                 "--output",
                 "json",
@@ -78,9 +88,12 @@ class Helm:
         return _run(command, capture_output=True).stdout
 
     @staticmethod
-    def get_manifest(release: str, namespace: str) -> Manifest | None:
+    def get_manifest(release: str, namespace: str, *, timeout: float | None = None) -> Manifest | None:
         listed = run_process(
-            ["helm", "get", "manifest", release, "--namespace", namespace], capture_output=True, check=False
+            ["helm", "get", "manifest", release, "--namespace", namespace],
+            capture_output=True,
+            check=False,
+            timeout=timeout,
         )
         if listed.returncode == 0:
             return Manifest.parse(listed.stdout, namespace=namespace)
@@ -111,8 +124,8 @@ class Helm:
         _run(["helm", "uninstall", release, "--namespace", namespace], capture_output=False)
 
     @staticmethod
-    def uninstall_if_present(*, release: str, namespace: str) -> None:
-        result = Helm.run_raw("uninstall", release, "--namespace", namespace)
+    def uninstall_if_present(*, release: str, namespace: str, timeout: float | None = None) -> None:
+        result = Helm.run_raw("uninstall", release, "--namespace", namespace, timeout=timeout)
         if result.returncode == 0:
             return
 
@@ -126,11 +139,11 @@ class Helm:
 
     @staticmethod
     def upgrade_command(
-        release: str, namespace: str, chart: str | Path, values_files: list[str | Path], *, ci_run: bool
+        release: str, namespace: str, chart: str | Path, values_files: list[str | Path], *, ci_runner: str
     ) -> list[str]:
         command = ["helm", "upgrade", "--install", release, str(chart), "--namespace", namespace]
-        if ci_run:
-            command += ["--labels", f"{CI_LABEL}=true"]
+        if ci_runner:
+            command += ["--labels", ci_selector(ci_runner)]
         for values_file in values_files:
             command += ["--values", str(values_file)]
         return command
@@ -188,6 +201,7 @@ class Kubectl:
         namespace: str,
         selector: str | None = None,
         field_selector: str | None = None,
+        timeout: float | None = None,
     ) -> _ModelT | None:
         command = ["get", kind]
         if name is not None:
@@ -197,7 +211,10 @@ class Kubectl:
             command += ["--selector", selector]
         if field_selector is not None:
             command += ["--field-selector", field_selector]
-        result = Kubectl._run(command, timeout=_GET_REQUEST_TIMEOUT_SECONDS)
+        result = Kubectl._run(
+            command,
+            timeout=_GET_REQUEST_TIMEOUT_SECONDS if timeout is None else min(_GET_REQUEST_TIMEOUT_SECONDS, timeout),
+        )
         if result.returncode != 0:
             raise RuntimeError(f"kubectl get {kind} failed with code {result.returncode}: {result.stderr.strip()}")
         if not result.stdout.strip():
@@ -279,8 +296,8 @@ def _compute_helm_args(values: dict[str, Any]) -> list[str]:
     return arguments
 
 
-def _run(command: list[str], capture_output: bool) -> subprocess.CompletedProcess[str]:
-    return run_process(command, capture_output=capture_output, check=True)
+def _run(command: list[str], capture_output: bool, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    return run_process(command, capture_output=capture_output, check=True, timeout=timeout)
 
 
 def _locked_dependency_names(chart: str | Path) -> list[str]:

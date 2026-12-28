@@ -10,6 +10,7 @@ Verifies that silent failures are caught:
 """
 
 from argparse import Namespace
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 from dataclasses import dataclass
 from unittest.mock import MagicMock, Mock, patch
 
@@ -46,6 +47,7 @@ class _FakeEngineResult:
 
 def _make_args(**overrides):
     defaults = dict(
+        sglang=make_sglang_config(attn_dp_size=1),
         lora_rank=32,
         lora_alpha=32,
         lora_dropout=0.0,
@@ -57,8 +59,8 @@ def _make_args(**overrides):
         actor_num_nodes=1,
         actor_num_gpus_per_node=1,
         pause_generation_mode="retract",
-        sglang_speculative_algorithm=None,
         enable_mtp_training=False,
+        save_engine_weights_interval=None,
     )
     defaults.update(overrides)
     return Namespace(**defaults)

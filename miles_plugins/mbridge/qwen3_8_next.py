@@ -11,7 +11,7 @@ from mbridge.core import register_model
 from miles_plugins.mbridge.qwen3_5 import Qwen3_5Bridge
 
 
-@register_model(["qwen3.8_next", "qwen3_8_next", "qwen4_exp"])
+@register_model(["qwen3.8_next", "qwen3_8_next", "qwen4_exp", "qwen4_moe"])
 class Qwen38NextBridge(Qwen3_5Bridge):
     """Weight mapping + Megatron config for Qwen3.8-Next."""
 
@@ -200,7 +200,9 @@ class Qwen38NextBridge(Qwen3_5Bridge):
         if not torch.cuda.is_available():
             return super()._weight_to_mcore_format(mcore_weights_name, hf_weights)
 
-        cache = getattr(self, "_gpu_weight_cache", None)
+        cache = getattr(
+            self, "_gpu_weight_cache", None
+        )  # config-access-exempt: the GPU weight cache is created lazily
         if cache is None:
             cache = self._gpu_weight_cache = {}
 
@@ -269,5 +271,6 @@ class Qwen38NextBridge(Qwen3_5Bridge):
         config.qwen3_8_next_indexer_kv_heads = text_config.indexer_kv_heads
 
         config.qwen3_8_next_no_block_layernorms = True
+        config.qwen3_8_next_kv_fp4_quant = self.hf_config.model_type == "qwen4_moe"
 
         return config

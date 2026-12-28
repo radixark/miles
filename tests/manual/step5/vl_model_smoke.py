@@ -16,7 +16,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.training.checkpointing import load_checkpoint
 from megatron.training.training import get_model
 from PIL import Image
-from tools.convert_hf_to_torch_dist import add_conversion_args, get_args
+from tools.convert_hf_to_torch_dist import get_args
 
 import miles_plugins.mbridge  # noqa: F401
 from mbridge import AutoBridge
@@ -77,7 +77,7 @@ def _check_tower_is_hidden(args, model, vl_model: Step5VLModel) -> dict:
     assert not any(key.startswith(("vision_model.", "vit_", "_vision")) for key in vl_model.state_dict())
     synced = [name for name, _ in named_params_and_buffers(args, model)]
     assert not any("vision" in name or "vit_" in name for name in synced)
-    if args.tensor_model_parallel_size == 1:  # the converter expects TP-gathered weights
+    if args.backend.tensor_model_parallel_size == 1:  # the converter expects TP-gathered weights
         for name, param in named_params_and_buffers(args, model):
             convert_step5_to_hf(args, name, param)
     assert all(not param.requires_grad for param in tower.parameters())
@@ -214,7 +214,7 @@ def main() -> None:
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     dist.init_process_group(backend="nccl", device_id=torch.device(f"cuda:{local_rank}"))
-    args = get_args(add_conversion_args)
+    args = get_args()
     init(args)
 
     allocated = torch.cuda.memory_allocated()

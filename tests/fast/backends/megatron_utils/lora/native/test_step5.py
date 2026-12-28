@@ -14,6 +14,7 @@ from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.hf_adapter import export_lora_hf_named, load_lora_adapter_hf
 from miles.backends.megatron_utils.lora.native.merge import merge_lora_into_weights
 from miles.backends.megatron_utils.lora.native.modules.moe import _grouped_linear
+from miles.backends.megatron_utils.lora.native.modules.linear import iter_adapters
 from miles.backends.megatron_utils.lora.native.naming import ConverterNaming
 from miles.backends.megatron_utils.lora.native.registry import (
     MODEL_SPECS,
@@ -160,7 +161,7 @@ def test_export_names_match_the_hf_projections(tmp_path):
     model = _rank_attention(base, tp_size=1, tp_rank=0)
     load_lora_adapter_hf([model], str(tmp_path))
 
-    exported = dict(export_lora_hf_named([model]))
+    exported = dict(export_lora_hf_named(iter_adapters([model])))
     assert set(exported) == set(adapter)
     for name, tensor in exported.items():
         torch.testing.assert_close(tensor.float(), adapter[name], rtol=1e-2, atol=1e-2)
@@ -208,7 +209,7 @@ def test_converter_names_qkv_gate_dense_and_shared_expert_hosts():
         mlp__shared_experts__linear_fc2__weight=((HIDDEN, 3), 1),
     )
     dense = _layer(1, mlp__linear_fc1__weight=((10, HIDDEN), 0))
-    naming = ConverterNaming(args, "step5", tp_size=2, is_hf_name=lambda _name: True)
+    naming = ConverterNaming(SimpleNamespace(backend=args), "step5", tp_size=2, is_hf_name=lambda _name: True)
 
     def prefix(layer, path, leaves):
         owner = layer
@@ -238,7 +239,7 @@ def _step5_vl_config(moe_layer_list=(1, 2, 3)):
 
 def _resolve(hf_config, targets, *, experts_shared_outer_loras=True):
     return resolve_adapter_targets(
-        hf_config, targets, hf_modules=[], lora_type="lora", experts_shared_outer_loras=experts_shared_outer_loras
+        hf_config, targets, hf_modules=[], lora_type="canonical_lora", experts_shared_outer_loras=experts_shared_outer_loras
     )
 
 
@@ -315,7 +316,7 @@ def test_converter_names_the_grouped_expert_hosts(tmp_path):
     assert not is_hf_name("model.layers.3.moe.experts.7.w2.weight")
 
     args = SimpleNamespace(tensor_model_parallel_size=2)
-    naming = ConverterNaming(args, "step5", tp_size=2, is_hf_name=is_hf_name)
+    naming = ConverterNaming(SimpleNamespace(backend=args), "step5", tp_size=2, is_hf_name=is_hf_name)
     experts = layer.mlp.experts
     assert naming.block_prefix(layer, experts.linear_fc1.weight0, ["gate_proj", "up_proj"]) == (
         "model.layers.3.moe.experts."
@@ -386,6 +387,8 @@ def _rank_moe(base, ep_rank, ep_size):
     moe.experts.num_local_experts = NUM_EXPERTS // ep_size
     moe.experts.linear_fc1 = _GroupedLinear(base["fc1"][local])
     moe.experts.linear_fc2 = _GroupedLinear(base["fc2"][local])
+    for weight in moe.experts.parameters():
+        weight.allreduce = ep_size == 1
     assert STEP5.experts.attach(moe, None, named(_context(1, 0), EXPERT_PREFIX)) == 2
     return moe, local
 
@@ -435,7 +438,7 @@ def test_expert_export_round_trips_under_hf_names(tmp_path, _ep):
     moe, _ = _rank_moe(_expert_base(), 0, 1)
     load_lora_adapter_hf([moe], str(tmp_path))
 
-    exported = dict(export_lora_hf_named([moe]))
+    exported = dict(export_lora_hf_named(iter_adapters([moe])))
     assert set(exported) == set(adapter)
     for name, tensor in exported.items():
         assert tensor.shape == adapter[name].shape, name
