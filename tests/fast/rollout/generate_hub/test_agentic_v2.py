@@ -431,7 +431,9 @@ async def test_agent_failure_retries_whole_group_without_reward(monkeypatch, ses
     prompt_group = [Sample(index=i, prompt="same task") for i in range(8)]
     group = [output] + [Sample(status=Sample.Status.COMPLETED, reward=0.0) for _ in range(7)]
     recycled = []
-    buffer = DefaultDataBuffer(DataBufferConstructorInput(args=inp.args, unused_handler_fn=lambda group, reason: recycled.append(group)))
+    buffer = DefaultDataBuffer(
+        DataBufferConstructorInput(args=inp.args, unused_handler_fn=lambda group, reason: recycled.append(group))
+    )
     entry = DataBufferInput(prompt_group=prompt_group, group=group)
     await buffer.put(entry)
     metrics = buffer.get_metrics()

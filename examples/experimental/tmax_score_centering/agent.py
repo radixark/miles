@@ -250,7 +250,9 @@ async def run(base_url: str, prompt: list[dict], request_kwargs: dict, metadata:
     result = await asyncio.wait_for(trial.run(), timeout=timeout)
     verdict = trial_result_to_metadata(result)
     verdict["trial_dir"] = str(trial.paths.trial_dir)
-    has_eval_verdict = evaluation and bool(getattr(result.verifier_result, "rewards", None))  # config-access-exempt: Harbor may omit verifier rewards
+    has_eval_verdict = evaluation and bool(
+        getattr(result.verifier_result, "rewards", None)
+    )  # config-access-exempt: Harbor may omit verifier rewards
     if verdict["exit_status"] != "Submitted" and not has_eval_verdict:
         raise RuntimeError(f"TMax trial failed: {verdict}")
     agent_result = json.loads((trial.paths.trial_dir / "agent" / "tmax.json").read_text())
