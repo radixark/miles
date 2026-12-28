@@ -284,10 +284,21 @@ def _kv_head_repeat(n_kv_heads: int, cp: int) -> int:
     return cp // math.gcd(n_kv_heads, cp)
 
 
+# this rank's CP rank as an int64 [1] tensor, set once by the trainer. Module-level so torch.compile lifts it as a graph
+# input: every CP rank then compiles one program, where a Python int would bake the rank into each rank's own program
+_cp_rank_I: torch.Tensor | None = None
+
+
+def set_cp_rank(rank: int, device: torch.device) -> None:
+    global _cp_rank_I
+    _cp_rank_I = torch.tensor([rank], dtype=torch.int64, device=device)
+
+
 def _cp_local_share(x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
     """This CP rank's slice of a per-head parameter every rank holds whole; its gradient reaches only this slice, and
     the data-parallel gradient reduction sums the ranks' slices."""
-    return x.chunk(group.size())[group.rank()]
+    chunks = x.reshape(group.size(), x.shape[0] // group.size(), *x.shape[1:])
+    return chunks.index_select(0, _cp_rank_I).squeeze(0)
 
 
 def _cp_all_to_all(x: torch.Tensor, group: dist.ProcessGroup, *, split_dim: int, concat_dim: int) -> torch.Tensor:

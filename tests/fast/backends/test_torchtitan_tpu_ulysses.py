@@ -49,6 +49,7 @@ def use_dense_kernel(config) -> None:
     config.TpuFlashInnerAttention.__init__ = lambda self, _config: config.InnerAttention.__init__(self)
     config.TpuFlashInnerAttention.forward = _dense_segment_causal_attention
     config.spmd_mesh_group = lambda axis: torch.distributed.group.WORLD
+    config.set_cp_rank(torch.distributed.get_rank(), torch.device("cpu"))
 
 
 def _worker(rank: int, world_size: int, port: int) -> None:

@@ -74,6 +74,7 @@ def _gdn_worker(rank: int, world_size: int, port: int) -> None:
     from miles.backends.torchtitan_utils import config
 
     config.spmd_mesh_group = lambda axis: dist.group.WORLD
+    config.set_cp_rank(rank, torch.device("cpu"))
     tensors, grad_out = _gdn_inputs()
     segment_ids = config.TpuGatedDeltaInnerAttention.Config().build_attention_metadata(_positions())
     whole = config.TpuGatedDeltaInnerAttention.Config().build()
