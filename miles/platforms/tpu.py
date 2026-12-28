@@ -35,6 +35,7 @@ class TpuPlatform(Platform):
     rollout_kv_cache_dtype = "bfloat16"
     titan_fp8_rowwise = True
     titan_params_on_device = True
+    titan_gated_delta_context_parallel = True
     titan_auto_skip_actor_forward_only = True
     ray_accelerator_resource = "TPU"
 

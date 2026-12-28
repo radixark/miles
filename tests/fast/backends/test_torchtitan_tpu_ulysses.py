@@ -44,15 +44,18 @@ def _forward_backward(attention, q, k, v, grad_out, segment_ids):
     return out.detach(), q.grad, k.grad, v.grad
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
-    init_gloo(rank, world_size, port=port)
-    from miles.backends.torchtitan_utils import config
-
-    # the kernel needs jax and torch_tpu; the CP plumbing around it does not
+def use_dense_kernel(config) -> None:
+    """The kernel needs jax and torch_tpu; the CP plumbing around it does not."""
     config.TpuFlashInnerAttention.__init__ = lambda self, _config: config.InnerAttention.__init__(self)
     config.TpuFlashInnerAttention.forward = _dense_segment_causal_attention
     config.spmd_mesh_group = lambda axis: torch.distributed.group.WORLD
 
+
+def _worker(rank: int, world_size: int, port: int) -> None:
+    init_gloo(rank, world_size, port=port)
+    from miles.backends.torchtitan_utils import config
+
+    use_dense_kernel(config)
     q, k, v, grad_out, positions = _inputs()
     segment_ids = config.TpuFlashInnerAttention.Config().build_attention_metadata(positions)
     expected = _forward_backward(config.TpuFlashInnerAttention(None), q, k, v, grad_out, segment_ids)

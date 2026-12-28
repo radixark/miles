@@ -50,6 +50,8 @@ class Platform:
     titan_fp8_rowwise = False
     # --titan-params-on-device (host AdamW over device-resident params) is validated on this platform
     titan_params_on_device = False
+    # the TorchTitan gated delta-net layers (qwen3_5) have a context-parallel form on this platform
+    titan_gated_delta_context_parallel = False
     # TorchTitan skips redundant actor scoring by default on this platform
     titan_auto_skip_actor_forward_only = False
     # Ray cluster resource key advertising accelerator devices on worker nodes

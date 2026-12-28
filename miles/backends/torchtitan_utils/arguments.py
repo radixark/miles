@@ -62,8 +62,15 @@ def validate_torchtitan_args(args) -> None:
     torch_version = tuple(int(part) for part in torch.__version__.split(".")[:2])
     if torch_version < (2, 14):
         raise ValueError(f"the torchtitan backend needs torch>=2.14; this environment runs {torch.__version__}")
-    if args.context_parallel_size != 1 and args.titan_model_name == "qwen3_5":
-        raise ValueError("torchtitan does not support context parallelism for qwen3_5")
+    if (
+        args.context_parallel_size != 1
+        and args.titan_model_name == "qwen3_5"
+        and not current_platform.titan_gated_delta_context_parallel
+    ):
+        raise ValueError(
+            f"--context-parallel-size {args.context_parallel_size}: qwen3_5's gated delta-net layers have no "
+            f"context-parallel form on {current_platform.device_type} (miles does not map ContextParallelInnerGDN)"
+        )
 
     if args.max_seq_len is not None:
         if args.seq_length < args.max_seq_len:
