@@ -8,7 +8,7 @@ from argparse import Namespace
 import pytest
 
 from miles.rollout.filter_hub import dynamic_sampling_filters
-from miles.rollout.filter_hub.base_types import DynamicFilterOutput, FilterOutput, iter_samples
+from miles.rollout.filter_hub.base_types import DynamicFilterOutput, FilterOutput, MetricGatherer, iter_samples
 from miles.rollout.filter_hub.common_filters import (
     apply_aborted_filter,
     apply_missing_reward_filter,
@@ -17,6 +17,7 @@ from miles.rollout.filter_hub.common_filters import (
     group_staleness,
     group_weight_version_stats,
 )
+from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.utils.function_registry import load_function
 from miles.utils.types import Sample, WeightVersionSpan, WeightVersionsPerCall
 
@@ -162,6 +163,23 @@ def test_preput_aborted_wins_before_missing_reward_and_dynamic_filter(reward):
     assert custom_calls == []
 
 
+def test_preput_counts_forcing_refusals_of_the_aborted_group_it_drops():
+    """A refused session's sample is aborted, so its turns are counted before the aborted filter drops the group."""
+    gatherer = MetricGatherer()
+    refused = make_sample(reward=None, status=Sample.Status.ABORTED)
+    refused.metadata[FORCING_REFUSED_TURNS_KEY] = 2
+
+    output = apply_preput_filters(
+        Namespace(length_penalty_coeff=0.0, length_penalty_min_tokens=1, reward_key=None),
+        lambda *args, **kwargs: True,
+        [refused, make_sample()],
+        metric_gatherer=gatherer,
+    )
+
+    assert output == FilterOutput(keep=False, reason="group_has_aborted")
+    assert gatherer.collect()["rollout/r3/forcing_refused_turns"] == 2
+
+
 @pytest.mark.parametrize(
     ("reward_key", "group"),
     [
@@ -186,6 +204,26 @@ def test_preput_missing_reward_wins_before_dynamic_filter(reward_key, group):
 
     assert output == FilterOutput(keep=False, reason="group_has_missing_reward")
     assert custom_calls == []
+
+
+def test_preput_counts_raw_reward_only_for_groups_the_dynamic_filter_decides_on():
+    """A group the dynamic filter drops is a generation result; an aborted or unscored group is not."""
+    args = Namespace(length_penalty_coeff=0.0, length_penalty_min_tokens=1, reward_key=None)
+    gatherer = MetricGatherer()
+    groups = [
+        [make_sample(reward=1.0), make_sample(reward=None, status=Sample.Status.ABORTED)],
+        [make_sample(reward=1.0), make_sample(reward=None)],
+        [make_sample(reward=0.0), make_sample(reward=0.0)],
+        [make_sample(reward=1.0), make_sample(reward=0.0)],
+    ]
+
+    outputs = [
+        apply_preput_filters(args, apply_reward_nonzero_std_filter, group, metric_gatherer=gatherer)
+        for group in groups
+    ]
+
+    assert [bool(output.keep) for output in outputs] == [False, False, False, True]
+    assert gatherer.collect()["rollout/raw_reward"] == 0.25
 
 
 def test_preput_selected_reward_missing_key_propagates():

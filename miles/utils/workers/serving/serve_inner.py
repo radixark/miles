@@ -13,7 +13,12 @@ from miles.utils.workers.backend_capability.base import BackendCapability, Defer
 from miles.utils.workers.backend_capability.factory import get_backend_capability
 from miles.utils.workers.connection_config import StaticConnConfig
 from miles.utils.workers.rpc.server.app import create_rpc_app
-from miles.utils.workers.serving.utils import create_server_socket, parse_own_args, parse_serve_worker_config
+from miles.utils.workers.serving.utils import (
+    RPC_SERVER_TIMEOUT_KEEP_ALIVE_SECONDS,
+    create_server_socket,
+    parse_own_args,
+    parse_serve_worker_config,
+)
 from miles.utils.workers.serving.worker_identity import (
     read_worker_identity,
     read_worker_in_pod_index,
@@ -38,7 +43,9 @@ def main() -> None:
     app = create_rpc_app(worker)
     with create_server_socket(port=port) as server_socket:
         _log(f"serve address={server_socket.getsockname()}")
-        uvicorn.Server(uvicorn.Config(app)).run(sockets=[server_socket])
+        uvicorn.Server(uvicorn.Config(app, timeout_keep_alive=RPC_SERVER_TIMEOUT_KEEP_ALIVE_SECONDS)).run(
+            sockets=[server_socket]
+        )
 
 
 def create_worker(spec: BaseServeSpec, *, static_connections: StaticConnConfig) -> Any:
