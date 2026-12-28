@@ -580,7 +580,9 @@ def allgather_cp_redistribute(
     # thd logits are [1, T_local, V] and bshd [B, S_local, V]; either way flattened rows
     num_rows = logits.size(0) * logits.size(1)
     spans = sample_spans(total_lengths, response_lengths, max_seq_lens)
-    layout = list(iter_local_response_rows(num_rows, spans, ResponseCPLayout.current(args.qkv_format, allgather_cp=True)))
+    layout = list(
+        iter_local_response_rows(num_rows, spans, ResponseCPLayout.current(args.qkv_format, allgather_cp=True))
+    )
 
     for key, values in res.items():
         # each rank pads its contiguous share to the full response; the shares do not overlap
