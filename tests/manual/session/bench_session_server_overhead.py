@@ -412,7 +412,6 @@ def _build_server_config(
         rollout_indexer_topk_num_streams=None,
         replay_layer_splits=[],
         use_sampling_support_replay=False,
-        sglang_speculative_algorithm=None,
         num_layers=None,
         moe_router_topk=None,
         save_debug_trajectory_data=None,

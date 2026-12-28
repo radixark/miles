@@ -216,10 +216,24 @@ class BaseReplayManager:
         assert (
             top_indices.shape[0] == n_tokens
         ), f"rank {_get_rank()}: replay n_tokens {top_indices.shape[0]} does not match scores n_tokens {n_tokens}"
+        if top_indices.shape[1] > topk:
+            top_indices = self.drop_surplus_padding(top_indices, topk)
         assert (
             top_indices.shape[1] == topk
         ), f"replay topk does not match expected topk, replay topk {top_indices.shape[1]}, topk {topk}"
         return top_indices
+
+    @staticmethod
+    def drop_surplus_padding(top_indices, topk):
+        """Narrow rollout rows to the ``topk`` picks this forward selects.
+
+        The engine returns every row at the model's full top-k width, -1 past the row's picks. A context with
+        fewer candidates than that width selects fewer, so the columns dropped here hold only that padding.
+        """
+        picks_first = (top_indices == -1).to(torch.uint8).argsort(dim=1, stable=True)
+        top_indices = top_indices.gather(1, picks_first)
+        assert (top_indices[:, topk:] == -1).all(), f"replay rows hold more picks than the {topk} this forward selects"
+        return top_indices[:, :topk]
 
     def record_indices(self, top_indices):
         if self.enabled and self.stage == "record":
