@@ -24,16 +24,20 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
-from torchtitan.models.common import Linear
-from torchtitan.models.common.attention import LinearAttentionMetadata, VarlenAttentionMetadata, create_varlen_metadata_for_document
-from torchtitan.models.common.decoder import Decoder
-from torchtitan.models.qwen3_5.model import Qwen35Attention
-from torchtitan.models.base.module import Module
-from torchtitan.models.common.decoder_sharding import replicated_state_sharding_config
 from torchtitan.distributed import ParallelismContext
-from miles.backends.torchtitan_utils.models.qwen3_8_next.state_dict_adapter import Qwen38NextStateDictAdapter
+from torchtitan.models.base.module import Module
+from torchtitan.models.common import Linear
+from torchtitan.models.common.attention import (
+    LinearAttentionMetadata,
+    VarlenAttentionMetadata,
+    create_varlen_metadata_for_document,
+)
+from torchtitan.models.common.decoder import Decoder
+from torchtitan.models.common.decoder_sharding import replicated_state_sharding_config
+from torchtitan.models.qwen3_5.model import Qwen35Attention
 
 from miles.backends.torchtitan_utils.models.qwen3_8_next.ple import PerLayerEmbedding
+from miles.backends.torchtitan_utils.models.qwen3_8_next.state_dict_adapter import Qwen38NextStateDictAdapter
 from miles.kernels.attention.qsa import qsa_block_sparse_attention
 from miles.kernels.hyper_connection.hc import hc_combine, hc_mix_inject
 from miles_plugins.models.qwen3_8_next.ops.qsa_selection import (
@@ -225,7 +229,13 @@ class Qwen38NextBlock(Module):
             x = self.ple(x, tokens, masks.cu_seq_q)
 
         h, h_post = self.attn_hc(x)
-        h = self.attn(h, masks, positions) if self.full_attn else self.attn(h.squeeze(0), LinearAttentionMetadata(varlen=masks, num_conv_history_tokens=self.conv_history)).unsqueeze(0)
+        h = (
+            self.attn(h, masks, positions)
+            if self.full_attn
+            else self.attn(
+                h.squeeze(0), LinearAttentionMetadata(varlen=masks, num_conv_history_tokens=self.conv_history)
+            ).unsqueeze(0)
+        )
         x = hc_combine(x, h, h_post, self.n)
 
         h, h_post = self.mlp_hc(x)
@@ -238,7 +248,7 @@ class Qwen38NextModel(Decoder):
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
         hc_count: int
- 
+
         @property
         def first_full_attention(self):
             return next((layer.attention for layer in self.layers if layer.attention is not None), None)

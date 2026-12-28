@@ -1626,7 +1626,9 @@ def test_qwen3_8_next_rejects_pipeline_parallelism():
     from miles.backends.torchtitan_utils.models.qwen3_8_next import build_model_config
 
     with pytest.raises(NotImplementedError, match="pipeline parallelism"):
-        build_model_config("Flash-Next-4layer", parallelism=ParallelismConfig(pipeline_parallel_degree=2), seq_len=4096)
+        build_model_config(
+            "Flash-Next-4layer", parallelism=ParallelismConfig(pipeline_parallel_degree=2), seq_len=4096
+        )
 
 
 @pytest.mark.parametrize("gather_pp", [True, False])

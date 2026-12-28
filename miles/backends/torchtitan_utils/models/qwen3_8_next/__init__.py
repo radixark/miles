@@ -10,13 +10,13 @@ from functools import partial
 from torch import nn
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common import Embedding, Linear, Sigmoid, Softmax
-from torchtitan.models.common.decoder_sharding import head_norm_sharding_config
 from torchtitan.models.common.config_utils import (
     get_attention_config,
     make_moe_config,
     make_routed_experts_config,
     make_router_config,
 )
+from torchtitan.models.common.decoder_sharding import head_norm_sharding_config
 from torchtitan.models.qwen3_5.flavors import (
     _EMBEDDING_INIT,
     _LINEAR_INIT,
@@ -37,9 +37,8 @@ from miles.backends.torchtitan_utils.models.qwen3_8_next.model import (
     Qwen38NextModel,
 )
 from miles.backends.torchtitan_utils.models.qwen3_8_next.ple import PerLayerEmbedding
-from miles.backends.torchtitan_utils.models.qwen3_8_next.state_dict_adapter import Qwen38NextStateDictAdapter
 
-__all__ = ["model_registry", "qwen3_8_next_configs"]
+__all__ = ["build_model_config", "qwen3_8_next_configs"]
 
 # text_config of Qwen/Qwen3.8-Flash-Next
 _DIM = 2560
@@ -110,7 +109,13 @@ def _qsa_attention(layer_id: int) -> QSAAttention.Config:
 
 def _delta_net(layer_id: int):
     config = _qwen35_deltanet_config(
-        dim=_DIM, n_key_heads=16, n_value_heads=48, key_head_dim=128, value_head_dim=128, layer_id=layer_id, enable_sp=False
+        dim=_DIM,
+        n_key_heads=16,
+        n_value_heads=48,
+        key_head_dim=128,
+        value_head_dim=128,
+        layer_id=layer_id,
+        enable_sp=False,
     )
     config.norm.activation_fn = Sigmoid.Config()
     return config
@@ -135,7 +140,9 @@ def _moe(layer_id: int, *, enable_ep: bool):
             param_init=_depth_experts_init(layer_id),
             enable_ep=enable_ep,
         ),
-        shared_experts=_shared_experts_config(dim=_DIM, hidden_dim=_SHARED_EXPERT_HIDDEN, layer_id=layer_id, enable_sp=False),
+        shared_experts=_shared_experts_config(
+            dim=_DIM, hidden_dim=_SHARED_EXPERT_HIDDEN, layer_id=layer_id, enable_sp=False
+        ),
         # Megatron and sglang route with no expert bias; torchtitan's default would learn one
         load_balance_coeff=None,
         enable_sp=False,
@@ -194,10 +201,24 @@ qwen3_8_next_configs = {
 }
 
 
-def build_model_config(flavor: str, *, parallelism: ParallelismConfig, seq_len: int, attn_backend: str = "flex", hf_assets_path: str | None = None) -> Qwen38NextModel.Config:
-    for name, degree in (("tensor", parallelism.tensor_parallel_degree), ("context", parallelism.context_parallel_degree)):
+def build_model_config(
+    flavor: str,
+    *,
+    parallelism: ParallelismConfig,
+    seq_len: int,
+    attn_backend: str = "flex",
+    hf_assets_path: str | None = None,
+) -> Qwen38NextModel.Config:
+    for name, degree in (
+        ("tensor", parallelism.tensor_parallel_degree),
+        ("context", parallelism.context_parallel_degree),
+    ):
         if degree > 1:
             raise NotImplementedError(f"Qwen3.8-Next needs all tokens on each rank and cannot use {name} parallelism")
     if parallelism.pipeline_parallel_degree > 1:
-        raise NotImplementedError("Qwen3.8-Next cannot use pipeline parallelism with its wide residual and token-dependent PLE")
-    return qwen3_8_next_configs[flavor](enable_ep=parallelism.expert_parallel_degree > 1, seq_len=seq_len, hf_assets_path=hf_assets_path)
+        raise NotImplementedError(
+            "Qwen3.8-Next cannot use pipeline parallelism with its wide residual and token-dependent PLE"
+        )
+    return qwen3_8_next_configs[flavor](
+        enable_ep=parallelism.expert_parallel_degree > 1, seq_len=seq_len, hf_assets_path=hf_assets_path
+    )
