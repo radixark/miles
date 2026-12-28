@@ -118,6 +118,25 @@ def test_allgather_dispatch_equals_routing_every_token_on_one_rank(capacity_fact
     run_multiprocess(functools.partial(_worker, capacity_factor=capacity_factor), world_size=2)
 
 
+def _unwritten_rows_worker(rank: int, world_size: int, port: int, capacity_factor: float | None) -> None:
+    """_worker under a scatter-add that leaves the rows its index does not name unwritten (NaN here)."""
+    index_add_ = torch.Tensor.index_add_
+
+    def index_add_named_rows_only(self, dim, index, source):
+        assert dim == 0 and self.dim() == 2
+        named_M = torch.zeros(self.shape[0], dtype=torch.bool)
+        named_M[index.long()] = True
+        return index_add_(self, dim, index, source).masked_fill_(~named_M.unsqueeze(1), float("nan"))
+
+    torch.Tensor.index_add_ = index_add_named_rows_only
+    _worker(rank, world_size, port, capacity_factor)
+
+
+@pytest.mark.parametrize("capacity_factor", [None, 1.0, 1.5])
+def test_the_sum_writes_every_token_row_also_under_a_cap(capacity_factor):
+    run_multiprocess(functools.partial(_unwritten_rows_worker, capacity_factor=capacity_factor), world_size=2)
+
+
 def _cross_rank_padding_worker(rank: int, world_size: int, port: int) -> None:
     init_gloo(rank, world_size, port=port)
     from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher, valid_token_mask
@@ -209,30 +228,6 @@ def test_tokens_without_a_buffer_row_sum_to_exact_zero_and_get_zero_gradient(dty
     _GatherCopies.apply(tokens, indices, False).backward(rows.detach())
     assert torch.equal(tokens.grad, expected.to(dtype))
     assert torch.equal(tokens.grad[[0, 3, 4, 6]], torch.zeros(4, 3, dtype=dtype))
-
-
-def _scatter_add_indices(monkeypatch) -> list:
-    seen = []
-    index_add_ = torch.Tensor.index_add_
-
-    def recording_index_add_(self, dim, index, source):
-        seen.append(sorted(index.tolist()))
-        return index_add_(self, dim, index, source)
-
-    monkeypatch.setattr(torch.Tensor, "index_add_", recording_index_add_)
-    return seen
-
-
-def test_a_capped_sum_names_every_token_and_an_uncapped_one_only_its_rows(monkeypatch):
-    from miles.backends.torchtitan_utils.allgather_token_dispatcher import _sum_copies
-
-    seen = _scatter_add_indices(monkeypatch)
-    rows = torch.ones(3, 2, dtype=torch.bfloat16)
-    indices = torch.tensor([4, 4, 1], dtype=torch.int32)
-    capped = _sum_copies(rows, indices, 6, covers_every_token=False)
-    uncapped = _sum_copies(rows, indices, 6, covers_every_token=True)
-    assert seen == [[0, 1, 1, 2, 3, 4, 4, 4, 5], [1, 4, 4]]
-    assert torch.equal(capped, uncapped)
 
 
 def _capped_flag_worker(rank: int, world_size: int, port: int) -> None:
