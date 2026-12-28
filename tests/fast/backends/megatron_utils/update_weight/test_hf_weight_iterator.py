@@ -25,7 +25,7 @@ class TestMultimodalTowers:
             ),
             (CustomFunctionConfig(path="miles_plugins.models.inkling.model.inkling_model_provider"), True, []),
             (
-                CustomFunctionConfig(path="miles_plugins.models.qwen3_8_next.model_provider.qwen4_mm_model_provider"),
+                CustomFunctionConfig(path="miles_plugins.models.qwen3_8_next.mm_towers.qwen4_mm_model_provider"),
                 True,
                 ["audio.weight", "visual.weight"],
             ),

@@ -6,6 +6,7 @@ import pytest
 from tests.fast.fixtures.qwen_provider_fixtures import qwen_provider_sdk
 
 from miles.backends.training_utils.model_companion import ModelCompanion
+from miles_plugins.models.qwen3_8_next.mm_towers import qwen4_mm_model_provider
 from miles_plugins.models.qwen3_8_next.model_provider import get_qwen3_8_next_model_provider
 
 __all__ = ["qwen_provider_sdk"]
@@ -39,15 +40,13 @@ def test_qwen4_multimodal_uses_next_decoder_and_installs_ple(monkeypatch: pytest
     monkeypatch.setattr(qwen, "build_qwen_mm_model", build)
     monkeypatch.setattr(model_provider, "_install_ple_context_hooks", install)
     args = SimpleNamespace(backend=SimpleNamespace(context_parallel_size=1))
-    model = model_provider.qwen4_mm_model_provider(pre_process=True, post_process=False, vp_stage=2, args=args)
+    model = qwen4_mm_model_provider(pre_process=True, post_process=False, vp_stage=2, args=args)
 
     build.assert_called_once_with(args, qwen3_8_next.get_qwen3_8_next_spec, True, False, 2)
     install.assert_called_once_with(model)
 
 
 def test_qwen4_multimodal_rejects_context_parallelism() -> None:
-    from miles_plugins.models.qwen3_8_next.model_provider import qwen4_mm_model_provider
-
     args = SimpleNamespace(backend=SimpleNamespace(context_parallel_size=2))
     with pytest.raises(ValueError, match="--context-parallel-size 1"):
         qwen4_mm_model_provider(args=args)
