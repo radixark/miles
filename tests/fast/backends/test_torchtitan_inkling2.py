@@ -205,6 +205,9 @@ def test_launch_bf16_with_routing_replay(hosts, monkeypatch):
     assert f"--model-path {args.model_dir}/{name} " in engine
     assert "--enable-return-routed-experts " in engine
     assert "--swa-full-tokens-ratio 1.0 " in engine
+    for flag, value in (("--max-running-requests", "4"), ("--torch-compile-max-bs", "4"), ("--context-length", "2048")):
+        assert engine.split().count(flag) == 1
+        assert f"{flag} {value} " in engine
     assert "--language-model-only" not in engine
     assert f"--ep-size {args.engine_devices} " in engine
     assert "--use-rollout-routing-replay " in trainer

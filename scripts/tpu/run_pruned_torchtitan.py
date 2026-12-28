@@ -88,7 +88,7 @@ class PrunedArgs(ScriptArgs):
             if self.prepared_checkpoint is None:
                 self.prepared_checkpoint = self.model_name
         if self.max_running_requests is None:
-            if self.model_name == "Qwen4-35B-A3B":
+            if self.model_name in ("Qwen4-35B-A3B", "Inkling2-8layer-64e-bf16"):
                 self.max_running_requests = 4
             elif self.model_name.startswith(("gemma-", "GLM-", "Kimi-", "DeepSeek-V4")):
                 self.max_running_requests = 16
@@ -135,10 +135,10 @@ class PrunedArgs(ScriptArgs):
                 titan_model_name="inkling2",
                 titan_model_flavor="small",
                 is_moe=True,
-                sglang_args=f"--ep-size {ep} --context-length 2048 --page-size 128 "
+                sglang_args=f"--ep-size {ep} --page-size 128 "
                 "--attention-backend pallas_tpu_rpa_v3 --moe-runner-backend pallas_tpu_fused_rs "
-                "--mamba-track-interval 128 --max-mamba-cache-size 64 --max-running-requests 4 "
-                "--torch-compile-max-bs 4 --tpu-compile-bs 1 2 4 --tpu-compile-tokens 512 2048 "
+                "--mamba-track-interval 128 --max-mamba-cache-size 64 "
+                "--tpu-compile-bs 1 2 4 --tpu-compile-tokens 512 2048 "
                 # Keep enough window pages for all four requests across live weight updates.
                 "--max-total-tokens 16384 --swa-full-tokens-ratio 1.0 ",
                 rollout_args="--rm-type deterministic_random ",
