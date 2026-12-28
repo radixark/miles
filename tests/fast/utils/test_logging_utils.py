@@ -18,6 +18,7 @@ from miles.utils import logging_utils
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.logging_utils import configure_logger, configure_strict_async_warnings
 from miles.utils.workers.ray_worker_manager import RayWorkerManager
+from miles.utils.workers.worker_manager.core import WorkerManager
 
 SPECS_PACKAGE = "miles.ray.specs"
 
@@ -153,7 +154,7 @@ class TestServedWorkerLogging:
         [
             ("miles.ray.rollout.inference_controller", "inference_controller"),
             ("miles.ray.rollout.rollout_executor", "rollout_executor"),
-            ("miles.utils.workers.ray_worker_manager", "worker_manager"),
+            (WorkerManager.__module__, "worker_manager"),
         ],
     )
     def test_each_process_names_itself_as_the_component_it_is(self, module_path: str, component: str) -> None:

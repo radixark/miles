@@ -12,6 +12,7 @@ from miles.utils.types import Sample
 
 if TYPE_CHECKING:
     from miles.rollout.inference_rollout.inference_rollout_common import GenerateState
+    from miles.utils.workers.worker_provider.base import BaseWorkerProvider
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,7 @@ class RolloutFnConstructorInput:
     args: Namespace
     # TODO may refactor DataSource API
     data_source: DataSource
+    inference_controller_provider: BaseWorkerProvider | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +106,10 @@ class BaseRolloutFn(abc.ABC):
         return None
 
     def load(self, directory: Path) -> None:
+        return None
+
+    def drop_saved_in_flight(self, directory: Path) -> None:
+        """Instead of ``load``: record the saved in-flight prompt groups as dropped, as their data source was reset."""
         return None
 
     async def dispose(self) -> None:

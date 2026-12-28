@@ -140,7 +140,8 @@ def test_log_multi_turn_data_passes_explicit_extrema_reductions(monkeypatch):
 
 class TestLogRolloutDataCountShare:
     def test_the_count_share_divides_by_the_effective_dp_size(self, monkeypatch):
-        """Independent cells gather over effective_dp_cp, so the per-cell count must be num_rollouts / live cells."""
+        """Independent cells gather over effective_dp_cp, so the per-cell count must be the scored rollouts / live
+        cells."""
         captured = {}
         parallel_state = SimpleNamespace(
             tp=SimpleNamespace(rank=0),
@@ -162,6 +163,7 @@ class TestLogRolloutDataCountShare:
             "loss_masks": [torch.tensor([1, 1], dtype=torch.int32)],
             "log_probs": [torch.tensor([-1.0, -3.0])],
             "num_rollouts": [256],
+            "num_scored_rollouts": 192,
         }
 
         log_utils.log_rollout_data(
@@ -178,4 +180,4 @@ class TestLogRolloutDataCountShare:
 
         per_rank_sum, count = captured["log_dict"]["log_probs"]
         assert per_rank_sum == pytest.approx(-2.0)
-        assert count == pytest.approx(256 / 3)
+        assert count == pytest.approx(192 / 3)

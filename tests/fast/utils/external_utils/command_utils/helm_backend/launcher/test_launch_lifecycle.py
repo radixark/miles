@@ -44,13 +44,15 @@ def _write(path: Path, status: OrchestratorStatus, exit_code: int | None = None)
     OrchestratorState(status=status, exit_code=exit_code).write(path)
 
 
-def _stub_launch_inputs(monkeypatch, *, specs, colocate: bool = False, deploy_component: str = "all") -> list[dict]:
+def _stub_launch_inputs(
+    monkeypatch, *, specs, colocate_mode: str | None = None, deploy_component: str = "all"
+) -> list[dict]:
     followed: list[dict] = []
     monkeypatch.setattr(entrypoint, "compute_specs", lambda args: specs)
     monkeypatch.setattr(
         entrypoint,
         "parse_args",
-        lambda: LauncherArgs(colocate=colocate, deploy_component=deploy_component),
+        lambda: LauncherArgs(kubernetes_colocate_mode=colocate_mode, deploy_component=deploy_component),
     )
     monkeypatch.setattr(MooncakeInfo, "plan_of_args", staticmethod(lambda args: None))
     monkeypatch.setattr(entrypoint, "_compute_orchestrator_command", launcher_args_orchestrator_command)
@@ -272,7 +274,7 @@ class TestAGuardedLaunch:
             "check": True,
         }
         upgrade = guard.kwargs_of("upgrade")
-        assert (upgrade["release"], upgrade["namespace"], upgrade["ci_run"]) == (_RELEASE, "rl", False)
+        assert (upgrade["release"], upgrade["namespace"], upgrade["ci_runner"]) == (_RELEASE, "rl", "")
         assert Path(upgrade["values_files"][-1]) == _written_values_path(tmp_path)
         assert recorded.kubectl == []
         assert recorded.upgraded == []

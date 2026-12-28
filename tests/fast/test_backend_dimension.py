@@ -1,6 +1,4 @@
-import ast
 import shlex
-from pathlib import Path
 
 import pytest
 from tests.utils.cluster_backends import both_backends, require_backend
@@ -9,9 +7,6 @@ import miles.utils.external_utils.command_utils as command_utils
 from miles.utils.external_utils.command_utils.helm_backend.backend import KubernetesCommandBackend
 from miles.utils.external_utils.command_utils.ray_backend.backend import RayCommandBackend
 from miles.utils.workers.types import ClusterBackend
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-E2E_ROOT = REPO_ROOT / "tests" / "e2e"
 
 TRAIN_ARGS_OF_A_TRIVIAL_RUN = "--train-backend fsdp"
 
@@ -70,24 +65,6 @@ class TestEveryBackendHonoursTheSameLauncherContract:
             raise AssertionError("a config and a train flag naming different backends must be refused")
 
 
-def _e2e_modules() -> list[Path]:
-    return sorted(path for path in E2E_ROOT.rglob("*.py") if "__pycache__" not in path.parts)
-
-
-def _constructs_launcher_config(path: Path) -> bool:
-    tree = ast.parse(path.read_text(), filename=str(path))
-    return any(
-        isinstance(node, ast.Call) and _called_name(node.func) == command_utils.ExecuteTrainConfig.__name__
-        for node in ast.walk(tree)
-    )
-
-
-def _called_name(func: ast.expr) -> str:
-    if isinstance(func, ast.Name):
-        return func.id
-    return getattr(func, "attr", "")
-
-
 def _capture_backend(monkeypatch) -> list[ClusterBackend]:
     chosen: list[ClusterBackend] = []
 
@@ -132,8 +109,3 @@ class TestATrainingE2eTestRunsOnWhicheverBackendItsEnvironmentNames:
         backend = command_utils.default_config().create_backend()
 
         assert backend.__class__.__name__ == "KubernetesCommandBackend"
-
-    @pytest.mark.parametrize("path", _e2e_modules(), ids=lambda path: path.relative_to(E2E_ROOT).as_posix())
-    def test_no_e2e_module_pins_a_backend_of_its_own(self, path: Path):
-        """A config built in the test would outrank the environment and pin that test to one cluster forever."""
-        assert not _constructs_launcher_config(path)

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from miles.platforms import current_platform
 from miles.utils.memory_utils import print_memory
 
 if TYPE_CHECKING:
@@ -21,7 +22,7 @@ class TrainProfiler:
         self._memory_profiler_overall = None
 
         if _torch_profiler_enabled(args, name="train_overall"):
-            self._torch_profiler_overall = _create_torch_profiler(args, name="train_overall")
+            self._torch_profiler_overall = _WindowProfiler(args, name="train_overall")
 
         if args.backend.record_memory_history and ("train_overall" in args.profile_target):
             self._memory_profiler_overall = _BaseMemoryProfiler.create(args)
@@ -34,6 +35,10 @@ class TrainProfiler:
     def step(self, rollout_id: int):
         if self._torch_profiler_overall is not None:
             self._torch_profiler_overall.step()
+            if self.args.num_rollout is not None and rollout_id >= self.args.num_rollout - 1:
+                # a run that ends inside the window still writes what it recorded
+                self._torch_profiler_overall.stop()
+                self._torch_profiler_overall = None
 
         if (
             self._memory_profiler_overall is not None
@@ -61,15 +66,55 @@ def _profile_simple_loop(iterator, args: "TrainerConfig", name: str):
         yield from iterator
         return
 
-    torch_profiler = _create_torch_profiler(args, name=name)
+    torch_profiler = _WindowProfiler(args, name=name)
     torch_profiler.start()
-    for item in iterator:
-        yield item
-        torch_profiler.step()
+    try:
+        for item in iterator:
+            yield item
+            torch_profiler.step()
+    finally:
+        # the window ends with the loop, even one shorter than the window or cut short by an error: a loop shorter
+        # than the window still writes what it recorded, and no session outlives it (one runs per process)
+        torch_profiler.stop()
+
+
+class _WindowProfiler:
+    """torch.profiler on the --profile-step-start .. --profile-step-end - 1 window, a step being the work between two
+    step() calls counted from start(). The device finishes the window's last step before the trace ends, so the trace
+    holds that step's device work and not only its dispatch; stop() inside the window ends and writes the trace."""
+
+    def __init__(self, args: "TrainerConfig", name: str) -> None:
+        self._window = range(args.backend.profile_step_start, args.backend.profile_step_end)
+        self._steps = 0
+        self._profiler = _create_torch_profiler(args, name=name)
+
+    def start(self) -> None:
+        self._steps = 0
+        self._profiler.start()
+
+    def step(self) -> None:
+        self._steps += 1
+        if self._window and self._steps == self._window.stop:
+            _synchronize_device()
+        self._profiler.step()
+
+    def stop(self) -> None:
+        if self._steps in self._window:
+            _synchronize_device()
+        self._profiler.stop()
+
+
+def _synchronize_device() -> None:
+    if torch.accelerator.is_available():
+        torch.accelerator.synchronize()
 
 
 def _create_torch_profiler(args: "TrainerConfig", name: str) -> torch.profiler.profile:
+    rank = torch.distributed.get_rank()
     return torch.profiler.profile(
+        # the platform's device activity and options (TPU: torch_tpu's Kineto plugin); None on CUDA
+        activities=current_platform.profiler_activities(),
+        experimental_config=current_platform.profiler_experimental_config(args, rank),
         schedule=torch.profiler.schedule(
             # TODO the train_actor and train_log_probs ones may need to have different args to control step
             wait=max(args.backend.profile_step_start - 1, 0),
@@ -79,7 +124,7 @@ def _create_torch_profiler(args: "TrainerConfig", name: str) -> torch.profiler.p
         ),
         on_trace_ready=torch.profiler.tensorboard_trace_handler(
             args.backend.tensorboard_dir,
-            worker_name=f"{name}_rank_{torch.distributed.get_rank()}",
+            worker_name=f"{name}_rank_{rank}",
             use_gzip=True,
         ),
         # As in Megatron's own profiler: shapes and stacks only on request, memory and FLOPs never (no Megatron flag).

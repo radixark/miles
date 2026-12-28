@@ -10,7 +10,7 @@ from tests.ci.metric_history import register_ci_gate
 # entropy checkers of --ci-test do not apply; the metric-history gates below track the train/rollout gap.
 
 register_cuda_ci(
-    est_time=500,
+    est_time=400,
     suite="stage-c-8-gpu-h200",
     labels=["megatron", "model-scripts"],
     hardware=["hopper"],
@@ -28,7 +28,7 @@ _FROZEN_TOWERS = "visual. audio_tokenizer. input_local_transformer. speech_embed
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         mode="rl",
         model_name="mimo26-p4-bf16",
         num_rollout=2,
