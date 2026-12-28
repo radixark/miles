@@ -7,7 +7,7 @@ import time
 import urllib.request
 from contextlib import contextmanager, suppress
 
-import miles.utils.external_utils.command_utils as U
+from miles.utils.external_utils import command_utils
 from miles.utils.http_utils import is_port_available
 
 MODEL_NAME = "Qwen3-4B-Instruct-2507"
@@ -16,7 +16,20 @@ GATEWAY_PORT = 10613
 SERVE_TIMEOUT_S = 1200
 
 
+def qwen_serve_cmd(extra_args: str = "", *, megatron_to_hf_mode: str = "bridge") -> str:
+    return (
+        "python examples/multi_lora/serve_qwen3_30b_a3b_tinker.py serve "
+        f"--hf-checkpoint /root/models/{MODEL_NAME} --megatron-to-hf-mode {megatron_to_hf_mode} "
+        "--model-type qwen3-4B-Instruct-2507 --tp 2 --ep 1 --lora-rank 8 --lora-alpha 16 "
+        f'--extra-args "--tinker-base-model {BASE_MODEL} {extra_args}"'
+    )
+
+
+QWEN_SERVE_CMD = qwen_serve_cmd()
+
+
 def prepare_gateway():
+    U = command_utils.default_config().create_backend()
     U.exec_command_cpu("mkdir -p /root/models")
     U.exec_command_cpu(f"hf download {BASE_MODEL} --local-dir /root/models/{MODEL_NAME}")
 
@@ -36,15 +49,9 @@ def _wait_for_gateway(server: subprocess.Popen) -> None:
 
 
 @contextmanager
-def running_gateway():
+def running_gateway(serve_cmd: str = QWEN_SERVE_CMD):
     if not is_port_available(GATEWAY_PORT):
         raise RuntimeError(f"port {GATEWAY_PORT} already has a listener; refusing to reuse a gateway not started here")
-    serve_cmd = (
-        "python examples/multi_lora/serve_qwen3_30b_a3b_tinker.py serve "
-        f"--hf-checkpoint /root/models/{MODEL_NAME} "
-        "--model-type qwen3-4B-Instruct-2507 --tp 2 --ep 1 --lora-rank 8 --lora-alpha 16 "
-        f'--extra-args "--tinker-base-model {BASE_MODEL}"'
-    )
     server = subprocess.Popen(["bash", "-c", f"exec {serve_cmd}"], start_new_session=True)
     try:
         _wait_for_gateway(server)

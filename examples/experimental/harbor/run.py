@@ -10,22 +10,28 @@ from that example (generate.py), which this launcher puts on PYTHONPATH.
 """
 
 import os
-import socket
 import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import typer
-from launch_common import agentic_pythonpath_dirs, agentic_train_args, harbor_env_vars
+from launch_common import (
+    METADATA_KEY,
+    agentic_pythonpath_dirs,
+    agentic_train_args,
+    harbor_env_vars,
+    preflight_task_dirs,
+)
 
-import miles.utils.external_utils.command_utils as U
+from miles.utils.external_utils import command_utils
 
 
 @dataclass
-class ScriptArgs(U.ExecuteTrainConfig):
+class ScriptArgs(command_utils.ExecuteTrainConfig):
     mode: Literal["normal", "debug_rollout_only"] = "normal"
-    run_id: str = U.create_run_id()
+    run_id: str = command_utils.create_run_id()
     megatron_model_type: str = "glm4.7-flash"
     num_gpus_per_node: int = 8
     megatron_path: str = "/root/Megatron-LM"
@@ -33,7 +39,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     # Paths
     skip_prepare: bool = False
     base_dir: str = "/root"
+    model_org: str = "zai-org"
     model_name: str = "GLM-4.7-Flash"
+    # a Hub id, or the absolute path of a directory that prepare() downloads the model into
     hf_checkpoint: str = "zai-org/GLM-4.7-Flash"
     ref_load: str = "/root/GLM-4.7-Flash_torch_dist"
     save_dir: str = "/root/GLM-4.7-Flash_harbor/"
@@ -47,6 +55,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     global_batch_size: int = 32
     save_interval: int = 100
     save_traces_dir: str = ""
+    extra_args: str = ""
 
     # Harbor settings (see harbor_agent_function.py for what each does)
     harbor_env_type: str = os.environ.get("HARBOR_ENV_TYPE", "")
@@ -59,8 +68,11 @@ class ScriptArgs(U.ExecuteTrainConfig):
     daytona_api_key_file: str = os.environ.get("DAYTONA_API_KEY_FILE", "")
     e2b_api_key_file: str = os.environ.get("E2B_API_KEY_FILE", "")
     modal_config_file: str = os.environ.get("MODAL_CONFIG_PATH", "")
+    novita_api_key_file: str = os.environ.get("NOVITA_API_KEY_FILE", "")
 
-    router_external_host: str = os.environ.get("MILES_ROUTER_EXTERNAL_HOST", socket.gethostname())
+    # The host agents outside the cluster reach every session server on; passed as
+    # --session-server-external-host, which also keeps the session servers on the head node.
+    session_server_external_host: str = ""
     miles_host_ip: str = os.environ.get("MILES_HOST_IP", "")
 
     # W&B settings
@@ -72,6 +84,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
 def cleanup():
     """Kill old Ray jobs and stale processes to free GPU resources."""
+    # an external cluster's Ray daemons match "sglang" when the environment's path contains it (#3649)
+    if command_utils.get_bool_env_var("MILES_SCRIPT_EXTERNAL_RAY"):
+        return
     my_pid = os.getpid()
     ppid = os.getppid()
     exclude = f"grep -v '^{my_pid}$' | grep -v '^{ppid}$'"
@@ -80,7 +95,31 @@ def cleanup():
     time.sleep(5)
 
 
+def _download_missing_model(backend, *, repo: str, model_dir: Path) -> None:
+    """Download `repo` into `model_dir` unless a model is there already."""
+    # config.json arrives early in a download, so this file marks one that has not finished
+    unfinished_marker = model_dir.with_name(f"{model_dir.name}.downloading")
+
+    def model_is_there() -> bool:
+        return (model_dir / "config.json").exists() and not unfinished_marker.exists()
+
+    # checked before the lock too: its file cannot be written beside a model on a read-only volume
+    if model_is_there():
+        return
+    with command_utils.exclusive_path_lock(str(model_dir)):
+        # another launch may have downloaded it while this one waited
+        if model_is_there():
+            return
+        unfinished_marker.touch()
+        backend.exec_command_cpu(f"hf download {repo} --local-dir {model_dir}")
+        unfinished_marker.unlink()
+
+
 def prepare(args: ScriptArgs):
+    U = args.create_backend()
+    # absolute: a local directory, not a Hub id
+    if os.path.isabs(args.hf_checkpoint):
+        _download_missing_model(U, repo=f"{args.model_org}/{args.model_name}", model_dir=Path(args.hf_checkpoint))
     U.convert_checkpoint(
         model_name=args.model_name,
         megatron_model_type=args.megatron_model_type,
@@ -92,6 +131,7 @@ def prepare(args: ScriptArgs):
 
 
 def execute(args: ScriptArgs):
+    U = args.create_backend()
     ckpt_args = (
         f"--hf-checkpoint {args.hf_checkpoint} "
         f"--ref-load {args.ref_load} "
@@ -101,7 +141,7 @@ def execute(args: ScriptArgs):
     rollout_args = (
         f"--prompt-data {args.prompt_data} "
         "--input-key prompt "
-        "--metadata-key metadata "
+        f"--metadata-key {METADATA_KEY} "
         "--rollout-shuffle "
         f"--num-rollout {args.num_rollout} "
         f"--rollout-batch-size {args.rollout_batch_size} "
@@ -152,7 +192,11 @@ def execute(args: ScriptArgs):
         "--sglang-reasoning-parser glm45 "
         "--sglang-router-port 31000 "
     )
-    agent_args = agentic_train_args(tito_model="glm47", session_server_workers=32)
+    agent_args = agentic_train_args(
+        tito_model="glm47",
+        session_server_workers=32,
+        session_server_external_host=args.session_server_external_host,
+    )
     misc_args = (
         "--attention-dropout 0.0 "
         "--hidden-dropout 0.0 "
@@ -172,13 +216,15 @@ def execute(args: ScriptArgs):
         if args.wandb_team:
             wandb_args += f"--wandb-team {args.wandb_team} "
 
+    # extra_args last: train.py keeps the last value of a repeated flag, so the caller's wins
     train_args = (
         f"{ckpt_args}{rollout_args}{optimizer_args}{grpo_args}{wandb_args}{trace_args}"
-        f"{perf_args}{sglang_args}{agent_args}{misc_args}{debug_args}"
+        f"{perf_args}{sglang_args}{agent_args}{misc_args}{debug_args}{args.extra_args} "
     )
 
+    preflight_task_dirs(args.prompt_data, args.harbor_tasks_dir)
     extra_env_vars = {
-        "PYTHONPATH": ":".join([args.megatron_path, *agentic_pythonpath_dirs(), str(U.repo_base_dir)]),
+        "PYTHONPATH": ":".join([args.megatron_path, *agentic_pythonpath_dirs(), str(command_utils.repo_base_dir)]),
         **harbor_env_vars(args),
     }
     if args.miles_host_ip:
@@ -194,7 +240,7 @@ def execute(args: ScriptArgs):
     )
 
 
-@U.dataclass_cli
+@command_utils.dataclass_cli
 def main(args: ScriptArgs):
     cleanup()
     if not args.skip_prepare:

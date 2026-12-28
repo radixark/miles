@@ -125,6 +125,7 @@ def _create_runner() -> _MiniFTControllerRunner:
         api_server_url="http://127.0.0.1:8080",
         poll_interval=10.0,
         resume_delay=5.0,
+        cells_auto_resume=False,
     )
 
 
@@ -162,14 +163,14 @@ class TestComputeCellSnapshot:
     def test_healthy_true_maps_to_healthy(self):
         cell = _make_cell_object(healthy=[CellCondition.healthy(TriState.TRUE)])
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=HEALTHY)
 
     def test_healthy_false_maps_to_unhealthy(self):
         cell = _make_cell_object(healthy=[CellCondition.healthy(TriState.FALSE, reason="HealthCheckFailed")])
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=UNHEALTHY)
 
@@ -178,14 +179,14 @@ class TestComputeCellSnapshot:
         during healing); controller must not treat it as unhealthy and reconcile."""
         cell = _make_cell_object(healthy=[CellCondition.healthy(TriState.UNKNOWN, reason="HealthCheckUnknown")])
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot.status != UNHEALTHY
 
     def test_missing_healthy_condition_maps_to_not_applicable(self):
         cell = _make_cell_object(healthy=None)
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=NOT_APPLICABLE)
 
@@ -195,16 +196,25 @@ class TestComputeCellSnapshot:
         into NOT_APPLICABLE (which would lose the cell forever)."""
         cell = _make_cell_object(healthy=None, phase="Suspended")
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=UNHEALTHY)
+
+    def test_a_suspended_cell_its_workload_recreates_is_not_healed(self):
+        """On Kubernetes a cell whose pods are still starting reads Suspended; suspending it would
+        delete those pods and restart their boot."""
+        cell = _make_cell_object(healthy=None, phase="Suspended")
+
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=True)
+
+        assert snapshot == _CellSnapshot(name="actor-0", status=NOT_APPLICABLE)
 
     def test_pending_cell_maps_to_not_applicable_not_healed(self):
         """A Pending cell is mid-heal (being re-allocated); it also has no Healthy condition but
         must NOT be treated as needing heal, otherwise the controller fights the ongoing heal."""
         cell = _make_cell_object(healthy=None, phase="Pending")
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=NOT_APPLICABLE)
 
@@ -215,7 +225,7 @@ class TestComputeCellSnapshot:
             healthy=[CellCondition.healthy(TriState.FALSE, reason="StartupDeadlineExceeded")], phase="Pending"
         )
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=UNHEALTHY)
 
@@ -229,7 +239,7 @@ class TestComputeCellSnapshot:
             ]
         )
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot.status == UNHEALTHY
 
@@ -704,10 +714,13 @@ class TestFtControllerDefaults:
 
 
 class _FakeRunner:
-    def __init__(self, *, api_server_url: str, poll_interval: float, resume_delay: float) -> None:
+    def __init__(
+        self, *, api_server_url: str, poll_interval: float, resume_delay: float, cells_auto_resume: bool
+    ) -> None:
         self.api_server_url = api_server_url
         self.poll_interval = poll_interval
         self.resume_delay = resume_delay
+        self.cells_auto_resume = cells_auto_resume
         self.ran = threading.Event()
         self.thread_was_daemon: bool | None = None
         self.thread_was_main_thread: bool | None = None
@@ -739,6 +752,7 @@ class TestMaybeStartMiniFtController:
                 api_server_port=18231,
                 mini_ft_controller_poll_interval=1.5,
                 mini_ft_controller_resume_delay=2.5,
+                cluster_backend="kubernetes",
             )
         )
 
@@ -747,6 +761,7 @@ class TestMaybeStartMiniFtController:
         assert runner.api_server_url == "http://127.0.0.1:18231"
         assert runner.poll_interval == 1.5
         assert runner.resume_delay == 2.5
+        assert runner.cells_auto_resume is True
         assert runner.ran.wait(timeout=5.0)
         assert runner.thread_was_daemon is True
         assert runner.thread_was_main_thread is False

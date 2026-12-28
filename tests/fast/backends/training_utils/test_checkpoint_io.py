@@ -6,9 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from miles.backends.training_utils.checkpoint_io import write_checkpoint_dir
-from miles.utils import distributed_utils
-from miles.utils.distributed_utils import RankFailureError
+from miles.backends.training_utils.checkpoint import io
+from miles.backends.training_utils.checkpoint.io import write_checkpoint_dir
 
 
 @pytest.mark.parametrize("error", [OSError("disk full"), RuntimeError("directory creation failed")])
@@ -22,74 +21,10 @@ def test_directory_errors_propagate(error, tmp_path, monkeypatch):
     assert caught.value is error
 
 
-def _as_rank0_of_two(monkeypatch, all_gather_object):
-    monkeypatch.setattr(distributed_utils.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(distributed_utils.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(distributed_utils.dist, "get_world_size", lambda: 2)
-    monkeypatch.setattr(distributed_utils.dist, "all_gather_object", all_gather_object)
-    monkeypatch.setattr(distributed_utils, "GLOO_GROUP", object())
-
-
-def _peer_fails_at(step):
-    """Rank 1 reports an error at the given 0-based exchange (prepare, write, finalize)."""
-    calls = []
-
-    def all_gather_object(output, local_message, group):
-        calls.append(local_message)
-        output[:] = [local_message, "OSError: disk full" if len(calls) - 1 == step else None]
-
-    return all_gather_object
-
-
-@pytest.mark.parametrize("step", [1, 2])
-def test_a_peer_failure_removes_the_checkpoint(tmp_path, monkeypatch, step):
-    checkpoint = tmp_path / "checkpoint"
-    _as_rank0_of_two(monkeypatch, _peer_fails_at(step))
-
-    with pytest.raises(RankFailureError, match="rank 1: OSError: disk full"):
-        write_checkpoint_dir(checkpoint, lambda directory: (directory / "shard").write_text("x"), metadata={"step": 1})
-
-    assert not checkpoint.exists()
-
-
-def test_a_finalize_failure_on_rank0_reaches_every_rank(tmp_path, monkeypatch):
-    checkpoint = tmp_path / "checkpoint"
-    _as_rank0_of_two(monkeypatch, _peer_fails_at(None))
-
-    def fail_touch(self, *args, **kwargs):
-        raise OSError("read-only")
-
-    monkeypatch.setattr(Path, "touch", fail_touch)
-
-    with pytest.raises(RankFailureError, match="rank 0: OSError: read-only"):
-        write_checkpoint_dir(checkpoint, lambda directory: None, completion_marker=".complete")
-
-    assert not checkpoint.exists()
-
-
-def test_a_failed_error_exchange_keeps_the_directory_for_live_writers(tmp_path, monkeypatch):
-    checkpoint = tmp_path / "checkpoint"
-    calls = 0
-
-    def all_gather_object(output, local_message, group):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("gloo connection reset")
-        output[:] = [None, None]
-
-    _as_rank0_of_two(monkeypatch, all_gather_object)
-
-    with pytest.raises(RuntimeError, match="gloo connection reset"):
-        write_checkpoint_dir(checkpoint, lambda directory: (directory / "shard").write_text("x"))
-
-    assert (checkpoint / "shard").exists()
-
-
 @pytest.mark.parametrize("crash_after_write", [True, False])
-def test_crashed_overwrite_leaves_no_metadata(tmp_path, crash_after_write):
+def test_a_crashed_overwrite_leaves_nothing_behind(tmp_path, crash_after_write):
     checkpoint = tmp_path / "checkpoint"
-    write_checkpoint_dir(checkpoint, lambda directory: (directory / "old").write_text("old"), metadata={"step": 1})
+    write_checkpoint_dir(checkpoint, lambda directory: (directory / "old").write_text("old"))
 
     def overwrite_and_crash():
         def write_shards(directory):
@@ -97,16 +32,52 @@ def test_crashed_overwrite_leaves_no_metadata(tmp_path, crash_after_write):
                 (directory / "value").write_text("partial")
             os._exit(73)
 
-        write_checkpoint_dir(checkpoint, write_shards, metadata={"step": 2})
+        write_checkpoint_dir(checkpoint, write_shards)
 
     child = multiprocessing.get_context("fork").Process(target=overwrite_and_crash)
     child.start()
     child.join(timeout=10)
     assert child.exitcode == 73
     assert not (checkpoint / "old").exists()
-    assert not (checkpoint / "META.json").exists()
 
-    write_checkpoint_dir(checkpoint, lambda directory: (directory / "value").write_text("retry"), metadata={"step": 2})
+    write_checkpoint_dir(checkpoint, lambda directory: (directory / "value").write_text("retry"))
     assert (checkpoint / "value").read_text() == "retry"
-    assert (checkpoint / "META.json").exists()
     assert list(tmp_path.iterdir()) == [checkpoint]
+
+
+def test_a_rank_that_does_not_see_rank_0s_directory_creates_its_own(tmp_path, monkeypatch):
+    """On node-local disks rank 0's mkdir is invisible to the other nodes; their first write found no directory."""
+    monkeypatch.setattr(io.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(io.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(io.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(io.dist, "broadcast_object_list", lambda objects, src, group: None)
+    monkeypatch.setattr(io.dist, "all_gather_object", lambda gathered, obj, group: gathered.__setitem__(1, obj))
+    monkeypatch.setattr(io, "get_gloo_group", lambda: None)
+    checkpoint = tmp_path / "node1" / "iter_0000019"
+
+    write_checkpoint_dir(checkpoint, lambda directory: (directory / "shard_1").write_text("rank 1"))
+
+    assert (checkpoint / "shard_1").read_text() == "rank 1"
+
+
+def test_dcp_failure_removes_unpublished_shards(tmp_path):
+    from torch.distributed.checkpoint.api import CheckpointException
+
+    def fail(directory):
+        raise CheckpointException("shard failed", {})
+
+    with pytest.raises(CheckpointException):
+        write_checkpoint_dir(tmp_path / "ckpt", fail)
+    assert not (tmp_path / "ckpt").exists()
+
+
+def test_marker_error_reaches_a_non_writer(tmp_path, monkeypatch):
+    monkeypatch.setattr(io.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(io.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(io.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(io, "get_gloo_group", lambda: None)
+    errors = iter([None, OSError("marker failed")])
+    monkeypatch.setattr(io.dist, "broadcast_object_list", lambda values, src, group: values.__setitem__(0, next(errors)))
+    monkeypatch.setattr(io.dist, "all_gather_object", lambda gathered, obj, group: None)
+    with pytest.raises(OSError, match="marker failed"):
+        write_checkpoint_dir(tmp_path / "ckpt", lambda _: None, completion_marker="DONE")

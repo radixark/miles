@@ -2,11 +2,17 @@ from types import SimpleNamespace
 
 import pytest
 import ray
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.ray.train.conftest import get_raw_actor_handles, make_alive_cell
 
 from miles.ray.train import group as group_module
 from miles.ray.train.group import TrainerController
+from miles.utils import object_store
+from miles.utils.data import RolloutDataPack
+from miles.utils.object_store import _MooncakeStoreObjectRef
 from miles.utils.retry_utils import NonRetryableError, retry
+
+register_cpu_ci(est_time=30, suite="stage-b-cpu", labels=["algorithm"])
 
 
 async def _noop_run_after_step(**kwargs) -> None:
@@ -15,13 +21,24 @@ async def _noop_run_after_step(**kwargs) -> None:
 
 pytestmark = pytest.mark.asyncio
 
-_DUMMY_DATA_PACK = {"data_ref": "data", "sample_indices": [0]}
+_DUMMY_DATA_PACK = RolloutDataPack(sample_indices=[0], data_ref=_MooncakeStoreObjectRef(payload="data"))
+
+
+@pytest.fixture(autouse=True)
+def _object_store_of_inited_controller() -> None:
+    """init() mints the store these controllers are faked past, and the failure path frees refs through it."""
+    object_store.init_instance(
+        SimpleNamespace(object_store_backend="ray", worker_comm_backend="ray"), contribute_segment=False
+    )
 
 
 def _make_controller(cells: list) -> TrainerController:
     group = object.__new__(TrainerController)
     group._cells_by_id = {cell.cell_id: cell for cell in cells}
-    group.args = SimpleNamespace(enable_event_analyzer=False, save_debug_event_data=None)
+    group.args = SimpleNamespace(
+        enable_event_analyzer=False, save_debug_event_data=None, enable_sample_ownership_checker=False
+    )
+    group._role = "actor"
     group._witness_allocator = None
     group._indep_dp_quorum_id = 0
     group._test_action_executor = SimpleNamespace(run_after_step=_noop_run_after_step)

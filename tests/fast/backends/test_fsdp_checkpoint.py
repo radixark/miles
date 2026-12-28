@@ -22,7 +22,7 @@ def single_rank_gloo(tmp_path, monkeypatch):
 
 
 def _actor(save_dir: Path):
-    args = SimpleNamespace(save=str(save_dir), no_save_optim=False)
+    args = SimpleNamespace(backend=SimpleNamespace(save=str(save_dir), no_save_optim=False, no_load_rng=False))
     return SimpleNamespace(args=args, model=None, optimizer=None, lr_scheduler=None, global_step=5, micro_step=9)
 
 
@@ -45,11 +45,11 @@ def _fake_dcp_save(monkeypatch, error: BaseException | None = None):
 def test_save_writes_checkpoint_then_tracker(tmp_path, monkeypatch, single_rank_gloo):
     _fake_dcp_save(monkeypatch)
 
-    checkpoint.save(_actor(tmp_path / "save"), iteration=2)
+    checkpoint.save(_actor(tmp_path / "save"), iteration=2, save_root=tmp_path / "save")
 
     iter_dir = tmp_path / "save" / "iter_0000003"
     assert (iter_dir / "model" / ".metadata").exists()
-    assert torch.load(iter_dir / "rng.pt")["cuda"] == []
+    assert torch.load(iter_dir / "rng_rank00000.pt")["cuda"] == []
     assert json.loads((iter_dir / "meta.json").read_text())["next_rollout_id"] == 3
     assert (tmp_path / "save" / "latest_checkpointed_iteration.txt").read_text() == "3"
     assert not list((tmp_path / "save").glob("*.tmp"))
@@ -71,8 +71,8 @@ def test_failed_save_keeps_previous_tracker_and_removes_partial_checkpoint(
     (save_dir / "latest_checkpointed_iteration.txt").write_text("2")
     _fake_dcp_save(monkeypatch, error)
 
-    with pytest.raises(distributed_utils.RankFailureError, match=f"rank 0: {reported}"):
-        checkpoint.save(_actor(save_dir), iteration=2)
+    with pytest.raises(distributed_utils.RanksFailedError, match=f"rank 0: {reported}"):
+        checkpoint.save(_actor(save_dir), iteration=2, save_root=tmp_path / "save")
 
     assert not (save_dir / "iter_0000003").exists()
     assert (save_dir / "latest_checkpointed_iteration.txt").read_text() == "2"
@@ -85,7 +85,7 @@ def test_load_skips_empty_optimizer_dirs_left_by_older_no_save_optim_saves(tmp_p
     save_dir = tmp_path / "save"
     actor = _actor(save_dir)
     actor.model = saved
-    checkpoint.save(actor, iteration=2)
+    checkpoint.save(actor, iteration=2, save_root=tmp_path / "save")
     # older saves created these dirs even when --no-save-optim skipped writing them
     (save_dir / "iter_0000003" / "optimizer").mkdir()
     (save_dir / "iter_0000003" / "lr_scheduler").mkdir()
@@ -93,7 +93,7 @@ def test_load_skips_empty_optimizer_dirs_left_by_older_no_save_optim_saves(tmp_p
     model = torch.nn.Linear(4, 3)
     optimizer = torch.optim.Adam(model.parameters())
     resumed = _actor(save_dir)
-    resumed.args.load, resumed.args.ckpt_step, resumed.args.no_load_optim = str(save_dir), None, False
+    resumed.args.backend.load, resumed.args.backend.ckpt_step, resumed.args.backend.no_load_optim = str(save_dir), None, False
     resumed.model, resumed.optimizer = model, optimizer
     resumed.lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
 

@@ -132,10 +132,10 @@ python examples/experimental/terminus-compaction/run.py \
     --prompt-data /path/to/tb2_train_89.jsonl \
     --agent-server-url http://<agent-server>:11000 \
     --session-server-ip 0.0.0.0 \
-    --router-external-host <trainer-address-reachable-from-agent-server>
+    --session-server-external-host <trainer-address-reachable-from-agent-server>
 ```
 
-`--session-server-ip` is the local bind address. `--router-external-host` is the address Harbor uses to call back into the session server and SGLang router; it must resolve from the agent-server host. The launcher starts 32 session-server workers on ports 30000-30031 and the SGLang router on port 31000, so allow inbound TCP connections to that range and port from the agent-server host.
+`--session-server-ip` is the local bind address. `--session-server-external-host` is the address Harbor uses to call back into the session server and SGLang router; it must resolve from the agent-server host. The launcher starts 32 session-server workers on ports 30000-30031 and the SGLang router on port 31000, so allow inbound TCP connections to that range and port from the agent-server host.
 
 For a local smoke test, run Harbor on the trainer, use
 `--agent-server-url http://127.0.0.1:11000`, and set both session addresses to a
@@ -147,7 +147,7 @@ The trace root defaults to `<output-dir>/<run-id>/details`. View the live Miles
 dashboard with:
 
 ```bash
-python -m miles.dashboard.serve \
+python -m miles_dashboard.serve \
     --dump-details /path/to/output/<run-id>/details \
     --follow \
     --port 7788
@@ -165,7 +165,7 @@ Useful per-step metrics are:
 - `rollout/episode_total_response_length/mean`: masked plus unmasked response
   tokens summed across every sample in each original rollout, then averaged
   across rollouts. Shared prefixes count each time they occur in a sample.
-- `rollout/raw_reward`: reward averaged over flattened samples; this can differ
+- `rollout/raw_reward_filtered`: training reward averaged over flattened samples; this can differ
   from the episode-level metric when rollouts produce different sample counts.
 - `rollout/truncated_ratio`: should stay low. A high value usually means a
   per-turn or total-context cap is too small.
