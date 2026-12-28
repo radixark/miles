@@ -32,6 +32,7 @@ def get_hf_atomic_update_groups(
     model_name: str,
     *,
     q_lora_rank: int | None = None,
+    native_v4_names: bool = False,
 ) -> list[AtomicUpdateGroup]:
     """Atomic groups for a model. inkling registers none: its fusions happen
     inside the converter, and its engine-side loads are split-safe."""
@@ -39,6 +40,13 @@ def get_hf_atomic_update_groups(
     if "deepseekv41" in normalized_model_name:
         return list(_DEEPSEEK_V41_GROUPS)
     if "deepseekv4" in normalized_model_name:
+        # TorchTitan exports the original .attn. keys. SGLang renames them to .self_attn.
+        # only after receiving a bucket, so match the pairs in the sender's namespace.
+        if native_v4_names:
+            return [
+                AtomicUpdateGroup(group.key, tuple(s.replace(".self_attn.", ".attn.") for s in group.suffixes))
+                for group in _DEEPSEEK_V4_GROUPS
+            ]
         return list(_DEEPSEEK_V4_GROUPS)
     if "inkling" in normalized_model_name:
         return []

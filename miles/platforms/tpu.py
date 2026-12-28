@@ -27,6 +27,10 @@ class TpuPlatform(Platform):
     prefill_weight_versions = False
     # the tpu compile backend takes static shapes only
     dynamic_shapes = False
+    # GLM attention consumes document positions directly on the packed path.
+    glm5_packed_positions = True
+    # Nested FSDP hooks require a compiler that supports them inside the block.
+    glm5_nested_fsdp = False
     # sglang-torchtpu's true on-policy log-prob kernel returns fp32, as the trainer's same kernel does
     true_on_policy_fp32_logprobs = True
     nvml_numa_affinity = False
@@ -37,6 +41,11 @@ class TpuPlatform(Platform):
     titan_params_on_device = True
     titan_auto_skip_actor_forward_only = True
     ray_accelerator_resource = "TPU"
+
+    def titan_passthrough_attention_types(self) -> tuple[type, ...]:
+        from miles.backends.torchtitan_utils.models.pruned.deepseek_v4 import PackedV4Attention
+
+        return (PackedV4Attention.Config,)
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         # touching the device before init_process_group breaks the multi-process rendezvous
