@@ -376,14 +376,17 @@ def configured_skip_payload_hash() -> bool:
         raise ValueError("GPU_DELTA_SKIP_PAYLOAD_HASH must be 0 or 1")
 
 
-def configured_keep_hf_base() -> bool:
-    value = os.environ.get("GPU_DELTA_KEEP_HF_BASE", "1")
+def configured_keep_hf_base() -> bool | None:
+    """Configured HF-base retention policy: ``True`` (``1``), ``False`` (``0``), or ``None`` (``auto``, default)."""
+    value = os.environ.get("GPU_DELTA_KEEP_HF_BASE", "auto")
     if value == "0":
         return False
     elif value == "1":
         return True
+    elif value == "auto":
+        return None
     else:
-        raise ValueError("GPU_DELTA_KEEP_HF_BASE must be 0 or 1")
+        raise ValueError("GPU_DELTA_KEEP_HF_BASE must be 0, 1, or auto")
 
 
 def validate_frame_bytes(frame_bytes) -> None:

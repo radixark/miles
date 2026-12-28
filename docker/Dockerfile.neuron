@@ -17,6 +17,13 @@ ARG SGLANG_MILES_REPO=sgl-project/sglang
 ARG SGLANG_MILES_BRANCH=sglang-miles
 ARG MILES_COMMIT=main
 
+# ======================================== Apt dependencies =============================================
+
+# wget for older Ray/KubeRay exec readiness probes
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wget && \
+    rm -rf /var/lib/apt/lists/*
+
 # ====================================== sglang-neuron ============================================
 
 # in-place disk reload and /pull_weights, which disk-delta weight sync needs (docker/neuron_patch/)

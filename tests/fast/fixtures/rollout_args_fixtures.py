@@ -134,6 +134,7 @@ def make_args(**overrides: Any) -> Namespace:
         inference_controller_addr=None,
         # external rollout
         rollout_external=False,
+        require_prefill_weight_versions=False,
         rollout_external_engine_addrs=None,
         rollout_external_router_pd=False,
         rollout_external_engine_discovery_timeout=600.0,
