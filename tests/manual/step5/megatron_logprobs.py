@@ -38,7 +38,7 @@ def _init_distributed() -> None:
 
 def _load_weights(model, args) -> None:
     """From a torch_dist checkpoint with ``--load`` (the training path), else from the HF checkpoint."""
-    if args.load is not None:
+    if args.backend.load is not None:
         load_checkpoint(model, None, None, strict=True)
         return
     bridge = AutoBridge.from_pretrained(args.hf_checkpoint, trust_remote_code=True)

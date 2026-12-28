@@ -10,7 +10,6 @@ from dataclasses import dataclass
 import torch
 from megatron.core.models.gpt import GPTModel
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.training import get_args
 from megatron.training.arguments import core_transformer_config_from_args
 from torch import Tensor
 
@@ -94,7 +93,7 @@ def scatter_image_features(embeddings: Tensor, features: Tensor, positions: Tens
 
 
 def step5_vl_model_provider(
-    pre_process: bool = True, post_process: bool = True, vp_stage: int | None = None
+    pre_process: bool = True, post_process: bool = True, vp_stage: int | None = None, *, args
 ) -> Step5VLModel:
     """``--custom-model-provider-path`` entry: miles' default Step5 model plus the frozen vision tower.
 
@@ -102,9 +101,9 @@ def step5_vl_model_provider(
     and the ``GPTModel`` arguments miles derives from args. Pipeline parallelism is 1, so every rank
     embeds tokens and loads the tower.
     """
-    args = get_args()
-    assert not args.mtp_num_layers and not args.fp8_param_gather, "Step5 VL builds neither MTP layers nor FP8 params"
-    config = core_transformer_config_from_args(args)
+    backend = args.backend
+    assert not backend.mtp_num_layers and not backend.fp8_param_gather, "Step5 VL builds neither MTP layers nor FP8 params"
+    config = core_transformer_config_from_args(backend)
     hf_config = load_hf_config(args.hf_checkpoint)
     vision_encoder = load_step5_vision_encoder(
         args.hf_checkpoint,
@@ -115,7 +114,7 @@ def step5_vl_model_provider(
         vision_encoder=vision_encoder,
         image_token_id=hf_config.image_token_id,
         **gpt_model_kwargs(
-            args,
+            backend,
             config=config,
             transformer_layer_spec=get_step5_spec(args, config, vp_stage),
             pre_process=pre_process,
