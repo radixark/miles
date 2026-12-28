@@ -72,9 +72,8 @@ COPY docker/amd_patch/latest/tilelang_hip_fp8.patch /tmp/amd_patch/tilelang_hip_
 COPY requirements.txt /tmp/requirements.txt
 
 # ======================================== Apt dependencies =====================================
-RUN apt update
-# Install build tools and diagnostics utilities.
-RUN apt install -y build-essential cmake dnsutils ethtool git nvtop patch rsync
+# Install build tools, diagnostics utilities, and wget for older Ray/KubeRay exec readiness probes.
+RUN apt update && apt install -y build-essential cmake dnsutils ethtool git nvtop patch rsync wget
 
 # Build rccl-tests diagnostics binaries.
 RUN mkdir -p /tmp/rocm-systems && cd /tmp/rocm-systems && git init -q && \

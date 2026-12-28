@@ -20,7 +20,9 @@ from megatron.core.tensor_parallel.mappings import (
 from megatron.core.transformer import transformer_block as _transformer_block
 from megatron.core.transformer.hyper_connection import BroadcastTensorFused, HyperConnectionModule
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
-from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.moe.moe_layer import MoESubmodules
+from megatron.core.transformer.moe.router import TopKRouter
+from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
 from megatron.core.transformer.transformer_block import TransformerBlock, get_num_layers_to_build
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer, get_transformer_layer_offset
@@ -81,10 +83,17 @@ def get_runtime(config) -> V41Runtime:
     return config.v41_runtime
 
 
-def apply_v41_config(config, hf_config):
+def apply_v41_config(config, hf_config, *, multimodal: bool = False):
     for field in V41_CONFIG_FIELDS:
         value = getattr(hf_config, field)  # config-access-exempt: HF field name is selected from V41_CONFIG_FIELDS
         setattr(config, f"v41_{field}", tuple(value) if isinstance(value, list) else value)
+    # The provider selects text-only vs multimodal; the default provider always runs text-only even on a VL checkpoint.
+    if multimodal:
+        if hf_config.vision_n_layers <= 0 or hf_config.image_token_id is None:
+            raise ValueError("multimodal DeepSeek-V4.1 requires a checkpoint with vision_config and image_token_id")
+        config.v41_image_token_id = hf_config.image_token_id
+    else:
+        config.v41_image_token_id = None
 
 
 def v41_aggregate(x: torch.Tensor, pre: torch.Tensor | None, n: int) -> torch.Tensor:
@@ -175,7 +184,10 @@ class V41CarryPlan:
         cand = config.v41_candidate_source_layer_id
         self.candidates = 0 <= cand <= layer_id and any(cand < layer and ratios[layer] for layer in later)
         self.candidate_block_size = config.v41_candidate_block_size
-        self.input_ids = bool(config.v41_engram_layer_ids) and layer_id < max(config.v41_engram_layer_ids)
+        # Image routing reads the ids in every MoE layer; Engram only up to its last layer.
+        self.input_ids = config.v41_image_token_id is not None or (
+            bool(config.v41_engram_layer_ids) and layer_id < max(config.v41_engram_layer_ids)
+        )
 
 
 def v41_pack_carry(hidden: torch.Tensor, rt, plan: V41CarryPlan) -> torch.Tensor:
@@ -289,6 +301,32 @@ class V41HyperConnection(HyperConnectionModule):
         return out.view(s, b, self.n * self.hidden_size).to(original_residual.dtype)
 
 
+class DeepSeekV41Router(TopKRouter):
+    """TopKRouter whose image tokens pick experts with their own correction bias, as DeepSeek-V4.1 trains."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        assert self.expert_bias is not None, "DeepSeekV41Router requires --moe-router-enable-expert-bias"
+        # Frozen like the vision tower: persistent=False keeps it out of torch_dist and mbridge state_dicts,
+        # and the name avoids "expert_bias" so weight sync does not duplicate what checkpoint_towers already sends.
+        self.register_buffer(
+            "_vl_routing_bias",
+            mark_keep_in_fp32(torch.zeros_like(self.expert_bias, dtype=torch.float32)),
+            persistent=False,
+        )
+
+    def routing(self, logits, padding_mask=None, input_ids=None, packed_seq_params=None):
+        assert input_ids is not None, "DeepSeek-V4.1 image routing needs the layer's input_ids"
+        # The unfused top-k adds the bias to [tokens, experts] scores, so a per-token bias broadcasts.
+        text_bias = self.expert_bias
+        is_image = (input_ids == self.config.v41_image_token_id).T.reshape(-1, 1)
+        self.expert_bias = torch.where(is_image, self._vl_routing_bias, text_bias)
+        try:
+            return super().routing(logits, padding_mask, input_ids, packed_seq_params)
+        finally:
+            self.expert_bias = text_bias
+
+
 class V41TransformerLayer(HyperConnectionTransformerLayer):
     def __init__(self, config: TransformerConfig, submodules, layer_number: int = 1, **kwargs):
         super().__init__(config, submodules, layer_number=layer_number, **kwargs)
@@ -318,6 +356,9 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
             hidden_states = self.v41_engram(
                 hidden_states, rt.input_ids, packed_seq_params=kwargs.get("packed_seq_params")
             )
+        if self.config.v41_image_token_id is not None:
+            # Megatron hands input_ids to the router through the MLP call, recompute included.
+            kwargs["input_ids"] = rt.input_ids
         output, context = super().forward(hidden_states, *args, **kwargs)
         if self.v41_is_last:
             output = v41_aggregate(output, rt.pre, self.config.num_residual_streams)
@@ -669,10 +710,10 @@ def _install_patches(config):
     TransformerBlock.__init__ = block_init
 
 
-def get_dsv41_spec(args, config, vp_stage):
+def get_dsv41_spec(args, config, vp_stage, *, multimodal: bool = False):
     assert args.dsv4_impl == "miles", "DeepSeek-V4.1 is only supported with --dsv4-impl miles"
     hf_config = load_hf_config(args.hf_checkpoint)
-    apply_v41_config(config, hf_config)
+    apply_v41_config(config, hf_config, multimodal=multimodal)
     config.v41_stage_bounds = v41_pipeline_bounds(config, vp_stage)
     config.v41_carry_state = config.pipeline_model_parallel_size > 1 or config.recompute_granularity == "full"
     config.v41_hf_checkpoint = args.hf_checkpoint
@@ -697,4 +738,10 @@ def get_dsv41_spec(args, config, vp_stage):
         layer_spec.module = V41TransformerLayer
         layer_spec.submodules.self_attention_hyper_connection = V41HyperConnection
         layer_spec.submodules.mlp_hyper_connection = V41HyperConnection
+        if config.v41_image_token_id is not None:
+            submodules = get_submodules(layer_spec.submodules.mlp)
+            assert isinstance(
+                submodules, MoESubmodules
+            ), "DeepSeek-V4.1 carries an image routing bias on every layer, so none of them may be dense"
+            submodules.router = DeepSeekV41Router
     return block_spec

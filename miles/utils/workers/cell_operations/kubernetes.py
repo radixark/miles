@@ -36,6 +36,10 @@ class KubernetesCellOperations(BaseCellOperations):
     async def suspend(self, *, cell_id: str) -> None:
         await self._ensure_watching()
 
+        assert not self._provider.is_hosted_cell(cell_id), (
+            f"cannot suspend {cell_id} on its own: its workers run inside the pods of a colocated trainer cell, and "
+            f"deleting those pods would take the trainer down with it"
+        )
         pods = self._provider.pod_names_of_cell(cell_id)
         assert pods, f"cannot suspend {cell_id}, which has no pods"
         await _delete_pods(namespace=self._namespace, pod_names=pods)
