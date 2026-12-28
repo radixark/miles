@@ -51,6 +51,7 @@ class TestBackendOwnedSpecs:
         original = args.model_dump()
         config = SimpleNamespace(num_layers=2, moe_layer_freq=[1, 0], pipeline_model_parallel_layout=None)
         text = SimpleNamespace(
+            model_type="qwen4_exp_text",
             layer_types=["linear_attention", "full_attention"],
             hc_count=4,
             hc_lowrank=2,

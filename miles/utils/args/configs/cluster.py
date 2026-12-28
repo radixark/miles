@@ -1,7 +1,7 @@
 import argparse
 
 from miles.utils.args.schema import A, Arg, BaseConfig
-from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend
+from miles.utils.workers.types import ClusterBackend, DeployComponent, KubernetesColocateMode, WorkerCommBackend
 
 
 # Ray
@@ -127,6 +127,19 @@ class ClusterConfig(BaseConfig):
             )
         ),
     ] = False
+    kubernetes_colocate_mode: A[
+        str | None,
+        Arg(
+            choices=tuple(mode.value for mode in KubernetesColocateMode),
+            help=(
+                "Where the engines of a `--colocate` run go under `--cluster-backend kubernetes`, which gives a "
+                "GPU to one pod: `same-pod` runs them as processes of the trainer pods, so a trainer pod may hold "
+                "any part of a node; `pairing` is the unmaintained previous path, which gives them zero-GPU pods "
+                "on the trainer's nodes and needs a trainer that holds whole nodes. Defaults to `same-pod`; "
+                "refused where it has no effect."
+            ),
+        ),
+    ] = None
     offload: A[bool, Arg(help="Equivalent to --offload-train + --offload-rollout. ")] = False
     offload_train: A[
         bool | None,

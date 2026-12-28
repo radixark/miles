@@ -9,7 +9,31 @@ import torch.nn as nn
 
 from miles.backends.megatron_utils.lora.native.distributed import apply_lora_dropout
 from miles.backends.megatron_utils.lora.native.modules.linear import LoRASplitAdapter, NativeMultiLoRAAdapter
-from miles.backends.megatron_utils.lora.native.spec.base import AttachContext, ProjectionSpec
+from miles.backends.megatron_utils.lora.native.spec.base import AttachContext, ProjectionSpec, ShardLayout
+
+
+class LoRAReplicatedGDNInProjQKV(LoRASplitAdapter):
+    """Independent q / k / v adapters over a TP-replicated GDN's plain ``in_proj_qkv``, whose rows keep HF's
+    flat [Q_all, K_all, V_all] order."""
+
+    layout = ShardLayout.REPLICATED
+    host_returns_bias = False
+
+    def __init__(
+        self,
+        *,
+        hf_prefix: str,
+        gdn: nn.Module,
+        context: AttachContext,
+        projections: Sequence[ProjectionSpec],
+    ):
+        super().__init__(
+            hf_prefix=hf_prefix,
+            reference=gdn.in_proj_qkv.weight,
+            context=context,
+            projections=projections,
+            rows_by_param_prefix={"q": gdn.key_dim, "k": gdn.key_dim, "v": gdn.value_dim},
+        )
 
 
 class LoRAGDNInProj(LoRASplitAdapter):

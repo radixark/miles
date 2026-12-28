@@ -4,9 +4,12 @@
 gathers the layer's input over the tensor-parallel group and returns it as ``[b, s, h]``; the loss then runs
 the output layer itself on the rows it scores, a tile at a time (``fused_lm_head_log_probs_and_entropy``),
 through ``LMHeadContext.project``.
+
+``tile_mtp_loss`` runs the MTP layers' loss through the same op where Megatron's own linear cross entropy cannot run.
 """
 
 import inspect
+import logging
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,6 +20,9 @@ from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel
 from megatron.core.utils import unwrap_model
 
 from miles.backends.megatron_utils.megatron_config import ACTOR_ROLE
+from miles.backends.training_utils.loss.hub.logit_processors import lm_head_tile_rows
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -101,3 +107,131 @@ def check_model_takes_output_processor(model_chunks: Sequence[torch.nn.Module]) 
                 f"--log-probs-backend fused_lm_head needs a model whose forward takes output_processor "
                 f"(GPTModel); {type(module).__name__} does not"
             )
+
+
+def tile_mtp_loss(args: Any, model_chunks: Sequence[torch.nn.Module]) -> None:
+    """Compute the actor's MTP loss a tile of rows at a time where Megatron's linear cross entropy cannot run.
+
+    With ``--cross-entropy-fusion-impl linear`` Megatron's ``process_mtp_loss`` builds no MTP logits: it asks the
+    output layer for each MTP layer's per-token loss. Megatron answers with a kernel it has for Blackwell GPUs only, and
+    ``HybridModel``'s output layer cannot answer at all. Where Megatron answers, its kernel stays. Elsewhere miles
+    answers with the op ``--log-probs-backend fused_lm_head`` runs for the policy.
+    """
+    if model_chunks[0].role != ACTOR_ROLE:  # the critic's output layer is a value head
+        return
+    for chunk in model_chunks:
+        model = unwrap_model(chunk)
+        config = model.config
+        # what makes process_mtp_loss call the output layer with output_cross_entropy_loss=True
+        if not (
+            model.post_process
+            and config.mtp_num_layers
+            and config.cross_entropy_loss_fusion
+            and config.cross_entropy_fusion_impl == "linear"
+        ):
+            continue
+        if _megatron_computes_linear_cross_entropy(model.output_layer):
+            continue
+        _check_output_layer_can_be_tiled(model.output_layer, config)
+        tile_output_layer_cross_entropy(
+            model.output_layer,
+            vocab_size=args.backend.vocab_size,
+            tile_rows=lm_head_tile_rows(args.log_probs_chunk_size),
+            # Megatron's linear branch hands the layer no MuP scaling, so the layer applies the model's (a no-op
+            # without MuP), as process_mtp_loss's logits branch does
+            scale_logits=model._scale_logits,
+        )
+
+
+def _megatron_computes_linear_cross_entropy(output_layer: torch.nn.Module) -> bool:
+    """Whether Megatron's own kernel answers the layer's loss call: ``GPTModel``'s layer, on a GPU Megatron has a
+    kernel for. Megatron is asked, so a GPU it adds a kernel for keeps that kernel."""
+    from megatron.core.fusions.fused_linear_cross_entropy import Platform
+    from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
+
+    if not isinstance(output_layer, LinearCrossEntropyModule):
+        return False
+    try:
+        Platform()  # picks the kernel for this GPU, as the first loss call would
+    except ValueError as error:  # "Unsupported architecture"
+        logger.info(f"Megatron has no linear cross entropy kernel for this GPU ({error}): tiling the MTP loss")
+        return False
+    return True
+
+
+def _check_output_layer_can_be_tiled(output_layer: torch.nn.Module, config: Any) -> None:
+    """Fail at model build on what the tiles do not cover. Megatron's kernel has neither limit, so both are checked
+    here, where the GPU and the layer are known, and not at launch."""
+    from megatron.core.tensor_parallel import ColumnParallelLinear
+
+    # Megatron stashes the output layer's input on each call, and the tiles' checkpoint replay stashes it twice
+    if config.defer_embedding_wgrad_compute:
+        raise ValueError(
+            "--enable-mtp-training with --cross-entropy-fusion-impl linear does not support "
+            "--defer-embedding-wgrad-compute where Megatron's kernel does not run"
+        )
+    # LoRA replaces the layer (bridge) or its forward (native), and the tiles read Megatron's own layer
+    if not isinstance(output_layer, ColumnParallelLinear) or "forward" in vars(output_layer):
+        raise ValueError(
+            "--enable-mtp-training with --cross-entropy-fusion-impl linear does not support LoRA on the output layer "
+            "where Megatron's kernel does not run. Leave it out of --target-modules, e.g. --target-modules attn,mlp"
+        )
+
+
+def tile_output_layer_cross_entropy(
+    output_layer: torch.nn.Module,
+    *,
+    vocab_size: int | None,
+    tile_rows: int,
+    scale_logits: Callable[[torch.Tensor], torch.Tensor] | None = None,
+) -> None:
+    """Make ``output_layer(..., output_cross_entropy_loss=True, labels=...)`` return the ``[b, s]`` per-token cross
+    entropy without building the logits. Every other call runs the layer as before.
+
+    The call is ``LinearCrossEntropyModule``'s, the one ``process_mtp_loss`` makes. ``vocab_size`` leaves Megatron's
+    vocabulary padding out of the softmax, as the policy's log-probs do. None keeps it, as Megatron's own loss does.
+    """
+    plain_forward = output_layer.forward
+
+    def forward(
+        input_: torch.Tensor,
+        weight: torch.Tensor | None = None,
+        runtime_gather_output: bool | None = None,
+        output_cross_entropy_loss: bool = False,
+        labels: torch.Tensor | None = None,
+        reduction: str = "none",
+        ignore_index: int = -100,
+    ) -> Any:
+        if not output_cross_entropy_loss:
+            return plain_forward(input_, weight=weight, runtime_gather_output=runtime_gather_output)
+        # runtime_gather_output only shapes logits, which the loss path never returns (nor does LinearCrossEntropyModule)
+        if reduction != "none":
+            raise ValueError(f"the tiled output-layer loss returns per-token losses, not reduction={reduction!r}")
+        # imported here: the op needs triton, which not every host that imports this module has
+        from miles.backends.training_utils.loss.hub.fused_log_probs import fused_lm_head_log_probs_and_entropy
+
+        context = LMHeadContext()
+        hidden = hidden_states_output_processor(
+            hidden_states=input_,
+            output_layer=output_layer,
+            output_weight=weight,
+            context=context,
+            scale_logits=scale_logits,
+        )
+        assert (
+            hidden.shape[:-1] == labels.shape
+        ), f"{tuple(hidden.shape)} hidden states vs {tuple(labels.shape)} labels"
+        rows = hidden.flatten(0, 1)  # [b * s, h], in the order of labels.flatten()
+        ignored = labels == ignore_index
+        log_probs, _ = fused_lm_head_log_probs_and_entropy(
+            rows,
+            context.project,
+            None,  # every row, so each tile is a view of rows
+            labels.masked_fill(ignored, 0).flatten(),  # an ignored row scores token 0, and its loss is zeroed below
+            tp_group=output_layer.tp_group,
+            vocab_size=vocab_size,
+            tile_rows=tile_rows,
+        )
+        return (-log_probs).view_as(labels).masked_fill(ignored, 0.0)
+
+    output_layer.forward = forward

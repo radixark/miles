@@ -1,8 +1,9 @@
+import json
 from types import SimpleNamespace
 
 import pytest
 
-from miles.backends.megatron_utils.lora.target_modules import resolve_megatron_lora_targets
+from miles.backends.megatron_utils.lora.target_modules import check_fused_lora_selection, resolve_megatron_lora_targets
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
 
@@ -36,6 +37,7 @@ _QKV = _mapping(
     "decoder.layers.*.self_attention.linear_qkv.weight",
     *(f"model.layers.*.self_attn.{p}_proj.weight" for p in ("q", "k", "v")),
 )
+_BEAM_QGKV = _mapping(_QKV.megatron_param, *_QKV.hf_param.values(), "model.layers.*.self_attn.gate_proj.weight")
 
 
 @pytest.mark.parametrize(
@@ -66,6 +68,14 @@ def test_fused_selection_cannot_silently_expand():
         _resolve(targets, [_QKV], ["decoder.layers.0.self_attention.linear_qkv.weight"])
     adapter_targets = _resolve(targets, [_QKV], ["decoder.layers.0.self_attention.linear_qkv.weight"], canonical=True)
     assert adapter_targets == ["decoder.layers.*.self_attention.linear_q"]
+
+
+def test_canonical_lora_refuses_a_projection_its_fused_module_cannot_split():
+    """An attention gate_proj fused into linear_qkv would otherwise be named as the MLP's linear_fc1_gate, a
+    module the attention block does not have, and train with no adapter."""
+    targets = [name.removesuffix(".weight") for name in _BEAM_QGKV.hf_param.values()]
+    with pytest.raises(AssertionError, match="no split adapter for .*gate_proj.* in linear_qkv"):
+        _resolve(targets, [_BEAM_QGKV], ["decoder.layers.0.self_attention.linear_qkv.weight"], canonical=True)
 
 
 @pytest.mark.parametrize("grouped", [True, False], ids=["grouped", "sequential"])
@@ -188,8 +198,6 @@ def test_a_gdn_component_selector_cannot_widen_to_its_whole_hf_module(monkeypatc
 
 
 def _check_fused(monkeypatch, targets, *, canonical, mappings=(_QWEN3_5_IN_PROJ,), layers=2):
-    from miles.backends.megatron_utils.lora.target_modules import check_fused_lora_selection
-
     leaves = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "in_proj_qkvz", "in_proj_ba")
     _fake_bridge(
         monkeypatch,
@@ -200,6 +208,20 @@ def _check_fused(monkeypatch, targets, *, canonical, mappings=(_QWEN3_5_IN_PROJ,
 
 
 _OFFICIAL_GDN = ["model.layers.*.linear_attn.in_proj_qkv", "model.layers.*.linear_attn.in_proj_z"]
+
+
+def test_bridge_only_fused_selection_uses_the_checkpoint_index(monkeypatch, tmp_path):
+    """Beam has no Transformers parameter list. Its attention gate shares a leaf name with the MLP gate."""
+    _fake_bridge(monkeypatch, [_BEAM_QGKV], ())
+    weights = dict.fromkeys(_BEAM_QGKV.resolve(("0",)).hf_param.values(), "model.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weights}))
+
+    with pytest.raises(AssertionError, match="linear_qkv.*--target-modules") as exc:
+        check_fused_lora_selection(tmp_path, ["q_proj"], canonical=False)
+    assert "--target-modules 'decoder.layers.*.self_attention.linear_qkv'" in str(exc.value)
+    assert "canonical_lora" not in str(exc.value)
+    targets = resolve_hf_lora_targets({"model_type": "beam", "mlp_layer_types": ["dense"]})
+    check_fused_lora_selection(tmp_path, targets, canonical=False)
 
 
 def test_shared_a_lora_refuses_part_of_a_fused_module_at_argument_time(monkeypatch):

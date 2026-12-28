@@ -154,6 +154,9 @@ def test_malformed_and_unterminated_completions_request_retry():
     assert malformed_result.parse_error == "malformed_tool_json"
     assert malformed_result.frame_error is None
     assert "tool_calls" not in malformed_result.client_message
+    assert malformed_result.stored_message["content_blocks"] == [
+        {"type": "tool_call", "recipient": "bash", "raw_json": '{"name":"bash_command","args":'}
+    ]
     assert unterminated_result.parse_error == "unterminated_content_block"
     assert unterminated_result.stored_message["content_blocks"] == []
 
