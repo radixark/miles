@@ -276,6 +276,14 @@ def _owns_shard(tensor: DTensor) -> bool:
     )
 
 
+def _row_regroup_block(name: str) -> _ShardBlock | None:
+    """The block the weight iterator registered for a regrouped expert tensor (index < 0: this rank sends nothing)."""
+    from miles.backends.torchtitan_utils import row_regroup
+
+    entry = row_regroup.lookup(name)
+    return None if entry is None else _ShardBlock(dim=0, count=entry[0], index=entry[1])
+
+
 def _route_shard(
     *,
     name: str,
@@ -457,11 +465,18 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             self._seen_names.add(name)
             if tensor.dtype in _UNSUPPORTED_QUANT_DTYPES:
                 raise ValueError(f"[tpu-delta] unsupported quantized tensor dtype {tensor.dtype} for {name!r}")
-            block = _fsdp_shard_block(tensor)
-            raw = tensor.to_local() if block is not None else gather_full_param(tensor)
+            regrouped = _row_regroup_block(name)
+            if regrouped is not None:
+                # a whole expert of a row-sharded trainer (torchtitan_utils/row_regroup.py), or nothing
+                block, raw, owns_data = regrouped, tensor, regrouped.index >= 0
+                if not owns_data:
+                    raw = tensor.new_empty((1, *tensor.shape[1:]))
+            else:
+                block = _fsdp_shard_block(tensor)
+                raw = tensor.to_local() if block is not None else gather_full_param(tensor)
+                # All ranks participate in manifest validation and send DONE, including replicas with no data.
+                owns_data = _owns_shard(tensor) if block is not None else rank == 0
             src = raw.detach()
-            # All ranks participate in manifest validation and send DONE, including replicas with no data.
-            owns_data = _owns_shard(tensor) if block is not None else rank == 0
             if not owns_data:
                 self._collected_weights.append((name, torch.empty_like(src, device="meta"), block))
                 continue

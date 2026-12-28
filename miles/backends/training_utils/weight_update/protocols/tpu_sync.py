@@ -23,6 +23,7 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.torchtitan_utils import row_regroup
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
@@ -154,6 +155,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             self._iter_t0 = time.perf_counter()
         device = current_platform.current_device()
         for name, tensor in bucket:
+            if row_regroup.lookup(name) is not None:
+                raise NotImplementedError(f"{name}: experts sharded by rows are synced by tpu-delta only")
             block = _fsdp_shard_block(tensor)
             if block is None and isinstance(tensor, DTensor) and tensor.ndim >= 2 and tensor.numel() >= 1_000_000:
                 logger.warning(

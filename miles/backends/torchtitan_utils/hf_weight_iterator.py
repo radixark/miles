@@ -17,7 +17,7 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 from torch.distributed.tensor.placement_types import _StridedShard
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
-from miles.backends.torchtitan_utils import lora_names
+from miles.backends.torchtitan_utils import lora_names, row_regroup
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
 from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import (
@@ -592,6 +592,8 @@ def _hf_weights_on_device(
                     ts = time.perf_counter()
                     _prof_sync()
                     _prof["t_sync_expert"] += time.perf_counter() - ts
+            elif any(row_regroup.is_row_sharded(state[key]) for key in expert_keys):
+                yield from _row_sharded_experts(sd_adapter, state, expert_keys, device=device)
             else:
                 # The adapter's cost is per call, not per tensor (see _local_experts); convert where the shards live
                 # so FSDP CPU offload moves each expert tensor to the device only as it is yielded.
@@ -637,6 +639,31 @@ def _hf_weights_on_device(
     dist.all_gather_object(everyone, mine)
     for key in sorted(set().union(*everyone)):
         yield from layout.stream(sd_adapter.to_hf({key: gather_full_param(state[key])}) if key in state else {})
+
+
+def _row_sharded_experts(
+    sd_adapter, state, keys: list[str], *, device: torch.device
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Experts that FSDP shards by rows (more ranks than experts), regrouped to whole experts (row_regroup.py).
+
+    Yields plain tensors ``[1, ...]`` (this rank's expert) or ``[0, ...]`` under the grouped HF names and registers
+    each name's block for the sync protocol, which cannot read it off a plain tensor."""
+    owned: dict[str, torch.Tensor] = {}
+    blocks: set[tuple[int, int]] = set()
+    for key in keys:
+        if not row_regroup.is_row_sharded(state[key]):
+            raise NotImplementedError(f"{key} is not row-sharded while other expert weights are")
+        # one tensor at a time on the device: the gathered rows of a group's experts live only inside this call
+        experts, count, index = row_regroup.whole_experts(_on_device(state[key], device))
+        owned[key] = experts
+        blocks.add((count, index))
+    assert len(blocks) == 1, f"expert weights disagree on this rank's expert: {sorted(blocks)}"
+    ((count, index),) = blocks
+    converted = sd_adapter.to_hf(owned)
+    assert len(converted) == len(owned) and not any(isinstance(v, DTensor) for v in converted.values())
+    for name, tensor in sorted(converted.items()):
+        row_regroup.register(name, count, index)
+        yield name, tensor
 
 
 def _local_experts(
