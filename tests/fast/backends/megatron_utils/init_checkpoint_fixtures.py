@@ -102,7 +102,7 @@ def _init_worker(
     config = parse_megatron_test_config(*flags)
     trainer = next(item for item in config.raw_megatron.trainers if item.role == role)
     args = compute_trainer_config(config, trainer).model_copy(
-        update={"clear_quantized_weight_workspaces_on_offload": False}
+        update={"clear_quantized_weight_workspaces_on_offload": False, "hf_checkpoint": str(path)}
     )
     worker = object.__new__(actor_module.MegatronTrainRayActor)
     worker._init_once = InitOnce("MegatronTrainRayActor")

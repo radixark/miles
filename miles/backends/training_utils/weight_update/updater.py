@@ -29,7 +29,9 @@ from miles.backends.training_utils.weight_update.session import (
     end_weight_update,
     maybe_pause_engines,
     maybe_resume_engines,
+    pause_pipeline_parallel_engines,
     register_lora_adapter,
+    resume_engines,
     set_weight_version,
     weight_update_selector,
 )
@@ -118,10 +120,7 @@ class WeightUpdater:
             engine_cell_ids=engine_cell_ids,
             parallel_state=self.parallel_state,
             placement=self._hf_weight_iterator.placement,
-            selector=weight_update_selector(
-                speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
-                enable_mtp_training=self.args.enable_mtp_training,
-            ),
+            selector=weight_update_selector(enable_mtp_training=self.args.enable_mtp_training),
         )
         assert self.protocol.is_sender is not None, "connect() must set is_sender"
         self._registered_adapters.clear()
@@ -133,14 +132,46 @@ class WeightUpdater:
         return True
 
     def reconnect(self, info: "UpdatableEngines") -> None:
-        self.connect_rollout_engines(
-            info.rollout_engines,
-            engine_gpu_counts=info.engine_gpu_counts,
-            engine_gpu_offsets=info.engine_gpu_offsets,
-            engine_cell_ids=info.engine_cell_ids,
-        )
-        self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
-        dist.barrier(group=get_gloo_group())
+        active_engines = [
+            engine
+            for cell_id, engine in zip(info.engine_cell_ids, info.rollout_engines, strict=True)
+            if cell_id not in info.kv_offloaded_cell_ids
+        ]
+        paused = self._pause_engines_for_connect(active_engines)
+        try:
+            self.connect_rollout_engines(
+                info.rollout_engines,
+                engine_gpu_counts=info.engine_gpu_counts,
+                engine_gpu_offsets=info.engine_gpu_offsets,
+                engine_cell_ids=info.engine_cell_ids,
+            )
+            self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
+            # Every sender has joined its group once all ranks pass this barrier.
+            dist.barrier(group=get_gloo_group())
+        except BaseException:
+            resume_engines(paused, raise_errors=False)
+            raise
+        resume_engines(paused)
+
+    def _pause_engines_for_connect(self, engines: Sequence[SGLangApiClient]) -> list[SGLangApiClient]:
+        """Rank 0 pauses the pipeline-parallel engines once for every sender's join, since SGLang's pause is a
+        flag rather than a count, and tells every rank whether that worked so none starts a join the engines
+        cannot finish. Returns the engines this rank paused (only rank 0 pauses)."""
+        if not self.protocol.joins_engine_group:
+            return []
+        paused, error = [], None
+        if dist.get_rank() == 0:
+            try:
+                paused = pause_pipeline_parallel_engines(self.args, engines)
+            except Exception as e:
+                error = e
+        ok = [error is None]
+        dist.broadcast_object_list(ok, src=0, group=get_gloo_group())
+        if error is not None:
+            raise error
+        if not ok[0]:
+            raise RuntimeError("rank 0 failed to pause the pipeline-parallel engines before the weight-update connect")
+        return paused
 
     def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
         if not rollout_engines:
@@ -155,7 +186,13 @@ class WeightUpdater:
         return self.protocol.pop_metrics()
 
     @torch.no_grad()
-    def update_weights(self, weight_version: int, export_dir: str | None = None) -> bool:
+    def update_weights(
+        self,
+        weight_version: int,
+        export_dir: str | None = None,
+        *,
+        kv_offloaded_cell_ids: frozenset[str] = frozenset(),
+    ) -> bool:
         """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA. With ``export_dir``,
         the weights are also exported there in --save-engine-weights-format (finalize_weights_export)."""
         writer = self._start_export(export_dir)
@@ -164,7 +201,7 @@ class WeightUpdater:
                 if writer is not None:
                     writer.close(failed=RuntimeError("the weight update skipped this round"))
                 return False
-            self._sync(weight_version, writer)
+            self._sync(weight_version, writer, kv_offloaded_cell_ids)
         except BaseException as error:
             if writer is not None:
                 writer.close(failed=error)
@@ -201,7 +238,9 @@ class WeightUpdater:
             self._weights_export = self.protocol.engine_weights_writer(Path(export_dir), export_format)
         return self._weights_export
 
-    def _sync(self, weight_version: int, writer: EngineWeightsWriter | None) -> None:
+    def _sync(
+        self, weight_version: int, writer: EngineWeightsWriter | None, kv_offloaded_cell_ids: frozenset[str]
+    ) -> None:
         protocol = self.protocol
 
         sync_base = not self.is_lora or protocol.needs_base_resync_for_lora
@@ -209,15 +248,15 @@ class WeightUpdater:
 
         driver = dist.get_rank() == 0
         cell_updaters = list(protocol.cell_updaters_of_cell_id.values())
+        # A released KV cache already gates generation. The Rust server waits
+        # for scheduler acks on pause/continue, which cannot arrive until onload.
+        active_updaters = [u for u in cell_updaters if u.cell_id not in kv_offloaded_cell_ids]
         if protocol.use_weight_update_session and driver:
-            maybe_pause_engines(self.args, cell_updaters)
+            maybe_pause_engines(self.args, active_updaters)
             self._register_new_lora_adapters(protocol.rollout_engines, adapters)
             begin_weight_update(
                 cell_updaters,
-                weight_update_selector(
-                    speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
-                    enable_mtp_training=self.args.enable_mtp_training,
-                ),
+                weight_update_selector(enable_mtp_training=self.args.enable_mtp_training),
                 sync_base=sync_base,
             )
         _mark_cells_errored_on_any_rank(cell_updaters)
@@ -257,7 +296,7 @@ class WeightUpdater:
             if protocol.use_weight_update_session and driver:
                 end_weight_update(cell_updaters, expected_lora_checksums=checksums)
                 set_weight_version(cell_updaters, weight_version)
-                maybe_resume_engines(self.args, cell_updaters)
+                maybe_resume_engines(self.args, active_updaters)
             _mark_cells_errored_on_any_rank(cell_updaters)
             dist.barrier(group=get_gloo_group())
         protocol.after_engines_resumed()

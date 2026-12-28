@@ -51,7 +51,7 @@ from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.function_registry import load_function
 from miles.utils.hf_utils.config import is_complete_hf_export
-from miles.utils.http_utils import init_http_client
+from miles.utils.http_utils import close_rollout_clients, init_http_client
 from miles.utils.init_once import InitOnce, InitState, init_once
 from miles.utils.logging_utils import configure_logger
 from miles.utils.metric_checker import MetricChecker
@@ -61,7 +61,7 @@ from miles.utils.output_store.dropped import store_refs_of, take_dropped_refs
 from miles.utils.output_store.plan import StorePlanError
 from miles.utils.simple_checkpointer import atomic_save_folder
 from miles.utils.timer import timer
-from miles.utils.tracking_utils.tracking import init_tracking
+from miles.utils.tracking_utils.tracking import finish_tracking, init_tracking
 from miles.utils.weight_version import assert_samples_weight_version_sane, assert_weight_version_is_published
 from miles.utils.workers.rpc.common.metadata import DedicatedRpcLoopWorker
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider
@@ -124,6 +124,11 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         if self.args.use_opd and self.args.opd_type == "sglang" and not self.args.debug_train_only:
             await wait_teachers_ready(self.args)
 
+    def _raise_if_disposed(self) -> None:
+        # A sibling startup failure can trigger dispose while this init RPC is still running.
+        if self._disposed:
+            raise RuntimeError("Rollout executor was disposed during initialization")
+
     @init_once
     async def init(self) -> None:
         args = self.args
@@ -132,10 +137,13 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             await resolve_router_addrs(args, router_providers=self._router_providers)
             await wait_session_server_ready(args, provider=self._session_server_provider)
         await self._refresh_inference_runtime_mut_state()
+        self._raise_if_disposed()
 
         # TODO make args immutable
         init_tracking(args, primary=False, router_addr=f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
-        object_store.init_instance(args, contribute_segment=False)
+        await asyncio.to_thread(object_store.init_instance, args, contribute_segment=False)
+        self._raise_if_disposed()
+
         if args.use_output_store:
             store = connect_output_store(output_store_backend_config(args))
             self._delete_store_refs = store.delete_many
@@ -204,19 +212,25 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         if self._disposed or self._init_once.state is InitState.NOT_INITED:
             return
         self._disposed = True
+        try:
+            # This actor is a secondary W&B writer, which uploads its rows in the background and never marks the run
+            # finished. Finish it before the driver kills the actor, or its last rows, the final eval's among them, are lost.
+            finish_tracking()
 
-        if self.generate_rollout is not None and not self.use_legacy_rollout_v1:
-            await maybe_await(self.generate_rollout.dispose())
-        if (
-            close := getattr(self.data_source, "close", None)
-        ) is not None:  # config-access-exempt: custom data sources may omit this lifecycle method
-            close()
-        event_analyzer.run_sample_ownership_analysis(args=self.args)
-        event_analyzer.run_analysis_from_args(self.args)
-        if self._metric_checker is not None:
-            self._metric_checker.dispose()
-        if isinstance(self.eval_generate_rollout, CheckpointEvalFn):
-            await maybe_await(self.eval_generate_rollout.dispose())
+            if self.generate_rollout is not None and not self.use_legacy_rollout_v1:
+                await maybe_await(self.generate_rollout.dispose())
+            if (
+                close := getattr(self.data_source, "close", None)
+            ) is not None:  # config-access-exempt: custom data sources may omit this lifecycle method
+                close()
+            event_analyzer.run_sample_ownership_analysis(args=self.args)
+            event_analyzer.run_analysis_from_args(self.args)
+            if self._metric_checker is not None:
+                self._metric_checker.dispose()
+            if isinstance(self.eval_generate_rollout, CheckpointEvalFn):
+                await maybe_await(self.eval_generate_rollout.dispose())
+        finally:
+            await close_rollout_clients()
         # Last, so a failed CI check raises after the rest of this dispose; only once init reached the store.
         if self._delete_store_refs is not None:
             await asyncio.to_thread(self._sweep_output_store)

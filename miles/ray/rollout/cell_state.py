@@ -14,10 +14,12 @@ class StateUninitialized(FrozenStrictBaseModel):
 class StateInitializing(FrozenStrictBaseModel):
     addr_info: CellAddrInfo
     start_time: float
+    weights_snapshotted: bool = False
 
 
 class StatePendingWeights(FrozenStrictBaseModel):
     addr_info: CellAddrInfo
+    pending_admission_version: str | None = None
 
 
 class StateServing(FrozenStrictBaseModel):

@@ -26,25 +26,23 @@ on:
         type: string
         default: ''
 
-permissions:
-  contents: write
-  # report-ci-status stamps the release-ci commit status release-tag.yml checks.
-  statuses: write
+permissions: {}
 
 jobs:
   cut-release-branch:
     if: github.repository == 'radixark/miles'
     runs-on: ubuntu-latest
     environment: release
+    permissions:
+      contents: write
     outputs:
-      branch_name: ${{ github.event.inputs.branch_name }}
       ci_image_tag: ${{ steps.freeze.outputs.ci_image_tag }}
       tested_sha: ${{ steps.freeze.outputs.tested_sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: refs/heads/main
           fetch-depth: 0
 
       - name: Validate inputs
@@ -58,8 +56,8 @@ jobs:
             exit 1
           fi
           [ -z "$COMMIT_SHA" ] && COMMIT_SHA=$(git rev-parse HEAD)
-          if ! git merge-base --is-ancestor "$COMMIT_SHA" main; then
-            echo "::error::Commit '$COMMIT_SHA' is not on main"
+          if [[ ! "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$COMMIT_SHA" HEAD; then
+            echo "::error::Expected a full commit SHA on main"
             exit 1
           fi
           echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
@@ -87,11 +85,12 @@ jobs:
         id: freeze
         env:
           BRANCH_NAME: ${{ github.event.inputs.branch_name }}
+          COMMIT_SHA: ${{ steps.validate.outputs.commit_sha }}
         run: |
           if [ "${{ steps.check_exists.outputs.branch_exists }}" = "true" ]; then
             # Existing branch: reuse its committed lockfile for the CI image tag.
-            git fetch origin "$BRANCH_NAME"
-            git checkout "$BRANCH_NAME"
+            git fetch origin "refs/heads/$BRANCH_NAME"
+            git checkout --detach FETCH_HEAD
             echo "ci_image_tag=$(python3 -c "import json; print(json.load(open('release-lock.json'))['ci_image_tag'])")" >> "$GITHUB_OUTPUT"
             echo "tested_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
             exit 0
@@ -99,7 +98,7 @@ jobs:
 
           git config user.name "miles-bot"
           git config user.email "miles-bot@users.noreply.github.com"
-          git checkout -b "$BRANCH_NAME" "${{ steps.validate.outputs.commit_sha }}"
+          git checkout -b "$BRANCH_NAME" "$COMMIT_SHA"
 
           SGLANG_SHA=$(git ls-remote https://github.com/sgl-project/sglang refs/heads/sglang-miles | cut -f1)
           MEGATRON_SHA=$(git ls-remote https://github.com/radixark/Megatron-LM refs/heads/miles-main | cut -f1)
@@ -153,13 +152,17 @@ jobs:
     permissions:
       contents: read
       actions: read
-      pull-requests: write
+      pull-requests: read
     uses: ./.github/workflows/pr-test.yml
     with:
-      ref: ${{ needs.cut-release-branch.outputs.branch_name }}
+      ref: ${{ needs.cut-release-branch.outputs.tested_sha }}
+      release_branch: ${{ inputs.branch_name }}
       cadence: release
       image_tag: ${{ needs.cut-release-branch.outputs.ci_image_tag }}
-    secrets: inherit
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
+      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
 
   # Finalizer: stamps the verdict onto the exact tested commit so
   # release-tag.yml can gate on per-SHA evidence instead of run archaeology.
@@ -169,6 +172,8 @@ jobs:
     needs: [cut-release-branch, run-tests-cuda]
     if: always() && needs.cut-release-branch.result == 'success'
     runs-on: ubuntu-latest
+    permissions:
+      statuses: write
     steps:
       - name: Post release-ci commit status on the tested SHA
         env:

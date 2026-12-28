@@ -35,12 +35,13 @@ jobs:
               core.setFailed(`${username} has ${data.permission}, not write/admin permission`);
             }
 
-      - name: Require an open same-repo PR
+      - name: Require an open same-repo PR whose head predates the command
         id: gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_AT: ${{ github.event.comment.created_at }}
         run: |
           read -r state head_repo head_sha head_ref < <(gh api "repos/${REPO}/pulls/${PR_NUMBER}" \
             --jq '[.state, (.head.repo.full_name // "deleted"), .head.sha, .head.ref] | @tsv')
@@ -50,6 +51,17 @@ jobs:
           fi
           if [[ "$head_repo" != "$REPO" ]]; then
             echo "::error::/run-lint only runs on branches of ${REPO}, not ${head_repo}"
+            exit 1
+          fi
+          # A comment can wait in the queue. Use GitHub's branch activity time, since
+          # commit dates can predate a push. Reject ties at GitHub's one-second resolution.
+          activity=$(gh api --method GET "repos/${REPO}/activity" \
+            -f ref="refs/heads/${head_ref}" -f per_page=1 --jq '.[0] | [.ref, .after, .timestamp] | @tsv')
+          read -r ref after pushed_at <<< "$activity"
+          pushed=$(date -d "${pushed_at:?Missing branch activity timestamp}" +%s)
+          commented=$(date -d "${COMMENT_AT:?Missing comment timestamp}" +%s)
+          if [[ "$ref" != "refs/heads/$head_ref" || "$after" != "$head_sha" || "$pushed" -ge "$commented" ]]; then
+            echo "::error::Cannot confirm the PR head predates the command. Review the latest head and post /run-lint again."
             exit 1
           fi
           echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
@@ -98,11 +110,15 @@ jobs:
             git config --local user.email "action@github.com"
             git config --local user.name "GitHub Action"
             git add .
-            git commit -m "[CI-Lint] Fix code style issues with pre-commit ${{ github.sha }}" -a
-            git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "HEAD:refs/heads/${BRANCH_NAME}"
+            git commit -m "[CI-Lint] Fix code style issues with pre-commit ${HEAD_SHA}" -a
+            # A plain push could recreate a deleted branch or undo a rewind.
+            test "$(git rev-parse HEAD^)" = "$HEAD_SHA"
+            git push --force-with-lease="refs/heads/${BRANCH_NAME}:${HEAD_SHA}" \
+              "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "HEAD:refs/heads/${BRANCH_NAME}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ steps.gate.outputs.head_sha }}
           BRANCH_NAME: ${{ steps.gate.outputs.head_ref }}
 
   cleanup_reaction:

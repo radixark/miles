@@ -20,6 +20,7 @@ Its own flags exist only when it is selected:
 | `--save-upload-drain-timeout-s S` | 1800 | How long the last rollout waits for queued uploads. |
 | `--save-upload-allow-user-credentials` | off | Allow SSO or long-term user credentials instead of a workload identity. |
 | `--load-download-dir DIR` | – | Where a remote `--load` downloads its committed step. |
+| `--load-download-range-concurrency N` | 32 | Concurrent byte-range GET streams shared across files for an `s3://` `--load`. |
 
 It reuses `--save-interval`, `--save-trigger-sentinel`, `--keep-recent-checkpoints`,
 `--keep-checkpoint-every`, `--save-finalize-timeout-s`, `--save-engine-weights-interval` and
@@ -156,11 +157,13 @@ At startup the service checks the credentials, uploads, reads back and deletes a
 and reads the bucket's lifecycle rules: an expiration rule over the prefix fails the run, a
 missing `AbortIncompleteMultipartUpload` rule (S3) is a warning. It refuses SSO and long-term user
 credentials, which expire during a long run, unless `--save-upload-allow-user-credentials`. The
-S3 (`boto3[crt]`) and GCS (`google-cloud-storage`) SDKs are an extra:
-`pip install 'miles[checkpoint-upload]'`.
+S3 (`boto3[crt]`) and GCS (`google-cloud-storage`) SDKs are preinstalled in the official training
+images; for standalone installs, add them with `pip install 'miles[checkpoint-upload]'`.
 
 **Remote resume.** Pass the URI as `--load` with `--load-download-dir`: the service downloads the
 newest committed step (or `--ckpt-step`), verifies every file's size and checksum, renames it into
 place and resumes from it; when the newest step fails verification it resumes from the one
-before, with an error in the log. Not on Kubernetes launches or split `--deploy-component` runs,
-which parse the arguments on more than one machine: download once and pass the local directory.
+before, with an error in the log. Raise `--load-download-range-concurrency` (default 32, shared
+across files) when cross-region or high-latency `s3://` links limit per-stream throughput. Not on
+Kubernetes launches or split `--deploy-component` runs, which parse the arguments on more than one
+machine: download once and pass the local directory.

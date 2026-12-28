@@ -4,7 +4,7 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -20,8 +20,10 @@ from miles.backends.megatron_utils.megatron_config import (
     resolve_megatron_config,
     resolve_mtp_num_layers,
 )
+from miles.backends.megatron_utils.msc import require_enable_msc, validate_msc_checkpoint_args
 from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides
 from miles.backends.sglang_utils.arguments import validate_args as sglang_validate_args
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
@@ -36,6 +38,7 @@ from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
 from miles.router.backend import RouterKind
+from miles.router.dynamo.arguments import validate_frontend_args as validate_dynamo_frontend_args
 from miles.router.dynamo.arguments import validate_rollout_args as validate_dynamo_rollout_args
 from miles.utils.args.checkpointer_args import prepare_checkpointer_args
 from miles.utils.args.configs.data import DataConfig
@@ -51,7 +54,7 @@ from miles.utils.args.schema import reset_arg
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.config_snapshot.generated_value_registry import generated_value_registry
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
-from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType
+from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType, resolve_reasoning_and_tool_call_parser
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.file_arg_utils import resolve_file_arg
@@ -60,8 +63,9 @@ from miles.utils.hf_utils.config import is_dsa, load_hf_config
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
-from miles.utils.lora.utils import is_lora_enabled, lora_sync_sends_base
+from miles.utils.lora.utils import is_lora_enabled, is_multi_lora_enabled, lora_sync_sends_base
 from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp, pp_layer_splits
+from miles.utils.msc_utils import reject_msc_checkpoint_args, storage_path
 from miles.utils.object_store_config import (
     MOONCAKE_MASTER_ADDRESS_KEY,
     ObjectStoreBackend,
@@ -74,10 +78,19 @@ from miles.utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_arg
 from miles.utils.run_uuid import generate_run_uuid, validate_run_uuid
 from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
+from miles.utils.weight_version import samples_must_carry_published_versions
 from miles.utils.workers.argv_utils import with_relax_parser_required_args, with_suppressed_parser_help
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH, DNS_LABEL_PATTERN
-from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend, resolve_worker_comm_backend
+from miles.utils.workers.types import (
+    ClusterBackend,
+    DeployComponent,
+    KubernetesColocateMode,
+    WorkerCommBackend,
+    resolve_kubernetes_colocate_mode,
+    resolve_worker_comm_backend,
+)
 from miles.utils.workers.worker_provider.static import parse_host_and_port
+from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +125,35 @@ def supports_partial_target_weight_update(args) -> bool:
     from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
 
     return get_weight_transfer_protocol_class(args).supports_partial_target
+
+
+def check_pd_weight_update(args, receiver_types: Iterable[WorkerType]) -> None:
+    """Reject a weight update that cannot serve prefill and decode engines. ``receiver_types`` are the types of the
+    engines that receive it: those in the launch config at startup, those actually found before each dispatch."""
+    if {WorkerType.PREFILL, WorkerType.DECODE}.isdisjoint(receiver_types):
+        return
+    if args.debug_train_only or args.debug_rollout_only:
+        return
+    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+
+    protocol_class = get_weight_transfer_protocol_class(args)
+    assert protocol_class.supports_pd, (
+        f"{protocol_class.__name__} (--update-weight-transfer-mode {args.update_weight_transfer_mode}) does not support "
+        "prefill-decode disaggregation. A custom protocol tested with it declares supports_pd = True."
+    )
+    assert args.debug_skip_weight_update or args.pause_generation_mode == "in_place", (
+        "Weight updates of prefill-decode engines require --pause-generation-mode in_place, because paused KV transfers "
+        "can block a cache flush. --fully-async --colocate cannot pause in place, so it cannot run them."
+    )
+
+
+def _check_pd_weight_update_args(args, *, sglang: SglangConfig) -> None:
+    if DeployComponent(args.deploy_component) is DeployComponent.INFERENCE:
+        return  # it sends no weights, so its transfer options are not used
+    receiver_types = set(sglang.weight_receiver_types)
+    if args.rollout_external_router_pd and not is_multi_lora_enabled(args):  # multi-LoRA never updates the base
+        receiver_types |= {WorkerType.PREFILL, WorkerType.DECODE}
+    check_pd_weight_update(args, receiver_types)
 
 
 def _resolve_rollout_functions(args) -> None:
@@ -406,10 +448,17 @@ def parse_args_and_get_parser(
 
         validate_torchtitan_args(args)
     else:
-        from miles.backends.fsdp_utils.arguments import validate_hybrid_shard_args, validate_kernel_backend_args
+        from miles.backends.fsdp_utils.arguments import (
+            validate_hybrid_shard_args,
+            validate_kernel_backend_args,
+            validate_platform_args,
+        )
 
         validate_hybrid_shard_args(args)
         validate_kernel_backend_args(args)
+        validate_platform_args(args)
+
+    current_platform.validate_profiler_args(args)
 
     if backend != "megatron":
         training_backend_arg_names.update(
@@ -448,12 +497,17 @@ def parse_args_and_get_parser(
     backend_values = {name: value for name, value in vars(args).items() if name in training_backend_arg_names}
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
+    validate_dynamo_frontend_args(args, sglang=sglang)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
+    _check_pd_weight_update_args(args, sglang=sglang)
+    _check_tpu_sync_speculation(args, sglang=sglang)
+    validate_score_centering_args(args, sglang=sglang)
+    args.require_prefill_weight_versions = _resolve_require_prefill_weight_versions(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
@@ -739,6 +793,37 @@ def _compute_custom_inference_engine_provider_path(args: argparse.Namespace) -> 
 _DEPLOY_INSTANCE_ID_PATTERN = re.compile(DNS_LABEL_PATTERN)
 
 
+def _resolve_cluster_backend(args: argparse.Namespace) -> None:
+    """Fit the arguments to what --cluster-backend provides.
+
+    A backend with a Ray cluster needs nothing, and this returns at once. A backend without one, such as kubernetes,
+    refuses the features that need Ray (distributed post, and multi-LoRA, which drives RayWorkerManager), forces the
+    object store to mooncake in place of the Ray object store, and fills in the mooncake store's init kwargs when this
+    process runs the orchestration script and none were given.
+    """
+    cluster_backend = ClusterBackend(args.cluster_backend)
+    if cluster_backend.provides_ray_cluster():
+        return
+
+    flag = f"--cluster-backend {cluster_backend.value}"
+    assert (
+        not args.use_distributed_post
+    ), f"--use-distributed-post reads ray.nodes(), which {flag} has no Ray cluster for"
+    assert (
+        args.multi_lora_n_adapters == 0
+    ), f"--multi-lora-n-adapters drives RayWorkerManager, which {flag} does not use"
+    if ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE:
+        logger.info(
+            f"Overriding --object-store-backend {args.object_store_backend} with "
+            f"{ObjectStoreBackend.MOONCAKE.value} under {flag}, which has no Ray object store."
+        )
+        args.object_store_backend = ObjectStoreBackend.MOONCAKE.value
+    if not args.mooncake_store_init_kwargs and DeployComponent(args.deploy_component).deploys_orchestration_script():
+        args.mooncake_store_init_kwargs = (
+            compute_mooncake_init_kwargs_vanilla() | compute_mooncake_init_kwargs_from_env()
+        )
+
+
 def _validate_deploy_component(args: argparse.Namespace) -> None:
     component = DeployComponent(args.deploy_component)
 
@@ -751,12 +836,12 @@ def _validate_deploy_component(args: argparse.Namespace) -> None:
         return
 
     cluster_backend = ClusterBackend(args.cluster_backend)
-    assert cluster_backend is ClusterBackend.KUBERNETES or (
-        cluster_backend is ClusterBackend.RAY and WorkerCommBackend(args.worker_comm_backend) is WorkerCommBackend.RPC
+    assert not cluster_backend.launches_workers_from_driver() or (
+        WorkerCommBackend(args.worker_comm_backend) is WorkerCommBackend.RPC
     ), (
         f"--deploy-component {component.value} needs --cluster-backend {ClusterBackend.KUBERNETES.value}, or "
-        f"{ClusterBackend.RAY.value} with --worker-comm-backend {WorkerCommBackend.RPC.value} and a ray cluster "
-        f"per deployment; got --cluster-backend {args.cluster_backend} --worker-comm-backend "
+        f"a backend whose driver launches its workers with --worker-comm-backend {WorkerCommBackend.RPC.value} "
+        f"and a cluster per deployment; got --cluster-backend {args.cluster_backend} --worker-comm-backend "
         f"{args.worker_comm_backend}"
     )
 
@@ -773,7 +858,7 @@ def _validate_deploy_component(args: argparse.Namespace) -> None:
     if component is DeployComponent.TRAINER:
         _validate_single_deployed_trainer(args)
         assert not (
-            args.debug_rollout_only and cluster_backend is ClusterBackend.RAY
+            args.debug_rollout_only and cluster_backend.launches_workers_from_driver()
         ), f"--debug-rollout-only needs an inference side, which --deploy-component {component.value} has none"
 
     if component is not DeployComponent.INFERENCE:
@@ -924,14 +1009,32 @@ def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
     ):
         return
     assert args.mooncake_replica_num >= 2, (
-        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} (which "
-        f"--cluster-backend {ClusterBackend.KUBERNETES.value} always uses) needs --mooncake-replica-num 2 or more: "
+        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} (which a cluster "
+        f"backend without a Ray cluster always uses) needs --mooncake-replica-num 2 or more: "
         f"trainers contribute the store's segments, so a lost trainer takes the only copy of every object it held "
         f"(got {args.mooncake_replica_num})"
     )
 
 
 _FT_DEFAULT_COMPONENTS: list[str] = ["rollout", "weight_update"]
+
+
+def _resolve_kubernetes_colocate_mode(args: argparse.Namespace) -> None:
+    mode = resolve_kubernetes_colocate_mode(
+        cluster_backend=ClusterBackend(args.cluster_backend),
+        colocate=args.colocate,
+        requested=args.kubernetes_colocate_mode,
+    )
+    args.kubernetes_colocate_mode = None if mode is None else mode.value
+    if mode is KubernetesColocateMode.PAIRING:
+        logger.warning(
+            f"--kubernetes-colocate-mode {mode.value} is unmaintained and may be removed; "
+            f"{KubernetesColocateMode.SAME_POD.value} is the supported mode"
+        )
+    assert not (mode is KubernetesColocateMode.SAME_POD and "train" in args.ft_components), (
+        f"--colocate with train fault tolerance is not supported yet under --kubernetes-colocate-mode {mode.value}: "
+        "healing a trainer cell restarts its pods and the engines in them, and a colocated run cannot yet lose engines"
+    )
 
 
 def _resolve_ft_components(args: argparse.Namespace) -> list[str]:
@@ -1267,11 +1370,31 @@ def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> No
     """The replay reload reads with the engines' launch load format; a dummy one would load random weights."""
     if args.check_weight_update_replay_dir is None:
         return
-    if sglang.actor_value("load_format") == "dummy" or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
+    if "dummy" in sglang.actor_values("load_format") or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
         raise ValueError(
             "--check-weight-update-replay-dir reloads the exported checkpoint with the engines' load format, "
             "which is dummy here (--sglang-load-format dummy or MILES_SGLANG_DUMMY_LOAD=1)"
         )
+
+
+def _check_tpu_sync_speculation(args, *, sglang: SglangConfig) -> None:
+    if args.update_weight_transfer_mode == "tpu-sync" and any(sglang.actor_values("speculative_algorithm")):
+        raise ValueError("tpu-sync weight transfer does not support speculative decoding yet.")
+
+
+def _resolve_require_prefill_weight_versions(args, *, sglang: SglangConfig) -> bool:
+    """Whether every sample must say which weights computed its prompt KV. Only the engines that run prompts report it."""
+    if not current_platform.prefill_weight_versions or "enable_prefill_weight_versions" not in sglang.base_args:
+        return False  # the platform's engines do not report them, or the image's SGLang predates the option
+    enabled = sglang.actor_values(
+        "enable_prefill_weight_versions", worker_types=(WorkerType.PREFILL, WorkerType.REGULAR)
+    )
+    if any(enabled) and not all(enabled) and samples_must_carry_published_versions(args):
+        raise ValueError(
+            "enable_prefill_weight_versions must be the same for every engine that runs prompts: a sample does not "
+            "say which of them served it, so a missing version could not be told from one that was never reported"
+        )
+    return all(enabled)
 
 
 def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig) -> None:
@@ -1359,6 +1482,7 @@ def miles_validate_args(args):
         raise ValueError(f"--train-gc-freeze supports --train-backend megatron only, not {args.train_backend}")
 
     args.ft_components = _resolve_ft_components(args)
+    _resolve_kubernetes_colocate_mode(args)
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (
         "rollout fault tolerance needs a partial-target weight update (--update-weight-transfer-mode p2p or a "
         "custom protocol that declares supports_partial_target, no --colocate): a rollout cell may be stopped "
@@ -1498,6 +1622,10 @@ def miles_validate_args(args):
     args.allow_stop_token_replace = _resolve_allow_stop_token_replace(args)
     args.allow_truncated_continuation = _resolve_allow_truncated_continuation(args)
     _validate_session_fit_max_seq_len(args)
+    if args.session_server_auth_token_file:
+        args.session_server_auth = True
+    if args.session_server_auth and not args.use_session_server:
+        raise ValueError("--session-server-auth requires --use-session-server")
 
     if args.debug_disable_optimizer:
         args.no_load_optim = True
@@ -1532,19 +1660,34 @@ def miles_validate_args(args):
         user_kwargs.update(resolved_kwargs)
         args.apply_chat_template_kwargs = user_kwargs
 
+        # Without its parsers an engine returns reasoning and tool calls as plain content, so an agent sees no
+        # tool call and the episode ends early without an error.
+        args.sglang_reasoning_parser, args.sglang_tool_call_parser = resolve_reasoning_and_tool_call_parser(
+            tito_model,
+            user_reasoning_parser=args.sglang_reasoning_parser,
+            user_tool_call_parser=args.sglang_tool_call_parser,
+        )
+
     if args.chat_template_path is not None:
         if not os.path.isfile(args.chat_template_path):
             raise FileNotFoundError(f"--chat-template-path file not found: {args.chat_template_path}")
         args.sglang_chat_template = args.chat_template_path
 
+    if args.train_backend != "megatron":
+        reject_msc_checkpoint_args(args)
     if args.no_moe_permute_fusion:
         assert args.train_backend == "megatron", "--no-moe-permute-fusion applies to --train-backend megatron"
         assert not args.moe_permute_fusion, "--moe-permute-fusion and --no-moe-permute-fusion contradict each other"
     if args.kl_coef != 0 or args.use_kl_loss:
-        if not os.path.exists(args.ref_load):
+        if args.train_backend == "megatron":
+            # Before the existence check, which would reach object storage for an msc:// path.
+            require_enable_msc("--ref-load", args.ref_load, args)
+        # storage_path("") would resolve to the working directory, so an empty path fails here.
+        ref_load = storage_path(args.ref_load) if args.ref_load else None
+        if ref_load is None or not ref_load.exists():
             raise FileNotFoundError(f"ref_load {args.ref_load} does not exist, please check the path.")
 
-        if not os.path.exists(os.path.join(args.ref_load, "latest_checkpointed_iteration.txt")):
+        if not (ref_load / "latest_checkpointed_iteration.txt").exists():
             logger.info(
                 f"ref_load {args.ref_load} does not have latest_checkpointed_iteration.txt, "
                 "please make sure it is a valid megatron checkpoint directory."
@@ -1685,6 +1828,19 @@ def miles_validate_args(args):
     # 2. multi-LoRA (auto-enabled, no compaction/subagent): the per-round sample count is
     #    a config-shaped multiple of dp_size trained as exactly one step on the legacy
     #    training-side schedule; static micro-batching stays valid there.
+    assert (
+        args.dynamic_global_batch_steps >= 1
+    ), f"--dynamic-global-batch-steps must be at least 1, got {args.dynamic_global_batch_steps}"
+    if args.dynamic_global_batch_steps != 1:
+        assert args.use_dynamic_global_batch_size, (
+            "--dynamic-global-batch-steps only applies with --use-dynamic-global-batch-size; "
+            "a fixed --global-batch-size already sets the number of steps per rollout"
+        )
+        assert not args.multi_lora, "--dynamic-global-batch-steps is not supported with multi-LoRA"
+        assert (
+            not args.disable_rollout_trim_samples
+        ), "--dynamic-global-batch-steps requires rollout trimming, which --disable-rollout-trim-samples bypasses"
+
     if args.use_dynamic_global_batch_size and not args.multi_lora:
         assert args.use_dynamic_batch_size, (
             "--use-dynamic-global-batch-size requires --use-dynamic-batch-size (with --max-tokens-per-gpu): "
@@ -1723,12 +1879,19 @@ def miles_validate_args(args):
         )
 
     args.use_critic = args.advantage_estimator == "ppo"
-    if args.score_untrained_samples:
-        assert args.train_backend == "megatron" and not args.indep_dp, (
-            "--score-untrained-samples needs the micro-batch schedule computed on the rollout side, which only "
-            "the megatron backend without --indep-dp consumes"
+    if args.allow_partial_train_step:
+        assert args.train_backend == "megatron", (
+            "--allow-partial-train-step requires Megatron: torch-native LR decay and TorchTitan resume "
+            "assume a fixed number of full steps per rollout"
         )
-        assert all(trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)), (
+    if args.score_untrained_samples:
+        assert (
+            args.train_backend == "megatron" or current_platform.dynamic_shapes
+        ), "--score-untrained-samples requires dynamic shapes for torch-native rollout-side scheduling"
+        assert not args.indep_dp, "--score-untrained-samples is unsupported with --indep-dp"
+        assert args.train_backend == "fsdp" or all(
+            trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)
+        ), (
             "--score-untrained-samples is unsupported with pipeline parallelism: only the last stage holds the "
             "log-probs its metrics read, and the forward-only micro-batches are not grouped per virtual stage"
         )
@@ -1747,6 +1910,9 @@ def miles_validate_args(args):
             "--score-untrained-samples is untested with routing or indexer replay: the replayed decisions are "
             "attached per training micro-batch"
         )
+    if args.train_backend == "megatron":
+        # After use_critic: the msc:// checks cover every trainer, the critic's --critic-load included.
+        validate_msc_checkpoint_args(args)
     if args.use_critic:
         assert not args.indep_dp, (
             "Shared Actor/Critic PPO hands the critic outputs to a single trainer cell as external data; "
@@ -1788,6 +1954,7 @@ def miles_validate_args(args):
             args.actor_num_gpus_per_node = min(8, args.rollout_num_gpus)
             args.actor_num_nodes = args.rollout_num_gpus // args.actor_num_gpus_per_node
         args.colocate = False
+        args.kubernetes_colocate_mode = None
         args.offload_train = args.offload_rollout = False
         # The forced value wins over the user's: no trainer runs, so a disk target would only trip
         # its --offload-train requirement on a recipe reused for a rollout-only run.
@@ -1812,9 +1979,7 @@ def miles_validate_args(args):
 
     if args.check_weight_update_selector is None:
         # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites
-        args.check_weight_update_selector = weight_update_selector(
-            speculative_algorithm=args.sglang_speculative_algorithm, enable_mtp_training=args.enable_mtp_training
-        )
+        args.check_weight_update_selector = weight_update_selector(enable_mtp_training=args.enable_mtp_training)
 
     if args.check_weight_update_replay_dir is not None:
         assert args.train_backend == "megatron", (
@@ -1856,7 +2021,6 @@ def miles_validate_args(args):
             "P2P weight transfer mode is not compatible with --colocate. "
             "Please use broadcast mode or disable colocate."
         )
-        assert args.prefill_num_servers is None, "P2P weight transfer mode has not been tested when PD is enabled."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p (RDMA) weight transfer."
 
     if args.update_weight_transfer_mode == "disk-delta":
@@ -1865,9 +2029,6 @@ def miles_validate_args(args):
             "weights via CUDA IPC (only a handle crosses processes), so the delta bookkeeping "
             "(snapshot + diff + encode) is pure overhead."
         )
-        assert (
-            args.prefill_num_servers is None
-        ), "Disk-delta weight transfer mode has not been tested when PD is enabled."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for disk-delta weight transfer."
         assert args.update_weight_disk_dir, (
             "--update-weight-transfer-mode=disk-delta requires --update-weight-disk-dir to point at "
@@ -1891,21 +2052,17 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "tpu-sync weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "tpu-sync weight transfer needs disaggregated engines; drop --colocate."
-        assert args.prefill_num_servers is None, "tpu-sync weight transfer does not support PD yet."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
         assert (
             args.pipeline_model_parallel_size == 1
         ), "tpu-sync weight transfer does not support pipeline parallelism yet."
-        assert (
-            not args.sglang_speculative_algorithm and not args.enable_mtp_training
-        ), "tpu-sync weight transfer does not support speculative decoding / MTP yet."
+        assert not args.enable_mtp_training, "tpu-sync weight transfer does not support MTP training yet."
 
     if args.update_weight_transfer_mode == "ici":
         assert (
             args.train_backend == "torchtitan"
         ), "ICI weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.prefill_num_servers is None, "ICI weight transfer does not support prefill-decode disaggregation."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
         assert (
             not args.use_critic
@@ -1934,9 +2091,6 @@ def miles_validate_args(args):
             "and does not support multi-LoRA."
         )
         assert not args.colocate, "--update-weight-transfer-mode=http-lora is for non-colocated engines"
-        assert (
-            args.prefill_num_servers is None
-        ), "--update-weight-transfer-mode=http-lora has not been tested when PD is enabled."
         assert args.http_lora_ship == "tensors" or args.update_weight_disk_dir, (
             "--http-lora-ship path requires --update-weight-disk-dir as the staging directory (shared with "
             "the engines, or replicated by --custom-update-weight-post-write-path)."
@@ -2192,8 +2346,9 @@ def miles_validate_args(args):
             args.fully_async and args.max_weight_staleness is not None and args.max_weight_staleness >= 0
         ), "--async-submit-within-staleness requires --fully-async and --max-weight-staleness >= 0"
         assert args.update_weights_interval == 1 and (
-            args.use_dynamic_global_batch_size
-            or args.global_batch_size == args.rollout_batch_size * args.n_samples_per_prompt
+            args.dynamic_global_batch_steps == 1
+            if args.use_dynamic_global_batch_size
+            else args.global_batch_size == args.rollout_batch_size * args.n_samples_per_prompt
         ), (
             "--async-submit-within-staleness requires one weight version per step: --update-weights-interval 1 and "
             "one optimizer step per rollout"
@@ -2254,26 +2409,7 @@ def miles_validate_args(args):
     ).value
     validate_external_engine_discovery_timeout(args)
 
-    if ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
-        assert (
-            not args.use_distributed_post
-        ), "--use-distributed-post reads ray.nodes(), which --cluster-backend kubernetes has no Ray cluster for"
-        assert (
-            args.multi_lora_n_adapters == 0
-        ), "--multi-lora-n-adapters drives RayWorkerManager, which --cluster-backend kubernetes does not use"
-        if ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE:
-            logger.info(
-                f"Overriding --object-store-backend {args.object_store_backend} with "
-                f"{ObjectStoreBackend.MOONCAKE.value} under --cluster-backend {ClusterBackend.KUBERNETES.value}."
-            )
-            args.object_store_backend = ObjectStoreBackend.MOONCAKE.value
-        if (
-            not args.mooncake_store_init_kwargs
-            and DeployComponent(args.deploy_component).deploys_orchestration_script()
-        ):
-            args.mooncake_store_init_kwargs = (
-                compute_mooncake_init_kwargs_vanilla() | compute_mooncake_init_kwargs_from_env()
-            )
+    _resolve_cluster_backend(args)
 
     args.run_uuid = _resolve_run_uuid(args)
 
@@ -2291,6 +2427,12 @@ def miles_validate_args(args):
         assert args.context_parallel_size == 1 or (
             args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp
         ), "rollout indexer replay under context parallelism needs Megatron zigzag CP (no --allgather-cp) on THD"
+        if args.train_backend == "megatron" and any(t.spec and t.spec[0] == DSV4_SPEC_MODULE for t in trainer_args):
+            # THD rebases rollout picks by token count, but V4 picks index compressed keys.
+            assert args.qkv_format != "thd" or (not args.use_dynamic_batch_size and args.micro_batch_size == 1), (
+                "DeepSeek-V4 rollout indexer replay needs --micro-batch-size 1 without --use-dynamic-batch-size "
+                "under --qkv-format thd, or use --qkv-format bshd."
+            )
 
     if args.max_seq_len is not None:
         if args.rollout_max_prompt_len is None:
@@ -2335,8 +2477,6 @@ def miles_validate_args(args):
     if args.compile_warmup:
         validate_compile_warmup(args)
 
-    validate_score_centering_args(args)
-
     _maybe_apply_dumper_overrides(args)
     _validate_store_survives_a_lost_trainer(args)
 
@@ -2374,6 +2514,11 @@ def _resolve_skip_actor_forward_only(args) -> bool:
 def _compute_unrequested_skip_blockers(args) -> list[str]:
     """What keeps the pass in a run that did not ask to skip it, beyond what rejects an explicit request."""
     blockers = []
+    if args.train_backend == "torchtitan":
+        if not current_platform.titan_auto_skip_actor_forward_only:
+            blockers.append("TorchTitan requires an explicit --skip-actor-forward-only on this platform")
+        if args.use_pytorch_profiler and "train_log_probs" in args.profile_target:
+            blockers.append("--profile-target train_log_probs needs the scoring pass")
     if args.debug_rollout_only:
         blockers.append("a rollout-only run has no trainer, so no pass to skip")
     # An explicit request trusts the rollout to fill one step and asserts it in the trainer; nobody asked here.
@@ -2400,31 +2545,35 @@ def _compute_unrequested_skip_blockers(args) -> list[str]:
 def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
     """Why these arguments cannot skip the actor's forward-only pass; empty when they can."""
     option = "--skip-actor-forward-only"
-    if args.train_backend != "megatron":
-        # the options below are megatron's, so other backends are not asked about them
-        return [f"{option} only supports --train-backend megatron"]
+    if args.train_backend not in ("megatron", "torchtitan"):
+        return [f"{option} only supports --train-backend megatron or torchtitan"]
     blockers = []
     if args.loss_type != "policy_loss":
         blockers.append(f"{option} only supports --loss-type policy_loss")
     if not args.compute_advantages_and_returns:
         blockers.append(f"{option} requires actor advantage computation")
 
+    megatron_checks = ()
+    if args.train_backend == "megatron":
+        megatron_checks = (
+            ("--hidden-dropout", args.hidden_dropout != 0),
+            ("--attention-dropout", args.attention_dropout != 0),
+            ("--moe-input-jitter-eps", args.moe_input_jitter_eps not in (None, 0)),
+            ("--moe-router-force-load-balancing", args.moe_router_force_load_balancing),
+            ("--moe-router-force-biased", args.moe_router_force_biased is not None),
+            (
+                "--moe-router-load-balancing-type sinkhorn",
+                "sinkhorn" in (args.moe_router_load_balancing_type or ()),
+            ),
+        )
     incompatible_options = [
         name
         for name, enabled in (
             ("--keep-old-actor", args.keep_old_actor),
             ("--kl-coef", args.kl_coef != 0),
             ("--use-opd", args.use_opd),
-            ("--hidden-dropout", args.hidden_dropout != 0),
-            ("--attention-dropout", args.attention_dropout != 0),
+            *megatron_checks,
             ("--lora-dropout", args.lora_dropout != 0),
-            ("--moe-input-jitter-eps", args.moe_input_jitter_eps not in (None, 0)),
-            ("--moe-router-force-load-balancing", args.moe_router_force_load_balancing),
-            ("--moe-router-force-biased", args.moe_router_force_biased is not None),
-            (
-                "--moe-router-load-balancing-type sinkhorn",
-                "sinkhorn" in args.moe_router_load_balancing_type,
-            ),
             ("--use-rollout-entropy", args.use_rollout_entropy),
             # only the forward-only pass scores the rows left out of training
             ("--score-untrained-samples", args.score_untrained_samples),
@@ -2457,6 +2606,11 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
         blockers.append(
             f"{option} requires exactly one optimizer step per rollout; "
             f"got --num-steps-per-rollout {args.num_steps_per_rollout}"
+        )
+    if args.dynamic_global_batch_steps != 1:
+        blockers.append(
+            f"{option} requires exactly one optimizer step per rollout; "
+            f"got --dynamic-global-batch-steps {args.dynamic_global_batch_steps}"
         )
     if not args.use_dynamic_global_batch_size and not args.multi_lora:
         samples_per_rollout = args.rollout_batch_size * args.n_samples_per_prompt

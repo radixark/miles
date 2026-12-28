@@ -47,6 +47,7 @@ class TestRuntimeInferenceScaling:
             args=args,
             scaling=current,
             cell_index=1,
+            cell_index_in_command="1",
             worker_in_cell_index=workers - 1,
             num_workers_per_cell=workers,
             gpu_ids=[0],

@@ -253,8 +253,7 @@ class SessionServerSpec(BaseCommandSpec):
             args,
             host=args.session_server_ip or ctx.self_addrs["primary"].host,
             port=ctx.self_addrs["primary"].port,
-            # TODO: make the indexing it k8s native compatible
-            instance_id=compute_session_server_instance_id(args, ctx.cell_index),
+            instance_id=compute_session_server_instance_id(args, ctx.cell_index_in_command),
             backend_url=router_addrs["primary"].addr,
         )
         launch_argv = [*interpreter_prefix, "-m", "miles.rollout.session.server", *config_to_argv(session_config)]
@@ -278,7 +277,7 @@ def _compute_session_server_primary_port_info(args) -> PortInfo:
     return PortInfo(name="primary", static_port=args.session_server_port, offset_by_cell=True)
 
 
-def compute_session_server_instance_id(args, instance_index: int) -> str:
+def compute_session_server_instance_id(args, instance_index: str) -> str:
     return f"{args.run_uuid}-{instance_index}"
 
 
@@ -456,7 +455,7 @@ def _compute_spec_inference_engine(
             PortInfo(name="nccl", static_port=10000, allow_dynamic=True),
             *(
                 [PortInfo(name="disaggregation_bootstrap", static_port=11000, allow_dynamic=True)]
-                if server_group_config.worker_type == WorkerType.PREFILL
+                if server_group_config.worker_type == WorkerType.PREFILL and args.dynamo_config is None
                 else []
             ),
             PortInfo(name="engine_info_bootstrap", static_port=12000, mode="master", allow_dynamic=True),
