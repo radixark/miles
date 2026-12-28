@@ -476,7 +476,7 @@ def test_generate_journals_assistant_mismatch_around_the_diff(monkeypatch, tmp_p
     metrics_path = tmp_path / "metrics.jsonl"
     monkeypatch.setenv("MILES_SESSION_VERIFY_METRICS_PATH", str(metrics_path))
     shared = "<think>" + "reasoning " * 50
-    returned_sample = _qwen3_verified_sample(
+    returned_sample = _verified_sample(
         [
             {
                 "type": "assistant_text",
@@ -491,12 +491,7 @@ def test_generate_journals_assistant_mismatch_around_the_diff(monkeypatch, tmp_p
         return GenerateFnOutput(samples=[returned_sample])
 
     monkeypatch.setattr(session_verify_agent, "_base_generate", fake_base_generate)
-    input_value = SimpleNamespace(
-        sample=Sample(),
-        args=SimpleNamespace(tito_model="qwen3", session_verify_cycles=3, tool_call_failure_mode="rollback"),
-    )
-
-    asyncio.run(session_verify_agent.generate(input_value))
+    asyncio.run(session_verify_agent.generate(_generate_input(SessionVerifyKind.NORMAL)))
 
     [metric] = [json.loads(line) for line in metrics_path.read_text().splitlines()]
     example = metric["assistant_mismatch_example"]
