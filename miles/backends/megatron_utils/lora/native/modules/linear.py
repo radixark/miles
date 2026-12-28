@@ -415,6 +415,8 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
     optional output packing.
     """
 
+    layout = ShardLayout.COLUMN
+
     def __init__(
         self,
         *,
@@ -432,8 +434,13 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
             rows_by_param_prefix
         ), f"{cls} requires projections among {sorted(rows_by_param_prefix)}"
         assert all(
-            projection.layout == ShardLayout.COLUMN for projection in projections
-        ), f"{cls} projections must be column parallel"
+            projection.layout == self.layout for projection in projections
+        ), f"{cls} projections must be {self.layout.value}"
+        # a replicated host sees the same full input on every TP rank, so its adapter grads are already whole
+        assert self.layout == ShardLayout.COLUMN or (
+            self.layout == ShardLayout.REPLICATED and not context.sequence_parallel
+        ), f"{cls} supports column-parallel hosts or replicated hosts on a full-sequence input"
+        column = self.layout == ShardLayout.COLUMN
         projections_by_param_prefix = {projection.param_prefix: projection for projection in projections}
         ordered = tuple(
             projections_by_param_prefix[prefix]
@@ -454,7 +461,7 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
                     init=context.lora.a_init_method,
                     draw=LoRADraw(f"{hf_prefix}{projection.hf_leaf}"),
                     seed=context.lora.seed,
-                    grad_sum_group="tp",
+                    grad_sum_group="tp" if column else None,
                 ),
             )
             self.register_parameter(
@@ -462,7 +469,7 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
                 new_lora_b_parameter(
                     reference,
                     (rows_by_param_prefix[name], context.lora.rank),
-                    partition_dim=0,
+                    partition_dim=0 if column else None,
                 ),
             )
         self._validate_projection_parameters()
@@ -494,6 +501,8 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
         yield host.weight, lambda: self._packed_weight_delta(host.weight)
 
     def _branch_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
+        if self.layout == ShardLayout.REPLICATED:
+            return apply_lora_dropout(x, self.context, base_module.training)
         return branch_input(x, base_module, self.context)
 
     def prepare_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:

@@ -1,3 +1,14 @@
+"""Launch DeepSeek V4.1 text training with a prepared BF16 HF checkpoint.
+
+Args:
+    --model-name selects the release and its converted checkpoint directory.
+    --model-dir holds the downloads and derived checkpoints.
+    --hf-checkpoint overrides the prepared training checkpoint.
+
+Download the quantized 1214 release before the BF16 conversion in the cookbook:
+    python scripts/run_deepseek_v4_1.py prepare-download --model-name DeepSeek-V4.1-Flash-1214 --hardware H200
+"""
+
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -7,15 +18,19 @@ import miles.utils.external_utils.command_utils as U
 
 app = typer.Typer()
 
-_MEGATRON_MODEL_TYPE = {"DeepSeek-V4.1": "deepseek-v4.1", "DeepSeek-V4.1-4layer": "deepseek-v4.1-4layer"}
-_MODEL_ORG = {"DeepSeek-V4.1-4layer": "CharyZeng"}
+_MEGATRON_MODEL_TYPE = {
+    "DeepSeek-V4.1": "deepseek-v4.1",
+    "DeepSeek-V4.1-Flash-1214": "deepseek-v4.1",
+    "DeepSeek-V4.1-4layer": "deepseek-v4.1-4layer",
+}
+_MODEL_ORG = {"DeepSeek-V4.1-Flash-1214": "deepseek-ai", "DeepSeek-V4.1-4layer": "CharyZeng"}
 
 
 @dataclass
 class ScriptArgs(U.ExecuteTrainConfig):
     mode: Literal["normal", "debug_minimal"] = "debug_minimal"
     run_id: str = U.create_run_id()
-    model_name: Literal["DeepSeek-V4.1", "DeepSeek-V4.1-4layer"] = "DeepSeek-V4.1"
+    model_name: Literal["DeepSeek-V4.1", "DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-4layer"] = "DeepSeek-V4.1"
     task: Literal["dapo_aime", "gsm8k"] = "gsm8k"
     enable_eval: bool = False
     train_mode: Literal["full", "lora"] = "full"
@@ -104,6 +119,14 @@ class ScriptArgs(U.ExecuteTrainConfig):
         return _MEGATRON_MODEL_TYPE[self.model_name]
 
     @property
+    def training_checkpoint(self) -> str:
+        if self.hf_checkpoint is not None:
+            return self.hf_checkpoint
+        if self.model_name == "DeepSeek-V4.1-Flash-1214":
+            return f"{self.model_dir}/{self.model_name}-bf16"
+        raise ValueError(f"Pass --hf-checkpoint for {self.model_name}.")
+
+    @property
     def torch_dist_name(self):
         return f"{self.model_name}_torch_dist"
 
@@ -140,10 +163,9 @@ def _parallel_args(args: ScriptArgs) -> str:
 
 
 def _prepare_spmd(args: ScriptArgs):
-    assert args.hf_checkpoint is not None
     args.create_backend().convert_checkpoint(
         model_name=args.model_name,
-        hf_checkpoint=args.hf_checkpoint,
+        hf_checkpoint=args.training_checkpoint,
         megatron_model_type=args.megatron_model_type,
         num_gpus_per_node=args.num_gpus_per_node,
         multinode=False,
@@ -180,13 +202,13 @@ def prepare_download(args: ScriptArgs):
 
 
 def _train(args: ScriptArgs):
-    assert args.hf_checkpoint is not None
     is_lora = args.train_mode == "lora"
     load_save_path = f"{args.save_dir}/{args.run_id}/checkpoints"
-    ref_load = args.hf_checkpoint if args.load_from_hf else f"{args.model_dir}/{args.torch_dist_name}"
-    ckpt_args = f"--hf-checkpoint {args.hf_checkpoint} " f"--ref-load {ref_load} "
+    hf_checkpoint = args.training_checkpoint
+    ref_load = hf_checkpoint if args.load_from_hf else f"{args.model_dir}/{args.torch_dist_name}"
+    ckpt_args = f"--hf-checkpoint {hf_checkpoint} --ref-load {ref_load} "
     if not args.skip_saving:
-        ckpt_args += f"--load {load_save_path} --save {load_save_path} --save-interval 20 --save-retain-interval 20 "
+        ckpt_args += f"--load {load_save_path} --save {load_save_path} --save-interval 20 "
 
     rollout_args = (
         "--label-key label "

@@ -21,6 +21,7 @@ from miles.backends.torchtitan_utils.routing_replay import router_top_k
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
 from miles.backends.training_utils.checkpoint.adapter.adapter_dir import read_training_state
 from miles.backends.training_utils.checkpoint.pending_save import PendingSave
+from miles.backends.training_utils.loss.hub.response_layout import response_layout_type
 from miles.backends.training_utils.parallel import get_parallel_state, set_parallel_state
 from miles.backends.training_utils.replay.routing_replay import enable as enable_routing_replay
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
@@ -96,9 +97,12 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         self.model_parts = self.trainer.model_parts
         self.optimizers = self.trainer.optimizers.optimizers
         self.align_token_side_channel = self.trainer.align_token_side_channel
-        self.trainer.configure_loss_reduction()
+        # a layout that scores each CP rank's own logit rows needs no [T, V] gather
+        self._gather_cp_logits = not response_layout_type(args).scores_logit_row_shards
+        self.trainer.configure_loss_reduction(gather_cp_logits=self._gather_cp_logits)
         # actor train and actor log-probs differ in grad mode; the frozen ref model differs in requires_grad
-        self.trainer.configure_fixed_shape_compile(num_passes=2 + int(with_ref))
+        actor_passes = 1 if args.skip_actor_forward_only else 2
+        self.trainer.configure_fixed_shape_compile(num_passes=actor_passes + int(with_ref))
         set_parallel_state(
             create_titan_parallel_state(self.trainer.parallelism, is_pp_last_stage=self.trainer.has_last_stage())
         )
@@ -177,7 +181,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
             raise ValueError("--ref-load is required to build a torchtitan reference model")
         ref_config = build_trainer_config(args, hf_assets_path=args.ref_load, lr_total_steps=1, dump_subdir="ref")
         ref_trainer = TitanTrainer(ref_config, parallelism=self.trainer.parallelism)
-        ref_trainer.configure_loss_reduction()
+        ref_trainer.configure_loss_reduction(gather_cp_logits=self._gather_cp_logits)
         ref_trainer.engine.load_checkpoint()
         for part in ref_trainer.model_parts:
             part.eval()

@@ -34,10 +34,8 @@ from miles.utils.types import Sample, WeightVersionSpan, WeightVersionsPerCall
 
 # ── helpers ──────────────────────────────────────────────────────────
 
-_ARGS = SimpleNamespace(save_debug_trajectory_data=None, sglang_speculative_algorithm=None)
-_ARGS_RECORDING = SimpleNamespace(
-    save_debug_trajectory_data="/unused/{rollout_id}.jsonl", sglang_speculative_algorithm=None
-)
+_ARGS = SimpleNamespace(save_debug_trajectory_data=None)
+_ARGS_RECORDING = SimpleNamespace(save_debug_trajectory_data="/unused/{rollout_id}.jsonl")
 
 
 def _mock_tokenizer():
@@ -802,7 +800,7 @@ class TestTITOTrailingTokenTrim:
 
 # ── test: additional-R3 patch assembly (in-place weight updates) ──────
 
-_ARGS_R3 = SimpleNamespace(save_debug_trajectory_data=None, sglang_speculative_algorithm=None, num_layers=2)
+_ARGS_R3 = SimpleNamespace(save_debug_trajectory_data=None, num_layers=2)
 _R3_TOPK = 2
 
 
