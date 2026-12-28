@@ -78,15 +78,35 @@ class Platform:
         """Keep the compiler from fusing producer/consumer layouts across `tensor` where needed."""
         return tensor
 
+    def profiler_activities(self) -> list[torch.profiler.ProfilerActivity] | None:
+        """--use-pytorch-profiler's torch.profiler activities; None: torch.profiler's default (CPU, and CUDA here)."""
+        return None
+
+    def profiler_experimental_config(self, args, rank: int) -> torch.profiler._ExperimentalConfig | None:
+        """--use-pytorch-profiler's torch.profiler experimental_config for this rank; None: none."""
+        return None
+
+    def validate_profiler_args(self, args) -> None:
+        """Refuse --use-pytorch-profiler setups this platform's tracer cannot record; CUDA takes them all."""
+
     def spmd_safe(self, fn: Callable) -> Callable:
         """Lets the platform compile the collectives in `fn` with the code around them. Only for code that issues
         the same ops, collectives and shapes on every rank."""
         return fn
 
 
+def _is_sail() -> bool:
+    """SAIL is CUDA-like (torch.cuda, PCCL as "nccl"); its device node names it without initializing the runtime."""
+    return os.path.exists("/dev/alixpu")
+
+
 def _select_platform() -> Platform:
     device_type = os.environ.get("MILES_ACCELERATOR", "cuda")
     if device_type == "cuda":
+        if _is_sail():
+            from miles.platforms.sail import SailPlatform
+
+            return SailPlatform()
         return Platform()
     if device_type == "tpu":
         # imports torch_tpu, which CUDA processes never load

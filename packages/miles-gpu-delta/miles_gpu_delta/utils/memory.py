@@ -5,14 +5,19 @@ DE decoders copy local spans into their original rank-private capable arenas.
 Device buffers use cuMemAlloc directly, without changing PyTorch's allocator.
 """
 
+import contextlib
 import ctypes
 import logging
 import math
+import mmap
+import sys
 import weakref
 from functools import cache
 
 logger = logging.getLogger(__name__)
 _device_owners = weakref.WeakValueDictionary()
+_MADV_HUGEPAGE = 14
+_HUGEPAGE_THRESHOLD = 2 << 20
 
 
 @cache
@@ -272,3 +277,89 @@ class HostAllocation:
         if int(self.handle):
             _check(self.driver.cuMemRelease(self.handle), "cuMemRelease")
             self.handle = 0
+
+
+class PinnedHostSlab:
+    """Exact-sized anonymous host mapping with optional CUDA pinning and in-place unpinning.
+
+    Unlike ``torch.empty(..., pin_memory=True)``, allocations avoid PyTorch's
+    ``CachingHostAllocator`` power-of-2 size rounding and permanent cache retention:
+    ``unpin()`` deregisters pages in place without copying bytes, and ``close()``
+    returns RSS directly to the OS once external views are released.
+    """
+
+    def __init__(self, nbytes: int, device_index: int | None = None, pin: bool = True):
+        import torch
+
+        if nbytes < 0:
+            raise ValueError("GPU-delta host slab size must be nonnegative")
+        self.nbytes = nbytes
+        self.capacity = 0
+        self.address = 0
+        self.registered = False
+        self.driver = None
+        self.context = None
+        self._mapping = None
+        if not nbytes:
+            self.tensor = torch.empty(0, dtype=torch.uint8, device="cpu")
+            return
+        page = mmap.PAGESIZE
+        capacity = (nbytes + page - 1) // page * page
+        mapping = mmap.mmap(-1, capacity, flags=mmap.MAP_PRIVATE | mmap.MAP_ANON)
+        self.capacity = capacity
+        self._mapping = mapping
+        try:
+            if sys.platform == "linux" and capacity >= _HUGEPAGE_THRESHOLD:
+                with contextlib.suppress(OSError, AttributeError):
+                    mapping.madvise(_MADV_HUGEPAGE)
+            # Pass a memoryview so PyTorch's storage deleter holds an active PEP 3118 export
+            # on the mmap: close() can never unmap memory while any tensor view still survives.
+            self.tensor = torch.frombuffer(memoryview(mapping), dtype=torch.uint8)[:nbytes]
+            self.address = self.tensor.data_ptr()
+            if pin and torch.cuda.is_available():
+                from miles_gpu_delta.utils.transfer import preferred_device_numa
+
+                dev = torch.cuda.current_device() if device_index is None else device_index
+                with torch.cuda.device(dev):
+                    driver = _driver()
+                    context = _check(driver.cuCtxGetCurrent(), "cuCtxGetCurrent")
+                    if not int(context):
+                        torch.cuda._lazy_init()
+                        torch.cuda.set_device(dev)
+                        context = _check(driver.cuCtxGetCurrent(), "cuCtxGetCurrent")
+                    if not int(context):
+                        torch.empty(0, dtype=torch.uint8, device=torch.device("cuda", dev))
+                        context = _check(driver.cuCtxGetCurrent(), "cuCtxGetCurrent")
+                    with preferred_device_numa(dev):
+                        _check(driver.cuMemHostRegister(self.address, capacity, 0), "cuMemHostRegister")
+                    self.driver = driver
+                    self.context = context
+                    self.registered = True
+        except BaseException:
+            self.close()
+            raise
+
+    def unpin(self) -> None:
+        """Deregister host pages from CUDA in place, keeping bytes readable in pageable RAM."""
+        if not self.registered:
+            return
+        driver = self.driver
+        _check(driver.cuCtxPushCurrent(self.context), "cuCtxPushCurrent")
+        try:
+            _check(driver.cuMemHostUnregister(self.address), "cuMemHostUnregister")
+            self.registered = False
+        finally:
+            _check(driver.cuCtxPopCurrent(), "cuCtxPopCurrent")
+
+    def close(self) -> None:
+        """Unpin and release the mapping; unmaps immediately when no external views survive."""
+        self.unpin()
+        self.tensor = None
+        if self._mapping is not None:
+            mapping, self._mapping = self._mapping, None
+            with contextlib.suppress(BufferError):
+                mapping.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.unpin()

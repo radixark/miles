@@ -1053,6 +1053,12 @@ def kernel_cache_info():
     return _compiled.cache_info()
 
 
+def prewarm_apply_kernels(device_index):
+    """Precompile the four fixed apply families on the first nonempty update."""
+    for family in range(len(_FAMILIES)):
+        _compiled(device_index, family)
+
+
 def _normalize(shape, stride):
     """Keep the same flat element mapping with fewer affine axes."""
     axes = []
