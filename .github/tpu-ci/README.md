@@ -48,10 +48,12 @@ Deadlines per launcher are in `pr-test-tpu.yml`'s `plan` step (download, both co
 
 ## Pruned rows
 
-`pruned:<model>` enables `--ci-test` to verify the engine's weight version after updates. Each rollout takes one
-optimizer step. After training, `tests/ci/tpu_metrics.py` checks that gradient norm, PPO KL, absolute train/rollout
-log-probability difference and train/rollout KL each have one finite value per expected step. A zero gradient is
-valid when rewards are uniform within each group.
+`pruned:<model>` enables `--ci-test` to verify the engine's weight version after updates. Labeled PRs run one
+representative per architecture family (`pruned:DeepSeek-V3.1`, `pruned:Qwen3.5-397B-A17B`). The 397B row
+also tests reducing the routed expert count from 512 to 128. Nightly runs all five.
+Each rollout takes one optimizer step. After training, `tests/ci/tpu_metrics.py` checks that gradient norm, PPO KL,
+absolute train/rollout log-probability difference and train/rollout KL each have one finite value per expected step.
+A zero gradient is valid when rewards are uniform within each group.
 
 The pod returns just these four series in the test container's termination message. Before deleting the JobSet,
 the runner reads that record and then calls the shared history gate with the runner's Neon credential. Each model

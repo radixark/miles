@@ -90,7 +90,7 @@ def test_filtered_loss_matches_dense_support_gradient(single_rank: None, mode: s
         use_sampling_support_replay=True,
         entropy_coef=0.03,
     )
-    validate_score_centering_args(args)
+    validate_score_centering_args(args, sglang=args.sglang)
     data = convert_samples_to_train_data(args, [sample], {}, None, None)
     assert data["rollout_sampling_mask_ids"][0].tolist() == [3, 2]
     batch = {
@@ -174,10 +174,9 @@ def test_missing_support_probabilities_fail_closed() -> None:
 
 @pytest.mark.parametrize("top_p,top_k", [(0.8, 4), (1.0, 4)])
 def test_uncovered_support_rejected(top_p: float, top_k: int) -> None:
+    args = _args(rollout_top_p=top_p, rollout_top_k=top_k, rollout_sampling_logprobs_mode="support")
     with pytest.raises(ValueError, match="top_k"):
-        validate_score_centering_args(
-            _args(rollout_top_p=top_p, rollout_top_k=top_k, rollout_sampling_logprobs_mode="support")
-        )
+        validate_score_centering_args(args, sglang=args.sglang)
 
 
 def test_request_override_cannot_exceed_candidate_count() -> None:

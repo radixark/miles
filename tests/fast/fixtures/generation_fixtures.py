@@ -147,7 +147,6 @@ def make_args(
     variant: str,
     router_port: int,
     use_rollout_routing_replay: bool = False,
-    sglang_speculative_algorithm: str | None = None,
     model_name: str = MODEL_NAME,
     extra_argv: list[str] | None = None,
     custom_generate_function_path: str | None = None,
@@ -190,8 +189,6 @@ def make_args(
         argv.extend(["--chat-template-path", chat_template_path])
     if use_rollout_routing_replay:
         argv.append("--use-rollout-routing-replay")
-    if sglang_speculative_algorithm:
-        argv.extend(["--sglang-speculative-algorithm", sglang_speculative_algorithm])
     if max_seq_len is not None:
         argv.extend(["--max-seq-len", str(max_seq_len)])
 
