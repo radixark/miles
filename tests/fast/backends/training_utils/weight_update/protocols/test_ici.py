@@ -152,6 +152,58 @@ def test_a_packed_bucket_views_back_bitwise():
         assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
+def test_pack_skips_zero_pads_and_cat_for_single_aligned_tensor():
+    aligned_a = torch.randn(2, 2048, dtype=torch.bfloat16)  # 8192 B, exact multiple of 4096 B
+    aligned_b = torch.randn(2, 2048, dtype=torch.bfloat16)
+    offset_view = torch.randn(4, 2048, dtype=torch.bfloat16)[2:]
+    assert offset_view.storage_offset() > 0
+    with patch("torch.cat", wraps=torch.cat) as cat:
+        single = tpu_shared_slice.pack([aligned_a])
+        assert cat.call_count == 0
+        assert torch.equal(single.view(torch.bfloat16).view(aligned_a.shape), aligned_a)
+        shifted = tpu_shared_slice.pack([offset_view])
+        assert cat.call_count == 1
+        assert torch.equal(shifted.view(torch.bfloat16).view(offset_view.shape), offset_view)
+        both = tpu_shared_slice.pack([aligned_a, aligned_b])
+        assert cat.call_count == 2
+        assert len(cat.call_args.args[0]) == 2  # no zero-length pad pieces
+        assert both.numel() == aligned_a.numel() + aligned_b.numel()
+
+
+def test_group_local_expert_units_keeps_layers_intact_within_budget():
+    from miles.backends.torchtitan_utils.hf_weight_iterator import _group_local_expert_units
+    from miles.backends.training_utils.weight_update.hf_weight_iterator.bucketing import pack_units_by_size
+
+    def _t():
+        return torch.zeros(4, dtype=torch.bfloat16)  # 8 bytes each
+
+    units = [
+        [("model.layers.0.self_attn.q_proj.weight", _t())],
+        [("model.layers.0.mlp.experts.0.gate_proj.weight", _t())],
+        [("model.layers.0.mlp.experts.0.up_proj.weight", _t())],
+        [("model.layers.0.mlp.experts.1.gate_proj.weight", _t())],
+        [("model.layers.0.mlp.experts.1.up_proj.weight", _t())],
+        [("model.layers.1.mlp.experts.0.gate_proj.weight", _t())],
+        [("model.layers.1.mlp.experts.0.up_proj.weight", _t())],
+        [("model.layers.0.mlp.experts.0.down_proj.weight", _t())],
+        [("model.layers.0.mlp.experts.1.down_proj.weight", _t())],
+        [("model.layers.0.mlp.experts.2.down_proj.weight", _t())],
+    ]
+    grouped = [[n for n, _ in g] for g in _group_local_expert_units(iter(units), max_bytes=24)]
+    assert grouped == [
+        ["model.layers.0.self_attn.q_proj.weight"],
+        ["model.layers.0.mlp.experts.0.gate_proj.weight", "model.layers.0.mlp.experts.0.up_proj.weight"],
+        ["model.layers.0.mlp.experts.1.gate_proj.weight", "model.layers.0.mlp.experts.1.up_proj.weight"],
+        ["model.layers.1.mlp.experts.0.gate_proj.weight", "model.layers.1.mlp.experts.0.up_proj.weight"],
+        ["model.layers.0.mlp.experts.0.down_proj.weight", "model.layers.0.mlp.experts.1.down_proj.weight"],
+        ["model.layers.0.mlp.experts.2.down_proj.weight"],
+    ]
+    full_layers = list(_group_local_expert_units(iter(units), max_bytes=64))
+    assert [len(g) for g in full_layers] == [1, 4, 2, 3]
+    packed_buckets = [[n for n, _ in b] for b in pack_units_by_size(full_layers, max_bytes=64)]
+    assert [len(b) for b in packed_buckets] == [7, 3]
+
+
 def test_each_send_posts_its_own_names_under_a_fresh_tag(membership, receiver_contract):
     """Ranks hold different experts, so each posts its own names, keyed by the tag of its send."""
     tpu_shared_slice.send(torch.zeros(2048, dtype=torch.int16), 5, names=["a", "b"])
@@ -361,7 +413,8 @@ def test_an_engine_failure_on_rank_0_stops_every_rank(membership):
     bucket = [("lm_head.weight", torch.zeros(2, 3, dtype=torch.bfloat16))]
 
     def other_rank_failed(flag, **kwargs):
-        flag.zero_()
+        if membership.backend.sends:
+            flag[0] = 0
 
     rank_1 = _connected_protocol(_Engine(), rank=1)
     with (
@@ -377,4 +430,76 @@ def test_an_engine_failure_on_rank_0_stops_every_rank(membership):
     with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced, pytest.raises(RuntimeError):
         rank_0.send_bucket(bucket)
     [(flag,), _] = reduced.call_args
-    assert flag.item() == 0
+    assert flag.tolist() == [0, 1]
+
+
+def test_ici_pipeline_prepares_one_bucket_ahead_and_drains_before_finalize(membership):
+    engine = _Engine()
+    protocol = _connected_protocol(engine, rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        assert protocol.begin_sync(1, iter_buckets=None)
+        protocol.send_bucket(bucket)
+        reduced.assert_called_once()  # first pack, no engine result yet
+        protocol.send_bucket(bucket)
+        assert reduced.call_count == 2
+        protocol.after_base_weights()
+        assert reduced.call_count == 3
+        assert protocol.begin_sync(2, iter_buckets=None)
+        protocol.after_base_weights()
+        assert reduced.call_count == 3
+
+
+@pytest.mark.parametrize("last_bucket", [False, True])
+def test_ici_pipeline_checks_failed_load_before_sending_more_or_finishing(membership, last_bucket):
+    engine = _FailingEngine()
+    protocol = _connected_protocol(engine, rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        protocol.begin_sync(1, iter_buckets=None)
+        protocol.send_bucket(bucket)
+        with pytest.raises(RuntimeError):
+            if last_bucket:
+                protocol.after_base_weights()
+            else:
+                protocol.send_bucket(bucket)
+        assert len(membership.backend.sends) == 1
+        assert reduced.call_count == 2
+
+
+def test_ici_pipeline_drains_the_previous_load_if_packing_fails(membership):
+    protocol = _connected_protocol(_Engine(), rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        protocol.begin_sync(1, iter_buckets=None)
+        protocol.send_bucket(bucket)
+        with pytest.raises(RuntimeError, match="Previous ICI bucket"):
+            protocol.begin_sync(2, iter_buckets=None)
+        with patch.object(tpu_shared_slice, "pack", side_effect=ValueError("bad dtype")):
+            with pytest.raises(ValueError, match="bad dtype"):
+                protocol.send_bucket(bucket)
+        assert len(membership.backend.sends) == 1
+        assert reduced.call_args.args[0].tolist() == [1, 0]
+        assert protocol.begin_sync(2, iter_buckets=None)
+        protocol.after_base_weights()
+
+
+@pytest.mark.parametrize("sent", [0, 1])
+def test_ici_pipeline_stops_before_posting_a_receive_if_a_peer_cannot_pack(membership, sent):
+    engine = _Engine()
+    protocol = _connected_protocol(engine, rank=0)
+    bucket = [("head.weight", torch.ones(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    with patch("torch.distributed.get_rank", return_value=0), gloo, all_reduce as reduced:
+        protocol.begin_sync(1, iter_buckets=None)
+        if sent:
+            protocol.send_bucket(bucket)
+        reduced.side_effect = lambda status, **kwargs: status[1].zero_()
+        with pytest.raises(RuntimeError, match="another trainer rank failed to pack"):
+            protocol.send_bucket(bucket)
+        assert len(membership.backend.sends) == sent
+        assert sum(method == "update_weights_from_distributed" for method, _ in engine.calls) == sent
+        assert protocol.begin_sync(2, iter_buckets=None)

@@ -31,23 +31,21 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from tqdm import tqdm
 
+if __spec__ is None:  # Running the file directly puts tools/ on sys.path.
+    from fp8_cast_bf16 import FP8_BLOCK, dequant_fp8_block
+else:
+    from tools.fp8_cast_bf16 import FP8_BLOCK, dequant_fp8_block
+
 FP4_TABLE = torch.tensor(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
     dtype=torch.float32,
 )
-FP8_BLOCK = 128
 MXFP4_BLOCK = 32
 SHARD_BYTES = 5 * 1024**3
 
 _LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
 _EXPERT_RE = re.compile(r"^mlp\.experts\.(\d+)\.")
 _ROUTER_KEYS = ("mlp.gate.weight", "mlp.gate.e_score_correction_bias")
-
-
-def dequant_fp8_block(weight: torch.Tensor, scale_inv: torch.Tensor) -> torch.Tensor:
-    rows, cols = weight.shape
-    scale = scale_inv.float().repeat_interleave(FP8_BLOCK, dim=0)[:rows].repeat_interleave(FP8_BLOCK, dim=1)
-    return (weight.float() * scale[:, :cols]).to(torch.bfloat16)
 
 
 def unpack_e2m1(packed: torch.Tensor) -> torch.Tensor:

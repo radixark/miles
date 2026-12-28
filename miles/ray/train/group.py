@@ -21,7 +21,7 @@ from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils import object_store
 from miles.utils.args.runtime import TrainerConfig
-from miles.utils.arguments import supports_partial_target_weight_update
+from miles.utils.arguments import check_pd_weight_update, supports_partial_target_weight_update
 from miles.utils.async_utils import AsyncioGatherUtils, gather_and_raise_first
 from miles.utils.audit_utils.event_analyzer import analyzer as event_analyzer
 from miles.utils.audit_utils.event_logger.logger import get_event_logger, is_event_logger_initialized
@@ -89,6 +89,7 @@ class TrainerController:
         self._provider = cell_provider
         self._cell_operations = cell_operations
         self._watcher_disposer: StopWatchFn | None = None
+        self._disposed = False
 
         self._indep_dp_quorum_id = 0
         # the cells whose ranks still write the last save / weights export in the background
@@ -127,6 +128,7 @@ class TrainerController:
 
     async def _wait_expected_num_cells(self, timeout: float = _CELLS_READY_TIMEOUT_SECONDS) -> None:
         async def _check(_remaining: float) -> None:
+            self._raise_if_disposed()
             expected = self._expected_num_cells
             if len(self._cells_by_id) < expected:
                 raise TimeoutError(f"only {len(self._cells_by_id)} of {expected} trainer cells observed")
@@ -182,9 +184,14 @@ class TrainerController:
         return cell
 
     async def dispose(self) -> None:
+        self._disposed = True
         if (disposer := self._watcher_disposer) is not None:
-            await disposer()
             self._watcher_disposer = None
+            await disposer()
+
+    def _raise_if_disposed(self) -> None:
+        if self._disposed:
+            raise RuntimeError("Trainer controller was disposed")
 
     # ------------------------ API :: train ------------------------
 
@@ -354,7 +361,8 @@ class TrainerController:
         configure_logger(
             args, source=TrainerControllerProcessIdentity(trainer_id=self._trainer_id, model_id=args.trainer_model_id)
         )
-        object_store.init_instance(args, contribute_segment=False)
+        await asyncio.to_thread(object_store.init_instance, args, contribute_segment=False)
+        self._raise_if_disposed()
 
         if args.indep_dp:
             self._indep_dp_store, self._indep_dp_store_addr = create_tcp_store()
@@ -377,7 +385,11 @@ class TrainerController:
             owner=FaultHookOwner.TRAINER_CONTROLLER,
         )
 
-        self._watcher_disposer = await self._provider.watch_cells(self._reconcile)
+        stop_watching = await self._provider.watch_cells(self._reconcile)
+        if self._disposed:
+            await stop_watching()
+            raise RuntimeError("Trainer controller was disposed while starting the cell watcher")
+        self._watcher_disposer = stop_watching
         await self._wait_expected_num_cells()
 
         initial_cells = self._cells
@@ -499,6 +511,9 @@ class TrainerController:
         ``export_dir``, one cell also writes them there as an HF checkpoint (finalize_weights_export)."""
         log_structured(logger.info, tag="ft", op="update_weights", phase="start", rollout=rollout_id)
         debug_weight_update_id = uuid4().hex
+
+        # Before dispatch: raised in a worker, a wrong configuration would mark a healthy trainer cell failed.
+        check_pd_weight_update(self.args, info.engine_worker_types or ())
 
         if supports_partial_target_weight_update(self.args):
             output = await self._update_weights_on_every_alive_cell(
