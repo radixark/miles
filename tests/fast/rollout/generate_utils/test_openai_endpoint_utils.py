@@ -823,3 +823,53 @@ async def test_create_selects_wire_fields_by_session_server_version(monkeypatch)
             args(True, 0.95, 32), evaluation=True, sampling_params=sampling_params(0.95, 32)
         )
     ).samples_wire_fields == COMPUTED_FIELDS
+
+
+@pytest.mark.asyncio
+async def test_collect_samples_reads_session_request_timeout_env_and_rejects_nonpositive(monkeypatch):
+    """MILES_SESSION_REQUEST_TIMEOUT overrides both /samples and DELETE timeouts; non-positive values fail upfront."""
+    sample = Sample()
+    sample.tokens = [1, 2]
+    sample.response_length = 1
+    sample.loss_mask = [1]
+    sample.rollout_log_probs = [-0.5]
+    sample.status = Sample.Status.COMPLETED
+    payload = encode_samples([sample], {"max_trim_tokens": 0}, None, fields=COMPUTED_FIELDS)
+
+    seen_timeouts: list[float] = []
+    delete_timeouts: list[float] = []
+    orig_wait_for = asyncio.wait_for
+
+    async def fake_post_bytes(url, body, *, timeout):
+        seen_timeouts.append(timeout)
+        return payload
+
+    async def fake_post(url, body, action="post"):
+        assert action == "delete"
+        return {}
+
+    async def spy_wait_for(coro, timeout):
+        delete_timeouts.append(timeout)
+        return await orig_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr("miles.rollout.generate_utils.openai_endpoint_utils.post_buffer_no_retry", fake_post_bytes)
+    monkeypatch.setattr("miles.rollout.generate_utils.openai_endpoint_utils.post", fake_post)
+    monkeypatch.setattr("miles.rollout.generate_utils.openai_endpoint_utils.asyncio.wait_for", spy_wait_for)
+
+    tracer = OpenAIEndpointTracer(router_url="http://127.0.0.1:12345", session_id="sid-timeout")
+
+    monkeypatch.delenv("MILES_SESSION_REQUEST_TIMEOUT", raising=False)
+    await tracer.collect_samples(Sample(), max_seq_len=None)
+    assert seen_timeouts == [300]
+    assert delete_timeouts == [300]
+
+    monkeypatch.setenv("MILES_SESSION_REQUEST_TIMEOUT", "1800")
+    await tracer.collect_samples(Sample(), max_seq_len=None)
+    assert seen_timeouts[-1] == 1800.0
+    assert delete_timeouts[-1] == 1800.0
+
+    for bad in ("0", "-5", "abc"):
+        monkeypatch.setenv("MILES_SESSION_REQUEST_TIMEOUT", bad)
+        with pytest.raises(ValueError):
+            await tracer.collect_samples(Sample(), max_seq_len=None)
+    assert len(seen_timeouts) == 2

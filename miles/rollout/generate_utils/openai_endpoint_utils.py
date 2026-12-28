@@ -4,6 +4,7 @@ Utilities for the OpenAI endpoint
 
 import asyncio
 import logging
+import os
 import random
 from argparse import Namespace
 
@@ -27,6 +28,16 @@ logger = logging.getLogger(__name__)
 # The samples op of a long image session (320 turns, 40 screenshots per leaf) took 160 to 190 s on
 # 2026-10-13; at 120 s the client gave up and the episode was dropped with its group.
 _SESSION_REQUEST_TIMEOUT = 300
+
+
+def _session_request_timeout() -> float:
+    raw = os.environ.get("MILES_SESSION_REQUEST_TIMEOUT")
+    if raw is None or not raw.strip():
+        return _SESSION_REQUEST_TIMEOUT
+    timeout_s = float(raw)
+    if timeout_s <= 0:
+        raise ValueError(f"MILES_SESSION_REQUEST_TIMEOUT must be positive, got {raw!r}")
+    return timeout_s
 
 
 class OpenAIEndpointTracer:
@@ -121,6 +132,7 @@ class OpenAIEndpointTracer:
         self, input_sample: Sample, *, max_seq_len: int | None, agent_metadata: dict | None = None
     ) -> SamplesReply:
         """Fetch server-assembled training samples for this session."""
+        timeout_s = _session_request_timeout()
         body: dict = {"max_seq_len": max_seq_len}
         if agent_metadata is not None:
             body["metadata"] = agent_metadata
@@ -132,7 +144,7 @@ class OpenAIEndpointTracer:
             payload = await post_buffer_no_retry(
                 f"{self.base_url}/samples",
                 body,
-                timeout=_SESSION_REQUEST_TIMEOUT,
+                timeout=timeout_s,
                 **request_kwargs,
             )
             reply = await asyncio.to_thread(
@@ -152,7 +164,7 @@ class OpenAIEndpointTracer:
             try:
                 await asyncio.wait_for(
                     post(delete_url, {}, action="delete", **request_kwargs),
-                    timeout=_SESSION_REQUEST_TIMEOUT,
+                    timeout=timeout_s,
                 )
             except Exception as e:
                 logger.warning(f"Failed to delete session {self.session_id} after collecting samples: {e}")
