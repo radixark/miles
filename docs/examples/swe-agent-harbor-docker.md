@@ -18,6 +18,7 @@ the Harbor task.
 | --- | --- |
 | `run.py` | Validated synchronous GLM-4.7-Flash launcher. |
 | `run-glm47-flash-agentic-async.py` | Disaggregated fully asynchronous launcher. |
+| `run_qwen35_397b_a17b_agentic_async.py` | Multi-node Qwen3.5-397B-A17B disaggregated async launcher (Kubernetes & Ray). |
 | `run_glm52_lora_tb2_daytona.py` | Multi-node GLM-5.2 744B-A40B LoRA launcher (bf16 trainer, fp8 rollout). |
 | `swe_agent_function.py` | Sends each rollout to the Harbor agent server. |
 | `generate.py` | Builds rewards, metrics, and training samples. |
