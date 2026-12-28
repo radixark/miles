@@ -51,10 +51,7 @@ from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
-from miles.backends.training_utils.weight_update.protocols.tpu_sync import (
-    _call_engines,
-    _fsdp_shard_block,
-)
+from miles.backends.training_utils.weight_update.protocols.tpu_sync import _call_engines, _fsdp_shard_block
 from miles.backends.training_utils.weight_update.protocols.tpu_sync import _full_shape as _full_shape  # noqa: F401
 from miles.backends.training_utils.weight_update.protocols.tpu_sync import (
     _has_oversized_base,
