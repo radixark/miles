@@ -201,7 +201,9 @@ def packed_v4_builder(pruned_builder, monkeypatch):
     return pruned_builder
 
 
-@pytest.mark.parametrize("name", [name for name in get_args(Policy) if name.startswith(("Qwen3.5-", "DeepSeek-V3", "DeepSeek-R1"))])
+@pytest.mark.parametrize(
+    "name", [name for name in get_args(Policy) if name.startswith(("Qwen3.5-", "DeepSeek-V3", "DeepSeek-R1"))]
+)
 def test_pruned_prefix_layers_and_experts(name, titan_models):
     packages, parallelism_cls = titan_models
     args = PrunedArgs(model_name=name)
