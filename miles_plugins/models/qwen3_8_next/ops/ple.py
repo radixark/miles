@@ -117,7 +117,7 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
     def load_metadata_from_hf(self, hf_checkpoint: str) -> None:
         """Load the three integer tensors that parameterise the hash."""
         for name, tensor in read_ple_hash_tensors(hf_checkpoint, self.hf_layer_index).items():
-            getattr(self, name).copy_(tensor)
+            self.get_buffer(name).copy_(tensor)
 
     def load_from_hf(self, hf_checkpoint: str) -> None:
         """Fill the table from the HF safetensors."""
