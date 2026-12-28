@@ -78,6 +78,8 @@ gh workflow run bot-cherry-pick.yml -f commit_sha=FULL_MAIN_SHA -f target_branch
 
 The workflow rejects commits that touch frozen image-layer files because release CI would still run inside the previously retagged CI image; `requirements.txt` is allowed because CI installs it at runtime and the release build bakes it. If a required fix is rejected for touching an image layer, publish it through a new base-version bump and a fresh branch cut instead of forcing it onto the existing branch.
 
+A release branch cut before `MILES_K8S_MIN_TREE` in `_run-ci-k8s.yml` takes no more hotfixes: its `stage-c-8-gpu-h200` jobs fail the [minimum-tree check](/developer/ci/executors/k8s-workbench#launch-and-time-budget), and cherry-picking that commit does not help, since the check looks for the commit itself. Publish the fix through a new base-version bump and a fresh branch cut there too.
+
 After every successful cherry-pick, repeat step 2, keep the branch frozen during that run, and replace `RELEASE_SHA` with the newly verified tip. An older green status never authorizes the new commit.
 
 ## 4. Tag the verified SHA

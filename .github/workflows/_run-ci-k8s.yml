@@ -129,7 +129,7 @@ jobs:
             "$tested" "$MILES_K8S_MIN_TREE" \
             || { echo "::error::could not fetch the tested commit and MILES_K8S_MIN_TREE=$MILES_K8S_MIN_TREE"; exit 1; }
           git -C "$history" merge-base --is-ancestor "$MILES_K8S_MIN_TREE" "$tested" \
-            || { echo "::error::the tested tree lacks commit $MILES_K8S_MIN_TREE, which Kubernetes runners need; merge main into the PR"; exit 1; }
+            || { echo "::error::the tested tree lacks commit $MILES_K8S_MIN_TREE, which Kubernetes runners need; merge main into the PR, or cut a new release branch"; exit 1; }
 
       # local actions load from the checked-out ref, which may predate them (/rerun-test, release CI)
       - name: Checkout CI actions
@@ -174,8 +174,8 @@ jobs:
           path: .ci-sglang
           persist-credentials: false
 
-      # One runner serves this stage and takes one job at a time, so the staged trees have fixed
-      # paths: the runner's infra values mount them over the image's own checkouts in every pod.
+      # A runner takes one job at a time, so the staged trees have fixed paths under its own root:
+      # its infra values mount them over the image's own checkouts in every pod.
       # A Bridge override joins the staged Megatron-LM tree: `megatron` is a namespace package, and that
       # tree precedes the image's site-packages on every pod's PYTHONPATH, so its `megatron.bridge` wins.
       - name: Stage sources on the shared storage
@@ -232,7 +232,7 @@ jobs:
                 --timeout 10m
             done
           done
-          # No pod of this runner is left, so what its /dev/shm directory holds is a dead job's.
+          # The pods of those releases are gone, so what this runner's /dev/shm directory holds is a dead job's.
           find "${MILES_K8S_CI_DEV_SHM:?the runner pod sets it}" -mindepth 1 -delete
           helm dependency build charts/miles-workbench
           # A node can hold an older image under a moving tag such as `dev` and start pods from it, so pin the
@@ -357,5 +357,6 @@ jobs:
             kubectl wait --for=delete pod --selector "app.kubernetes.io/instance=$run" --namespace "$K8S_NAMESPACE" \
               --timeout 10m || status=1
           done
-          find "${MILES_K8S_CI_DEV_SHM:?the runner pod sets it}" -mindepth 1 -delete || status=1
+          # After a failure a pod may still run; the next job clears /dev/shm before it installs its driver.
+          [ "$status" -ne 0 ] || find "${MILES_K8S_CI_DEV_SHM:?the runner pod sets it}" -mindepth 1 -delete || status=1
           exit "$status"
