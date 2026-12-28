@@ -6,7 +6,7 @@ from tests.e2e.sglang_config.pd_weight_update import run_pd_training
 from miles.utils.external_utils import command_utils
 
 register_cuda_ci(
-    est_time=400,
+    est_time=500,
     suite="stage-c-4-gpu-h200",
     labels=["pd", "weight-update", "sglang", "fully-async"],
     hardware=["hopper", "blackwell"],
