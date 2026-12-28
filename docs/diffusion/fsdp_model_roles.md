@@ -94,7 +94,7 @@ iter_0000001/
   optimizer/     AdamW state
   lr_scheduler/  scheduler state
   ema/           EMA optimizer state and decay schedule
-  rng.pt         torch and CUDA RNG state
+  rng_rank<NNNNN>.pt  torch and CUDA RNG state, one file per rank
   meta.json      step counters and next rollout id
 ```
 

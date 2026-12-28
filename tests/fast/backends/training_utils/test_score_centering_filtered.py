@@ -6,7 +6,7 @@ from copy import deepcopy
 import numpy as np
 import pytest
 import torch
-from tests.fast.fixtures.score_centering_fixtures import _args, _Tokenizer, _turn
+from tests.fast.fixtures.score_centering_fixtures import _args, _flat_sampling_mask, _Tokenizer, _turn
 
 from miles.backends.training_utils import parallel
 from miles.backends.training_utils.data.rollout import DataIterator
@@ -66,8 +66,7 @@ def _filtered_sample() -> Sample:
         sample,
         {
             "output_token_logprobs": [(math.log(0.4), 2, None)],
-            "output_token_sampling_mask": [[3, 2]],
-            "output_token_sampling_logprobs": [[math.log(3 / 7), math.log(4 / 7)]],
+            **_flat_sampling_mask([[3, 2]], [[math.log(3 / 7), math.log(4 / 7)]]),
         },
         3,
         sampling_logprobs_mode="support",
@@ -91,7 +90,7 @@ def test_filtered_loss_matches_dense_support_gradient(single_rank: None, mode: s
         use_sampling_support_replay=True,
         entropy_coef=0.03,
     )
-    validate_score_centering_args(args)
+    validate_score_centering_args(args, sglang=args.sglang)
     data = convert_samples_to_train_data(args, [sample], {}, None, None)
     assert data["rollout_sampling_mask_ids"][0].tolist() == [3, 2]
     batch = {
@@ -155,8 +154,7 @@ def test_missing_support_candidate_fails_at_generation() -> None:
     )
     meta = {
         "output_token_logprobs": [(math.log(0.4), 2, None)],
-        "output_token_sampling_mask": [[2, 5, 7, 8]],
-        "output_token_sampling_logprobs": [[math.log(0.4), math.log(0.3), math.log(0.2), math.log(0.1)]],
+        **_flat_sampling_mask([[2, 5, 7, 8]], [[math.log(0.4), math.log(0.3), math.log(0.2), math.log(0.1)]]),
     }
     with pytest.raises(ValueError, match="support exceeds"):
         append_rollout_topk_logprobs(sample, meta, 3, sampling_logprobs_mode="support")
@@ -168,17 +166,17 @@ def test_missing_support_probabilities_fail_closed() -> None:
         response_length=1,
         rollout_sampling_mask=RolloutSamplingMask.from_mask_list([[2, 3]]),
     )
-    meta = {"output_token_logprobs": [(math.log(0.4), 2, None)], "output_token_sampling_mask": [[2, 3]]}
+    meta = {"output_token_logprobs": [(math.log(0.4), 2, None)], **_flat_sampling_mask([[2, 3]], [[0.0, 0.0]])}
+    meta = {key: value for key, value in meta.items() if not key.startswith("output_token_sampling_logprobs")}
     with pytest.raises(ValueError, match="output_token_sampling_logprobs"):
         append_rollout_topk_logprobs(sample, meta, 3, sampling_logprobs_mode="support")
 
 
 @pytest.mark.parametrize("top_p,top_k", [(0.8, 4), (1.0, 4)])
 def test_uncovered_support_rejected(top_p: float, top_k: int) -> None:
+    args = _args(rollout_top_p=top_p, rollout_top_k=top_k, rollout_sampling_logprobs_mode="support")
     with pytest.raises(ValueError, match="top_k"):
-        validate_score_centering_args(
-            _args(rollout_top_p=top_p, rollout_top_k=top_k, rollout_sampling_logprobs_mode="support")
-        )
+        validate_score_centering_args(args, sglang=args.sglang)
 
 
 def test_request_override_cannot_exceed_candidate_count() -> None:

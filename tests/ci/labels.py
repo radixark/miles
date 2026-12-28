@@ -18,6 +18,7 @@ from the registry below.
 """
 
 KNOWN_LABELS: dict[str, str] = {
+    "algorithm": "Long-running RL algorithm and trainer orchestration tests",
     "megatron": "Megatron-LM training tests",
     "model-scripts": "Model launch script smoke tests",
     "sglang": "SGLang patch / equivalence tests",
@@ -35,6 +36,7 @@ KNOWN_LABELS: dict[str, str] = {
     "k8s": "Kubernetes apiserver and kind integration tests",
     "deploy": "Split deployment tests (a run installed as one helm release per deployment)",
     "weight-update": "Weight update tests",
+    "pd": "Prefill-decode disaggregation tests",
     "rollout": "Rollout CPU integration tests and performance benchmarks",
     "fully-async": "Fully-async rollout tests",
     "multi-policy": "Multi policy training tests (several policy models in one run)",

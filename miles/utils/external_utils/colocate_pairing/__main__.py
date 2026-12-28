@@ -39,7 +39,7 @@ async def _run_forever(config: PairingConfig) -> None:
         loop = ReconcileLoop(
             source=reflector.watch,
             reconcile=controller.reconcile,
-            key_map=controller.key_of,
+            key_map=lambda pod: frozenset({controller.key_of(pod)}),
             resync_period=_RESYNC_PERIOD_SECONDS,
         )
         controller.set_loop(loop)

@@ -11,7 +11,7 @@ class TestSessionVerifierAdapterFields:
         """Each session benchmark setting keeps its declared SDK field and local wrapper-only values."""
         values = {
             "reasoning_parser": "qwen3",
-            "tool_call_parser": "qwen25",
+            "tool_call_parser": "qwen",
             "context_length": 4096,
             "kv_cache_dtype": "fp8_e4m3",
             "mamba_full_memory_ratio": 0.3,
@@ -45,6 +45,7 @@ class TestSessionVerifierAdapterFields:
         assert args.assistant_text_threshold == 0.73
         assert args.enable_spec is True
         assert args.hf_checkpoint == config.hf_checkpoint
+        assert args.allow_truncated_continuation == config.allow_truncated_continuation
         assert args.rollout_batch_size == config.rollout_batch_size
         assert dict(config) == before
         args.hf_checkpoint = "/local-only"

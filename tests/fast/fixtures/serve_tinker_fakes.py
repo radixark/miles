@@ -37,8 +37,10 @@ async def tinker_startup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIter
         save=None,
         save_hf=None,
         max_tokens_per_gpu=None,
+        dynamic_global_batch_steps=1,
         inference_runtime_mut_state=InferenceRuntimeMutState(),
         eval_uses_snapshots=False,
+        check_weight_update_replay_dir=None,
         sglang_server_concurrency=8,
         use_distributed_post=False,
         num_rollout=1,
@@ -62,7 +64,10 @@ async def tinker_startup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIter
                 "context_parallel_size": 1,
             }
         ),
-        sglang=SimpleNamespace(common_value={"context_length": None}.__getitem__),
+        sglang=SimpleNamespace(
+            common_value={"context_length": None}.__getitem__,
+            models=[SimpleNamespace(name="actor", server_groups=[SimpleNamespace(pp_size=1)])],
+        ),
         tinker_server_host="127.0.0.1",
         tinker_server_port=10613,
     )

@@ -27,3 +27,16 @@ class TestDevShm:
 
         with pytest.raises(ValidationError, match="exactly one"):
             InfraValues.model_validate(values)
+
+
+class TestRdmaResource:
+    def test_a_name_without_a_domain_is_rejected(self) -> None:
+        """Kubernetes only schedules an extended resource by its qualified name, so a bare one would never match."""
+        values = {
+            "image": {"repository": "radixark/miles", "tag": "dev"},
+            "volumes": [],
+            "rdmaResource": "hca_shared_devices_a",
+        }
+
+        with pytest.raises(ValidationError, match="rdmaResource"):
+            InfraValues.model_validate(values)

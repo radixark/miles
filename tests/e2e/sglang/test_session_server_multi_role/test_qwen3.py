@@ -3,7 +3,7 @@ from tests.ci.metric_history import register_ci_gate
 from tests.e2e.sglang.test_session_server_multi_role._common import ModelConfig, run_both_versions
 
 register_cuda_ci(
-    est_time=1300, suite="stage-c-2-gpu-h200", labels=["sglang"], hardware=["hopper", "blackwell"], num_gpus=2
+    est_time=1400, suite="stage-c-2-gpu-h200", labels=["sglang"], hardware=["hopper", "blackwell"], num_gpus=2
 )
 register_rocm_ci(est_time=750, suite="stage-c-2-gpu-mi350", labels=["sglang"])
 register_ci_gate(metric_key="rollout/tito_session_mismatch_rate/v1/assistant_text")
@@ -13,7 +13,7 @@ register_ci_gate(metric_key="rollout/tito_session_mismatch_rate/v2/assistant_tex
 CONFIG = ModelConfig(
     model_name="Qwen/Qwen3-30B-A3B-FP8",
     reasoning_parser="qwen3",
-    tool_call_parser="qwen25",
+    tool_call_parser="qwen",
     tito_model="qwen3",
     num_gpus=2,
     tp_size=1,
