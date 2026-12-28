@@ -122,6 +122,10 @@ async def rule_based_rm(args, sample: Sample, **kwargs):
         from .ifbench import compute_ifbench_reward
 
         return compute_ifbench_reward(response, label, metadata=metadata)
+    elif rm_type == "structured_json":
+        from .structured_json import compute_structured_json_reward
+
+        return compute_structured_json_reward(response, label, metadata=metadata)
     elif rm_type == "random":
         return random.randint(0, 1)
     elif rm_type == "deterministic_random":
