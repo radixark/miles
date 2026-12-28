@@ -9,22 +9,19 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.context_parallel import HeadTailCPLoadBalancer
 from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy, resolve_fsdp_mesh
-from torchtitan.distributed.parallelism_context import MeshAxisName
-from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.decoder_sharding import replicated_state_sharding_config
-from torchtitan.models.common.feed_forward import DenseFeedForward
 from torchtitan.models.common.flops import get_nparams_and_active_nparams, quadratic_attention_flops_per_token
 from torchtitan.models.common.moe import MoE
 
-from miles.backends.torchtitan_utils.models.step5.state_dict_adapter import Step5StateDictAdapter
 from miles.backends.torchtitan_utils.models.step5.layers import Step5Attention, Step5FeedForward, Step5RMSNorm
 from miles.backends.torchtitan_utils.models.step5.packed_sequence import (
     ContextParallelLayout,
     PackedSequence,
     build_packed_sequence,
 )
+from miles.backends.torchtitan_utils.models.step5.state_dict_adapter import Step5StateDictAdapter
 
 
 class Step5Block(Module):
@@ -118,14 +115,26 @@ class Step5Model(Decoder):
             parallelism.fsdp_reshard_after_forward, parallelism_context.pp_enabled
         )
         offload_policy = CPUOffloadPolicy() if training.enable_cpu_offload else OffloadPolicy()
-        groups = [[block.attention_norm, block.ffn_norm, block.attention.q_norm, block.attention.k_norm] for block in self.layers.values()]
+        groups = [
+            [block.attention_norm, block.ffn_norm, block.attention.q_norm, block.attention.k_norm]
+            for block in self.layers.values()
+        ]
         if self.norm is not None:
             groups.append([self.norm.rms])
         for norms in groups:
-            fully_shard(norms, mesh=dp_mesh, dp_mesh_dims=dp_mesh_dims, mp_policy=fp32_policy, offload_policy=offload_policy, reshard_after_forward=reshard_after_forward)
+            fully_shard(
+                norms,
+                mesh=dp_mesh,
+                dp_mesh_dims=dp_mesh_dims,
+                mp_policy=fp32_policy,
+                offload_policy=offload_policy,
+                reshard_after_forward=reshard_after_forward,
+            )
         super()._apply_fsdp(parallelism_context=parallelism_context, training=training, parallelism=parallelism)
 
-    def enable_context_parallel(self, mesh: DeviceMesh, *, load_balancer: HeadTailCPLoadBalancer.Config | None) -> None:
+    def enable_context_parallel(
+        self, mesh: DeviceMesh, *, load_balancer: HeadTailCPLoadBalancer.Config | None
+    ) -> None:
         self._cp_mesh = mesh
         self._cp_load_balancer = load_balancer
         self._cp_layouts = {}

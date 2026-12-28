@@ -25,7 +25,9 @@ class ContextParallelLayout:
     restore_indices: torch.Tensor
 
     @classmethod
-    def build(cls, mesh: DeviceMesh, *, load_balancer: HeadTailCPLoadBalancer.Config | None, seq_len: int, device) -> "ContextParallelLayout":
+    def build(
+        cls, mesh: DeviceMesh, *, load_balancer: HeadTailCPLoadBalancer.Config | None, seq_len: int, device
+    ) -> "ContextParallelLayout":
         group = mesh.get_group()
         order = torch.arange(seq_len, device=device)
         size, rank = mesh.size(), mesh.get_local_rank()

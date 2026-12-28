@@ -9,10 +9,10 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 from torch.nn.attention.varlen import varlen_attn
+from torchtitan.models.base.module import Module
+from torchtitan.models.common.activation import BinaryActivationFn
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.activation import BinaryActivationFn
-from torchtitan.models.base.module import Module
 
 from miles.backends.torchtitan_utils.models.step5.packed_sequence import PackedSequence
 from miles.kernels.activation.swiglu_fp32 import swiglu_fp32

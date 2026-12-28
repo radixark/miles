@@ -92,10 +92,16 @@ def _checkpoint_text_keys() -> set[str]:
 
 
 def _model_config(**overrides):
+    from torchtitan.config.parallelism import ParallelismConfig
+
     from miles.backends.torchtitan_utils.models.step5 import build_model_config
 
-    from torchtitan.config.parallelism import ParallelismConfig
-    return build_model_config("step5", parallelism=ParallelismConfig(), seq_len=1024, hf_config=SimpleNamespace(text_config=SimpleNamespace(**{**_TEXT_CONFIG, **overrides})))
+    return build_model_config(
+        "step5",
+        parallelism=ParallelismConfig(),
+        seq_len=1024,
+        hf_config=SimpleNamespace(text_config=SimpleNamespace(**{**_TEXT_CONFIG, **overrides})),
+    )
 
 
 def test_the_model_is_sized_from_the_checkpoint_config():
@@ -120,7 +126,12 @@ def test_the_model_is_sized_from_the_checkpoint_config():
     moe = model.layers[1].moe
     assert (moe.num_experts, moe.routed_experts.w13.out_features) == (352, hf["moe_intermediate_size"])
     assert moe.shared_experts.w1.out_features == hf["share_expert_dim"]
-    assert (moe.router.top_k, type(moe.router.score_func).__qualname__, moe.router.route_norm, moe.router.route_scale) == (
+    assert (
+        moe.router.top_k,
+        type(moe.router.score_func).__qualname__,
+        moe.router.route_norm,
+        moe.router.route_scale,
+    ) == (
         8,
         "Sigmoid.Config",
         True,

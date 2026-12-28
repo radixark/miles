@@ -11,11 +11,11 @@ from miles.backends.torchtitan_utils.models.step5.layers import (
     Step5Attention,
     Step5FeedForward,
     Step5FinalRMSNorm,
-    Step5SwiGLU,
     Step5Indexer,
     Step5RMSNorm,
     Step5SlidingWindowAttention,
     Step5SparseAttention,
+    Step5SwiGLU,
 )
 from miles.backends.torchtitan_utils.models.step5.model import Step5Block, Step5Model
 from miles_plugins.models.step5.indexer_ops import INDEXER_HEAD_DIM, INDEXER_ROPE_DIM
@@ -208,7 +208,9 @@ def _block(arch: _Architecture, index: int, *, enable_ep: bool) -> Step5Block.Co
     )
 
 
-def build_model_config(flavor: str, *, parallelism: ParallelismConfig, seq_len: int, attn_backend: str = "flex", hf_config) -> Step5Model.Config:
+def build_model_config(
+    flavor: str, *, parallelism: ParallelismConfig, seq_len: int, attn_backend: str = "flex", hf_config
+) -> Step5Model.Config:
     arch = _Architecture.from_hf_config(hf_config)
     if parallelism.tensor_parallel_degree > 1:
         raise NotImplementedError("Step5 on torchtitan does not support tensor parallelism yet")
@@ -224,7 +226,8 @@ def build_model_config(flavor: str, *, parallelism: ParallelismConfig, seq_len: 
         tok_embeddings=Embedding.Config(num_embeddings=arch.vocab_size, embedding_dim=arch.dim),
         norm=Step5FinalRMSNorm.Config(rms=Step5RMSNorm.Config(dim=arch.dim, eps=arch.norm_eps)),
         lm_head=_linear(arch.dim, arch.vocab_size),
-        layers=[_block(arch, index, enable_ep=parallelism.expert_parallel_degree > 1) for index in range(len(arch.layer_types))],
+        layers=[
+            _block(arch, index, enable_ep=parallelism.expert_parallel_degree > 1)
+            for index in range(len(arch.layer_types))
+        ],
     )
-
-

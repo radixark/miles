@@ -78,7 +78,9 @@ class Step5StateDictAdapter(StateDictAdapter):
         logical = {from_hf_name(name): tensor for name, tensor in hf_state_dict.items()}
         return self._native_fused_linears_from_hf(logical, fuse_routed_experts=True)
 
-    def get_hf_storage_reader(self, path: str, from_quantized: bool = False, *, thread_count: int | None = None) -> HuggingFaceStorageReader:
+    def get_hf_storage_reader(
+        self, path: str, from_quantized: bool = False, *, thread_count: int | None = None
+    ) -> HuggingFaceStorageReader:
         # the released checkpoint is quantized whether or not the trainer was told so
         return PackedFp8StorageReader(path, thread_count=1 if thread_count is None else thread_count)
 

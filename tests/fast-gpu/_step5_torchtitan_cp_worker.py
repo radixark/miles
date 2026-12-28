@@ -74,7 +74,17 @@ TEXT_CONFIG = dict(
 def _model():
     torch.manual_seed(0)
     from torchtitan.config.parallelism import ParallelismConfig
-    model = build_model_config("step5", parallelism=ParallelismConfig(), seq_len=1024, hf_config=SimpleNamespace(text_config=SimpleNamespace(**TEXT_CONFIG))).build().cuda()
+
+    model = (
+        build_model_config(
+            "step5",
+            parallelism=ParallelismConfig(),
+            seq_len=1024,
+            hf_config=SimpleNamespace(text_config=SimpleNamespace(**TEXT_CONFIG)),
+        )
+        .build()
+        .cuda()
+    )
     with torch.no_grad():
         for name, param in model.named_parameters():
             param.normal_(std=0.3 if "norm" in name else 0.05)
@@ -127,11 +137,15 @@ def main() -> None:
     model.enable_context_parallel(mesh, load_balancer=HeadTailCPLoadBalancer.Config())
     rank = mesh.get_local_rank()
     chunks = torch.arange(tokens.shape[1], device=tokens.device).chunk(2 * mesh.size())
-    local_inputs = [x.index_select(1, torch.cat((chunks[rank], chunks[-rank - 1]))) for x in (tokens, positions, weights)]
+    local_inputs = [
+        x.index_select(1, torch.cat((chunks[rank], chunks[-rank - 1]))) for x in (tokens, positions, weights)
+    ]
     logits, grads = _step(model, *local_inputs)
     for grad in grads.values():
         dist.all_reduce(grad)
-    rows = ContextParallelLayout.build(mesh, load_balancer=HeadTailCPLoadBalancer.Config(), seq_len=tokens.shape[1], device="cuda")
+    rows = ContextParallelLayout.build(
+        mesh, load_balancer=HeadTailCPLoadBalancer.Config(), seq_len=tokens.shape[1], device="cuda"
+    )
 
     errors = {"logits": _rel_err(logits[0], reference_logits[0, rows.local_indices])}
     errors |= {f"d_{name}": _rel_err(grads[name], reference_grads[name]) for name in reference_grads}

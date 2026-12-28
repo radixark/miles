@@ -22,7 +22,12 @@ from miles.utils.hf_utils.config import load_hf_config
 
 def _load(hf_checkpoint: str):
     hf_config = load_hf_config(hf_checkpoint)
-    config = build_model_config("step5", parallelism=ParallelismConfig(), seq_len=hf_config.text_config.max_position_embeddings, hf_config=hf_config)
+    config = build_model_config(
+        "step5",
+        parallelism=ParallelismConfig(),
+        seq_len=hf_config.text_config.max_position_embeddings,
+        hf_config=hf_config,
+    )
     with torch.device("meta"):
         model = config.build()
     model.to_empty(device="cuda")
