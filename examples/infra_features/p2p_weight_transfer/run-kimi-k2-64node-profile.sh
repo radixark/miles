@@ -185,9 +185,8 @@ run_mode() {
         --rollout-num-gpus ${NUM_ROLLOUT_GPUS}
         --sglang-mem-fraction-static 0.7
         --sglang-ep-size 32
-        --sglang-dp-size 8
+        --sglang-attn-dp-size 8
         --sglang-moe-dense-tp-size 1
-        --sglang-enable-dp-attention
         --sglang-enable-dp-lm-head
         --sglang-server-concurrency 1024
         --sglang-cuda-graph-bs-decode 1 2 4 8 16

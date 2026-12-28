@@ -1,8 +1,9 @@
 import asyncio
 import logging
 from argparse import Namespace
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import Future
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -31,6 +32,8 @@ from .broadcast import (
 
 logger = logging.getLogger(__name__)
 
+_EXPANDABLE_SEGMENTS_ON = "expandable_segments:True"
+
 
 class UpdateWeightFromTensor(WeightTransferProtocol):
     """
@@ -40,8 +43,11 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
     non-colocated engine tail over NCCL from the global source rank.
     """
 
+    joins_engine_group = True
+
     required_placement = WeightUpdatePlacement(gather_pp=True)
     supports_lora = True
+    supports_pd = True
 
     def __init__(self, args: Namespace) -> None:
         """
@@ -92,12 +98,17 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
         self.use_distribute = len(rollout_engines) > colocate_engine_nums
         if self.use_distribute and lora_rollout_enabled(self.args):
             raise NotImplementedError("LoRA weight sync is not supported for hybrid colocated+distributed deployments")
+        # The engine on GPU 0 is larger than this trainer cell: CUDA IPC cannot cover it, and NCCL
+        # refuses to broadcast to it from rank 0 on the same GPU.
+        if engine_gpu_offsets and engine_gpu_offsets[0] == 0 and engine_gpu_counts[0] > total_actor_gpus:
+            raise ValueError(
+                f"The engine on GPU 0 uses {engine_gpu_counts[0]} GPUs, but a trainer cell has only "
+                f"{total_actor_gpus}. It must fit in one trainer cell (TP x PP x CP ranks under --indep-dp)."
+            )
 
         if self.use_distribute:
+            # Only the transport is split. Pause, version and resume cover both sets of recipients.
             self.rollout_engines = rollout_engines[:colocate_engine_nums]
-            self.cell_updaters_of_cell_id = create_rollout_cell_updaters(
-                self.args, self.rollout_engines, engine_cell_ids[:colocate_engine_nums]
-            )
             self.distributed_rollout_engines = rollout_engines[colocate_engine_nums:]
             distributed_gpu_counts = engine_gpu_counts[colocate_engine_nums:]
             self._is_distributed_src_rank = (
@@ -149,9 +160,8 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
 
-        # Every engine-covered rank sends: the per-engine gather_object is
-        # collective among the group's members.
-        self.is_sender = self._ipc_gather_group is not None
+        # The remote broadcast source must send even when it occupies a local placeholder.
+        self.is_sender = self._ipc_gather_group is not None or (self.use_distribute and self._is_distributed_src_rank)
 
         # Remote engines (use_distribute) keep the base as well. Never true unless
         # args.lora_sync_sends_base, which is all the trainer's host backup reads.
@@ -220,7 +230,8 @@ def _send_to_colocated_engine(
 
     serialized_tensors: list = []
     for _dtype, named_tensors in converted_named_tensors_by_dtypes.items():
-        flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=named_tensors)
+        with _ipc_shareable_allocations():
+            flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=named_tensors)
         flattened_tensor_data = {
             "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
             "metadata": flattened_tensor_bucket.get_metadata(),
@@ -249,6 +260,25 @@ def _send_to_colocated_engine(
             futures.append(async_utils.submit(_update_weights_from_tensor_gated(ipc_gate, ipc_engine, kwargs)))
 
     return futures, long_live_tensors
+
+
+@contextmanager
+def _ipc_shareable_allocations() -> Iterator[None]:
+    """Allocate from ordinary segments inside: torch shares an expandable segment through `pidfd_open` on
+    this process's pid, which an engine in another PID namespace (another Kubernetes pod) cannot resolve,
+    while an ordinary segment shares through a CUDA IPC handle that names no process."""
+    # torch before 2.12, as in the ROCm image, has no settings getter, so the bucket keeps the process's settings
+    get_settings = getattr(torch._C, "_accelerator_getAllocatorSettings", None)  # config-access-exempt: older torch
+    settings = get_settings() if get_settings is not None else ""
+    if _EXPANDABLE_SEGMENTS_ON not in settings:
+        yield
+        return
+    # Setting the allocator resets some options the string leaves out, so both calls send all of them
+    torch._C._accelerator_setAllocatorSettings(settings.replace(_EXPANDABLE_SEGMENTS_ON, "expandable_segments:False"))
+    try:
+        yield
+    finally:
+        torch._C._accelerator_setAllocatorSettings(settings)
 
 
 async def _update_weights_from_tensor_gated(

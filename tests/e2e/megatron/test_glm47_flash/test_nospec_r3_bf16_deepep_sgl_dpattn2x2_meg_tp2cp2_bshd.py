@@ -38,8 +38,7 @@ CASE = CaseConfig(
     micro_batch_size=2,
     rollout_num_gpus_per_engine=4,
     # Attention TP2 x DP2; GLM-4.7-Flash's 20 attention heads split over the attention TP.
-    sglang_dp_size=2,
-    sglang_enable_dp_attention=True,
+    sglang_attn_dp_size=2,
     # SGLang DeepEP forces EP to the engine TP.
     sglang_ep_size=4,
     sglang_deepep_dispatcher_output_dtype="bf16",

@@ -1,5 +1,4 @@
 import logging
-import os
 import re
 import shutil
 from collections.abc import Sequence
@@ -13,25 +12,31 @@ from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import unwrap_model
 
 # TODO: may need to copy those 2 functions and do refactoring.
-from megatron.training.checkpointing import get_checkpoint_name
+from megatron.training.checkpointing import get_checkpoint_name, get_loaded_iteration
 from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
 from megatron.training.checkpointing import save_checkpoint
 from torch.serialization import safe_globals
 
 from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace, has_hf_checkpoint
+from miles.backends.training_utils.checkpoint.tracker import (
+    CHECKPOINT_TRACKER_FILENAME,
+    find_tracked_checkpoint,
+    tracked_checkpoint_dir,
+)
 from miles.backends.training_utils.model_companion import (
     ModelCompanionInstallationUtils,
     ModelCompanionSampleConsumptionUtils,
 )
-from miles.backends.training_utils.weight_update.snapshot_publisher import SnapshotPublisher
 from miles.utils import megatron_bridge_utils
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
+from miles.utils.file_utils import fsync_path
+from miles.utils.msc_utils import is_msc_path, storage_is_dir, storage_path, storage_reader
 from miles_plugins.models.deepseek_v4.arguments import assert_checkpoint_is_current, is_dsv4_model
 
-from .lora.utils import is_lora_model, save_lora_checkpoint
 from .model_provider import LinearForLastLayer
+from .msc import assert_megatron_msc_enabled, reject_msc_hf_checkpoint
 
 try:
     # Here we patch out the `validate_non_overlapping_shards_metadata` in both functions
@@ -113,7 +118,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["save_checkpoint", "save_checkpoint_with_lora", "load_checkpoint"]
+__all__ = ["save_checkpoint", "load_checkpoint", "has_checkpoint_files"]
 
 
 class _CheckpointLoadResult(NamedTuple):
@@ -138,10 +143,10 @@ def load_checkpoint(
     has_local_checkpoint_manager = "local_checkpoint_manager" in (checkpointing_context or {})
     if has_local_checkpoint_manager:
         logger.info("Skipping disk path validation: using in-memory checkpoint via local_checkpoint_manager")
-    else:
-        assert Path(load_path).exists() and _is_dir_nonempty(
-            load_path
-        ), f"{args.backend.load=} does not exist or is an empty directory. Did you specify the wrong folder?"
+    elif not has_checkpoint_files(load_path):
+        raise FileNotFoundError(
+            f"Checkpoint {load_path!r} does not exist or is an empty directory. Check the path on this worker."
+        )
 
     if SNAPSHOT_TESTING_ENABLED:
         ConfigSnapshotDumper.dump(
@@ -157,6 +162,8 @@ def load_checkpoint(
             assert_checkpoint_is_current(checkpoint_path)
         if not has_local_checkpoint_manager and _has_linear_attention(ddp_model):
             assert_linear_attn_checkpoint_is_current(checkpoint_path)
+        if not has_local_checkpoint_manager:
+            assert_megatron_msc_enabled(load_path)
         with safe_globals([MegatronArgsNamespace]), args.backend.mutable():
             result_iteration, _ = _load_checkpoint_megatron(
                 ddp_model=ddp_model,
@@ -165,10 +172,17 @@ def load_checkpoint(
                 checkpointing_context=checkpointing_context,
                 skip_load_to_model_and_opt=skip_load_to_model_and_opt,
             )
+        if is_msc_path(load_path) and not has_local_checkpoint_manager and get_loaded_iteration() == -1:
+            raise RuntimeError(
+                f"Megatron found no checkpoint tracker under {load_path} although Miles did; MSC reads it with "
+                "an error-swallowing is_file(), so a storage error here would otherwise train from random weights."
+            )
         if ckpt_step is not None and not args.backend.finetune and result_iteration != ckpt_step:
             raise ValueError(f"Requested checkpoint step {ckpt_step}, but Megatron loaded step {result_iteration}")
         restored_trained_iteration = not args.backend.finetune
     else:
+        # The HF loaders read local paths only; validate_msc_checkpoint_args rejects this at launch already.
+        reject_msc_hf_checkpoint("--load", load_path)
         if args.backend.exit_on_missing_checkpoint and not has_hf_checkpoint(load_path):
             raise FileNotFoundError(f"No checkpoint found under --load={load_path!r}")
         result_iteration, _ = _load_checkpoint_hf(
@@ -184,34 +198,16 @@ def load_checkpoint(
     return _CheckpointLoadResult(iteration=result_iteration, restored_trained_iteration=restored_trained_iteration)
 
 
-def save_checkpoint_with_lora(
-    iteration,
-    model,
-    optimizer,
-    opt_param_scheduler,
-    *,
-    args: TrainerConfig,
-    publisher: SnapshotPublisher | None = None,
-):
-    """Extended save that handles LoRA adapters separately."""
-
-    if is_lora_model(model):
-        assert (
-            publisher is not None or args.megatron_to_hf_mode == "raw"
-        ), "Bridge LoRA checkpoint requires a snapshot publisher"
-        save_dir = Path(args.backend.save) / f"iter_{iteration:07d}" / "adapter"
-        logger.info(f"Saving LoRA checkpoint to {save_dir}")
-        save_lora_checkpoint(
-            model,
-            args,
-            str(save_dir),
-            publisher=publisher,
-            optimizer=optimizer,
-            opt_param_scheduler=opt_param_scheduler,
-            iteration=iteration,
-        )
-    else:
-        save_checkpoint(iteration, model, optimizer, opt_param_scheduler)
+def fsync_save_metadata(save_root: str, iteration: int) -> None:
+    """Call on rank 0 once a save finished. Megatron's rank 0 writes the tracker and the iteration's small
+    files (metadata.json, the integrity manifest) without fsync; with --ckpt-format torch_dist the .distcp writers
+    fsync their own, other formats' shards are not fsynced."""
+    iteration_dir = Path(get_checkpoint_name(save_root, iteration, return_base_dir=True))
+    files = [path for path in iteration_dir.iterdir() if path.is_file() and path.suffix != ".distcp"]
+    for path in [*files, Path(save_root) / CHECKPOINT_TRACKER_FILENAME]:
+        fsync_path(path)
+    fsync_path(iteration_dir)
+    fsync_path(save_root)
 
 
 def publish_as_release(save_dir: str) -> None:
@@ -237,17 +233,11 @@ def assert_linear_attn_checkpoint_is_current(load_dir: str) -> None:
     """Reject torch_dist checkpoints written before the shared linear-attention layer (group-major GDN
     q/k/v and conv rows, Kimi-K3 KDA under linear_attn.*). Megatron skips tensors a checkpoint lacks, so
     such a checkpoint would load scrambled or half-initialized instead of failing."""
-    from torch.distributed.checkpoint import FileSystemReader
-
-    path = Path(load_dir)
-    step_file = path / "latest_checkpointed_iteration.txt"
-    if step_file.is_file():
-        step = step_file.read_text().strip()
-        path = path / (step if step == "release" else f"iter_{int(step):07d}")
-    if not path.is_dir():
+    path = tracked_checkpoint_dir(load_dir)
+    if not storage_is_dir(path):
         return
     if not any(
-        key.endswith(LINEAR_ATTN_LAYOUT_KEY) for key in FileSystemReader(path).read_metadata().state_dict_metadata
+        key.endswith(LINEAR_ATTN_LAYOUT_KEY) for key in storage_reader(str(path)).read_metadata().state_dict_metadata
     ):
         raise ValueError(
             f"{load_dir} was written before the shared linear-attention layer's weight layout and would load "
@@ -256,9 +246,7 @@ def assert_linear_attn_checkpoint_is_current(load_dir: str) -> None:
 
 
 def _is_megatron_checkpoint(path: str | Path) -> bool:
-    return (Path(path) / "latest_checkpointed_iteration.txt").is_file() or bool(
-        re.fullmatch(r"iter_\d{7}", Path(path).name)
-    )
+    return find_tracked_checkpoint(path) is not None or bool(re.fullmatch(r"iter_\d{7}", Path(path).name))
 
 
 @contextmanager
@@ -278,25 +266,27 @@ def _hide_critic_value_head_from_hf_load(ddp_model):
             setattr(chunk, name, head)
 
 
-@contextmanager
-def _hide_native_lora_adapters_from_hf_load(ddp_model):
-    """mbridge maps every parameter to an HF weight, and the base checkpoint has no adapter weights."""
-    from miles.backends.megatron_utils.lora.native.modules.linear import NativeLoRAAdapter
+def create_mbridge_for_model(model, hf_path: str):
+    """An mbridge bridge for ``hf_path`` that loads into ``model``, which miles built rather than mbridge."""
+    import miles_plugins.mbridge  # noqa: F401
+    from mbridge import AutoBridge
 
-    adapters = [
-        (parent, name, child)
-        for chunk in unwrap_model(ddp_model)
-        for parent in list(chunk.modules())
-        for name, child in list(parent.named_children())
-        if isinstance(child, NativeLoRAAdapter)
-    ]
-    for parent, name, _ in adapters:
-        delattr(parent, name)
-    try:
-        yield
-    finally:
-        for parent, name, child in adapters:
-            parent.add_module(name, child)
+    # the built model's rows, not Megatron's padded_vocab_size: Inkling builds unpadded
+    model_vocab_rows = unwrap_model(model)[0].vocab_size
+    # any non-None value turns on mbridge's pad on load
+    bridge = AutoBridge.from_pretrained(hf_path, trust_remote_code=True, make_vocab_size_divisible_by=model_vocab_rows)
+    text_config = bridge.hf_config.get_text_config()
+    # the checkpoint's embedding rows: Inkling's config reports the unpadded vocab as
+    # vocab_size and the rows it stores as padded_vocab_size
+    hf_vocab_size = (
+        getattr(text_config, "padded_vocab_size", None) or text_config.vocab_size
+    )  # config-access-exempt: only checkpoints that store a padded embedding declare it
+    assert (
+        model_vocab_rows >= hf_vocab_size
+    ), f"the model was built with fewer vocab rows ({model_vocab_rows}) than {hf_path} holds ({hf_vocab_size})"
+    # mbridge sets these only in its own model provider
+    bridge.vocab_size, bridge.padded_vocab_size = hf_vocab_size, model_vocab_rows
+    return bridge
 
 
 def _load_hf_weights_with_mbridge(ddp_model, args, load_path: str) -> None:
@@ -305,8 +295,7 @@ def _load_hf_weights_with_mbridge(ddp_model, args, load_path: str) -> None:
 
     import torch
 
-    import miles_plugins.mbridge  # noqa: F401
-    from mbridge import AutoBridge
+    from miles.backends.megatron_utils.lora.native.modules.linear import adapters_hidden_context
 
     if args.offload_train:
         from torch_memory_saver import torch_memory_saver
@@ -321,27 +310,50 @@ def _load_hf_weights_with_mbridge(ddp_model, args, load_path: str) -> None:
     else:
         bypass = nullcontext()
     logger.info(f"Load checkpoint from HuggingFace model into Megatron via mbridge (path={load_path})")
+    slots = _plain_tensor_slots(ddp_model) if args.offload_train else []
     with (
         ModelCompanionInstallationUtils.hide(ddp_model),
         _hide_critic_value_head_from_hf_load(ddp_model),
-        _hide_native_lora_adapters_from_hf_load(ddp_model),
+        adapters_hidden_context(ddp_model),
         bypass,
     ):
-        bridge = AutoBridge.from_pretrained(load_path, trust_remote_code=True)
+        bridge = create_mbridge_for_model(ddp_model, load_path)
         bridge.load_weights(ddp_model, load_path, memory_efficient=True)
+    # a tensor reallocated or rebound during the load (the MoE router rebuilds its FP32 expert bias whenever
+    # mbridge calls state_dict) lives in the bypass pool, outside the memory saver: it is never paused and has
+    # no host backup, and the colocated LoRA weight sync reads that backup, so copy it back under the saver
+    for container, name, address in slots:
+        current = container.get(name)
+        if (
+            current is not None
+            and type(current.data) is torch.Tensor
+            and current.is_cuda
+            and current.data_ptr() != address
+        ):
+            current.data = current.data.clone()
     torch.cuda.synchronize()
+
+
+def _plain_tensor_slots(ddp_model) -> list[tuple[dict[str, torch.Tensor | None], str, int | None]]:
+    """(container, name, data_ptr) for every CUDA plain-tensor or unset parameter/buffer slot."""
+    return [
+        (container, name, None if tensor is None else tensor.data_ptr())
+        for chunk in unwrap_model(ddp_model)
+        for module in chunk.modules()
+        for container in (module._parameters, module._buffers)
+        for name, tensor in container.items()
+        if tensor is None or (type(tensor.data) is torch.Tensor and tensor.is_cuda)
+    ]
 
 
 def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):
     if args.megatron_to_hf_mode != "bridge":
         _load_hf_weights_with_mbridge(ddp_model, args, load_path)
     else:
-        from megatron.bridge import AutoBridge
-
         logger.info(f"Load checkpoint from HuggingFace model into Megatron (path={load_path})")
 
         with megatron_bridge_utils.patch_megatron_model(ddp_model), _hide_critic_value_head_from_hf_load(ddp_model):
-            bridge = AutoBridge.from_hf_pretrained(load_path, trust_remote_code=True)
+            bridge = megatron_bridge_utils.load_auto_bridge(load_path)
             bridge.load_hf_weights(ddp_model)
 
     # Copied from Megatron-core :: load_checkpoint (with simplifications)
@@ -356,6 +368,8 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):
     return iteration, num_floating_point_operations_so_far
 
 
-def _is_dir_nonempty(path):
-    with os.scandir(path) as it:
-        return any(it)
+def has_checkpoint_files(load_dir: str | None) -> bool:
+    if not load_dir:
+        return False
+    path = storage_path(load_dir)
+    return storage_is_dir(path) and any(path.iterdir())

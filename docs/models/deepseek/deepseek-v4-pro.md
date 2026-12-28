@@ -16,7 +16,7 @@ DeepSeek V4 training tracking issue: [`radixark/miles#1046`](https://github.com/
 - **MoE topology**: 384 routed experts + 1 shared (vs Flash's 256 + 1), top-6. `--moe-router-topk-scaling-factor 2.5` (vs Flash 1.5) compensates for the larger expert pool. The first 3 layers (`num_hash_layers=3`) remain dense-routed via hash buckets.
 - **Identical YaRN RoPE and context**: `rope_theta=10000`, YaRN `factor=16`, `original_max_position_embeddings=65536` → effective context length **1,048,576 tokens (1 M)**, same as Flash.
 - **Hyper-connection (HC) routing**: `hc_mult=4` parallel streams with sinkhorn-normalized mixing, same as Flash (PP buffers stay 4-D).
-- **FP8 weights with simulated FP8 QAT** on indexer and compressor activations; default training is BF16 on the cast checkpoint and default rollout is FP8 in SGLang with `--sglang-attention-backend compressed`.
+- **FP8 weights with simulated FP8 QAT** on indexer and compressor activations; default training is BF16 on the cast checkpoint and default rollout is FP8 in SGLang with `--sglang-attention-backend dsv4`.
 
 ## 2. Supported Variants
 
@@ -76,10 +76,9 @@ Same as Flash — see [V4-Flash §5.2 Algorithm](/models/deepseek/deepseek-v4-fl
 SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 32
    --sglang-tp-size 32
-   --sglang-dp-size 32
+   --sglang-attn-dp-size 32
    --sglang-ep-size 32
-   --sglang-enable-dp-attention
-   --sglang-attention-backend compressed       # V4 sparse-MLA backend
+   --sglang-attention-backend dsv4       # V4 sparse-MLA backend
    --sglang-page-size 256
    --sglang-max-running-requests 64
    --sglang-chunked-prefill-size 8192

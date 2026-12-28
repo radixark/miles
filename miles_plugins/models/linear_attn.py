@@ -41,7 +41,12 @@ from miles_plugins.models.cp_utils import build_fla_cp_context, packed_shard_to_
 
 try:
     from fla.modules import FusedRMSNormGated
-    from fla.modules.fused_norm_gate import rms_norm_gated
+
+    try:
+        from fla.modules.norm.fused_norm_gate import rms_norm_gated
+    except ModuleNotFoundError:
+        # fla < 0.6 (Dockerfile.cu12 / Dockerfile.rubin still pin 0.5.2)
+        from fla.modules.fused_norm_gate import rms_norm_gated
 except ImportError:
     pass
 
@@ -170,7 +175,11 @@ def causal_short_conv(x, weight, activation, backend, cu_seqlens=None, cp_contex
     """Depthwise causal conv of ``x`` ``[b, s, C]`` with ``weight`` ``[C, K]`` through fla. fla indexes with
     int32, so inputs past 2**31 elements (long sequences at low TP) run as channel chunks of at most
     2**30; the conv is per channel, so this is exact."""
-    from fla.modules.conv.causal_conv1d import causal_conv1d
+    try:
+        from fla.modules.causal_conv1d import causal_conv1d
+    except ModuleNotFoundError:
+        # fla < 0.6 (Dockerfile.cu12 / Dockerfile.rubin still pin 0.5.2)
+        from fla.modules.conv.causal_conv1d import causal_conv1d
 
     tokens = x.shape[0] * x.shape[1]
     kwargs = {

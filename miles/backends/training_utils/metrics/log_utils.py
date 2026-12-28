@@ -168,6 +168,17 @@ def aggregate_forward_results(
     return rollout_data
 
 
+def train_rollout_logprob_abs_diffs(rollout_data: RolloutBatch) -> list[torch.Tensor]:
+    """Per-sample |trainer log-prob - rollout log-prob| over every scored sample. The loss reports this gap over
+    the samples it trains on only."""
+    return [
+        (log_probs.float() - rollout_log_probs.float().to(log_probs.device)).abs()
+        for log_probs, rollout_log_probs in zip(
+            rollout_data["log_probs"], rollout_data["rollout_log_probs"], strict=True
+        )
+    ]
+
+
 def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -> None:
     """
     Summarize rollout fields and log reduced metrics on PP last stage, TP rank 0.
@@ -186,15 +197,16 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
         loss_masks = rollout_data["loss_masks"]
         total_lengths = rollout_data["total_lengths"]
         max_seq_lens = rollout_data.get("max_seq_lens", None)
-        # per-rollout-mean count share: num_rollouts / dp (None = legacy local count)
+        # per-rollout-mean count share: scored rollouts / dp (None = legacy local count)
         rollout_count_share = None
-        if (num_rollouts := rollout_data.get("num_rollouts")) is not None:
-            rollout_count_share = sum(num_rollouts) / parallel_state.effective_dp.size
+        if (num_scored_rollouts := rollout_data.get("num_scored_rollouts")) is not None:
+            rollout_count_share = num_scored_rollouts / parallel_state.effective_dp.size
 
         for key, val in rollout_data.items():
             if key in [
                 "tokens",
                 "multimodal_train_inputs",
+                "mrope_position_ids",
                 "loss_masks",
                 "sample_indices",
                 "rollout_ids",
@@ -212,6 +224,10 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "num_microbatches",
                 "micro_batch_indices",
                 "num_rollouts",
+                "num_trained_rollouts",
+                "num_score_only_microbatches",
+                "num_scored_rollouts",
+                "num_local_rows_per_step",
                 "n_adapters",
                 "adapter_slots",
                 "prompt_group_sizes",
@@ -237,6 +253,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                         "entropy",
                         "topk_logprob_abs_diff",
                         "topk_set_mismatch",
+                        "train_rollout_logprob_abs_diff",
                     ]:
                         sum_of_sample_mean = get_sum_of_sample_mean(
                             total_lengths,
@@ -266,6 +283,10 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
             else:
                 raise ValueError(f"Unsupported type: {type(val)} for key: {key}")
 
+        # The rollout producer owns raw_reward before filtering. Training sees only
+        # retained samples, possibly with post-processed rewards, so log it separately.
+        if "raw_reward" in log_dict:
+            log_dict["raw_reward_filtered"] = log_dict.pop("raw_reward")
         reduced_log_dict = gather_log_data("rollout", args, rollout_id, log_dict)
         if args.ci_test and not args.ci_disable_logprobs_checker and reduced_log_dict is not None:
             reduced_log_dict = strip_metrics_namespace(reduced_log_dict, trainer_model_id=args.trainer_model_id)
@@ -517,6 +538,15 @@ def aggregate_train_losses(
     return loss_reduced
 
 
+def compute_accumulated_step_id(args: Namespace, *, rollout_id: int, step_id: int, num_steps_per_rollout: int) -> int:
+    """The step across rollouts that train metrics are logged at (``train/step``)."""
+    if args.use_dynamic_global_batch_size:
+        # The fixed maximum, not this rollout's step count: a rollout with fewer than --dynamic-global-batch-steps
+        # samples per DP rank trains fewer steps, and a smaller multiplier would move train/step backwards.
+        num_steps_per_rollout = args.dynamic_global_batch_steps
+    return rollout_id * num_steps_per_rollout + step_id
+
+
 def log_train_step(
     args: Namespace,
     loss_dict: dict[str, float],
@@ -546,7 +576,9 @@ def log_train_step(
     Returns:
         The formatted log_dict (for CI tests or other uses).
     """
-    accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
+    accumulated_step_id = compute_accumulated_step_id(
+        args, rollout_id=rollout_id, step_id=step_id, num_steps_per_rollout=num_steps_per_rollout
+    )
     role_tag = "" if role == "actor" else f"{role}-"
 
     log_dict_out = {
@@ -559,6 +591,7 @@ def log_train_step(
         for key, val in extra_metrics.items():
             log_dict_out[f"train/{role_tag}{key}"] = val
 
+    log_dict_out["rollout/step"] = compute_rollout_step(args, rollout_id)
     log_dict_out, step_key = namespace_metrics(
         log_dict_out,
         trainer_model_id=args.trainer_model_id,
