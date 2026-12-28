@@ -1,9 +1,8 @@
-"""Pruned TPU launcher commands and HF-config model construction."""
-
 import json
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import get_args
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -14,34 +13,16 @@ from scripts.tpu.run_pruned_torchtitan import Policy, PrunedArgs, _prepare
 from scripts.tpu.torchtitan_launch import execute_train, serve_sglang
 
 
-class _FakeBackend:
-    def __init__(self) -> None:
-        self.commands: list[str] = []
-        self.train_args = ""
-
-    def exec_command_cpu(self, cmd: str) -> None:
-        self.commands.append(cmd)
-
-    def hf_download_dataset(self, *args, **kwargs) -> None:
-        pass
-
-    def execute_train(self, *, train_args: str, **kwargs) -> None:
-        self.train_args = train_args
-
-
-def test_policy_literal_matches_pruned_checkpoints_json():
-    assert set(get_args(Policy)) == set(CHECKPOINTS)
-
-
+@pytest.mark.parametrize("recipe,steps", [("two_step", 2), ("smoke", 3)])
 @pytest.mark.parametrize("name", get_args(Policy))
-def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypatch):
-    backend = _FakeBackend()
+def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, recipe, steps, monkeypatch):
+    backend = MagicMock()
     monkeypatch.setattr(PrunedArgs, "create_backend", lambda self: backend)
-    args = PrunedArgs(model_name=name, recipe="two_step")
+    args = PrunedArgs(model_name=name, recipe=recipe)
     _prepare(args)
     serve_sglang(args, args.model)
     execute_train(args, args.model, launcher_file=__file__)
-    commands = backend.commands
+    commands = [call.args[0] for call in backend.exec_command_cpu.call_args_list]
     repo, revision = checkpoint(name)
     download = next(cmd for cmd in commands if cmd.startswith(f"hf download {repo} --revision {revision} "))
     single_file = name in ("Qwen3.5-35B-A3B", "Qwen3.5-397B-A17B")
@@ -49,25 +30,56 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypa
     assert args.model.name.endswith("-single") == single_file
     if name == "Qwen3.5-397B-A17B":
         assert repo == "pb09204048/Qwen3.5-397B-A17B-4layer-128experts-TPU"
-    elif name.startswith("DeepSeek-"):
+    elif name in ("DeepSeek-R1-0528", "DeepSeek-V3.1"):
         assert repo == f"pb09204048/{name}-4layer-BF16-TPU"
-    else:
+    elif name.startswith("Qwen3.5-"):
         assert repo == f"pb09204048/{name}-4layer-TPU"
+    else:
+        assert repo == f"pb09204048/{name}-{len(CHECKPOINTS[name]['layers'])}layer-TPU"
     path = f"{args.model_dir}/{args.model.name}"
     if single_file:
         assert f"--local-dir {path} " in download
     assert f"--model-path {path} " in commands[-1]
-    train = backend.train_args
+    train = backend.execute_train.call_args.kwargs["train_args"]
     assert f"--hf-checkpoint {path} " in train
-    assert "--num-rollout 2 " in train
+    assert f"--num-rollout {steps} " in train
+    if name.startswith("Qwen3.5-"):
+        assert "--titan-model-name qwen3_5 " in train
+    elif name in ("DeepSeek-R1-0528", "DeepSeek-V3.1"):
+        assert "--titan-model-name deepseek_v3 " in train
     assert "--advantage-estimator grpo " in train
     assert "--rm-type deterministic_random " in train
     assert "--update-weight-transfer-mode ici " in train
-    assert "--expert-model-parallel-size 4 " in train
 
-    qwen = name.startswith("Qwen")
-    expected_titan_model = "qwen3_5" if qwen else "deepseek_v3"
-    assert f"--titan-model-name {expected_titan_model} " in train
+    no_ep = name.startswith("gemma-") or name in {"Qwen4-35B-A3B"}
+    assert ("--expert-model-parallel-size 4 " in train) == (not no_ep)
+    assert any("prepare_deepseek_bf16" in cmd for cmd in commands) == name.startswith(("DeepSeek-V4", "Kimi-", "GLM-"))
+    assert ("--sglang-ep-size 4 " in train) == (name != "gemma-4-31B-it")
+    assert ("--ep-size 4 " in commands[-1]) == (name != "gemma-4-31B-it")
+    assert commands[-1].split().count("--kv-cache-dtype") == 1
+    dtype = "fp8_e4m3" if name == "GLM-5.3-Flash" else "bfloat16"
+    assert f"--kv-cache-dtype {dtype} " in commands[-1]
+    if name == "Kimi-K3":
+        assert any("--kimi-experts 128" in cmd for cmd in commands)
+        assert path.endswith("-128e")
+        assert "SGLANG_TPU_K3_LIVE_KDA=1" in commands[-1]
+        assert "SGLANG_TPU_ENABLE_K3_ATTN_RES_KERNEL=0" in commands[-1]
+        assert "SGLANG_K3_SHARDED_MOE=0" in commands[-1]
+    if name == "GLM-5.3-Flash":
+        assert "--xla_tpu_buffer_assignment_enable_fast_merge_fallback=false" in commands[-1]
+        assert "--attention-backend pallas_tpu_mla_sparse" in commands[-1]
+    if name.startswith("Qwen4"):
+        assert "--context-length 2048 " in commands[-1]
+        assert "--seq-length 2048 " in train
+
+
+def test_all_pruned_checkpoints_have_a_launcher():
+    assert set(get_args(Policy)) == CHECKPOINTS.keys()
+
+
+def test_glm_rejects_an_incompatible_kv_cache():
+    with pytest.raises(ValueError, match="--kv-cache-dtype fp8_e4m3"):
+        PrunedArgs(model_name="GLM-5.3-Flash", kv_cache_dtype="bfloat16")
 
 
 def _fake_qwen_hf(name: str):
@@ -189,7 +201,9 @@ def packed_v4_builder(pruned_builder, monkeypatch):
     return pruned_builder
 
 
-@pytest.mark.parametrize("name", get_args(Policy))
+@pytest.mark.parametrize(
+    "name", [name for name in get_args(Policy) if name.startswith(("Qwen3.5-", "DeepSeek-V3", "DeepSeek-R1"))]
+)
 def test_pruned_prefix_layers_and_experts(name, titan_models):
     packages, parallelism_cls = titan_models
     args = PrunedArgs(model_name=name)

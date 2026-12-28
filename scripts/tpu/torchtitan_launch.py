@@ -83,6 +83,8 @@ class TitanTpuModel:
     # without one has no --opd recipe
     opd_eval_rm_type: str | None = None
     train_args: str = ""
+    # Bound the attention matrix for short integration checks that use the eager attention reference.
+    smoke_context: int | None = None
     # MoE: replay the engine's expert routing (R3)
     routing_replay: bool = False
     # JSON string passed to --apply-chat-template-kwargs; empty omits the flag
@@ -274,13 +276,13 @@ def _extra_args_int(extra_args: str, flag: str) -> int | None:
     return int(value)
 
 
-def _samples_per_step(args: ScriptArgs) -> int:
+def _samples_per_step(args: ScriptArgs, recipe: _Recipe | None = None) -> int:
     """A rollout step's samples: the recipe's batch x samples per prompt, after any `--extra-args` override of either.
 
     The sglang and train commands run in separate processes, so each derives this from its own `--recipe` and
     `--extra-args`; both commands must be given the same ones.
     """
-    recipe = _RECIPES[args.recipe]
+    recipe = recipe or _RECIPES[args.recipe]
     batch = _extra_args_int(args.extra_args, "--rollout-batch-size")
     n_samples = _extra_args_int(args.extra_args, "--n-samples-per-prompt")
     return (recipe.rollout_batch_size if batch is None else batch) * (
@@ -518,7 +520,7 @@ def _sglang_server_command(args: ScriptArgs, model: TitanTpuModel, index: int) -
         f"{compile_cache_env}"
         "python3 -m sglang.launch_server "
         f"--model-path {args.model_dir}/{model.name} "
-        f"{_engine_flags(args, model.compile_tracer)}"
+        f"{tpu_engine_flags(kv_cache_dtype=args.kv_cache_dtype, compile_tracer=model.compile_tracer, context_length=model.smoke_context or SEQ_LEN)}"
         f"--tp-size {_engine_tp(args)} "
         f"--base-gpu-id {first_device} "
         "--gpu-id-step 1 "
@@ -594,9 +596,14 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
+    length = model.smoke_context or SEQ_LEN
+    if model.smoke_context is not None:
+        if args.recipe not in ("two_step", "smoke") or length <= 1024:
+            raise ValueError("Short-context policies require a smoke recipe and space for a 1024-token prompt")
+        recipe = _Recipe(recipe.num_rollout, 4, 4, length - 1024, 16, False)
     # the engine's cap is set by the sglang command; below this, a step decodes in sequential waves
     print(
-        f"train: {_samples_per_step(args)} samples per rollout step (recipe {args.recipe}); the sglang command's "
+        f"train: {_samples_per_step(args, recipe)} samples per rollout step (recipe {args.recipe}); the sglang command's "
         "engine running-request cap should be at least this",
         flush=True,
     )
@@ -619,7 +626,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         f"--n-samples-per-prompt {recipe.n_samples_per_prompt} "
         f"--rollout-max-response-len {recipe.max_response_len} "
         # sglang refuses a prompt that leaves less than the response budget in its context
-        f"--rollout-max-prompt-len {SEQ_LEN - recipe.max_response_len} "
+        f"--rollout-max-prompt-len {length - recipe.max_response_len} "
         "--rollout-temperature 1 "
         f"--global-batch-size {recipe.global_batch_size} "
     )
@@ -666,14 +673,14 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--train-backend torchtitan "
         f"--titan-model-name {model.titan_model_name} "
         f"--titan-model-flavor {model.titan_model_flavor} "
-        f"--seq-length {SEQ_LEN} "
+        f"--seq-length {length} "
         "--micro-batch-size 1 "
         "--gradient-checkpointing "
         "--distributed-backend tpu_dist "
         f"{'--compile-warmup ' if args.compile_warmup_enabled else ''}"
         f"{'--use-rollout-routing-replay ' if model.routing_replay else ''}"
         "--use-dynamic-batch-size "
-        f"--max-tokens-per-gpu {SEQ_LEN} "
+        f"--max-tokens-per-gpu {length} "
         f"{fp8_args if args.train_fp8 else ''}"
         f"{model.train_args}"
     )
