@@ -51,10 +51,10 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      # Compare the merge with its actual base (HEAD^1), which base.sha can lag.
-      # The shared hash reader owns the TPU inputs, as for CUDA and ROCm.
+      # dev-tpu comes from the default branch. A stacked PR can inherit TPU patches from its base.
       - id: image
         env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
         run: |
           set -euo pipefail
@@ -62,7 +62,12 @@ jobs:
           build=false
           if [ -n "$PR_NUMBER" ]; then
             current=$(python3 docker/image_inputs.py --variant tpu --rev HEAD)
-            base=$(python3 docker/image_inputs.py --variant tpu --rev HEAD^1)
+            base_rev=HEAD^1
+            if [ "$GITHUB_BASE_REF" != "$DEFAULT_BRANCH" ]; then
+              git fetch --no-tags --depth=1 origin "refs/heads/$DEFAULT_BRANCH"
+              base_rev=FETCH_HEAD
+            fi
+            base=$(python3 docker/image_inputs.py --variant tpu --rev "$base_rev")
             if [ "$current" != "$base" ]; then
               image="radixark/miles:pr-${PR_NUMBER}-tpu"
               build=true
