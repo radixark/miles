@@ -29,7 +29,7 @@ import traceback
 from collections.abc import Awaitable, Callable
 from typing import Any, NoReturn
 
-from miles.rollout.agentic.agent_function import _child_main, _die_with_parent, _exit
+from miles.rollout.agentic.agent_function import _child_main, _die_with_parent, _exit, _open_streams
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +193,7 @@ class _ForkServer:
             for sock in (call_child, result_child, connection_child):
                 sock.close()
         try:
-            stdin, stdout = await _open_streams(call, result)
+            stdin, stdout, _ = await _open_streams(call, result)
         except BaseException:
             # the call's stdin, closed with it, ends the forked process at EOF
             connection.close()
@@ -213,33 +213,6 @@ class _ForkServer:
             return None
         finally:
             receiving.cancel()
-
-
-async def _open_streams(
-    call: socket.socket, result: socket.socket
-) -> tuple[asyncio.StreamWriter, asyncio.StreamReader]:
-    loop = asyncio.get_running_loop()
-    stdout = asyncio.StreamReader()
-    reading: asyncio.BaseTransport | None = None
-    writing: asyncio.BaseTransport | None = None
-    try:
-        reading, _ = await loop.create_connection(lambda: _ClosedAtEof(stdout), sock=result)
-        writing, protocol = await loop.create_connection(
-            lambda: asyncio.StreamReaderProtocol(asyncio.StreamReader()), sock=call
-        )
-    except BaseException:
-        # a transport, once made, owns its socket
-        (reading if reading is not None else result).close()
-        (writing if writing is not None else call).close()
-        raise
-    return asyncio.StreamWriter(writing, protocol, None, loop), stdout
-
-
-class _ClosedAtEof(asyncio.StreamReaderProtocol):
-    # a socket transport stays half-open after EOF unless its protocol declines; a pipe's closes
-    def eof_received(self) -> bool:
-        super().eof_received()
-        return False
 
 
 async def _send_fds(control: socket.socket, fds: list[int]) -> None:
@@ -273,11 +246,12 @@ class _ForkedProcess:
         return self._exit_code.result() if self._exit_code.done() else None
 
     async def wait(self) -> int:
-        return await self._exit_code
+        return await asyncio.shield(self._exit_code)
 
     def send_signal(self, sig: signal.Signals) -> None:
         # The forkserver reaps the process, and its exit code reaches here a moment later: a signal sent in between
-        # could reach a process that took its pid, which subproc's own child cannot release. Closing that needs pidfds.
+        # could reach a process that took its pid. subproc has the same window between its exit thread's reap and
+        # Popen recording it, only shorter. Closing it needs a pidfd.
         os.kill(self.pid, sig)
 
 
@@ -303,7 +277,7 @@ def _forkserver_main(parent_pid: int, control: socket.socket, modules: list[str]
     _die_with_parent(parent_pid)
     for module in modules:
         try:
-            _import_longest_prefix(module)
+            _import_entry_point(module)
         except BaseException:
             control.sendall(pickle.dumps(("error", traceback.format_exc())))
             _exit(1)
@@ -323,19 +297,22 @@ def _forkserver_main(parent_pid: int, control: socket.socket, modules: list[str]
     _serve_forks(control)
 
 
-def _import_longest_prefix(path: str) -> None:
+def _import_entry_point(path: str) -> None:
     # an entry point names a module, then attributes within it: import the longest prefix that is a module
     parts = path.split(".")
-    for end in range(len(parts), 1, -1):
+    for end in range(len(parts), 0, -1):
         prefix = ".".join(parts[:end])
         try:
-            importlib.import_module(prefix)
-            return
+            entry = importlib.import_module(prefix)
         except ModuleNotFoundError as error:
             # only the prefix not being a module; a module that its import needs and cannot find is the preload's error
-            if error.name is None or not (prefix == error.name or prefix.startswith(f"{error.name}.")):
+            if end == 1 or error.name is None or not (prefix == error.name or prefix.startswith(f"{error.name}.")):
                 raise
-    importlib.import_module(parts[0])
+            continue
+        # then the attributes, so a misspelt one fails here rather than passing as a module that imported
+        for name in parts[end:]:
+            entry = getattr(entry, name)  # config-access-exempt: an entry point's attributes
+        return
 
 
 def _serve_forks(control: socket.socket) -> NoReturn:
@@ -404,6 +381,19 @@ def _report_exits(calls: dict[int, socket.socket]) -> None:
         connection.close()
 
 
+def _make_stdio(call_r: int, result_w: int) -> None:
+    """Make the call's sockets this process's stdin and stdout, whichever fd numbers they arrived on.
+
+    A call's fds are past 0 and 1 while the forkserver's wakeup pipe holds any of those a preloaded module closed;
+    this does not rely on it."""
+    if result_w == 0:  # moved first, or making fd 0 the call's stdin would close it
+        result_w = os.dup(result_w)
+    os.dup2(call_r, 0)
+    os.dup2(result_w, 1)
+    for fd in {call_r, result_w} - {0, 1}:  # an fd already in place stays open
+        os.close(fd)
+
+
 def _forked_main(server_pid: int, fds: list[int], inherited: list[socket.socket], pipe: tuple[int, int]) -> NoReturn:
     try:
         signal.set_wakeup_fd(-1)
@@ -412,11 +402,7 @@ def _forked_main(server_pid: int, fds: list[int], inherited: list[socket.socket]
             sock.close()
         for fd in pipe:
             os.close(fd)
-        call_r, result_w = fds
-        os.dup2(call_r, 0)
-        os.dup2(result_w, 1)
-        os.close(call_r)
-        os.close(result_w)
+        _make_stdio(*fds)
         # numpy's global generator, unlike Python's random, does not reseed itself in a forked process, so every
         # fork of this server would draw the same numbers from it
         if (numpy_random := sys.modules.get("numpy.random")) is not None:

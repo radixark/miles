@@ -145,14 +145,14 @@ are another set. Forking a process that runs threads can deadlock it, so if a
 preloaded module starts a Python thread at import, the calls for that set fall
 back to `subproc`,
 with a warning naming the module. Every fork also shares whatever else the
-imports left open, such as a connection or a file, so a preloaded module should
-open those on first use rather than at import. Forks inherit the environment the
+imports left open, such as a connection, a file or a process pool's queues, so a
+preloaded module should open those on first use rather than at import. Forks inherit the environment the
 server started with, at the first call for its modules, rather than the rollout
 process's at the time of the call. Only Python's threads are checked: a native
 pool that is not safe to fork, such as an OpenMP pool, started at import can hang
 a fork that uses it. A server that dies is replaced on
-the next call; a module that fails to import fails every call that preloads it
-for the rest of the run.
+the next call; a module that fails to import, or an entry point it does not
+define, fails every call that preloads it for the rest of the run.
 
 `--custom-agent-function-mode inline` runs the agent on the rollout's event loop,
 as before; use it for debugging and for agents that keep state across calls.
