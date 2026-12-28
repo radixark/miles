@@ -20,6 +20,7 @@ class RLLossAdapter(BaseLoss):
         self._cp_mesh = None
         self._gather_cp_logits = True
         self._grad_scale = 1.0
+        self.lm_head: torch.nn.Module | None = None
 
     def set_context_parallel(self, mesh, *, gather_cp_logits: bool) -> None:
         self._cp_mesh, self._gather_cp_logits = mesh, gather_cp_logits
@@ -40,6 +41,9 @@ class RLLossAdapter(BaseLoss):
     def __call__(self, pred, target, **kwargs):
         index = int(target.flatten()[0])
         batch = self._batches[index]
+        if self.lm_head is not None:
+            # Keep the output module local to this pass. A reference pass can use the same rollout batch.
+            batch = {**batch, "lm_head": self.lm_head}
         if self._cp_mesh is not None:
             if self._gather_cp_logits:
                 pred = all_gather_single_autograd(pred, 0, self._cp_mesh.get_group())

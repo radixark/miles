@@ -438,6 +438,11 @@ class PaddedRows:
         if self.args.true_on_policy_mode:
             return self._true_on_policy_score(logits.squeeze(0), with_entropy=with_entropy)
         targets = self._targets[self._local_rows]
+        if self.args.log_probs_backend == "fused_lm_head":
+            # The decoder returned hidden states. Reuse the packed targets, including dummy rows.
+            return self.batch["lm_head"](
+                logits.squeeze(0), targets, self.args.rollout_temperature, self.args.log_probs_chunk_size, with_entropy
+            )
         # RowLogProb has no entropy gradient and needs the whole vocabulary on this rank.
         if self.args.entropy_coef == 0 and get_parallel_state().tp.size == 1:
             log_probs, entropy = RowLogProb.apply(
