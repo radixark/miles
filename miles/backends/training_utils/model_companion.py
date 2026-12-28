@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.distributed as dist
 
 from miles.utils.types import SampleLineage
 
@@ -167,6 +166,11 @@ class ModelCompanionWeightVersionUtils:
         for companion in companions:
             companion.weight_version.add_(1)
 
+    @staticmethod
+    def set_weight_version(model: Sequence[torch.nn.Module], weight_version: int) -> None:
+        for companion in _get_companions_of_model(model):
+            companion.weight_version.fill_(weight_version)
+
 
 class SampleIdentityExtractor:
     @staticmethod
@@ -190,12 +194,14 @@ class SampleIdentityExtractor:
     @staticmethod
     def gather_sample_identities(local: list[SampleLineage]) -> list[SampleLineage]:
         from miles.backends.training_utils.parallel import get_parallel_state
+        from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
 
         parallel = get_parallel_state()
         if parallel.effective_dp.size == 1:
             return local
+        group = parallel.effective_dp.gloo_group
         gathered: list[list[SampleLineage] | None] = [None] * parallel.effective_dp.size
-        dist.all_gather_object(gathered, local, group=parallel.effective_dp.gloo_group)
+        GeneralPGUtil.create(group).all_gather_object(gathered, local, group=group)
         return [identity for identities in gathered if identities is not None for identity in identities]
 
 
@@ -227,7 +233,7 @@ def _reallocate_when_load_from_state_dict(
         f"Model companion entry {key} must be a (*, {_ROW_WIDTH}) int64 tensor, but got "
         f"type={type(incoming).__name__} dtype={getattr(incoming, 'dtype', None)} "
         f"shape={getattr(incoming, 'shape', None)}"
-    )
+    )  # config-access-exempt: the incoming payload may not be a tensor carrying dtype
     parameter = module.get_parameter(name)
     parameter.data = torch.empty(tuple(incoming.shape), dtype=parameter.dtype, device=parameter.device)
 

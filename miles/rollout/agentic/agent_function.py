@@ -16,6 +16,8 @@ import logging
 import os
 import pickle
 import signal
+import socket
+import subprocess
 import sys
 import threading
 import traceback
@@ -42,6 +44,33 @@ _CHILD_BOOTSTRAP = (
 
 _PR_SET_PDEATHSIG = 1
 
+# frames on the child's stdout: a report sent while the call runs, or the call's outcome
+_REPORT_FRAME, _OUTCOME_FRAME = b"r", b"o"
+_FRAME_HEADER_BYTES = 9  # frame kind + 8-byte payload length
+
+
+class _ResultPipe:
+    """The child's stdout, a socket to the caller; agent threads may report concurrently."""
+
+    def __init__(self, file: BinaryIO):
+        self._file = file
+        self._lock = threading.Lock()
+
+    def send(self, kind: bytes, payload: bytes) -> None:
+        with self._lock:
+            if self._file.closed:
+                return  # the call is over and the caller has stopped reading
+            self._file.write(kind + len(payload).to_bytes(8, "big") + payload)
+            self._file.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            self._file.close()
+
+
+# set in a ``subproc`` agent process only (see report_to_caller)
+_result_pipe: _ResultPipe | None = None
+
 
 class _RemoteTraceback(Exception):
     """The agent process's traceback, chained under the error it raised, as concurrent.futures does."""
@@ -54,34 +83,154 @@ class _RemoteTraceback(Exception):
         return self.tb
 
 
-async def call_agent_function(fn: Callable[..., Awaitable[Any]], *, mode: str, **kwargs: Any) -> Any:
-    """Await ``fn(**kwargs)`` on this loop (``inline``) or in a child process of its own (``subproc``)."""
+def report_to_caller(item: Any) -> bool:
+    """Send a picklable ``item`` to the process that made this ``subproc`` agent call.
+
+    The caller gets it right away, while the call still runs, through ``on_child_reports``.
+    Returns False, sending nothing, when not inside a ``subproc`` agent call."""
+    if _result_pipe is None:
+        return False
+    _result_pipe.send(_REPORT_FRAME, pickle.dumps(item))
+    return True
+
+
+async def call_agent_function(
+    fn: Callable[..., Awaitable[Any]],
+    *,
+    mode: str,
+    on_child_reports: Callable[[list[Any]], None] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Await ``fn(**kwargs)`` on this loop (``inline``) or in a child process of its own (``subproc``).
+
+    Under ``subproc``, ``on_child_reports`` receives each item the agent sends with ``report_to_caller``."""
     if mode == "inline":
         return await fn(**kwargs)
     # pickled before the process starts, so an unpicklable argument fails here
     call = pickle.dumps(sys.path) + pickle.dumps((fn, kwargs, _CANCEL_GRACE_S, _LEFTOVER_CLEANUP_S))
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        _CHILD_BOOTSTRAP,
-        str(os.getpid()),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        env={**os.environ, rollout_limits.SCOPE_ENV_VAR: rollout_limits.current_scope()},
-    )
+    proc = await _start_agent_process({**os.environ, rollout_limits.SCOPE_ENV_VAR: rollout_limits.current_scope()})
     try:
-        output = await _exchange(proc, call)
+        await _send_call(proc, call)
+        # not cancelled with the call, so reports from the agent's cancel cleanup (its teardown) still arrive
+        output = await asyncio.shield(_read_results(proc, on_child_reports))
     except asyncio.CancelledError:
         _terminate(proc)
         raise
-    if not output:
+    if output is None:
         returncode = await proc.wait()
         raise RuntimeError(f"The agent process exited with code {returncode} before returning a result")
     return _unpack_outcome(output)
 
 
-async def _exchange(proc: asyncio.subprocess.Process, call: bytes) -> bytes:
-    """Send the call and read the outcome, which arrives before the process finishes its leftover cleanup."""
+class _AgentProcess:
+    """What ``call_agent_function`` needs of ``asyncio.subprocess.Process``, for a process ``Popen`` started."""
+
+    def __init__(
+        self,
+        popen: subprocess.Popen,
+        stdin: asyncio.StreamWriter,
+        stdout: asyncio.StreamReader,
+        exited: asyncio.Future[int],
+    ):
+        self._popen = popen
+        self.pid = popen.pid
+        self.stdin = stdin
+        self.stdout = stdout
+        self._exited = exited
+
+    @property
+    def returncode(self) -> int | None:
+        return self._exited.result() if self._exited.done() else None
+
+    async def wait(self) -> int:
+        return await asyncio.shield(self._exited)
+
+    def send_signal(self, sig: signal.Signals) -> None:
+        # Popen skips a process it has already reaped. While the exit thread is still inside its wait, Popen cannot
+        # check and signals anyway: a pid reused in the moment between the exit and the reap would get it, as with
+        # asyncio's ThreadedChildWatcher.
+        self._popen.send_signal(sig)
+
+
+class _ClosingOnEof(asyncio.StreamReaderProtocol):
+    def eof_received(self) -> bool:
+        super().eof_received()
+        return False  # the transport closes itself, since nothing is written back on it
+
+
+async def _start_agent_process(env: dict[str, str]) -> _AgentProcess:
+    """Start the agent process with ``Popen`` rather than the loop's subprocess support.
+
+    Under Ray, the rollout loop runs on uvloop wherever uvloop is installed: Ray's worker process sets uvloop's event
+    loop policy at startup unless ``RAY_USE_UVLOOP=0``. uvloop starts a subprocess by forking the whole rollout process, on the
+    loop itself: each start takes time that grows with the rollout process's memory (about 20 ms per GB on a cloud
+    VM), and a step starts its processes one after another before any of them has its call. ``Popen`` starts one
+    with vfork, in milliseconds whatever the memory."""
+    loop = asyncio.get_running_loop()
+    # Socket pairs, not pipes: the loop takes a pipe as a file object, and uvloop closes the pipe's fd and then
+    # that file object, closing again whatever took the fd's number in between.
+    stdin, stdin_child = socket.socketpair()
+    stdout, stdout_child = socket.socketpair()
+    try:
+        # connected before the process starts, so a call cancelled here leaves no process behind
+        writer, reader, reading = await _open_streams(stdin, stdout)
+        popen: subprocess.Popen | None = None
+        try:
+            popen = subprocess.Popen(
+                [sys.executable, "-c", _CHILD_BOOTSTRAP, str(os.getpid())],
+                stdin=stdin_child.fileno(),
+                stdout=stdout_child.fileno(),
+                env=env,
+            )
+            exited: asyncio.Future[int] = loop.create_future()
+            # a thread per process waits for its exit, as asyncio's ThreadedChildWatcher does
+            threading.Thread(target=_wait_for_exit, args=(popen, loop, exited), daemon=True).start()
+        except BaseException:
+            writer.close()
+            reading.close()
+            if popen is not None:  # no thread to wait for it, as when the process is at its thread limit
+                popen.kill()
+                popen.wait()
+            raise
+    finally:
+        stdin_child.close()
+        stdout_child.close()
+    return _AgentProcess(popen, writer, reader, exited)
+
+
+async def _open_streams(
+    stdin: socket.socket, stdout: socket.socket
+) -> tuple[asyncio.StreamWriter, asyncio.StreamReader, asyncio.BaseTransport]:
+    """A writer on ``stdin`` and a reader of ``stdout``, this process's ends of a child's socket pairs.
+
+    Also returns the reader's transport, for a caller that must close the streams before anything reads them."""
+    loop = asyncio.get_running_loop()
+    writer: asyncio.StreamWriter | None = None
+    reading: asyncio.BaseTransport | None = None
+    try:
+        _, writer = await asyncio.open_connection(sock=stdin)
+        reader = asyncio.StreamReader()
+        reading, _ = await loop.create_connection(lambda: _ClosingOnEof(reader), sock=stdout)
+    except BaseException:
+        # a transport, once made, owns its socket
+        (writer if writer is not None else stdin).close()
+        (reading if reading is not None else stdout).close()
+        raise
+    return writer, reader, reading
+
+
+def _wait_for_exit(popen: subprocess.Popen, loop: asyncio.AbstractEventLoop, exited: asyncio.Future[int]) -> None:
+    returncode = popen.wait()
+    with contextlib.suppress(RuntimeError):  # the loop closed first
+        loop.call_soon_threadsafe(_set_exit, exited, returncode)
+
+
+def _set_exit(exited: asyncio.Future[int], returncode: int) -> None:
+    if not exited.done():
+        exited.set_result(returncode)
+
+
+async def _send_call(proc: _AgentProcess, call: bytes) -> None:
     try:
         proc.stdin.write(call)
         await proc.stdin.drain()
@@ -89,16 +238,34 @@ async def _exchange(proc: asyncio.subprocess.Process, call: bytes) -> bytes:
         pass  # the agent process died before reading its call; its exit code says why
     finally:
         proc.stdin.close()
-    return await proc.stdout.read()
 
 
-def _terminate(proc: asyncio.subprocess.Process) -> None:
+async def _read_results(proc: _AgentProcess, on_child_reports: Callable[[list[Any]], None] | None) -> bytes | None:
+    """Pass on reports as they arrive and return the pickled outcome, or None if none came.
+
+    The outcome arrives before the process finishes its leftover cleanup."""
+    while True:
+        try:
+            header = await proc.stdout.readexactly(_FRAME_HEADER_BYTES)
+            payload = await proc.stdout.readexactly(int.from_bytes(header[1:], "big"))
+        except asyncio.IncompleteReadError:
+            return None
+        if header[:1] == _OUTCOME_FRAME:
+            return payload
+        if on_child_reports is not None:
+            try:
+                on_child_reports([pickle.loads(payload)])
+            except Exception:
+                logger.exception("handling a report from the agent process failed")
+
+
+def _terminate(proc: _AgentProcess) -> None:
     _send_signal(proc, signal.SIGTERM)  # the agent process cancels the agent and enforces both deadlines itself
     # a backstop for an agent process that cannot run Python to enforce them, such as one stuck holding the GIL
     asyncio.get_running_loop().call_later(_CANCEL_GRACE_S + _LEFTOVER_CLEANUP_S, _send_signal, proc, signal.SIGKILL)
 
 
-def _send_signal(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+def _send_signal(proc: _AgentProcess, sig: signal.Signals) -> None:
     if proc.returncode is None:
         with contextlib.suppress(ProcessLookupError):
             proc.send_signal(sig)
@@ -113,27 +280,52 @@ def _unpack_outcome(output: bytes) -> Any:
 
 
 def _child_main(parent_pid: int) -> None:
+    global _result_pipe
     _die_with_parent(parent_pid)
-    # The outcome goes to the original stdout; what the agent prints goes to stderr instead.
-    outcome_file = os.fdopen(os.dup(1), "wb")
+    # Reports and the outcome go to the original stdout; what the agent prints goes to stderr instead.
+    _result_pipe = result_pipe = _ResultPipe(os.fdopen(os.dup(1), "wb"))
     os.dup2(2, 1)
     configure_logger_raw(f"agent_function pid={os.getpid()}")
     try:
         fn, kwargs, cancel_grace_s, leftover_cleanup_s = pickle.load(sys.stdin.buffer)
     except Exception as error:
-        _send_outcome(outcome_file, ("error", error, traceback.format_exc()))
+        _send_outcome(result_pipe, ("error", error, traceback.format_exc()))
         _exit(0)
     threads_before = set(threading.enumerate())
     try:
-        asyncio.run(_run_and_report(fn, kwargs, outcome_file, cancel_grace_s, leftover_cleanup_s))
+        asyncio.run(_run_and_report(fn, kwargs, result_pipe, cancel_grace_s, leftover_cleanup_s))
     except BaseException:
         traceback.print_exc()
         _exit(1)
-    # the deadline armed once the call was over bounds this wait
-    for thread in set(threading.enumerate()) - threads_before:
-        if not thread.daemon:
+    # the deadline armed once the call was over bounds what follows
+    # cleanup the call left running (closing its sandbox) runs as in the rollout process, executors included
+    while cleanup := _leftover_threads(threads_before) - _executor_threads():
+        for thread in cleanup:
+            thread.join()
+    # then interpreter shutdown's thread step: the exit hooks stop the executors, so idle workers exit
+    for hook in reversed(threading._threading_atexits):
+        hook()
+    while leftover := _leftover_threads(threads_before):
+        for thread in leftover:
             thread.join()
     _exit(0)
+
+
+def _leftover_threads(threads_before: set[threading.Thread]) -> set[threading.Thread]:
+    return {thread for thread in threading.enumerate() if not thread.daemon and thread not in threads_before}
+
+
+def _executor_threads() -> set[threading.Thread]:
+    """Threads that wait for executor work, which only the concurrent.futures threading exit hooks end."""
+    threads: set[threading.Thread] = set()
+    if (futures_thread := sys.modules.get("concurrent.futures.thread")) is not None:
+        # held while a thread pool registers a worker; cleanup may still be starting pools
+        with futures_thread._global_shutdown_lock:
+            threads |= set(futures_thread._threads_queues)
+    if (futures_process := sys.modules.get("concurrent.futures.process")) is not None:
+        # no module lock here: read as its own exit hook reads it
+        threads |= set(futures_process._threads_wakeups)
+    return threads
 
 
 def _die_with_parent(parent_pid: int) -> None:
@@ -149,7 +341,7 @@ def _die_with_parent(parent_pid: int) -> None:
 async def _run_and_report(
     fn: Callable[..., Awaitable[Any]],
     kwargs: dict[str, Any],
-    outcome_file: BinaryIO,
+    result_pipe: _ResultPipe,
     cancel_grace_s: float,
     leftover_cleanup_s: float,
 ) -> None:
@@ -178,7 +370,7 @@ async def _run_and_report(
     loop.remove_signal_handler(signal.SIGTERM)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     # sent before the loop shuts down, which waits for the agent's leftover executor threads
-    _send_outcome(outcome_file, outcome)
+    _send_outcome(result_pipe, outcome)
     _exit_after(leftover_cleanup_s)
 
 
@@ -189,10 +381,10 @@ def _exit_after(seconds: float) -> threading.Timer:
     return timer
 
 
-def _send_outcome(outcome_file: BinaryIO, outcome: tuple | None) -> None:
+def _send_outcome(result_pipe: _ResultPipe, outcome: tuple | None) -> None:
     if outcome is not None:
-        outcome_file.write(_dump_outcome(outcome))
-    outcome_file.close()  # the caller stops waiting here
+        result_pipe.send(_OUTCOME_FRAME, _dump_outcome(outcome))
+    result_pipe.close()  # the caller stops waiting here
 
 
 def _exit(code: int) -> NoReturn:

@@ -8,7 +8,7 @@ Imports nothing from megatron or the plugin's kernels: argument parsing runs lon
 before tilelang can be loaded.
 """
 
-from argparse import ArgumentParser, Namespace
+from argparse import Namespace
 
 DSV4_SPEC_MODULE = "miles_plugins.models.deepseek_v4.deepseek_v4"
 DSV41_SPEC_MODULE = "miles_plugins.models.deepseek_v4_1.deepseek_v4_1"
@@ -16,28 +16,8 @@ DSV41_SPEC_MODULE = "miles_plugins.models.deepseek_v4_1.deepseek_v4_1"
 
 def is_dsv4_model(args: Namespace) -> bool:
     """Whether this run builds its layers from the DeepSeek-V4 plugin spec."""
-    spec = getattr(args, "spec", None)
+    spec = args.spec
     return bool(spec) and spec[0] in (DSV4_SPEC_MODULE, DSV41_SPEC_MODULE)
-
-
-def add_dsv4_arguments(parser: ArgumentParser) -> ArgumentParser:
-    """Declare the DeepSeek-V4 arguments."""
-    group = parser.add_argument_group(title="deepseek-v4")
-    group.add_argument(
-        "--dsv4-impl",
-        type=str,
-        choices=["miles", "megatron"],
-        default="megatron",
-        help=(
-            "Which DeepSeek-V4 attention implementation to train with. 'miles' is the plugin path "
-            "(BSHD, sparse context parallelism, tilelang kernels, miles' hyper-connections) and is "
-            "the only one that supports tensor parallelism. 'megatron' is Megatron's native "
-            "dsv4_hybrid path (THD, cuDNN or unfused kernels, native hyper-connections). The two "
-            "read the same HuggingFace checkpoint but their torch_dist checkpoints are not "
-            "interchangeable."
-        ),
-    )
-    return parser
 
 
 def normalize_dsv4_args(args: Namespace) -> None:
@@ -53,7 +33,9 @@ def normalize_dsv4_args(args: Namespace) -> None:
 
 
 def _validate_impl(args: Namespace) -> None:
-    kernel_backend = getattr(args, "dsa_kernel_backend", None)
+    kernel_backend = getattr(
+        args, "dsa_kernel_backend", None
+    )  # config-access-exempt: DSA kernel selection is absent in older Megatron versions
     if args.dsv4_impl == "megatron":
         if args.tensor_model_parallel_size > 1:
             raise ValueError(
@@ -74,18 +56,14 @@ def _validate_impl(args: Namespace) -> None:
 
 def assert_checkpoint_is_current(load_dir: str) -> None:
     """Reject DeepSeek-V4 checkpoints from before the weights took Megatron's names."""
-    from pathlib import Path
+    from miles.backends.training_utils.checkpoint.tracker import tracked_checkpoint_dir
+    from miles.utils.msc_utils import storage_is_dir, storage_reader
 
-    from torch.distributed.checkpoint import FileSystemReader
-
-    path = Path(load_dir)
-    step_file = path / "latest_checkpointed_iteration.txt"
-    if step_file.is_file():
-        path = path / step_file.read_text().strip()
-    if not path.is_dir():
+    path = tracked_checkpoint_dir(load_dir)
+    if not storage_is_dir(path):
         return
 
-    if any("self_attention.wq_a." in key for key in FileSystemReader(path).read_metadata().state_dict_metadata):
+    if any("self_attention.wq_a." in key for key in storage_reader(str(path)).read_metadata().state_dict_metadata):
         raise ValueError(
             f"{load_dir} was written before the DeepSeek-V4 weights took Megatron's names and "
             "would load half-initialized. Re-convert it from the HuggingFace checkpoint."

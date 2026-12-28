@@ -20,14 +20,15 @@ import uuid
 from copy import deepcopy
 
 import numpy as np
-import pybase64
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sglang.srt.state_capturer.routed_experts_codec import BASE64_INT32, ZSTD, RoutedExpertsEncoder
 from tests.fast.fixtures.session_fixtures import make_session_server_config
-from tests.fast.rollout.session.test_samples import _make_record
+from tests.fast.rollout.session.test_samples import _make_record, _routed_experts, _store_record
+from tests.fast.utils.output_store.test_plan import fake_store_refs
 
-from miles.rollout.session.errors import TokenizationError
+from miles.rollout.session.errors import OutputStoreContractError, TokenizationError
 from miles.rollout.session.samples.codec import COMPUTED_FIELDS_V2, decode_samples_and_merge_input_sample
 from miles.rollout.session.sessions import setup_session_routes
 from miles.rollout.session.v2.core import SessionCoreV2
@@ -35,6 +36,7 @@ from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.rollout.session.v2.session_state import SessionRegistryV2
 from miles.utils.chat_template_utils import get_tito_tokenizer
 from miles.utils.function_registry import function_registry
+from miles.utils.output_store.plan import OUTPUT_STORE_REF_KEY
 from miles.utils.processing_utils import load_tokenizer
 from miles.utils.types import Sample, WeightVersionSpan, WeightVersionsPerCall
 
@@ -48,7 +50,6 @@ _ARGS = make_session_server_config(
     chat_template_path=None,
     apply_chat_template_kwargs={"enable_thinking": False},
     tito_model="default",
-    sglang_speculative_algorithm=None,
     instance_id=uuid.uuid4().hex,
     save_debug_trajectory_data=None,
     session_sample_picker_path="miles.rollout.session.v2.picker_hub.drop_rolled_back_leaves",
@@ -99,20 +100,14 @@ def same_prompt_core():
     )
 
 
-@pytest.fixture(scope="module")
-def spec_core():
-    return _build_core(_ARGS.model_copy(update={"sglang_speculative_algorithm": "EAGLE"}))
-
-
 # ── fixtures: a two-turn trajectory with R3 / cache stats / weight versions ──
 
 
-def _r3_b64(num_tokens: int, seed: int) -> str:
-    arr = np.arange(seed, seed + num_tokens * NUM_LAYERS * TOPK, dtype=np.int32)
-    return pybase64.b64encode(arr.tobytes()).decode("ascii")
+def _r3_b64(num_tokens: int, seed: int, encoding: str = ZSTD) -> str:
+    return RoutedExpertsEncoder(encoding).encode(_expected_r3(seed, num_tokens))
 
 
-def _two_turn_records():
+def _two_turn_records(encoding: str = ZSTD):
     # R3 buffer length per record = (len(prompt) + len(output) - 1) * layers * topk.
     return [
         _make_record(
@@ -122,7 +117,7 @@ def _two_turn_records():
             cached_tokens=0,
             prompt_tokens=3,
             weight_version="w1",
-            routed_experts=_r3_b64(4, seed=0),
+            routed_experts=_r3_b64(4, seed=0, encoding=encoding),
         ),
         _make_record(
             prompt_token_ids=[1, 2, 3, 10, 11, 20, 21],
@@ -131,7 +126,7 @@ def _two_turn_records():
             cached_tokens=5,
             prompt_tokens=7,
             weight_version="w2",
-            routed_experts=_r3_b64(8, seed=100),
+            routed_experts=_r3_b64(8, seed=100, encoding=encoding),
         ),
     ]
 
@@ -198,10 +193,11 @@ def _expected_r3(seed: int, num_tokens: int):
     return np.arange(seed, seed + num_tokens * NUM_LAYERS * TOPK, dtype=np.int32).reshape(num_tokens, NUM_LAYERS, TOPK)
 
 
-async def test_assembled_samples_golden_merged(core):
+@pytest.mark.parametrize("encoding", [BASE64_INT32, ZSTD])
+async def test_assembled_samples_golden_merged(core, encoding):
     """Turns merge into one trajectory Sample; the env tokens between turns
     get zero loss/logprob; the last turn's R3 is kept."""
-    sid = await _make_session(core, _two_turn_records(), _ACCUMULATED)
+    sid = await _make_session(core, _two_turn_records(encoding), _ACCUMULATED)
     status, payload = await _collect_via_op(core, sid, agent_metadata=_AGENT_METADATA)
     assert status == 200
     samples, reply = _new_pipeline(payload, _input_sample())
@@ -240,15 +236,15 @@ async def test_assembled_samples_golden_merged(core):
     assert reply.session_metadata["agent"] == _AGENT_METADATA
 
 
-async def test_spec_info_crosses_samples_wire(spec_core):
+async def test_spec_info_crosses_samples_wire(core):
     output_token_ids = [10, 11, 12, 13, 14, 15, 16]
     record = _make_record(prompt_token_ids=[1, 2, 3], output_token_ids=output_token_ids)
     record.response["choices"][0]["meta_info"].update(
         {"spec_num_correct_drafts": 3, "spec_num_proposed_drafts": 5, "spec_verify_ct": 2}
     )
-    sid = await _make_session(spec_core, [record], [1, 2, 3, *output_token_ids])
+    sid = await _make_session(core, [record], [1, 2, 3, *output_token_ids])
 
-    status, payload = await _collect_via_op(spec_core, sid)
+    status, payload = await _collect_via_op(core, sid)
     assert status == 200
     (sample,), _ = _new_pipeline(payload, _input_sample())
 
@@ -260,20 +256,15 @@ async def test_spec_info_crosses_samples_wire(spec_core):
     }
 
 
-async def test_session_rollout_metrics_are_absent_when_spec_is_disabled(core):
-    record = _single_turn_record(
-        [1, 2, 3],
-        [10, 11],
-        spec_info={"spec_num_correct_drafts": 3, "spec_num_proposed_drafts": 5, "spec_verify_ct": 2},
-    )
-    sid = await _make_session(core, [record], [1, 2, 3, 10, 11])
+async def test_session_rollout_metrics_are_zero_without_speculative_verification(core):
+    sid = await _make_session(core, [_single_turn_record([1, 2, 3], [10, 11])], [1, 2, 3, 10, 11])
 
     status, payload = await _collect_via_op(core, sid)
     assert status == 200
     (sample,), reply = _new_pipeline(payload, _input_sample())
 
     assert sample.spec_info == Sample.SpecInfo()
-    assert SESSION_ROLLOUT_METRICS_KEY not in reply.session_metadata
+    assert reply.session_metadata[SESSION_ROLLOUT_METRICS_KEY]["metrics"]["spec_info"] == Sample.SpecInfo().to_dict()
 
 
 async def test_assembled_sample_carries_prefill_spans_per_turn(core):
@@ -330,14 +321,15 @@ async def test_truncation_golden(core):
 
 
 async def test_session_metadata_matches_get_session(core):
-    """The samples reply and the records GET must expose the same metadata dict
-    (both are built by the extracted _session_metadata helper)."""
+    """The samples reply and the records GET must expose the same metadata dict (both are built by the
+    extracted _session_metadata helper); only a samples reply also carries the session's metrics."""
     sid = await _make_session(core, _two_turn_records(), _ACCUMULATED)
     _, payload = await _collect_via_op(core, sid)
     reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
 
     response = await core.get_session(sid)
     assert response.status_code == 200
+    assert reply.session_metadata.pop(SESSION_ROLLOUT_METRICS_KEY)["session_id"] == sid
     assert reply.session_metadata == json.loads(response.body)["metadata"]
     assert reply.session_metadata["accumulated_token_ids"] == _ACCUMULATED
 
@@ -348,8 +340,7 @@ async def test_session_metadata_matches_get_session(core):
 def _r3_slice_b64(seed: int, start_row: int, end_row: int) -> str:
     """Rows [start_row, end_row) of the arange stream `_r3_b64(seed=...)`
     encodes in full, so addition patches rebuild exactly `_expected_r3`."""
-    arr = np.arange(seed + start_row * NUM_LAYERS * TOPK, seed + end_row * NUM_LAYERS * TOPK, dtype=np.int32)
-    return pybase64.b64encode(arr.tobytes()).decode("ascii")
+    return RoutedExpertsEncoder().encode(_expected_r3(seed, end_row)[start_row:])
 
 
 def _two_turn_addition_records(turn2_start_len: int = 4):
@@ -401,7 +392,7 @@ async def test_addition_branched_tree_materializes_each_leaf():
             prompt_token_ids=list(prompt_ids),
             output_token_ids=list(output_ids),
             output_log_probs=[-0.1] * len(output_ids),
-            routed_experts=pybase64.b64encode(np.ascontiguousarray(rows).tobytes()).decode("ascii"),
+            routed_experts=RoutedExpertsEncoder().encode(rows),
             routed_experts_start_len=start_len,
         )
 
@@ -439,6 +430,47 @@ async def test_addition_branched_tree_materializes_each_leaf():
         assert sample_b.tokens == leaf_b.token_ids
         assert np.array_equal(sample_a.rollout_routed_experts, np.concatenate([shared, leaf_a_rows]))
         assert np.array_equal(sample_b.rollout_routed_experts, np.concatenate([shared, leaf_b_rows]))
+
+
+async def test_store_branched_tree_materializes_each_leaf(monkeypatch):
+    """Each leaf's plan takes the root's rows plus its own; both own the shared root object."""
+    fake_store_refs(monkeypatch)
+    shared = _expected_r3(0, 4)
+    leaf_rows = {"a": _expected_r3(1000, 2), "b": _expected_r3(2000, 2)}
+    root_record, root_arrays = _store_record(
+        "root", [1, 2, 3], [10, 11], routed_experts=shared, routed_experts_start_len=0
+    )
+    objects = {"root": root_arrays}
+
+    with function_registry.temporary("test_hooks.keep_all", _keep_all_picker):
+        hooked = _build_core_with_hooks(session_sample_picker_path="test_hooks.keep_all", use_addition_r3=True)
+        sid, state = await _fresh_state(hooked)
+        root = _fabricate_node(state, None, root_record, [1, 2, 3, 10, 11], completion_span=(3, 5))
+        leaves = []
+        for name, env, out in (("a", 20, 30), ("b", 21, 31)):
+            record, objects[name] = _store_record(
+                name, [1, 2, 3, 10, 11, env], [out], routed_experts=leaf_rows[name], routed_experts_start_len=4
+            )
+            leaves.append(_fabricate_node(state, root, record, [1, 2, 3, 10, 11, env, out], completion_span=(6, 7)))
+
+        status, payload = await _collect_via_op(hooked, sid)
+        assert status == 200, payload
+        reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
+
+    for sample, leaf, name in zip(reply.samples, leaves, ("a", "b"), strict=True):
+        assert sample.tokens == leaf.token_ids
+        assert np.array_equal(_routed_experts(sample, objects), np.concatenate([shared, leaf_rows[name]]))
+        assert [ref.key for ref in sample.rollout_store_plan.owned_refs] == ["root", name]
+
+
+async def test_missing_store_ref_is_an_output_store_contract_error(core, monkeypatch):
+    """A response that asked for the output store came back without a ref, as when the router drops the opt-in."""
+    fake_store_refs(monkeypatch)
+    record, _ = _store_record("turn1", [1, 2, 3], [10, 11])
+    del record.response["choices"][0]["meta_info"][OUTPUT_STORE_REF_KEY]
+    sid = await _make_session(core, [record], [1, 2, 3, 10, 11])
+    with pytest.raises(OutputStoreContractError, match="output store ref has none"):
+        await _collect_via_op(core, sid)
 
 
 async def test_addition_gap_returns_422(addition_core):
@@ -604,8 +636,8 @@ async def test_deep_abandoned_branch_survives_and_masks_shared_prefix(core, traj
     assert [sample.metadata["reward"] for sample in reply.samples] == [trajectory_reward, trajectory_reward]
 
 
-async def test_session_rollout_metrics_count_every_tree_node_once(spec_core):
-    sid, state = await _fresh_state(spec_core)
+async def test_session_rollout_metrics_count_every_tree_node_once(core):
+    sid, state = await _fresh_state(core)
     root = _fabricate_node(
         state,
         None,
@@ -660,7 +692,7 @@ async def test_session_rollout_metrics_count_every_tree_node_once(spec_core):
         response_id="late",
     )
 
-    status, payload = await _collect_via_op(spec_core, sid)
+    status, payload = await _collect_via_op(core, sid)
     assert status == 200
     reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
     early_sample, late_sample = reply.samples
@@ -694,7 +726,7 @@ async def test_session_rollout_metrics_count_every_tree_node_once(spec_core):
     }
 
 
-async def test_session_rollout_metrics_include_node_excluded_by_max_seq_len(spec_core):
+async def test_session_rollout_metrics_include_node_excluded_by_max_seq_len(core):
     records = _two_turn_records()
     records[0].response["choices"][0]["meta_info"].update(
         {"spec_num_correct_drafts": 1, "spec_num_proposed_drafts": 2, "spec_verify_ct": 1}
@@ -702,15 +734,15 @@ async def test_session_rollout_metrics_include_node_excluded_by_max_seq_len(spec
     records[1].response["choices"][0]["meta_info"].update(
         {"spec_num_correct_drafts": 3, "spec_num_proposed_drafts": 5, "spec_verify_ct": 1}
     )
-    sid = await _make_session(spec_core, records, _ACCUMULATED)
+    sid = await _make_session(core, records, _ACCUMULATED)
 
-    status, payload = await _collect_via_op(spec_core, sid, max_seq_len=5)
+    status, payload = await _collect_via_op(core, sid, max_seq_len=5)
     assert status == 200
     reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
     (sample,) = reply.samples
 
     assert sample.tokens == [1, 2, 3, 10, 11]
-    assert sample.status == Sample.Status.COMPLETED
+    assert sample.status == Sample.Status.TRUNCATED  # turn 2 was dropped, so the session was cut short
     assert sample.spec_info.to_dict() == {
         "spec_num_correct_drafts": 1,
         "spec_num_proposed_drafts": 2,
@@ -819,9 +851,9 @@ async def test_each_leaf_path_mismatch_is_computed_once(core, monkeypatch):
     rendered_paths = []
     compute_mismatch = core.registry.compute_mismatch
 
-    def recording_compute_mismatch(messages, token_ids, *, turn_args):
-        rendered_paths.append(list(token_ids))
-        return compute_mismatch(messages, token_ids, turn_args=turn_args)
+    def recording_compute_mismatch(leaf):
+        rendered_paths.append(list(leaf.token_ids))
+        return compute_mismatch(leaf)
 
     monkeypatch.setattr(core.registry, "compute_mismatch", recording_compute_mismatch)
 
@@ -1022,7 +1054,6 @@ async def test_custom_picker_reorder_keeps_earliest_leaf_as_owner(core):
 async def test_custom_postprocessor_cannot_replace_session_rollout_metrics():
     with function_registry.temporary("test_hooks.replace_metrics", _replace_session_rollout_metrics):
         hooked = _build_core_with_hooks(
-            sglang_speculative_algorithm="EAGLE",
             session_sample_postprocessor_path="test_hooks.replace_metrics",
         )
         sid = await _rolled_back_session(hooked)
@@ -1172,8 +1203,9 @@ def test_samples_route_registered_before_catch_all_proxy(app_client):
 
 
 @pytest.mark.asyncio
-async def test_hooks_cannot_mutate_committed_turn_args():
+async def test_hooks_cannot_mutate_committed_state():
     def mutate_metadata(samples, metadata):
+        metadata["accumulated_token_ids"].append(-1)
         metadata["turn_args"]["chat_template_kwargs"]["nested"].append("session-hook")
         for node in metadata["tree"]["nodes"]:
             node["turn_args"]["chat_template_kwargs"]["nested"].append("tree-hook")
@@ -1188,9 +1220,11 @@ async def test_hooks_cannot_mutate_committed_turn_args():
         for node in nodes:
             node.turn_args = {"temperature": 0.7, "chat_template_kwargs": {"nested": [node.seq]}}
         before = [deepcopy(node.turn_args) for node in nodes]
+        tokens_before = [list(node.token_ids) for node in nodes]
         response = await hooked.collect_samples(sid, max_seq_len=None)
         assert response.status_code == 200, response.body
         assert [node.turn_args for node in nodes] == before
+        assert [node.token_ids for node in nodes] == tokens_before
 
 
 @pytest.mark.asyncio
@@ -1216,6 +1250,7 @@ async def test_metadata_omits_payloads_without_changing_stored_turn_args(core):
     status, payload = await _collect_via_op(core, sid)
     assert status == 200
     reply = decode_samples_and_merge_input_sample(payload, Sample(), fields=COMPUTED_FIELDS_V2)
+    del reply.session_metadata[SESSION_ROLLOUT_METRICS_KEY]
     assert reply.session_metadata == metadata
     assert reply.samples
     for sample in reply.samples:

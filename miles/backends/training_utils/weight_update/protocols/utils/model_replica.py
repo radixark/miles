@@ -8,13 +8,9 @@ import torch
 from sglang.srt import server_args as server_args_module
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.distributed.parallel_state import ParallelismContext, RankParallelismConfig
 from sglang.srt.layers.moe import initialize_moe_config
-from sglang.srt.layers.moe.utils import (
-    draft_model_build_scope,
-    speculative_moe_a2a_backend_context,
-    speculative_moe_backend_context,
-)
 from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
@@ -96,7 +92,9 @@ def _get_shard_layout_server_args(server_args: ServerArgs) -> dict[str, object]:
         "enable_w4a4_mxfp4_megamoe",
         "flashinfer_a2a_dispatch_type",
     )
-    return {name: getattr(server_args, name) for name in field_names}
+    return {
+        name: getattr(server_args, name) for name in field_names
+    }  # config-access-exempt: server argument name is selected from the explicit shard-layout field list
 
 
 def query_rollout_engine_rank_configs(
@@ -293,7 +291,7 @@ class ModelReplica:
         transfer_buffer_device: torch.device,
     ) -> None:
         # some models call it from their own load_weights; the engine runs it after the writes
-        if hasattr(model, "post_load_weights"):
+        if hasattr(model, "post_load_weights"):  # config-access-exempt: optional inference-model post-load callback
             model.post_load_weights = lambda *args, **kwargs: None
         self._model = model
         self._config = config
@@ -441,7 +439,9 @@ def _run_engine_postprocess_and_restore(
     reload_layouts_by_param_id = {}
     for module_name, module in model.named_modules():
         # modules without one keep their params as built
-        if getattr(module, "quant_method", None) is not None:
+        if (
+            getattr(module, "quant_method", None) is not None
+        ):  # config-access-exempt: model traversal includes modules without quantization methods
             reload_layouts_by_param_id |= _run_module_postprocess_and_restore(
                 module_name, module, built_shapes_by_param_id, parallelism, postprocess_device
             )
@@ -561,11 +561,7 @@ def build_model_replica(
 
 @contextmanager
 def _draft_build_context() -> Iterator[None]:
-    with (
-        speculative_moe_backend_context(),
-        speculative_moe_a2a_backend_context(),
-        draft_model_build_scope(),
-    ):
+    with draft_model_scope():
         yield
 
 

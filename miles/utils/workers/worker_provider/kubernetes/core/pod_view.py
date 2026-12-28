@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
+from miles.utils.workers.connection_config import WORKER_METADATA_ANNOTATION, WorkerPodMetadata
+from miles.utils.workers.hosted_layout import HOSTED_LAYOUT_ANNOTATION, HostedLayout
 from miles.utils.workers.k8s_types import Pod, PodStatus
 from miles.utils.workers.naming import compute_cell_id
 
@@ -32,11 +34,51 @@ class ParsedPod(FrozenStrictBaseModel):
     cell_size: int
     subdomain: str | None
     gpu_ids: tuple[int, ...]
+    worker_metadata: WorkerPodMetadata
+    # the ports of a hosted engine worker, which shares its pod with others and so cannot use the pool's static ones
+    ports: dict[str, int] | None = None
 
 
-def parse_pods(pods: list[Pod], *, keys: CellLabelKeys) -> list[ParsedPod]:
-    parsed_pods = [parsed for pod in pods if (parsed := parse_pod(pod, keys)) is not None]
-    return sorted_by_pod_in_cell_index(parsed_pods)
+def parse_pods(pods: list[Pod], *, keys: CellLabelKeys, cell_id: str) -> list[ParsedPod]:
+    views = [view for pod in pods for view in parse_pod_views(pod, keys) if view.cell_id == cell_id]
+    return sorted_by_pod_in_cell_index(views)
+
+
+def parse_pod_views(pod: Pod, keys: CellLabelKeys) -> list[ParsedPod]:
+    """The pod as its own pool sees it, plus one view per engine worker it hosts.
+
+    A colocated trainer pod runs engine workers as processes of its container. Each is presented as the pod its
+    pool would otherwise have had: the engine's pool, cell, index, gpus and ports, on the trainer pod's lifecycle.
+    """
+    parsed = parse_pod(pod, keys)
+    if parsed is None:
+        return []
+    layout_json = pod.metadata.annotations.get(HOSTED_LAYOUT_ANNOTATION)
+    if layout_json is None:
+        return [parsed]
+    return [parsed, *_hosted_views(parsed, layout=HostedLayout.model_validate_json(layout_json), keys=keys)]
+
+
+def _hosted_views(trainer_pod: ParsedPod, *, layout: HostedLayout, keys: CellLabelKeys) -> list[ParsedPod]:
+    views = []
+    for worker in layout.compute_workers_of_pod(trainer_pod.pod_in_cell_index):
+        pool = worker.pool
+        views.append(
+            trainer_pod.model_copy(
+                update=dict(
+                    cell_id=compute_cell_id(pool_id=pool.pool_id, cell_index=worker.cell_index),
+                    cell_index=worker.cell_index,
+                    pool_id=pool.pool_id,
+                    pod_in_cell_index=worker.worker_in_cell_index,
+                    meta={keys.gpu_ids_meta: ",".join(str(gpu) for gpu in range(pool.gpus_per_worker))},
+                    cell_size=pool.num_workers_per_cell,
+                    gpu_ids=tuple(worker.local_gpu_ids),
+                    worker_metadata=pool.worker_metadata,
+                    ports=worker.ports,
+                )
+            )
+        )
+    return views
 
 
 def parse_pod(pod: Pod, keys: CellLabelKeys) -> ParsedPod | None:
@@ -44,6 +86,9 @@ def parse_pod(pod: Pod, keys: CellLabelKeys) -> ParsedPod | None:
     labels = metadata.labels
     pool_id = labels.get(keys.pool_id)
     if pool_id is None or keys.cell_index not in labels:
+        return None
+    worker_metadata_json = metadata.annotations.get(WORKER_METADATA_ANNOTATION)
+    if worker_metadata_json is None:
         return None
 
     status = pod.status
@@ -64,6 +109,7 @@ def parse_pod(pod: Pod, keys: CellLabelKeys) -> ParsedPod | None:
         cell_size=int(metadata.annotations.get(keys.cell_size_annotation, 0)),
         subdomain=pod.spec.subdomain,
         gpu_ids=_parse_gpu_ids(meta.get(keys.gpu_ids_meta, ""), base=_base_gpu_id(pod, keys)),
+        worker_metadata=WorkerPodMetadata.model_validate_json(worker_metadata_json),
     )
 
 

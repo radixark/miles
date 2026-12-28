@@ -1,4 +1,3 @@
-import os
 import re
 import shlex
 import subprocess
@@ -20,14 +19,22 @@ from tests.fast.charts.utils import (
     requires_helm,
 )
 from tests.fast.launch_scripts.sh_harness import REPO_ROOT, SANDBOX_PLACEHOLDER, assert_matches_snapshot
+from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.utils import build_values_as_launched
 
 from miles.ray.specs.entrypoint import compute_specs
+from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.arguments import parse_args
 from miles.utils.external_utils.command_utils.common import rsync_cmd
-from miles.utils.external_utils.command_utils.helm_backend.launcher.values.builder import build_values
+from miles.utils.external_utils.command_utils.helm_backend.launcher.entrypoint import _dump_args_for_trainer_pod
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import LaunchPlan
 from miles.utils.external_utils.model_args_utils import load_model_args
-from miles.utils.workers.serving.utils import override_argv
+from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
+from miles.utils.workers.env_vars import HOSTED_LAYOUT_ENV_VAR, POD_INDEX_ENV_VAR, POD_IP_ENV_VAR
+from miles.utils.workers.hosted_layout import HostedLayout
+from miles.utils.workers.serving import hosted_pod
+from miles.utils.workers.serving.hosted_pod import HostedPodConfig
+from miles.utils.workers.serving.utils import override_argv, split_worker_argv
+from miles.utils.workers.types import KubernetesColocateMode
 
 SNAPSHOT_DIR = REPO_ROOT / "tests" / "snapshots" / "charts" / "miles-run"
 FIXTURE_DIR = Path(__file__).resolve().parent
@@ -115,6 +122,8 @@ SCENARIO_ARGV = [
     "9216",
     "--sglang-config",
     str(SGLANG_CONFIG),
+    "--pause-generation-mode",
+    "in_place",
     "--rollout-num-gpus",
     str(PREFILL_GPUS + DECODE_GPUS),
     "--sglang-chunked-prefill-size",
@@ -166,20 +175,14 @@ SCENARIO_ARGV = [
 @pytest.fixture(autouse=True)
 def parser_process_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-m", "pytest"])
+    monkeypatch.delenv(RECORD_DIR_ENV, raising=False)
     for name, value in PARSER_ENV.items():
         monkeypatch.setenv(name, value)
-    tuning_env_name = "SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2"
-    tuning_env_value = os.environ.pop(tuning_env_name, None)
     # megatron validates the arguments against the local accelerator, which the cpu lane that
     # runs this snapshot has none of; the rendered values do not depend on the answer
     monkeypatch.setattr(megatron_arguments, "get_device_arch_version", lambda: _DEVICE_ARCH_VERSION)
 
     yield
-
-    if tuning_env_value is None:
-        os.environ.pop(tuning_env_name, None)
-    else:
-        os.environ[tuning_env_name] = tuning_env_value
 
 
 _DEVICE_ARCH_VERSION = 9
@@ -194,14 +197,11 @@ def _dump_values(values: dict[str, Any]) -> str:
 _NO_WRAP = 1 << 30
 
 
-def synthetic_specs() -> list[Any]:
-    with override_argv(SCENARIO_ARGV):
-        return compute_specs(parse_args())
-
-
 def synthetic_run_values() -> dict[str, Any]:
-    return build_values(
-        synthetic_specs(),
+    with override_argv(SCENARIO_ARGV):
+        args = parse_args()
+    return build_values_as_launched(
+        compute_specs(args),
         LaunchPlan(
             run_id=RUN_ID,
             release=RUN_RELEASE_NAME,
@@ -210,9 +210,11 @@ def synthetic_run_values() -> dict[str, Any]:
             orchestrator_command=ORCHESTRATOR_COMMAND,
             worker_argv=WORKER_ARGV,
             env={"PYTHONUNBUFFERED": "1", **PARSER_ENV},
-            colocate=True,
+            colocate_mode=KubernetesColocateMode.SAME_POD,
+            all_args=_dump_args_for_trainer_pod(args),
             prepare_cmd=PREPARE_CMD,
         ),
+        scaling=ScalingConfig.slice_from(args),
     ).as_values()
 
 
@@ -294,6 +296,34 @@ class TestGeneratedValuesSnapshot:
         assert_matches_snapshot(
             SNAPSHOT_DIR / "typical.yaml", freeze(render_from(values_file), sandbox=tmp_path), "miles-run manifests"
         )
+
+
+class TestHostedEnginesStartFromTheGeneratedValues:
+    def test_a_trainer_pod_builds_the_engine_commands_from_what_the_launcher_gave_it(self):
+        """The launcher only names the layout and the args; the pod has to turn them into real engine commands."""
+        (trainer,) = synthetic_run_values()["run"]["trainerEngines"]
+        command = trainer["command"]
+        own_argv, _ = split_worker_argv(command[3:])
+        config = HostedPodConfig.model_validate_json(own_argv[own_argv.index("--config") + 1])
+        environ = {
+            HOSTED_LAYOUT_ENV_VAR: trainer["hostedLayout"],
+            POD_INDEX_ENV_VAR: "1",
+            POD_IP_ENV_VAR: "10.0.0.7",
+            "LWS_LEADER_ADDRESS": "trainer-0.trainer.rl",
+        }
+
+        processes = hosted_pod._engine_processes(config, environ=environ)
+
+        layout = HostedLayout.model_validate_json(trainer["hostedLayout"])
+        workers = layout.compute_workers_of_pod(1)
+        # pod 1 of four 8-gpu pods holds the second node of the 16-gpu engine that starts at gpu 0
+        assert [process.name for process in processes] == ["inference-engine-all-0-0/0/1"]
+        for process, worker in zip(processes, workers, strict=True):
+            argv = process.argv
+            assert "sglang.launch_server" in argv
+            assert argv[argv.index("--port") + 1] == str(worker.ports["primary"])
+            assert argv[argv.index("--dist-init-addr") + 1].startswith("trainer-0.trainer.rl:")
+            assert argv[argv.index("--node-rank") + 1] == str(worker.worker_in_cell_index)
 
 
 class TestRandomSeedMasking:

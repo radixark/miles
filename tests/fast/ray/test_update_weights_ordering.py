@@ -97,7 +97,7 @@ async def test_controller_pauses_health_checks_before_snapshotting_the_engines()
     async def _record_ensure_cells_ready(model_id: str | None = None) -> None:
         order.append("ensure_cells_ready")
 
-    def _record_snapshot(model_id: str | None = None) -> None:
+    def _record_snapshot(model_id: str | None = None, receiver_pool: str = "rollout") -> None:
         order.append("get_updatable_server")
         return None
 
@@ -121,7 +121,7 @@ async def test_start_update_weights_initializes_colocated_cells_before_snapshott
     controller.servers = {"default": _ServerStub({"a": cell})}
     init_counts_at_snapshot: list[int] = []
 
-    def _record_snapshot(model_id: str | None = None) -> None:
+    def _record_snapshot(model_id: str | None = None, receiver_pool: str = "rollout") -> None:
         init_counts_at_snapshot.append(cell.init_count)
         return None
 
@@ -144,13 +144,16 @@ def _orchestration_args(**overrides) -> Namespace:
         mini_ft_controller_poll_interval=0.01,
         log_inference_engine_weight_checksums=True,
         update_weight_engine_request_timeout=5.0,
+        check_weight_update_replay_dir=None,
     )
     values.update(overrides)
     return Namespace(**values)
 
 
 def _actor_model(order: list[str]) -> MagicMock:
-    async def _record_update_weights(*, info: object, rollout_id: int | None = None) -> WeightUpdateOutput:
+    async def _record_update_weights(
+        *, info: object, rollout_id: int | None = None, export_dir: str | None = None
+    ) -> WeightUpdateOutput:
         order.append("trainer_update_weights")
         return WeightUpdateOutput(weight_version=11, failed_cell_ids=())
 
@@ -229,6 +232,7 @@ def _checksum_response(engine_checksums: list[dict[str, str]]) -> list[tuple[Ser
                 worker_name=f"engine-{index}",
                 needs_offload=False,
                 update_weights=True,
+                health_check_timeout_seconds=20,
                 workers_hash=f"incarnation-{index}",
             ),
             {

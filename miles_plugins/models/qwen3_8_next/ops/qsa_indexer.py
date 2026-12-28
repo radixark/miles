@@ -18,6 +18,18 @@ from miles_plugins.models.qwen3_8_next.ops.qsa_selection import (
 )
 
 
+def packed_positions(cu_seqlens: Tensor, total: int) -> Tensor:
+    """Positions restarting at 0 for each sequence in a packed batch."""
+    idx = torch.arange(total, device=cu_seqlens.device)
+    starts = cu_seqlens[:-1].long()
+    seg = torch.zeros(total, dtype=torch.long, device=cu_seqlens.device)
+    seg[starts[1:]] = 1
+    seg = seg.cumsum(0)
+    return idx - starts[seg]
+
+
+
+
 class Qwen38NextQSAIndexer(MegatronModule):
     """Selects the sparse-attention budget for one full-attention layer."""
 

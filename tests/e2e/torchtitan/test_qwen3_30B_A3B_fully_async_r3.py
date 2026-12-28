@@ -2,7 +2,7 @@ from tests.ci.ci_register import register_cuda_ci
 from tests.e2e.torchtitan._common import CaseConfig, execute, prepare
 
 register_cuda_ci(
-    est_time=2400,
+    est_time=500,
     suite="stage-c-8-gpu-h200",
     labels=["torchtitan", "fully-async", "replay"],
     hardware=["hopper"],
@@ -27,6 +27,7 @@ CASE = CaseConfig(
     seq_len=8192,
     max_response_len=4096,
     use_r3=True,
+    use_output_store=True,
     colocate=False,
     rollout_num_gpus=4,
     fully_async=True,
