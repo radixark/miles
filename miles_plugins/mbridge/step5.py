@@ -86,7 +86,9 @@ class Step5Bridge(LLMBridge):
 
     @property
     def text_config(self):
-        return getattr(self.hf_config, "text_config", self.hf_config)  # config-access-exempt: only the vision wrapper nests its decoder
+        return getattr(
+            self.hf_config, "text_config", self.hf_config
+        )  # config-access-exempt: only the vision wrapper nests its decoder
 
     def _build_config(self):
         # The same model scripts/models/step5.py describes on the command line, so a config built
