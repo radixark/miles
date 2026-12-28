@@ -1251,7 +1251,10 @@ def test_prepare_failure_quarantines_only_the_unclosed_generation():
     bad = Namespace(cell_id="bad", is_errored=True)
     session = proto_mod._EngineSession(cells=[good, bad])
     session.opened = True
-    with patch.object(proto_mod, "end_weight_update") as end, patch.object(proto_mod, "maybe_resume_engines") as resume:
+    with (
+        patch.object(proto_mod, "end_weight_update") as end,
+        patch.object(proto_mod, "maybe_resume_engines") as resume,
+    ):
         proto._abandon_engine_session(session)
     end.assert_called_once_with([good])
     resume.assert_called_once_with(proto.args, [good])
@@ -1362,7 +1365,9 @@ def test_receipt_requires_successful_publication(background):
             await attempt("two", ("one", 7))
         executor.set_weight_version.side_effect = None
         await attempt("three", None)
-        controller.start_update_weights.return_value = pg_mod.UpdatableEngines([object()], [1], [0], ["c0"], {"c0": "b"})
+        controller.start_update_weights.return_value = pg_mod.UpdatableEngines(
+            [object()], [1], [0], ["c0"], {"c0": "b"}
+        )
         controller.end_update_weights.side_effect = RuntimeError("failed end")
         with pytest.raises(RuntimeError, match="failed end"):
             await attempt("four", None)
@@ -1384,7 +1389,10 @@ def test_delta_flags_must_match_before_iteration(flag):
 
 
 @pytest.mark.parametrize("background", [False, True])
-@pytest.mark.parametrize("failed", ["pause_generation", "begin_weight_update", "end_weight_update", "update_weight_version", "continue_generation"])
+@pytest.mark.parametrize(
+    "failed",
+    ["pause_generation", "begin_weight_update", "end_weight_update", "update_weight_version", "continue_generation"],
+)
 def test_delta_session_failure_never_commits_or_reuses_uncertain_engines(background, failed):
     tcp, engine_cls, _, _ = _start_loopback_receiver()
     engine = engine_cls()

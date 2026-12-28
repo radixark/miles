@@ -28,24 +28,22 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Replicate
 from tpu_weight_sync.delta import Coordinator, Sender, TransferPlan, codec
-from tpu_weight_sync.delta.adapters import (
-    DEFAULT_ENC_WORKERS as _DEFAULT_ENC_WORKERS,
-    EXPERT_LAYOUT_ROW_MAJOR as _EXPERT_LAYOUT_ROW_MAJOR,
-    EXPERT_LAYOUT_TILED as _EXPERT_LAYOUT_TILED,
-    MIN_TP_SHARD_BYTES as _MIN_TP_SHARD_BYTES,
-    NumaPinConfig as _NumaPinConfig,
-    RegistrationServer as _RegistrationServer,
-    SendResult,
-    SliceKey as _SliceKey,
-    apply_numa_to_thread as _apply_numa_to_thread,
-    build_numa_pin_config as _build_numa_pin_config,
-    env_flag as _env_flag,
-    is_grouped_expert as _is_grouped_expert,
-    is_tp_sharded_non_expert as _is_tp_sharded_non_expert,
-    post_bg_json as _post_bg_json,
-    replicated_owner as _replicated_owner,
-    route_shard as _route_shard,  # noqa: F401 - legacy adapter import
-)
+from tpu_weight_sync.delta.adapters import DEFAULT_ENC_WORKERS as _DEFAULT_ENC_WORKERS
+from tpu_weight_sync.delta.adapters import EXPERT_LAYOUT_ROW_MAJOR as _EXPERT_LAYOUT_ROW_MAJOR
+from tpu_weight_sync.delta.adapters import EXPERT_LAYOUT_TILED as _EXPERT_LAYOUT_TILED
+from tpu_weight_sync.delta.adapters import MIN_TP_SHARD_BYTES as _MIN_TP_SHARD_BYTES
+from tpu_weight_sync.delta.adapters import NumaPinConfig as _NumaPinConfig
+from tpu_weight_sync.delta.adapters import RegistrationServer as _RegistrationServer
+from tpu_weight_sync.delta.adapters import SendResult
+from tpu_weight_sync.delta.adapters import SliceKey as _SliceKey
+from tpu_weight_sync.delta.adapters import apply_numa_to_thread as _apply_numa_to_thread
+from tpu_weight_sync.delta.adapters import build_numa_pin_config as _build_numa_pin_config
+from tpu_weight_sync.delta.adapters import env_flag as _env_flag
+from tpu_weight_sync.delta.adapters import is_grouped_expert as _is_grouped_expert
+from tpu_weight_sync.delta.adapters import is_tp_sharded_non_expert as _is_tp_sharded_non_expert
+from tpu_weight_sync.delta.adapters import post_bg_json as _post_bg_json
+from tpu_weight_sync.delta.adapters import replicated_owner as _replicated_owner
+from tpu_weight_sync.delta.adapters import route_shard as _route_shard  # noqa: F401 - legacy adapter import
 from tpu_weight_sync.delta.manifest import ManifestCache, gather_manifest
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
@@ -56,11 +54,13 @@ from miles.backends.training_utils.weight_update.protocol import WeightTransferP
 from miles.backends.training_utils.weight_update.protocols.tpu_sync import (
     _call_engines,
     _fsdp_shard_block,
+)
+from miles.backends.training_utils.weight_update.protocols.tpu_sync import _full_shape as _full_shape  # noqa: F401
+from miles.backends.training_utils.weight_update.protocols.tpu_sync import (
     _has_oversized_base,
     _LocalWeight,
     _ShardBlock,
 )
-from miles.backends.training_utils.weight_update.protocols.tpu_sync import _full_shape as _full_shape
 from miles.backends.training_utils.weight_update.rollout_cell_updater import (
     _RolloutCellUpdater,
     create_rollout_cell_updaters,
@@ -462,13 +462,17 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         cells = self.cell_updaters_of_cell_id
         unsafe = [cell for cell in cells if (cell, self._target_snapshot.get(cell)) in self._quarantined]
         # Only rank zero owns receiver registration and knows whether this update can reuse a baseline.
-        need_towers = not flags["TPU_DELTA_SKIP_TOWERS"] or self._committed_version is None or any(
-            not u.is_errored and u.cell_id not in self._registered_cells for u in cells.values()
+        need_towers = (
+            not flags["TPU_DELTA_SKIP_TOWERS"]
+            or self._committed_version is None
+            or any(not u.is_errored and u.cell_id not in self._registered_cells for u in cells.values())
         )
         states = [None] * dist.get_world_size()
         dist.all_gather_object(states, (settings, unsafe, need_towers), group=get_gloo_group())
         if any(state[0] != settings for state in states):
-            raise RuntimeError(f"[tpu-delta] inconsistent trainer settings or policy version: {[s[0] for s in states]}")
+            raise RuntimeError(
+                f"[tpu-delta] inconsistent trainer settings or policy version: {[s[0] for s in states]}"
+            )
         if blocked := {cell for _, failed, _ in states for cell in failed}:
             raise RuntimeError(f"[tpu-delta] replace quarantined rollout engines before retry: {sorted(blocked)}")
         self._iter_included_towers = states[0][2]
@@ -485,24 +489,24 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
-        assert args.train_backend == "torchtitan", (
-            "tpu-delta weight transfer is implemented for the torchtitan trainer only."
-        )
+        assert (
+            args.train_backend == "torchtitan"
+        ), "tpu-delta weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "tpu-delta requires separate trainer and rollout slices (drop --colocate)"
         assert args.prefill_num_servers is None, "tpu-delta weight transfer does not support PD yet."
         assert args.lora_rank <= 0, "tpu-delta does not support LoRA weight sync"
-        assert args.pipeline_model_parallel_size == 1, (
-            "tpu-delta weight transfer does not support pipeline parallelism yet."
-        )
+        assert (
+            args.pipeline_model_parallel_size == 1
+        ), "tpu-delta weight transfer does not support pipeline parallelism yet."
         assert not args.enable_mtp_training, "tpu-delta weight transfer does not support MTP yet."
         if args.titan_fp8_recipe is not None:
             raise ValueError(
                 "tpu-delta supports BF16-to-BF16 weight sync only; disable --titan-fp8-recipe or use tpu-sync"
             )
         if args.tpu_sync_return_after_d2h:
-            assert not args.log_inference_engine_weight_checksums, (
-                "--tpu-sync-return-after-d2h is not yet supported with --log-inference-engine-weight-checksums."
-            )
+            assert (
+                not args.log_inference_engine_weight_checksums
+            ), "--tpu-sync-return-after-d2h is not yet supported with --log-inference-engine-weight-checksums."
         if importlib.util.find_spec("zstandard") is None:
             raise ImportError("tpu-delta requires the 'zstandard' package to be installed")
 
@@ -1640,9 +1644,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         session.closed = True
 
     def _quarantine_failed_cells(self, cells: Sequence[_RolloutCellUpdater]) -> None:
-        self._quarantined.update(
-            (u.cell_id, self._target_snapshot.get(u.cell_id)) for u in cells if u.is_errored
-        )
+        self._quarantined.update((u.cell_id, self._target_snapshot.get(u.cell_id)) for u in cells if u.is_errored)
 
     def _abandon_engine_session(self, session: _EngineSession) -> None:
         if session.abandoned or session.closed:

@@ -145,9 +145,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
                     owned_towers = set().union(*gathered)
                 self._owned_towers = owned_towers
             tower_iter = iter(
-                iter_checkpoint_tower_units(
-                    self.args.hf_checkpoint, materialize=materialize, skip=self._owned_towers
-                )
+                iter_checkpoint_tower_units(self.args.hf_checkpoint, materialize=materialize, skip=self._owned_towers)
             )
             if prof is None:
                 for unit in tower_iter:

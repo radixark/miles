@@ -678,7 +678,9 @@ def test_delta_requires_matching_receipt_on_every_rank(monkeypatch, receipt, rem
             matches.fill_(0)
 
     monkeypatch.setattr(base_module.dist, "all_reduce", agree)
-    actor._prepare_delta_attempt(SimpleNamespace(published_delta=receipt, snapshot_cell_id_to_hashes={"cell": "generation"}))
+    actor._prepare_delta_attempt(
+        SimpleNamespace(published_delta=receipt, snapshot_cell_id_to_hashes={"cell": "generation"})
+    )
     actor.weight_updater.wait_pending_sync.assert_called_once()
     assert actor.weight_updater.protocol.invalidate_baseline.called == (remote_stale or receipt is None)
     actor.weight_updater.protocol.set_target_snapshot.assert_called_once_with({"cell": "generation"})
