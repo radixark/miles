@@ -122,6 +122,9 @@ def build_model_config(
                 TpuGatedDeltaInnerAttention: UlyssesTpuGatedDeltaInnerAttention,
             }
         model = transform_model_config_(model, [ContextParallelTransform(inner_attention_map=cp_attention)])
+        if args.backend.titan_cp_exchange == "all_gather":
+            for _, inner, _, _ in model.traverse(CPInnerAttention.Config):
+                inner.all_gather_exchange = True
     return model
 
 
@@ -244,14 +247,18 @@ class UlyssesTpuFlashInnerAttention(Ulysses, TpuFlashInnerAttention):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Ulysses.Config, TpuFlashInnerAttention.Config):
-        pass
+        all_gather_exchange: bool = False
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.all_gather_exchange = config.all_gather_exchange
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs) -> torch.Tensor:
         group = spmd_mesh_group(MeshAxisName.CP)
         # [tokens / cp, heads, dim] -> [tokens, heads / cp, dim]
-        q, k, v = (_cp_all_to_all(x, group, split_dim=1, concat_dim=0) for x in (q, k, v))
+        q, k, v = (_cp_exchange(x, group, 1, 0, all_gather=self.all_gather_exchange) for x in (q, k, v))
         out = super().forward(q, k, v, **kwargs)
-        return _cp_all_to_all(out, group, split_dim=0, concat_dim=1)
+        return _cp_exchange(out, group, 0, 1, all_gather=self.all_gather_exchange)
 
 
 class KVRepeatUlyssesTpuFlashInnerAttention(CPInnerAttention, TpuFlashInnerAttention):
@@ -263,7 +270,11 @@ class KVRepeatUlyssesTpuFlashInnerAttention(CPInnerAttention, TpuFlashInnerAtten
 
     @dataclass(kw_only=True, slots=True)
     class Config(CPInnerAttention.Config, TpuFlashInnerAttention.Config):
-        pass
+        all_gather_exchange: bool = False
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.all_gather_exchange = config.all_gather_exchange
 
     @staticmethod
     def prepare_cp_metadata(attention_metadata: torch.Tensor, *, permutation: torch.Tensor | None) -> torch.Tensor:
@@ -275,9 +286,9 @@ class KVRepeatUlyssesTpuFlashInnerAttention(CPInnerAttention, TpuFlashInnerAtten
         group = spmd_mesh_group(MeshAxisName.CP)
         repeat = _kv_head_repeat(k.shape[1], group.size())
         k, v = (x.repeat_interleave(repeat, dim=1) for x in (k, v))
-        q, k, v = (_cp_all_to_all(x, group, split_dim=1, concat_dim=0) for x in (q, k, v))
+        q, k, v = (_cp_exchange(x, group, 1, 0, all_gather=self.all_gather_exchange) for x in (q, k, v))
         out = super().forward(q, k, v, **kwargs)
-        return _cp_all_to_all(out, group, split_dim=0, concat_dim=1)
+        return _cp_exchange(out, group, 0, 1, all_gather=self.all_gather_exchange)
 
 
 def _kv_head_repeat(n_kv_heads: int, cp: int) -> int:
@@ -311,19 +322,31 @@ def _cp_local_share(x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
     return chunks.index_select(0, _cp_rank()).squeeze(0)
 
 
-def _cp_all_to_all(x: torch.Tensor, group: dist.ProcessGroup, *, split_dim: int, concat_dim: int) -> torch.Tensor:
+def _cp_exchange(
+    x: torch.Tensor, group: dist.ProcessGroup, split_dim: int, concat_dim: int, *, all_gather: bool
+) -> torch.Tensor:
     """Split `split_dim` across the group's ranks and concatenate what they send along `concat_dim`.
 
     A functional collective with equal splits: torch_tpu lowers it inside a compiled block, where Ulysses'
-    `spmd.redistribute` (an autograd.Function Dynamo does not trace) cannot run.
+    `spmd.redistribute` (an autograd.Function Dynamo does not trace) cannot run. `all_gather` (--titan-cp-exchange
+    all_gather) gathers every rank's whole tensor and keeps this rank's slice: the same result for CP times the
+    received bytes.
     """
     size = group.size()
     shape = list(x.shape)
-    chunks = x.reshape(*shape[:split_dim], size, shape[split_dim] // size, *shape[split_dim + 1 :])
-    received = funcol.all_to_all_single_autograd(chunks.movedim(split_dim, 0).contiguous(), None, None, group)
+    if all_gather:
+        received = funcol.all_gather_tensor_autograd(x.unsqueeze(0).contiguous(), 0, group)
+    else:
+        chunks = x.reshape(*shape[:split_dim], size, shape[split_dim] // size, *shape[split_dim + 1 :])
+        received = funcol.all_to_all_single_autograd(chunks.movedim(split_dim, 0).contiguous(), None, None, group)
     # eager funcol returns an AsyncCollectiveTensor; a traced one is already waited, and torch_tpu rejects a second wait
     if isinstance(received, funcol.AsyncCollectiveTensor):
         received = received.wait()
+    if all_gather:
+        share = shape[split_dim] // size
+        dim = split_dim + 1
+        blocks = received.reshape(*received.shape[:dim], size, share, *received.shape[dim + 1 :])
+        received = blocks.index_select(dim, _cp_rank()).squeeze(dim)
     shape[split_dim] //= size
     shape[concat_dim] *= size
     return received.movedim(0, concat_dim).reshape(shape)
@@ -462,7 +485,11 @@ class UlyssesTpuGatedDeltaInnerAttention(Ulysses, TpuGatedDeltaInnerAttention):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Ulysses.Config, TpuGatedDeltaInnerAttention.Config):
-        pass
+        all_gather_exchange: bool = False
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.all_gather_exchange = config.all_gather_exchange
 
     def forward(
         self,
@@ -481,7 +508,8 @@ class UlyssesTpuGatedDeltaInnerAttention(Ulysses, TpuGatedDeltaInnerAttention):
         group = spmd_mesh_group(MeshAxisName.CP)
         # [tokens / cp, channels] -> [tokens, channels / cp]; channels are head-major
         tokens = (
-            _cp_all_to_all(x, group, split_dim=1, concat_dim=0) for x in (query_TC, key_TC, value_TC, a_TH, b_TH)
+            _cp_exchange(x, group, 1, 0, all_gather=self.all_gather_exchange)
+            for x in (query_TC, key_TC, value_TC, a_TH, b_TH)
         )
         params = (
             _cp_local_share(x, group)
@@ -489,7 +517,7 @@ class UlyssesTpuGatedDeltaInnerAttention(Ulysses, TpuGatedDeltaInnerAttention):
         )
         out_THV = super().forward(*tokens, *params, **kwargs)
         # [tokens, value heads / cp, dim] -> [tokens / cp, value heads, dim]
-        return _cp_all_to_all(out_THV, group, split_dim=0, concat_dim=1)
+        return _cp_exchange(out_THV, group, 0, 1, all_gather=self.all_gather_exchange)
 
 
 class TpuKimiDeltaInnerAttention(InnerAttention):

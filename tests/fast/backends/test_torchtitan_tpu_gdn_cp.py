@@ -5,6 +5,8 @@ The CP ranks hold contiguous token shards; outputs and token-input gradients mus
 sequence shard for shard, and parameter gradients after the sum over ranks that the data-parallel reduction applies.
 """
 
+import functools
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -134,7 +136,7 @@ def _kv_repeat_worker(rank: int, world_size: int, port: int) -> None:
     expected = _attention_forward_backward(config.TpuFlashInnerAttention(None), q, k, v, grad_out, segment_ids)
 
     shard = _shard(rank, world_size, len(positions))
-    repeated = config.KVRepeatUlyssesTpuFlashInnerAttention(None)
+    repeated = config.KVRepeatUlyssesTpuFlashInnerAttention.Config().build()
     assert repeated.prepare_cp_metadata(segment_ids, permutation=None) is segment_ids
     got = _attention_forward_backward(repeated, q[shard], k[shard], v[shard], grad_out[shard], segment_ids)
 
@@ -151,7 +153,7 @@ class _TinyHybrid(torch.nn.Module):
     """Embedding, a gated delta-net layer, a grouped-query attention layer and an output head, with residuals: the
     whole-sequence and the CP model differ only in their two inner attentions."""
 
-    def __init__(self, config, *, context_parallel: bool) -> None:
+    def __init__(self, config, *, context_parallel: bool, all_gather: bool) -> None:
         super().__init__()
         dim, vocab = 16, 32
 
@@ -170,10 +172,14 @@ class _TinyHybrid(torch.nn.Module):
         self.wk, self.wv = (linear(dim, _KV_HEADS * _DIM) for _ in range(2))
         self.wo = linear(_HEADS * _DIM, dim)
         self.head = linear(dim, vocab)
-        gdn = config.UlyssesTpuGatedDeltaInnerAttention if context_parallel else config.TpuGatedDeltaInnerAttention
-        self.gated_delta = gdn.Config().build()
-        attention = config.KVRepeatUlyssesTpuFlashInnerAttention if context_parallel else config.TpuFlashInnerAttention
-        self.attention = attention(None)
+        if context_parallel:
+            self.gated_delta = config.UlyssesTpuGatedDeltaInnerAttention.Config(all_gather_exchange=all_gather).build()
+            self.attention = config.KVRepeatUlyssesTpuFlashInnerAttention.Config(
+                all_gather_exchange=all_gather
+            ).build()
+        else:
+            self.gated_delta = config.TpuGatedDeltaInnerAttention.Config().build()
+            self.attention = config.TpuFlashInnerAttention(None)
 
     def forward(self, tokens: torch.Tensor, segment_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed(tokens)
@@ -203,7 +209,7 @@ class _TinyHybrid(torch.nn.Module):
         return self.head(x)
 
 
-def _hybrid_worker(rank: int, world_size: int, port: int) -> None:
+def _hybrid_worker(rank: int, world_size: int, port: int, *, all_gather: bool) -> None:
     init_gloo(rank, world_size, port=port)
     from miles.backends.torchtitan_utils import config
 
@@ -215,7 +221,7 @@ def _hybrid_worker(rank: int, world_size: int, port: int) -> None:
 
     def loss_and_grads(*, context_parallel: bool, token_shard: slice):
         torch.manual_seed(2)  # every rank and both models start from the same parameters
-        model = _TinyHybrid(config, context_parallel=context_parallel)
+        model = _TinyHybrid(config, context_parallel=context_parallel, all_gather=all_gather)
         logits = model(tokens[token_shard], segment_ids)
         loss = F.cross_entropy(logits, labels[token_shard], reduction="sum")
         loss.backward()
@@ -234,9 +240,9 @@ def _hybrid_worker(rank: int, world_size: int, port: int) -> None:
         )
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
-def test_a_hybrid_model_under_context_parallelism_matches_one_rank_in_loss_and_gradients(world_size):
-    run_multiprocess(_hybrid_worker, world_size=world_size)
+@pytest.mark.parametrize("world_size, all_gather", [(2, False), (4, False), (4, True)])
+def test_a_hybrid_model_under_context_parallelism_matches_one_rank_in_loss_and_gradients(world_size, all_gather):
+    run_multiprocess(functools.partial(_hybrid_worker, all_gather=all_gather), world_size=world_size)
 
 
 def test_a_cp_forward_without_set_cp_rank_names_the_missing_call(monkeypatch):

@@ -16,6 +16,7 @@ from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled
 
 _FSDP_REDUCE_DTYPES = ("float32", "bfloat16")
 TITAN_FP8_RECIPES = ("rowwise", "rowwise_with_gw_hp")
+TITAN_CP_EXCHANGES = ("all_to_all", "all_gather")
 
 
 @dataclass
@@ -45,6 +46,9 @@ class TorchtitanArgs(FSDPArgs):
     # with --optimizer-cpu-offload: fp32 params and grads stay on the device and only the AdamW update runs on the host,
     # one grad copy down and one param copy up per step (host_adamw.py); without it they live on the host too
     titan_params_on_device: bool = False
+    # how head-parallel (Ulysses) CP on TPU trades the token shard for a head shard: one all-to-all, or an all-gather
+    # that keeps this rank's slice (CP times the received bytes)
+    titan_cp_exchange: str = "all_to_all"
 
 
 def build_torchtitan_parser(extra_args_provider=None):
@@ -102,6 +106,13 @@ def validate_torchtitan_args(args) -> None:
                 "--titan-moe-capacity-factor sizes the static-shape EP dispatcher; it needs "
                 "--expert-model-parallel-size > 1 on a static-shape platform (TPU)"
             )
+    if args.titan_cp_exchange not in TITAN_CP_EXCHANGES:
+        raise ValueError(f"--titan-cp-exchange {args.titan_cp_exchange!r}: expected one of {TITAN_CP_EXCHANGES}")
+    if args.titan_cp_exchange != "all_to_all" and (args.context_parallel_size == 1 or current_platform.flex_attention):
+        raise ValueError(
+            f"--titan-cp-exchange {args.titan_cp_exchange} applies to head-parallel CP: it needs "
+            "--context-parallel-size > 1 on a platform without flex attention (TPU)"
+        )
     if args.titan_fp8_recipe is not None and args.titan_fp8_recipe not in TITAN_FP8_RECIPES:
         raise ValueError(f"--titan-fp8-recipe {args.titan_fp8_recipe!r}: expected one of {TITAN_FP8_RECIPES}")
     if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:

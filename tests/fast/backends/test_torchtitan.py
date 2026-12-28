@@ -43,6 +43,7 @@ def _args(**overrides) -> Namespace:
         update_weight_transfer_mode="broadcast",
         titan_fsdp_gather_once=False,
         titan_moe_capacity_factor=None,
+        titan_cp_exchange="all_to_all",
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
         expert_model_parallel_size=1,
@@ -425,6 +426,18 @@ def test_tpu_accepts_context_parallelism_for_qwen3_5(monkeypatch, on_tpu, model)
     validate_torchtitan_args(_tpu_args(titan_model_name=model, context_parallel_size=2))
 
 
+def test_the_all_gather_cp_exchange_needs_head_parallel_context_parallelism(monkeypatch, on_tpu):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="expected one of"):
+        validate_torchtitan_args(_tpu_args(context_parallel_size=2, titan_cp_exchange="ring"))
+    with pytest.raises(ValueError, match="needs --context-parallel-size > 1"):
+        validate_torchtitan_args(_tpu_args(titan_cp_exchange="all_gather"))
+    validate_torchtitan_args(_tpu_args(context_parallel_size=2, titan_cp_exchange="all_gather"))
+    monkeypatch.setattr(platforms.current_platform, "flex_attention", True)
+    with pytest.raises(ValueError, match="without flex attention"):
+        validate_torchtitan_args(_tpu_args(context_parallel_size=2, titan_cp_exchange="all_gather"))
+
+
 def test_unsupported_flags_are_rejected_rather_than_ignored(monkeypatch):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     with pytest.raises(ValueError, match="ref-update-interval"):
@@ -598,6 +611,7 @@ def _config_args(
         optimizer_cpu_offload=False,
         titan_fsdp_gather_once=False,
         titan_moe_capacity_factor=None,
+        titan_cp_exchange="all_to_all",
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
@@ -1029,6 +1043,10 @@ def test_tpu_context_parallelism_runs_the_gated_delta_net_head_parallel(on_tpu):
     assert inner == {KVRepeatUlyssesTpuFlashInnerAttention.Config, UlyssesTpuGatedDeltaInnerAttention.Config}
     with pytest.raises(ValueError, match="16 key and 32 value heads do not divide by 32"):
         build_model_config(args, parallelism=ParallelismConfig(context_parallel_degree=32))
+    # --titan-cp-exchange all_gather reaches every head-parallel layer
+    args = _config_args(titan_model_name="qwen3_5", titan_model_flavor="debugmodel", titan_cp_exchange="all_gather")
+    model = build_model_config(args, parallelism=ParallelismConfig(context_parallel_degree=2))
+    assert {layer.attention.inner_attention.all_gather_exchange for layer in model.layers} == {True}
 
 
 @pytest.mark.parametrize("cp", [1, 2])
