@@ -128,6 +128,14 @@ class TestStaticWorkers:
 
         assert statefulset["spec"]["replicas"] == 3
 
+    def test_starts_static_worker_replicas_in_parallel(self):
+        """Multi-replica workers like 32 session servers are independent peers and time out under OrderedReady."""
+        workers = [dict(TWO_WORKERS[1], name="session-server", replicas=32)]
+
+        statefulset = named_object(_render(workers), "StatefulSet", "myrun-miles-run-session-server")
+
+        assert statefulset["spec"]["podManagementPolicy"] == "Parallel"
+
     def test_keeps_a_worker_that_names_no_replica_count_single(self):
         """Most static workers are one process, and a chart-side default keeps their values entry short."""
         assert named_object(_render(), "StatefulSet", "myrun-miles-run-router")["spec"]["replicas"] == 1

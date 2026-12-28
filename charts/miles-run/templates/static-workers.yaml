@@ -29,6 +29,7 @@ metadata:
     {{- include "miles-run.labels" $labels | nindent 4 }}
 spec:
   replicas: {{ default 1 $worker.replicas }}
+  podManagementPolicy: Parallel
   serviceName: {{ $name | quote }}
   selector:
     matchLabels:

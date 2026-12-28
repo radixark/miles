@@ -435,6 +435,7 @@ metadata:
     app.kubernetes.io/managed-by: "Helm"
 spec:
   replicas: 1
+  podManagementPolicy: Parallel
   serviceName: "myrun-miles-run-rollout-executor"
   selector:
     matchLabels:
@@ -557,6 +558,7 @@ metadata:
     app.kubernetes.io/managed-by: "Helm"
 spec:
   replicas: 1
+  podManagementPolicy: Parallel
   serviceName: "myrun-miles-run-inference-controller"
   selector:
     matchLabels:
@@ -680,6 +682,7 @@ metadata:
     app.kubernetes.io/managed-by: "Helm"
 spec:
   replicas: 1
+  podManagementPolicy: Parallel
   serviceName: "myrun-miles-run-inference-router-0"
   selector:
     matchLabels:
@@ -815,6 +818,7 @@ metadata:
     app.kubernetes.io/managed-by: "Helm"
 spec:
   replicas: 32
+  podManagementPolicy: Parallel
   serviceName: "myrun-miles-run-session-server"
   selector:
     matchLabels:
@@ -937,6 +941,7 @@ metadata:
     app.kubernetes.io/managed-by: "Helm"
 spec:
   replicas: 1
+  podManagementPolicy: Parallel
   serviceName: "myrun-miles-run-trainer-controller-actor"
   selector:
     matchLabels:
