@@ -69,8 +69,6 @@ def _prepare(args: ScriptArgs):
             f"hf download {_HF_REPO['GLM-5.3-Flash']} processor_config.json --local-dir {args.hf_checkpoint}"
         )
     backend.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
-    os.environ["CONVERT_KEEP_PP1"] = "1"
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
     backend.convert_checkpoint(
         model_name=args.megatron_model_type,
         megatron_model_type=args.megatron_model_type,
@@ -78,6 +76,7 @@ def _prepare(args: ScriptArgs):
         dir_dst=args.ckpt_dir,
         hf_checkpoint=args.hf_checkpoint,
         megatron_path=args.megatron_path,
+        command_env_vars={"CONVERT_KEEP_PP1": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1"},
         # unsplit experts leave each rank of the full model with half of its 300B weights
         extra_args=(
             "--tensor-model-parallel-size 2 --pipeline-model-parallel-size 1 "
@@ -211,7 +210,6 @@ def _train(args: ScriptArgs):
 
     extra_env_vars = {
         "SGLANG_HEALTH_CHECK_TIMEOUT": "120",
-        "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
         # inductor's subprocess compile pool deadlocks under the torch_memory_saver LD_PRELOAD
         "TORCHINDUCTOR_COMPILE_THREADS": "1",
     }

@@ -8,6 +8,7 @@ from miles.utils.lora.hf_lora_targets import (
     parse_lora_targets,
     resolve_hf_lora_layout,
     resolve_hf_lora_targets,
+    unembed_lora_targets,
 )
 
 
@@ -77,6 +78,36 @@ def test_nonexistent_exclusion_does_not_change_selection():
     assert exclude_hf_lora_targets(["q_proj", "k_proj"], ["nonexistent"]) == ["q_proj", "k_proj"]
 
 
+@pytest.mark.parametrize(
+    "exclusion",
+    [
+        "*.ffn.experts.0.*",
+        "layers.0.ffn.experts.*",
+        "layers.[01].ffn.experts.*",
+        "layers.[!0].attn.wq_a",
+        "layers.?.attn.wq_a",
+        "layers.0.attn.wq_a",
+    ],
+)
+def test_reject_partial_refuses_exclusions_narrower_than_wildcard_targets(exclusion):
+    targets = ["layers.*.attn.wq_a", "layers.*.ffn.experts.*.w1", "layers.*.ffn.shared_experts.w1"]
+    with pytest.raises(AssertionError, match="partially matches wildcard targets"):
+        exclude_hf_lora_targets(targets, [exclusion], reject_partial=True)
+
+
+def test_reject_partial_allows_whole_template_and_disjoint_exclusions():
+    targets = ["layers.*.attn.wq_a", "layers.*.ffn.experts.*.w1", "layers.*.ffn.shared_experts.w1"]
+    assert exclude_hf_lora_targets(targets, ["*.ffn.experts.*"], reject_partial=True) == [
+        "layers.*.attn.wq_a",
+        "layers.*.ffn.shared_experts.w1",
+    ]
+    assert exclude_hf_lora_targets(targets, ["*.ffn.experts.*", "layers.0.ffn.experts.*"], reject_partial=True) == [
+        "layers.*.attn.wq_a",
+        "layers.*.ffn.shared_experts.w1",
+    ]
+    assert exclude_hf_lora_targets(targets, ["*.mlp.experts.*", "nonexistent"], reject_partial=True) == targets
+
+
 def test_empty_selector_is_rejected():
     with pytest.raises(AssertionError, match="empty entries"):
         parse_lora_targets("q_proj,,k_proj")
@@ -102,3 +133,23 @@ def test_the_layout_is_every_group_or_none_for_a_model_without_a_table():
         {"model_type": "qwen3"}, target_modules=["attn", "mlp", "unembed"]
     )
     assert resolve_hf_lora_layout({"model_type": "custom"}) is None
+
+
+@pytest.mark.parametrize(
+    "config,targets,adapted",
+    [
+        ({"model_type": "qwen3"}, ["model.layers.*.self_attn.q_proj", "lm_head"], ["lm_head"]),
+        ({"model_type": "qwen3"}, ["model.layers.*.self_attn.q_proj"], []),
+        ({"model_type": "deepseek_v41"}, ["layers.*.attn.wq_a", "head"], ["head"]),
+        ({"model_type": "kimi_k25"}, ["language_model.lm_head"], ["language_model.lm_head"]),
+        ({"model_type": "custom"}, ["q_proj", "lm_head"], ["lm_head"]),
+    ],
+    ids=["lm_head", "no_unembed", "deepseek_head", "scoped_unembed", "unregistered_model"],
+)
+def test_unembed_lora_targets_finds_the_output_layer_targets(config, targets, adapted):
+    assert unembed_lora_targets(targets, config) == adapted
+
+
+def test_inkling_default_targets_adapt_the_output_layer():
+    config = {"model_type": "inkling_text", "num_hidden_layers": 2, "dense_mlp_idx": 1, "n_shared_experts": 0}
+    assert unembed_lora_targets(resolve_hf_lora_targets(config), config) == ["lm_head"]

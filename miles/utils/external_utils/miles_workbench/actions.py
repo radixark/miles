@@ -69,7 +69,7 @@ def _missing_verdict(args: DiagnosisArgs, *, state_file: Path | None) -> tuple[s
 
 
 def _helm_install_command(args: InstallArgs) -> list[str]:
-    upgrade = Helm.upgrade_command(args.release, args.namespace, CHART_DIR, [], ci_run=False)
+    upgrade = Helm.upgrade_command(args.release, args.namespace, CHART_DIR, [], ci_runner="")
     return upgrade + helm_value_overrides(args)
 
 

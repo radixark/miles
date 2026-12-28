@@ -242,4 +242,3 @@ def test_the_target_resolver_keeps_the_merged_rollout_experts_without_a_transfor
     experts = [f"{prefix}mlp.experts.{p}" for p in ["gate_up_proj", "down_proj"]]
     assert _resolve_lora_targets(args, hf_config, merged_rollout=False) == attention
     assert _resolve_lora_targets(args, hf_config, merged_rollout=True) == attention + experts
-

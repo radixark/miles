@@ -13,6 +13,7 @@ from dataclasses import replace
 
 import numpy as np
 
+from miles.ray.rollout.debug_data import records_conversations
 from miles.rollout.generate_utils.generate_endpoint_utils import (
     get_indexer_topk_from_response,
     get_routed_experts_from_response,
@@ -20,8 +21,10 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
 from miles.rollout.generate_utils.rollout_topk_logprobs import append_rollout_topk_logprobs
 from miles.rollout.generate_utils.sample_utils import merge_samples
 from miles.rollout.generate_utils.sampling_mask import append_sampling_metadata, read_sampled_logprobs
+from miles.rollout.session.token_space import MM_TOKEN_EXPANSION_START_LEN
 from miles.rollout.session.types import SessionRecord
 from miles.utils.lifecycle import attach_lifecycle_metadata
+from miles.utils.media_refs import stored_media_refs
 from miles.utils.output_store.plan import (
     OUTPUT_STORE_REF_KEY,
     OUTPUT_STORE_REQUEST_KEY,
@@ -96,7 +99,7 @@ def compute_samples_from_openai_records(
             args, record, tokenizer, trim_count, use_addition_r3=use_addition_r3, evaluation=evaluation
         )
         attach_lifecycle_metadata(sample, record, records[i - 1] if i else None, turn=i + 1)
-        if is_last and args.save_debug_trajectory_data is not None:
+        if is_last and records_conversations(args):
             # A copy: sample hooks may edit the exported messages, which must not reach the session's records.
             sample.metadata["messages"] = deepcopy(
                 record.request["messages"] + [record.response["choices"][0]["message"]]
@@ -152,6 +155,10 @@ def _compute_sample_from_openai_record(
                 sampling_logprobs_mode=sampling_logprobs_mode,
             )
     sample.tokens = prompt_token_ids + output_token_ids
+    if MM_TOKEN_EXPANSION_START_LEN in record.request:
+        # The messages hold every media item of the prompt as a reference; the trainer rebuilds
+        # the processor inputs from them (--multimodal-token-space-processing).
+        sample.multimodal_inputs = stored_media_refs(record.request["messages"])
     sample.rollout_log_probs = output_log_probs
     sample.response = tokenizer.decode(output_token_ids)
     sample.response_length = len(output_token_ids)
@@ -194,8 +201,7 @@ def _compute_sample_from_openai_record(
         case "abort":
             sample.status = Sample.Status.ABORTED
 
-    if args.sglang_speculative_algorithm:
-        sample.spec_info.add(choice.get("meta_info", {}))
+    sample.spec_info.add(choice.get("meta_info", {}))
     sample.prefix_cache_info.add(choice.get("meta_info", {}))
 
     return sample
@@ -267,8 +273,6 @@ def merge_samples_with_addition_r3(
         if end < start:
             raise ValueError(f"additional R3: record {i} has invalid offsets (start={start}, end={end})")
         delta_rows = end - start
-        if bool(info) != bool(delta_rows):
-            raise ValueError(f"additional R3: record {i} payload presence does not match {delta_rows} rows")
 
         patch = get_routed_experts_from_response(args, choice, delta_rows)
         if len(patch) or required_rows == 0:

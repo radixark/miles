@@ -1,9 +1,15 @@
+import argparse
+
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
 
 
 class AlgoConfig(BaseConfig):
     use_critic: bool
+    # Derived in miles_validate_args: a sample whose loss is identically zero, or whose advantage is exactly
+    # zero, cannot change the update. False is the safe value: every sample is trained on.
+    sample_without_loss_has_no_gradient: bool = False
+    zero_advantage_has_no_gradient: bool = False
 
     ref_load: A[
         str | None,
@@ -36,6 +42,24 @@ class AlgoConfig(BaseConfig):
             )
         ),
     ] = None
+    keep_recent_checkpoints: A[
+        int | None,
+        Arg(
+            help=(
+                "Checkpoint decay: after each save, keep this many newest checkpoint steps and, of the older "
+                "ones, only every --keep-checkpoint-every-th rollout. Off when unset."
+            )
+        ),
+    ] = None
+    keep_checkpoint_every: A[
+        int | None,
+        Arg(
+            help=(
+                "Checkpoint decay: keep every Nth rollout older than the newest --keep-recent-checkpoints. "
+                "Must be a multiple of --save-interval."
+            )
+        ),
+    ] = None
     custom_megatron_post_save_hook_path: A[
         CustomFunctionConfig | None,
         Arg(
@@ -46,6 +70,48 @@ class AlgoConfig(BaseConfig):
             ),
         ),
     ] = None
+    custom_checkpointer_path: A[
+        CustomFunctionConfig | None,
+        Arg(
+            help=(
+                "Path to a factory that builds the driver's checkpointer, replacing the in-place save on the "
+                "--save-interval schedule. Signature: def factory(args, context: "
+                "miles.ray.checkpointer.CheckpointerContext) -> miles.ray.checkpointer.Checkpointer. The factory "
+                "may declare its own flags (a config_class), registered only when it is selected."
+            ),
+        ),
+    ] = None
+    save_finalize_timeout_s: A[
+        float,
+        Arg(
+            help=(
+                "Seconds an installed checkpointer waits on each finalize of a pending async save or engine weights "
+                "export, including time queued behind a train step. Past it, the trainer cell that wrote the save is "
+                "killed and the save is lost."
+            )
+        ),
+    ] = 3600.0
+    save_engine_weights_interval: A[
+        int | None,
+        Arg(
+            help=(
+                "Every N rollouts, and on the last one, the weight update also writes the weights it sends to the "
+                "rollout engines next to that step's checkpoint, in --save-engine-weights-format, so an engine can "
+                "start from the step. Must be a multiple of --save-interval and --update-weights-interval. Off when "
+                "unset."
+            )
+        ),
+    ] = None
+    save_engine_weights_format: A[
+        str,
+        Arg(
+            help=(
+                "'hf': the tensors the engines receive, as an HF checkpoint in the engines' format (quantized ones "
+                "included) that any engine loads; needs a weight transfer that gives every rank every bucket. "
+                "Any other value is an encoding the weight transfer protocol writes itself."
+            )
+        ),
+    ] = "hf"
     num_critic_only_steps: A[
         int,
         Arg(
@@ -194,17 +260,15 @@ class AlgoConfig(BaseConfig):
         ),
     ] = False
     skip_actor_forward_only: A[
-        bool,
+        bool | None,
         Arg(
+            action=argparse.BooleanOptionalAction,
             help=(
-                "Skip the standalone Megatron actor forward-only pass. With --use-rollout-logprobs, those log-"
-                "probs remain the old-policy baseline; otherwise detached training log-probs are reused and the"
-                " actor importance log-ratio is exactly 0. This requires a single optimizer step. The skipped "
-                "pass's rollout/log_probs metric is not emitted. Custom model providers and the before-train-"
-                "step hook must not make the training forward differ from the skipped forward."
-            )
+                "Skip separate actor scoring for one optimizer step per rollout. Megatron and TorchTitan "
+                "on TPU skip automatically when safe. Use --no-skip-actor-forward-only to keep scoring."
+            ),
         ),
-    ] = False
+    ] = None
     # Off-Policy Correction using Importance Sampling: https://fengyao.notion.site/off-policy-rl
     use_tis: A[
         bool,
@@ -227,7 +291,7 @@ class AlgoConfig(BaseConfig):
     custom_pg_loss_reducer_function_path: A[
         CustomFunctionConfig | None,
         Arg(
-            help="Path to a custom reducer function for pg_loss only. When set, pg_loss will use this custom reducer while other metrics (pg_clipfrac, ppo_kl, entropy_loss, etc.) still use the default sum_of_sample_mean. (e.g., examples/experimental/DrGRPO/custom_reducer.py:get_pg_loss_reducer).",
+            help="Path to a custom reducer function for pg_loss only. When set, pg_loss will use this custom reducer while other metrics (pg_clipfrac, ppo_kl, entropy_loss, etc.) still use the default sum_of_sample_mean. (e.g., examples.experimental.DrGRPO.custom_reducer.get_pg_loss_reducer).",
         ),
     ] = None
 
@@ -245,6 +309,16 @@ class AlgoConfig(BaseConfig):
             )
         ),
     ] = False
+    use_rollout_routing_replay_forcing: A[
+        bool,
+        Arg(
+            help=(
+                "Requires --use-rollout-routing-replay and --use-session-server v1. SGLang reuses the MoE "
+                "routes it first computed for a session's tokens whenever it re-prefills them, and refuses a turn "
+                "whose routes it no longer holds, which aborts that sample. See docs/advanced/miles-router.md."
+            )
+        ),
+    ] = False
     use_indexer_replay: A[
         bool,
         Arg(help="Replay indexer topk decisions for layers with indexers."),
@@ -252,6 +326,18 @@ class AlgoConfig(BaseConfig):
     use_rollout_indexer_replay: A[
         bool,
         Arg(help="Replay indexer topk from rollout during training."),
+    ] = False
+    score_untrained_samples: A[
+        bool,
+        Arg(
+            help=(
+                "Samples that cannot change the gradient (no loss tokens, or a zero advantage under a pure "
+                "policy-gradient loss) are left out of training. With this flag the trainer still scores them, "
+                "forward only, so the rollout/* log-prob metrics and rollout/train_rollout_logprob_abs_diff keep "
+                "covering every sample but at most dp_size - 1, which cannot give every rank the same count. "
+                "Requires a single pipeline stage without --indep-dp and, on torch-native, dynamic shapes."
+            )
+        ),
     ] = False
     use_opsm: A[
         bool,
