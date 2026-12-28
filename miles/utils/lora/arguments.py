@@ -33,6 +33,7 @@ from miles.utils.lora.utils import (
     engine_loads_adapter_from_disk,
     exports_hf_snapshots,
     is_lora_enabled,
+    lora_merge_for_rollout,
     matches_lora_target,
     reads_adapter_slots,
     targets_expert_leaves,
@@ -85,11 +86,12 @@ def validate_lora_args(args):
             not args.check_lora_weight_equal
         ), "--lora-merge-for-rollout syncs no adapter; check the merged weights with --check-weight-update-equal"
     hf_config = load_hf_config(args.hf_checkpoint)
-    args.hf_lora_targets = _resolve_lora_targets(args, hf_config)
+    merged_rollout = lora_merge_for_rollout(args)
+    args.hf_lora_targets = _resolve_lora_targets(args, hf_config, merged_rollout=merged_rollout)
     if not args.debug_rollout_only:
         assert_unembed_lora_is_supported(args.hf_lora_targets, hf_config.to_dict())
     args.lora_adapter_targets = list(args.hf_lora_targets)
-    args.hf_lora_layout = resolve_hf_lora_layout(hf_config.to_dict())
+    args.hf_lora_layout = resolve_hf_lora_layout(hf_config.to_dict(), merged_rollout=merged_rollout)
     if args.lora_adapter_path is not None and not args.debug_rollout_only:
         _validate_megatron_bridge_source(args)
     if args.train_backend == "megatron" and args.megatron_to_hf_mode == "bridge":
@@ -308,8 +310,9 @@ def _hf_modules(hf_config) -> list[str]:
     return sorted(name.removesuffix(".weight") for name in HfWeightMapping.from_config(hf_config).parameter_names)
 
 
-def _resolve_lora_targets(args, hf_config) -> list[str]:
-    """Return the final HF targets without changing the CLI selectors in `args`."""
+def _resolve_lora_targets(args, hf_config, *, merged_rollout: bool = False) -> list[str]:
+    """Return the final HF targets without changing the CLI selectors in `args`; ``merged_rollout`` opens the
+    projections only a merged rollout serves."""
     hf_modules = _hf_modules(hf_config)
     targets = parse_lora_targets(args.target_modules)
     exclusions = parse_lora_targets(args.exclude_modules) or []
@@ -331,7 +334,10 @@ def _resolve_lora_targets(args, hf_config) -> list[str]:
     if targets is None and args.multi_lora:
         targets = list(LORA_TARGET_GROUPS)
     targets = resolve_hf_lora_targets(
-        hf_config.to_dict(), target_modules=targets, whole_fused=args.lora_type == "lora"
+        hf_config.to_dict(),
+        target_modules=targets,
+        whole_fused=args.lora_type == "lora",
+        merged_rollout=merged_rollout,
     )
     targets = exclude_hf_lora_targets(targets, exclusions)
 
@@ -354,7 +360,7 @@ def _resolve_lora_targets(args, hf_config) -> list[str]:
             explicit_targets=explicit_targets,
         )
     else:
-        layout = get_hf_lora_targets(hf_config.to_dict())
+        layout = get_hf_lora_targets(hf_config.to_dict(), merged_rollout=merged_rollout)
         hf_targets = exclude_hf_lora_targets(expand_hf_lora_targets(targets, layout), exclusions, reject_partial=True)
     return hf_targets
 

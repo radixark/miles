@@ -38,6 +38,9 @@ class _HfLoraModelSpec:
     unembed: str = "lm_head"
     unwrap_text_config: bool = False
     default_train_unembed: bool = False
+    # MLP projections the engines cannot serve as adapters: part of the layout only when the rollout gets the
+    # base merged with the adapter (--lora-merge-for-rollout)
+    served_merged_only: tuple[str, ...] = ()
     build_whole_fused_attention: Callable[[dict], tuple[str, ...]] = lambda config: ()
     tinker_name_renames: tuple[tuple[str, str], ...] = ()
     component_rows_by_fused_module: Callable[[dict], tuple[tuple[str, tuple[int, ...]], ...]] = lambda config: ()
@@ -428,9 +431,13 @@ _HF_LORA_MODELS = {
     "muse_glimmer": _HfLoraModelSpec(
         _dense_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True
     ),
-    # attention only: the routed experts are grouped weights, and there are no dense or shared experts
+    # every layer is MoE without dense or shared experts; sglang has no LoRA for the compressed routed
+    # experts, so they train only when the rollout gets the base merged with the adapter
     "muse_spark": _HfLoraModelSpec(
-        lambda config: (_QKVO_ATTENTION, ()), layer_prefix="model.language_model.layers.*", unwrap_text_config=True
+        lambda config: (_QKVO_ATTENTION, ()),
+        layer_prefix="model.language_model.layers.*",
+        unwrap_text_config=True,
+        served_merged_only=_PACKED_EXPERTS,
     ),
     "mimo_v2": _HfLoraModelSpec(_mimo_v2_targets),
     "ergo": _HfLoraModelSpec(_ergo_targets, unembed="output"),
@@ -469,12 +476,14 @@ def has_hf_lora_targets(hf_config: dict) -> bool:
     return hf_config["model_type"] in _HF_LORA_MODELS
 
 
-def get_hf_lora_targets(hf_config: dict) -> HfLoraTargets:
+def get_hf_lora_targets(hf_config: dict, *, merged_rollout: bool = False) -> HfLoraTargets:
     model_type = hf_config["model_type"]
     assert model_type in _HF_LORA_MODELS, f"HF LoRA target layout is not defined for model_type={model_type!r}"
     spec = _HF_LORA_MODELS[model_type]
     text_config = hf_config["text_config"] if spec.unwrap_text_config else hf_config
     attention, mlp = spec.build_groups(text_config)
+    if merged_rollout:
+        mlp = (*mlp, *spec.served_merged_only)
     return HfLoraTargets(
         attention=_prefix_paths(spec.layer_prefix, *attention),
         mlp=_prefix_paths(spec.layer_prefix, *mlp),
@@ -488,12 +497,12 @@ def get_hf_lora_targets(hf_config: dict) -> HfLoraTargets:
     )
 
 
-def resolve_hf_lora_layout(hf_config: dict) -> list[str] | None:
+def resolve_hf_lora_layout(hf_config: dict, *, merged_rollout: bool = False) -> list[str] | None:
     """Every HF projection the model's LoRA layout serves; None for a model without a layout table, which
     only takes explicit targets."""
     if hf_config["model_type"] not in _HF_LORA_MODELS:
         return None
-    return resolve_hf_lora_targets(hf_config, target_modules=list(LORA_TARGET_GROUPS))
+    return resolve_hf_lora_targets(hf_config, target_modules=list(LORA_TARGET_GROUPS), merged_rollout=merged_rollout)
 
 
 def unembed_lora_targets(targets: list[str], hf_config: dict) -> list[str]:
@@ -514,18 +523,22 @@ def assert_unembed_lora_is_supported(targets: list[str], hf_config: dict) -> Non
 
 
 def resolve_hf_lora_targets(
-    hf_config: dict, *, target_modules: list[str] | None = None, whole_fused: bool = False
+    hf_config: dict,
+    *,
+    target_modules: list[str] | None = None,
+    whole_fused: bool = False,
+    merged_rollout: bool = False,
 ) -> list[str]:
     """`whole_fused`: the backend shares one lora_A across a fused projection (--lora-type lora), so the attn
     group adapts a Qwen3.5 GDN in_proj whole, in_proj_b / in_proj_a included."""
     if target_modules is None or target_modules == ["all-linear"]:
-        layout = get_hf_lora_targets(hf_config)
+        layout = get_hf_lora_targets(hf_config, merged_rollout=merged_rollout)
         target_modules = ["attn", "mlp", *(["unembed"] if layout.default_train_unembed else [])]
     assert target_modules and "all-linear" not in target_modules, "Use all-linear alone or provide explicit targets"
     if not any(target in LORA_TARGET_GROUPS for target in target_modules):
         return list(target_modules)
 
-    layout = get_hf_lora_targets(hf_config)
+    layout = get_hf_lora_targets(hf_config, merged_rollout=merged_rollout)
     attention = layout.attention + (layout.whole_fused_attention if whole_fused else ())
     groups = dict(zip(LORA_TARGET_GROUPS, (attention, layout.mlp, layout.unembed), strict=True))
     targets = [module for target in target_modules for module in groups.get(target, (target,))]

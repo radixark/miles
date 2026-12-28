@@ -44,7 +44,7 @@ class TestLoraTargetOrdering:
             lora_type="canonical_lora",
         )
 
-        hf_targets = _resolve_lora_targets(args, config)
+        hf_targets = _resolve_lora_targets(args, config, merged_rollout=False)
 
         expected = [
             "model.layers.0.mlp.down_proj",
@@ -173,7 +173,7 @@ def test_beam_training_refuses_an_adapter_on_the_output_layer(monkeypatch, targe
         model_type="beam", to_dict=lambda: {"model_type": "beam", "mlp_layer_types": ["dense"]}
     )
     monkeypatch.setattr(lora_arguments, "load_hf_config", lambda path: hf_config)
-    monkeypatch.setattr(lora_arguments, "_resolve_lora_targets", lambda args, config: targets)
+    monkeypatch.setattr(lora_arguments, "_resolve_lora_targets", lambda args, config, *, merged_rollout: targets)
     monkeypatch.setattr(
         "miles.backends.megatron_utils.lora.target_modules.check_fused_lora_selection", lambda *a, **k: None
     )
@@ -303,7 +303,9 @@ def _bridge_args_without_layout(monkeypatch, *, multi_lora=False, **overrides):
     monkeypatch.setattr(
         lora_arguments, "validate_multi_lora_args", lambda args: setattr(args, "multi_lora", multi_lora)
     )
-    monkeypatch.setattr(lora_arguments, "_resolve_lora_targets", lambda args, config: ["h.0.attn.c_attn"])
+    monkeypatch.setattr(
+        lora_arguments, "_resolve_lora_targets", lambda args, config, *, merged_rollout: ["h.0.attn.c_attn"]
+    )
     monkeypatch.setattr(
         "miles.backends.megatron_utils.lora.target_modules.check_fused_lora_selection", lambda *a, **k: None
     )
