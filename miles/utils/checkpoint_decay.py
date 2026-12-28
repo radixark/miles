@@ -4,6 +4,7 @@ import logging
 import pathlib
 import re
 import shutil
+from collections.abc import Callable
 
 from miles.utils import misc
 
@@ -12,8 +13,19 @@ logger = logging.getLogger(__name__)
 _ITER_DIR = re.compile(r"iter_(\d{7})")
 
 
-def _pin_marker(root: pathlib.Path, step: int) -> pathlib.Path:
-    return root / f"iter_{step:07d}.keep"
+def pin_marker(root: str | pathlib.Path, step: int) -> pathlib.Path:
+    """The marker that keeps `step` through every prune."""
+    return pathlib.Path(root) / f"iter_{step:07d}.keep"
+
+
+def select_prunable_steps(
+    steps: list[int], *, saved_step: int, keep_recent: int, keep_every: int, keep: Callable[[int], bool]
+) -> list[int]:
+    """The steps up to `saved_step` that decay removes: all but the newest `keep_recent`, every `keep_every`th
+    step and the steps `keep` names."""
+    assert keep_recent >= 1, f"keep_recent must be at least 1, got {keep_recent}"
+    candidates = sorted(step for step in steps if step <= saved_step)[:-keep_recent]
+    return [step for step in candidates if not (misc.should_run_periodic_action(step, keep_every) or keep(step))]
 
 
 def prune_checkpoints(
@@ -34,13 +46,16 @@ def prune_checkpoints(
     """
     root = pathlib.Path(save_dir)
     if pin_saved:
-        _pin_marker(root, saved_step).touch()
-    steps = sorted(
-        step for p in root.iterdir() if (m := _ITER_DIR.fullmatch(p.name)) and (step := int(m.group(1))) <= saved_step
+        pin_marker(root, saved_step).touch()
+    steps = [int(m.group(1)) for p in root.iterdir() if (m := _ITER_DIR.fullmatch(p.name))]
+    prunable = select_prunable_steps(
+        steps,
+        saved_step=saved_step,
+        keep_recent=keep_recent,
+        keep_every=keep_every,
+        keep=lambda step: pin_marker(root, step).exists(),
     )
-    for step in steps[:-keep_recent]:
-        if misc.should_run_periodic_action(step, keep_every) or _pin_marker(root, step).exists():
-            continue
+    for step in prunable:
         try:
             for directory in (root / f"iter_{step:07d}", root / "rollout" / str(step)):
                 if directory.is_dir():

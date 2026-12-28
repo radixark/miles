@@ -602,9 +602,7 @@ def _train(args: ScriptArgs):
     if args.init_model_source == "hf":
         ckpt_args += "--megatron-to-hf-mode bridge "
     if not args.skip_saving:
-        ckpt_args += (
-            f"--load {load_save_path} " f"--save {load_save_path} " "--save-interval 20 " "--save-retain-interval 20 "
-        )
+        ckpt_args += f"--load {load_save_path} " f"--save {load_save_path} " "--save-interval 20 "
 
     rollout_args = (
         "--label-key label "
@@ -689,16 +687,16 @@ def _train(args: ScriptArgs):
     if args.model_name == "DeepSeek-V4-Pro-FP8":
         sglang_world_size = 32
         sglang_tp_size = 32
-        sglang_dp_size = 32
+        sglang_attn_dp_size = 32
         sglang_ep_size = 32
     elif args.hardware in ("GB200", "GB300"):
         # Grace, prefer tp=8. tp=4 causes CPU OOM when colocate
         sglang_world_size = sglang_tp_size = sglang_ep_size = min(args.rollout_num_gpus, 8)
-        sglang_dp_size = 1
+        sglang_attn_dp_size = 1
     else:
         sglang_world_size = 4
         sglang_tp_size = 4
-        sglang_dp_size = 1
+        sglang_attn_dp_size = 1
         sglang_ep_size = 4
     assert (
         sglang_world_size <= args.rollout_num_gpus
@@ -710,7 +708,7 @@ def _train(args: ScriptArgs):
         f"--sglang-fp8-gemm-backend {sglang_fp8_gemm_backend} "
         f"--sglang-moe-runner-backend {sglang_moe_runner_backend} "
         f"--sglang-tp-size {sglang_tp_size} "
-        f"--sglang-dp-size {sglang_dp_size} "
+        f"--sglang-attn-dp-size {sglang_attn_dp_size} "
         f"--sglang-ep-size {sglang_ep_size} "
         "--router-health-success-threshold 1 "
         "--router-health-check-interval-secs 15 "
@@ -718,7 +716,6 @@ def _train(args: ScriptArgs):
     )
     if args.model_name == "DeepSeek-V4-Pro-FP8":
         sglang_args += (
-            "--sglang-enable-dp-attention "
             "--sglang-cuda-graph-max-bs-decode 8 "
             "--sglang-moe-a2a-backend deepep "
             "--sglang-deepep-mode low_latency "
@@ -739,6 +736,10 @@ def _train(args: ScriptArgs):
         # Colocated multi-engine init can deadlock in the multimem all-gather rendezvous (sgl-project/sglang#36110).
         "SGLANG_DISABLE_MULTIMEM_AG": "1",
     }
+    if args.dsv4_impl == "miles" and args.train_precision != "bf16":
+        # The miles trainer simulates the engine's FP8 KV from its BF16 KV, while the engine's fused store
+        # quantizes the FP32 values before that rounding, which puts some elements in another FP8 bin.
+        extra_env_vars["SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE"] = "1"
     if args.rollout_weight_source == "trainer":
         extra_env_vars["MILES_SGLANG_DUMMY_LOAD"] = "1"
     if args.model_name == "DeepSeek-V4-Pro-FP8":
@@ -824,6 +825,9 @@ def _train(args: ScriptArgs):
         misc_args += "--transformer-impl transformer_engine " "--bf16 " "--fp8-format e4m3 " "--fp8-recipe mxfp8 "
     elif args.train_precision == "blockwise-fp8":
         misc_args += "--transformer-impl transformer_engine " "--bf16 " "--fp8-format e4m3 " "--fp8-recipe blockwise "
+        # The checkpoint's block scales and SGLang's V4 activation scales are powers of two; the FP32 scales
+        # Hopper defaults to would put the trainer's FP8 GEMMs on another grid.
+        misc_args += """--train-env-vars '{"NVTE_FP8_BLOCK_SCALING_FP32_SCALES":"0"}' """
     else:
         misc_args += "--bf16 "
 

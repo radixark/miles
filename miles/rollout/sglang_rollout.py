@@ -4,11 +4,8 @@ import logging
 import uuid
 from argparse import Namespace
 from collections.abc import Callable
-from contextlib import contextmanager
 from typing import Any
 
-import numpy as np
-import pybase64
 from tqdm import tqdm
 
 from miles.rollout.base_types import GenerateFnInput, RolloutFnEvalOutput, RolloutFnTrainOutput
@@ -38,6 +35,7 @@ from miles.utils.processing_utils import (
     load_processor,
     load_tokenizer,
 )
+from miles.utils.routed_experts import decode_routed_experts
 from miles.utils.types import Sample
 
 from .generate_utils.generate_endpoint_utils import (
@@ -51,7 +49,11 @@ from .generate_utils.generate_endpoint_utils import (
 )
 from .generate_utils.prefill_logprobs import recompute_samples_rollout_logprobs_via_prefill
 from .generate_utils.sample_utils import reward_log_summary, sample_text_preview
-from .generate_utils.sampling_mask import append_sampling_metadata, should_return_sampling_mask
+from .generate_utils.sampling_mask import (
+    append_sampling_metadata,
+    configure_sampling_mask_request,
+    should_return_sampling_mask,
+)
 from .rm_hub import async_rm, batched_async_rm
 
 __all__ = ["generate_rollout", "get_model_url"]
@@ -110,27 +112,11 @@ class GenerateState(metaclass=SingletonMeta):
             sampling_seed_base = args.rollout_seed
             self.group_sampling_seeds = [sampling_seed_base + i for i in range(args.n_samples_per_prompt)]
 
-        # dp rank balancing
-        self.dp_counts = [0] * (args.sglang.common_value("dp_size") or 1)
-        self.dp_rank = 0
-
         self.reset()
 
     @classmethod
     def _validate_reuse(cls, instance: "GenerateState", args: Namespace) -> None:
         assert instance.args == args
-
-    @contextmanager
-    def dp_rank_context(self):
-        candidates = [i for i, count in enumerate(self.dp_counts) if count == min(self.dp_counts)]
-        dp_rank = int(np.random.choice(candidates))
-        self.dp_counts[dp_rank] += 1
-        self.dp_rank = dp_rank
-        try:
-            yield dp_rank
-        finally:
-            self.dp_counts[dp_rank] -= 1
-            assert self.dp_counts[dp_rank] >= 0
 
     def reset(self) -> None:
         self.remaining_batch_size = 0
@@ -213,6 +199,7 @@ async def generate(
     }
     if return_sampling_mask:
         payload["return_sampling_mask"] = True
+        configure_sampling_mask_request(payload)
     opd_top_k = args.opd_log_prob_top_k or 0
     opd_top_k_strategy = args.opd_top_k_strategy
     if args.use_opd and opd_top_k > 0 and opd_top_k_strategy != "only-teacher":
@@ -222,6 +209,8 @@ async def generate(
 
     if (extra_key := sample.kv_cache_namespace) is not None:
         payload["extra_key"] = extra_key
+    if sample.request_priority is not None:
+        payload["priority"] = sample.request_priority
     if lora_rollout_enabled(args):
         payload["lora_path"] = LORA_ADAPTER_NAME
 
@@ -302,26 +291,12 @@ async def generate(
     sample.rollout_log_probs += new_response_log_probs
 
     if "routed_experts" in output["meta_info"]:
-        _re = np.frombuffer(
-            pybase64.b64decode(output["meta_info"]["routed_experts"].encode("ascii")),
-            dtype=np.int32,
+        sample.rollout_routed_experts = decode_routed_experts(
+            output["meta_info"]["routed_experts"],
+            num_tokens=int(output["meta_info"]["prompt_tokens"]) + len(new_response_tokens) - 1,
+            num_layers=args.num_layers,
+            allow_extra_tail_row=True,
         )
-        _ntok = int(output["meta_info"]["prompt_tokens"]) + len(new_response_tokens) - 1
-        _topk = _re.size // max(1, _ntok * args.num_layers)
-        if _re.size == (_ntok + 1) * args.num_layers * max(1, _topk):
-            # stop-edge: sglang also forwarded the final token; its routing rows
-            # feed no training position - drop the tail position.
-            _re = _re[: _ntok * args.num_layers * _topk]
-        assert _re.size == _ntok * args.num_layers * _topk, (
-            f"routed_experts buffer {_re.size} != ntok({_ntok}) x layers({args.num_layers}) x topk({_topk}); "
-            f"prompt_tokens={output['meta_info'].get('prompt_tokens')} response={len(new_response_tokens)} "
-            f"unexpanded_tokens={len(sample.tokens)}"
-        )
-        assert _re.size == 0 or _re.any(), (
-            "routed_experts payload is all zeros: the sglang engine did not capture routed experts "
-            "(topk-bypassing --moe-runner-backend such as flashinfer_trtllm?)."
-        )
-        sample.rollout_routed_experts = _re.reshape(_ntok, args.num_layers, _topk)
     if "indexer_topk" in output["meta_info"]:
         sample.rollout_indexer_topk = get_indexer_topk_from_response(args, output, sample)
 
@@ -371,20 +346,19 @@ async def generate_and_rm(
         if sink is not None:
             sink.gen_start(sample)
 
-        with state.dp_rank_context() as _:
-            # Check sample.generate_function_path for per-sample custom_generate_function_path (e.g., from eval dataset config)
-            custom_func_path = sample.generate_function_path or args.custom_generate_function_path
+        # Check sample.generate_function_path for per-sample custom_generate_function_path (e.g., from eval dataset config)
+        custom_func_path = sample.generate_function_path or args.custom_generate_function_path
 
-            generate_fn = load_generate_function(custom_func_path) if custom_func_path else None
-            if generate_fn is not None:
-                output = await generate_fn(
-                    GenerateFnInput(state=state, sample=sample, sampling_params=sampling_params, evaluation=evaluation)
-                )
-                sample = output.samples
-            else:
-                sample = await generate(args, sample, sampling_params, evaluation=evaluation)
-            if not evaluation:
-                stamp_sample_lineage(sample, source_sample_index=input_sample_index)
+        generate_fn = load_generate_function(custom_func_path) if custom_func_path else None
+        if generate_fn is not None:
+            output = await generate_fn(
+                GenerateFnInput(state=state, sample=sample, sampling_params=sampling_params, evaluation=evaluation)
+            )
+            sample = output.samples
+        else:
+            sample = await generate(args, sample, sampling_params, evaluation=evaluation)
+        if not evaluation:
+            stamp_sample_lineage(sample, source_sample_index=input_sample_index)
 
     if sink is not None:
         sink.attempt_end(sample)
@@ -666,6 +640,7 @@ async def eval_rollout_single_dataset(
             apply_chat_template=args.apply_chat_template,
             apply_chat_template_kwargs=args.apply_chat_template_kwargs,
             media_dir=args.shared_media_dir,
+            inline_media=args.inline_media,
             token_space_processing=args.multimodal_token_space_processing,
         )
     dataset = EVAL_PROMPT_DATASET[cache_key]
@@ -692,6 +667,7 @@ async def eval_rollout_single_dataset(
             sample.index = sample_index
             sample_index += 1
             sample.metadata = dataset_cfg.inject_metadata(sample.metadata)
+            sample.reward_spec = dataset_cfg.reward_spec
             sample.generate_function_path = x.path if (x := dataset_cfg.custom_generate_function_path) else None
             if router_routes_by_key(args):
                 sample.routing_key = str(uuid.uuid4())

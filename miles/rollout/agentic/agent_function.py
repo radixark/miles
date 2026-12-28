@@ -16,6 +16,8 @@ import logging
 import os
 import pickle
 import signal
+import socket
+import subprocess
 import sys
 import threading
 import traceback
@@ -42,13 +44,13 @@ _CHILD_BOOTSTRAP = (
 
 _PR_SET_PDEATHSIG = 1
 
-# frames on the child's result pipe: a report sent while the call runs, or the call's outcome
+# frames on the child's stdout: a report sent while the call runs, or the call's outcome
 _REPORT_FRAME, _OUTCOME_FRAME = b"r", b"o"
 _FRAME_HEADER_BYTES = 9  # frame kind + 8-byte payload length
 
 
 class _ResultPipe:
-    """The child's end of the pipe to the caller; agent threads may report concurrently."""
+    """The child's stdout, a socket to the caller; agent threads may report concurrently."""
 
     def __init__(self, file: BinaryIO):
         self._file = file
@@ -106,15 +108,7 @@ async def call_agent_function(
         return await fn(**kwargs)
     # pickled before the process starts, so an unpicklable argument fails here
     call = pickle.dumps(sys.path) + pickle.dumps((fn, kwargs, _CANCEL_GRACE_S, _LEFTOVER_CLEANUP_S))
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        _CHILD_BOOTSTRAP,
-        str(os.getpid()),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        env={**os.environ, rollout_limits.SCOPE_ENV_VAR: rollout_limits.current_scope()},
-    )
+    proc = await _start_agent_process({**os.environ, rollout_limits.SCOPE_ENV_VAR: rollout_limits.current_scope()})
     try:
         await _send_call(proc, call)
         # not cancelled with the call, so reports from the agent's cancel cleanup (its teardown) still arrive
@@ -128,7 +122,115 @@ async def call_agent_function(
     return _unpack_outcome(output)
 
 
-async def _send_call(proc: asyncio.subprocess.Process, call: bytes) -> None:
+class _AgentProcess:
+    """What ``call_agent_function`` needs of ``asyncio.subprocess.Process``, for a process ``Popen`` started."""
+
+    def __init__(
+        self,
+        popen: subprocess.Popen,
+        stdin: asyncio.StreamWriter,
+        stdout: asyncio.StreamReader,
+        exited: asyncio.Future[int],
+    ):
+        self._popen = popen
+        self.pid = popen.pid
+        self.stdin = stdin
+        self.stdout = stdout
+        self._exited = exited
+
+    @property
+    def returncode(self) -> int | None:
+        return self._exited.result() if self._exited.done() else None
+
+    async def wait(self) -> int:
+        return await asyncio.shield(self._exited)
+
+    def send_signal(self, sig: signal.Signals) -> None:
+        # Popen skips a process it has already reaped. While the exit thread is still inside its wait, Popen cannot
+        # check and signals anyway: a pid reused in the moment between the exit and the reap would get it, as with
+        # asyncio's ThreadedChildWatcher.
+        self._popen.send_signal(sig)
+
+
+class _ClosingOnEof(asyncio.StreamReaderProtocol):
+    def eof_received(self) -> bool:
+        super().eof_received()
+        return False  # the transport closes itself, since nothing is written back on it
+
+
+async def _start_agent_process(env: dict[str, str]) -> _AgentProcess:
+    """Start the agent process with ``Popen`` rather than the loop's subprocess support.
+
+    Under Ray, the rollout loop runs on uvloop wherever uvloop is installed: Ray's worker process sets uvloop's event
+    loop policy at startup unless ``RAY_USE_UVLOOP=0``. uvloop starts a subprocess by forking the whole rollout process, on the
+    loop itself: each start takes time that grows with the rollout process's memory (about 20 ms per GB on a cloud
+    VM), and a step starts its processes one after another before any of them has its call. ``Popen`` starts one
+    with vfork, in milliseconds whatever the memory."""
+    loop = asyncio.get_running_loop()
+    # Socket pairs, not pipes: the loop takes a pipe as a file object, and uvloop closes the pipe's fd and then
+    # that file object, closing again whatever took the fd's number in between.
+    stdin, stdin_child = socket.socketpair()
+    stdout, stdout_child = socket.socketpair()
+    try:
+        # connected before the process starts, so a call cancelled here leaves no process behind
+        writer, reader, reading = await _open_streams(stdin, stdout)
+        popen: subprocess.Popen | None = None
+        try:
+            popen = subprocess.Popen(
+                [sys.executable, "-c", _CHILD_BOOTSTRAP, str(os.getpid())],
+                stdin=stdin_child.fileno(),
+                stdout=stdout_child.fileno(),
+                env=env,
+            )
+            exited: asyncio.Future[int] = loop.create_future()
+            # a thread per process waits for its exit, as asyncio's ThreadedChildWatcher does
+            threading.Thread(target=_wait_for_exit, args=(popen, loop, exited), daemon=True).start()
+        except BaseException:
+            writer.close()
+            reading.close()
+            if popen is not None:  # no thread to wait for it, as when the process is at its thread limit
+                popen.kill()
+                popen.wait()
+            raise
+    finally:
+        stdin_child.close()
+        stdout_child.close()
+    return _AgentProcess(popen, writer, reader, exited)
+
+
+async def _open_streams(
+    stdin: socket.socket, stdout: socket.socket
+) -> tuple[asyncio.StreamWriter, asyncio.StreamReader, asyncio.BaseTransport]:
+    """A writer on ``stdin`` and a reader of ``stdout``, this process's ends of a child's socket pairs.
+
+    Also returns the reader's transport, for a caller that must close the streams before anything reads them."""
+    loop = asyncio.get_running_loop()
+    writer: asyncio.StreamWriter | None = None
+    reading: asyncio.BaseTransport | None = None
+    try:
+        _, writer = await asyncio.open_connection(sock=stdin)
+        reader = asyncio.StreamReader()
+        reading, _ = await loop.create_connection(lambda: _ClosingOnEof(reader), sock=stdout)
+    except BaseException:
+        # a transport, once made, owns its socket
+        (writer if writer is not None else stdin).close()
+        (reading if reading is not None else stdout).close()
+        raise
+    return writer, reader, reading
+
+
+def _wait_for_exit(popen: subprocess.Popen, loop: asyncio.AbstractEventLoop, exited: asyncio.Future[int]) -> None:
+    returncode = popen.wait()
+    with contextlib.suppress(RuntimeError):  # the loop closed first
+        loop.call_soon_threadsafe(_set_exit, exited, returncode)
+
+
+def _set_exit(exited: asyncio.Future[int], returncode: int) -> None:
+    if not exited.done():
+        exited.set_result(returncode)
+
+
+async def _send_call(proc: _AgentProcess, call: bytes) -> None:
     try:
         proc.stdin.write(call)
         await proc.stdin.drain()
@@ -138,9 +240,7 @@ async def _send_call(proc: asyncio.subprocess.Process, call: bytes) -> None:
         proc.stdin.close()
 
 
-async def _read_results(
-    proc: asyncio.subprocess.Process, on_child_reports: Callable[[list[Any]], None] | None
-) -> bytes | None:
+async def _read_results(proc: _AgentProcess, on_child_reports: Callable[[list[Any]], None] | None) -> bytes | None:
     """Pass on reports as they arrive and return the pickled outcome, or None if none came.
 
     The outcome arrives before the process finishes its leftover cleanup."""
@@ -159,13 +259,13 @@ async def _read_results(
                 logger.exception("handling a report from the agent process failed")
 
 
-def _terminate(proc: asyncio.subprocess.Process) -> None:
+def _terminate(proc: _AgentProcess) -> None:
     _send_signal(proc, signal.SIGTERM)  # the agent process cancels the agent and enforces both deadlines itself
     # a backstop for an agent process that cannot run Python to enforce them, such as one stuck holding the GIL
     asyncio.get_running_loop().call_later(_CANCEL_GRACE_S + _LEFTOVER_CLEANUP_S, _send_signal, proc, signal.SIGKILL)
 
 
-def _send_signal(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+def _send_signal(proc: _AgentProcess, sig: signal.Signals) -> None:
     if proc.returncode is None:
         with contextlib.suppress(ProcessLookupError):
             proc.send_signal(sig)

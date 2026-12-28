@@ -11,6 +11,7 @@ from types import ModuleType
 
 import numpy as np
 import pytest
+import torch
 from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
@@ -85,18 +86,30 @@ def test_skip_blocks_zeroes_exactly_the_blocks_sharing_no_segment(segment_ids, i
             np.testing.assert_array_equal(np.asarray(getattr(info, field)), np.asarray(getattr(causal, field)))
 
 
-def _dense_attention(q, k, v, segment_ids):
-    """Causal attention within each segment, in float32 at full matmul precision. q: [B, Hq, L, D]."""
+def _dense_attention(q, k, v, segment_ids, window_size=None, sinks=None):
+    """Causal (sliding-window) attention within each segment, in float32 at full matmul precision. q: [B, Hq, L, D]."""
     k, v = (jnp.repeat(x, q.shape[1] // k.shape[1], axis=1) for x in (k, v))
     scores = jnp.einsum("bhqd,bhkd->bhqk", q, k, precision="highest") / math.sqrt(q.shape[-1])
     positions = jnp.arange(q.shape[2])
     same_segment = segment_ids[:, :, None] == segment_ids[:, None, :]
-    mask = same_segment[:, None] & (positions[:, None] >= positions[None, :])
-    probs = jax.nn.softmax(jnp.where(mask, scores, -jnp.inf), axis=-1)
+    distance = positions[:, None] - positions[None, :]
+    in_window = (distance >= 0) & (distance < (q.shape[2] if window_size is None else window_size))
+    mask = same_segment[:, None] & in_window
+    masked = jnp.where(mask, scores, -jnp.inf)
+    if sinks is not None:
+        lse = jax.scipy.special.logsumexp(masked, axis=-1)
+        probs = jax.nn.softmax(masked, axis=-1)
+        out = jnp.einsum("bhqk,bhkd->bhqd", probs, v, precision="highest")
+        return out * jax.nn.sigmoid(lse - sinks[None, :, None])[..., None]
+    probs = jax.nn.softmax(masked, axis=-1)
     return jnp.einsum("bhqk,bhkd->bhqd", probs, v, precision="highest")
 
 
-def test_interpreted_kernel_matches_dense_attention():
+# windows of exactly one lane (128), one that pads its reach to 384 rows, and one wider than the band block (256)
+@pytest.mark.parametrize(
+    "window_size", [None, 128, 300, 1500], ids=["causal", "window-128", "window-300", "window-1500"]
+)
+def test_interpreted_kernel_matches_dense_attention(window_size):
     batch, q_heads, kv_heads, seq_len, head_dim = 2, 4, 2, 2 * fa.BLOCK, 128
     # row 0: segments cross the block boundary at 1024; row 1: a segment ends on it, so its row skips block (1, 0).
     # Both end in a padding segment.
@@ -105,10 +118,11 @@ def test_interpreted_kernel_matches_dense_attention():
     q, grad_out = (jax.random.normal(key, (batch, q_heads, seq_len, head_dim)) for key in keys[:2])
     k, v = (jax.random.normal(key, (batch, kv_heads, seq_len, head_dim)) for key in keys[2:])
 
-    out, lse = jax.jit(functools.partial(fa._forward, interpret=True))(q, k, v, segment_ids)
-    grads = jax.jit(functools.partial(fa._backward, interpret=True))(q, k, v, out, lse, grad_out, segment_ids)
+    kw = dict(window_size=window_size, interpret=True)
+    out, lse = jax.jit(functools.partial(fa._forward, **kw))(q, k, v, segment_ids)
+    grads = jax.jit(functools.partial(fa._backward, **kw))(q, k, v, out, lse, grad_out, segment_ids)
 
-    ref_out, ref_vjp = jax.vjp(lambda q, k, v: _dense_attention(q, k, v, segment_ids), q, k, v)
+    ref_out, ref_vjp = jax.vjp(lambda q, k, v: _dense_attention(q, k, v, segment_ids, window_size), q, k, v)
     # float32 throughout and full-precision matmuls on CPU, so the kernel differs from the reference only in summation
     # order and the online-softmax rescaling: <= 5e-6 absolute on values up to ~7. A wrong mask, head mapping or scale
     # is off by O(1).
@@ -116,11 +130,117 @@ def test_interpreted_kernel_matches_dense_attention():
         np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=5e-5, err_msg=name)
 
 
+@pytest.mark.parametrize("window_size", [None, 128], ids=["causal", "window-128"])
+def test_interpreted_kernel_with_sinks_matches_dense_attention(window_size):
+    batch, q_heads, kv_heads, seq_len, head_dim = 2, 4, 2, 2 * fa.BLOCK, 128
+    segment_ids = jnp.asarray(np.stack([_segment_ids([700, 900, 300, 148]), _segment_ids([1024, 1000, 24])]))
+    keys = jax.random.split(jax.random.key(1), 5)
+    q, grad_out = (jax.random.normal(key, (batch, q_heads, seq_len, head_dim)) for key in keys[:2])
+    k, v = (jax.random.normal(key, (batch, kv_heads, seq_len, head_dim)) for key in keys[2:4])
+    sinks = jax.random.normal(keys[4], (q_heads,))
+
+    kw = dict(window_size=window_size, interpret=True)
+    out, lse = jax.jit(functools.partial(fa._forward, **kw))(q, k, v, segment_ids, sinks=sinks)
+    grads = jax.jit(functools.partial(fa._backward, **kw))(q, k, v, out, lse, grad_out, segment_ids, sinks=sinks)
+
+    ref_out, ref_vjp = jax.vjp(
+        lambda q, k, v, s: _dense_attention(q, k, v, segment_ids, window_size, sinks=s), q, k, v, sinks
+    )
+    for name, got, want in zip(
+        ("out", "dq", "dk", "dv", "dsinks"), (out, *grads), (ref_out, *ref_vjp(grad_out)), strict=True
+    ):
+        np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=5e-5, err_msg=name)
+
+
 @pytest.mark.skipif(importlib.util.find_spec("torch_tpu") is not None, reason="the stub records the bridged functions")
 def test_bridged_kernels_take_tensors_only():
     """The bridge traces every parameter, so a defaulted flag (`interpret=False`) reaches Pallas as a tracer."""
-    assert len(_BRIDGED) == 2
+    assert len(_BRIDGED) == 4
     for fn in _BRIDGED:
         params = inspect.signature(fn).parameters.values()
         assert all(p.default is inspect.Parameter.empty for p in params), inspect.signature(fn)
         assert all(p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params), inspect.signature(fn)
+
+
+@pytest.mark.parametrize("heads,kv_heads,dim", [(32, 8, 128), (8, 2, 256)], ids=["qwen3-4b", "qwen3.5-2b"])
+def test_packed_engine_value_and_splash_gradients(monkeypatch, heads, kv_heads, dim):
+    """A distinguishable engine value must not leak into Splash's recomputed residuals."""
+    starts = torch.tensor([0, 43, 128], dtype=torch.int32)
+    lengths = starts.diff()
+    segments = torch.repeat_interleave(starts[:-1], lengths)
+    tokens = len(segments)
+    rng = torch.Generator().manual_seed(42)
+    q, k, v = (torch.randn(tokens, h, dim, generator=rng, requires_grad=True) for h in (heads, kv_heads, kv_heads))
+    grad = torch.randn(heads, tokens, dim, generator=rng).transpose(0, 1)
+
+    def engine(q, k, v, offsets, scale):
+        assert offsets is starts and scale == dim**-0.5
+        return q + 1
+
+    def interpret(fn):
+        kernel = jax.jit(functools.partial(fn, interpret=True))
+
+        def run(*args):
+            result = kernel(*(jnp.asarray(t.detach().numpy()) for t in args))
+            return tuple(torch.from_numpy(np.array(x)) for x in result)
+
+        return run
+
+    monkeypatch.setattr(fa, "_forward_op", interpret(fa._forward))
+    monkeypatch.setattr(fa, "_backward_op", interpret(fa._backward))
+    attend = fa.bind_packed_attention(engine_forward=engine)
+    actual = attend(q, k, v, segments, starts)
+    torch.testing.assert_close(actual, q + 1, rtol=0, atol=0)
+
+    # Separate sequences need no segment mask, so this reference also checks isolation across the boundary.
+    outputs = []
+    for chunk in zip(*(x.split(lengths.tolist()) for x in (q, k, v)), strict=True):
+        out = torch.nn.functional.scaled_dot_product_attention(
+            *(x.transpose(0, 1) for x in chunk), is_causal=True, enable_gqa=True
+        )
+        outputs.append(out.transpose(0, 1))
+    expected = torch.cat(outputs)
+    native = fa.bind_packed_attention()(q, k, v, segments)
+    torch.testing.assert_close(native, expected, rtol=1e-5, atol=5e-5)
+    got = torch.autograd.grad(actual, (q, k, v), grad)
+    want = torch.autograd.grad(expected, (q, k, v), grad)
+    for got_grad, want_grad in zip(got, want, strict=True):
+        torch.testing.assert_close(got_grad, want_grad, rtol=1e-5, atol=5e-5)
+
+
+def test_packed_engine_rejects_sliding_window():
+    with pytest.raises(ValueError, match="sliding window"):
+        fa.bind_packed_attention(window_size=128, engine_forward=lambda *args: None)
+
+
+@pytest.mark.parametrize("scale", [None, 0.11])
+@pytest.mark.parametrize("splash", [False, True])
+def test_packed_mla_keeps_unpadded_scale_and_value_width(scale, splash, monkeypatch):
+    lengths = (5, 7)
+    segments = torch.tensor([0] * 5 + [5] * 7)
+    rng = torch.Generator().manual_seed(13)
+    inputs = [torch.randn(12, 2, d, generator=rng, requires_grad=True) for d in (192, 192, 128)]
+
+    def kernel(q, k, v, *, segment_ids, sinks, scale):
+        assert sinks is None
+        assert q.shape == k.shape == (1, 2, 12, 256)
+        assert v.shape == (1, 2, 12, 128 if splash else 256)
+        allowed = (segment_ids[:, :, None] == segment_ids[:, None, :]).tril()
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=allowed, scale=scale)
+
+    if splash:
+        monkeypatch.setattr(fa, "flash_attention", kernel)
+    out = fa._packed_training(*inputs, segments, kernel=kernel, scale=scale)
+    separate = []
+    for chunk in zip(*(x.split(lengths) for x in inputs), strict=True):
+        y = torch.nn.functional.scaled_dot_product_attention(
+            *(x.transpose(0, 1) for x in chunk), is_causal=True, scale=scale
+        )
+        separate.append(y.transpose(0, 1))
+    expected = torch.cat(separate)
+    torch.testing.assert_close(out, expected)
+    grad = torch.randn(out.shape, generator=rng)
+    actual = torch.autograd.grad(out, inputs, grad)
+    reference = torch.autograd.grad(expected, inputs, grad)
+    for got, want in zip(actual, reference, strict=True):
+        torch.testing.assert_close(got, want)

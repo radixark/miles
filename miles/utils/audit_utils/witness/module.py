@@ -215,6 +215,9 @@ def _iter_inner_optimizers(optimizer: torch.optim.Optimizer) -> list[torch.optim
 def _zero_rows_in_distributed_optimizer(*, optimizer: DistributedOptimizer, model_param: Tensor, idx: Tensor) -> None:
     assert not optimizer.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
     assert not optimizer.config.optimizer_cpu_offload, "HybridDeviceOptimizer state layout is not supported"
+    assert not (
+        optimizer.config.chunked_optimizer_state_offload and optimizer.config.optimizer_state_offload_fraction > 0.0
+    ), "Chunked optimizer state offload is not supported with witness"
     assert optimizer.config.optimizer == "adam", f"unsupported optimizer kernel: {optimizer.config.optimizer}"
     if model_param not in optimizer.model_param_gbuf_map:
         # This dist-opt instance (e.g. the expert one) or this rank owns no shard of the param.

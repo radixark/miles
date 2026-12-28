@@ -210,6 +210,17 @@ class TestComputeZeroStdMetrics:
         assert out["zero_std/count_1.0"] == 1
         assert not any(key.startswith("zero_std/count_None") for key in out)
 
+    def test_non_numeric_reward_group_gets_no_reward_bucket(self):
+        """sglang OPD keeps the teacher's response dict as the reward; with one sample per prompt it crashed."""
+        args = make_args(advantage_estimator="grpo", reward_key=None)
+        teacher_response = {"meta_info": {"input_token_logprobs": [[-0.1, 1, None]]}}
+        samples = [make_sample(group_index=0, reward=teacher_response), make_sample(group_index=1, reward=1.0)]
+
+        out = _compute_zero_std_metrics(args, samples)
+
+        assert out["zero_std/count_1.0"] == 1
+        assert [key for key in out if key.startswith("zero_std/count_")] == ["zero_std/count_1.0"]
+
     def test_returns_empty_for_ppo_regardless_of_reward_distribution(self):
         args = make_args(advantage_estimator="ppo")
         out = _compute_zero_std_metrics(args, make_samples_grouped(2, 4, rewards=[1.0] * 8))
@@ -258,7 +269,7 @@ class TestComputeZeroStdMetrics:
 
 class TestComputeSpecMetrics:
     def test_aggregates_sglang_counters_before_computing_ratios(self):
-        args = make_args(sglang_speculative_algorithm="EAGLE")
+        args = make_args()
         samples = make_samples_grouped(1, 2)
         samples[0].spec_info = Sample.SpecInfo(
             spec_num_correct_drafts=1,
@@ -301,7 +312,7 @@ class TestComputeSpecMetrics:
         }
 
     def test_v2_deduplicates_session_carriers_and_includes_ordinary_samples(self):
-        args = make_args(sglang_speculative_algorithm="EAGLE", use_session_server="v2")
+        args = make_args(use_session_server="v2")
         session_1_metrics = self._spec_info(2, 4, 2, 6)
         ordinary_sample = Sample(
             spec_info=Sample.SpecInfo(
@@ -334,6 +345,13 @@ class TestComputeSpecMetrics:
             "spec_accept_rate": pytest.approx(3 / 5),
             "spec_accept_length": pytest.approx(5 / 2),
         }
+
+    @pytest.mark.parametrize("speculative_algorithm", [None, "EAGLE"])
+    def test_a_batch_without_speculative_verification_reports_nothing(self, speculative_algorithm):
+        """A batch with no verified drafts logs neither speculative metric, regardless of launch config."""
+        zero_session = self._member("sid-1", {"spec_info": Sample.SpecInfo().to_dict()})
+        args = make_args(sglang_speculative_algorithm=speculative_algorithm)
+        assert _compute_spec_metrics(args, [Sample(), zero_session]) == {}
 
 
 class TestTitoMismatchMetrics:
@@ -512,6 +530,27 @@ class TestComputePassrateFromSamples:
             "pass@2": pytest.approx(1.0),
             "pass@4": pytest.approx(1.0),
         }
+
+
+class TestR3Metrics:
+    @staticmethod
+    def _turn(retractions: int, forced_tokens: int | None = None) -> dict:
+        segment = {"t1": 1.0, "turn": 1, "num_retractions": retractions}
+        if forced_tokens is not None:
+            segment["routed_experts_forcing"] = dict(held_tokens=forced_tokens, forced_tokens=forced_tokens)
+        return segment
+
+    def test_turn_rates_count_every_turn_of_merged_and_single_turn_samples(self):
+        samples = [
+            make_sample(index=0, metadata={"lifecycle": [self._turn(0, 0), self._turn(1, 30), self._turn(0, 50)]}),
+            make_sample(index=1, metadata={"lifecycle": self._turn(0, 0)}),
+            make_sample(index=2, metadata={"lifecycle": [self._turn(2)]}),  # an unkeyed turn has no forcing counters
+        ]
+
+        out = _compute_metrics_from_samples(make_args(use_rollout_routing_replay=True), samples)
+
+        assert (out["r3/retracted_turn_frac"], out["r3/forced_turn_frac"]) == (0.4, 0.5)
+        assert not any(key.startswith("r3/") for key in _compute_metrics_from_samples(make_args(), samples))
 
 
 class TestWeightVersionMetrics:

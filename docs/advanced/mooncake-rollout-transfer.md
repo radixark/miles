@@ -31,9 +31,11 @@ Before starting a Miles job:
 
 This backend imports the structured-object API from `mooncake.structured_object_store`
 (`FieldSchema`, `MooncakeBundleTransfer`, `export_ref`, `import_ref`), which Mooncake
-provides from 0.3.12.post1 on; earlier releases ship the module without these names. The
-Miles CUDA images use the Mooncake package that ships in the SGLang base image, and the
-ROCm images add Mooncake's Python files from `mooncake-transfer-engine-non-cuda` (see
+provides from 0.3.12.post1 on; earlier releases ship the module without these names. Use
+0.3.13 or newer for cleanup of already-removed bundle manifests
+([Mooncake#3374](https://github.com/kvcache-ai/Mooncake/pull/3374)). The Miles CUDA images
+use the Mooncake package that ships in the SGLang base image, and the ROCm images add
+Mooncake's Python files from `mooncake-transfer-engine-non-cuda` (see
 `docker/Dockerfile.rocm`). For a custom environment, install a Mooncake package that
 matches the CUDA runtime and is compatible with the Miles revision. Follow the
 [Mooncake installation guide](https://kvcache-ai.github.io/Mooncake/getting_started/build.html)
@@ -248,7 +250,9 @@ Mooncake stores one replica by default. Request additional replicas with:
 --mooncake-replica-num 2
 ```
 
-Additional replicas require additional Store capacity.
+Additional replicas require additional Store capacity. Trainer fault tolerance
+(`--ft-components train`) needs at least two: a lost trainer takes its segment, and
+with it the only copy of every object stored there, so Miles refuses fewer.
 
 ## Replay data through the output store
 
@@ -293,6 +297,11 @@ Requirements:
   host memory when it starts.
 - For RDMA engines, `device_name` in `--mooncake-store-init-kwargs`: SGLang reads no
   `MOONCAKE_*` variable.
+- Under `--cluster-backend kubernetes`, `protocol` and `metadata_server` in
+  `--mooncake-store-init-kwargs` when they differ from the launcher's environment: the
+  launcher renders each engine's store config before the pod exists, so a value set only in
+  the pods' environment (`infra.env`) reaches the trainers and the rollout executor but not
+  the engines.
 - Store capacity for max staleness + 1 batches of these arrays, times
   `--mooncake-replica-num`, next to Miles' own rollout data. Mooncake never evicts them,
   so puts fail once only they are left.
@@ -305,11 +314,11 @@ removal failed or found any object, unless it is fully async or uses `--partial-
 end with groups still buffered. A fully-async run ends with requests in flight, and an engine
 can still store an object for one after that. A periodic sweep during the run is planned (TODO).
 
-Rejected at launch: no replay array enabled, `--cluster-backend kubernetes`, PD
-disaggregation, external rollout engines, the legacy rollout, a custom convert function,
-a custom `DataBuffer` (`--custom-async-data-buffer-path`), multi-policy training, split
-deployments, `--debug-rollout-only`, `--multimodal-keys`, and saving (including
-`--dump-details`), loading or injecting debug rollout data.
+Rejected at launch: no replay array enabled, PD disaggregation, external rollout engines,
+the legacy rollout, a custom convert function, a custom `DataBuffer`
+(`--custom-async-data-buffer-path`), multi-policy training, split deployments,
+`--debug-rollout-only`, `--multimodal-keys`, and saving (including `--dump-details`),
+loading or injecting debug rollout data.
 
 Stored objects may not survive a restart, so on resume Miles does not replay untrained
 rollout batches that carry refs, or inline replay arrays saved without the option. It

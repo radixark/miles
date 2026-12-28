@@ -47,6 +47,7 @@ class TestRuntimeInferenceScaling:
             args=args,
             scaling=current,
             cell_index=1,
+            cell_index_in_command="1",
             worker_in_cell_index=workers - 1,
             num_workers_per_cell=workers,
             gpu_ids=[0],
@@ -57,6 +58,7 @@ class TestRuntimeInferenceScaling:
                     primary=30000, dist_init=9000, nccl=10000, engine_info_bootstrap=12000, gate=13000
                 ).items()
             },
+            reachable_host="127.0.0.1",
             pool_addrs={},
         )
 

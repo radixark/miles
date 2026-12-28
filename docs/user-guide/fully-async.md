@@ -289,13 +289,13 @@ any single field with the matching `--eval-sglang-*` flag:
 
 ```bash
 --eval-sglang-mem-fraction-static 0.9  # the eval fleet is not sharing with training
---no-eval-sglang-enable-dp-attention  # booleans take a --no- form to turn an inherited True off
+--no-eval-sglang-enable-torch-compile  # booleans take a --no- form to turn an inherited True off
 ```
 
 Tensor parallelism (TP) is the exception, because it comes from
 `--eval-num-gpus-per-engine`, which also places the engines. SGLang ties `dp_size`,
-`pp_size`, `ep_size`, and `attn_cp_size` to TP, so when the eval and rollout TP sizes
-differ those four default to 1 instead of being inherited; inheriting them across a
+`attn_dp_size`, `pp_size`, `ep_size`, and `attn_cp_size` to TP, so when the eval and rollout TP sizes
+differ those five default to 1 instead of being inherited; inheriting them across a
 different TP produces an engine that fails SGLang's own validation at boot. You can set
 them explicitly with `--eval-sglang-*` if the fleet is large enough to want them.
 
