@@ -21,19 +21,23 @@ MARKERS = [
 
 
 def build_datums(tokenizer, marker: str) -> list[types.Datum]:
-    texts = [
-        f"{PROMPT} {marker}.",
-        f"Remember this: the secret word is {marker}.",
-        f"Q: What is the secret word? A: The secret word is {marker}.",
-        f"Note for later. The secret word is {marker}.",
+    prompts = [
+        PROMPT,
+        "Remember this: the secret word is",
+        f"Q: What is the secret word? A: {PROMPT}",
+        f"Note for later. {PROMPT}",
     ]
+    completion = tokenizer.encode(f" {marker}.", add_special_tokens=False)
     datums = []
-    for text in texts:
-        tokens = tokenizer.encode(text)
+    for prompt in prompts:
+        prefix = tokenizer.encode(prompt)
+        tokens = prefix + completion
+        # The last prompt token predicts the first marker token. Only the completion is supervised.
+        weights = [0.0] * (len(prefix) - 1) + [1.0] * len(completion)
         datums.append(
             types.Datum(
                 model_input=types.ModelInput.from_ints(tokens[:-1]),
-                loss_fn_inputs={"target_tokens": tokens[1:], "weights": [1.0] * (len(tokens) - 1)},
+                loss_fn_inputs={"target_tokens": tokens[1:], "weights": weights},
             )
         )
     return datums
@@ -48,7 +52,7 @@ async def run_client(index: int, args) -> dict:
     tokenizer = training.get_tokenizer()
 
     datums = build_datums(tokenizer, marker)
-    target_tokens = sum(datum.loss_fn_inputs["target_tokens"].shape[0] for datum in datums)
+    supervised_tokens = sum(sum(datum.loss_fn_inputs["weights"].data) for datum in datums)
 
     losses = []
     for _ in range(args.steps):
@@ -56,7 +60,7 @@ async def run_client(index: int, args) -> dict:
         optim_future = await training.optim_step_async(types.AdamParams(learning_rate=args.lr))
         fb = await fb_future
         await optim_future
-        losses.append(fb.metrics["loss:sum"] / target_tokens)
+        losses.append(fb.metrics["loss:sum"] / supervised_tokens)
 
     save_future = await training.save_weights_for_sampler_async(name="final")
     sampler_path = (await save_future).path
@@ -93,7 +97,8 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=["single", "multi"], default="single")
     parser.add_argument("--clients", type=int, default=4)
     parser.add_argument("--lora-rank", type=int, default=32)
-    parser.add_argument("--steps", type=int, default=12)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    # Smaller updates give the adapters time to learn the digits at the end of each marker.
+    parser.add_argument("--steps", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--max-tokens", type=int, default=24)
     asyncio.run(main(parser.parse_args()))
