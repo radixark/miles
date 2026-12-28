@@ -25,12 +25,13 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 from torchtitan.models.common import Linear
-from torchtitan.models.common.attention import VarlenMetadata, create_varlen_metadata_for_document
+from torchtitan.models.common.attention import LinearAttentionMetadata, VarlenAttentionMetadata, create_varlen_metadata_for_document
 from torchtitan.models.common.decoder import Decoder
-from torchtitan.models.common.moe_sharding import set_moe_sharding_config
-from torchtitan.models.qwen3.sharding import _GROUPED_EXPERTS_PARAM_LAYOUT
-from torchtitan.models.qwen3_5.model import Qwen35Attention, RMSNormGated
-from torchtitan.protocols.module import Module
+from torchtitan.models.qwen3_5.model import Qwen35Attention
+from torchtitan.models.base.module import Module
+from torchtitan.models.common.decoder_sharding import replicated_state_sharding_config
+from torchtitan.distributed import ParallelismContext
+from miles.backends.torchtitan_utils.models.qwen3_8_next.state_dict_adapter import Qwen38NextStateDictAdapter
 
 from miles.backends.torchtitan_utils.models.qwen3_8_next.ple import PerLayerEmbedding
 from miles.kernels.attention.qsa import qsa_block_sparse_attention
@@ -43,21 +44,6 @@ from miles_plugins.models.qwen3_8_next.ops.qsa_selection import (
     score_indexer_blocks,
     select_indexer_tokens,
 )
-
-
-class SigmoidGatedRMSNorm(RMSNormGated):
-    """GatedDeltaNet's output norm, gated by ``sigmoid`` (``output_gate_type``) instead of ``silu``."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(RMSNormGated.Config):
-        pass
-
-    def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        # one fp32 pass and one rounding, like sglang's and Megatron's fused gated-norm kernels
-        input_dtype = x.dtype
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return (self.weight.float() * x * torch.sigmoid(gate.float())).to(input_dtype)
 
 
 class HyperConnection(Module):
@@ -134,7 +120,7 @@ class QSAAttention(Qwen35Attention):
     def forward(
         self,
         x_BLD: torch.Tensor,
-        attention_masks: VarlenMetadata,
+        attention_masks: VarlenAttentionMetadata,
         positions: torch.Tensor,
     ) -> torch.Tensor:
         B, L, _ = x_BLD.shape
@@ -153,7 +139,8 @@ class QSAAttention(Qwen35Attention):
         xv = self.wv(x_BLD).view(B, L, self.n_kv_heads, self.head_dim)
         xq, xk = self.q_norm(xq), self.k_norm(xk)
 
-        xq_rot, xk_rot = self.rope(xq[..., : self.rotary_dim], xk[..., : self.rotary_dim], positions)
+        xq_rot, xk_rot = self.rope(xq[0, ..., : self.rotary_dim], xk[0, ..., : self.rotary_dim], positions_T)
+        xq_rot, xk_rot = xq_rot.unsqueeze(0), xk_rot.unsqueeze(0)
         xq = torch.cat([xq_rot, xq[..., self.rotary_dim :]], dim=-1)
         xk = torch.cat([xk_rot, xk[..., self.rotary_dim :]], dim=-1)
 
@@ -215,8 +202,8 @@ class Qwen38NextBlock(Module):
     def __init__(self, config: Config):
         super().__init__()
         self.full_attn = config.attention is not None
+        self.conv_history = 0 if self.full_attn else config.delta_net.conv_kernel_size - 1
         self.attn = config.attention.build() if self.full_attn else config.delta_net.build()
-        # apply_fsdp_to_decoder looks for this to give routed experts their own mesh under EP
         self.moe_enabled = True
         self.moe = config.moe.build()
         self.attn_hc = config.attn_hc.build()
@@ -227,7 +214,7 @@ class Qwen38NextBlock(Module):
     def forward(
         self,
         x: torch.Tensor,
-        attention_masks: dict[str, VarlenMetadata],
+        attention_masks: dict[str, VarlenAttentionMetadata],
         positions: torch.Tensor,
         tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -238,44 +225,28 @@ class Qwen38NextBlock(Module):
             x = self.ple(x, tokens, masks.cu_seq_q)
 
         h, h_post = self.attn_hc(x)
-        h = self.attn(h, masks, positions) if self.full_attn else self.attn(h, masks)
+        h = self.attn(h, masks, positions) if self.full_attn else self.attn(h.squeeze(0), LinearAttentionMetadata(varlen=masks, num_conv_history_tokens=self.conv_history)).unsqueeze(0)
         x = hc_combine(x, h, h_post, self.n)
 
         h, h_post = self.mlp_hc(x)
-        return hc_combine(x, self.moe(h), h_post, self.n)
+        return hc_combine(x, self.moe(h.squeeze(0)).unsqueeze(0), h_post, self.n)
 
 
 class Qwen38NextModel(Decoder):
+    state_dict_adapter_cls = Qwen38NextStateDictAdapter
+
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
         hc_count: int
+ 
+        @property
+        def first_full_attention(self):
+            return next((layer.attention for layer in self.layers if layer.attention is not None), None)
 
-        def update_from_config(self, *, config, **kwargs) -> None:
-            Decoder.Config.update_from_config(self, config=config, **kwargs)
-            parallelism = config.parallelism
-            for name, degree in (
-                ("tensor", parallelism.tensor_parallel_degree),
-                ("context", parallelism.context_parallel_degree),
-            ):
-                if degree > 1:
-                    raise NotImplementedError(
-                        f"Qwen3.8-Next does not support {name} parallelism under torchtitan: the PLE conv, "
-                        "the QSA indexer and the hyper-connection streams need every token of a sequence"
-                    )
-            if parallelism.pipeline_parallel_degree > 1:
-                raise NotImplementedError(
-                    "Qwen3.8-Next does not support pipeline parallelism under torchtitan: stages would exchange "
-                    "the hyper-connection-wide residual, and the padding miles adds to fix PP shapes would reach "
-                    "the QSA indexer and the PLE conv as an extra document; neither path has been run"
-                )
-            for layer in self.layers:
-                if layer.ple is not None:
-                    layer.ple.hf_checkpoint = config.hf_assets_path
-                if parallelism.expert_parallel_degree > 1:
-                    # read at build time, so it has to be set here rather than in parallelize
-                    set_moe_sharding_config(
-                        layer.moe, enable_ep=True, enable_sp=False, expert_param_layout=_GROUPED_EXPERTS_PARAM_LAYOUT
-                    )
+        @property
+        def first_feed_forward(self) -> None:
+            # Every block routes its feed-forward computation through MoE.
+            return None
 
         def get_nparams_and_flops(self, model: nn.Module, seq_len: int) -> tuple[int, int]:
             return sum(p.numel() for p in model.parameters()), 0
@@ -284,16 +255,28 @@ class Qwen38NextModel(Decoder):
         super().__init__(config)
         self.hc_count = config.hc_count
 
-    def get_attention_masks(self, positions: torch.Tensor) -> dict[str, VarlenMetadata]:
-        """One set of document offsets serves the GDN kernels, the PLE conv and QSA."""
-        return {"deltanet": create_varlen_metadata_for_document(positions, include_host_offsets=True)}
+    def _parallelize(self, parallelism_context: ParallelismContext) -> None:
+        for module in self.modules():
+            if not isinstance(module, Module) or module._sharding_config is not None:
+                continue
+            states = [name for name, _ in module.named_parameters(recurse=False)]
+            states += [name for name, _ in module.named_buffers(recurse=False)]
+            if states:
+                module._sharding_config = replicated_state_sharding_config(*states)
+        super()._parallelize(parallelism_context)
 
     def forward(
         self,
         tokens: torch.Tensor,
         positions: torch.Tensor | None = None,
-        attention_masks: dict[str, VarlenMetadata] | None = None,
+        attention_metadata=None,
+        *,
+        padding_mask=None,
+        aux_loss_denominators=None,
     ) -> torch.Tensor:
+        assert positions is not None and positions.ndim == 1, "Qwen3.8-Next needs a flat packed sequence"
+        attention_masks = {"deltanet": create_varlen_metadata_for_document(positions, padding_mask=padding_mask)}
+        tokens = tokens.unsqueeze(0)
         if self.tok_embeddings is not None:
             h = self.tok_embeddings(tokens).repeat(1, 1, self.hc_count)
             ple_tokens = tokens
@@ -303,6 +286,7 @@ class Qwen38NextModel(Decoder):
         for layer in self.layers.values():
             h = layer(h, attention_masks, positions, tokens=ple_tokens)
 
+        h = h.squeeze(0)
         h = self.norm(h) if self.norm is not None else h
         if self._skip_lm_head:
             return h

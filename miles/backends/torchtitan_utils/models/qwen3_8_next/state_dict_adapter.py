@@ -14,7 +14,7 @@ import re
 from typing import Any
 
 import torch
-from torchtitan.protocols.state_dict_adapter import StateDictAdapter
+from torchtitan.models.base.state_dict_adapter import StateDictAdapter
 
 _HF_LAYER = "model.language_model.layers.{}"
 
@@ -58,7 +58,7 @@ _PER_LAYER = {
     "attn.out_proj.weight": "linear_attn.out_proj.weight",
     # MoE; the fused routed gate_up is in _FUSED
     "moe.router.gate.weight": "mlp.gate.weight",
-    "moe.routed_experts.inner_experts.w2_EDF": "mlp.experts.down_proj",
+    "moe.routed_experts.w2.weight": "mlp.experts.down_proj",
     "moe.shared_experts.w1.weight": "mlp.shared_expert.gate_proj.weight",
     "moe.shared_experts.w3.weight": "mlp.shared_expert.up_proj.weight",
     "moe.shared_experts.w2.weight": "mlp.shared_expert.down_proj.weight",
@@ -76,7 +76,7 @@ _PER_LAYER = {
 _FUSED = {
     "linear_attn.in_proj_qkv.weight": ("attn.in_proj_q.weight", "attn.in_proj_k.weight", "attn.in_proj_v.weight"),
     "linear_attn.conv1d.weight": ("attn.conv_q.weight", "attn.conv_k.weight", "attn.conv_v.weight"),
-    "mlp.experts.gate_up_proj": ("moe.routed_experts.inner_experts.w1_EFD", "moe.routed_experts.inner_experts.w3_EFD"),
+    "mlp.experts.gate_up_proj": ("moe.routed_experts.w1_EFD", "moe.routed_experts.w3_EFD"),
 }
 _FUSED_DIM = {"mlp.experts.gate_up_proj": 1}
 
@@ -91,6 +91,7 @@ class Qwen38NextStateDictAdapter(StateDictAdapter):
         self._part_of = {part: (hf, i) for hf, parts in _FUSED.items() for i, part in enumerate(parts)}
 
     def to_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+        state_dict = self._native_fused_linears_to_hf(state_dict, split_routed_experts=True)
         hf: dict[str, Any] = {}
         fused: dict[tuple[str, str], dict[int, Any]] = {}
         for key, value in state_dict.items():
@@ -129,7 +130,7 @@ class Qwen38NextStateDictAdapter(StateDictAdapter):
             elif suffix in _FUSED:
                 for part, piece in zip(_FUSED[suffix], self._split(int(layer), suffix, value), strict=True):
                     tt[f"layers.{layer}.{part}"] = piece
-        return tt
+        return self._native_fused_linears_from_hf(tt, fuse_routed_experts=True)
 
     def _split(self, layer: int, hf_suffix: str, value: torch.Tensor) -> tuple[torch.Tensor, ...]:
         if hf_suffix == "mlp.experts.gate_up_proj":

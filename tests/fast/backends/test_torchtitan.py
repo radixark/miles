@@ -1509,11 +1509,15 @@ def _qwen38_next_checkpoint_shapes(n_layers: int) -> dict[str, list[int]]:
 def test_qwen3_8_flash_next_flavor_exports_exactly_the_checkpoint_shapes(flavor, n_layers):
     pytest.importorskip("torchtitan")
     pytest.importorskip("triton")
-    from miles.backends.torchtitan_utils.config import resolve_model_spec
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.common import Softmax
+    from miles.backends.torchtitan_utils.config import build_model_config
 
-    spec = resolve_model_spec(_args(titan_model_name="qwen3_8_next", titan_model_flavor=flavor))
+    args = _config_args(titan_model_name="qwen3_8_next", titan_model_flavor=flavor)
+    config = build_model_config(args, parallelism=ParallelismConfig(), hf_assets_path="/checkpoints/qwen")
+    assert all(layer.ple.hf_checkpoint == "/checkpoints/qwen" for layer in config.layers if layer.ple is not None)
     hf = _QWEN38_NEXT_HF_CONFIG
-    attention = spec.model.layers[hf["full_attention_interval"] - 1].attention
+    attention = config.layers[hf["full_attention_interval"] - 1].attention
     assert (attention.n_heads, attention.n_kv_heads, attention.head_dim) == (
         hf["num_attention_heads"],
         hf["num_key_value_heads"],
@@ -1525,24 +1529,25 @@ def test_qwen3_8_flash_next_flavor_exports_exactly_the_checkpoint_shapes(flavor,
         hf["indexer_budget"],
         hf["indexer_compress_ratio"],
     )
-    moe = spec.model.layers[0].moe
-    assert (moe.router.top_k, moe.router.score_func, moe.router.route_norm) == (
+    moe = config.layers[0].moe
+    assert (moe.router.top_k, type(moe.router.score_func), moe.router.route_norm) == (
         hf["num_experts_per_tok"],
-        "softmax",
+        Softmax.Config,
         True,
     )
     # sglang routes without an expert bias; torchtitan's default would learn one
     assert moe.load_balance_coeff is None
-    assert [layer.ple is not None for layer in spec.model.layers] == [
+    assert [layer.ple is not None for layer in config.layers] == [
         i + 1 in hf["ple_layer_ids"] for i in range(n_layers)
     ]
 
-    with torch.device("meta"):
-        model = spec.model.build()
-    exported = spec.state_dict_adapter(spec.model, None).to_hf(model.state_dict())
+    # Inspect real parameter shapes without loading the CUDA kernels that only forward uses.
+    with torch.device("meta"), patch("torchtitan.models.common.attention.gdn.require_attn_gym"):
+        model = config.build()
+    exported = model.state_dict_adapter_cls(config, None).to_hf(model.state_dict())
     assert {k: list(v.shape) for k, v in exported.items()} == _qwen38_next_checkpoint_shapes(n_layers)
 
-    reloaded = spec.state_dict_adapter(spec.model, None).from_hf(exported)
+    reloaded = model.state_dict_adapter_cls(config, None).from_hf(exported)
     assert set(reloaded) == {name for name, _ in model.named_parameters()}
 
 
@@ -1617,14 +1622,11 @@ def test_qwen3_8_next_ple_truncated_shard_raises_and_leaves_no_temp_file(ple_mod
 def test_qwen3_8_next_rejects_pipeline_parallelism():
     pytest.importorskip("torchtitan")
     pytest.importorskip("triton")
-    from torchtitan.config import ParallelismConfig
+    from torchtitan.config.parallelism import ParallelismConfig
+    from miles.backends.torchtitan_utils.models.qwen3_8_next import build_model_config
 
-    from miles.backends.torchtitan_utils.config import resolve_model_spec
-
-    spec = resolve_model_spec(_args(titan_model_name="qwen3_8_next", titan_model_flavor="Flash-Next-4layer"))
-    config = SimpleNamespace(parallelism=ParallelismConfig(pipeline_parallel_degree=2), hf_assets_path=None)
     with pytest.raises(NotImplementedError, match="pipeline parallelism"):
-        spec.model.update_from_config(config=config)
+        build_model_config("Flash-Next-4layer", parallelism=ParallelismConfig(pipeline_parallel_degree=2), seq_len=4096)
 
 
 @pytest.mark.parametrize("gather_pp", [True, False])

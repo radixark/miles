@@ -22,7 +22,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 from torchtitan.models.common import Linear
-from torchtitan.protocols.module import Module
+from torchtitan.models.base.module import Module
 
 from miles.kernels.embedding.ple_gate_conv import ple_gate_conv
 from miles.kernels.embedding.ple_gather import gather_ple_rows
