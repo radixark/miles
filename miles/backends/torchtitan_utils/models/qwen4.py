@@ -14,7 +14,13 @@ from torchtitan.models.base.module import Module
 from torchtitan.models.base.state_dict_adapter import StateDictAdapter
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
-from miles.backends.torchtitan_utils.models.text import GroupedExperts, TextDecoder, packed_mask, validate_text_config
+from miles.backends.torchtitan_utils.models.text import (
+    GroupedExperts,
+    TextDecoder,
+    TextRouter,
+    packed_mask,
+    validate_text_config,
+)
 from miles.kernels.tpu.gated_delta_rule import allow_scan_in_selective_checkpoint, packed_gated_delta_net
 from miles.kernels.tpu.sparse_attention import pool_ends, pool_mask
 
@@ -167,6 +173,13 @@ class PackedPLE(hf.Qwen4ExpTextPLELayer):
         return value + nn.functional.silu(conv)
 
 
+class Qwen4Router(TextRouter, hf.Qwen4ExpTextTopKRouter):
+    def forward(self, hidden_states):
+        logits = nn.functional.linear(hidden_states.reshape(-1, self.hidden_dim), self.weight)
+        _, weights, indices = self.route(logits, normalize=self.norm_topk_prob)
+        return logits, weights.to(logits.dtype), indices
+
+
 class Qwen4Experts(GroupedExperts, hf.Qwen4ExpTextExperts):
     def __init__(self, config):
         super().__init__(config)
@@ -176,6 +189,7 @@ class Qwen4Experts(GroupedExperts, hf.Qwen4ExpTextExperts):
 class Qwen4Block(hf.Qwen4ExpTextDecoderLayer, Module):
     def __init__(self, config, index):
         super().__init__(config, index)
+        self.mlp.gate = Qwen4Router(config)
         self.mlp.experts = Qwen4Experts(config)
         if self.ple is not None:
             self.ple = PackedPLE(config, index, 0)

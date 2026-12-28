@@ -12,6 +12,25 @@ from torchtitan.models.common.flops import delta_rule_flops_per_token, quadratic
 from miles.kernels.tpu.moe import grouped_experts
 
 
+class TextRouter:
+    """Expose the same expert selection hook as TorchTitan while preserving HF gate parameters."""
+
+    top_k: int
+
+    def _select_experts(self, scores, expert_bias_E=None):
+        return scores.topk(self.top_k, dim=-1).indices
+
+    def route(self, logits, *, normalize):
+        scores = logits.softmax(dim=-1, dtype=torch.float32)
+        indices = self._select_experts(scores)
+        if normalize:
+            # Replayed experts may all have underflowed in the full softmax.
+            weights = logits.gather(-1, indices).softmax(dim=-1, dtype=torch.float32)
+        else:
+            weights = scores.gather(-1, indices)
+        return scores, weights, indices
+
+
 class GroupedExperts:
     def forward(self, hidden_states, top_k_index, top_k_weights):
         return grouped_experts(

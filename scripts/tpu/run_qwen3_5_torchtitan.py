@@ -67,6 +67,7 @@ _MODELS: dict[str, TitanTpuModel] = {
         name="Qwen3.5-2B",
         titan_model_name="qwen3_5",
         titan_model_flavor="2B",
+        is_moe=False,
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
         rollout_args=_ROLLOUT_ARGS,
@@ -78,6 +79,7 @@ _MODELS: dict[str, TitanTpuModel] = {
         name="Qwen3.5-4B",
         titan_model_name="qwen3_5",
         titan_model_flavor="4B",
+        is_moe=False,
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
         rollout_args=_ROLLOUT_ARGS,
@@ -88,6 +90,7 @@ _MODELS: dict[str, TitanTpuModel] = {
         name="Qwen3.5-27B",
         titan_model_name="qwen3_5",
         titan_model_flavor="27B",
+        is_moe=False,
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
         sglang_fp8_env=_27B_FP8_ENGINE_ENV,
@@ -97,7 +100,6 @@ _MODELS: dict[str, TitanTpuModel] = {
         train_args=_HOST_OPTIMIZER,
     ),
     # as Qwen3-30B-A3B: sglang serves EP 4, the trainer keeps every expert on each rank (EP 1) with Adam on the host;
-    # the trainer replays the engine's expert routing
     "Qwen3.6-35B-A3B": TitanTpuModel(
         name="Qwen3.6-35B-A3B",
         titan_model_name="qwen3_6",
@@ -107,12 +109,13 @@ _MODELS: dict[str, TitanTpuModel] = {
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
         train_args=_HOST_OPTIMIZER + "--sglang-ep-size 4 ",
-        routing_replay=True,
+        is_moe=True,
     ),
     "Qwen3.8-27B": TitanTpuModel(
         name="Qwen3.8-27B",
         titan_model_name="qwen3_8",
         titan_model_flavor="27B",
+        is_moe=False,
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
         sglang_fp8_env=_27B_FP8_ENGINE_ENV,

@@ -78,6 +78,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --gradient-checkpointing
   --distributed-backend tpu_dist
   --compile-warmup
+  --use-rollout-routing-replay
   --use-dynamic-batch-size
   --max-tokens-per-gpu 8192
   --optimizer-cpu-offload

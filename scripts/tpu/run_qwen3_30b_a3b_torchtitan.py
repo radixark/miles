@@ -38,8 +38,8 @@ from scripts.tpu.torchtitan_launch import (
 
 from miles.utils.external_utils import command_utils
 
-# TODO: replay the rollout's expert routing (--use-rollout-routing-replay) once R3 compiles on TPU (#4218)
 MODEL = TitanTpuModel(
+    is_moe=True,
     name="Qwen3-30B-A3B",
     titan_model_name="qwen3",
     titan_model_flavor="30B-A3B",

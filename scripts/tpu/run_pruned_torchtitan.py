@@ -129,6 +129,7 @@ class PrunedArgs(ScriptArgs):
                 name=name,
                 titan_model_name="pruned",
                 titan_model_flavor=self.model_name,
+                is_moe=True,
                 sglang_args=f"--ep-size {ep} --page-size 64 --language-model-only --trust-remote-code "
                 "--attention-backend pallas_tpu_rpa_v3 "
                 "--tpu-compile-bs 1 2 4 --tpu-compile-tokens 512 2048 --max-total-tokens 16384 ",
@@ -173,6 +174,7 @@ class PrunedArgs(ScriptArgs):
                 sglang_args=engine + "--tpu-compile-tokens 128 256 512 1024 2048 --max-total-tokens 65536 "
                 "--tpu-compile-bs 1 4 8 16 ",
                 sglang_env=env,
+                is_moe=not dense,
                 compile_tracer="dynamo",
                 rollout_args="--rm-type deterministic_random ",
                 train_args=train_args
@@ -184,6 +186,7 @@ class PrunedArgs(ScriptArgs):
         return TitanTpuModel(
             name=name,
             titan_model_name="qwen3_5" if qwen else "deepseek_v3",
+            is_moe=True,
             titan_model_flavor=self.model_name.removeprefix("Qwen3.5-") if qwen else "671B",
             sglang_args=f"--ep-size {ep} " + (QWEN35_ENGINE_ARGS if qwen else "--attention-backend pallas_tpu_mla "),
             sglang_env=QWEN35_ENGINE_ENV if qwen else "",

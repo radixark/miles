@@ -33,6 +33,7 @@ from scripts.tpu.torchtitan_launch import (
 from miles.utils.external_utils import command_utils
 
 MODEL = TitanTpuModel(
+    is_moe=True,
     name="gpt-oss-20b-bf16",
     titan_model_name="gpt_oss",
     titan_model_flavor="20b",
