@@ -14,6 +14,10 @@ def build_model_config(flavor: str, *, hf_config, parallelism: ParallelismConfig
         or ids != sorted(set(ids))
     ):
         raise ValueError(f"Invalid source layer IDs for {flavor}: {ids!r}")
+    if hf_config.model_type in {"qwen4_exp", "qwen4_moe"}:
+        from .qwen4 import qwen4_config
+
+        return qwen4_config(text, ids, seq_len, hf_config._name_or_path)
     if hf_config.model_type == "deepseek_v4":
         from .deepseek_v4 import v4_config
 

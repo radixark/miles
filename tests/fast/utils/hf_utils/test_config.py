@@ -72,7 +72,7 @@ class TestLoadHfConfig:
         )
         with (
             patch.object(hf_config_module, "_CONFIG_ALIASES", (alias,)),
-            patch.object(hf_config_module, "_REGISTERED_ALIASES", set()),
+            patch.object(hf_config_module, "_REGISTERED_ALIASES", {}),
             patch.object(hf_config_module, "CONFIG_MAPPING_NAMES", {"fake_native_type": "FakeConfig"}),
             pytest.raises(RuntimeError, match="natively supports"),
         ):
@@ -91,7 +91,7 @@ class TestLoadHfConfig:
         )
         with (
             patch.object(hf_config_module, "_CONFIG_ALIASES", (alias,)),
-            patch.object(hf_config_module, "_REGISTERED_ALIASES", set()),
+            patch.object(hf_config_module, "_REGISTERED_ALIASES", {}),
             patch.object(hf_config_module, "CONFIG_MAPPING_NAMES", {"fake_native_type": "FakeConfig"}),
             patch("transformers.AutoConfig.register") as mock_register,
             patch("transformers.AutoConfig.from_pretrained", return_value=SimpleNamespace()),
@@ -150,6 +150,24 @@ class TestDeepseekV32Alias:
 
 
 class TestQwen4MoeAlias:
+    def test_restore_config_registered_before_an_external_import(self):
+        from transformers import AutoConfig, PretrainedConfig
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+        from miles.utils.hf_utils.config import register_hf_config_aliases
+
+        class OtherConfig(PretrainedConfig):
+            model_type = "qwen4_moe"
+
+        register_hf_config_aliases()
+        original = CONFIG_MAPPING["qwen4_moe"]
+        try:
+            AutoConfig.register("qwen4_moe", OtherConfig, exist_ok=True)
+            register_hf_config_aliases()
+            assert CONFIG_MAPPING["qwen4_moe"] is original
+        finally:
+            AutoConfig.register("qwen4_moe", original, exist_ok=True)
+
     def test_qwen4_moe_text_config_keeps_its_fields(self, tmp_path):
         """A qwen4_moe checkpoint's nested text_config must load as Qwen4ExpTextConfig with its own sizes."""
         pytest.importorskip("transformers.models.qwen4_exp.configuration_qwen4_exp")

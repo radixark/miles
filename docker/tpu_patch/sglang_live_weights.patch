@@ -1,0 +1,74 @@
+--- a/python/sglang/srt/models/kimi_k3.py
++++ b/python/sglang/srt/models/kimi_k3.py
+@@ -174,2 +174,4 @@
+ _is_tpu = is_tpu()
++# Online training must read the current parameters, including after ICI writes.
++_live_tpu_kda = _is_tpu and get_bool_env_var("SGLANG_TPU_K3_LIVE_KDA")
+ _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
+@@ -2294,6 +2296,11 @@
+         # post_load_weights rejects online weight updates on TPU.
+         self.attn.conv_weights = self.qkv_conv1d.weight
+         self.attn.bias = self.qkv_conv1d.bias
++        if _live_tpu_kda:
++            # Preserve the parameter identities. Flatten the local A_log at the kernel boundary.
++            self.attn.A_log = self.A_log
++            self.attn.dt_bias = self.dt_bias
++            return
+         self.attn.A_log = nn.Parameter(
+             self.A_log.detach().reshape(-1).clone(), requires_grad=False
+         )
+@@ -4170,7 +4177,7 @@
+             ):
+                 layer.self_attn.indexer.prepare_merged_k_gate()
+                 layer.self_attn.indexer.tp_split_min_rows = 1024
+-        if _is_tpu and self.config.linear_layer_ids:
++        if _is_tpu and self.config.linear_layer_ids and not _live_tpu_kda:
+             # The TPU KDA kernel reads copies of the conv weight, dt_bias and
+             # A_log made by _bind_tpu_attn_weights (packed_kernel_weights);
+             # writes that skip post-load (load_format="direct", custom loaders)
+--- a/sglang_tpu/attention_kda_pallas.py
++++ b/sglang_tpu/attention_kda_pallas.py
+@@ -48,7 +48,7 @@
+             layer_cache.temporal,
+             conv_weight,
+             layer.bias,
+-            layer.A_log,
++            layer.A_log.reshape(n_v),
+             # Per-channel under KDA; Mosaic rejects the flat [n_v * d_k] form.
+             layer.dt_bias.reshape(n_v, d_k),
+             self._query_start_loc,
+--- a/python/sglang/srt/models/gemma4_causal.py
++++ b/python/sglang/srt/models/gemma4_causal.py
+@@ -220,7 +220,14 @@
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+         """Returns raw router logits [T, E]."""
+-        if not self._scale_fused:
+-            self.fuse_scale()
+-        x = self.norm(x)
++        if x.device.type == "tpu":
++            # A lazy fold mutates a Dynamo guard and leaves norm.weight stale across ICI updates.
++            scale = (self.scale * self.root_size).float()
++            x = torch.nn.functional.rms_norm(
++                x.float(), (self.hidden_size,), scale, self.norm.eps
++            ).to(x.dtype)
++        else:
++            if not self._scale_fused:
++                self.fuse_scale()
++            x = self.norm(x)
+         router_logits, _ = self.proj(x)
+         return router_logits
+--- a/sglang_tpu/kimi_k3/param_layout.py
++++ b/sglang_tpu/kimi_k3/param_layout.py
+@@ -34,7 +34,11 @@
+     """Runs post-load, before compilation; idempotent (a weight already
+     expanded is skipped)."""
+     from sglang.srt.layers.utils import PPMissingLayer
+-    from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention
++    from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, _live_tpu_kda
++
++    # ICI reloads the shared [head_dim] weight. Let forward_native broadcast it.
++    if _live_tpu_kda:
++        return
+
+     onorm = 0
+     for layer in model.model.layers:
