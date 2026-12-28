@@ -398,7 +398,7 @@ async def test_agent_failure_retries_whole_group_without_reward(monkeypatch, ses
         response_length=1,
         reward=1.0 if agent_fails else 0.0,
     )
-    tracer = _Tracer(SamplesReply(samples=[sample], session_metadata={}, empty_reason=None))
+    tracer = _Tracer(SamplesReply(samples=[sample], session_metadata=_session_metadata(), empty_reason=None))
     _patch_agent(monkeypatch, tracer)
 
     async def agent(**kwargs):
@@ -414,6 +414,7 @@ async def test_agent_failure_retries_whole_group_without_reward(monkeypatch, ses
         use_session_server=session_version,
         group_rm=False,
         async_data_buffer_capacity_factor=2,
+        rollout_seed=42,
         rollout_batch_size=1,
         dynamic_sampling_filter_path=None,
         reward_key=None,
