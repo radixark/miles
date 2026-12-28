@@ -264,7 +264,7 @@ def resolve_reasoning_and_tool_call_parser(
             return user
         if user != bound:
             raise ValueError(
-                f"--{field.replace('_', '-')}={user!r} disagrees with the parser "
+                f"--sglang-{field.replace('_', '-')}={user!r} disagrees with the parser "
                 f"registered for tito_model={tito_model.value!r}: {bound!r}. The "
                 f"parser is bound on the TITO subclass; either pass {bound!r} or "
                 f"omit the flag to auto-resolve."

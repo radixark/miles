@@ -120,10 +120,7 @@ class WeightUpdater:
             engine_cell_ids=engine_cell_ids,
             parallel_state=self.parallel_state,
             placement=self._hf_weight_iterator.placement,
-            selector=weight_update_selector(
-                speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
-                enable_mtp_training=self.args.enable_mtp_training,
-            ),
+            selector=weight_update_selector(enable_mtp_training=self.args.enable_mtp_training),
         )
         assert self.protocol.is_sender is not None, "connect() must set is_sender"
         self._registered_adapters.clear()
@@ -243,10 +240,7 @@ class WeightUpdater:
             self._register_new_lora_adapters(protocol.rollout_engines, adapters)
             begin_weight_update(
                 cell_updaters,
-                weight_update_selector(
-                    speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
-                    enable_mtp_training=self.args.enable_mtp_training,
-                ),
+                weight_update_selector(enable_mtp_training=self.args.enable_mtp_training),
                 sync_base=sync_base,
             )
         _mark_cells_errored_on_any_rank(cell_updaters)
