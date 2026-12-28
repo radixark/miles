@@ -1,3 +1,4 @@
+import json
 import sys
 from types import SimpleNamespace
 
@@ -6,6 +7,7 @@ from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 
+from miles.utils.chat_template_utils import inkling
 from miles.utils.processing_utils import extract_multimodal_train_inputs, process_vision_info
 
 
@@ -80,3 +82,19 @@ def test_vision_prompts_without_qwen_vl_utils_fail_loudly(monkeypatch):
     prompt = [{"role": "user", "content": [{"type": "image", "image": "a.png"}]}]
     with pytest.raises(ImportError):
         process_vision_info(prompt, SimpleNamespace(image_processor=SimpleNamespace()))
+
+
+@pytest.mark.parametrize(
+    ("model_type", "text", "uses_small_processor"),
+    [
+        ("inkling2_mm_model", {}, True),
+        ("inkling2", {"model_type": "inkling2_text"}, True),
+        ("inkling2", {"loop_config": {"num_passes": 3}}, False),
+        ("inkling2_loop", {"loop_config": {"num_passes": 3}}, False),
+    ],
+)
+def test_only_inkling2_small_selects_the_multimodal_renderer(tmp_path, model_type, text, uses_small_processor):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type, "text_config": text}))
+    tokenizer = SimpleNamespace(name_or_path=str(tmp_path))
+    assert inkling.is_inkling2(tokenizer) is uses_small_processor
+    assert inkling.is_inkling2_checkpoint(str(tmp_path)) is uses_small_processor

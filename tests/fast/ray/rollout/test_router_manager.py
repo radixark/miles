@@ -547,3 +547,25 @@ class TestTheWaitCoversWhatEachServerDoesBeforeItBinds:
 
         with pytest.raises(RuntimeError, match="not ready after"):
             await wait_session_server_ready(args, provider=_FakeProvider())
+
+    async def test_auth_without_a_resolvable_token_fails_before_address_lookup(self, monkeypatch):
+        """A driver without the control token must fail startup before waiting on session servers."""
+        monkeypatch.delenv("MILES_SESSION_SERVER_AUTH_TOKEN", raising=False)
+        monkeypatch.delenv("MILES_SESSION_SERVER_AUTH_TOKEN_FILE", raising=False)
+        lookups: list[str] = []
+
+        class _FakeProvider:
+            async def get_addrs(self, worker_name: str) -> NamedHostAndPorts:
+                lookups.append(worker_name)
+                return {"primary": HostAndPort(host="10.0.0.9", port=5004)}
+
+        args = make_args(
+            use_session_server=True,
+            hf_checkpoint="/fake/model",
+            session_server_workers=1,
+            session_server_auth=True,
+        )
+
+        with pytest.raises(ValueError, match="no control token"):
+            await wait_session_server_ready(args, provider=_FakeProvider())
+        assert lookups == []

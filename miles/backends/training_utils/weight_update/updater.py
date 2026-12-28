@@ -29,12 +29,20 @@ from miles.backends.training_utils.weight_update.session import (
     end_weight_update,
     maybe_pause_engines,
     maybe_resume_engines,
+    pause_pipeline_parallel_engines,
     register_lora_adapter,
+    resume_engines,
     set_weight_version,
     weight_update_selector,
 )
 from miles.backends.training_utils.weight_update.utils import record_lora_checksums
-from miles.backends.training_utils.weight_update.weights_export import WeightsExport, WeightsExportWriter
+from miles.backends.training_utils.weight_update.weights_export import (
+    HF_FORMAT,
+    EngineWeightsWriter,
+    WeightsExport,
+    WeightsExportWriter,
+    hf_export_refusal,
+)
 from miles.utils import async_utils
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.lora.utils import LORA_ADAPTER_NAME
@@ -74,8 +82,16 @@ class WeightUpdater:
             model_name=model_name,
             quantization_config=quantization_config,
         )
+        if args.save_engine_weights_interval is not None and args.save_engine_weights_format == HF_FORMAT:
+            # the placement is resolved only now, so this is the first point the check can be made
+            refusal = hf_export_refusal(
+                self._hf_weight_iterator.placement,
+                yields_rank_local_experts=self._hf_weight_iterator.yields_rank_local_experts,
+            )
+            if refusal is not None:
+                raise ValueError(f"--save-engine-weights-interval: {refusal}.")
         # the last export, kept until the next one: a poll may find only some ranks done
-        self._weights_export: WeightsExportWriter | None = None
+        self._weights_export: EngineWeightsWriter | None = None
         self.weights_getter = weights_getter
         self.is_lora = is_lora
         if is_lora:
@@ -104,10 +120,7 @@ class WeightUpdater:
             engine_cell_ids=engine_cell_ids,
             parallel_state=self.parallel_state,
             placement=self._hf_weight_iterator.placement,
-            selector=weight_update_selector(
-                speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
-                enable_mtp_training=self.args.enable_mtp_training,
-            ),
+            selector=weight_update_selector(enable_mtp_training=self.args.enable_mtp_training),
         )
         assert self.protocol.is_sender is not None, "connect() must set is_sender"
         self._registered_adapters.clear()
@@ -119,14 +132,41 @@ class WeightUpdater:
         return True
 
     def reconnect(self, info: "UpdatableEngines") -> None:
-        self.connect_rollout_engines(
-            info.rollout_engines,
-            engine_gpu_counts=info.engine_gpu_counts,
-            engine_gpu_offsets=info.engine_gpu_offsets,
-            engine_cell_ids=info.engine_cell_ids,
-        )
-        self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
-        dist.barrier(group=get_gloo_group())
+        paused = self._pause_engines_for_connect(info.rollout_engines)
+        try:
+            self.connect_rollout_engines(
+                info.rollout_engines,
+                engine_gpu_counts=info.engine_gpu_counts,
+                engine_gpu_offsets=info.engine_gpu_offsets,
+                engine_cell_ids=info.engine_cell_ids,
+            )
+            self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
+            # Every sender has joined its group once all ranks pass this barrier.
+            dist.barrier(group=get_gloo_group())
+        except BaseException:
+            resume_engines(paused, raise_errors=False)
+            raise
+        resume_engines(paused)
+
+    def _pause_engines_for_connect(self, engines: Sequence[SGLangApiClient]) -> list[SGLangApiClient]:
+        """Rank 0 pauses the pipeline-parallel engines once for every sender's join, since SGLang's pause is a
+        flag rather than a count, and tells every rank whether that worked so none starts a join the engines
+        cannot finish. Returns the engines this rank paused (only rank 0 pauses)."""
+        if not self.protocol.joins_engine_group:
+            return []
+        paused, error = [], None
+        if dist.get_rank() == 0:
+            try:
+                paused = pause_pipeline_parallel_engines(self.args, engines)
+            except Exception as e:
+                error = e
+        ok = [error is None]
+        dist.broadcast_object_list(ok, src=0, group=get_gloo_group())
+        if error is not None:
+            raise error
+        if not ok[0]:
+            raise RuntimeError("rank 0 failed to pause the pipeline-parallel engines before the weight-update connect")
+        return paused
 
     def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
         if not rollout_engines:
@@ -143,7 +183,7 @@ class WeightUpdater:
     @torch.no_grad()
     def update_weights(self, weight_version: int, export_dir: str | None = None) -> bool:
         """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA. With ``export_dir``,
-        the streamed weights are also written there in the background (finalize_weights_export)."""
+        the weights are also exported there in --save-engine-weights-format (finalize_weights_export)."""
         writer = self._start_export(export_dir)
         try:
             if not self.protocol.begin_sync(weight_version, self._iter_base_buckets):
@@ -166,8 +206,8 @@ class WeightUpdater:
             return None
         return export.poll(wait=wait)
 
-    def _start_export(self, export_dir: str | None) -> WeightsExportWriter | None:
-        """The writer this update streams into, or None; a refused export is recorded as failed, not raised."""
+    def _start_export(self, export_dir: str | None) -> EngineWeightsWriter | None:
+        """The writer this update exports through, or None."""
         if export_dir is None:
             return None
         previous = self._weights_export
@@ -175,30 +215,19 @@ class WeightUpdater:
         if previous is not None and previous.poll(wait=False).state == "writing":
             logger.error(f"refusing the export into {export_dir}: the export into {previous.path} is still writing")
             return None
-        self._weights_export = WeightsExportWriter(export_dir, rank=dist.get_rank(), world_size=dist.get_world_size())
-        if (refusal := self._export_refusal()) is not None:
-            # a raise would be retried on, and kill, every alive cell
-            self._weights_export.close(failed=RuntimeError(refusal))
-            return None
+        export_format = self.args.save_engine_weights_format
+        if export_format == HF_FORMAT:
+            self._weights_export = WeightsExportWriter(
+                export_dir,
+                rank=dist.get_rank(),
+                world_size=dist.get_world_size(),
+                split_by_index=not self._hf_weight_iterator.placement.spread_across_replicas,
+            )
+        else:
+            self._weights_export = self.protocol.engine_weights_writer(Path(export_dir), export_format)
         return self._weights_export
 
-    def _export_refusal(self) -> str | None:
-        if self.is_lora:
-            return "a LoRA update streams adapter tensors, not an HF checkpoint"
-        if not self._hf_weight_iterator.placement.is_full_gather:
-            return (
-                f"an engine weights export splits the streamed buckets across ranks, so every rank must hold every "
-                f"bucket; {self.args.update_weight_transfer_mode!r} weight transfer gathers only "
-                f"{self._hf_weight_iterator.placement}"
-            )
-        if self._hf_weight_iterator.yields_rank_local_experts:
-            return (
-                f"{self.args.update_weight_transfer_mode!r} weight transfer streams each rank's own experts, so the "
-                f"ranks hold different buckets and a split export would drop experts"
-            )
-        return None
-
-    def _sync(self, weight_version: int, writer: WeightsExportWriter | None) -> None:
+    def _sync(self, weight_version: int, writer: EngineWeightsWriter | None) -> None:
         protocol = self.protocol
 
         sync_base = not self.is_lora or protocol.needs_base_resync_for_lora
@@ -211,10 +240,7 @@ class WeightUpdater:
             self._register_new_lora_adapters(protocol.rollout_engines, adapters)
             begin_weight_update(
                 cell_updaters,
-                weight_update_selector(
-                    speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
-                    enable_mtp_training=self.args.enable_mtp_training,
-                ),
+                weight_update_selector(enable_mtp_training=self.args.enable_mtp_training),
                 sync_base=sync_base,
             )
         _mark_cells_errored_on_any_rank(cell_updaters)
@@ -230,17 +256,19 @@ class WeightUpdater:
                     self.weights_getter(),
                     include_base=sync_base,
                     adapters=adapters,
-                    # an export needs the converted tensors on every rank, not only on the senders
-                    materialize=protocol.is_sender or writer is not None,
+                    # an hf export needs the converted tensors on every rank, not only on the senders
+                    materialize=protocol.is_sender or (writer is not None and writer.consumes_buckets),
                 )
             ):
                 if writer is not None:
                     writer.add(index, bucket)
-                if protocol.is_sender:
+                # a rank that does not send the gathered tensors still sends the experts only it holds
+                if protocol.is_sender or not self._hf_weight_iterator.placement.gather_ep:
                     if checksums is not None and records_checksums:
                         record_lora_checksums(bucket, checksums)
                     protocol.send_bucket(bucket)
-                    pbar.update(1)
+                    if pbar is not None:
+                        pbar.update(1)
             protocol.after_base_weights()
             dist.barrier(group=get_gloo_group())
         if checksums is not None:

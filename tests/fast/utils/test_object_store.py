@@ -1,3 +1,4 @@
+import itertools
 import json
 import pickle
 import shutil
@@ -5,8 +6,10 @@ import socket
 import subprocess
 import time
 from argparse import Namespace
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -286,6 +289,68 @@ class TestMooncakeObjectStore:
         args.mooncake_replica_num = 0
         with pytest.raises(ValueError):
             object_store.init_instance(args)
+
+
+class TestMooncakeSetupRetry:
+    def _make_store(self) -> object_store.MooncakeObjectStore:
+        return object_store.MooncakeObjectStore(
+            Namespace(mooncake_store_init_kwargs={"local_hostname": "127.0.0.1"}, mooncake_replica_num=1),
+            contribute_segment=False,
+        )
+
+    def _stores_whose_setup_returns(
+        self, monkeypatch: pytest.MonkeyPatch, setup_results: Iterable[int]
+    ) -> tuple[list[Mock], list[float]]:
+        """Every store the code under test creates, and every sleep it takes on a clock only sleeping advances."""
+        results = iter(setup_results)
+        stores: list[Mock] = []
+        sleeps: list[float] = []
+
+        def create_store() -> Mock:
+            stores.append(Mock(setup=Mock(side_effect=lambda config: next(results))))
+            return stores[-1]
+
+        monkeypatch.setattr(object_store, "MooncakeDistributedStore", create_store)
+        monkeypatch.setattr(time, "monotonic", lambda: sum(sleeps))
+        monkeypatch.setattr(time, "sleep", sleeps.append)
+        return stores, sleeps
+
+    def test_setup_outlasts_a_master_that_is_not_answering_yet(
+        self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A master whose pod is still starting must delay the run, not end it."""
+        stores, sleeps = self._stores_whose_setup_returns(monkeypatch, [-1, -1, -1, 0])
+
+        self._make_store()
+
+        assert [store.setup.call_count for store in stores] == [1, 1, 1, 1]
+        assert len(sleeps) == 3
+        assert object_store.MooncakeBundleTransfer.call_args.args == (stores[-1],)
+
+    def test_a_master_that_never_answers_fails_the_run_at_the_deadline(
+        self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The run still ends with the store's own error once the master has had its time to start."""
+        stores, sleeps = self._stores_whose_setup_returns(monkeypatch, itertools.repeat(-1))
+
+        with pytest.raises(RuntimeError, match="^Mooncake store setup failed: -1$"):
+            self._make_store()
+
+        assert sum(sleeps) == object_store._SETUP_RETRY_SECONDS
+        assert len(stores) == len(sleeps) + 1
+        object_store.MooncakeBundleTransfer.assert_not_called()
+
+    def test_an_error_setup_raises_is_not_retried(self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Only the error code setup returns is waited out; an exception keeps ending the run at once."""
+        error = ValueError("unknown protocol")
+        create_store = Mock(return_value=Mock(setup=Mock(side_effect=error)))
+        monkeypatch.setattr(object_store, "MooncakeDistributedStore", create_store)
+
+        with pytest.raises(ValueError) as caught:
+            self._make_store()
+
+        assert caught.value is error
+        assert create_store.call_count == 1
 
 
 class TestMooncakeReplicaFailover:

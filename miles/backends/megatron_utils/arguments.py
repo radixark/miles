@@ -2,8 +2,10 @@ import logging
 import os
 
 from megatron.core.tokenizers.utils.build_tokenizer import vocab_size_with_padding as _vocab_size_with_padding
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import parse_args, validate_args
 
+from miles.utils.args.configs.custom_megatron_plugins import MOE_ROUTER_LOSS_ARGS
 from miles.utils.hf_utils.config import load_hf_config
 from miles_plugins.models.deepseek_v4.arguments import is_dsv4_model, normalize_dsv4_args
 from miles_plugins.models.glm5.arguments import normalize_dsa_args
@@ -56,6 +58,12 @@ def set_default_megatron_args(args):
 
     if is_dsv4_model(args):
         normalize_dsv4_args(args)
+
+    # Omitted router-loss flags are None so bridge mode keeps the Bridge provider's; the raw model takes Megatron's.
+    if args.megatron_to_hf_mode != "bridge":
+        for name in MOE_ROUTER_LOSS_ARGS:
+            if getattr(args, name) is None:  # config-access-exempt: flags named in MOE_ROUTER_LOSS_ARGS
+                setattr(args, name, getattr(TransformerConfig, name))  # config-access-exempt: as above
 
     if args.dsa_impl == "megatron":
         normalize_dsa_args(args, load_hf_config(args.hf_checkpoint))

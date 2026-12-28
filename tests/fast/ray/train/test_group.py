@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,8 +16,10 @@ from tests.fast.train_parallel_config_utils import make_train_parallel_config
 
 import miles.ray.train.group as group_module
 import miles.utils.test_utils.fault_injector.controller as fault_hook_module
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
+from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.train.group import TrainerController, compute_trainer_health_checker_config
 from miles.ray.train.init_request import TrainerControllerInitRequest
@@ -32,6 +35,7 @@ from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.audit_utils.witness.allocator import WitnessIdAllocator
 from miles.utils.data import RolloutDataPack
 from miles.utils.dp_schedule import TrainParallelConfig
+from miles.utils.function_registry import function_registry
 from miles.utils.object_store import _MooncakeStoreObjectRef
 from miles.utils.ray_utils import Box
 from miles.utils.retry_utils import NonRetryableError, retry
@@ -98,6 +102,8 @@ def _make_mock_args(
         trainer_model_id=None,
         colocate=colocate,
         update_weight_transfer_mode=update_weight_transfer_mode,
+        custom_weight_transfer_protocol_path=None,
+        train_backend="megatron",
         update_weights_timeout=None,
         trainer_id=trainer_id,
         trainer_role="actor",
@@ -206,6 +212,8 @@ def _make_broadcast_args() -> SimpleNamespace:
         trainer_model_id=None,
         colocate=True,
         update_weight_transfer_mode="broadcast",
+        custom_weight_transfer_protocol_path=None,
+        train_backend="megatron",
         update_weights_timeout=None,
     )
 
@@ -1349,6 +1357,42 @@ class TestUpdateWeightsReturnsTheVersion:
         )
 
 
+class TestAFailedSyncChangesSendersOnlyWhereTheProtocolAllowsIt:
+    class _SingleSenderProtocol(WeightTransferProtocol):
+        supports_sender_failover = False
+
+    def _make_group(self, protocol_class: type[WeightTransferProtocol]) -> TrainerController:
+        group = TrainerController.__new__(TrainerController)
+        group.args = _make_broadcast_args()
+        group.args.colocate = False
+        group.args.update_weight_transfer_mode = "custom"
+        group.args.custom_weight_transfer_protocol_path = "test:protocol"
+        group._cells_by_id = _one_alive_cell()
+        group._execute_on = AsyncMock(side_effect=[RuntimeError("cell died"), [_output(1)]])
+        self._protocol_class = protocol_class
+        return group
+
+    async def _update(self, group: TrainerController) -> WeightUpdateOutput:
+        with function_registry.temporary("test:protocol", self._protocol_class):
+            return await group._update_weights_on_first_alive_cell(
+                _make_engines(1), debug_weight_update_id="id", rollout_id=None, export_dir=None
+            )
+
+    async def test_by_default_the_sync_is_retried_on_the_next_cell(self):
+        group = self._make_group(WeightTransferProtocol)
+
+        assert _outcome_of(await self._update(group)) == _outcome_of(_output(1))
+        assert group._execute_on.await_count == 2
+
+    async def test_a_protocol_without_sender_failover_fails_on_the_first_error(self):
+        """Its receivers cannot be brought back to a point the next cell's sender knows, so resending is wrong."""
+        group = self._make_group(self._SingleSenderProtocol)
+
+        with pytest.raises(RuntimeError, match="cell died"):
+            await self._update(group)
+        assert group._execute_on.await_count == 1
+
+
 class TestModelOwnedWeightVersions:
     @pytest.mark.parametrize("versions", [[7, 7], [4, 9], [8, 2], [None, 5], [0, 0]])
     async def test_controller_returns_model_versions_without_allocating_ordinals(self, versions: list) -> None:
@@ -1514,7 +1558,9 @@ class TestUpdateWeightsReachesTheWorker:
     async def test_the_engine_snapshot_reaches_the_worker_and_its_version_comes_back(self):
         """A worker that never sees the snapshot broadcasts to engines that were not part of the update window."""
         info = SimpleNamespace(
-            engine_cell_ids=["trainer-actor-0"], snapshot_cell_id_to_hashes={"trainer-actor-0": "workers-hash-9"}
+            engine_worker_types=None,
+            engine_cell_ids=["trainer-actor-0"],
+            snapshot_cell_id_to_hashes={"trainer-actor-0": "workers-hash-9"},
         )
         group = await _make_alive_controller(num_cells=1)
         for handle in get_raw_actor_handles(_cell(group, 0)):
@@ -1529,7 +1575,7 @@ class TestUpdateWeightsReachesTheWorker:
 
     async def test_reloading_the_trainer_state_does_not_rewind_the_published_version(self):
         """A hot restart reloads the cells while the controller survives, and restarting at version 1 would republish an old ordinal."""
-        info = SimpleNamespace(engine_cell_ids=[], snapshot_cell_id_to_hashes={})
+        info = _make_engines(0)
         group = await _make_alive_controller(num_cells=1)
         handles = get_raw_actor_handles(_cell(group, 0))
         for handle in handles:
@@ -1555,9 +1601,7 @@ class TestUpdateWeightsCarriesTheRollout:
         for handle in get_raw_actor_handles(_cell(group, 0)):
             ray.get(handle.set_update_weights_return_value.remote(_output(1)))
 
-        output = await group.update_weights(
-            info=SimpleNamespace(engine_cell_ids=[], snapshot_cell_id_to_hashes={}), rollout_id=rollout_id
-        )
+        output = await group.update_weights(info=_make_engines(0), rollout_id=rollout_id)
 
         for handle in get_raw_actor_handles(_cell(group, 0)):
             [update_call] = [c for c in ray.get(handle.get_calls.remote()) if c[0] == "update_weights"]
@@ -1614,9 +1658,12 @@ def _make_partial_target_controller(cells: list[_FakeTrainerCell], *, timeout: f
     controller.args = SimpleNamespace(
         debug_train_only=False,
         debug_rollout_only=False,
+        debug_skip_weight_update=False,
         trainer_model_id=None,
         colocate=False,
+        pause_generation_mode="retract",
         update_weight_transfer_mode="p2p",
+        custom_weight_transfer_protocol_path=None,
         update_weights_timeout=timeout,
     )
     controller._trainer_id = "trainer-0"
@@ -1696,6 +1743,60 @@ class TestUpdateWeightsFromEveryAliveCell:
         assert _targets_of(cells[0]) == [["rollout-0"]]
         assert _targets_of(cells[1]) == [["rollout-1"]]
         assert _targets_of(cells[2]) == []
+
+    @pytest.mark.parametrize("debug_flag", ["debug_rollout_only", "debug_train_only"])
+    async def test_debug_runs_that_transfer_nothing_skip_pd_transfer_validation(self, debug_flag):
+        cell = _FakeTrainerCell(cell_index=0, output=_output(None))
+        controller = _make_partial_target_controller([cell])
+        setattr(controller.args, debug_flag, True)
+        controller.args.update_weight_transfer_mode = "disk-delta"
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+
+        output = await controller.update_weights(info=info)
+
+        assert output.weight_version is None
+        assert cell.received_infos == [info]
+
+    async def test_separate_trainer_rejects_unsupported_pd_transfer_before_dispatch(self):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.update_weight_transfer_mode = "disk-delta"
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+        with pytest.raises(AssertionError, match="UpdateWeightFromDiskDelta"):
+            await controller.update_weights(info=info)
+        assert _targets_of(cell) == []
+
+    async def test_separate_trainer_rejects_a_pd_pause_mode_other_than_in_place_before_dispatch(self):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.update_weight_transfer_mode = "broadcast"
+        controller.args.pause_generation_mode = "retract"
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+            await controller.update_weights(info=info)
+        assert _targets_of(cell) == []
+
+    @pytest.mark.parametrize(
+        ("transfer_mode", "pause_mode", "roles"),
+        [
+            pytest.param(
+                "broadcast", "in_place", [WorkerType.PREFILL, WorkerType.DECODE], id="pd_with_supported_modes"
+            ),
+            pytest.param("disk-delta", "retract", [WorkerType.REGULAR, WorkerType.REGULAR], id="regular_receivers"),
+        ],
+    )
+    async def test_pd_validation_stops_only_pd_receivers_with_unsupported_modes(
+        self, transfer_mode, pause_mode, roles
+    ):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.update_weight_transfer_mode = transfer_mode
+        controller.args.pause_generation_mode = pause_mode
+        info = replace(_make_engines(2), engine_worker_types=roles)
+
+        await controller.update_weights(info=info)
+
+        assert cell.received_infos == [info]
 
     async def test_the_targets_are_shared_only_among_the_cells_that_are_alive(self):
         """A share handed to a dead cell would leave its engines on the previous weights."""
@@ -2107,7 +2208,7 @@ class TestWeightUpdateResultEvent:
 
     async def test_reloading_the_trainer_state_starts_a_new_lineage(self, _event_log_dir: Path):
         """A load_state rewinds the weights, so later results must not share the earlier lineage."""
-        info = SimpleNamespace(engine_cell_ids=["rollout-0"], snapshot_cell_id_to_hashes={"rollout-0": "h"})
+        info = _make_engines(1)
         group = await _make_alive_controller(num_cells=1)
         for handle in get_raw_actor_handles(_cell(group, 0)):
             ray.get(handle.set_update_weights_return_value.remote(_output(1)))

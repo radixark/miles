@@ -175,8 +175,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --ref-load /root/models/DeepSeek-V4-Flash-FP8-4layer_torch_dist
   --load /root/models/260101-000000-000/checkpoints
   --save /root/models/260101-000000-000/checkpoints
-  --save-interval 20
-  --save-retain-interval 20 
+  --save-interval 20 
   --label-key label
   --apply-chat-template
   --rollout-shuffle
@@ -259,6 +258,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --bf16
   --fp8-format e4m3
   --fp8-recipe blockwise
+  --train-env-vars '{"NVTE_FP8_BLOCK_SCALING_FP32_SCALES":"0"}'
   --te-precision-config-file base64:<frozen-pseudo-file-1>   
   --deploy-component all
 

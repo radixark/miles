@@ -1,9 +1,18 @@
 """Startup checks for rollout paths not yet supported by the Dynamo adapter."""
 
 from argparse import Namespace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.router.backend import RouterKind
+from miles.router.dynamo.config import load_dynamo_config
 
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.rollout_data_config import load_rollout_data_config
+
+if TYPE_CHECKING:
+    from miles.backends.sglang_utils.sglang_config import SglangConfig
 
 
 def validate_rollout_args(args: Namespace) -> None:
@@ -35,3 +44,32 @@ def validate_rollout_args(args: Namespace) -> None:
         ]
     if any(path.startswith("miles.rollout.generate_hub.agentic_tool_call.") for path in paths):
         raise ValueError("Dynamo does not yet support agentic_tool_call; use single_turn or multi_turn")
+
+
+def validate_frontend_args(args: Namespace, *, sglang: "SglangConfig") -> None:
+    if args.dynamo_config is None:
+        if args.router == RouterKind.DYNAMO:
+            raise ValueError("--router dynamo requires --dynamo-config")
+        return
+    if args.router != RouterKind.DYNAMO:
+        raise ValueError("--dynamo-config requires --router dynamo")
+    args.dynamo_config = load_dynamo_config(Path(args.dynamo_config))
+    if args.rollout_external:
+        raise ValueError("Dynamo requires Miles-managed inference engines")
+    if len(sglang.models) != 1 or any(
+        group.worker_type != WorkerType.REGULAR for model in sglang.models for group in model.server_groups
+    ):
+        raise ValueError("Dynamo currently supports one model with aggregated SGLang engines")
+    if args.fully_async and args.colocate:
+        raise ValueError("Dynamo fully-async colocation needs admission deferred until the driver's resume")
+    if args.sglang_router_policy is not None:
+        raise ValueError("--sglang-router-policy does not apply to Dynamo; configure frontend.router_mode instead")
+    if args.debug_skip_weight_update:
+        raise ValueError("Dynamo does not support --debug-skip-weight-update; use --debug-rollout-only")
+    for model in sglang.models:
+        for group in model.server_groups:
+            for name in ("grpc_mode", "sidecar_args", "grpc_port", "kv_events_config"):
+                if sglang.get_value(name, group=group):
+                    raise ValueError(f"Dynamo owns --sglang-{name.replace('_', '-')}; use --dynamo-config")
+            if sglang.get_value("sidecar", group=group) not in (None, "dynamo.sglang.sidecar"):
+                raise ValueError("--dynamo-config owns the SGLang sidecar provider")
