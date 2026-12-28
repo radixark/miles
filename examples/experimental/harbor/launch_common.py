@@ -124,6 +124,13 @@ def harbor_env_vars(args) -> dict[str, str]:
         "HARBOR_VERIFIER_TIMEOUT_SEC",
         "HARBOR_ENV_BUILD_TIMEOUT_MULTIPLIER",
         "HARBOR_AGENT_ALLOWED_HOSTS",
+        "HARBOR_AGENT_TIMEOUT_SCALE",
+        "HARBOR_AGENT_TIMEOUT_MAX",
+        "HARBOR_ACTIVE_TIMEOUT",
+        "HARBOR_ACTIVE_TIMEOUT_ROUTER_URL",
+        "HARBOR_MAX_PAUSE_ALLOWANCE_SEC",
+        "E2B_MAX_CONNECTIONS",
+        "E2B_START_MIN_GAP_SECS",
     ):
         if value := os.environ.get(var, "").strip():
             env[var] = value

@@ -90,6 +90,11 @@ def test_env_kwargs_and_server_knobs_are_forwarded_when_set(monkeypatch):
     monkeypatch.setenv("HARBOR_RESPONSE_LENGTH_POLICY", "abort")
     monkeypatch.setenv("HARBOR_OVERRIDE_CPUS", "2")
     monkeypatch.setenv("HARBOR_CPU_ENFORCEMENT_POLICY", "request")
+    monkeypatch.setenv("HARBOR_ACTIVE_TIMEOUT_ROUTER_URL", "http://127.0.0.1:31000")
+    monkeypatch.setenv("E2B_MAX_CONNECTIONS", "4096")
+    monkeypatch.setenv("E2B_START_MIN_GAP_SECS", "0.25")
+    monkeypatch.setenv("HARBOR_AGENT_TIMEOUT_SCALE", "1.5")
+    monkeypatch.setenv("HARBOR_AGENT_TIMEOUT_MAX", "28800")
     monkeypatch.delenv("HARBOR_MAX_SEQ_LEN", raising=False)
 
     env = launch_common.harbor_env_vars(_args(harbor_env_kwargs='{"auto_snapshot": true}'))
@@ -98,6 +103,11 @@ def test_env_kwargs_and_server_knobs_are_forwarded_when_set(monkeypatch):
     assert env["HARBOR_RESPONSE_LENGTH_POLICY"] == "abort"
     assert env["HARBOR_OVERRIDE_CPUS"] == "2"
     assert env["HARBOR_CPU_ENFORCEMENT_POLICY"] == "request"
+    assert env["HARBOR_ACTIVE_TIMEOUT_ROUTER_URL"] == "http://127.0.0.1:31000"
+    assert env["E2B_MAX_CONNECTIONS"] == "4096"
+    assert env["E2B_START_MIN_GAP_SECS"] == "0.25"
+    assert env["HARBOR_AGENT_TIMEOUT_SCALE"] == "1.5"
+    assert env["HARBOR_AGENT_TIMEOUT_MAX"] == "28800"
     assert "HARBOR_MAX_SEQ_LEN" not in env
 
 
