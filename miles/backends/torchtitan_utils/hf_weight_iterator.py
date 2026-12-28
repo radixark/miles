@@ -24,6 +24,7 @@ from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_t
 )
 from miles.platforms import current_platform
 from miles.utils.hf_utils.config import hf_text_config, load_hf_config
+from miles.utils.lora.utils import lora_merge_for_rollout
 
 
 class TitanHfWeightIterator(HfWeightIteratorBase):
@@ -37,6 +38,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             getattr(text_config, "q_lora_rank", None)
             or None  # config-access-exempt: HF models without query LoRA omit q_lora_rank
         )
+        self._merge_scaling = self.args.lora_alpha / self.args.lora_rank if lora_merge_for_rollout(self.args) else None
         self._owned_towers: set[str] | None = None
         # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
         self.yields_rank_local_experts = self.args.update_weight_transfer_mode == "ici"
@@ -51,6 +53,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             engine_size=engine_size,
             engine_dtypes=self._engine_dtypes,
             gather_fsdp=self.placement.gather_fsdp,
+            merge_scaling=self._merge_scaling,
         ):
             if owned_towers is not None and is_tower_key(name):
                 owned_towers.add(name)
@@ -95,6 +98,7 @@ def hf_weights(
     engine_size: int | None = None,
     engine_dtypes: Mapping[str, torch.dtype] | None = None,
     gather_fsdp: bool = True,
+    merge_scaling: float | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     # FSDP2 CPU offload keeps the shards on the host; gather_full_param moves one tensor at a time
     offloaded = (
@@ -112,6 +116,7 @@ def hf_weights(
             engine_size=engine_size,
             engine_dtypes=engine_dtypes,
             gather_fsdp=gather_fsdp,
+            merge_scaling=merge_scaling,
         )
     finally:
         if offloaded:
@@ -164,11 +169,19 @@ def _hf_weights_on_device(
     engine_size: int | None = None,
     engine_dtypes: Mapping[str, torch.dtype] | None = None,
     gather_fsdp: bool = True,
+    merge_scaling: float | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     sd_adapter = _state_dict_adapter(trainer)
     state = {
         k: v for part in trainer.model_parts for k, v in part.state_dict().items() if not lora_names.is_adapter_key(k)
     }
+    if merge_scaling is not None and (local_experts or not gather_fsdp):
+        raise NotImplementedError("Merging LoRA for rollout requires gathered weights and experts")
+    merged = {}
+    if merge_scaling is not None:
+        from miles.backends.torchtitan_utils.lora_merge import merged_host_weights
+
+        merged = merged_host_weights(trainer.model_parts, scaling=merge_scaling)
     if not gather_fsdp:
         if trainer.parallelism.get_optional_mesh("pp") is not None:
             raise NotImplementedError("local FSDP weight export does not support PP yet")
@@ -180,20 +193,29 @@ def _hf_weights_on_device(
         return
     layout = _StageLayout.from_trainer(trainer, complete_across_pp=complete_across_pp)
 
-    dense = {k: v for k, v in state.items() if ROUTED_EXPERTS not in k}
+    dense = {k: v for k, v in state.items() if ROUTED_EXPERTS not in k and k not in merged}
     yield from layout.stream(sd_adapter.to_hf(dense))
 
-    mine = sorted(k for k in state if ROUTED_EXPERTS in k)
     if local_experts:
+        mine = sorted(k for k in state if ROUTED_EXPERTS in k)
         assert (
             engine_size is not None and engine_dtypes is not None
         ), "local experts go to a rank of an engine; pass the engine's size and checkpoint dtypes"
         yield from _local_experts(sd_adapter, state, mine, engine_size=engine_size, engine_dtypes=engine_dtypes)
         return
+
+    # the grouped experts and the merged projections are gathered and converted one at a time; every rank
+    # walks the same key list, because each stream call is a collective
+    mine = sorted(k for k in state if ROUTED_EXPERTS in k or k in merged)
     everyone: list = [None] * layout.world
     dist.all_gather_object(everyone, mine)
     for key in sorted(set().union(*everyone)):
-        yield from layout.stream(sd_adapter.to_hf({key: gather_full_param(state[key])}) if key in state else {})
+        if key not in state:
+            yield from layout.stream({})
+        elif key in merged:
+            yield from layout.stream(sd_adapter.to_hf({key: merged[key]()}))
+        else:
+            yield from layout.stream(sd_adapter.to_hf({key: gather_full_param(state[key])}))
 
 
 def _local_experts(

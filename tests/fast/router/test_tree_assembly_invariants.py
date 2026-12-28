@@ -36,6 +36,7 @@ _ARGS = SimpleNamespace(
     lora_rank=0,
     lora_adapter_path=None,
     lora_train_only=False,
+    lora_merge_for_rollout=False,
     session_server_auth=False,
     session_server_auth_token_file=None,
     session_server_instance_id=uuid.uuid4().hex,

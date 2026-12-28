@@ -144,6 +144,7 @@ def _single_lora_args(**overrides):
         lora_type="lora",
         multi_lora_n_adapters=0,
         lora_rank=8,
+        lora_merge_for_rollout=False,
         lora_alpha=16.0,
         lora_adapter_path=None,
         lora_adapter_convert_save=None,
@@ -197,6 +198,7 @@ def test_a_relative_adapter_path_is_made_absolute_before_alpha_is_resolved(tmp_p
 def test_rollout_only_skips_the_adapter_checkpoint_checks():
     args = Namespace(
         lora_rank=8,
+        lora_merge_for_rollout=False,
         lora_adapter_path="/adapter",
         save=None,
         multi_lora=False,
@@ -212,6 +214,7 @@ def test_lora_refuses_a_load_holding_adapter_checkpoints_without_an_adapter_path
     (tmp_path / "iter_0000003" / "adapter").mkdir(parents=True)
     args = Namespace(
         lora_rank=8,
+        lora_merge_for_rollout=False,
         multi_lora=False,
         megatron_to_hf_mode="raw",
         debug_rollout_only=False,
@@ -309,6 +312,7 @@ def _bridge_args_without_layout(monkeypatch, *, multi_lora=False, **overrides):
         megatron_to_hf_mode="bridge",
         hf_checkpoint="/hf",
         lora_rank=8,
+        lora_merge_for_rollout=False,
         lora_alpha=16.0,
         lora_adapter_path=None,
         lora_type="lora",
