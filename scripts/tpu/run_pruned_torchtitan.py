@@ -61,6 +61,11 @@ class PrunedArgs(ScriptArgs):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.max_running_requests is None:
+            if self.model_name == "Qwen4-35B-A3B":
+                self.max_running_requests = 4
+            elif self.model_name.startswith(("gemma-", "GLM-", "Kimi-", "DeepSeek-V4")):
+                self.max_running_requests = 16
         if self.model_name == "GLM-5.3-Flash":
             if self.kv_cache_dtype not in (None, "fp8_e4m3"):
                 raise ValueError("GLM-5.3-Flash sparse MLA requires --kv-cache-dtype fp8_e4m3")
@@ -69,8 +74,12 @@ class PrunedArgs(ScriptArgs):
             self.kv_cache_dtype = ScriptArgs.kv_cache_dtype
 
     @property
+    def single_file(self) -> bool:
+        return CHECKPOINTS[self.model_name].get("single_file", False)
+
+    @property
     def model(self) -> TitanTpuModel:
-        _, revision = checkpoint(self.model_name)
+        repo, revision = checkpoint(self.model_name)
         depth = len(CHECKPOINTS[self.model_name]["layers"])
         name = f"{self.model_name}-{depth}layer-{revision[:12]}"
         if self.model_name == "Kimi-K3":
@@ -81,8 +90,8 @@ class PrunedArgs(ScriptArgs):
                 name=name,
                 titan_model_name="pruned",
                 titan_model_flavor=self.model_name,
-                sglang_args="--ep-size 4 --context-length 2048 --page-size 64 --language-model-only --trust-remote-code "
-                "--attention-backend pallas_tpu_rpa_v3 --max-running-requests 4 --torch-compile-max-bs 4 "
+                sglang_args="--ep-size 4 --page-size 64 --language-model-only --trust-remote-code "
+                "--attention-backend pallas_tpu_rpa_v3 "
                 "--tpu-compile-bs 1 2 4 --tpu-compile-tokens 512 2048 --max-total-tokens 16384 ",
                 sglang_env="SGLANG_TPU_VIT_PRECOMPILE_SIZES='' ",
                 compile_tracer="dynamo",
@@ -123,7 +132,7 @@ class PrunedArgs(ScriptArgs):
                 titan_model_name="pruned",
                 titan_model_flavor=self.model_name,
                 sglang_args=engine + "--tpu-compile-tokens 128 256 512 1024 2048 --max-total-tokens 65536 "
-                "--max-running-requests 16 --torch-compile-max-bs 16 --tpu-compile-bs 1 4 8 16 ",
+                "--tpu-compile-bs 1 4 8 16 ",
                 sglang_env=env,
                 compile_tracer="dynamo",
                 rollout_args="--rm-type deterministic_random ",
@@ -133,28 +142,32 @@ class PrunedArgs(ScriptArgs):
                 smoke_context=3072,
             )
         qwen = self.model_name.startswith("Qwen3.5-")
+        suffix = repo.rsplit("/", 1)[-1].removeprefix(f"{self.model_name}-").removesuffix("-TPU")
+        # A previous download can leave an index behind even when hf download excludes it.
+        layout = "-single" if self.single_file else ""
         return TitanTpuModel(
-            name=name,
-            titan_model_name="pruned",
+            name=f"{self.model_name}-{suffix}-{revision[:12]}{layout}",
+            titan_model_name="qwen3_5" if qwen else "deepseek_v3",
             titan_model_flavor=self.model_name.removeprefix("Qwen3.5-") if qwen else "671B",
             sglang_args="--ep-size 4 " + (QWEN35_ENGINE_ARGS if qwen else "--attention-backend pallas_tpu_mla "),
             sglang_env=QWEN35_ENGINE_ENV if qwen else "",
-            # The direct tracer binds MLA's derived KV weights across ICI updates.
+            # under the direct tracer the engine refuses weight updates: its programs bind MLA's w_kc and w_vc
             compile_tracer="direct" if qwen else "dynamo",
-            # A pruned policy rarely solves math. A stable reward bit per output gives GRPO varying advantages.
+            # stable hash bit gives GRPO signal on pruned outputs
             rollout_args="--rm-type deterministic_random ",
-            # Shard large expert banks to bound reshapes and FP32 reductions (96.45 GiB for V3/R1 without EP).
-            train_args="--optimizer-cpu-offload --sglang-ep-size 4 "
-            + ("" if self.model_name == "Qwen3.5-35B-A3B" else "--expert-model-parallel-size 4 "),
+            # EP=4 keeps every 4-layer model comfortably inside v7x 2x2x1 HBM
+            train_args="--optimizer-cpu-offload --sglang-ep-size 4 --expert-model-parallel-size 4 ",
         )
 
 
 def _prepare(args: PrunedArgs) -> None:
     repo, revision = checkpoint(args.model_name)
     path = f"{args.model_dir}/{args.model.name}"
-    quantized = args.model_name.startswith(("DeepSeek-", "GLM-", "Kimi-"))
+    quantized = args.model_name.startswith(("DeepSeek-V4", "GLM-", "Kimi-"))
     src = f"{path}-fp8" if quantized else path
     commands = [f"hf download {repo} --revision {revision} --local-dir {quote(src)}"]
+    if args.single_file:
+        commands[0] += " --exclude model.safetensors.index.json"
     if quantized:
         extra = f" --kimi-experts {KIMI_EXPERTS}" if args.model_name == "Kimi-K3" else ""
         commands.append(f"python3 -m scripts.tpu.prepare_deepseek_bf16 {quote(src)} {quote(path)}{extra}")

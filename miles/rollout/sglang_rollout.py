@@ -4,13 +4,10 @@ import logging
 import uuid
 from argparse import Namespace
 from collections.abc import Callable
-from contextlib import contextmanager
 from typing import Any
 
-import numpy as np
 from tqdm import tqdm
 
-from miles.backends.sglang_utils.arguments import sglang_num_dp_ranks
 from miles.rollout.base_types import GenerateFnInput, RolloutFnEvalOutput, RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer
 from miles.rollout.filter_hub.common_filters import apply_preput_filters
@@ -115,30 +112,11 @@ class GenerateState(metaclass=SingletonMeta):
             sampling_seed_base = args.rollout_seed
             self.group_sampling_seeds = [sampling_seed_base + i for i in range(args.n_samples_per_prompt)]
 
-        # dp rank balancing
-        self.dp_counts = [0] * sglang_num_dp_ranks(
-            dp_size=args.sglang.actor_value("dp_size") or 1,
-            attn_dp_size=args.sglang.actor_value("attn_dp_size") or 1,
-        )
-        self.dp_rank = 0
-
         self.reset()
 
     @classmethod
     def _validate_reuse(cls, instance: "GenerateState", args: Namespace) -> None:
         assert instance.args == args
-
-    @contextmanager
-    def dp_rank_context(self):
-        candidates = [i for i, count in enumerate(self.dp_counts) if count == min(self.dp_counts)]
-        dp_rank = int(np.random.choice(candidates))
-        self.dp_counts[dp_rank] += 1
-        self.dp_rank = dp_rank
-        try:
-            yield dp_rank
-        finally:
-            self.dp_counts[dp_rank] -= 1
-            assert self.dp_counts[dp_rank] >= 0
 
     def reset(self) -> None:
         self.remaining_batch_size = 0
@@ -368,20 +346,19 @@ async def generate_and_rm(
         if sink is not None:
             sink.gen_start(sample)
 
-        with state.dp_rank_context() as _:
-            # Check sample.generate_function_path for per-sample custom_generate_function_path (e.g., from eval dataset config)
-            custom_func_path = sample.generate_function_path or args.custom_generate_function_path
+        # Check sample.generate_function_path for per-sample custom_generate_function_path (e.g., from eval dataset config)
+        custom_func_path = sample.generate_function_path or args.custom_generate_function_path
 
-            generate_fn = load_generate_function(custom_func_path) if custom_func_path else None
-            if generate_fn is not None:
-                output = await generate_fn(
-                    GenerateFnInput(state=state, sample=sample, sampling_params=sampling_params, evaluation=evaluation)
-                )
-                sample = output.samples
-            else:
-                sample = await generate(args, sample, sampling_params, evaluation=evaluation)
-            if not evaluation:
-                stamp_sample_lineage(sample, source_sample_index=input_sample_index)
+        generate_fn = load_generate_function(custom_func_path) if custom_func_path else None
+        if generate_fn is not None:
+            output = await generate_fn(
+                GenerateFnInput(state=state, sample=sample, sampling_params=sampling_params, evaluation=evaluation)
+            )
+            sample = output.samples
+        else:
+            sample = await generate(args, sample, sampling_params, evaluation=evaluation)
+        if not evaluation:
+            stamp_sample_lineage(sample, source_sample_index=input_sample_index)
 
     if sink is not None:
         sink.attempt_end(sample)
