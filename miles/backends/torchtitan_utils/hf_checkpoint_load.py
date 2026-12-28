@@ -5,18 +5,15 @@ is a stream of page faults, each one a small read on a network filesystem such a
 metadata and planning and replaces ``read_data``: per read item it reads only the contiguous byte runs that hold the
 requested slice, in 64 MiB pieces on a thread pool, then narrows whatever trailing dims are left in memory.
 
-Runs: let k be the last dim the item narrows (later dims are taken whole). The slice is one run per index of dims
-0..k-1, each covering the dim-k slice. A dim-0 shard is a single run. A shard on a later dim (FSDP shards grouped
-expert weights ``[E, F, D]`` on F once the expert mesh has more ranks than experts) is one run per expert, not the
-whole ``[E', F, D]`` block. Past ``_MAX_RUNS`` runs the split moves to an earlier dim: fewer, longer runs, the rest
-narrowed in memory.
+A slice whose last narrowed dim is k is one run per index of dims 0..k-1: a dim-0 shard is one run, and FSDP's row
+shard of grouped experts ``[E, F, D]`` is one run per expert. Past ``_MAX_RUNS`` the split moves to an earlier dim.
 """
 
 import json
 import os
 import struct
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -41,7 +38,7 @@ _MAX_RUNS = 4096
 
 
 def _plan_runs(
-    shape: list[int], offsets: list[int], lengths: list[int], itemsize: int, *, max_runs: int
+    shape: Sequence[int], offsets: Sequence[int], lengths: Sequence[int], itemsize: int, *, max_runs: int
 ) -> tuple[int, list[tuple[int, int]], list[int]]:
     """Byte runs holding the slice ``[offsets, offsets + lengths)`` of a C-ordered tensor of ``shape``.
 
@@ -115,7 +112,7 @@ class PreadHuggingFaceStorageReader(HuggingFaceStorageReader):
                 f"{req.storage_index.fqn} in {info.relative_path}: {end - begin} bytes do not match {shape}"
             )
         split, runs, buf_shape = _plan_runs(
-            shape, list(req.storage_offsets), list(req.lengths), info.dtype.itemsize, max_runs=_MAX_RUNS
+            shape, req.storage_offsets, req.lengths, info.dtype.itemsize, max_runs=_MAX_RUNS
         )
         return _SliceRuns(
             file_name=info.relative_path,
