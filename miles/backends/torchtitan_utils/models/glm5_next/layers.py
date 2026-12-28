@@ -138,7 +138,11 @@ class ShortConv(Module):
         nn.init.kaiming_uniform_(self.weight)
 
     def forward(self, x: torch.Tensor, cu_seqlens: torch.Tensor, cu_seqlens_cpu, cp_context) -> torch.Tensor:
-        from fla.modules.convolution import causal_conv1d
+        try:
+            from fla.modules.causal_conv1d import causal_conv1d
+        except ModuleNotFoundError:
+            # FLA before 0.6 uses the old module layout.
+            from fla.modules.convolution import causal_conv1d
 
         out, _ = causal_conv1d(
             x=x,
@@ -196,7 +200,11 @@ class GatedRMSNorm(Module):
         nn.init.ones_(self.weight)
 
     def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        from fla.modules.fused_norm_gate import rms_norm_gated
+        try:
+            from fla.modules.norm.fused_norm_gate import rms_norm_gated
+        except ModuleNotFoundError:
+            # FLA before 0.6 uses the old module layout.
+            from fla.modules.fused_norm_gate import rms_norm_gated
 
         return rms_norm_gated(x, gate, self.weight, None, activation="sigmoid", eps=self.eps)
 
