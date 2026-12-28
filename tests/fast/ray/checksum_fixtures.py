@@ -54,6 +54,7 @@ def make_checksum_controller(
             engine_gpu_counts=[1 for _ in cells],
             engine_gpu_offsets=list(range(len(cells))),
             engine_cell_ids=list(cells),
+            publish_groups=[frozenset(cells)] if cells else [],
             engine_worker_types=[WorkerType.REGULAR for _ in cells],
             check_weights=check_weights,
             prepare_weight_update=_prepare_weight_update,

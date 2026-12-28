@@ -71,6 +71,7 @@ class UpdateWeightP2P(WeightTransferProtocol):
     """Write target and supported MTP draft weights to published GPU addresses over Mooncake or NIXL."""
 
     supports_partial_target = True
+    supports_pd = True
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)

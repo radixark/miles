@@ -290,6 +290,46 @@ class TestEngineListOrdering:
             assert srv.engine_worker_types == [WorkerType.PREFILL] * 4 + [WorkerType.DECODE] * 8
 
 
+class TestPublishGroups:
+    @staticmethod
+    async def _groups(worker_types: str, errored: str = "") -> list[frozenset[str]]:
+        """One cell per letter: p(refill), d(ecode) or r(egular), named by its position."""
+        type_of = {"p": WorkerType.PREFILL, "d": WorkerType.DECODE, "r": WorkerType.REGULAR}
+        cells = {
+            str(i): SimpleNamespace(
+                meta=SimpleNamespace(cell_id=str(i), worker_type=type_of[letter], gpu_offset=i),
+                is_errored=str(i) in errored,
+            )
+            for i, letter in enumerate(worker_types)
+        }
+        srv = RolloutServer(
+            serving_registry=make_serving_registry(),
+            all_server_cells=cells,
+            args=SimpleNamespace(),
+            context_lock=_make_lock(),
+            engine_provider=_StubProvider(),
+        )
+        async with srv.context_lock:
+            return srv.publish_groups
+
+    @pytest.mark.parametrize(
+        ("worker_types", "groups"),
+        [
+            ("ppd", [{"0", "1"}, {"2"}]),
+            ("dp", [{"1"}, {"0"}]),
+            ("rr", [{"0", "1"}]),
+            ("pp", [{"0", "1"}]),
+            ("d", [{"0"}]),
+            ("", []),
+        ],
+    )
+    async def test_prefill_and_decode_are_separate_groups_only_when_both_exist(self, worker_types, groups):
+        assert await self._groups(worker_types) == [frozenset(group) for group in groups]
+
+    async def test_an_errored_cell_cannot_stand_for_its_group(self):
+        assert await self._groups("ppd", errored="0") == [frozenset({"1"}), frozenset({"2"})]
+
+
 class TestAddCellRollback:
     def _make_meta(
         self, *, needs_offload: bool = False, cell_id: str = "inference-engine-0-0-0"

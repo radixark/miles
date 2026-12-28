@@ -252,6 +252,7 @@ class InferenceController:
                 engine_gpu_offsets=[],
                 engine_cell_ids=[],
                 snapshot_cell_id_to_hashes={},
+                publish_groups=[],
                 receiver_pool=receiver_pool,
             )
 
@@ -264,6 +265,7 @@ class InferenceController:
             snapshot_cell_id_to_hashes={
                 cell_id: cell.meta.workers_hash for cell_id, cell in srv.normal_server_cells.items()
             },
+            publish_groups=srv.publish_groups,
             receiver_pool=receiver_pool,
             engine_worker_types=srv.engine_worker_types,
         )
@@ -565,6 +567,8 @@ class UpdatableEngines:
     engine_gpu_offsets: list[int]
     engine_cell_ids: list[str]
     snapshot_cell_id_to_hashes: dict[str, str]
+    # Whole even in a slice. No default: a controller that does not send it must fail, not skip the check.
+    publish_groups: list[frozenset[str]]
     receiver_pool: str = "rollout"
     engine_worker_types: list[WorkerType] | None = None
 
@@ -593,6 +597,7 @@ class UpdatableEngines:
             engine_gpu_offsets=self.engine_gpu_offsets[s],
             engine_cell_ids=cell_ids,
             snapshot_cell_id_to_hashes={c: self.snapshot_cell_id_to_hashes[c] for c in cell_ids},
+            publish_groups=self.publish_groups,
             receiver_pool=self.receiver_pool,
             engine_worker_types=None if self.engine_worker_types is None else self.engine_worker_types[s],
         )

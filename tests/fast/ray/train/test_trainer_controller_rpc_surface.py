@@ -42,6 +42,7 @@ class TestTheTrainerControllerSurfaceIsCallableOverRpc:
             engine_gpu_offsets=[],
             engine_cell_ids=[],
             snapshot_cell_id_to_hashes={},
+            publish_groups=[],
         )
 
         decoded = spec.serializer.decode_query(spec.serializer.encode_query(dict(info=info, rollout_id=3)))

@@ -1129,6 +1129,7 @@ class TestUpdateWeights:
             engine_gpu_offsets=[0],
             engine_cell_ids=[metadata.cell_id],
             snapshot_cell_id_to_hashes={metadata.cell_id: metadata.workers_hash},
+            publish_groups=[frozenset({metadata.cell_id})],
         )
         body = {
             "success": True,

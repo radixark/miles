@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import copy
 import json
 import logging
@@ -5753,17 +5754,22 @@ class TestPdWeightUpdateValidation:
     @pytest.mark.parametrize(
         ("options", "message"),
         [
-            (["--update-weight-transfer-mode", "p2p", *IN_PLACE], "UpdateWeightP2P .* does not support"),
+            (
+                ["--update-weight-transfer-mode", "custom", "--custom-weight-transfer-protocol-path", "test.protocol"],
+                "declares supports_pd = True",
+            ),
             (["--update-weight-transfer-mode", "broadcast"], "--pause-generation-mode in_place"),
         ],
         ids=["protocol", "pause_mode"],
     )
     def test_startup_checks_the_server_groups_of_the_updated_model(self, tmp_path, options, message):
-        with pytest.raises(AssertionError, match=message):
-            self._parse(tmp_path, *options)
+        with function_registry.temporary("test.protocol", _UndeclaredProtocol):
+            with pytest.raises(AssertionError, match=message):
+                self._parse(tmp_path, *options)
 
     def test_startup_accepts_a_supported_update_and_ignores_a_frozen_pd_model(self, tmp_path):
-        self._parse(tmp_path, "--update-weight-transfer-mode", "broadcast_packed", *self.IN_PLACE)
+        for mode in ("broadcast_packed", "p2p"):
+            self._parse(tmp_path, "--update-weight-transfer-mode", mode, *self.IN_PLACE)
         self._parse(tmp_path, "--update-weight-transfer-mode", "p2p", frozen_pd=True)
 
     @pytest.mark.parametrize("topology", [["--prefill-num-servers", "1"], ["--rollout-external-router-pd"]])
@@ -5792,12 +5798,13 @@ class TestPdWeightUpdateValidation:
             debug_rollout_only=False,
             debug_skip_weight_update=False,
             debug_train_only=False,
+            indep_dp=False,
             pause_generation_mode="in_place",
             update_weight_transfer_mode="broadcast",
         )
         return argparse.Namespace(**(values | overrides))
 
-    @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "tpu-sync", "ici", "http-lora"])
+    @pytest.mark.parametrize("mode", ["disk-delta", "tpu-sync", "ici", "http-lora"])
     def test_a_built_in_mode_that_does_not_declare_pd_is_rejected(self, mode):
         args = self._args(update_weight_transfer_mode=mode, http_lora_ship="tensors")
         with pytest.raises(AssertionError, match="does not support prefill-decode disaggregation"):
@@ -5812,13 +5819,20 @@ class TestPdWeightUpdateValidation:
                 check_pd_weight_update(args, self.PD)
 
     def test_colocated_runs_are_judged_by_cuda_ipc_not_by_the_unused_mode(self):
-        check_pd_weight_update(self._args(colocate=True, update_weight_transfer_mode="p2p"), self.PD)
+        check_pd_weight_update(self._args(colocate=True, update_weight_transfer_mode="disk-delta"), self.PD)
 
     @pytest.mark.parametrize("mode", ["retract", "abort"])
     def test_the_pause_mode_matters_only_when_weights_are_updated(self, mode):
         with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
             check_pd_weight_update(self._args(pause_generation_mode=mode), self.PD)
         check_pd_weight_update(self._args(pause_generation_mode=mode, debug_skip_weight_update=True), self.PD)
+
+    def test_one_trainer_cell_must_update_both_roles(self):
+        """Independent trainer cells split the engines of a protocol that can target some of them."""
+        with pytest.raises(AssertionError, match="--indep-dp"):
+            check_pd_weight_update(self._args(indep_dp=True, update_weight_transfer_mode="p2p"), self.PD)
+        check_pd_weight_update(self._args(indep_dp=True, update_weight_transfer_mode="broadcast"), self.PD)
+        check_pd_weight_update(self._args(indep_dp=True, update_weight_transfer_mode="p2p"), [WorkerType.REGULAR])
 
     @pytest.mark.parametrize("flag", ["debug_rollout_only", "debug_train_only"])
     def test_runs_that_send_no_weights_are_not_checked(self, flag):
@@ -5830,6 +5844,18 @@ class TestPdWeightUpdateValidation:
         )
         sglang = SimpleNamespace(weight_receiver_types=set(self.PD))
         arguments_module._check_pd_weight_update_args(args, sglang=sglang)
+
+
+@pytest.mark.parametrize("pp_size, frozen, accepted", [(1, False, True), (2, False, False), (2, True, True)])
+def test_p2p_refuses_pipelined_receivers_at_startup(pp_size: int, frozen: bool, accepted: bool) -> None:
+    """Without this, the run fails only after every engine has loaded its weights."""
+    group = ServerGroupConfig(
+        worker_type=WorkerType.REGULAR, num_gpus_per_engine=pp_size, pp_size=pp_size, needs_offload=False, overrides={}
+    )
+    model = ModelConfig(name="default", model_path="/m", server_groups=[group], update_weights=not frozen)
+    args = argparse.Namespace(update_weight_transfer_mode="p2p", debug_train_only=False, debug_rollout_only=False)
+    with contextlib.nullcontext() if accepted else pytest.raises(AssertionError, match="pp_size 1"):
+        arguments_module._check_p2p_pipeline_parallelism(args, sglang=SglangConfig(models=[model], base_args={}))
 
 
 class TestPerEngineStartupChecks:

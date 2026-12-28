@@ -126,6 +126,20 @@ class RolloutServer:
 
     @property
     @requires_lock
+    def publish_groups(self) -> list[frozenset[str]]:
+        """The cells grouped by their part in serving a request. A weight version is published only after a cell of every
+        group received it. Prefill and decode cells serve a request together; otherwise any one cell does."""
+        cells = self._cells_by_gpu_offset()
+        prefill, decode = (
+            frozenset(cell.meta.cell_id for cell in cells if cell.meta.worker_type == worker_type)
+            for worker_type in (WorkerType.PREFILL, WorkerType.DECODE)
+        )
+        if prefill and decode:
+            return [prefill, decode]
+        return [frozenset(cell.meta.cell_id for cell in cells)] if cells else []
+
+    @property
+    @requires_lock
     def normal_server_cells(self) -> dict[str, ServerCell]:
         return {cell_id: cell for cell_id, cell in self.all_server_cells.items() if not cell.is_errored}
 

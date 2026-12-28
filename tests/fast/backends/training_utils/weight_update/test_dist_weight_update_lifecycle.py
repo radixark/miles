@@ -139,7 +139,15 @@ def _make_updater(
         )
 
 
-def _run(updater: WeightUpdater, *, rank: int = 0, weight_version: int = 1) -> None:
+def _run(
+    updater: WeightUpdater,
+    *,
+    rank: int = 0,
+    weight_version: int = 1,
+    publish_groups: list[frozenset[str]] | None = None,
+) -> None:
+    if publish_groups is None:
+        publish_groups = [frozenset(updater.protocol.cell_updaters_of_cell_id)]
     with (
         patch(f"{_UPDATER_MODULE}.dist") as dist_mock,
         patch(f"{_UPDATER_MODULE}.get_gloo_group", return_value=MagicMock()),
@@ -147,7 +155,7 @@ def _run(updater: WeightUpdater, *, rank: int = 0, weight_version: int = 1) -> N
         dist_mock.get_rank.return_value = rank
         dist_mock.get_world_size.return_value = 1
         dist_mock.all_gather_object.side_effect = lambda results, value, group: results.__setitem__(0, value)
-        return updater.update_weights(weight_version=weight_version)
+        return updater.update_weights(weight_version=weight_version, publish_groups=publish_groups)
 
 
 def _phases(calls: list[tuple[int, str, dict]]) -> list[str]:
@@ -338,6 +346,52 @@ class TestPreparationFailure:
 
         updater.protocol.send_bucket.assert_not_called()
         updater.protocol.finalize.assert_not_called()
+
+
+class TestPublishGroups:
+    """Engine 0 is the only cell of its group; engine 1, and engine 2 if present, are the other group or its backup."""
+
+    @staticmethod
+    def _updater_and_cells(calls, engines):
+        updater = _make_updater(engines, pause_generation_mode="in_place", weight_update_ft=True)
+        updater.args = updater.args.model_copy(update={"colocate": False, "update_weight_transfer_mode": "p2p"})
+        return updater, list(updater.protocol.cell_updaters_of_cell_id.values())
+
+    @pytest.mark.parametrize("lost", [0, 1])
+    def test_losing_a_group_before_publication_publishes_and_resumes_nothing(self, lost):
+        calls = []
+        engines = _make_engines(calls, failing_method="end_weight_update", failing_engine_index=lost)
+        updater, cells = self._updater_and_cells(calls, engines)
+        _run(updater, publish_groups=[frozenset({cell.cell_id}) for cell in cells])
+        assert all(cell.is_errored for cell in cells)
+        assert not _engines_called(calls, "update_weight_version")
+        assert not _engines_called(calls, "continue_generation")
+
+    @pytest.mark.parametrize("has_backup", [False, True])
+    def test_decode_resumes_only_if_a_prefill_published_the_version(self, has_backup):
+        """The only prefill can fail while publishing, after the session closed on both roles."""
+        calls = []
+        engines = _make_engines(calls, failing_method="update_weight_version", failing_engine_index=0)
+        if has_backup:
+            engines.append(_RecordingApiClient(calls, 2))
+        updater, cells = self._updater_and_cells(calls, engines)
+        decode = frozenset({cells[1].cell_id})
+        prefill = frozenset(cell.cell_id for cell in cells) - decode
+
+        _run(updater, publish_groups=[prefill, decode])
+
+        assert cells[0].is_errored
+        assert not cells[1].is_errored
+        assert _engines_called(calls, "update_weight_version") == ([1, 2] if has_backup else [1])
+        assert _engines_called(calls, "continue_generation") == ([1, 2] if has_backup else [])
+
+    def test_one_group_publishes_from_whichever_cell_is_left(self):
+        calls = []
+        engines = _make_engines(calls, failing_method="end_weight_update", failing_engine_index=0)
+        updater, cells = self._updater_and_cells(calls, engines)
+        _run(updater)
+        assert [cell.is_errored for cell in cells] == [True, False]
+        assert _engines_called(calls, "continue_generation") == [1]
 
 
 class TestFinalizationFailure:

@@ -1173,7 +1173,9 @@ class MegatronTrainRayActor(TrainRayActor):
                     snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
                 )
             ):
-                self.weight_updater.update_weights(weight_version=weight_version, export_dir=export_dir)
+                self.weight_updater.update_weights(
+                    weight_version=weight_version, publish_groups=info.publish_groups, export_dir=export_dir
+                )
             print_memory("after update_weights")
 
             cell_updaters = self.weight_updater.protocol.cell_updaters_of_cell_id

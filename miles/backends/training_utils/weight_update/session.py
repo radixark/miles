@@ -1,13 +1,13 @@
 """Engine-side RPCs for a weight-update session.
 
-The session frame is: pause -> begin -> (transfer) -> set version -> end ->
+The session frame is: pause -> begin -> (transfer) -> end -> set version ->
 resume. Callers gate driver-only calls (typically global rank 0) themselves.
 """
 
 import asyncio
 import logging
 from argparse import Namespace
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
@@ -122,6 +122,36 @@ def end_weight_update(
             updater.mark_errored(
                 RuntimeError(f"end_weight_update failed on a rollout engine: {result.get('message')}")
             )
+
+
+def can_publish(publish_groups: Sequence[frozenset[str]], failed_cell_ids: Collection[str]) -> bool:
+    """Whether every publish group has a cell that received the update. A request passes through one cell of each
+    group, so a version that reached only some of them would serve it with two sets of weights."""
+    return all(group.difference(failed_cell_ids) for group in publish_groups)
+
+
+def publish_and_resume(
+    args: Namespace,
+    cell_updaters: Sequence[_RolloutCellUpdater],
+    *,
+    weight_version: int,
+    publish_groups: Sequence[frozenset[str]],
+) -> None:
+    """Publish the version of a closed session and resume generation, or fail every cell if a group has lost all of
+    its own. The controller sees the same groups and rejects the update."""
+
+    def reached_every_group() -> bool:
+        return can_publish(publish_groups, [updater.cell_id for updater in cell_updaters if updater.is_errored])
+
+    if not reached_every_group():
+        for updater in cell_updaters:
+            if not updater.is_errored:
+                updater.mark_errored(RuntimeError("no cell of another publish group received the weights"))
+        return
+    set_weight_version(cell_updaters, weight_version)
+    # Publishing can lose the last cell of a group too; the others must then not resume with the new version.
+    if reached_every_group():
+        maybe_resume_engines(args, cell_updaters)
 
 
 def register_lora_adapter(
