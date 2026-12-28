@@ -28,8 +28,6 @@ def packed_positions(cu_seqlens: Tensor, total: int) -> Tensor:
     return idx - starts[seg]
 
 
-
-
 class Qwen38NextQSAIndexer(MegatronModule):
     """Selects the sparse-attention budget for one full-attention layer."""
 

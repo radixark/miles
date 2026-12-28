@@ -1,9 +1,9 @@
 import importlib.util
 import json
 import os
-import threading
 import re
 import sys
+import threading
 from argparse import Namespace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -1625,6 +1625,8 @@ def test_qwen3_8_next_rejects_pipeline_parallelism():
     config = SimpleNamespace(parallelism=ParallelismConfig(pipeline_parallel_degree=2), hf_assets_path=None)
     with pytest.raises(NotImplementedError, match="pipeline parallelism"):
         spec.model.update_from_config(config=config)
+
+
 @pytest.mark.parametrize("gather_pp", [True, False])
 def test_a_pipeline_stage_without_mla_layers_streams_past_the_q_lora_group(gather_pp):
     """A stage that streams only its own layers may hold none of a group's members (an all-KDA GLM-5.3 stage)."""

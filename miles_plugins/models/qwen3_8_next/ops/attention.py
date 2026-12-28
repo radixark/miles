@@ -13,7 +13,7 @@ from torch import Tensor
 
 from miles.kernels.attention.qsa import qsa_block_sparse_attention, qsa_sparse_attention
 from miles.kernels.quant.fake_quant import fake_quant_compressed_kv
-from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import PackedBlockLayout, Qwen38NextQSAIndexer, packed_positions
+from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import Qwen38NextQSAIndexer, packed_positions
 from miles_plugins.models.qwen3_8_next.ops.qsa_selection import build_block_form, merge_tail_and_clip
 
 
