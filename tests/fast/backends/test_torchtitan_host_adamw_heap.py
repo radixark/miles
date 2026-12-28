@@ -10,11 +10,14 @@ from miles.backends.torchtitan_utils import host_adamw  # noqa: E402
 
 def _stepped_optimizer(monkeypatch, steps: int) -> list[str]:
     calls: list[str] = []
-    monkeypatch.setattr(host_adamw, "_return_freed_heap", lambda: calls.append("return"))
+    param = torch.nn.Parameter(torch.ones(4))
+    # "return" only once the step has written the updated param back
+    monkeypatch.setattr(
+        host_adamw, "_return_freed_heap", lambda: calls.append("early" if bool((param == 1).all()) else "return")
+    )
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda *args, **kwargs: None)
     empty = torch.empty
     monkeypatch.setattr(torch, "empty", lambda *args, pin_memory=False, **kwargs: empty(*args, **kwargs))
-    param = torch.nn.Parameter(torch.ones(4))
     optimizer = torch.optim.AdamW([param], lr=0.1)
     host_adamw.HostAdamW(optimizer)
     for _ in range(steps):

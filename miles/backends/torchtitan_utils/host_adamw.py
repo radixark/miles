@@ -30,7 +30,7 @@ def _as_param_dtensor(local: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
 
 
 def _return_freed_heap() -> None:
-    """Collect garbage and hand glibc's freed heap back to the OS; a no-op on another libc."""
+    """Collect garbage, then hand glibc's freed heap back to the OS (skipped without glibc's malloc_trim)."""
     gc.collect()
     try:
         malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
@@ -53,9 +53,9 @@ class HostAdamW:
         self.state = {p: self._host_state(p) for p in self.params}
         self.masters: dict[torch.Tensor, torch.Tensor] = {}
         self.host: torch.optim.AdamW | None = None
-        self._returned_first_step_heap = False
         optimizer.step = self.step
         optimizer.load_state_dict = self.load_state_dict
+        self._returned_first_step_heap = False
 
     def _host_state(self, param: torch.Tensor) -> dict[str, torch.Tensor]:
         local = _local(param)
