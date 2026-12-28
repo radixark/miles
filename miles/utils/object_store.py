@@ -1,15 +1,31 @@
+from __future__ import annotations
+
+import base64
+import json
+import logging
 import os
 from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
 from types import TracebackType
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import ray
 
-from miles.utils.ray_utils import Box
+try:  # ray 2.59 removed the API that force-frees an object pinned by a serialized reference
+    from ray._private.internal_api import free as _ray_free
+except ImportError:
+    _ray_free = None
+from pydantic import AfterValidator, ConfigDict, Field, PlainSerializer
+
+from miles.utils.object_store_config import ObjectStoreBackend as ObjectStoreBackend
+from miles.utils.object_store_config import compute_mooncake_store_config
+from miles.utils.pydantic_utils import StrictBaseModel
+from miles.utils.retry_utils import retry_until_deadline_sync
+from miles.utils.workers.types import WorkerCommBackend
+
+logger = logging.getLogger(__name__)
 
 _MOONCAKE_IMPORT_ERROR: ImportError | None = None
 
@@ -27,12 +43,9 @@ except ImportError as exc:
 
 # ============================== types ==============================
 
-StoreObjectRef = Box
 
-
-class ObjectStoreBackend(Enum):
-    RAY = "ray"
-    MOONCAKE = "mooncake"
+class _BaseStoreObjectRef(StrictBaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
 
 @dataclass(frozen=True)
@@ -64,28 +77,28 @@ class ObjectStoreGetResult:
 
 # ============================ singleton ============================
 
-_INSTANCE: "BaseObjectStore | None" = None
+_INSTANCE: BaseObjectStore | None = None
 
 
-def init_instance(args: Namespace, *, contribute_segment: bool | None = None) -> "BaseObjectStore":
+def init_instance(args: Namespace, *, contribute_segment: bool | None = None) -> BaseObjectStore:
     global _INSTANCE
     assert _INSTANCE is None, "object store instance is already initialized"
     _INSTANCE = _create_instance(args, contribute_segment=contribute_segment)
     return _INSTANCE
 
 
-def get_instance() -> "BaseObjectStore":
+def get_instance() -> BaseObjectStore:
     assert _INSTANCE is not None, "object store instance is not initialized; call init_instance first"
     return _INSTANCE
 
 
-def _create_instance(args: Namespace, *, contribute_segment: bool | None) -> "BaseObjectStore":
+def _create_instance(args: Namespace, *, contribute_segment: bool | None) -> BaseObjectStore:
     backend = ObjectStoreBackend(args.object_store_backend)
     if backend == ObjectStoreBackend.MOONCAKE:
         if contribute_segment is None:
             contribute_segment = _default_contribute_segment()
         return MooncakeObjectStore(args, contribute_segment=contribute_segment)
-    return RayObjectStore()
+    return RayObjectStore(frees_objects=WorkerCommBackend(args.worker_comm_backend) == WorkerCommBackend.RPC)
 
 
 def _default_contribute_segment() -> bool:
@@ -113,15 +126,42 @@ class BaseObjectStore(ABC):
 # ============================ ray backend ==========================
 
 
+def _decode_ray_object_ref(payload: str) -> ray.ObjectRef:
+    return ray.cloudpickle.loads(base64.b64decode(payload))
+
+
+def _encode_ray_object_ref(payload: ray.ObjectRef) -> str:
+    return base64.b64encode(ray.cloudpickle.dumps(payload)).decode()
+
+
+class _RayStoreObjectRef(_BaseStoreObjectRef):
+    backend: Literal[ObjectStoreBackend.RAY.value] = ObjectStoreBackend.RAY.value
+
+    payload: Annotated[
+        ray.ObjectRef | Annotated[str, AfterValidator(_decode_ray_object_ref)],
+        PlainSerializer(_encode_ray_object_ref, return_type=str),
+    ]
+
+
 class RayObjectStore(BaseObjectStore):
+    def __init__(self, *, frees_objects: bool) -> None:
+        self._frees_objects = frees_objects
+
     def put(self, value: Any, value_spec: dict[str, ValueSpec] | None = None) -> StoreObjectRef:
-        return Box(ray.put(value))
+        return _RayStoreObjectRef(payload=ray.put(value))
 
     def get(self, ref: StoreObjectRef) -> ObjectStoreGetResult:
-        return ObjectStoreGetResult(value=ray.get(ref.inner), release_fn=_release_noop)
+        return ObjectStoreGetResult(value=ray.get(ref.payload), release_fn=_release_noop)
 
     def remove(self, ref: StoreObjectRef) -> None:
-        pass
+        if not self._frees_objects:
+            return
+        if _ray_free is None:
+            raise RuntimeError(
+                "this ray (>= 2.59) removed ray._private.internal_api.free, so an object pinned by a "
+                "serialized reference cannot be released by hand; pin ray < 2.59 for the rpc object wire"
+            )
+        _ray_free([ref.payload])
 
 
 def _release_noop(value: Any) -> None:
@@ -129,6 +169,24 @@ def _release_noop(value: Any) -> None:
 
 
 # ========================= mooncake backend ========================
+
+
+class _MooncakeStoreObjectRef(_BaseStoreObjectRef):
+    backend: Literal[ObjectStoreBackend.MOONCAKE.value] = ObjectStoreBackend.MOONCAKE.value
+
+    payload: Any
+
+
+# A segment whose client died stays allocatable and readable until Mooncake marks the client offline
+# (10 s active plus 20 s suspected, the master's defaults), and a transfer to it waits out the 60 s
+# transfer timeout; a put or a replicated read retries past both. Over TCP a transfer that first has to
+# connect to the vanished peer waits out the kernel's SYN retries instead, minutes on its own, which the
+# retry window outlasts because it opens at the first failure.
+_TRANSFER_RETRY_SECONDS = 120.0
+
+# The Mooncake master's pod can still be pulling its image when a process starts, so setup retries for 10 minutes.
+_SETUP_RETRY_SECONDS = 600.0
+_SETUP_FAILED = "Mooncake store setup failed: "
 
 
 class MooncakeObjectStore(BaseObjectStore):
@@ -140,29 +198,43 @@ class MooncakeObjectStore(BaseObjectStore):
         if self._replica_num < 1:
             raise ValueError("--mooncake-replica-num must be >= 1")
 
-        store = MooncakeDistributedStore()
-        setup_error = store.setup(_mooncake_store_config(self._init_kwargs, contribute_segment=contribute_segment))
-        if setup_error:
-            raise RuntimeError(f"Mooncake store setup failed: {setup_error}")
+        store_config = compute_mooncake_store_config(self._init_kwargs, contribute_segment=contribute_segment)
+        store = retry_until_deadline_sync(
+            lambda: _setup_mooncake_store(store_config),
+            total_seconds=_SETUP_RETRY_SECONDS,
+            retry_if=lambda error: str(error).startswith(_SETUP_FAILED),
+        )
         self._transfer = MooncakeBundleTransfer(store, key_prefix="miles-object-store")
 
     def put(self, value: Any, value_spec: dict[str, ValueSpec] | None = None) -> StoreObjectRef:
-        ref = self._transfer.put(
-            value,
-            type="dict",
-            namespace="miles",
-            chunk_bytes=self._init_kwargs.get("chunk_bytes"),
-            config=self._replicate_config(),
-            field_schemas=_field_schemas_for_value(value, value_spec),
+        # A put that cannot reach its segment is revoked, and the retry allocates anew, so it retries
+        # whatever the replica count.
+        ref = retry_until_deadline_sync(
+            lambda: self._transfer.put(
+                value,
+                type="dict",
+                namespace="miles",
+                chunk_bytes=self._init_kwargs.get("chunk_bytes"),
+                config=self._replicate_config(),
+                field_schemas=_field_schemas_for_value(value, value_spec),
+            ),
+            total_seconds=_TRANSFER_RETRY_SECONDS,
+            retry_if=_is_mooncake_transfer_error,
         )
-        return Box(export_ref(ref))
+        return _MooncakeStoreObjectRef(payload=export_ref(ref))
 
     def get(self, ref: StoreObjectRef) -> ObjectStoreGetResult:
-        value = self._transfer.get(import_ref(ref.inner), type="dict")
+        remote_ref = import_ref(ref.payload)
+        # A read retries only where another replica can serve it: a sole replica that is lost stays lost.
+        value = retry_until_deadline_sync(
+            lambda: self._transfer.get(remote_ref, type="dict"),
+            total_seconds=_TRANSFER_RETRY_SECONDS,
+            retry_if=lambda error: self._replica_num > 1 and _is_mooncake_transfer_error(error),
+        )
         return ObjectStoreGetResult(value=value, release_fn=MooncakeBundleTransfer.release_result)
 
     def remove(self, ref: StoreObjectRef) -> None:
-        self._transfer.cleanup_dataproto(import_ref(ref.inner))
+        self._transfer.cleanup_dataproto(import_ref(ref.payload))
 
     def _replicate_config(self) -> Any:
         if self._replica_num == 1:
@@ -170,6 +242,26 @@ class MooncakeObjectStore(BaseObjectStore):
         config = ReplicateConfig()
         config.replica_num = self._replica_num
         return config
+
+
+def _setup_mooncake_store(store_config: dict[str, Any]) -> Any:
+    # Every attempt gets a fresh store, since a store whose setup failed is not known to be reusable.
+    store = MooncakeDistributedStore()
+    if setup_error := store.setup(store_config):
+        raise RuntimeError(f"{_SETUP_FAILED}{setup_error}")
+    return store
+
+
+def _is_mooncake_transfer_error(error: Exception) -> bool:
+    if isinstance(error, json.JSONDecodeError):
+        return error.doc == ""
+    if not isinstance(error, RuntimeError):
+        return False
+    message = str(error)
+    return (
+        message.startswith(("get_into_ranges failed for ", "batch_get_into failed for "))
+        and message.endswith(("got -800", "got -703"))
+    ) or (message.startswith(("put failed for ", "batch_put_from failed for ")) and message.endswith(": -800"))
 
 
 def _check_mooncake_available() -> None:
@@ -194,38 +286,4 @@ def _field_schemas_for_value(value: Any, value_spec: dict[str, ValueSpec] | None
     }
 
 
-def _mooncake_store_config(init_kwargs: dict[str, Any], *, contribute_segment: bool) -> dict[str, Any]:
-    return {
-        "local_hostname": str(
-            init_kwargs.get("local_hostname") or os.getenv("MOONCAKE_LOCAL_HOSTNAME") or _local_hostname()
-        ),
-        "metadata_server": str(
-            init_kwargs.get("metadata_server") or os.getenv("MOONCAKE_TE_META_DATA_SERVER", "P2PHANDSHAKE")
-        ),
-        "local_buffer_size": _parse_size(
-            init_kwargs.get("local_buffer_size", os.getenv("MOONCAKE_LOCAL_BUFFER_SIZE", 32 * 1024**3))
-        ),
-        "protocol": str(init_kwargs.get("protocol") or os.getenv("MOONCAKE_PROTOCOL", "rdma")),
-        "rdma_devices": str(init_kwargs.get("device_name") or os.getenv("MOONCAKE_DEVICE", "")),
-        "master_server_addr": str(init_kwargs.get("master_server_address") or os.getenv("MOONCAKE_MASTER", "")),
-        "global_segment_size": (
-            _parse_size(init_kwargs.get("global_segment_size", os.getenv("MOONCAKE_GLOBAL_SEGMENT_SIZE", 8 * 1024**3)))
-            if contribute_segment
-            else 0
-        ),
-    }
-
-
-def _parse_size(value: Any) -> int:
-    if isinstance(value, int):
-        return value
-    text = str(value).strip().lower()
-    units = {"kb": 1024, "mb": 1024**2, "gb": 1024**3, "k": 1024, "m": 1024**2, "g": 1024**3}
-    for suffix, multiplier in units.items():
-        if text.endswith(suffix):
-            return int(float(text[: -len(suffix)]) * multiplier)
-    return int(text)
-
-
-def _local_hostname() -> str:
-    return ray.util.get_node_ip_address()
+StoreObjectRef = Annotated[_RayStoreObjectRef | _MooncakeStoreObjectRef, Field(discriminator="backend")]

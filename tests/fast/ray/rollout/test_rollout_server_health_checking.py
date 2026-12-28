@@ -1,22 +1,27 @@
 from types import SimpleNamespace
 
 import pytest
-from tests.fast.ray.rollout.conftest import make_args, track_server_cell
+from tests.fast.ray.rollout.conftest import make_args, make_serving_registry, track_server_cell
 
 from miles.ray.rollout import server_cell as server_cell_module
-from miles.ray.rollout.cell_state import CellAddrInfo
 from miles.ray.rollout.rollout_server import RolloutServer
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.utils.context_lock import ContextLock
 from miles.utils.ft_utils.health_checker import ActiveAndEpoch, NoopHealthChecker, SimpleHealthChecker
+from miles.utils.workers.launch_gate import GATE_PORT_NAME
+from miles.utils.workers.worker_spec import HostAndPort, NamedHostAndPorts
 
 pytestmark = pytest.mark.usefixtures("dispose_tracked_server_cells")
 
-_ADDR_INFO = CellAddrInfo(
-    server_url="http://10.0.0.1:30000",
-    bootstrap_port=None,
-    gate_url="http://10.0.0.1:13000",
-)
+_ADDRS: NamedHostAndPorts = {
+    "primary": HostAndPort(host="10.0.0.1", port=30000),
+    GATE_PORT_NAME: HostAndPort(host="10.0.0.1", port=13000),
+}
+
+
+class _StubProvider:
+    async def get_addrs(self, worker_name: str) -> NamedHostAndPorts:
+        return _ADDRS
 
 
 def _make_meta(cell_id: str = "cell-0", **overrides) -> ServerCellMetadata:
@@ -31,6 +36,7 @@ def _make_meta(cell_id: str = "cell-0", **overrides) -> ServerCellMetadata:
             "worker_name": f"{cell_id}-0",
             "needs_offload": False,
             "update_weights": True,
+            "health_check_timeout_seconds": 20,
             "workers_hash": "pseudo-hash-0",
             **overrides,
         }
@@ -39,9 +45,11 @@ def _make_meta(cell_id: str = "cell-0", **overrides) -> ServerCellMetadata:
 
 def _make_server(*, ft_components=("rollout",), **overrides) -> RolloutServer:
     return RolloutServer(
-        server_cells={},
+        serving_registry=make_serving_registry(),
+        all_server_cells={},
         args=make_args(colocate=True, ft_components=list(ft_components)),
         context_lock=ContextLock("InferenceController"),
+        engine_provider=_StubProvider(),
         **overrides,
     )
 
@@ -51,8 +59,9 @@ def _make_cell(*, global_activeness=None, router=None, **meta_overrides) -> Serv
         ServerCell(
             args=make_args(ft_components=["rollout"]),
             meta=_make_meta(**meta_overrides),
-            router_api_client=router or SimpleNamespace(),
-            global_health_checker_activeness=global_activeness or (lambda: ActiveAndEpoch(active=True, epoch=0)),
+            serving_registry=make_serving_registry(router),
+            provider=_StubProvider(),
+            health_checker_activeness=global_activeness or (lambda: ActiveAndEpoch(active=True, epoch=0)),
         )
     )
 
@@ -64,15 +73,15 @@ def _stub_network(monkeypatch, *, ready: bool = True) -> None:
     async def _probe(server_url: str, api_key, timeout: float = 5.0) -> bool:
         return ready
 
-    async def _compute_addr_info(self) -> CellAddrInfo:
-        return _ADDR_INFO
+    async def _report_env(*args, **kwargs) -> None:
+        pass
 
     monkeypatch.setattr(server_cell_module, "activate_launch_gate", _activate)
     monkeypatch.setattr(server_cell_module, "probe_server_healthy", _probe)
-    monkeypatch.setattr(ServerCell, "_compute_addr_info", _compute_addr_info)
+    monkeypatch.setattr(server_cell_module.EngineEnvReporter, "report_if_due", _report_env)
 
 
-async def _noop_add_worker(**kwargs) -> None:
+async def _noop_router_call(**kwargs) -> None:
     pass
 
 
@@ -105,7 +114,10 @@ class TestHealthCheckerActiveness:
     async def test_a_cell_that_skips_pending_weights_is_probed(self, monkeypatch):
         """A frozen model goes straight to serving, and an unwatched serving cell is a hole in FT."""
         _stub_network(monkeypatch)
-        cell = _make_cell(router=SimpleNamespace(add_worker=_noop_add_worker), update_weights=False)
+        cell = _make_cell(
+            router=SimpleNamespace(add_worker=_noop_router_call, remove_worker=_noop_router_call),
+            update_weights=False,
+        )
 
         await cell.init()
         await cell.tick()
@@ -146,19 +158,20 @@ class TestAddCellHealthChecker:
         async with srv.context_lock:
             await srv.add_cell(_make_meta(needs_offload=True))
 
-            checker = srv.server_cells["cell-0"]._health_checker
+            checker = srv.all_server_cells["cell-0"]._health_checker
             assert isinstance(checker, SimpleHealthChecker)
             assert checker._task is not None
             await srv.dispose()
 
     async def test_a_cell_added_mid_window_does_not_probe(self):
         """The window releases the lock, so reconcile can add a cell while probing is paused."""
-        srv = _make_server(global_health_checker_activeness=lambda: ActiveAndEpoch(active=False, epoch=0))
+        srv = _make_server()
+        srv.health_checker_activeness.bump_active(False)
 
         async with srv.context_lock:
             await srv.add_cell(_make_meta(needs_offload=True))
 
-            assert not srv.server_cells["cell-0"]._get_health_checker_active_and_epoch().active
+            assert not srv.all_server_cells["cell-0"]._get_health_checker_active_and_epoch().active
             await srv.dispose()
 
     async def test_no_checker_is_created_without_rollout_fault_tolerance(self):
@@ -168,7 +181,7 @@ class TestAddCellHealthChecker:
         async with srv.context_lock:
             await srv.add_cell(_make_meta(needs_offload=True))
 
-            assert isinstance(srv.server_cells["cell-0"]._health_checker, NoopHealthChecker)
+            assert isinstance(srv.all_server_cells["cell-0"]._health_checker, NoopHealthChecker)
             await srv.dispose()
 
 

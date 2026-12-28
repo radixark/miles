@@ -18,11 +18,17 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any
 
+from miles.utils.workers.types import ClusterBackend
+
 logger = logging.getLogger(__name__)
 
 
 class TrackingBackend(ABC):
     # Interface every logging backend must satisfy.
+
+    @classmethod
+    def is_supported(cls, args) -> bool:
+        return True
 
     @abstractmethod
     def init(self, args, *, primary: bool = True, **kwargs) -> None: ...
@@ -99,10 +105,13 @@ class TensorboardBackend(TrackingBackend):
 
 
 class MlflowBackend(TrackingBackend):
+    def __init__(self) -> None:
+        self._primary = True
 
     def init(self, args, *, primary: bool = True, **kwargs) -> None:
         from . import mlflow_utils
 
+        self._primary = primary
         mlflow_utils.init_mlflow(args, primary=primary, **kwargs)
 
     def log(self, metrics: dict[str, Any], step: int | None = None, **kwargs) -> None:
@@ -111,6 +120,9 @@ class MlflowBackend(TrackingBackend):
         mlflow_utils.log_metrics(metrics, step=step)
 
     def finish(self) -> None:
+        # A secondary attached to the primary's run, and end_run would mark that shared run finished on the server.
+        if not self._primary:
+            return
         from . import mlflow_utils
 
         mlflow_utils.finish()
@@ -119,6 +131,10 @@ class MlflowBackend(TrackingBackend):
 class PrometheusBackend(TrackingBackend):
     # Wraps the existing Ray-actor based prometheus collector. The actor lifetime is
     # tied to the Ray job, so finish() is intentionally a no-op.
+
+    @classmethod
+    def is_supported(cls, args) -> bool:
+        return ClusterBackend(args.cluster_backend).provides_ray_cluster()
 
     def init(self, args, *, primary: bool = True, **kwargs) -> None:
         from .prometheus_utils import init_prometheus
@@ -139,26 +155,6 @@ class PrometheusBackend(TrackingBackend):
         return
 
 
-class MilesDashboardBackend(TrackingBackend):
-    # Live dashboard collection (see miles/dashboard). Lazy imports keep the
-    # dashboard package out of processes that never enable it.
-
-    def init(self, args, *, primary: bool = True, **kwargs) -> None:
-        from miles.dashboard.backend import init_dashboard
-
-        init_dashboard(args, primary=primary, **kwargs)
-
-    def log(self, metrics: dict[str, Any], step: int | None = None, *, step_key: str | None = None, **kwargs) -> None:
-        from miles.dashboard.backend import dashboard_log
-
-        dashboard_log(metrics, step=step, step_key=step_key)
-
-    def finish(self) -> None:
-        from miles.dashboard.backend import finish_dashboard
-
-        finish_dashboard()
-
-
 class TrackingManager:
     # Initializes and logs to every enabled backend; used internally by ``tracking_utils``.
 
@@ -168,11 +164,15 @@ class TrackingManager:
 
     def init(self, args, *, primary: bool = True, **kwargs) -> None:
         for name, (cls, flag) in self._registry.items():
-            if getattr(args, flag, False):
-                logger.info("Initialising tracking backend: %s", name)
-                backend = cls()
-                backend.init(args, primary=primary, **kwargs)
-                self._backends.append(backend)
+            if not getattr(args, flag, False):  # config-access-exempt: attribute selected at runtime from flag
+                continue
+            if not cls.is_supported(args):
+                logger.warning("Skipping tracking backend %s: unsupported on this cluster backend", name)
+                continue
+            logger.info("Initialising tracking backend: %s", name)
+            backend = cls()
+            backend.init(args, primary=primary, **kwargs)
+            self._backends.append(backend)
 
     def log(self, metrics: dict[str, Any], step: int | None = None, step_key: str | None = None) -> None:
         for backend in self._backends:

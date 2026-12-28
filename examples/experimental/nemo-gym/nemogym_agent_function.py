@@ -10,7 +10,7 @@ miles calls ``run`` once per sample via
 Each call POSTs the task to the NeMo Gym agent server's ``/run`` endpoint,
 handing over the session's OpenAI-compatible URL as ``policy_base_url``.
 NeMo Gym runs mini-swe-agent v2 in a ``nemo_gym.sandbox`` container (docker /
-daytona / apptainer / ecs_fargate / opensandbox providers) against that URL,
+daytona / e2b / apptainer / ecs_fargate / opensandbox providers) against that URL,
 so every model call goes through miles' session server and is recorded
 losslessly (token ids + logprobs + loss masks) — no re-tokenization.
 
@@ -25,9 +25,6 @@ Env vars:
   NEMO_GYM_RUN_TIMEOUT  hard wall-clock cap in seconds for one /run call
                  (default: 3600). SWE episodes pull per-task docker images on
                  first use, which can dominate early rollouts.
-  MILES_ROUTER_EXTERNAL_HOST  optional host rewrite for the session URL when
-                 the NeMo Gym server cannot resolve the trainer's hostname
-                 (e.g. it runs outside the trainer's docker network).
 """
 
 import asyncio
@@ -37,7 +34,8 @@ import random
 from typing import Any
 
 import httpx
-from miles.rollout.agentic.session import resolve_session_url
+
+from miles.rollout.agentic.session import openai_session_url
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +86,7 @@ async def run(
     prompt: Any,
     request_kwargs: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    api_key: str | None = None,
     **kwargs,
 ) -> dict[str, Any] | None:
     """Run one task instance via the NeMo Gym mini_swe_agent_2 server.
@@ -112,8 +111,10 @@ async def run(
     request: dict[str, Any] = {
         **metadata,
         "responses_create_params": build_responses_create_params(request_kwargs),
-        "policy_base_url": resolve_session_url(base_url),
+        "policy_base_url": openai_session_url(base_url),
     }
+    if api_key:
+        request["policy_api_key"] = api_key
 
     try:
         response = await asyncio.wait_for(

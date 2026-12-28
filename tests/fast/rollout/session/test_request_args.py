@@ -7,9 +7,18 @@ import pytest
 from tests.fast.fixtures.session_fixtures import make_session_server_config
 
 from miles.rollout.session.errors import MessageValidationError
-from miles.rollout.session.request_args import filter_turn_args, prepare_chat_request, resolve_request_args_by_config
+from miles.rollout.session.request_args import (
+    ClientResponseIntent,
+    apply_session_sampling_defaults,
+    filter_turn_args,
+    fit_reply_to_max_seq_len,
+    parse_chat_request,
+    prepare_chat_request,
+    resolve_request_args_by_config,
+)
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer, extract_template_args
-from miles.utils.lora import LORA_ADAPTER_NAME
+from miles.utils.lora.utils import LORA_ADAPTER_NAME
+from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, REPLAY_LAYER_SPLITS_KEY
 
 
 class TestResolveRequestArgsByConfig:
@@ -32,13 +41,31 @@ class TestResolveRequestArgsByConfig:
         assert list(wire)[:4] == ["model", "temperature", "unknown", "messages"]
         assert wire is request_args
 
+    @pytest.mark.parametrize(
+        "client_args, expected",
+        [
+            ({}, ClientResponseIntent(stream=False, logprobs=False)),
+            ({"logprobs": True, "stream": True}, ClientResponseIntent(stream=True, logprobs=True)),
+            ({"logprobs": False}, ClientResponseIntent(stream=False, logprobs=False)),
+        ],
+        ids=["omitted", "both-asked", "explicit-false"],
+    )
+    def test_response_intent_keeps_the_client_values_the_backend_request_overrides(self, client_args, expected):
+        wire, intent = resolve_request_args_by_config(dict(client_args), make_session_server_config())
+
+        assert wire["logprobs"] is True and wire["return_meta_info"] is True and "stream" not in wire
+        assert intent == expected
+
     def test_replay_flags_follow_the_launch_flags(self):
         config = make_session_server_config(use_rollout_routing_replay=True, use_rollout_indexer_replay=True)
         wire, _ = resolve_request_args_by_config({"return_routed_experts": False}, config)
         assert wire["return_routed_experts"] is True
         assert wire["return_indexer_topk"] is True
 
-    @pytest.mark.parametrize("field", ["input_ids", "routed_experts_start_len", "logprob_start_len", "lora_path"])
+    @pytest.mark.parametrize(
+        "field",
+        ["input_ids", "routed_experts_start_len", "routed_experts_session_key", "logprob_start_len", "lora_path"],
+    )
     def test_client_tito_control_fields_are_rejected(self, field):
         with pytest.raises(MessageValidationError, match=f"{field}="):
             resolve_request_args_by_config({field: 1}, make_session_server_config())
@@ -72,9 +99,18 @@ class TestResolveRequestArgsByConfig:
                 {"input_ids": [1], "chat_template_kwargs": "oops"}, make_session_server_config()
             )
 
-    @pytest.mark.parametrize("field", ["input_ids", "routed_experts_start_len", "logprob_start_len", "lora_path"])
+    @pytest.mark.parametrize(
+        "field",
+        ["input_ids", "routed_experts_start_len", "routed_experts_session_key", "logprob_start_len", "lora_path"],
+    )
     def test_null_control_fields_are_removed(self, field):
         wire, _ = resolve_request_args_by_config({field: None}, make_session_server_config())
+        assert field not in wire
+
+    @pytest.mark.parametrize("field", ["routed_experts_start_len", "routed_experts_session_key"])
+    def test_evaluation_drops_client_replay_fields(self, field):
+        """Evaluation never replays, so a client's replay field is dropped instead of refused."""
+        wire, _ = resolve_request_args_by_config({field: 1}, make_session_server_config(), evaluation=True)
         assert field not in wire
 
     def test_selected_lora_path_is_accepted(self):
@@ -106,6 +142,74 @@ class TestPrepareChatRequest:
         assert prepared.body["tools"] == self.TOOLS
         assert prepared.body["chat_template_kwargs"] == {"enable_thinking": True}
         assert prepared.body["logprobs"] is True  # resolve_request_args_by_config ran on the same body
+
+    def test_sampling_replay_uses_session_defaults_and_keeps_request_filters(self):
+        prepared = prepare_chat_request(
+            {"top_p": 0.8, "custom_params": {"caller_option": "kept"}},
+            self._tito(),
+            config=make_session_server_config(),
+            turn_args=None,
+            sampling_defaults={"temperature": 0.7, "top_p": 0.95, "top_k": 32},
+            sampling_support_replay=True,
+        )
+
+        assert prepared.body["return_sampling_mask"] is True
+        assert prepared.body["temperature"] == 0.7
+        assert prepared.body["top_p"] == 0.8
+        assert prepared.body["top_k"] == 32
+        assert prepared.body["custom_params"] == {"caller_option": "kept"}
+
+    def test_sampling_replay_cannot_be_disabled_by_a_request(self):
+        prepared = prepare_chat_request(
+            {"return_sampling_mask": False},
+            self._tito(),
+            config=make_session_server_config(),
+            turn_args=None,
+            sampling_defaults={"temperature": 0.7, "top_p": 0.95, "top_k": 32},
+            sampling_support_replay=True,
+        )
+
+        assert prepared.body["return_sampling_mask"] is True
+
+    @pytest.mark.parametrize(
+        ("store", "routed_experts", "evaluation", "expected"),
+        [
+            (True, True, False, True),
+            (True, True, True, False),
+            (True, False, False, False),
+            (False, True, False, False),
+        ],
+        ids=["training-replay", "evaluation", "no-replay-field", "switch-off"],
+    )
+    def test_the_output_store_follows_the_launch_and_replaces_the_client_value(
+        self, store, routed_experts, evaluation, expected
+    ):
+        config = make_session_server_config(
+            use_rollout_routing_replay=routed_experts,
+            output_store_backend_config={"master_server_address": "unused"} if store else None,
+            replay_layer_splits=[12, 24, 36],
+        )
+
+        prepared = prepare_chat_request(
+            {OUTPUT_STORE_REQUEST_KEY: not expected, REPLAY_LAYER_SPLITS_KEY: [5]},
+            self._tito(),
+            config=config,
+            turn_args=None,
+            evaluation=evaluation,
+        )
+
+        assert prepared.body.get(OUTPUT_STORE_REQUEST_KEY, False) is expected
+        # The run's pipeline layout owns the splits, sent only with the store.
+        assert prepared.body.get(REPLAY_LAYER_SPLITS_KEY) == ([12, 24, 36] if expected else None)
+
+    def test_bounded_request_requires_session_sampling_replay(self):
+        with pytest.raises(MessageValidationError, match="bounded training-request sampling"):
+            prepare_chat_request(
+                {"temperature": 1.0, "top_p": 1.0, "top_k": 32},
+                self._tito(),
+                config=make_session_server_config(),
+                turn_args=None,
+            )
 
     @pytest.mark.parametrize("client_tools", [None, [], [{"function": {"name": "override"}}]])
     def test_launch_tools_stay_top_level_and_client_tools_override_them(self, client_tools):
@@ -177,7 +281,22 @@ class TestPrepareChatRequest:
         assert prepared.body["temperature"] == 0.3
         assert prepared.body["unknown"] == {"values": [1, 2]}
         assert prepared.template_args == {"model_option": True}
-        assert prepared.client_stream is True
+        assert prepared.response_intent.stream is True
+
+    def test_messages_are_shared_read_only_while_other_fields_are_owned(self):
+        messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "", "tool_calls": []}]
+        client_args = {"messages": messages, "tools": self.TOOLS, "unknown": {"values": [1]}}
+        original = deepcopy(client_args)
+        prepared = prepare_chat_request(
+            client_args,
+            self._tito(chat_template_kwargs=self.LAUNCH),
+            config=make_session_server_config(),
+            turn_args={"chat_template_kwargs": self.LAUNCH, "tools": self.TOOLS},
+        )
+        prepared.body["unknown"]["values"].append(2)
+        assert client_args == original
+        assert prepared.body["messages"] is messages
+        assert prepared.body["tools"] == self.TOOLS and prepared.body["tools"] is not client_args["tools"]
 
 
 def test_template_projection_only_selects_render_fields():
@@ -210,3 +329,122 @@ def test_filter_turn_args_accepts_an_explicit_drop_list():
     turn_args = {"input_ids": [1], "messages": [{"role": "user", "content": "hi"}], "seed": 42}
     assert filter_turn_args(turn_args, drop_keys=("input_ids",)) == {"messages": turn_args["messages"], "seed": 42}
     assert filter_turn_args(turn_args, drop_keys=()) == turn_args
+
+
+@pytest.mark.parametrize("sampling", [{}, {"temperature": 0.0}, {"temperature": 1.2, "top_p": 0.8, "top_k": 16}])
+def test_eval_keeps_sampling_resolution_and_overrides_model_replay(sampling):
+    class Model(TITOTokenizer):
+        def resolve_request_args(self, request_args, *, turn_args):
+            request_args = super().resolve_request_args(request_args, turn_args=turn_args)
+            request_args.setdefault("temperature", 0.7)
+            request_args.setdefault("top_p", 0.9)
+            request_args.setdefault("top_k", 32)
+            request_args.update(return_sampling_mask=True, return_routed_experts=True, return_indexer_topk=True)
+            request_args["routed_experts_start_len"] = 7
+            return request_args
+
+    config = make_session_server_config(use_rollout_routing_replay=True, use_rollout_indexer_replay=True)
+    client_args = {**sampling, "return_sampling_mask": True, "routed_experts_start_len": 99}
+    history = {"temperature": 0.3, "chat_template_kwargs": {}}
+    original, original_history = deepcopy(client_args), deepcopy(history)
+    prepared = prepare_chat_request(
+        client_args,
+        Model(MagicMock()),
+        config=config,
+        turn_args=history,
+        evaluation=True,
+        sampling_support_replay=True,
+    )
+    assert {key: prepared.body[key] for key in ("temperature", "top_p", "top_k")} == {
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 32,
+        **sampling,
+    }
+    assert all(
+        prepared.body[key] is False for key in ("return_sampling_mask", "return_routed_experts", "return_indexer_topk")
+    )
+    assert "routed_experts_start_len" not in prepared.body
+    assert client_args == original and history == original_history
+
+
+@pytest.mark.parametrize("evaluation", [False, True])
+def test_session_sampling_defaults_fill_only_omitted_fields(evaluation):
+    temperature = 0.1 if evaluation else 0.6
+    top_k = -1 if evaluation else 10
+    client_args = {"temperature": temperature, "top_p": None, "top_k": top_k}
+    original = deepcopy(client_args)
+    prepared = prepare_chat_request(
+        client_args,
+        TITOTokenizer(MagicMock()),
+        config=make_session_server_config(),
+        turn_args=None,
+        evaluation=evaluation,
+        sampling_defaults={"temperature": 0.6, "top_p": 0.9, "top_k": 20},
+        sampling_support_replay=not evaluation,
+    )
+    assert {key: prepared.body[key] for key in ("temperature", "top_p", "top_k")} == {
+        "temperature": temperature,
+        "top_p": 0.9,
+        "top_k": top_k,
+    }
+    assert client_args == original
+
+
+def test_without_session_sampling_defaults_omitted_fields_stay_unset():
+    prepared = prepare_chat_request(
+        {}, TITOTokenizer(MagicMock()), config=make_session_server_config(), turn_args=None
+    )
+    assert not {"temperature", "top_p", "top_k"} & set(prepared.body)
+
+
+def test_apply_session_sampling_defaults_treats_none_as_unset():
+    request_args = {"temperature": None, "top_k": -1}
+    apply_session_sampling_defaults(request_args, {"temperature": 0.6, "top_p": 0.9, "top_k": 20})
+    assert request_args == {"temperature": 0.6, "top_k": -1, "top_p": 0.9}
+
+
+@pytest.mark.parametrize("evaluation", [False, True])
+def test_template_compatibility_applies_to_train_and_eval(evaluation):
+    with pytest.raises(MessageValidationError, match="tools changed"):
+        prepare_chat_request(
+            {"tools": [{"type": "function", "function": {"name": "new_tool"}}]},
+            TITOTokenizer(MagicMock()),
+            config=make_session_server_config(),
+            turn_args={"chat_template_kwargs": {}},
+            evaluation=evaluation,
+        )
+
+
+@pytest.mark.parametrize("body", [b"{", b'{"value":NaN}', b'{"value":Infinity}', b'{"value":-Infinity}'])
+def test_parse_chat_request_rejects_invalid_json(body):
+    with pytest.raises(MessageValidationError, match="invalid JSON body"):
+        parse_chat_request(body)
+
+
+def test_parse_chat_request_preserves_unicode_and_empty_body():
+    assert parse_chat_request(b"") == {}
+    assert parse_chat_request(rb'{"content":"\u4f60\u597d \ud83d\ude00"}') == {"content": "你好 😀"}
+
+
+class TestFitReplyToMaxSeqLen:
+    @pytest.mark.parametrize(
+        "request_args, max_seq_len, expected",
+        [
+            ({"max_tokens": 100_000}, None, {"max_tokens": 100_000}),
+            ({"max_tokens": 1_000}, 32_768, {"max_tokens": 1_000}),
+            ({"max_tokens": 32_768}, 32_768, {"max_tokens": 2_768}),
+            ({}, 32_768, {"max_tokens": 2_768}),
+            ({"max_completion_tokens": 5_000}, 32_768, {"max_completion_tokens": 2_768}),
+            ({"max_tokens": 8_000, "min_tokens": 4_000}, 32_768, {"max_tokens": 2_768, "min_tokens": 2_768}),
+            ({"max_tokens": 8_000, "min_tokens": 100}, 32_768, {"max_tokens": 2_768, "min_tokens": 100}),
+        ],
+    )
+    def test_the_reply_cap_fits_the_room_left(self, request_args, max_seq_len, expected):
+        fit_reply_to_max_seq_len(request_args, prompt_len=30_000, max_seq_len=max_seq_len)
+        assert request_args == expected
+
+    def test_a_prompt_that_leaves_no_room_is_refused_with_a_context_length_error(self):
+        with pytest.raises(MessageValidationError, match="Please reduce the length of the input messages") as e:
+            fit_reply_to_max_seq_len({"max_tokens": 10}, prompt_len=32_768, max_seq_len=32_768)
+        assert e.value.status_code == 400

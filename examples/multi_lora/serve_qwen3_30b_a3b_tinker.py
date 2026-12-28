@@ -1,6 +1,7 @@
 """Prepare Qwen3-30B-A3B and serve the Tinker gateway on separate training and sampling GPUs."""
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 import typer
 
@@ -18,6 +19,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     model_dir: str = "/root/models"
     save_dir: str | None = None
     megatron_path: str = "/root/Megatron-LM"
+    # bridge: Megatron-Bridge LoRA; raw: miles-native LoRA, dense models only (not this default MoE)
+    megatron_to_hf_mode: Literal["bridge", "raw"] = "bridge"
 
     num_gpus_per_node: int = 8
     actor_num_gpus: int = 4
@@ -29,9 +32,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     lora_rank: int = 32
     lora_alpha: int = 64
     n_adapters: int = 4
-    tinker_train_attn: bool = True
-    tinker_train_mlp: bool = True
-    tinker_train_unembed: bool = True
+    target_modules: str = "attn,mlp,unembed"
 
     tinker_port: int = 10613
     rollout_num_gpus_per_engine: int = 2
@@ -50,8 +51,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
 @U.dataclass_cli
 def prepare(args: ScriptArgs):
     """Download the Qwen3-30B-A3B checkpoint. Run once per node before serving."""
-    U.exec_command_cpu(f"mkdir -p {args.model_dir}")
-    U.exec_command_cpu(f"hf download Qwen/Qwen3-30B-A3B --local-dir {args.model_dir}/Qwen3-30B-A3B")
+    backend = args.create_backend()
+    backend.exec_command_cpu(f"mkdir -p {args.model_dir}")
+    backend.exec_command_cpu(f"hf download Qwen/Qwen3-30B-A3B --local-dir {args.model_dir}/Qwen3-30B-A3B")
 
 
 @app.command()
@@ -63,19 +65,20 @@ def serve(args: ScriptArgs):
         f"{args.n_adapters} adapter slots, port {args.tinker_port}"
     )
 
-    ckpt_args = f"--hf-checkpoint {args.hf_checkpoint} --megatron-to-hf-mode bridge "
+    # raw mode starts fresh runs from --ref-load
+    ckpt_args = (
+        f"--hf-checkpoint {args.hf_checkpoint} --ref-load {args.hf_checkpoint} "
+        f"--megatron-to-hf-mode {args.megatron_to_hf_mode} "
+    )
 
     lora_args = (
         f"--lora-rank {args.lora_rank} --lora-alpha {args.lora_alpha} --lora-dropout 0.0 "
         "--no-gradient-accumulation-fusion "
         f"--multi-lora-n-adapters {args.n_adapters} "
+        f'--target-modules "{args.target_modules}"'
     )
 
     tinker_args = f"--tinker-server-port {args.tinker_port} " f"--tinker-checkpoint-root {args.save_dir}/{args.run_id}"
-
-    for group in ("attn", "mlp", "unembed"):
-        enabled = getattr(args, f"tinker_train_{group}")
-        tinker_args += f" --{'' if enabled else 'no-'}tinker-train-{group}"
 
     # initial config only; AdamParams come per optim_step request
     optimizer_args = "--optimizer adam --lr 1e-4 "
@@ -85,6 +88,8 @@ def serve(args: ScriptArgs):
         "--pipeline-model-parallel-size 1 --context-parallel-size 1 "
         f"--expert-model-parallel-size {args.ep} --expert-tensor-parallel-size 1 "
         "--use-dynamic-batch-size --max-tokens-per-gpu 8192 "
+        # Tinker targets cover full sequences; bound the FP32 cross-entropy temporaries
+        "--log-probs-chunk-size 1024 "
     )
 
     sglang_args = (
@@ -108,13 +113,13 @@ def serve(args: ScriptArgs):
         f"{perf_args} {sglang_args} {topology_args} {misc_args} {args.extra_args} "
     )
 
-    U.execute_train(
+    args.create_backend().execute_train(
         train_args=train_args,
-        config=args,
         num_gpus_per_node=args.num_gpus_per_node,
         megatron_model_type=args.model_type,
         train_script="serve_tinker.py",
         megatron_path=args.megatron_path,
+        job_lifetime="launcher",
     )
 
 

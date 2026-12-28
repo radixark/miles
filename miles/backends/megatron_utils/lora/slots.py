@@ -7,35 +7,22 @@ from argparse import Namespace
 
 import torch
 
-
 logger = logging.getLogger(__name__)
 
 
-def create_multi_lora_instance(args: Namespace):
-    """Create a MultiLoRA instance from training args."""
-    from megatron.bridge.peft.multi_lora import MultiLoRA
+def create_multi_lora_instance(args: Namespace, *, target_modules):
+    from megatron.bridge.peft.multi_lora import CanonicalMultiLoRA, MultiLoRA
 
-    from miles.backends.megatron_utils.lora.utils import convert_target_modules_to_megatron
-
-    lora_type_name = getattr(args, "lora_type", "lora").lower()
-    if lora_type_name == "canonical_lora":
-        from megatron.bridge.peft.canonical_lora import CanonicalLoRA
-
-        lora_cls = CanonicalLoRA
-    else:
-        from megatron.bridge.peft.lora import LoRA
-
-        lora_cls = LoRA
-
-    # exclude_modules was already folded into target_modules during arg validation.
-    return MultiLoRA(
-        target_modules=convert_target_modules_to_megatron(args.target_modules, lora_type=lora_cls),
+    adapter_cls = CanonicalMultiLoRA if args.lora_type == "canonical_lora" else MultiLoRA
+    return adapter_cls(
+        target_modules=target_modules,
         n_adapters=args.multi_lora_n_adapters,
+        experts_shared_outer_loras=args.experts_shared_outer_loras,
         dim=args.lora_rank,
         alpha=args.lora_alpha,
-        dropout=getattr(args, "lora_dropout", 0.0),
-        lora_A_init_method=getattr(args, "lora_A_init_method", "xavier"),
-        lora_B_init_method=getattr(args, "lora_B_init_method", "zero"),
+        dropout=args.lora_dropout,
+        lora_A_init_method=args.lora_A_init_method,
+        lora_B_init_method=args.lora_B_init_method,
     )
 
 

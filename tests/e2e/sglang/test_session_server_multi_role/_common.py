@@ -4,6 +4,10 @@ Each test file in this directory owns a single ``ModelConfig`` and drives it
 through ``run_both_versions(cfg)``. Each model runs OpenAI on session v1 and
 v2, then Anthropic Messages on v2 unless that model explicitly disables the
 unsupported endpoint. The runner applies the model-specific GPU topology centrally.
+
+An OpenAI run has three rollout steps: the spec rollout, the truncate rollout,
+then the normal rollout whose mismatch rates the metric-history gate judges
+(``steps="last"``).
 """
 
 import argparse
@@ -56,16 +60,18 @@ class ModelConfig:
     assistant_text_threshold: float = ASSISTANT_TEXT_MISMATCH_RATIO_THRESHOLD
     # Optional Anthropic-only override; None inherits the per-model threshold.
     anthropic_assistant_text_threshold: float | None = None
+    # Hard-gate tolerance for special_token_count mismatch ratio; 0 keeps it strict.
+    special_token_count_threshold: float = 0.0
     # Endpoint capability gate; unsupported families still run both OpenAI versions.
     verify_anthropic: bool = True
     # Required per-model Anthropic E2E contract.  The agent still derives the
     # live capability from the route and fixed template, then checks it against
     # this expectation before issuing a request with an intermediate system.
     anthropic_intermediate_system_expectation: AnthropicIntermediateSystemExpectation | None = None
-    # Recovery mode when a TOOL_RESULT step finds the assistant emitted no
-    # tool_calls.  Default "rollback" is universal (pop assistant + retry);
-    # see ToolCallFailureMode for "append_tool" / "append_user" variants.
-    tool_call_failure_mode: str = "rollback"
+    # Run the spec rollout (every continuation the family's continuation roles
+    # accept or refuse) and the truncate rollout before the normal one on the
+    # OpenAI runs.
+    spec_trajectory: bool = True
 
 
 def run_one(
@@ -110,8 +116,10 @@ def run_one(
         actor_num_gpus_per_node=cfg.num_gpus,
         n_samples_per_prompt=cfg.n_samples_per_prompt,
         session_verify_cycles=cfg.cycles,
-        tool_call_failure_mode=cfg.tool_call_failure_mode,
+        # The Anthropic agent runs only the normal rollout.
+        session_verify_spec_trajectory=cfg.spec_trajectory and endpoint == "openai",
         assistant_text_threshold=assistant_text_threshold,
+        ci_tito_special_token_count_threshold=cfg.special_token_count_threshold,
         anthropic_intermediate_system_expectation=(
             cfg.anthropic_intermediate_system_expectation if endpoint == "anthropic" else None
         ),

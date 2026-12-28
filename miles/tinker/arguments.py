@@ -1,57 +1,28 @@
-import argparse
-
-from miles.utils.hf_config import load_hf_config
-
-
-def add_tinker_arguments(parser):
-    group = parser.add_argument_group("Tinker")
-
-    def add_argument(name, **kwargs):
-        return group.add_argument(f"--tinker-{name}", **kwargs)
-
-    add_argument("server-host", default="0.0.0.0")
-    add_argument("server-port", type=int, default=10613)
-    add_argument(
-        "base-model",
-        help="Model name advertised by the gateway (default: --hf-checkpoint)",
-    )
-    add_argument(
-        "checkpoint-root",
-        help="Directory for tinker:// checkpoints (default: <save>/tinker)",
-    )
-    add_argument("train-attn", action=argparse.BooleanOptionalAction, default=True)
-    add_argument("train-mlp", action=argparse.BooleanOptionalAction, default=True)
-    add_argument("train-unembed", action=argparse.BooleanOptionalAction, default=True)
-    return parser
+from miles.utils.lora.hf_lora_targets import LORA_TARGET_GROUPS, parse_lora_targets
 
 
 def configure_tinker_args(args):
     assert args.train_backend == "megatron", "Tinker requires the Megatron backend"
-    assert (
-        args.target_modules is None and args.exclude_modules is None
-    ), "Tinker uses --tinker-train-attn/mlp/unembed; --target-modules and --exclude-modules are not supported"
-    modules = _resolve_target_modules(
-        load_hf_config(args.hf_checkpoint),
-        train_attn=args.tinker_train_attn,
-        train_mlp=args.tinker_train_mlp,
-        train_unembed=args.tinker_train_unembed,
+    assert args.exclude_modules is None, "Tinker selects complete training groups; --exclude-modules is not supported"
+    groups = parse_lora_targets(args.target_modules)
+    if groups is None:
+        groups = list(LORA_TARGET_GROUPS)
+    assert set(groups) <= set(LORA_TARGET_GROUPS), "Tinker --target-modules accepts only attn,mlp,unembed groups"
+    args.tinker_lora_groups = groups
+    args.target_modules = groups
+    # commands ship one work unit at a time; its size is the batch size
+    args.use_dynamic_global_batch_size = True
+    args.delay_split_train_data_by_dp = True
+
+
+def validate_tinker_args(args):
+    """Checks on the final arguments; preprocessing runs before --custom-config-path is merged."""
+    # --save-interval and the other save-loop flags already require --save in miles_validate_args
+    for flag, value in (("--save", args.save), ("--save-hf", args.save_hf)):
+        assert value is None, f"Tinker does not support {flag}; checkpoints are saved through the Tinker API"
+    assert args.tinker_checkpoint_root, "Tinker requires --tinker-checkpoint-root"
+    # a command trains as one step over its datums (dynamic_global_batch_size = the datum count)
+    assert args.dynamic_global_batch_steps == 1, (
+        "Tinker trains each command as one optimizer step; "
+        f"got --dynamic-global-batch-steps {args.dynamic_global_batch_steps}"
     )
-    # The common LoRA validator parses and validates this before trainer/engine initialization.
-    args.target_modules = ",".join(modules)
-
-
-def _resolve_target_modules(hf_config, *, train_attn, train_mlp, train_unembed):
-    # Other architectures need their own complete attention/MLP mapping.
-    assert hf_config.model_type in (
-        "qwen3",
-        "qwen3_moe",
-    ), f"Tinker target layout is not defined for model_type={hf_config.model_type!r}"
-    modules = []
-    if train_attn:
-        modules.extend(("q_proj", "k_proj", "v_proj", "o_proj"))
-    if train_mlp:
-        modules.extend(("gate_proj", "up_proj", "down_proj"))
-    if train_unembed:
-        modules.append("lm_head")
-    assert modules, "Tinker requires at least one trainable LoRA module group"
-    return modules
