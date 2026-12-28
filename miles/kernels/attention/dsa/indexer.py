@@ -41,13 +41,16 @@ _TUNED = {
 }
 
 
-def causal_ranges(cu_seqlens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Packed causal ranges: query t attends keys [segment_start(t), t + 1)."""
-    seq_len = cu_seqlens[-1].item()
-    q_indices = torch.arange(0, seq_len, device=cu_seqlens.device)
-    seq_indices = torch.searchsorted(cu_seqlens, q_indices, right=True) - 1
+def causal_ranges(
+    cu_seqlens: torch.Tensor, positions: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Packed causal ranges: the query at packed position t attends keys [segment_start(t), t + 1).
+    ``positions`` are the queries' packed positions (e.g. a CP rank's rows); every position by default."""
+    if positions is None:
+        positions = torch.arange(0, cu_seqlens[-1].item(), device=cu_seqlens.device)
+    seq_indices = torch.searchsorted(cu_seqlens, positions, right=True) - 1
     starts = cu_seqlens[seq_indices]
-    ends = q_indices + 1
+    ends = positions + 1
     assert torch.all((ends - starts) > 0)
     return starts, ends
 
@@ -99,6 +102,14 @@ def _write_logits(q, k, weights, cu_seqlen_ks, cu_seqlen_ke, out, clean_logits, 
         out.as_strided((out.shape[0], padded_kv), (padded_kv, 1)),
         clean_logits=clean_logits,
     )
+
+
+def score_rows(scores: torch.Tensor) -> torch.Tensor:
+    """indexer_logits_sbhd's [B, S, S_kv] scores as [B * S, S_kv] rows that keep their SCORE_ROW_ALIGN stride:
+    reshape gives a lone row the stride of its width, which the aligned top-k kernels refuse though they never
+    step it."""
+    assert scores.size(0) == 1 or scores.stride(0) == scores.size(1) * scores.stride(1)
+    return scores.as_strided((scores.size(0) * scores.size(1), scores.size(2)), (scores.stride(1), 1))
 
 
 def indexer_logits(

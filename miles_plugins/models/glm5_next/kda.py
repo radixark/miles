@@ -62,6 +62,11 @@ class Glm5NextKDA(nn.Module):
         self.o_norm = FusedRMSNormGated(head_dim, eps=rms_norm_eps, activation="sigmoid")
         self.o_proj = nn.Linear(self.projection_size, hidden_size, bias=False)
 
+        # Replicated across TP ranks under HuggingfaceAttention: average gradients
+        # across TP before clipping/Adam so per-rank drift cannot split replicas.
+        for parameter in self.parameters():
+            parameter.average_gradients_across_tp_domain = True
+
     def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor):
         cp_context = build_gdn_cp_context(self, cu_seqlens, hidden_states.device)
 
