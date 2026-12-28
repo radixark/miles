@@ -633,6 +633,53 @@ class TestTick:
 
         assert isinstance(cell._state, StatePendingWeights)
 
+    async def test_retrying_initialization_after_a_failed_reset_does_not_re_snapshot_weights(
+        self, cell_env, monkeypatch
+    ):
+        """A reset that fails on the wire may already have scrambled engine weights, so a retry must keep the original baseline."""
+
+        class _FlakyResetApiClient(_RecordingApiClient):
+            reset_failures = 1
+
+            async def check_weights(self, **kwargs):
+                await super().check_weights(**kwargs)
+                if kwargs["action"] == "reset_tensors" and _FlakyResetApiClient.reset_failures > 0:
+                    _FlakyResetApiClient.reset_failures -= 1
+                    raise RuntimeError("transient ReadError after server scrambled weights")
+
+        monkeypatch.setattr(server_cell_module, "SGLangApiClient", _FlakyResetApiClient)
+        cell = _make_cell(args_overrides=dict(check_weight_update_equal=True))
+        await cell.init()
+
+        with pytest.raises(RuntimeError, match="transient ReadError"):
+            await cell.tick()
+        assert cell.is_initializing
+
+        await cell.tick()
+
+        assert isinstance(cell._state, StatePendingWeights)
+        checker_actions = [kwargs["action"] for name, kwargs in cell_env["memory_calls"] if name == "check_weights"]
+        assert checker_actions == ["snapshot", "reset_tensors", "reset_tensors"]
+
+    async def test_retrying_initialization_after_a_failed_memory_reconfiguration_does_not_re_snapshot_weights(
+        self, result_api_client
+    ):
+        """Releasing memory discards the loaded weights, so retrying a failed resume must not overwrite the pre-release baseline."""
+        result_api_client.errors["resume_memory_occupation"] = RuntimeError("engine refused to resume its weights")
+        cell = _make_cell(needs_offload=True, args_overrides=dict(check_weight_update_equal=True))
+        await cell.init()
+
+        with pytest.raises(RuntimeError, match="refused to resume"):
+            await cell.tick()
+        assert cell.is_initializing
+
+        result_api_client.errors.pop("resume_memory_occupation")
+        await cell.tick()
+
+        assert isinstance(cell._state, StatePendingWeights)
+        checker_actions = [kwargs["action"] for name, kwargs in result_api_client.calls if name == "check_weights"]
+        assert checker_actions == ["snapshot", "reset_tensors"]
+
 
 class TestRoutedExpertsForcingCapability:
     _FORCING = dict(use_rollout_routing_replay_forcing=True)

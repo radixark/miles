@@ -30,7 +30,6 @@ _ARGS = SimpleNamespace(
     chat_template_path=None,
     apply_chat_template_kwargs={"enable_thinking": False},
     tito_model="default",
-    sglang_speculative_algorithm=None,
     use_rollout_routing_replay=False,
     use_rollout_indexer_replay=False,
     use_sampling_support_replay=False,
