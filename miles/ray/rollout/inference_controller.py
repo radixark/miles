@@ -565,6 +565,7 @@ class UpdatableEngines:
     engine_cell_ids: list[str]
     snapshot_cell_id_to_hashes: dict[str, str]
     receiver_pool: str = "rollout"
+    published_delta: tuple[str, int] | None = None
 
     def __post_init__(self) -> None:
         num_engines = len(self.rollout_engines)

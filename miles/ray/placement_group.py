@@ -5,6 +5,7 @@ import re
 import shutil
 import socket
 from argparse import Namespace
+from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -515,6 +516,10 @@ def _assert_external_trainer_in_run(identity: DeploymentIdentity, *, args, train
     ), f"{TRAINER_CONTROLLER_ADDRS_FLAG} keys trainer {identity.trainer_id!r} under {trainer_id!r}"
 
 
+# A receipt is consumed once. A restart, failed publication or changed membership forces a full refresh.
+_delta_receipts: dict[tuple[str | None, str | None, str], tuple[str, int, dict[str, str]]] = {}
+
+
 class PendingWeightUpdate:
     """Deferred end_update_weights + rollout version commit for a background weight transfer."""
 
@@ -615,6 +620,14 @@ async def _finalize_update_weights(
 
     if output.weight_version is not None:
         await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
+        if args.update_weight_transfer_mode == "tpu-delta" and not output.failed_cell_ids:
+            # TrainGroup generates one UUID for this attempt and passes it to every trainer rank.
+            if output.debug_weight_update_id is not None:
+                _delta_receipts[args.run_uuid, trainer_model_id, info.receiver_pool] = (
+                    output.debug_weight_update_id,
+                    output.weight_version,
+                    dict(info.snapshot_cell_id_to_hashes),
+                )
 
 
 # TODO: move (when reorganizing files)
@@ -636,6 +649,10 @@ async def update_weights(
     info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
     replay_checkpoint_dir = None
     try:
+        if args.update_weight_transfer_mode == "tpu-delta":
+            receipt = _delta_receipts.pop((args.run_uuid, trainer_model_id, info.receiver_pool), None)
+            if receipt is not None and receipt[2] == info.snapshot_cell_id_to_hashes:
+                info = replace(info, published_delta=receipt[:2])
         output: WeightUpdateOutput = await actor_model.update_weights(
             info=info, rollout_id=rollout_id, export_dir=export_dir
         )

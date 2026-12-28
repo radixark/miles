@@ -18,6 +18,7 @@ setup(
     },
     install_requires=_fetch_requirements("requirements.txt"),
     extras_require={
+        "tpu-delta": ["tpu-weight-sync[sessions]==0.2.0a3"],
         "fsdp": [
             "torch>=2.0",
         ],

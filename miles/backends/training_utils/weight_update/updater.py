@@ -198,7 +198,7 @@ class WeightUpdater:
                 if writer is not None:
                     writer.close(failed=RuntimeError("the weight update skipped this round"))
                 return False
-            self._sync(weight_version, writer)
+            self._sync(weight_version, writer, exporting=export_dir is not None)
         except BaseException as error:
             if writer is not None:
                 writer.close(failed=error)
@@ -235,7 +235,7 @@ class WeightUpdater:
             self._weights_export = self.protocol.engine_weights_writer(Path(export_dir), export_format)
         return self._weights_export
 
-    def _sync(self, weight_version: int, writer: EngineWeightsWriter | None) -> None:
+    def _sync(self, weight_version: int, writer: EngineWeightsWriter | None, *, exporting: bool = False) -> None:
         protocol = self.protocol
 
         sync_base = not self.is_lora or protocol.needs_base_resync_for_lora
@@ -266,6 +266,7 @@ class WeightUpdater:
                     adapters=adapters,
                     # an hf export needs the converted tensors on every rank, not only on the senders
                     materialize=protocol.is_sender or (writer is not None and writer.consumes_buckets),
+                    **protocol.iteration_options(self._hf_weight_iterator, exporting=exporting),
                 )
             ):
                 if writer is not None:

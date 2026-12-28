@@ -98,12 +98,13 @@ def begin_weight_update(
 ) -> None:
     """Open a weight-update session on the selected engines. ``sync_base=False``
     declares an adapter-only session: no quant unpack, base tensors rejected."""
-    async_utils.wait_futures(
+    results = async_utils.wait_futures(
         [
             updater.submit_client_call("begin_weight_update", selector=selector, sync_base=sync_base)
             for updater in cell_updaters
         ]
     )
+    check_weight_sync_results(results, is_lora=False)
 
 
 def end_weight_update(
@@ -139,12 +140,13 @@ def register_lora_adapter(
 
 
 def set_weight_version(cell_updaters: Sequence[_RolloutCellUpdater], weight_version: int) -> None:
-    async_utils.wait_futures(
+    results = async_utils.wait_futures(
         [
             updater.submit_client_call("update_weight_version", weight_version=str(weight_version))
             for updater in cell_updaters
         ]
     )
+    check_weight_sync_results(results, is_lora=False)
 
 
 def check_weight_sync_results(results: list, *, is_lora: bool) -> None:

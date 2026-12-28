@@ -18,6 +18,16 @@ devices as trainer ranks, or under HSDP (`--dp-replicate-size n`) one replica's 
 that n engines of k devices serve a trainer of n x k ranks. The trainer's `--expert-model-parallel-size`
 is then 1 or k: EP over one replica's ranks keeps each rank's experts whole.
 
+## Cross-slice BF16 updates
+
+For `--update-weight-transfer-mode tpu-delta`, install the same approved
+`tpu_weight_sync-0.2.0a3` wheel on every trainer and rollout host. From the Miles
+checkout, run `python -m pip install /path/to/tpu_weight_sync-0.2.0a3-py3-none-any.whl -e '.[tpu-delta]'`.
+Use the matching SGLang TPU delta receiver. Keep the existing ICI configuration for shared slices.
+
+The first transfer sends a full copy. Miles reuses a delta baseline only after publication
+succeeds for the same engines. Replace any quarantined engine before retrying.
+
 ## Several hosts
 
 A slice that spans hosts holds the trainer's ranks on its first hosts and the engines on the rest, 8 devices
