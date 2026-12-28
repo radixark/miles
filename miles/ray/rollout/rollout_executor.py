@@ -124,6 +124,11 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         if self.args.use_opd and self.args.opd_type == "sglang" and not self.args.debug_train_only:
             await wait_teachers_ready(self.args)
 
+    def _raise_if_disposed(self) -> None:
+        # A sibling startup failure can trigger dispose while this init RPC is still running.
+        if self._disposed:
+            raise RuntimeError("Rollout executor was disposed during initialization")
+
     @init_once
     async def init(self) -> None:
         args = self.args
@@ -132,10 +137,13 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             await resolve_router_addrs(args, router_providers=self._router_providers)
             await wait_session_server_ready(args, provider=self._session_server_provider)
         await self._refresh_inference_runtime_mut_state()
+        self._raise_if_disposed()
 
         # TODO make args immutable
         init_tracking(args, primary=False, router_addr=f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
-        object_store.init_instance(args, contribute_segment=False)
+        await asyncio.to_thread(object_store.init_instance, args, contribute_segment=False)
+        self._raise_if_disposed()
+
         if args.use_output_store:
             store = connect_output_store(output_store_backend_config(args))
             self._delete_store_refs = store.delete_many
