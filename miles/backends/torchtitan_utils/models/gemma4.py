@@ -1,10 +1,11 @@
-"""Text-only Gemma 4 blocks for the depth-reduced TPU policies."""
+"""Gemma 4 dense and MoE text decoders using Transformers blocks."""
 
 import math
 from dataclasses import dataclass
 
 import torch
 from torch import nn
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.base.module import Module
 from torchtitan.models.base.state_dict_adapter import StateDictAdapter
 from transformers.models.gemma4.modeling_gemma4 import (
@@ -15,7 +16,7 @@ from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4TextRotaryEmbedding,
 )
 
-from .text import GroupedExperts, TextDecoder, packed_mask
+from miles.backends.torchtitan_utils.models.text import GroupedExperts, TextDecoder, packed_mask, validate_text_config
 
 
 class GemmaWeights(StateDictAdapter):
@@ -105,12 +106,13 @@ class GemmaDecoder(TextDecoder):
         return torch.tanh(logits / cap) * cap if cap else logits
 
 
-def gemma_config(text, seq_len):
+def build_model_config(
+    flavor: str, *, parallelism: ParallelismConfig, seq_len: int, attn_backend: str = "flex", hf_config
+):
+    text = hf_config.get_text_config()
     if not text.tie_word_embeddings or text.num_kv_shared_layers or text.hidden_size_per_layer_input:
         raise ValueError("Expected tied Gemma 4 without shared KV or per-layer embeddings")
-    period = ["sliding_attention"] * 5 + ["full_attention"]
-    if text.layer_types not in (["sliding_attention", "full_attention"], period, period * 2):
-        raise ValueError("Gemma 4 attention does not match the selected layers")
+    validate_text_config(text, seq_len, {"sliding_attention", "full_attention"})
     text._attn_implementation = "eager"
     return GemmaDecoder.Config(
         text=text, layers=[Module.Config() for _ in text.layer_types], max_context_length=seq_len

@@ -43,7 +43,7 @@ class TpuPlatform(Platform):
     ray_accelerator_resource = "TPU"
 
     def titan_passthrough_attention_types(self) -> tuple[type, ...]:
-        from miles.backends.torchtitan_utils.models.pruned.deepseek_v4 import PackedV4Attention
+        from miles.backends.torchtitan_utils.models.deepseek_v4_flash import PackedV4Attention
 
         return (PackedV4Attention.Config,)
 
