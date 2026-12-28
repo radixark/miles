@@ -5,12 +5,18 @@ from unittest.mock import MagicMock
 
 import numpy
 import pytest
+import torch
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 from tests.fast.utils.output_store.test_plan import MASK, R3, response, segs
 
 from miles.utils.output_store.plan import StorePlanError
-import torch
-from miles.utils.types import STEP5_EXPANDED_PROMPT_KEY, LEGACY_WEIGHT_VERSIONS_KEY, Sample, WeightVersionSpan, WeightVersionsPerCall
+from miles.utils.types import (
+    LEGACY_WEIGHT_VERSIONS_KEY,
+    STEP5_EXPANDED_PROMPT_KEY,
+    Sample,
+    WeightVersionSpan,
+    WeightVersionsPerCall,
+)
 
 
 def _make_sample(

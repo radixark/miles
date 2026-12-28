@@ -13,8 +13,8 @@ from tests.fast.backends.megatron_utils.lora.native.naming_stub import named
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.hf_adapter import export_lora_hf_named, load_lora_adapter_hf
 from miles.backends.megatron_utils.lora.native.merge import merge_lora_into_weights
-from miles.backends.megatron_utils.lora.native.modules.moe import _grouped_linear
 from miles.backends.megatron_utils.lora.native.modules.linear import iter_adapters
+from miles.backends.megatron_utils.lora.native.modules.moe import _grouped_linear
 from miles.backends.megatron_utils.lora.native.naming import ConverterNaming
 from miles.backends.megatron_utils.lora.native.registry import (
     MODEL_SPECS,
@@ -239,7 +239,11 @@ def _step5_vl_config(moe_layer_list=(1, 2, 3)):
 
 def _resolve(hf_config, targets, *, experts_shared_outer_loras=True):
     return resolve_adapter_targets(
-        hf_config, targets, hf_modules=[], lora_type="canonical_lora", experts_shared_outer_loras=experts_shared_outer_loras
+        hf_config,
+        targets,
+        hf_modules=[],
+        lora_type="canonical_lora",
+        experts_shared_outer_loras=experts_shared_outer_loras,
     )
 
 

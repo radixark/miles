@@ -289,6 +289,8 @@ def test_lora_publication_reads_frozen_backups_but_keeps_live_adapters(actor_mod
     result = worker._get_actor_weights()
     assert result["base"] is host_base
     assert result["adapter"] is adapter
+
+
 class _FakeWeightUpdater:
     def __init__(self, *, error: Exception | None = None) -> None:
         self.error = error

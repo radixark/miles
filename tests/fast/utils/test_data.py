@@ -115,6 +115,8 @@ def test_prompt_length_filter_reuses_the_media_of_templated_multimodal_prompts(t
 
     assert [sample.prompt for sample in dataset.samples] == ["<image>Find x."]
     assert dataset.samples[0].multimodal_inputs == {"images": ["a.png"]}
+
+
 def test_token_space_dataset_keeps_ordered_media_refs_without_a_processor(tmp_path, monkeypatch) -> None:
     first, second = tmp_path / "first.png", tmp_path / "second.png"
     first.write_bytes(b"first")

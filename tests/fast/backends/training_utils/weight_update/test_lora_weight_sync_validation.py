@@ -10,12 +10,12 @@ Verifies that silent failures are caught:
 """
 
 from argparse import Namespace
-from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 from dataclasses import dataclass
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
