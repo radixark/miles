@@ -1065,10 +1065,12 @@ def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
                 ("begin", [_make_engine("e0"), _make_engine("e1", fail_begin=True)]),
             ):
                 _reset_received({"e0": 2})
+                ft_proto.set_target_snapshot({"e0": "healthy", "e1": label})
                 ft_proto.connect(engines, [1, 1], [0, 1], ["e0", "e1"], None, ft_proto.required_placement, "all")
                 assert ft_proto.begin_sync(4, lambda **_: iter(()))
                 ft_proto.send_bucket([("w", w1)])
                 ft_proto.after_base_weights()
+                assert ("e1", label) in ft_proto._quarantined
                 assert handler_errors == [], label
                 if label == "init":
                     assert "relay_next_by_tp" not in seen_begin["e0"]
@@ -1240,6 +1242,20 @@ def test_bg_done_http_retry_and_failures() -> None:
             reg.wait_for_bg_done(2, {0, 1}, timeout_s=1.0, target_version=3)
     finally:
         reg.shutdown()
+
+
+def test_prepare_failure_quarantines_only_the_unclosed_generation():
+    proto = UpdateWeightTpuDelta(_args())
+    proto.set_target_snapshot({"good": "a", "bad": "b"})
+    good = Namespace(cell_id="good", is_errored=False)
+    bad = Namespace(cell_id="bad", is_errored=True)
+    session = proto_mod._EngineSession(cells=[good, bad])
+    session.opened = True
+    with patch.object(proto_mod, "end_weight_update") as end, patch.object(proto_mod, "maybe_resume_engines") as resume:
+        proto._abandon_engine_session(session)
+    end.assert_called_once_with([good])
+    resume.assert_called_once_with(proto.args, [good])
+    assert proto._quarantined == {("bad", "b")}
 
 
 def test_abandon_engine_session_and_pending_weight_update_settle() -> None:

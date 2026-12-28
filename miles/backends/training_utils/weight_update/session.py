@@ -104,7 +104,7 @@ def begin_weight_update(
             for updater in cell_updaters
         ]
     )
-    check_weight_sync_results(results, is_lora=False)
+    check_weight_sync_results(results, is_lora=not sync_base)
 
 
 def end_weight_update(

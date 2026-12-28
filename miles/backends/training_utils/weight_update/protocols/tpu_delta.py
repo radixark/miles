@@ -1639,6 +1639,11 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             raise RuntimeError("[tpu-delta] resume failed")
         session.closed = True
 
+    def _quarantine_failed_cells(self, cells: Sequence[_RolloutCellUpdater]) -> None:
+        self._quarantined.update(
+            (u.cell_id, self._target_snapshot.get(u.cell_id)) for u in cells if u.is_errored
+        )
+
     def _abandon_engine_session(self, session: _EngineSession) -> None:
         if session.abandoned or session.closed:
             return
@@ -1647,6 +1652,8 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             # No model was written. Only resume after the old session is known to have closed.
             try:
                 healthy = [u for u in session.cells if not u.is_errored]
+                # A failed cell may still have an open session even if every peer closes.
+                self._quarantine_failed_cells(session.cells)
                 end_weight_update(healthy)
                 if not any(u.is_errored for u in healthy):
                     session.resume_attempted = True
@@ -1948,6 +1955,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         if handler == "tpu_delta.install" and any(u.is_errored for u in updaters):
             raise RuntimeError("a prepared rollout engine failed before installation")
         alive = _call_engines(updaters, handler, lambda u: payloads[u.cell_id], flush_cache=False)
+        self._quarantine_failed_cells(updaters)
         return [u.cell_id for u in alive]
 
     def _prepare_engines(
