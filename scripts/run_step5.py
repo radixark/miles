@@ -345,7 +345,7 @@ def train(args: ScriptArgs):
         train_args=train_args,
         num_gpus_per_node=args.num_gpus_per_node,
         megatron_model_type=args.megatron_model_type,
-        extra_env_vars={"PYTHONPATH": os.environ.get("PYTHONPATH", "")},
+        extra_python_paths=[path for path in os.environ.get("PYTHONPATH", "").split(os.pathsep) if path],
         megatron_path=args.megatron_path,
         before_ray_job_submit=_ray_worker_joiner(backend, args),
     )
