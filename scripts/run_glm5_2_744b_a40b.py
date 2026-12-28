@@ -86,6 +86,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # node with dp-attention + deepep and EAGLE 1/1/2.
     sglang_config: Literal["low-latency", "balanced"] = "low-latency"
     num_rollout: int = 3000
+    rollout_batch_size: int = 8
+    n_samples_per_prompt: int = 8
+    global_batch_size: int = 64
     extra_args: str = ""
     data_dir: str = "/root/datasets"
     model_dir: str = "/root/models"
@@ -252,11 +255,11 @@ def _execute_train(args: ScriptArgs):
         "--rollout-shuffle "
         "--rm-type deepscaler "
         f"--num-rollout {args.num_rollout} "
-        "--rollout-batch-size 8 "
-        "--n-samples-per-prompt 8 "
+        f"--rollout-batch-size {args.rollout_batch_size} "
+        f"--n-samples-per-prompt {args.n_samples_per_prompt} "
         f"--rollout-max-response-len {100 if args.mode == 'debug_minimal' else 32768} "
         "--rollout-temperature 1 "
-        "--global-batch-size 64 "
+        f"--global-batch-size {args.global_batch_size} "
     )
 
     eval_args = ""
@@ -265,7 +268,7 @@ def _execute_train(args: ScriptArgs):
 
     if args.num_nodes == 1:  # minimal test for the 5-layer model
         perf_args = (
-            "--tensor-model-parallel-size 4 "
+            f"--tensor-model-parallel-size {min(4, args.num_gpus_per_node)} "
             "--sequence-parallel "
             "--pipeline-model-parallel-size 1 "
             "--context-parallel-size 1 "
@@ -371,16 +374,13 @@ def _execute_train(args: ScriptArgs):
     if args.enable_pd:
         # slime native config
         sglang_args += (
-            "--sglang-enable-dp-attention "
-            f"--sglang-dp-size {sglang_world_size} "
-            "--sglang-moe-dense-tp-size 1 "
-            "--sglang-enable-dp-lm-head "
+            f"--sglang-attn-dp-size {sglang_world_size} " "--sglang-moe-dense-tp-size 1 " "--sglang-enable-dp-lm-head "
         )
     elif balanced:
         # dp-attention implies dp-aware routing (set in sglang_utils.arguments):
         # min_load must see the dp ranks, or requests pile onto whichever rank
         # sglang picks internally while the others sit idle.
-        sglang_args += "--sglang-enable-dp-attention " f"--sglang-dp-size {sglang_world_size} "
+        sglang_args += f"--sglang-attn-dp-size {sglang_world_size} "
     if balanced or (args.fp8_rollout and args.use_deepep):
         sglang_args += "--sglang-moe-a2a-backend deepep "
     if args.fp8_rollout and args.use_deepep:
@@ -394,16 +394,16 @@ def _execute_train(args: ScriptArgs):
             f"--sglang-speculative-num-steps {steps} "
             "--sglang-speculative-eagle-topk 1 "
             f"--sglang-speculative-num-draft-tokens {draft_tokens} "
-            "--sglang-speculative-draft-attention-backend nsa "
+            "--sglang-speculative-draft-attention-backend dsa "
         )
     if args.enable_pd:
-        sglang_args += "--prefill-num-servers 1 "
+        sglang_args += "--prefill-num-servers 1 --pause-generation-mode in_place "
     sglang_args += (
         "--sglang-kv-cache-dtype fp8_e4m3 "
         # flashmla_kv decode / flashmla_sparse prefill (GLM-5.2 recipe)
         "--sglang-dsa-decode-backend flashmla_kv "
         "--sglang-dsa-prefill-backend flashmla_sparse "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-page-size 64 "
         f"--sglang-cuda-graph-max-bs-decode {sglang_decode_max_bs} "
         # concurrency

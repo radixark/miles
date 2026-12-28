@@ -79,6 +79,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     enable_pd: bool = True
     enable_optimizer_offload: bool = False
     num_rollout: int = 3000
+    rollout_batch_size: int = 8
+    n_samples_per_prompt: int = 8
+    global_batch_size: int = 64
     extra_args: str = ""
     data_dir: str = "/root/datasets"
     model_dir: str = "/root/models"
@@ -232,11 +235,11 @@ def _execute_train(args: ScriptArgs):
         "--rollout-shuffle "
         "--rm-type deepscaler "
         f"--num-rollout {args.num_rollout} "
-        "--rollout-batch-size 8 "
-        "--n-samples-per-prompt 8 "
+        f"--rollout-batch-size {args.rollout_batch_size} "
+        f"--n-samples-per-prompt {args.n_samples_per_prompt} "
         f"--rollout-max-response-len {100 if args.mode == 'debug_minimal' else 32768} "
         "--rollout-temperature 1 "
-        "--global-batch-size 64 "
+        f"--global-batch-size {args.global_batch_size} "
     )
 
     eval_args = ""
@@ -324,9 +327,8 @@ def _execute_train(args: ScriptArgs):
     sglang_args = (
         f"--rollout-num-gpus-per-engine {sglang_world_size} "
         "--sglang-mem-fraction-static 0.70 "
-        "--sglang-enable-dp-attention "
         f"--sglang-ep-size {sglang_world_size} "
-        f"--sglang-dp-size {sglang_world_size} "
+        f"--sglang-attn-dp-size {sglang_world_size} "
         "--sglang-moe-dense-tp-size 1 "
         "--sglang-enable-dp-lm-head "
     )
@@ -340,13 +342,13 @@ def _execute_train(args: ScriptArgs):
             "--sglang-speculative-num-draft-tokens 4 "
         )
     if args.enable_pd:
-        sglang_args += "--prefill-num-servers 1 "
+        sglang_args += "--prefill-num-servers 1 --pause-generation-mode in_place "
     sglang_args += (
         # use flashmla backend for better precision
         "--sglang-dsa-decode-backend flashmla_sparse "
         "--sglang-dsa-prefill-backend flashmla_sparse "
         "--sglang-kv-cache-dtype bf16 "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-page-size 64 "
         f"--sglang-cuda-graph-max-bs-decode {sglang_decode_max_bs} "
         # concurrency

@@ -11,7 +11,10 @@ register_cuda_ci(
     suite="stage-c-8-gpu-h200",
     labels=["ft-long"],
     hardware=["hopper", "blackwell"],
-    disabled="FT soak tests pending CI infra support",
+    num_gpus=8,
+    # Ray only: conftest_ft/scenario_random_crash.py gives the trainer heartbeat no first wait and runs the
+    # final eval only on Ray, so on Kubernetes the soak ends before a healed cell is ready again.
+    cluster_backends=["ray"],
 )
 
 _MODE: str = "kill_train_rollout__dp2_cp2"

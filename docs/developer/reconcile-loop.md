@@ -60,8 +60,8 @@ An empty last column means 1:1. Each entry is the shadow of a **Dropped** / **Re
 | --- | --- | --- | --- |
 | Store | Read without hitting the apiserver | **Kept**, a plain `dict` | Single-threaded asyncio: no locks |
 | `Replace()` on relist | Deletions missed while disconnected | **Kept**, store-side | Ghost cells are forever. Store-side also survives a whole stream reopening, which a reflector-side diff cannot remember across. Costs one event type (`ReplaceEvent`) |
-| Indexer | Large-scale reverse lookup | **Dropped**; `dict[ObjectKey, ParentKey]` scanned | The parent map is already the index |
-| `EnqueueRequestForOwner` | Child event to parent key | **Kept** as `key_map`; an object it cannot map is evicted with an error, not stored | Cells are not Kubernetes objects, so the parent comes from labels, and one bad pod must not stall the pool. Go caches an object it cannot attribute and merely enqueues nothing, but this store is indexed by parent, so an object whose labels stop mapping leaves and re-drives the parent it left. Ignoring the update instead would serve it under that parent forever |
+| Indexer | Large-scale reverse lookup | **Dropped**; each cached object's parent set is scanned | The parent sets are already the index |
+| [`EnqueueRequestsFromMapFunc`](https://github.com/kubernetes-sigs/controller-runtime/blob/main/pkg/handler/enqueue_mapped.go) | Child event to parent keys | **Kept** as `key_map`, which returns a set of parent keys; an object that maps to none, or whose `key_map` raises, is evicted (the raise is logged as an error), not stored | Cells are not Kubernetes objects, so the parents come from labels, and one bad pod must not stall the pool. When `key_map` names several parents for one object, the store serves it under each and an update wakes the union of its old and new parents, which Go gets by mapping both `ObjectOld` and `ObjectNew`; the store keeps the old set because a source event carries only the new object. Go caches an object it cannot attribute and merely enqueues nothing, but this store is indexed by parent, so an object whose labels stop mapping leaves and re-drives the parents it left. Ignoring the update instead would serve it under those parents forever |
 | DeltaFIFO | Delta coalescing | **Dropped** | Reconcile reads a snapshot, so the queue needs parent-key dedup, never a delta chain |
 
 ### `work_queue.py`
@@ -111,7 +111,7 @@ An empty last column means 1:1. Each entry is the shadow of a **Dropped** / **Re
 
 ## Test layers
 
-All three run on every PR. `pytest tests/e2e/k8s_apiserver tests/e2e/k8s_kind` self-provisions everything below from a Docker daemon, and the modules that provision it depend on nothing from the reconcile package, so an environment can be verified before anything uses it.
+The fake-based tests remain always-on. The real-apiserver and kind tests run in Stage B CPU when selected by `run-ci-k8s` or a broad CI scope such as `run-ci-all`, `run-ci-image`, or nightly. `pytest tests/e2e/k8s_apiserver tests/e2e/k8s_kind` self-provisions everything below from a Docker daemon, and the modules that provision it depend on nothing from the reconcile package, so an environment can be verified before anything uses it.
 
 | Layer | Where | Proves | Provisions |
 | --- | --- | --- | --- |

@@ -1,4 +1,4 @@
-"""Qwen3-4B GRPO training script for AMD (MI350X / MI355X).
+"""Qwen3-4B GRPO training script for AMD (MI300X / MI325X / MI350X / MI355X).
 
 =====================
 
@@ -13,7 +13,7 @@ the training job.
 =====================
 
 Args:
-  --hardware: MI350X or MI355X, which fixes the default GPU count per node.
+  --hardware: MI300X, MI325X, MI350X or MI355X, which fixes the default GPU count per node.
   --num-gpus-per-node: Override the GPU count, e.g. when only some devices are visible.
   --enable-eval: Run AIME evaluation every 20 steps (default: on).
   --model-dir / --data-dir: Checkpoint / dataset directories.
@@ -38,7 +38,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     model_name: str = "Qwen3-4B"
     megatron_model_type: str = "qwen3-4B"
     num_gpus_per_node: int | None = None
-    hardware: Literal["auto", "MI350X", "MI355X"] = "auto"
+    hardware: Literal["auto", "MI300X", "MI325X", "MI350X", "MI355X"] = "auto"
     enable_eval: bool = True
     num_rollout: int = 3000
     extra_args: str = ""
@@ -54,12 +54,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
 def execute(args: ScriptArgs):
     # keep Ray from blanking HIP/CUDA visibility for the job entrypoint
     U = args.create_backend()
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "1")
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    for name in ("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"):
+        os.environ.setdefault(name, "1")  # backend-parity-exempt: ray start reads it
     if hip_visible_devices := os.environ.get("HIP_VISIBLE_DEVICES"):
-        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices
-    # exported rather than passed as extra_env_vars so execute_train skips its nvidia-smi probe
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices  # backend-parity-exempt: ray start reads it
 
     load_save_path = f"{args.output_dir}/checkpoints"
     ckpt_args = (
@@ -163,6 +161,8 @@ def execute(args: ScriptArgs):
         train_args=train_args,
         num_gpus_per_node=args.num_gpus_per_node,
         megatron_model_type=args.megatron_model_type,
+        # no NVLink SHARP on ROCm; naming it also spares execute_train's nvidia-smi probe
+        extra_env_vars={"NCCL_NVLS_ENABLE": "0"},
         megatron_path=args.megatron_path,
     )
 

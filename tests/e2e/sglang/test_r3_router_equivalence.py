@@ -8,6 +8,7 @@ register_cuda_ci(
     labels=["sglang"],
     hardware=["hopper", "blackwell"],
     disabled="Miles Router is deprecated.",
+    num_gpus=4,
 )
 
 """E2E test: verify sglang router and miles router produce identical rollout
@@ -182,7 +183,7 @@ def _build_train_args(cfg: ModelConfig, variant: str) -> str:
 
     infra_args = (
         "--debug-rollout-only "
-        "--ci-test "
+        "--ci-test --no-enable-sample-ownership-checker "
         "--actor-num-nodes 1 "
         f"--actor-num-gpus-per-node {cfg.num_gpus} "
         "--colocate "
@@ -204,10 +205,7 @@ def _run_variant(model_family: str, cfg: ModelConfig, variant: str) -> None:
         train_args=train_args,
         num_gpus_per_node=cfg.num_gpus,
         megatron_model_type=cfg.megatron_model_type,
-        extra_env_vars={
-            "PYTHONPATH": "/root/Megatron-LM",
-            "MILES_ROUTER_EQ_DUMP_PATH": str(dump_path),
-        },
+        extra_env_vars={"MILES_ROUTER_EQ_DUMP_PATH": str(dump_path)},
     )
 
 

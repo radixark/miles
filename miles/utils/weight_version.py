@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from miles.utils.lora.utils import is_lora_enabled
 
 if TYPE_CHECKING:
-    from miles.utils.types import Sample
+    from miles.utils.types import Sample, WeightVersionSpan
 
 SGLANG_DEFAULT_WEIGHT_VERSION = "default"
 
@@ -30,19 +30,41 @@ def assert_weight_version_is_published(args: Namespace, *, rollouts_since_publis
     )
 
 
+def samples_must_carry_published_versions(args: Namespace) -> bool:
+    return not (args.debug_rollout_only or args.debug_skip_weight_update or is_lora_enabled(args))
+
+
 def assert_samples_weight_version_sane(args: Namespace, samples: list["Sample"]) -> None:
-    if args.debug_rollout_only or args.debug_skip_weight_update or is_lora_enabled(args):
+    if not samples_must_carry_published_versions(args):
         return
 
     for sample in samples:
         for span in sample.all_weight_version_spans:
-            assert span.version != SGLANG_DEFAULT_WEIGHT_VERSION, (
-                f"sample index={sample.index} tokens [{span.abs_start}, {span.abs_end}) were generated under "
-                f"weight version {SGLANG_DEFAULT_WEIGHT_VERSION!r}, the sglang placeholder for an engine whose "
-                f"weights were never updated; training data must only come from engines that received a weight update"
-            )
-            assert _NUMERIC_VERSION_PATTERN.fullmatch(span.version), (
-                f"sample index={sample.index} tokens [{span.abs_start}, {span.abs_end}) carry weight version "
-                f"{span.version!r}, which is not the numeric version miles stamps on weight updates; "
-                f"the engine serving this sample got its weights from somewhere miles does not know about"
-            )
+            _assert_span_weight_version_sane(sample=sample, span=span, what="were generated under")
+        for span in sample.all_prefill_weight_version_spans:
+            _assert_span_weight_version_sane(sample=sample, span=span, what="had their prompt KV computed under")
+        if args.require_prefill_weight_versions:
+            _assert_sample_reports_prefill_weight_versions(sample)
+
+
+def _assert_sample_reports_prefill_weight_versions(sample: "Sample") -> None:
+    for call in sample.weight_versions:
+        assert not call.output_start or call.prefill_spans, (
+            f"sample index={sample.index} has a generation call whose {call.output_start} prompt tokens carry no "
+            f"weight version, while --sglang-enable-prefill-weight-versions is on: the engine reported no prompt "
+            f"KV versions. Likely causes are an external engine started without --enable-prefill-weight-versions, "
+            f"a PD router that does not merge prefill_weight_versions, or an engine running with HiCache"
+        )
+
+
+def _assert_span_weight_version_sane(*, sample: "Sample", span: "WeightVersionSpan", what: str) -> None:
+    assert span.version != SGLANG_DEFAULT_WEIGHT_VERSION, (
+        f"sample index={sample.index} tokens [{span.abs_start}, {span.abs_end}) {what} "
+        f"weight version {SGLANG_DEFAULT_WEIGHT_VERSION!r}, the sglang placeholder for an engine whose "
+        f"weights were never updated; training data must only come from engines that received a weight update"
+    )
+    assert _NUMERIC_VERSION_PATTERN.fullmatch(span.version), (
+        f"sample index={sample.index} tokens [{span.abs_start}, {span.abs_end}) {what} weight version "
+        f"{span.version!r}, which is not the numeric version miles stamps on weight updates; "
+        f"the engine serving this sample got its weights from somewhere miles does not know about"
+    )

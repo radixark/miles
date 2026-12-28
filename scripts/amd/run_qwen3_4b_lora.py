@@ -1,4 +1,4 @@
-"""Qwen3-4B GRPO LoRA training script for AMD (MI350X / MI355X).
+"""Qwen3-4B GRPO LoRA training script for AMD (MI300X / MI325X / MI350X / MI355X).
 
 This is the AMD counterpart of
 ``examples/lora/run-qwen3-4b-megatron-lora-result.sh``. It keeps the validated
@@ -10,7 +10,7 @@ Megatron checkpoint is required. ``full-train`` downloads the checkpoint and dat
 before submitting the training job.
 
 Args:
-  --hardware: MI350X or MI355X, which fixes the default GPU count per node.
+  --hardware: MI300X, MI325X, MI350X or MI355X, which fixes the default GPU count per node.
   --num-gpus-per-node: Override the GPU count when only some devices are visible.
   --wandb-team: W&B entity (personal account or team); needed if the API key has no
     default entity.
@@ -42,7 +42,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     run_id: str = U.create_run_id()
     model_name: str = "Qwen3-4B"
     megatron_model_type: str = "qwen3-4B"
-    hardware: Literal["auto", "MI350X", "MI355X"] = "auto"
+    hardware: Literal["auto", "MI300X", "MI325X", "MI350X", "MI355X"] = "auto"
     num_gpus_per_node: int | None = None
 
     model_dir: str = "/root/models"
@@ -77,12 +77,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
 def _set_rocm_environment() -> None:
     """Preserve the caller's ROCm device selection through Ray startup."""
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "1")
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    for name in ("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"):
+        os.environ.setdefault(name, "1")  # backend-parity-exempt: ray start reads it
     if hip_visible_devices := os.environ.get("HIP_VISIBLE_DEVICES"):
-        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices
-    # Avoid execute_train's NVIDIA topology probe and disable unsupported NVLink SHARP.
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices  # backend-parity-exempt: ray start reads it
 
 
 def _resolve_num_gpus(args: ScriptArgs) -> tuple[str, int]:
@@ -215,6 +213,8 @@ def _execute(args: ScriptArgs) -> None:
         train_args=train_args,
         num_gpus_per_node=num_gpus,
         megatron_model_type=args.megatron_model_type,
+        # no NVLink SHARP on ROCm; naming it also spares execute_train's nvidia-smi probe
+        extra_env_vars={"NCCL_NVLS_ENABLE": "0"},
         megatron_path=args.megatron_path,
     )
 

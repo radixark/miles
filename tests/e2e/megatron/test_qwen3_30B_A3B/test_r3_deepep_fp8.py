@@ -10,6 +10,7 @@ register_cuda_ci(
     labels=["megatron", "replay"],
     hardware=["hopper", "blackwell"],
     disabled="Failed due to mismatch between fp8 rollout and bf16 training.",
+    num_gpus=4,
 )
 
 CASE = CaseConfig(
@@ -18,6 +19,7 @@ CASE = CaseConfig(
     use_int4_rollout=False,
     use_bridge=False,
     use_r3=True,
+    extra_args="--sglang-routed-experts-encoding zstd ",
     num_gpus_per_node=4,
     cp_size=2,
     pp_size=1,
