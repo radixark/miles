@@ -48,6 +48,6 @@ PYTHONPATH=<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath torchrun
   --moe-token-dispatcher-type alltoall
   --moe-grouped-gemm
   --moe-combine-in-fp32
-  --hf-checkpoint /root/models/Step5-5layer
-  --save /root/models/Step5-5layer_torch_dist
+  --hf-checkpoint <SANDBOX>/models/Step5-5layer
+  --save <SANDBOX>/models/Step5-5layer_torch_dist
   --expert-model-parallel-size 4 
