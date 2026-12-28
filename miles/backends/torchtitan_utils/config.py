@@ -650,7 +650,9 @@ def build_trainer_config(
 
     params_on_device = args.backend.titan_params_on_device
     hf_config = load_hf_config(hf_assets_path)
-    ties_embeddings = hf_config.tie_word_embeddings
+    ties_embeddings = (
+        getattr(hf_config, "text_config", None) or hf_config
+    ).tie_word_embeddings  # config-access-exempt: VL nests text_config
     if ties_embeddings and args.backend.pipeline_model_parallel_size > 1:
         raise ValueError(
             "the checkpoint ties lm_head to the embedding, which torchtitan cannot do across pipeline "
