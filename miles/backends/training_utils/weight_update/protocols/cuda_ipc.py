@@ -47,6 +47,7 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
 
     required_placement = WeightUpdatePlacement(gather_pp=True)
     supports_lora = True
+    supports_pd = True
 
     def __init__(self, args: Namespace) -> None:
         """
