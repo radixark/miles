@@ -7,7 +7,7 @@ from miles.utils.external_utils import command_utils
 register_cuda_ci(
     est_time=900, suite="stage-c-2-gpu-h200", labels=["ckpt"], hardware=["hopper", "blackwell"], num_gpus=2
 )
-register_rocm_ci(est_time=1500, suite="nightly-stage-c-2-gpu-mi350", labels=["ckpt"])
+register_rocm_ci(est_time=1500, suite="stage-c-2-gpu-mi350", labels=["ckpt"])
 
 ENABLE_EVAL = bool(int(os.environ.get("MILES_TEST_ENABLE_EVAL", "1")))
 
@@ -40,9 +40,10 @@ def prepare():
     )
 
 
-def execute(mode: str = "", ckpt_step: int | None = None):
+def execute(mode: str = "", ckpt_step: int | None = None, checkpointer_args: str = ""):
     U = command_utils.default_config().create_backend()
     ckpt_args = f"--hf-checkpoint /root/models/{MODEL_NAME}/ " f"--ref-load /root/models/{MODEL_NAME}_torch_dist "
+    ckpt_args += checkpointer_args
     if mode == "save":
         ckpt_args += f"--save {SAVE_DIR} "
         ckpt_args += "--save-interval 1 "
@@ -89,7 +90,7 @@ def execute(mode: str = "", ckpt_step: int | None = None):
         "--kl-loss-coef 0.00 "
         "--kl-loss-type k1 "
         "--kl-coef 0.00 "
-        "--entropy-coef 0.00 "
+        "--entropy-coef 0.01 "  # moves the weights even at reward 0, so the resumed weights differ from HF
         "--eps-clip 0.2 "
     )
 

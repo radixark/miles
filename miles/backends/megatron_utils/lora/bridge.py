@@ -13,7 +13,6 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 from megatron.core.tensor_parallel import ColumnParallelLinear
-from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import get_attr_wrapped_model
 
 from miles.backends.megatron_utils.lora.slots import create_multi_lora_instance
@@ -27,7 +26,12 @@ from miles.utils.args.runtime import TrainerConfig
 from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora.utils import is_multi_lora_enabled, targets_expert_leaves
-from miles.utils.megatron_bridge_utils import apply_dsa_backend_args, load_auto_bridge
+from miles.utils.megatron_bridge_utils import (
+    apply_dsa_backend_args,
+    apply_pipeline_layout,
+    apply_precision_args,
+    load_auto_bridge,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +190,8 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
     provider.variable_seq_lengths = True
     provider.moe_token_dispatcher_type = "alltoall"
     provider.moe_router_load_balancing_type = "none"
+    if args.no_moe_permute_fusion:
+        provider.moe_permute_fusion = False
     # The HF config can carry MTP layers; LoRA trains none and SGLang serves no MTP draft with LoRA, so build none.
     assert not args.enable_mtp_training, "LoRA does not support MTP training"
     provider.mtp_num_layers = None
@@ -200,11 +206,9 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
                 "dispatcher's permutation, which the fused kernel does not expose"
             )
         provider.moe_permute_fusion = False
-    if args.backend.decoder_first_pipeline_num_layers is not None:
-        provider.num_layers_in_first_pipeline_stage = args.backend.decoder_first_pipeline_num_layers
-    if args.backend.decoder_last_pipeline_num_layers is not None:
-        provider.num_layers_in_last_pipeline_stage = args.backend.decoder_last_pipeline_num_layers
+    apply_pipeline_layout(provider, args)
     apply_dsa_backend_args(provider, args)
+    apply_precision_args(provider, args)
     provider.finalize()
 
     if is_multi_lora_enabled(args):
@@ -238,11 +242,6 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
         lora = create_adapter(args, target_modules=adapter_targets)
         transformed = lora(model_chunks, training=True)
         enable_expert_parallel_grad_sync_in_finalize(transformed)
-        if is_multi_lora_enabled(args):
-            for chunk in transformed:
-                for module in chunk.modules():
-                    if isinstance(module, TopKRouter):
-                        module.frozen_expert_bias = True
         lora.set_params_to_save(transformed)
         return transformed
 
