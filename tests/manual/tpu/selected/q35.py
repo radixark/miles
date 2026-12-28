@@ -7,7 +7,11 @@ from miles.backends.torchtitan_utils import true_on_policy as top
 
 n = 512
 spec = qwen3_5.build_model_config(
-    name.split("-", 1)[1], hf_config=c.load_hf_config(str(path)), parallelism=c.ParallelismConfig(), seq_len=n, attn_backend="flex"
+    name.split("-", 1)[1],
+    hf_config=c.load_hf_config(str(path)),
+    parallelism=c.ParallelismConfig(),
+    seq_len=n,
+    attn_backend="flex",
 )
 spec.enable_weight_tying = False
 c._disable_load_balancing(spec)
