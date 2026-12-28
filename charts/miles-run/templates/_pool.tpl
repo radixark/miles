@@ -31,8 +31,11 @@ spec:
         labels:
           {{- include "miles-run.labels" $labels | nindent 10 }}
           miles.radixark.io/pool: {{ default $pool.name $pool.poolId | quote }}
-        {{- if or $pool.meta $pool.annotations }}
+        {{- if or $pool.meta $pool.annotations $pool.hostedLayout }}
         annotations:
+          {{- with $pool.hostedLayout }}
+          miles.radixark.io/hosted-layout: {{ . | quote }}
+          {{- end }}
           {{- range $key, $value := $pool.meta }}
           miles.radixark.io/meta-{{ $key }}: {{ $value | quote }}
           {{- end }}
@@ -51,7 +54,15 @@ spec:
         {{- end }}
         containers:
           - name: {{ $pool.containerName | default "worker" | quote }}
-            {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" (include "miles-common.shmVolumeMount" $context)) | nindent 12 }}
+            {{- /* A pool that hosts engines keeps /dev/shm to its own pod: SGLang takes two engine workers that
+                   see one /dev/shm for workers on one node, and then talks to the other over cross-process CUDA
+                   memory a second pod cannot open. An infra.devShm that is an emptyDir is already the pod's own. */ -}}
+            {{- $shmMount := include "miles-common.shmVolumeMount" $context }}
+            {{- $replacesShm := and $pool.hostedLayout (not (hasKey ($context.Values.infra.devShm | default dict) "emptyDir")) }}
+            {{- if $pool.hostedLayout }}
+            {{- $shmMount = "- name: dev-shm\n  mountPath: \"/dev/shm\"" }}
+            {{- end }}
+            {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" $shmMount) | nindent 12 }}
             command:
               {{- range $pool.command }}
               - {{ . | quote }}
@@ -66,6 +77,9 @@ spec:
               {{- include "miles-run.labelEnv" (dict "name" "MILES_POD_INDEX" "label" "leaderworkerset.sigs.k8s.io/worker-index") | trim | nindent 14 }}
               {{- if $gated }}
               {{- include "miles-run.annotationEnv" (dict "name" "MILES_BASE_GPU_ID" "annotation" "miles.radixark.io/base-gpu-id") | trim | nindent 14 }}
+              {{- end }}
+              {{- if $pool.hostedLayout }}
+              {{- include "miles-run.annotationEnv" (dict "name" "MILES_HOSTED_LAYOUT" "annotation" "miles.radixark.io/hosted-layout") | trim | nindent 14 }}
               {{- end }}
               {{- with include "miles-run.envItems" (dict "context" $context "entry" $entry) | trim }}
               {{- . | nindent 14 }}
@@ -108,7 +122,11 @@ spec:
             {{- end }}
             resources:
               {{- toYaml $resources | nindent 14 }}
-        {{- $volumes := compact (list (include "miles-common.volumes" $context | trim) (include "miles-common.shmVolume" $context | trim)) | join "\n" }}
+        {{- $shmVolume := include "miles-common.shmVolume" $context | trim }}
+        {{- if $replacesShm }}
+        {{- $shmVolume = "- name: dev-shm\n  emptyDir:\n    medium: Memory" }}
+        {{- end }}
+        {{- $volumes := compact (list (include "miles-common.volumes" $context | trim) $shmVolume) | join "\n" }}
         {{- with $volumes }}
         volumes:
           {{- . | nindent 10 }}
