@@ -326,7 +326,9 @@ class TitanTrainer(Configurable):
                     # where flex_attention is a compiled kernel, torch.compile guards on grad mode, so a no-grad
                     # forward compiles (and autotunes) it again, and FullAC wraps blocks only under grad; either
                     # makes these log-probs differ from the training forward's in the last bits (ppo_kl != 0)
-                    with valid_token_mask(valid_masks[index]), torch.set_grad_enabled(platforms.current_platform.flex_attention):
+                    with valid_token_mask(valid_masks[index]), torch.set_grad_enabled(
+                        platforms.current_platform.flex_attention
+                    ):
                         # detached at once: a bound prediction would keep its graph alive through the next forward
                         pred = self.model_parts[0](inputs, **model_kwargs).detach()
                     self.loss_fn(pred, labels)
