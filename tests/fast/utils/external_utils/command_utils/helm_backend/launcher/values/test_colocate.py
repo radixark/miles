@@ -9,9 +9,10 @@ from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.
 )
 
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.colocate import pairing_config
+from miles.utils.workers.types import KubernetesColocateMode
 from miles.utils.workers.worker_spec import BaseCommandSpec
 
-COLOCATE_LAYOUT = LAYOUT.model_copy(update={"colocate": True})
+COLOCATE_LAYOUT = LAYOUT.model_copy(update={"colocate_mode": KubernetesColocateMode.PAIRING})
 
 
 def _disaggregated_engines(*, decode_offset: int) -> list[BaseCommandSpec]:

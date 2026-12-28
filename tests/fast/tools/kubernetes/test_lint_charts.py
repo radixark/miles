@@ -220,3 +220,16 @@ class TestTheColocateVariant:
             pool["layout"]["num_gpus_per_inference_pod"] < pool["layout"]["num_gpus_per_node"]
             for pool in colocate["inference_pools"]
         )
+
+
+class TestTheHostedEnginesVariant:
+    def test_one_variant_renders_a_pool_that_hosts_engines(self):
+        """Only such a pool renders the layout annotation and its own /dev/shm, so no other variant lints them."""
+        trainer_pools = [
+            entry
+            for variant in load_lint_charts().VARIANTS["miles-run"]
+            if any(argument.startswith("run.trainerEngines=") for argument in variant)
+            for entry in set_json_value(variant, "run.trainerEngines=")
+        ]
+
+        assert any(entry.get("hostedLayout") for entry in trainer_pools)
