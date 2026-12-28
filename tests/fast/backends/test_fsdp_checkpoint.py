@@ -93,7 +93,11 @@ def test_load_skips_empty_optimizer_dirs_left_by_older_no_save_optim_saves(tmp_p
     model = torch.nn.Linear(4, 3)
     optimizer = torch.optim.Adam(model.parameters())
     resumed = _actor(save_dir)
-    resumed.args.backend.load, resumed.args.backend.ckpt_step, resumed.args.backend.no_load_optim = str(save_dir), None, False
+    resumed.args.backend.load, resumed.args.backend.ckpt_step, resumed.args.backend.no_load_optim = (
+        str(save_dir),
+        None,
+        False,
+    )
     resumed.model, resumed.optimizer = model, optimizer
     resumed.lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
 

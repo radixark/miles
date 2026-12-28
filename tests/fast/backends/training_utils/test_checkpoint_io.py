@@ -77,7 +77,9 @@ def test_marker_error_reaches_a_non_writer(tmp_path, monkeypatch):
     monkeypatch.setattr(io.dist, "get_world_size", lambda: 2)
     monkeypatch.setattr(io, "get_gloo_group", lambda: None)
     errors = iter([None, OSError("marker failed")])
-    monkeypatch.setattr(io.dist, "broadcast_object_list", lambda values, src, group: values.__setitem__(0, next(errors)))
+    monkeypatch.setattr(
+        io.dist, "broadcast_object_list", lambda values, src, group: values.__setitem__(0, next(errors))
+    )
     monkeypatch.setattr(io.dist, "all_gather_object", lambda gathered, obj, group: None)
     with pytest.raises(OSError, match="marker failed"):
         write_checkpoint_dir(tmp_path / "ckpt", lambda _: None, completion_marker="DONE")
