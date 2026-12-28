@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 
 from miles.backends.training_utils.data.context_parallel import (
-    CPLayout,
+    ResponseCPLayout,
     LocalResponseRows,
     allgather_cp_redistribute,
     iter_local_response_rows,
@@ -60,7 +60,7 @@ def _local_response_layout(
     layout = iter_local_response_rows(
         flat_logits.size(0),
         sample_spans(total_lengths, response_lengths, max_seq_lens),
-        CPLayout.current(args.qkv_format, allgather_cp=args.allgather_cp),
+        ResponseCPLayout.current(args.qkv_format, allgather_cp=args.allgather_cp),
     )
     return flat_logits, layout
 

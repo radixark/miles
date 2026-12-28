@@ -78,7 +78,7 @@ def _check_layout(*, mode, cp_size, prompt_lengths, response_lengths, qkv_format
             context_parallel.sample_spans(
                 total_lengths, response_lengths, [max_seq_len] * len(total_lengths) if max_seq_len else None
             ),
-            context_parallel.CPLayout(qkv_format, cp_rank, cp_size, allgather_cp=mode == "allgather"),
+            context_parallel.ResponseCPLayout(qkv_format, cp_rank, cp_size, allgather_cp=mode == "allgather"),
         )
         for sample, sample_rows in enumerate(samples):
             rows = [row for start, end in sample_rows.row_ranges for row in range(start, end)]
