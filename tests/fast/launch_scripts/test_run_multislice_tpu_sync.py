@@ -485,9 +485,9 @@ def test_sglang_serves_the_parsers_bound_to_tito_model(monkeypatch: pytest.Monke
     assert "-parser" not in rec.commands[0]
 
     rec.commands.clear()
-    with pytest.raises(ValueError, match="--tool-call-parser='qwen' disagrees .* tito_model='qwen35': 'qwen3_coder'"):
+    with pytest.raises(ValueError, match="tool-call-parser='qwen' disagrees .* tito_model='qwen35': 'qwen3_coder'"):
         launcher.sglang(model_name="Qwen3.5-0.8B", tito_model="qwen35", sglang_extra_args="--tool-call-parser qwen")
-    with pytest.raises(ValueError, match="--reasoning-parser='glm45' disagrees"):
+    with pytest.raises(ValueError, match="reasoning-parser='glm45' disagrees"):
         launcher.sglang(model_name="Qwen3.5-0.8B", tito_model="qwen35", sglang_extra_args="--reasoning-parser glm45")
     assert not rec.commands
 

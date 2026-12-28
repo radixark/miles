@@ -72,17 +72,12 @@ Args:
     `--check-weight-update-skip-list axis_map` (non-persistent `rotary_emb.axis_map` buffers are
     randomized by `reset_tensors` and not restored by weight sync; checkpoint `visual.*` towers are
     synced via `TitanHfWeightIterator`).
-  --custom-agent-function-path / --agent-prompt-data / --use-session-server / --tito-model: run a multi-turn
-    agent through the session server instead of the single-turn math task. `train` needs all four: the agent
-    function, a JSONL of chat `messages` records readable on every trainer host, the session server version
-    (v1 or v2) and the TITO family of the model. It then submits no math prompt, reward or eval flags; the
-    reward (`--custom-rm-path` or `--rm-type`, unless the generate function sets it) and any other
-    `train.py` flag of the agent go in `--extra-args`, and environment the agent reads in `--extra-env-vars`.
-    `--max-seq-len` is the model's sequence length less one response, so a turn started under it still fits
-    the engine's context. `sglang` takes `--tito-model` too and serves with the reasoning and tool-call
-    parsers miles binds to that family; a different parser in `--sglang-extra-args` is refused. Engines
-    started any other way must be given those parsers by hand. The Qwen3.5 presets serve without the prefix
-    cache; `--no-disable-radix-cache` turns it on for multi-turn prompts.
+  --custom-agent-function-path / --agent-prompt-data / --use-session-server / --tito-model: `train`
+    (all four) submits a multi-turn session-server agent run on a JSONL of chat `messages` (readable on
+    every trainer host) instead of the math task, its reward and its eval; the reward and other agent
+    flags go in `--extra-args`, agent env in `--extra-env-vars`. `--max-seq-len` is the model's sequence
+    length less one response. `sglang --tito-model` serves with the family's reasoning and tool-call
+    parsers and refuses a different one in `--sglang-extra-args`; a family that binds none needs them there.
 
 Examples:
   # 8 chips (1x 2x2x1 trainer + 1x 2x2x1 rollout) Qwen3-4B (1-epoch parity with single-host ICI):
@@ -98,7 +93,7 @@ Examples:
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3.5-35B-A3B \
       --trainer-hosts <t0>,<t1>,<t2>,<t3> --rollout-hosts <r0>,<r1>,<r2>,<r3> --recipe full
 
-  # 16 chips (1x 2x2x1 trainer + 1x 2x2x1 rollout) Qwen3.5-0.8B multi-turn agent with the prefix cache:
+  # 8 chips (1x 2x2x1 trainer + 1x 2x2x1 rollout) Qwen3.5-0.8B multi-turn agent with the prefix cache:
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py sglang --model-name Qwen3.5-0.8B \
       --tito-model qwen35 --no-disable-radix-cache
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3.5-0.8B \
@@ -554,7 +549,7 @@ def _trainer_env(args: ScriptArgs) -> dict[str, str]:
 
 
 def _tito_parser_args(args: ScriptArgs) -> str:
-    """The engine parsers miles binds to --tito-model, less those --sglang-extra-args already names (same or refused)."""
+    """The parsers miles binds to --tito-model, less those --sglang-extra-args names (a different one is refused)."""
     if not args.tito_model:
         return ""
     given = {
