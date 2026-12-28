@@ -6,6 +6,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_
 from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
 from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
+from miles.ray.rollout.inference_controller import should_restore_kv_before_weight_update
 from miles.ray.specs.train import compute_trainer_configs
 from miles.utils.async_utils import Disposer, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
@@ -52,6 +53,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     disposer.add(rollout_executor)
     maybe_start_mini_ft_controller(args)
 
+    restore_kv_after_update = args.offload_rollout and not should_restore_kv_before_weight_update(args)
+
     # always update weight first so that sglang has the loaded weights from training.
     await update_weights(args, actor_model, rollout_executor, inference_controller)
 
@@ -63,7 +66,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             skip_list=args.check_weight_update_skip_list,
         )
 
-    if args.offload_rollout:
+    if restore_kv_after_update:
         await inference_controller.onload_kv()
 
     eval_dispatcher = EvalDispatcher(args, actor_model, rollout_executor)
@@ -172,7 +175,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_id=rollout_id,
                 export_dir=await checkpointer.engine_weights_export_dir(rollout_id),
             )
-            if args.offload_rollout:
+            if restore_kv_after_update:
                 await inference_controller.onload_kv()
             await checkpointer.after_update_weights(rollout_id)
 

@@ -164,6 +164,25 @@ class TestFinalEval:
         final = events[events.index("actor_train:2") : events.index("eval:2")]
         assert final.index("onload_weights") < final.index("update_weights:2") < final.index("onload_kv")
 
+    @pytest.mark.parametrize("update_weights", [True, False])
+    async def test_colocated_dynamo_restores_kv_in_the_driver_only_for_frozen_engines(
+        self, monkeypatch, update_weights
+    ):
+        events: list[str] = []
+        args = _make_args(num_rollout=2, colocate=True, offload_rollout=True, rollout_num_gpus=8)
+        args.dynamo_config = object()
+        (model,) = args.sglang.models
+        args.sglang = args.sglang.model_copy(
+            update={"models": [model.model_copy(update={"update_weights": update_weights})]}
+        )
+        _install_driver_fakes(monkeypatch, args, events)
+
+        await with_disposer(train_driver.train, _startup_info(args))
+
+        assert "update_weights:None" in events
+        assert "update_weights:0" in events
+        assert events.count("onload_kv") == (0 if update_weights else 2)
+
     async def test_the_last_rollout_skips_the_handoff_without_an_eval(self, monkeypatch: pytest.MonkeyPatch):
         events: list[str] = []
         args = _make_args(num_rollout=3, offload_rollout=True)
