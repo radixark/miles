@@ -126,7 +126,7 @@ def test_tpu_launcher_refuses_opd_for_a_model_without_an_opd_eval_grader(monkeyp
 def test_serve_opd_teacher_uses_isolated_compile_cache_subdir(monkeypatch):
     backend = MagicMock()
     monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: backend)
-    model = TitanTpuModel(name="Qwen3-4B", titan_model_name="qwen3", titan_model_flavor="4B")
+    model = TitanTpuModel(name="Qwen3-4B", titan_model_name="qwen3", titan_model_flavor="4B", is_moe=False)
 
     serve_opd_teacher(ScriptArgs(compile_cache_dir=""))
     cmd_no_cache = backend.exec_command_cpu.call_args.args[0]
