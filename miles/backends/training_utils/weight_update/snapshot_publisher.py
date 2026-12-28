@@ -1,6 +1,4 @@
 import json
-import logging
-import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -8,55 +6,14 @@ import safetensors.torch
 import torch
 import torch.distributed as dist
 
-from miles.backends.training_utils.checkpoint.io import write_checkpoint_dir
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
-from miles.utils.lora.utils import AdapterSpec, get_adapter_target_modules
-
-logger = logging.getLogger(__name__)
-
-
-HF_WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
-
-
-def _is_hf_metadata_file(path: Path) -> bool:
-    # The base checkpoint's weight index must not overwrite the exported shard mapping.
-    return path.is_file() and path.suffix not in HF_WEIGHT_SUFFIXES and not path.name.endswith(".index.json")
+from miles.utils.hf_utils.metadata_files import copy_hf_metadata_files
 
 
 class SnapshotPublisher:
-    def __init__(self, iterator: HfWeightIteratorBase, adapter_config: dict | None = None) -> None:
+    def __init__(self, iterator: HfWeightIteratorBase) -> None:
         assert iterator.placement.is_full_gather, "publishing requires full weights on rank 0"
         self._iterator = iterator
-        self._adapter_config = adapter_config
-
-    def publish_adapter(self, adapter: AdapterSpec | None, path: str, metadata: dict | None = None) -> None:
-        write_checkpoint_dir(
-            path,
-            lambda checkpoint_dir: self.write_adapter(adapter, checkpoint_dir),
-            metadata=metadata,
-            overwrite=False,
-        )
-
-    @torch.no_grad()
-    def write_adapter(self, adapter: AdapterSpec | None, path: str | Path) -> None:
-        """Collectively write HF adapter files into the caller's checkpoint directory."""
-        assert self._adapter_config is not None, "adapter export requires adapter_config"
-        path = Path(path)
-        is_writer = dist.get_rank() == 0
-        adapter_tensors = {
-            name: tensor.detach().contiguous().cpu()
-            for name, tensor in self._iterator.materialize_adapter(adapter, materialize=is_writer).items()
-        }
-        adapter_bytes = safetensors.torch.save(adapter_tensors) if is_writer else None
-        adapter_config = self._adapter_config
-        if adapter is not None:
-            adapter_config = adapter_config | {"r": adapter.rank, "lora_alpha": adapter.alpha}
-
-        if is_writer:
-            adapter_config = adapter_config | {"target_modules": get_adapter_target_modules(adapter_tensors)}
-            path.mkdir(parents=True, exist_ok=True)
-            (path / "adapter_config.json").write_text(json.dumps(adapter_config))
-            (path / "adapter_model.safetensors").write_bytes(adapter_bytes)
 
     def write_model(self, path: str | Path, *, weights: Mapping[str, torch.Tensor], hf_checkpoint: str) -> None:
         """Collectively write HF model shards into the caller's checkpoint directory."""
@@ -88,12 +45,6 @@ class SnapshotPublisher:
             raise write_error
         if is_writer:
             assert weight_map, f"HF export to {path} produced no weights"
-            base_checkpoint = Path(hf_checkpoint)
-            if base_checkpoint.is_dir():
-                for meta_file in base_checkpoint.iterdir():
-                    if _is_hf_metadata_file(meta_file):
-                        shutil.copy2(meta_file, path / meta_file.name)
-            else:
-                logger.warning(f"hf_checkpoint {hf_checkpoint} is not a local dir; metadata not copied to {path}")
+            copy_hf_metadata_files(hf_checkpoint, path)
             index = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
             (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=2))

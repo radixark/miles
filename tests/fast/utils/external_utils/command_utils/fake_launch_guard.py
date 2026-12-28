@@ -31,10 +31,15 @@ class RecordingLaunchGuard(LaunchGuard):
         self._record("delete_uninstall_job", name=name, namespace=namespace, check=check)
 
     def upgrade(
-        self, *, release: str, namespace: str, chart: str | Path, values_files: list[str | Path], ci_run: bool
+        self, *, release: str, namespace: str, chart: str | Path, values_files: list[str | Path], ci_runner: str
     ) -> None:
         self._record(
-            "upgrade", release=release, namespace=namespace, chart=chart, values_files=values_files, ci_run=ci_run
+            "upgrade",
+            release=release,
+            namespace=namespace,
+            chart=chart,
+            values_files=values_files,
+            ci_runner=ci_runner,
         )
 
     def get_manifest(self, release: str, namespace: str) -> Manifest | None:

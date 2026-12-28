@@ -6,6 +6,11 @@ import torch
 _PENDING_ALPHAS: dict[str, dict[str, torch.Tensor]] = {}
 
 
+def hyper_connection_alpha_group(name: str) -> str | None:
+    """The packed scale a hyper-connection alpha is one piece of, or None for any other param."""
+    return name.rsplit(".alpha_", 1)[0] if "_hyper_connection.alpha_" in name else None
+
+
 def _packed_alphas(name: str, param):
     """Pack a hyper-connection site's three alphas the way the checkpoint stores them.
 

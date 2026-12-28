@@ -117,8 +117,8 @@ def make_pod_list(pods: list[Pod], *, resource_version: str) -> PodListPage:
     return PodListPage(pods=pods, resource_version=resource_version)
 
 
-def pod_cell(pod: Pod) -> str:
-    return pod.metadata.labels["cell"]
+def pod_cell(pod: Pod) -> frozenset[str]:
+    return frozenset({pod.metadata.labels["cell"]})
 
 
 class FakePodApi:

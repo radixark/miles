@@ -15,7 +15,7 @@ from megatron.core.transformer.transformer_block import get_num_layers_to_build
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
 from miles.utils.hf_utils.config import load_hf_config
-from miles_plugins.models.qwen3_5 import _get_text_config
+from miles_plugins.models.qwen3_5.model import _get_text_config
 from miles_plugins.models.qwen3_8_next.gdn import ReplicatedGDNAttention as Qwen35LinearAttention
 from miles_plugins.models.qwen3_8_next.hyper_connection import (
     Qwen38NextHCHeadContraction,
@@ -91,6 +91,7 @@ def get_qwen3_8_next_spec(args, config, vp_stage=None):
 
     _apply_qwen3_8_next_config(config, text_config)
     config.qwen3_8_next_hf_checkpoint = args.hf_checkpoint
+    config.qwen3_8_next_kv_fp4_quant = hf_config.model_type == "qwen4_moe"
 
     if getattr(
         config, "virtual_pipeline_model_parallel_size", None

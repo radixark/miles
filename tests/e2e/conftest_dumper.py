@@ -157,13 +157,16 @@ patches:
   # --- attention internals ---
   - target: sglang.srt.models.qwen3_moe.Qwen3MoeAttention.forward_core
     edits:
-      - match: |
-          attn_output = self.attn(
-        prepend: |
-          dumper.dump('attn_q', q, dims='t (num_heads*head_dim)[tp]')
-          dumper.dump('attn_v', v, dims='t (num_kv_heads*head_dim)[tp]')
+      - match: "attn_output = self.attn(q, k, v, fb, positions=positions)"
+        prepend: "dumper.dump('attn_v', v, dims='t (num_kv_heads*head_dim)[tp]')"
       - match: "output, _ = self.o_proj(attn_output)"
         prepend: "dumper.dump('attn_pre_o_proj', attn_output, dims='t (num_heads*head_dim)[tp]')"
+  - target: sglang.srt.layers.radix_attention.RadixAttention.forward
+    edits:
+      # sglang v1.0.1 defers RoPE into RadixAttention.forward when positions is not None;
+      # dump after that block so fused and deferred-RoPE paths both capture post-RoPE q (matching Megatron).
+      - match: "if k is not None:"
+        prepend: "dumper.dump('attn_q', q, dims='t (num_heads*head_dim)[tp]')"
 
   # --- moe internals ---
   - target: sglang.srt.models.qwen3_moe.Qwen3MoeSparseMoeBlock.forward_normal
