@@ -12,6 +12,15 @@ from miles.backends.training_utils.parallel import get_parallel_state
 logger = logging.getLogger(__name__)
 
 
+def bshd_microbatch_length(lengths: Sequence[int]) -> int:
+    """The CP slices were fixed during rollout preparation, so they must agree within a microbatch."""
+    assert len(set(lengths)) == 1, (
+        f"bshd microbatch mixes padded lengths {lengths}; "
+        "use 1 sample per microbatch or bucket samples by padded length"
+    )
+    return lengths[0]
+
+
 def get_logits_and_tokens_offset_with_cp(
     total_length: int,
     response_length: int,
