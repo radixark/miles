@@ -1,0 +1,8 @@
+{
+  "DeepSeek-V4-Flash": {"layers": [0, 2, 3, 4], "revision": "d5ad01831f514a3fd418a5deb079e75525056b6f"},
+  "GLM-5.3-Flash": {"layers": [0, 3, 4], "revision": "ac249a87c87bb0a2eaafd5d6edb6c5b120989ec3"},
+  "Kimi-K3": {"layers": [0, 1, 3, 12], "revision": "fb8e2550e713ee74ae98f721c7fa4538bd57b926"},
+  "Qwen4-35B-A3B": {"layers": [0, 1, 3], "revision": "79c7ea3526e394288481ad9da5f1b62ea11925e9"},
+  "gemma-4-26B-A4B-it": {"layers": [0, 5], "revision": "5e86fd079516814861d1e2b5a6391341d9bd4843"},
+  "gemma-4-31B-it": {"layers": [0, 5], "revision": "23d9efe7fe839a9adaa8340f6d922e95031d3906"}
+}
