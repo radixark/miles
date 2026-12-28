@@ -63,7 +63,7 @@ def _batch(device: torch.device) -> dict:
 
 
 def _load_weights(model, args) -> None:
-    if args.load is not None:
+    if args.backend.load is not None:
         load_checkpoint(model, None, None, strict=True)
         return
     bridge = AutoBridge.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
@@ -79,7 +79,7 @@ def _check_tower_is_hidden(args, model, vl_model: Step5VLModel) -> dict:
     assert not any("vision" in name or "vit_" in name for name in synced)
     if args.backend.tensor_model_parallel_size == 1:  # the converter expects TP-gathered weights
         for name, param in named_params_and_buffers(args, model):
-            convert_step5_to_hf(args, name, param)
+            convert_step5_to_hf(args.backend, name, param)
     assert all(not param.requires_grad for param in tower.parameters())
     return {
         "tower_params": sum(param.numel() for param in tower.parameters()),
