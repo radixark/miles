@@ -25,7 +25,6 @@ _ARGS_TO_CONFIG_FIELD = {
     "rollout_indexer_topk_num_streams": "rollout_indexer_topk_num_streams",
     "replay_layer_splits": "replay_layer_splits",
     "use_sampling_support_replay": "use_sampling_support_replay",
-    "sglang_speculative_algorithm": "sglang_speculative_algorithm",
     "num_layers": "num_layers",
     "moe_router_topk": "moe_router_topk",
     "save_debug_trajectory_data": "save_debug_trajectory_data",
@@ -65,7 +64,6 @@ _DISTINCT_ARGS_VALUES = dict(
     rollout_indexer_topk_num_streams=11,
     replay_layer_splits=[12, 24, 36],
     use_sampling_support_replay=True,
-    sglang_speculative_algorithm="EAGLE",
     num_layers=61,
     moe_router_topk=8,
     save_debug_trajectory_data="/fake/traj",
@@ -92,11 +90,10 @@ _DISTINCT_ARGS_VALUES = dict(
 
 def _make_args(**overrides) -> Namespace:
     values = {**_DISTINCT_ARGS_VALUES, "use_output_store": False, **overrides}
-    speculative_algorithm = values.pop("sglang_speculative_algorithm")
     moe_router_topk = values.pop("moe_router_topk")
     return Namespace(
         **values,
-        sglang=make_sglang_config(speculative_algorithm=speculative_algorithm),
+        sglang=make_sglang_config(),
         raw_megatron=MegatronConfig(trainers=[], base_args={"moe_router_topk": moe_router_topk}),
     )
 
@@ -231,7 +228,6 @@ _COMPLETE_CONFIG_KWARGS = dict(
     use_rollout_indexer_replay=False,
     rollout_indexer_topk_num_streams=None,
     use_sampling_support_replay=False,
-    sglang_speculative_algorithm=None,
     num_layers=None,
     moe_router_topk=None,
     save_debug_trajectory_data=None,

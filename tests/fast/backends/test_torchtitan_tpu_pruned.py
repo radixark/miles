@@ -13,7 +13,7 @@ from scripts.tpu.pruned_checkpoints import CHECKPOINTS, checkpoint
 from scripts.tpu.run_pruned_torchtitan import Policy, PrunedArgs, _prepare
 from scripts.tpu.torchtitan_launch import execute_train, serve_sglang
 
-_NO_TRAINER_EP = {"gemma-4-31B-it", "gemma-4-26B-A4B-it", "Qwen3.5-35B-A3B", "Qwen4-35B-A3B"}
+_NO_TRAINER_EP = {"gemma-4-31B-it", "gemma-4-26B-A4B-it", "Qwen4-35B-A3B"}
 
 
 @pytest.mark.parametrize("recipe,steps", [("two_step", 2), ("smoke", 3)])
@@ -26,24 +26,39 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, recipe, 
     serve_sglang(args, args.model)
     execute_train(args, args.model, launcher_file=__file__)
     commands = [call.args[0] for call in backend.exec_command_cpu.call_args_list]
-    depth = len(CHECKPOINTS[name]["layers"])
-    assert any(
-        f"hf download pb09204048/{name}-{depth}layer-TPU --revision {checkpoint(name)[1]}" in cmd for cmd in commands
-    )
+    repo, revision = checkpoint(name)
+    download = next(cmd for cmd in commands if cmd.startswith(f"hf download {repo} --revision {revision} "))
+    single_file = name in ("Qwen3.5-35B-A3B", "Qwen3.5-397B-A17B")
+    assert ("--exclude model.safetensors.index.json" in download) == single_file
+    assert args.model.name.endswith("-single") == single_file
+    if name == "Qwen3.5-397B-A17B":
+        assert repo == "pb09204048/Qwen3.5-397B-A17B-4layer-128experts-TPU"
+    elif name in ("DeepSeek-R1-0528", "DeepSeek-V3.1"):
+        assert repo == f"pb09204048/{name}-4layer-BF16-TPU"
+    elif name.startswith("Qwen3.5-"):
+        assert repo == f"pb09204048/{name}-4layer-TPU"
+    else:
+        assert repo == f"pb09204048/{name}-{len(CHECKPOINTS[name]['layers'])}layer-TPU"
     path = f"{args.model_dir}/{args.model.name}"
+    if single_file:
+        assert f"--local-dir {path} " in download
     assert f"--model-path {path} " in commands[-1]
     assert "--tp-size 4 --base-gpu-id 4 " in commands[-1]
     assert "SGLANG_TPU_SHARED_SLICE=4,8,localhost:30108 " in commands[-1]
     train = backend.execute_train.call_args.kwargs["train_args"]
     assert f"--hf-checkpoint {path} " in train
     assert f"--num-rollout {steps} " in train
+    if name.startswith("Qwen3.5-"):
+        assert "--titan-model-name qwen3_5 " in train
+    elif name in ("DeepSeek-R1-0528", "DeepSeek-V3.1"):
+        assert "--titan-model-name deepseek_v3 " in train
     assert "--advantage-estimator grpo " in train
     assert "--rm-type deterministic_random " in train
     assert "--update-weight-transfer-mode ici " in train
 
     assert "--rollout-external-engine-discovery-timeout" not in train
     assert ("--expert-model-parallel-size 4 " in train) == (name not in _NO_TRAINER_EP)
-    assert any("prepare_deepseek_bf16" in cmd for cmd in commands) == name.startswith(("DeepSeek-", "Kimi-", "GLM-"))
+    assert any("prepare_deepseek_bf16" in cmd for cmd in commands) == name.startswith(("DeepSeek-V4", "Kimi-", "GLM-"))
     assert ("--sglang-ep-size 4 " in train) == (name != "gemma-4-31B-it")
     assert ("--ep-size 4 " in commands[-1]) == (name != "gemma-4-31B-it")
     assert commands[-1].split().count("--kv-cache-dtype") == 1
@@ -156,15 +171,112 @@ def test_glm_rejects_an_incompatible_kv_cache():
         PrunedArgs(model_name="GLM-5.3-Flash", kv_cache_dtype="bfloat16")
 
 
+def _fake_qwen_hf(name: str):
+    dims = {
+        "Qwen3.5-35B-A3B": dict(
+            hidden_size=2048,
+            num_attention_heads=16,
+            linear_num_value_heads=32,
+            moe_intermediate_size=512,
+            shared_expert_intermediate_size=512,
+            num_experts=256,
+            num_experts_per_tok=8,
+        ),
+        "Qwen3.5-122B-A10B": dict(
+            hidden_size=3072,
+            num_attention_heads=32,
+            linear_num_value_heads=64,
+            moe_intermediate_size=1024,
+            shared_expert_intermediate_size=1024,
+            num_experts=256,
+            num_experts_per_tok=8,
+        ),
+        "Qwen3.5-397B-A17B": dict(
+            hidden_size=4096,
+            num_attention_heads=32,
+            linear_num_value_heads=64,
+            moe_intermediate_size=1024,
+            shared_expert_intermediate_size=1024,
+            num_experts=128,
+            num_experts_per_tok=10,
+        ),
+    }[name]
+    text = SimpleNamespace(
+        vocab_size=248320,
+        num_hidden_layers=len(CHECKPOINTS[name]["layers"]),
+        head_dim=256,
+        num_key_value_heads=2,
+        linear_num_key_heads=16,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        full_attention_interval=4,
+        max_position_embeddings=262144,
+        rope_parameters={"mrope_section": [11, 11, 10], "rope_theta": 10_000_000, "partial_rotary_factor": 0.25},
+        **dims,
+    )
+    vision = SimpleNamespace(
+        hidden_size=1152,
+        intermediate_size=4304,
+        depth=27,
+        num_heads=16,
+        patch_size=16,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        out_hidden_size=dims["hidden_size"],
+        num_position_embeddings=2304,
+    )
+    return SimpleNamespace(vision_config=vision, get_text_config=lambda: text)
+
+
+def _fake_deepseek_hf(name: str, **overrides):
+    cfg = dict(
+        hidden_size=7168,
+        vocab_size=129280,
+        num_hidden_layers=len(CHECKPOINTS[name]["layers"]),
+        first_k_dense_replace=3,
+        num_attention_heads=128,
+        q_lora_rank=1536,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        intermediate_size=18432,
+        moe_intermediate_size=2048,
+        n_routed_experts=256,
+        n_shared_experts=1,
+        num_experts_per_tok=8,
+        scoring_func="sigmoid",
+        n_group=8,
+        topk_group=4,
+        routed_scaling_factor=2.5,
+        norm_topk_prob=True,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=163840,
+        rope_parameters={"rope_type": "yarn", "factor": 40.0, "mscale": 1.0, "rope_theta": 10000},
+    )
+    cfg.update(overrides)
+    text = SimpleNamespace(**cfg)
+    return SimpleNamespace(get_text_config=lambda: text)
+
+
 @pytest.fixture
-def pruned_builder():
+def titan_models():
     # CPU runners without the optional TorchTitan package still exercise downloads, conversion and launch arguments.
+    import miles.backends.torchtitan_utils  # noqa: F401  Install torch 2.14 shims before importing TorchTitan.
+
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models import deepseek_v3, qwen3_5
 
+    return {"qwen3_5": qwen3_5, "deepseek_v3": deepseek_v3}, ParallelismConfig
+
+
+@pytest.fixture
+def pruned_builder(titan_models):
     from miles.backends.torchtitan_utils.models.pruned import build_model_config
 
-    return build_model_config, ParallelismConfig()
+    _, parallelism_cls = titan_models
+    return build_model_config, parallelism_cls()
 
 
 @pytest.fixture
@@ -179,31 +291,72 @@ def packed_v4_builder(pruned_builder, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "name", [n for n in get_args(Policy) if n.startswith(("DeepSeek-V3", "DeepSeek-R1", "Qwen3.5-"))]
+    "name", [name for name in get_args(Policy) if name.startswith(("Qwen3.5-", "DeepSeek-V3", "DeepSeek-R1"))]
 )
-def test_pruned_layer_kinds(name, pruned_builder):
-    build_model_config, parallelism = pruned_builder
+def test_pruned_prefix_layers_and_experts(name, titan_models):
+    packages, parallelism_cls = titan_models
     args = PrunedArgs(model_name=name)
     qwen = name.startswith("Qwen")
-    if name != "Qwen3.5-35B-A3B":
-        parallelism.expert_parallel_degree = 4
-    hf = SimpleNamespace(
-        model_type="qwen3_5_moe" if qwen else "deepseek_v3",
-        miles_source_layer_ids=CHECKPOINTS[name]["layers"],
-        get_text_config=lambda: SimpleNamespace(num_hidden_layers=2),
-    )
-    model = build_model_config(
+    parallelism = parallelism_cls(expert_parallel_degree=4)
+    hf = _fake_qwen_hf(name) if qwen else _fake_deepseek_hf(name)
+    model = packages[args.model.titan_model_name].build_model_config(
         args.model.titan_model_flavor,
         hf_config=hf,
         parallelism=parallelism,
         seq_len=8192,
         attn_backend="flex",
     )
-    first, second = model.layers
+    assert len(model.layers) == 4
     if qwen:
-        assert type(first.attention) is not type(second.attention)
+        assert model.vision_encoder is not None
+        assert len({type(layer.attention) for layer in model.layers[:3]}) == 1
+        assert type(model.layers[3].attention) is not type(model.layers[0].attention)
     else:
-        assert type(first.feed_forward) is not type(second.feed_forward)
+        assert len({type(layer.feed_forward) for layer in model.layers[:3]}) == 1
+        assert type(model.layers[3].feed_forward) is not type(model.layers[0].feed_forward)
+        assert model.layers[0].attention.rope.theta == 10000.0
+        assert model.layers[0].attention.rope.scaling == "yarn"
+        assert model.layers[0].attention.rope.rope_factor == 40.0
+    if "experts" in CHECKPOINTS[name]:
+        expected = CHECKPOINTS[name]["experts"]
+        moe = model.layers[3].feed_forward
+        assert (
+            moe.num_experts
+            == moe.router.num_experts
+            == moe.router.aux_loss.num_experts
+            == moe.router.gate.out_features
+            == moe.routed_experts.w13.group_size
+            == moe.routed_experts.w2.group_size
+            == moe.routed_experts.token_dispatcher.num_experts
+            == expected
+        )
+
+
+@pytest.mark.parametrize("n_layers", [0, -1, True])
+def test_reject_invalid_num_hidden_layers(n_layers, titan_models):
+    packages, parallelism_cls = titan_models
+    hf = _fake_deepseek_hf("DeepSeek-V3.1", num_hidden_layers=n_layers)
+    with pytest.raises(ValueError, match="Invalid num_hidden_layers"):
+        packages["deepseek_v3"].build_model_config(
+            "671B",
+            hf_config=hf,
+            parallelism=parallelism_cls(expert_parallel_degree=4),
+            seq_len=8192,
+            attn_backend="flex",
+        )
+
+
+def test_reject_deepseek_group_incompatible_experts(titan_models):
+    packages, parallelism_cls = titan_models
+    hf = _fake_deepseek_hf("DeepSeek-V3.1", n_routed_experts=12)
+    with pytest.raises(ValueError, match="num_expert_groups"):
+        packages["deepseek_v3"].build_model_config(
+            "671B",
+            hf_config=hf,
+            parallelism=parallelism_cls(expert_parallel_degree=4),
+            seq_len=8192,
+            attn_backend="flex",
+        )
 
 
 def test_deepseek_block_scales_can_live_in_another_shard(tmp_path):
@@ -230,18 +383,6 @@ def test_deepseek_block_scales_can_live_in_another_shard(tmp_path):
     assert torch.all(result[:128] == 2) and torch.all(result[128:] == 3)
     assert json.loads((dst / index).read_text())["weight_map"] == {key: a}
     assert "quantization_config" not in json.loads((dst / "config.json").read_text())
-
-
-@pytest.mark.parametrize("ids", [[], [3, 0], [0, 0], [0, -1], [0, 100], [0], [0, True]])
-def test_reject_invalid_source_layers(ids, pruned_builder):
-    build_model_config, parallelism = pruned_builder
-    hf = SimpleNamespace(
-        model_type="deepseek_v3",
-        miles_source_layer_ids=ids,
-        get_text_config=lambda: SimpleNamespace(num_hidden_layers=2),
-    )
-    with pytest.raises(ValueError, match="Invalid source layer IDs"):
-        build_model_config("671B", hf_config=hf, parallelism=parallelism, seq_len=8192, attn_backend="flex")
 
 
 @pytest.mark.parametrize("family", ["kimi_k3", "deepseek_v4"])

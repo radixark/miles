@@ -47,18 +47,19 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
     def _iter_hf_param_units(self, weights, *, materialize):
         owned_towers: set[str] | None = set() if self._owned_towers is None else None
         engine_size = self.args.rollout_num_gpus_per_engine if self.yields_rank_local_experts else None
-        for name, tensor in hf_weights(
-            self.model,
-            complete_across_pp=self.placement.gather_pp,
-            local_experts=self.yields_rank_local_experts,
-            engine_size=engine_size,
-            engine_dtypes=self._engine_dtypes,
-            gather_fsdp=self.placement.gather_fsdp,
-        ):
-            if owned_towers is not None and is_tower_key(name):
-                owned_towers.add(name)
-            if materialize:
-                yield [(name, self._to_engine_dtype(name, tensor))]
+        if self.yields_rank_local_experts:
+            yield from _group_local_expert_units(
+                (
+                    [(name, self._to_engine_dtype(name, tensor))]
+                    for name, tensor in self._iter_raw_hf_weights(owned_towers, engine_size)
+                    if materialize
+                ),
+                self.args.update_weight_buffer_size,
+            )
+        else:
+            for name, tensor in self._iter_raw_hf_weights(owned_towers, engine_size):
+                if materialize:
+                    yield [(name, self._to_engine_dtype(name, tensor))]
         if not has_checkpoint_towers(self.args.hf_checkpoint):
             return
         if self._owned_towers is None:
@@ -70,6 +71,19 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
         yield from iter_checkpoint_tower_units(
             self.args.hf_checkpoint, materialize=materialize, skip=self._owned_towers
         )
+
+    def _iter_raw_hf_weights(self, owned_towers: set[str] | None, engine_size: int | None):
+        for name, tensor in hf_weights(
+            self.model,
+            complete_across_pp=self.placement.gather_pp,
+            local_experts=self.yields_rank_local_experts,
+            engine_size=engine_size,
+            engine_dtypes=self._engine_dtypes,
+            gather_fsdp=self.placement.gather_fsdp,
+        ):
+            if owned_towers is not None and is_tower_key(name):
+                owned_towers.add(name)
+            yield name, tensor
 
     def _to_engine_dtype(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
         target = self._engine_dtypes.get(name)
@@ -319,6 +333,39 @@ def _per_expert(name: str, local_experts: torch.Tensor, *, first_expert: int) ->
     for offset, expert in enumerate(local_experts):
         for projection, weight in zip(projections, expert.chunk(len(projections)), strict=True):
             yield f"{experts_name}.{first_expert + offset}.{projection}.weight", weight
+
+
+_LOCAL_EXPERT_UNIT = re.compile(r"^(.+\.experts)\.\d+\.(gate_proj|up_proj|down_proj)\.weight$")
+
+
+def _group_local_expert_units(
+    units: Iterator[list[tuple[str, torch.Tensor]]],
+    max_bytes: int,
+) -> Iterator[list[tuple[str, torch.Tensor]]]:
+    """Keep one layer's local expert projections together when they fit in ``max_bytes``.
+
+    Size-only bucketing cuts across layer boundaries at different offsets, forcing XLA to compile a
+    separate ``torch.cat`` and engine load graph per bucket on the first ICI weight sync.
+    """
+    pending: list[tuple[str, torch.Tensor]] = []
+    pending_key: tuple[str, str] | None = None
+    pending_bytes = 0
+    for unit in units:
+        match = _LOCAL_EXPERT_UNIT.match(unit[0][0]) if len(unit) == 1 else None
+        key = (match.group(1), "gate_up" if match.group(2) != "down_proj" else "down") if match else None
+        unit_bytes = sum(t.nbytes for _, t in unit)
+        if key is None or key != pending_key or pending_bytes + unit_bytes >= max_bytes:
+            if pending:
+                yield pending
+                pending, pending_key, pending_bytes = [], None, 0
+        if key is None:
+            yield unit
+            continue
+        pending.extend(unit)
+        pending_key = key
+        pending_bytes += unit_bytes
+    if pending:
+        yield pending
 
 
 def _on_device(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
