@@ -128,17 +128,40 @@ def test_frontend_rejects_unsupported_launch_combinations(frontend_args, overrid
         validate_frontend_args(frontend_args, sglang=frontend_args.sglang)
 
 
-@pytest.mark.parametrize("multiple_models", [False, True])
-def test_frontend_requires_one_aggregated_model(frontend_args, multiple_models):
-
+def test_frontend_requires_one_model(frontend_args):
     model = frontend_args.sglang.models[0]
-    if multiple_models:
-        models = [model, model.model_copy(update={"name": "other"})]
-    else:
-        group = model.server_groups[0].model_copy(update={"worker_type": WorkerType.PREFILL})
-        models = [model.model_copy(update={"server_groups": [group]})]
-    with pytest.raises(ValueError, match="one model with aggregated"):
-        validate_frontend_args(frontend_args, sglang=frontend_args.sglang.model_copy(update={"models": models}))
+    config = frontend_args.sglang.model_copy(update={"models": [model, model.model_copy(update={"name": "other"})]})
+    with pytest.raises(ValueError, match="one model"):
+        validate_frontend_args(frontend_args, sglang=config)
+
+
+def _with_roles(sglang, *roles):
+    model = sglang.models[0]
+    pools = [model.server_groups[0].model_copy(update={"worker_type": role}) for role in roles]
+    return sglang.model_copy(update={"models": [model.model_copy(update={"server_groups": pools})]})
+
+
+@pytest.mark.parametrize(
+    "roles",
+    [
+        [WorkerType.PREFILL],
+        [WorkerType.DECODE],
+        [WorkerType.PREFILL, WorkerType.DECODE, WorkerType.REGULAR],
+        [WorkerType.PREFILL, WorkerType.PREFILL, WorkerType.DECODE],
+    ],
+)
+def test_frontend_rejects_incomplete_or_mixed_pd_topologies(frontend_args, roles):
+    config = _with_roles(frontend_args.sglang, *roles)
+    with pytest.raises(ValueError, match="one prefill pool and one decode pool"):
+        validate_frontend_args(frontend_args, sglang=config)
+
+
+@pytest.mark.parametrize("mode", ["fully_async", "colocate"])
+def test_pd_requires_sync_and_dedicated_gpus(frontend_args, mode):
+    setattr(frontend_args, mode, True)
+    config = _with_roles(frontend_args.sglang, WorkerType.PREFILL, WorkerType.DECODE)
+    with pytest.raises(ValueError, match="synchronous training with dedicated"):
+        validate_frontend_args(frontend_args, sglang=config)
 
 
 @pytest.mark.parametrize("name,value", [("grpc_mode", True), ("sidecar", "other.provider")])
