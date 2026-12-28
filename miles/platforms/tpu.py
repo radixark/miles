@@ -27,8 +27,7 @@ class TpuPlatform(Platform):
     prefill_weight_versions = False
     # the tpu compile backend takes static shapes only
     dynamic_shapes = False
-    # XLA's gather emitter refuses an operand near 2**32 elements ("Expected packed element gather indices to
-    # either be 1 dimensional or to be bitpacked"): bf16 [16384, 248320] compiles, [17280, 248320] does not
+    # XLA's gather emitter refuses operands near 2**32 elements: bf16 [16384, 248320] compiles, [17280, 248320] fails
     max_gather_elements = 2**31
     # sglang-torchtpu's true on-policy log-prob kernel returns fp32, as the trainer's same kernel does
     true_on_policy_fp32_logprobs = True
