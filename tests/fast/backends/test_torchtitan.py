@@ -412,15 +412,17 @@ def test_a_static_shape_platform_compiles_static_graphs_for_every_pass_and_bucke
         assert torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
 
 
-def test_context_parallelism_is_rejected_for_qwen3_5(monkeypatch):
+@pytest.mark.parametrize("model", ["qwen3_5", "qwen3_6", "qwen3_8"])
+def test_context_parallelism_is_rejected_for_qwen3_5(monkeypatch, model):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     with pytest.raises(ValueError, match="gated delta-net layers have no context-parallel form on cuda"):
-        validate_torchtitan_args(_args(titan_model_name="qwen3_5", context_parallel_size=2))
+        validate_torchtitan_args(_args(titan_model_name=model, context_parallel_size=2))
 
 
-def test_tpu_accepts_context_parallelism_for_qwen3_5(monkeypatch, on_tpu):
+@pytest.mark.parametrize("model", ["qwen3_5", "qwen3_6", "qwen3_8"])
+def test_tpu_accepts_context_parallelism_for_qwen3_5(monkeypatch, on_tpu, model):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
-    validate_torchtitan_args(_tpu_args(titan_model_name="qwen3_5", context_parallel_size=2))
+    validate_torchtitan_args(_tpu_args(titan_model_name=model, context_parallel_size=2))
 
 
 def test_unsupported_flags_are_rejected_rather_than_ignored(monkeypatch):
