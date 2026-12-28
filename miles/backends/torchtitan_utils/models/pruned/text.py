@@ -1,0 +1,90 @@
+"""FSDP and packed operations for unannotated Transformers text blocks."""
+
+from dataclasses import dataclass
+
+import torch
+from torchtitan.config import TORCH_DTYPE_MAP
+from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
+from torchtitan.models.base.model import BaseModel
+from torchtitan.models.base.module import Module
+from torchtitan.models.common.flops import delta_rule_flops_per_token, quadratic_attention_flops_per_token
+
+from miles.kernels.tpu.moe import grouped_experts
+
+
+class GroupedExperts:
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        return grouped_experts(
+            hidden_states,
+            top_k_index,
+            top_k_weights,
+            self.gate_up_proj,
+            self.down_proj,
+            activation=lambda gate, up: self.act_fn(gate) * up,
+        )
+
+
+def packed_mask(positions, dtype, window):
+    # A new document starts wherever the position resets to zero, including padding.
+    doc = torch.arange(positions.numel(), device=positions.device) - positions
+    distance = positions[:, None] - positions
+    allowed = (doc[:, None] == doc) & (distance >= 0)
+    if window is not None:
+        allowed = allowed & (distance < window)
+    return torch.zeros_like(distance, dtype=dtype).masked_fill(~allowed, -torch.inf)[None, None]
+
+
+class TextDecoder(BaseModel):
+    supports_pipeline_parallel = False
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(BaseModel.Config):
+        layers: list[Module.Config]
+        max_context_length: int
+
+        def get_nparams_and_flops(self, model, seq_len):
+            # Match Titan's 6 * active parameters plus attention operations per token.
+            total = sum(p.numel() for p in model.parameters())
+            active = total if self.enable_weight_tying else total - model.tok_embeddings.weight.numel()
+            cfg = self.text
+            for module in model.modules():
+                if isinstance(module, GroupedExperts):
+                    topk = module.active_experts
+                    bank = module.gate_up_proj.numel() + module.down_proj.numel()
+                    active -= bank // cfg.num_experts * (cfg.num_experts - topk)
+            flops = 6 * active
+            for kind, layer in zip(cfg.layer_types, model.layers.values(), strict=True):
+                if kind == "linear_attention":
+                    flops += delta_rule_flops_per_token(
+                        num_heads=cfg.linear_num_value_heads,
+                        key_head_dim=cfg.linear_key_head_dim,
+                        v_head_dim=cfg.linear_value_head_dim,
+                    )
+                else:
+                    dim = layer.self_attn.head_dim
+                    flops += quadratic_attention_flops_per_token(
+                        num_heads=cfg.num_attention_heads,
+                        qk_head_dim=dim,
+                        v_head_dim=dim,
+                        seq_len=seq_len,
+                        sliding_window_size=cfg.sliding_window if kind == "sliding_attention" else None,
+                    )
+            return total, flops
+
+    def _parallelize(self, parallelism_context):
+        # These are plain HF modules. All their placement is handled by the decoder FSDP pass.
+        if parallelism_context.tp_enabled or parallelism_context.ep_enabled or parallelism_context.cp_enabled:
+            raise ValueError("The pruned Transformers decoder supports data parallelism only")
+
+    def _apply_fsdp(self, *, parallelism_context, training, parallelism):
+        # A replicated data-parallel group must also reduce gradients across replicas.
+        mesh = ["dp_replicate", "dp_shard"] if parallelism_context.dp_replicate_enabled else "dp_shard"
+        apply_fsdp_to_decoder(
+            self,
+            parallelism_context.get_mesh(mesh),
+            param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
+            reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+            pp_enabled=False,
+            cpu_offload=training.enable_cpu_offload,
+            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
+        )

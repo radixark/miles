@@ -1,0 +1,116 @@
+"""Text-only Gemma 4 blocks for the depth-reduced TPU policies."""
+
+import math
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+from torchtitan.models.base.module import Module
+from torchtitan.models.base.state_dict_adapter import StateDictAdapter
+from transformers.models.gemma4.modeling_gemma4 import (
+    Gemma4RMSNorm,
+    Gemma4TextConfig,
+    Gemma4TextDecoderLayer,
+    Gemma4TextExperts,
+    Gemma4TextRotaryEmbedding,
+)
+
+from .text import GroupedExperts, TextDecoder, packed_mask
+
+
+class GemmaWeights(StateDictAdapter):
+    prefix = "model.language_model."
+
+    def to_hf(self, state_dict, *, to_quantized_layout=False):
+        # The checkpoint stores the tied table only once. SGLang also consumes it under this name.
+        return {
+            self.prefix + name.replace("tok_embeddings.", "embed_tokens."): tensor
+            for name, tensor in state_dict.items()
+            if name != "lm_head.weight"
+        }
+
+    def from_hf(self, hf_state_dict, *, is_quantized_layout=False):
+        weights = {
+            name.removeprefix(self.prefix).replace("embed_tokens.", "tok_embeddings."): tensor
+            for name, tensor in hf_state_dict.items()
+            if name.startswith(self.prefix)
+        }
+        if "tok_embeddings.weight" in weights:
+            weights["lm_head.weight"] = weights["tok_embeddings.weight"]
+        return weights
+
+
+class GemmaExperts(GroupedExperts, Gemma4TextExperts):
+    def __init__(self, config):
+        super().__init__(config)
+        self.active_experts = config.top_k_experts
+
+
+class GemmaBlock(Gemma4TextDecoderLayer, Module):
+    def __init__(self, config, index):
+        super().__init__(config, index)
+        # No layer reads shared KV in these checkpoints. Keep rematerialized forwards side-effect free.
+        self.self_attn.store_full_length_kv = False
+        if config.enable_moe_block:
+            self.experts = GemmaExperts(config)
+
+    @property
+    def feed_forward(self):
+        return self.mlp
+
+
+class GemmaDecoder(TextDecoder):
+    state_dict_adapter_cls = GemmaWeights
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(TextDecoder.Config):
+        text: Gemma4TextConfig
+        enable_weight_tying: bool = True
+
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        text = config.text
+        self.enable_weight_tying = config.enable_weight_tying
+        self.tok_embeddings = nn.Embedding(text.vocab_size, text.hidden_size)
+        self.layers = nn.ModuleDict({str(i): GemmaBlock(text, i) for i in range(len(config.layers))})
+        self.norm = Gemma4RMSNorm(text.hidden_size, eps=text.rms_norm_eps)
+        self.lm_head = nn.Linear(text.hidden_size, text.vocab_size, bias=False)
+        self.lm_head.weight = self.tok_embeddings.weight
+        self.rope = Gemma4TextRotaryEmbedding(text)
+
+    def init_weights(self, *, buffer_device=None):
+        # TrainingEngine.to_empty discards non-persistent RoPE tables. Checkpoint loading restores the rest.
+        self.lm_head.weight = self.tok_embeddings.weight
+        self.rope = Gemma4TextRotaryEmbedding(self.config.text).to(buffer_device)
+        for block in self.layers.values():
+            block.layer_scalar = block.layer_scalar.to(buffer_device)
+
+    def preprocess_inputs(self, input_dict, **kwargs):
+        return input_dict["input"], input_dict["labels"], {"positions": input_dict["positions"]}, {}
+
+    def forward(self, tokens, positions):
+        cfg = self.config.text
+        x = self.tok_embeddings(tokens)[None] * math.sqrt(cfg.hidden_size)
+        for block, kind in zip(self.layers.values(), cfg.layer_types, strict=True):
+            window = cfg.sliding_window if kind == "sliding_attention" else None
+            x = block(
+                x,
+                position_embeddings=self.rope(x, positions[None], kind),
+                attention_mask=packed_mask(positions, x.dtype, window),
+                shared_kv_states={},
+            )
+        logits = self.lm_head(self.norm(x)[0]).float()
+        cap = cfg.final_logit_softcapping
+        return torch.tanh(logits / cap) * cap if cap else logits
+
+
+def gemma_config(text, seq_len):
+    if not text.tie_word_embeddings or text.num_kv_shared_layers or text.hidden_size_per_layer_input:
+        raise ValueError("Expected tied Gemma 4 without shared KV or per-layer embeddings")
+    if text.layer_types != ["sliding_attention", "full_attention"]:
+        raise ValueError("Expected one sliding and one global Gemma 4 block")
+    text._attn_implementation = "eager"
+    return GemmaDecoder.Config(
+        text=text, layers=[Module.Config() for _ in text.layer_types], max_context_length=seq_len
+    )
