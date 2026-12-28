@@ -415,6 +415,7 @@ async def test_agent_failure_retries_whole_group_without_reward(monkeypatch, ses
         group_rm=False,
         async_data_buffer_capacity_factor=2,
         rollout_seed=42,
+        max_weight_staleness=None,
         rollout_batch_size=1,
         dynamic_sampling_filter_path=None,
         reward_key=None,
