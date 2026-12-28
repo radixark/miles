@@ -215,30 +215,71 @@ class PinnedInt64Buffer:
 
 
 class PinnedByteBuffer:
-    """Reusable grow-only pinned uint8 buffer with aligned growth and optional GPU-local NUMA affinity."""
+    """Reusable pinned uint8 buffer backed by an exact ``PinnedHostSlab``.
 
-    __slots__ = ("_buf", "_device_index", "_align_bytes")
+    Avoids PyTorch ``CachingHostAllocator`` power-of-2 rounding and permanent cache
+    retention: growth and ``clear()`` unmap immediately to return RSS to the OS, and
+    an oversized startup slab automatically shrinks after ``shrink_after`` consecutive
+    small steady-state uses.
+    """
 
-    def __init__(self, device_index: int | None = None, align_bytes: int = 64 << 20):
-        self._buf: torch.Tensor | None = None
+    __slots__ = ("_slab", "_device_index", "_align_bytes", "_shrink_min_bytes", "_shrink_after", "_small_streak")
+
+    def __init__(
+        self,
+        device_index: int | None = None,
+        align_bytes: int = 16 << 20,
+        shrink_min_bytes: int = 64 << 20,
+        shrink_after: int = 2,
+    ):
+        self._slab = None
         self._device_index = device_index
         self._align_bytes = align_bytes
+        self._shrink_min_bytes = shrink_min_bytes
+        self._shrink_after = shrink_after
+        self._small_streak = 0
+
+    @property
+    def capacity(self) -> int:
+        return self._slab.nbytes if self._slab is not None else 0
+
+    def _aligned_capacity(self, nbytes: int) -> int:
+        align = self._align_bytes
+        return (nbytes + align - 1) // align * align if align > 1 else nbytes
 
     def view(self, nbytes: int) -> torch.Tensor:
         if not nbytes:
             return torch.empty(0, dtype=torch.uint8, device="cpu")
-        if self._buf is None or self._buf.numel() < nbytes:
-            align = self._align_bytes
-            capacity = (nbytes + align - 1) // align * align if align > 1 else nbytes
-            if self._buf is not None:
+        from miles_gpu_delta.utils.memory import PinnedHostSlab
+
+        if self._slab is None or self._slab.nbytes < nbytes:
+            capacity = self._aligned_capacity(nbytes)
+            if self._slab is not None:
                 # Release before allocating so peak pinned RAM stays bounded during growth.
-                self._buf = None
-            with preferred_device_numa(self._device_index):
-                self._buf = torch.empty(capacity, dtype=torch.uint8, device="cpu", pin_memory=True)
-        return self._buf[:nbytes]
+                self._slab.close()
+                self._slab = None
+            self._slab = PinnedHostSlab(capacity, device_index=self._device_index, pin=True)
+            self._small_streak = 0
+        elif (
+            self._shrink_after > 0 and self._slab.nbytes >= self._shrink_min_bytes and nbytes <= self._slab.nbytes // 4
+        ):
+            self._small_streak += 1
+            if self._small_streak >= self._shrink_after:
+                target_capacity = self._aligned_capacity(max(nbytes * 2, self._align_bytes))
+                if target_capacity < self._slab.nbytes:
+                    self._slab.close()
+                    self._slab = None
+                    self._slab = PinnedHostSlab(target_capacity, device_index=self._device_index, pin=True)
+                self._small_streak = 0
+        else:
+            self._small_streak = 0
+        return self._slab.tensor[:nbytes]
 
     def clear(self) -> None:
-        self._buf = None
+        if self._slab is not None:
+            self._slab.close()
+            self._slab = None
+        self._small_streak = 0
 
 
 @lru_cache(maxsize=None, typed=True)

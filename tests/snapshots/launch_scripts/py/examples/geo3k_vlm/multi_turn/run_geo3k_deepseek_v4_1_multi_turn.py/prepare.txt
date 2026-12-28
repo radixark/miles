@@ -1,0 +1,7 @@
+### 0
+mkdir -p /root/models /root/datasets
+
+### 1
+hf download
+  --repo-type dataset VeraIsHere/geo3k_imgurl_processed
+  --local-dir /root/datasets/geo3k_imgurl_processed
