@@ -203,6 +203,7 @@ All images push to **Docker Hub**. CUDA and Rubin use `--image-repo` (`$GITHUB_R
 | `rubin` | `radixark/miles:dev-rubin` (+ timestamped sibling) | `radixark/miles:latest-rubin` |
 | `tpu` | `radixark/miles:dev-tpu` + `radixark/miles:dev-tpu-<YYYYMMDDHHMM>` | `radixark/miles:latest-tpu` |
 | `ppu` | `radixark/miles:dev-ppu` + `radixark/miles:dev-ppu-<YYYYMMDDHHMM>` | `radixark/miles:latest-ppu` |
+| `xpu` | `radixark/miles:dev-xpu` + `radixark/miles:dev-xpu-<YYYYMMDDHHMM>` | `radixark/miles:latest-xpu` |
 | `rocm724-mi35x` / `rocm10-mi35x` | `rocm/sgl-dev:miles-rocm*-mi35x` (+ timestamped sibling) | `rocm/sgl-dev:latest-rocm*-mi35x` |
 | `rocm10-mi30x` | `rocm/sgl-dev:miles-rocm10-mi30x` (+ timestamped sibling) | `rocm/sgl-dev:latest-rocm10-mi30x` |
 
@@ -223,7 +224,7 @@ gh workflow run docker-build.yml -f variant=cu13-x86 -f image_tag=custom -f cust
 
 | input | required | values / default |
 | ----- | -------- | ---------------- |
-| `variant` | yes | `cu13` / `cu13-x86` / `cu13-aarch64` / `rubin` / `tpu` / `ppu` / `rocm724-mi35x` / `rocm10-mi35x` / `rocm10-mi30x` |
+| `variant` | yes | `cu13` / `cu13-x86` / `cu13-aarch64` / `rubin` / `tpu` / `ppu` / `xpu` / `rocm724-mi35x` / `rocm10-mi35x` / `rocm10-mi30x` |
 | `image_tag` | yes | `dev` / `latest` / `custom` |
 | `custom_tag` | no | tag name; required when `image_tag=custom` |
 | `dockerfile` | no | path to Dockerfile (default `docker/Dockerfile`) |
