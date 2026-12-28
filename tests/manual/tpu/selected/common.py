@@ -9,7 +9,7 @@ from functools import cache
 import torch
 import torch_tpu  # noqa: F401
 from safetensors import safe_open
-from stage import snapshot
+from stage import snapshot, weight_map
 from tokenizers import Tokenizer
 from tools.fp8_cast_bf16 import FP8_BLOCK, dequant_fp8_block
 from torchtitan.distributed.spmd_types import _spmd_mesh_stack
@@ -42,7 +42,7 @@ conf = json.loads((path / "config.json").read_text())
 cfg = conf.get("text_config", conf)
 source_ids = conf.get("miles_source_layer_ids", list(range(cfg["num_hidden_layers"])))
 layer_ids = range(cfg["num_hidden_layers"])
-layout = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
+layout = weight_map(path)
 
 
 @cache

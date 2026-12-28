@@ -68,7 +68,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --rollout-num-gpus-per-engine 4
   --update-weight-transfer-mode ici 
   --train-backend torchtitan
-  --titan-model-name scripts.tpu.pruned_model
+  --titan-model-name qwen3_5
   --titan-model-flavor 35B-A3B
   --seq-length 8192
   --micro-batch-size 1

@@ -58,8 +58,6 @@ _ATTN_BACKEND = "flex"
 
 
 def _model_package(name: str) -> ModuleType:
-    if "." in name:
-        return importlib.import_module(name)
     for root in _MODEL_PACKAGE_ROOTS:
         module_name = f"{root}.{name}"
         try:
