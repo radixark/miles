@@ -97,6 +97,7 @@ def test_true_on_policy_rejects_speculative_decoding(true_on_policy_mode: bool) 
     args.loss_type = None
     args.rollout_num_gpus_per_engine = 1
     args.true_on_policy_mode = true_on_policy_mode
+    args.recompute_logprobs_via_prefill = False
     args.use_session_server = False
 
     if true_on_policy_mode:
