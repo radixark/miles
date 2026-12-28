@@ -102,7 +102,9 @@ def step5_vl_model_provider(
     embeds tokens and loads the tower.
     """
     backend = args.backend
-    assert not backend.mtp_num_layers and not backend.fp8_param_gather, "Step5 VL builds neither MTP layers nor FP8 params"
+    assert (
+        not backend.mtp_num_layers and not backend.fp8_param_gather
+    ), "Step5 VL builds neither MTP layers nor FP8 params"
     config = core_transformer_config_from_args(backend)
     hf_config = load_hf_config(args.hf_checkpoint)
     vision_encoder = load_step5_vision_encoder(
