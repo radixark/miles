@@ -14,14 +14,15 @@ def test_the_log_prob_forward_takes_the_platforms_grad_mode_and_detaches(monkeyp
     grad_enabled, preds = [], []
     weight = torch.nn.Parameter(torch.ones(2))
 
-    def model(inputs):
-        grad_enabled.append(torch.is_grad_enabled())
-        return inputs * weight
+    class Model(torch.nn.Module):
+        def forward(self, inputs):
+            grad_enabled.append(torch.is_grad_enabled())
+            return inputs * weight
 
     monkeypatch.setattr(trainer_module.routing_replay, "consumption_guard", lambda parts, n: nullcontext())
     monkeypatch.setattr(trainer_module.platforms, "current_platform", SimpleNamespace(flex_attention=flex_attention))
     trainer = trainer_module.TitanTrainer.__new__(trainer_module.TitanTrainer)
-    trainer.model_parts = [model]
+    trainer.model_parts = [Model()]
     trainer.loss_fn = type(
         "LossFn",
         (),
