@@ -26,18 +26,18 @@ def build_model_config(flavor: str, *, hf_config, parallelism: ParallelismConfig
         from .. import glm5_next
 
         if (
-            ids != [0, 3, 4]
+            ids not in ([0, 3, 4], list(range(6)), list(range(8)))
             or text.hc_mult != 4
-            or text.layer_types != ["linear_attention", "indexed_attention", "linear_attention"]
-            or text.mlp_layer_types != ["dense", "sparse", "sparse"]
+            or text.layer_types != ["indexed_attention" if i % 4 == 3 else "linear_attention" for i in ids]
+            or text.mlp_layer_types != ["dense" if i < 3 else "sparse" for i in ids]
         ):
             raise ValueError("Expected the GLM-5.3 KDA/dense, indexed/MoE and KDA/MoE blocks")
         return glm5_next.build_model_config(flavor, parallelism=parallelism, seq_len=seq_len, hf_config=hf_config)
     if hf_config.model_type == "gemma4":
         from .gemma import gemma_config
 
-        if ids != [0, 5]:
-            raise ValueError("Expected the first sliding/global Gemma 4 pair")
+        if ids not in ([0, 5], list(range(6)), list(range(12))):
+            raise ValueError("Expected a sliding/global pair or one or two Gemma 4 periods")
         return gemma_config(text, seq_len)
 
     if hf_config.model_type == "qwen3_5_moe":
@@ -48,12 +48,12 @@ def build_model_config(flavor: str, *, hf_config, parallelism: ParallelismConfig
         from torchtitan.models import kimi_k3
 
         if (
-            ids != [0, 1, 3, 12]
+            ids not in ([0, 1, 3, 12], [0, 1, 2, 3, 12], [0, 1, 2, 3, 7, 11, 12, 15])
             or text.attn_res_block_size <= 0
-            or text.linear_attn_config["kda_layers"] != [1, 2, 4]
-            or text.linear_attn_config["full_attn_layers"] != [3]
+            or text.linear_attn_config["kda_layers"] != [j for j, i in enumerate(ids, 1) if i % 4 != 3]
+            or text.linear_attn_config["full_attn_layers"] != [j for j, i in enumerate(ids, 1) if i % 4 == 3]
         ):
-            raise ValueError("Expected the Kimi-K3 KDA/KDA/MLA/KDA schedule")
+            raise ValueError("Expected Kimi-K3 KDA and MLA at the selected source positions")
         package = kimi_k3
     elif hf_config.model_type == "deepseek_v3":
         package = deepseek_v3

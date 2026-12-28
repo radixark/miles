@@ -108,8 +108,9 @@ class GemmaDecoder(TextDecoder):
 def gemma_config(text, seq_len):
     if not text.tie_word_embeddings or text.num_kv_shared_layers or text.hidden_size_per_layer_input:
         raise ValueError("Expected tied Gemma 4 without shared KV or per-layer embeddings")
-    if text.layer_types != ["sliding_attention", "full_attention"]:
-        raise ValueError("Expected one sliding and one global Gemma 4 block")
+    period = ["sliding_attention"] * 5 + ["full_attention"]
+    if text.layer_types not in (["sliding_attention", "full_attention"], period, period * 2):
+        raise ValueError("Gemma 4 attention does not match the selected layers")
     text._attn_implementation = "eager"
     return GemmaDecoder.Config(
         text=text, layers=[Module.Config() for _ in text.layer_types], max_context_length=seq_len

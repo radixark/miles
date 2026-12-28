@@ -17,6 +17,7 @@ Example:
     python -m scripts.tpu.run_pruned_torchtitan train --model-name Qwen3.5-35B-A3B --recipe two_step
 """
 
+import re
 from dataclasses import dataclass
 from shlex import quote
 from typing import Literal
@@ -59,8 +60,15 @@ class PrunedArgs(ScriptArgs):
     recipe: Literal["two_step", "smoke"] = "two_step"
     kv_cache_dtype: str | None = None
 
+    # A preconverted checkpoint placed under model_dir on both hosts.
+    prepared_checkpoint: str | None = None
+
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.prepared_checkpoint is not None and not re.fullmatch(
+            r"[a-zA-Z0-9][a-zA-Z0-9._-]*", self.prepared_checkpoint
+        ):
+            raise ValueError("--prepared-checkpoint must be a directory name under --model-dir")
         if self.max_running_requests is None:
             if self.model_name == "Qwen4-35B-A3B":
                 self.max_running_requests = 4
@@ -78,12 +86,21 @@ class PrunedArgs(ScriptArgs):
         return CHECKPOINTS[self.model_name].get("single_file", False)
 
     @property
-    def model(self) -> TitanTpuModel:
+    def checkpoint_name(self) -> str:
+        if self.prepared_checkpoint is not None:
+            return self.prepared_checkpoint
         repo, revision = checkpoint(self.model_name)
-        depth = len(CHECKPOINTS[self.model_name]["layers"])
-        name = f"{self.model_name}-{depth}layer-{revision[:12]}"
+        suffix = repo.rsplit("/", 1)[-1].removeprefix(f"{self.model_name}-").removesuffix("-TPU")
+        # A previous download can leave an index behind even when hf download excludes it.
+        layout = "-single" if self.single_file else ""
+        name = f"{self.model_name}-{suffix}-{revision[:12]}{layout}"
         if self.model_name == "Kimi-K3":
             name += f"-{KIMI_EXPERTS}e"
+        return name
+
+    @property
+    def model(self) -> TitanTpuModel:
+        name = self.checkpoint_name
         if self.model_name == "Qwen4-35B-A3B":
             # Dense rollout attention is exact within the QSA token budget.
             return TitanTpuModel(
@@ -142,11 +159,8 @@ class PrunedArgs(ScriptArgs):
                 smoke_context=3072,
             )
         qwen = self.model_name.startswith("Qwen3.5-")
-        suffix = repo.rsplit("/", 1)[-1].removeprefix(f"{self.model_name}-").removesuffix("-TPU")
-        # A previous download can leave an index behind even when hf download excludes it.
-        layout = "-single" if self.single_file else ""
         return TitanTpuModel(
-            name=f"{self.model_name}-{suffix}-{revision[:12]}{layout}",
+            name=name,
             titan_model_name="qwen3_5" if qwen else "deepseek_v3",
             titan_model_flavor=self.model_name.removeprefix("Qwen3.5-") if qwen else "671B",
             sglang_args="--ep-size 4 " + (QWEN35_ENGINE_ARGS if qwen else "--attention-backend pallas_tpu_mla "),
@@ -161,8 +175,14 @@ class PrunedArgs(ScriptArgs):
 
 
 def _prepare(args: PrunedArgs) -> None:
+    path = f"{args.model_dir}/{args.checkpoint_name}"
+    if args.prepared_checkpoint is not None:
+        prepare_model_and_data(
+            args, [f"test -s {quote(path)}/config.json && test -s {quote(path)}/model.safetensors.index.json"]
+        )
+        return
+
     repo, revision = checkpoint(args.model_name)
-    path = f"{args.model_dir}/{args.model.name}"
     quantized = args.model_name.startswith(("DeepSeek-V4", "GLM-", "Kimi-"))
     src = f"{path}-fp8" if quantized else path
     commands = [f"hf download {repo} --revision {revision} --local-dir {quote(src)}"]
