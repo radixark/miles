@@ -1031,6 +1031,33 @@ def test_tpu_context_parallelism_runs_the_gated_delta_net_head_parallel(on_tpu):
         build_model_config(args, parallelism=ParallelismConfig(context_parallel_degree=32))
 
 
+@pytest.mark.parametrize("cp", [1, 2])
+def test_full_remat_keeps_only_the_ulysses_attention_region(on_tpu, monkeypatch, cp):
+    """Under CP the full-attention blocks retain their Ulysses inner attention; every other region is replayed."""
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.qwen3_5.model import Qwen35Attention
+
+    from miles.backends.torchtitan_utils import config as titan_config
+
+    # the flash kernel needs jax and torch_tpu; the remat regions do not
+    monkeypatch.setattr(
+        titan_config.TpuFlashInnerAttention,
+        "__init__",
+        lambda self, config: titan_config.InnerAttention.__init__(self),
+    )
+    args = _config_args(titan_model_name="qwen3_5", titan_model_flavor="debugmodel")
+    with torch.device("meta"):
+        model = titan_config.build_model_config(
+            args, parallelism=ParallelismConfig(context_parallel_degree=cp)
+        ).build()
+    titan_config.FullRematKeepingUlyssesAttention().apply(model)
+    full_attention = [isinstance(block.attention, Qwen35Attention) for block in model.layers.children()]
+    retained = [not block.attention.remat_should_recompute("inner_attention") for block in model.layers.children()]
+    assert any(full_attention) and not all(full_attention)
+    assert retained == ([cp > 1 and full for full in full_attention])
+
+
 class _Mesh:
     def __init__(self, size: int):
         self._group = f"pg(size={size})"

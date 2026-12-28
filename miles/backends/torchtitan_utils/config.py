@@ -6,7 +6,7 @@ import math
 import os
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from types import MethodType, ModuleType
 
@@ -20,7 +20,7 @@ from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import ContextParallelTransform, TokenDispatcherTransform
 from torchtitan.config.transform.apply import transform_model_config_
-from torchtitan.distributed.activation_remat import FullActivationRematConfig
+from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base import BaseModel
@@ -306,6 +306,25 @@ def _cp_all_to_all(x: torch.Tensor, group: dist.ProcessGroup, *, split_dim: int,
     shape[split_dim] //= size
     shape[concat_dim] *= size
     return received.movedim(0, concat_dim).reshape(shape)
+
+
+@dataclass(kw_only=True, slots=True)
+class FullRematKeepingUlyssesAttention(ActivationRematConfig):
+    """torchtitan's FullActivationRematConfig, except that blocks whose attention runs Ulysses around the TPU flash
+    kernel retain that inner attention: replaying it (exchange + kernel + exchange) in backward never finished on
+    TPU. Without such blocks it is FullActivationRematConfig."""
+
+    save_regions: list[str] = field(default_factory=list)
+
+    def apply(self, model, **kwargs) -> None:
+        ActivationRematConfig.apply(self, model, **kwargs)
+        ulysses = (UlyssesTpuFlashInnerAttention, KVRepeatUlyssesTpuFlashInnerAttention)
+        blocks = list(model.get_submodule("layers").children())
+        kept = [block for block in blocks if any(isinstance(module, ulysses) for module in block.modules())]
+        for block in kept:
+            block.configure_remat_regions(["*.inner_attention"], self.recompute_regions)
+        if kept:
+            logger.info("remat: %d of %d blocks retain their Ulysses attention region", len(kept), len(blocks))
 
 
 def _check_heads_divide_across_cp(model: BaseModel.Config, *, cp: int, tp: int) -> bool:
@@ -804,7 +823,7 @@ def build_trainer_config(
         ),
         optim=_optim_config(args),
         checkpointer=_checkpointer_config(args, dump_subdir=dump_subdir, with_lora=with_lora),
-        activation_remat=FullActivationRematConfig() if args.backend.gradient_checkpointing else None,
+        activation_remat=FullRematKeepingUlyssesAttention() if args.backend.gradient_checkpointing else None,
         loss=RLLossAdapter.Config(),
         debug=DebugConfig(seed=args.backend.seed, distinct_seed_mesh_axes=["pp", "dp_shard"]),
     )
