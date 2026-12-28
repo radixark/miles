@@ -57,12 +57,15 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             input.sampling_params,
             evaluation=input.evaluation,
             kv_cache_namespace=sample.kv_cache_namespace,
+            request_priority=sample.request_priority,
         )
         if payload is None:
             sample.status = halt_status
             break
         output = await post(url, payload, headers=compute_routing_headers(args, sample))
-        await update_sample_from_response(args, sample, payload=payload, output=output, update_loss_mask=True)
+        await update_sample_from_response(
+            args, sample, payload=payload, output=output, update_loss_mask=True, tokenizer=tokenizer
+        )
         finish_reason = output["meta_info"]["finish_reason"]["type"]
         if finish_reason == "abort":
             break

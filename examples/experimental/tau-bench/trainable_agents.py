@@ -451,7 +451,7 @@ class TrainableToolCallingAgent(ToolCallingAgent, TrainableAgentMixin):
             "top_k": 50,
         }
         # Initialize OpenAI adapter
-        self.openai_adapter = create_openai_adapter(tools_info=self.tools_info, parser_type="qwen25")
+        self.openai_adapter = create_openai_adapter(tools_info=self.tools_info, parser_type="qwen")
 
 
 def agent_factory(

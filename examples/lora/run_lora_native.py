@@ -117,6 +117,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     num_gpus_per_node: int = 8
     tensor_model_parallel_size: int = 0
+    pipeline_model_parallel_size: int = 1
     expert_model_parallel_size: int = 0
     rollout_num_gpus_per_engine: int = 0
     max_tokens_per_gpu: int = 8192
@@ -234,7 +235,8 @@ def _train(args: ScriptArgs):
     _preflight(args)
     print(
         f"[run] native LoRA: {args.model_name} (megatron_model_type={args.megatron_model_type}), "
-        f"TP{args.tensor_model_parallel_size} EP{args.expert_model_parallel_size}, "
+        f"TP{args.tensor_model_parallel_size} PP{args.pipeline_model_parallel_size} "
+        f"EP{args.expert_model_parallel_size}, "
         f"targets={args.target_modules}"
     )
 
@@ -278,7 +280,7 @@ def _train(args: ScriptArgs):
     perf_args = (
         f"--tensor-model-parallel-size {args.tensor_model_parallel_size} --sequence-parallel "
         f"--expert-model-parallel-size {args.expert_model_parallel_size} --expert-tensor-parallel-size 1 "
-        "--pipeline-model-parallel-size 1 --context-parallel-size 1 "
+        f"--pipeline-model-parallel-size {args.pipeline_model_parallel_size} --context-parallel-size 1 "
         f"--use-dynamic-batch-size --max-tokens-per-gpu {args.max_tokens_per_gpu} "
     )
     if args.recompute:

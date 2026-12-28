@@ -4,6 +4,7 @@ An internal datum has tokens = model_input + target_tokens[-1:] and explicit tar
 Its target_len counts every label position, including prompt positions; loss inputs align to it.
 """
 
+import asyncio
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -78,6 +79,8 @@ class GatewayConfig:
     trains_unembed: bool = False
     # download URLs are built from it; None: from the URL each request arrived at, wrong behind an ingress
     public_url: str | None = None
+    # the engines can replace a loaded adapter in place, which kind="inflight" saves need
+    supports_inflight: bool = True
     lease_timeout_s: float = 300.0  # sessions stale beyond this lose their sampling, models, and slots
     batch_token_budget: int = 262_144  # packing bound per BatchUnit
 
@@ -94,6 +97,23 @@ class Command:
 
 
 @dataclass
+class InflightState:
+    """A model's kind="inflight" saves, and how far its one engine adapter has been brought to them."""
+
+    latest_save: int = 0  # the newest save's number; saves count from 1
+    # save number -> (tinker path, commit id); an entry outlives the tenant's delete_checkpoint, which frees the name
+    exports_by_save: dict[int, tuple[str, str]] = field(default_factory=dict)
+    # every engine holding the adapter holds this save or a newer one
+    published_save: int = 0
+    # the engines the last publication loaded the adapter on
+    engine_keys: frozenset[str] = frozenset()
+    publish_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # callers queued behind a failed publication take its error instead of each repeating it
+    publish_attempts: int = 0
+    publish_error: str | None = None
+
+
+@dataclass
 class ModelRecord:
     model_id: str
     session_id: str
@@ -107,6 +127,7 @@ class ModelRecord:
     slot_initialized: bool = False
     # failed publications burn their version number, leaving gaps
     next_sampler_version: int = 1
+    inflight: InflightState = field(default_factory=InflightState)
 
 
 @dataclass
@@ -122,4 +143,7 @@ class SamplingSessionRecord:
     tenant: str
     model_path: str | None
     session_id: str
+    # kind="inflight": (its training model, the inflight save this session must at least sample); model_path is None.
+    # The record, not the model id: like a snapshot session, it keeps sampling after its model closes
+    inflight: tuple[ModelRecord, int] | None = None
     samples_by_seq: dict[int, tuple[str, list[str]]] = field(default_factory=dict)

@@ -109,7 +109,15 @@ def sql_episode(monkeypatch):
 _TURN_TOKEN_CAP = 100
 
 
-async def _run(sql_episode, monkeypatch, turns: list, *, max_context_len: int = 0) -> Sample:
+async def _run(
+    sql_episode,
+    monkeypatch,
+    turns: list,
+    *,
+    max_context_len: int = 0,
+    request_priority: int | None = None,
+    payload_calls: list[dict] | None = None,
+) -> Sample:
     """Run one episode whose engine replies with `turns` in order.
 
     A plain string is a turn sampled up to and including eos; a `(text, "length")` pair is a turn cut at its token
@@ -129,6 +137,8 @@ async def _run(sql_episode, monkeypatch, turns: list, *, max_context_len: int = 
         }
 
     def fake_payload(args, tokens, sampling_params, **kwargs):
+        if payload_calls is not None:
+            payload_calls.append(kwargs)
         max_new_tokens = sampling_params["max_new_tokens"]
         if max_context_len:
             max_new_tokens = min(max_new_tokens, max_context_len - len(tokens))
@@ -148,7 +158,11 @@ async def _run(sql_episode, monkeypatch, turns: list, *, max_context_len: int = 
         sglang=SimpleNamespace(common_value=lambda key: None),
     )
     monkeypatch.setattr(sql_episode, "compute_request_payload", fake_payload)
-    sample = Sample(prompt=[{"role": "user", "content": "q"}], metadata={"task": {"id": 1}})
+    sample = Sample(
+        prompt=[{"role": "user", "content": "q"}],
+        metadata={"task": {"id": 1}},
+        request_priority=request_priority,
+    )
     state = SimpleNamespace(args=args, tokenizer=_CharTokenizer(), processor=None)
     output = await sql_episode.generate(
         GenerateFnInput(
@@ -273,3 +287,19 @@ async def test_a_failed_gold_query_is_run_again_for_the_next_sample(sql_episode,
     assert await sql_episode._gold_result({"id": 7}) == ({"id": 7}, "rows")
     assert await sql_episode._gold_result({"id": 7}) == ({"id": 7}, "rows")
     assert runs == [7, 7]
+
+
+@pytest.mark.parametrize("request_priority", [None, 0, 5])
+async def test_request_priority_is_forwarded_to_every_turn_payload(sql_episode, monkeypatch, request_priority):
+    payload_calls = []
+    sample = await _run(
+        sql_episode,
+        monkeypatch,
+        ["</think>CALL SELECT 1", "</think>done"],
+        request_priority=request_priority,
+        payload_calls=payload_calls,
+    )
+
+    assert len(payload_calls) == 2
+    assert [call["request_priority"] for call in payload_calls] == [request_priority, request_priority]
+    assert sample.request_priority == request_priority

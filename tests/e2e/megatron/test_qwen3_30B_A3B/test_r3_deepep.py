@@ -27,7 +27,9 @@ CASE = CaseConfig(
     use_int4_rollout=False,
     use_bridge=False,
     use_r3=True,
-    use_output_store=True,
+    # Replay rows travel inline: the Megatron R3 case for inline reads at CP > 1.
+    # 128 experts: the rows arrive as zstd-compressed uint8.
+    extra_args="--sglang-routed-experts-encoding zstd ",
     num_gpus_per_node=4,
     cp_size=2,
     pp_size=1,

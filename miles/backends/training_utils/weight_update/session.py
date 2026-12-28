@@ -4,6 +4,8 @@ The session frame is: pause -> begin -> (transfer) -> set version -> end ->
 resume. Callers gate driver-only calls (typically global rank 0) themselves.
 """
 
+import asyncio
+import logging
 from argparse import Namespace
 from collections.abc import Mapping, Sequence
 
@@ -11,6 +13,8 @@ from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
 from miles.utils import async_utils
 from miles.utils.arguments import driver_owns_generation_pause
+
+logger = logging.getLogger(__name__)
 
 
 def maybe_pause_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUpdater]) -> None:
@@ -27,18 +31,66 @@ def maybe_pause_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUpd
         async_utils.wait_futures([updater.submit_client_call("flush_cache") for updater in cell_updaters])
 
 
+def pause_pipeline_parallel_engines(args: Namespace, engines: Sequence[SGLangApiClient]) -> list[SGLangApiClient]:
+    """Pause the pipeline-parallel engines before they join a weight-update group; return those paused.
+
+    A PP engine agrees on a weight-update control request across its stages: the stage that takes the
+    group init blocks in that collective, while the next stage blocks receiving an in-flight micro-batch
+    and never reaches it. Pausing first leaves no micro-batch in flight. Each engine reports its own
+    ``pp_size``, so eval, reference and external engines with another PP are handled per engine. If a
+    pause fails, the engines already paused are resumed before the error is raised.
+    """
+    if not engines or driver_owns_generation_pause(args):
+        return []
+    infos = async_utils.wait_futures([async_utils.submit(engine.get_server_info()) for engine in engines])
+    pipelined = [engine for engine, info in zip(engines, infos, strict=True) if int(info.get("pp_size") or 1) > 1]
+    if not pipelined:
+        return []
+
+    async def pause_all() -> list[object]:
+        calls = [engine.pause_generation(mode=args.pause_generation_mode) for engine in pipelined]
+        return await asyncio.gather(*calls, return_exceptions=True)
+
+    results = async_utils.run(pause_all())
+    failures = [result for result in results if isinstance(result, BaseException)]
+    if failures:
+        paused = [
+            engine for engine, result in zip(pipelined, results, strict=True) if not isinstance(result, BaseException)
+        ]
+        resume_engines(paused, raise_errors=False)
+        raise failures[0]
+    return pipelined
+
+
+def resume_engines(engines: Sequence[SGLangApiClient], *, raise_errors: bool = True) -> None:
+    """Resume ``engines``. With ``raise_errors=False`` a failed resume is only logged, so it cannot hide the
+    error that led here (an engine that died in the join also fails its resume)."""
+    if not engines:
+        return
+
+    async def resume_all() -> list[object]:
+        return await asyncio.gather(*(engine.continue_generation() for engine in engines), return_exceptions=True)
+
+    failures = []
+    for engine, result in zip(engines, async_utils.run(resume_all()), strict=True):
+        if isinstance(result, BaseException):
+            logger.error("continue_generation failed on %s", engine.server_url, exc_info=result)
+            failures.append(result)
+    if failures and raise_errors:
+        raise failures[0]
+
+
 def maybe_resume_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUpdater]) -> None:
     if driver_owns_generation_pause(args):
         return
     async_utils.wait_futures([updater.submit_client_call("continue_generation") for updater in cell_updaters])
 
 
-def weight_update_selector(*, speculative_algorithm: str | None, enable_mtp_training: bool) -> str:
+def weight_update_selector(*, enable_mtp_training: bool) -> str:
     """Engine runners a weight sync covers. A speculative draft is synced only when the
-    trainer trains its MTP layers (--enable-mtp-training); any other draft keeps its startup weights."""
-    if speculative_algorithm and not enable_mtp_training:
-        return "target"
-    return "all"
+    trainer trains its MTP layers (--enable-mtp-training); any other draft keeps its startup weights.
+    An engine without a draft runs only the target, so both selectors cover the same weights there."""
+    return "all" if enable_mtp_training else "target"
 
 
 def begin_weight_update(

@@ -36,7 +36,7 @@ from miles.utils.distributed_utils import init_gloo_group
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
 
 register_cuda_ci(est_time=120, suite="stage-b-2-gpu-h200", labels=["lora"], hardware=["hopper"], num_gpus=2)
-register_rocm_ci(est_time=60, suite="nightly-stage-c-2-gpu-mi350", labels=["lora"])
+register_rocm_ci(est_time=60, suite="stage-c-2-gpu-mi350", labels=["lora"])
 
 ADAM = dict(learning_rate=3e-4, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.01, grad_clip_norm=1.0)
 
@@ -74,11 +74,12 @@ class CheckpointModelExport:
         # inside expose_adapter_slot, which swaps each layer's slots for the exposed one
         yield from self._named([layer.adapter for layer in self._layers])
 
-    def materialize_adapter(self, spec, *, materialize: bool = True) -> dict[str, torch.Tensor]:
+    def iter_adapter_tensors(self, spec, *, materialize: bool = True):
         if not materialize:
-            return {}
+            return
         adapters = [layer.adapters[spec.slot] for layer in self._layers]
-        return {name: tensor.detach().clone() for name, tensor in self._named(adapters, spec.rank)}
+        for name, tensor in self._named(adapters, spec.rank):
+            yield name, tensor.detach().clone()
 
 
 def snapshot(model, optimizer):
