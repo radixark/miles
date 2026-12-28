@@ -69,12 +69,25 @@ def _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD, kept_TK):
     return out_TD.detach(), x_TD.grad, scores_TK.grad, weight_EDD.grad
 
 
+def _ep_mesh_without_python_rank(world_size: int):
+    """The EP mesh, refusing `get_local_rank`: the dispatch reads its EP rank from a tensor, so every EP rank compiles
+    one program (a Python int would be a constant in each rank's own)."""
+    mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
+
+    def no_python_rank(*args, **kwargs):
+        raise AssertionError("the dispatch must not bake the EP rank into the graph")
+
+    mesh.get_local_rank = no_python_rank
+    return mesh
+
+
 def _worker(rank: int, world_size: int, port: int, capacity_factor: float | None) -> None:
     init_gloo(rank, world_size, port=port)
-    from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
+    from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher, set_ep_rank
 
-    mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
+    mesh = _ep_mesh_without_python_rank(world_size)
     AllGatherTokenDispatcher.ep_mesh = property(lambda self: mesh)
+    set_ep_rank(rank, torch.device("cpu"))
     dispatcher = AllGatherTokenDispatcher(
         AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=capacity_factor)
     )
@@ -120,10 +133,15 @@ def test_allgather_dispatch_equals_routing_every_token_on_one_rank(capacity_fact
 
 def _cross_rank_padding_worker(rank: int, world_size: int, port: int) -> None:
     init_gloo(rank, world_size, port=port)
-    from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher, valid_token_mask
+    from miles.backends.torchtitan_utils.allgather_token_dispatcher import (
+        AllGatherTokenDispatcher,
+        set_ep_rank,
+        valid_token_mask,
+    )
 
-    mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
+    mesh = _ep_mesh_without_python_rank(world_size)
     AllGatherTokenDispatcher.ep_mesh = property(lambda self: mesh)
+    set_ep_rank(rank, torch.device("cpu"))
     # 12 routed rows/rank -> capacity 15; rank 0 has 1 real token (2 rows) + 5 pad, rank 1 has 6 real tokens (12 rows).
     dispatcher = AllGatherTokenDispatcher(
         AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=1.25)
