@@ -8,7 +8,7 @@ from tests.e2e.sglang_config._pd_disagg_p2p import execute, prepare
 register_cuda_ci(
     est_time=400,
     suite="stage-c-4-gpu-h200",
-    labels=["megatron", "weight-update"],
+    labels=["pd", "megatron", "weight-update"],
     hardware=["hopper", "blackwell"],
     num_gpus=4,
 )
