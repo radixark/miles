@@ -177,3 +177,31 @@ class TestRunSchemaRejectsBadValues:
 
         with pytest.raises(jsonschema.ValidationError):
             _validator(_run_schema(schemas)).validate(values)
+
+    def test_partial_cpu_image_without_tag_is_rejected(self, schemas):
+        """cpuImage must be either empty ({}) or specify both repository and tag."""
+        jsonschema = pytest.importorskip("jsonschema")
+        values = _minimal_run_values()
+        values["infra"]["cpuImage"] = {"repository": "registry.local/miles-cpu"}
+
+        with pytest.raises(jsonschema.ValidationError):
+            _validator(_run_schema(schemas)).validate(values)
+
+    def test_both_rdma_modes_set_together_are_rejected(self, schemas):
+        """Setting both extended-resource RDMA and DRA RDMA simultaneously is invalid."""
+        jsonschema = pytest.importorskip("jsonschema")
+        values = _minimal_run_values()
+        values["infra"]["rdmaResource"] = "rdma/hca_shared_devices_a"
+        values["infra"]["rdmaResourceClaimTemplate"] = "default-rdma"
+
+        with pytest.raises(jsonschema.ValidationError):
+            _validator(_run_schema(schemas)).validate(values)
+
+    def test_lowercase_or_empty_gpu_capability_is_rejected(self, schemas):
+        """Linux capabilities in securityContext.capabilities.add must be uppercase POSIX names."""
+        jsonschema = pytest.importorskip("jsonschema")
+        values = _minimal_run_values()
+        values["infra"]["gpuCapabilities"] = ["ipc_lock"]
+
+        with pytest.raises(jsonschema.ValidationError):
+            _validator(_run_schema(schemas)).validate(values)

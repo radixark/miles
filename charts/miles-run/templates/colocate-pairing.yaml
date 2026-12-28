@@ -58,10 +58,10 @@ spec:
     spec:
       serviceAccountName: {{ $name | quote }}
       automountServiceAccountToken: true
-      {{- include "miles-run.podDefaults" . | nindent 6 }}
+      {{- include "miles-run.podDefaultsCpu" . | nindent 6 }}
       containers:
         - name: pairing
-          {{- include "miles-run.containerDefaults" . | nindent 10 }}
+          {{- include "miles-run.containerDefaultsCpu" . | nindent 10 }}
           command:
             - python
             - -m

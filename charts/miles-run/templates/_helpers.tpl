@@ -15,15 +15,21 @@ used
 {{- end -}}
 {{- end }}
 
-{{- define "miles-run.podDefaults" -}}
-{{- include "miles-run.podDefaultsFor" (dict "context" . "gated" false) }}
+{{- define "miles-run.podDefaultsCpu" -}}
+{{- include "miles-run.podDefaultsFor" (dict "context" . "gated" false "cpuOnly" true) }}
 {{- end }}
 
 {{- define "miles-run.podDefaultsFor" -}}
 {{- $context := .context -}}
 {{- $scheduling := $context.Values.infra.scheduling | default dict -}}
 enableServiceLinks: false
-{{- with include "miles-common.imagePullSecrets" $context }}
+{{- $pullSecrets := "" -}}
+{{- if .cpuOnly -}}
+{{- $pullSecrets = include "miles-common.cpuImagePullSecrets" $context -}}
+{{- else -}}
+{{- $pullSecrets = include "miles-common.imagePullSecrets" $context -}}
+{{- end -}}
+{{- with $pullSecrets }}
 {{ . }}
 {{- end }}
 {{- with $scheduling.nodeSelector }}
@@ -54,7 +60,13 @@ affinity:
 {{- $required := concat (.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution | default list) ($antiAffinity.requiredDuringSchedulingIgnoredDuringExecution | default list) -}}
 {{- $_ := set $affinity "podAntiAffinity" (set $antiAffinity "requiredDuringSchedulingIgnoredDuringExecution" $required) -}}
 enableServiceLinks: false
-{{- with include "miles-common.imagePullSecrets" $context }}
+{{- $pullSecrets := "" -}}
+{{- if .cpuOnly -}}
+{{- $pullSecrets = include "miles-common.cpuImagePullSecrets" $context -}}
+{{- else -}}
+{{- $pullSecrets = include "miles-common.imagePullSecrets" $context -}}
+{{- end -}}
+{{- with $pullSecrets }}
 {{ . }}
 {{- end }}
 {{- with $scheduling.nodeSelector }}
@@ -116,16 +128,18 @@ affinity:
       fieldPath: metadata.annotations['{{ .annotation }}']
 {{- end }}
 
-{{- define "miles-run.containerDefaults" -}}
-{{- include "miles-run.containerDefaultsWith" (dict "context" . "extraMounts" "") }}
+{{- define "miles-run.containerDefaultsCpu" -}}
+{{- include "miles-run.containerDefaultsWith" (dict "context" . "extraMounts" "" "cpuOnly" true) }}
 {{- end }}
 
 {{- define "miles-run.containerDefaultsWith" -}}
 {{- $context := .context -}}
-image: {{ include "miles-common.image" $context }}
-imagePullPolicy: {{ $context.Values.infra.image.pullPolicy | quote }}
+{{- $cpuOnly := default false .cpuOnly -}}
+{{- $includeGpuVolumes := not $cpuOnly -}}
+image: {{ if $cpuOnly }}{{ include "miles-common.cpuImage" $context }}{{ else }}{{ include "miles-common.image" $context }}{{ end }}
+imagePullPolicy: {{ if $cpuOnly }}{{ include "miles-common.cpuImagePullPolicy" $context }}{{ else }}{{ $context.Values.infra.image.pullPolicy | quote }}{{ end }}
 workingDir: "/root/miles"
-{{- $mounts := compact (list (include "miles-common.volumeMounts" $context | trim) (.extraMounts | trim)) | join "\n" }}
+{{- $mounts := compact (list (include "miles-common.volumeMountsFor" (dict "context" $context "includeGpuOnly" $includeGpuVolumes) | trim) (.extraMounts | trim)) | join "\n" }}
 {{- with $mounts }}
 volumeMounts:
   {{- . | nindent 2 }}

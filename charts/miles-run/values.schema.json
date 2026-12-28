@@ -251,9 +251,22 @@
     },
     "InfraValues": {
       "additionalProperties": false,
+      "if": {
+        "properties": {
+          "rdmaResource": {
+            "minLength": 1
+          }
+        },
+        "required": [
+          "rdmaResource"
+        ]
+      },
       "properties": {
         "image": {
           "$ref": "#/definitions/Image"
+        },
+        "cpuImage": {
+          "$ref": "#/definitions/OptionalImage"
         },
         "volumes": {
           "items": {
@@ -270,6 +283,19 @@
         "rdmaResource": {
           "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$",
           "type": "string"
+        },
+        "rdmaResourceClaimTemplate": {
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$",
+          "type": "string"
+        },
+        "gpuCapabilities": {
+          "items": {
+            "minLength": 1,
+            "pattern": "^[A-Z0-9_]+$",
+            "type": "string"
+          },
+          "type": "array"
         },
         "scheduling": {
           "$ref": "#/definitions/Scheduling"
@@ -303,6 +329,13 @@
         "image",
         "volumes"
       ],
+      "then": {
+        "properties": {
+          "rdmaResourceClaimTemplate": {
+            "maxLength": 0
+          }
+        }
+      },
       "type": "object"
     },
     "MooncakeSection": {
@@ -383,6 +416,49 @@
         "uninstall",
         "uninstallManifest"
       ],
+      "type": "object"
+    },
+    "OptionalImage": {
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "maxProperties": 0
+        },
+        {
+          "required": [
+            "repository",
+            "tag"
+          ]
+        }
+      ],
+      "description": "Image override that may be left empty ({}) to fall back to infra.image.",
+      "properties": {
+        "repository": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "tag": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "pullPolicy": {
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ],
+          "type": "string"
+        },
+        "pullSecrets": {
+          "items": {
+            "maxLength": 253,
+            "minLength": 1,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "OrchestratorSection": {
@@ -782,6 +858,9 @@
           },
           "minItems": 1,
           "type": "array"
+        },
+        "gpuOnly": {
+          "type": "boolean"
         }
       },
       "required": [

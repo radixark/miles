@@ -65,10 +65,13 @@ class TestSharedInfraContract:
         """A section with no helper behind it would be accepted by the schema and never reach a pod."""
         assert set(shared_infra_schema()["properties"]) == {
             "image",
+            "cpuImage",
             "volumes",
             "paths",
             "devShm",
             "rdmaResource",
+            "rdmaResourceClaimTemplate",
+            "gpuCapabilities",
             "scheduling",
             "env",
         }

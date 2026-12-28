@@ -18,26 +18,42 @@ spec:
       labels:
         {{- include "miles-workbench.labels" . | nindent 8 }}
     spec:
+      {{- $holdsGpus := include "miles-workbench.holdsGpus" . }}
       serviceAccountName: {{ include "miles-workbench.serviceAccountName" . | quote }}
       automountServiceAccountToken: true
-      {{- with include "miles-common.imagePullSecrets" . }}
+      {{- $pullSecrets := "" }}
+      {{- if $holdsGpus }}
+      {{- $pullSecrets = include "miles-common.imagePullSecrets" . }}
+      {{- else }}
+      {{- $pullSecrets = include "miles-common.cpuImagePullSecrets" . }}
+      {{- end }}
+      {{- with $pullSecrets }}
       {{- . | nindent 6 }}
       {{- end }}
       {{- with include "miles-common.scheduling" . }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- if $holdsGpus }}
+      {{- with include "miles-common.rdmaResourceClaims" . }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- end }}
       containers:
         - name: workbench
-          image: {{ include "miles-common.image" . }}
-          imagePullPolicy: {{ .Values.infra.image.pullPolicy | quote }}
+          image: {{ if $holdsGpus }}{{ include "miles-common.image" . }}{{ else }}{{ include "miles-common.cpuImage" . }}{{ end }}
+          imagePullPolicy: {{ if $holdsGpus }}{{ .Values.infra.image.pullPolicy | quote }}{{ else }}{{ include "miles-common.cpuImagePullPolicy" . }}{{ end }}
+          {{- if $holdsGpus }}
+          {{- with include "miles-common.gpuSecurityContext" . }}
+          {{- . | nindent 10 }}
+          {{- end }}
+          {{- end }}
           command: ["sleep", "infinity"]
           {{- with include "miles-workbench.env" . }}
           {{- . | nindent 10 }}
           {{- end }}
           resources:
             {{- include "miles-workbench.resources" . | nindent 12 }}
-          {{- $holdsGpus := include "miles-workbench.holdsGpus" . }}
-          {{- $mounts := include "miles-common.volumeMounts" . | trim }}
+          {{- $mounts := include "miles-common.volumeMountsFor" (dict "context" . "includeGpuOnly" (not (not $holdsGpus))) | trim }}
           volumeMounts:
             - name: {{ include "miles-workbench.infraValuesVolumeName" . | quote }}
               mountPath: {{ include "miles-workbench.infraValuesDir" . | quote }}
@@ -53,7 +69,7 @@ spec:
         - name: {{ include "miles-workbench.infraValuesVolumeName" . | quote }}
           configMap:
             name: {{ include "miles-workbench.infraConfigMapName" . | quote }}
-        {{- with include "miles-common.volumes" . }}
+        {{- with include "miles-common.volumesFor" (dict "context" . "includeGpuOnly" (not (not $holdsGpus))) }}
         {{- . | nindent 8 }}
         {{- end }}
         {{- if $holdsGpus }}

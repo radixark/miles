@@ -277,7 +277,16 @@ class TestInfra:
 
     def test_a_section_the_user_blanked_out_does_not_crash_the_render(self, consumer):
         """A values file with a bare `scheduling:` header deletes the chart default; helm keeps the null."""
-        for section in ("scheduling", "image", "volumes", "env", "paths"):
+        for section in (
+            "scheduling",
+            "image",
+            "cpuImage",
+            "volumes",
+            "env",
+            "paths",
+            "rdmaResourceClaimTemplate",
+            "gpuCapabilities",
+        ):
             pod = render(consumer, RELEASE_NAME, "--set", f"infra.{section}=null")
 
             assert pod["kind"] == "Pod"
@@ -292,9 +301,9 @@ class TestContract:
 
         assert rendered == shared
 
-    def test_the_library_chart_owns_every_section_but_the_rdma_request(self):
-        """A run pod and a workbench holding GPUs both mount /dev/shm; which pods ask for RDMA differs per chart."""
+    def test_the_library_chart_owns_every_shared_infra_section(self):
+        """Every shared infra section is validated or rendered through miles-common so charts never drift."""
         library = (LIBRARY_CHART / "templates" / "_infra.tpl").read_text()
         shared = set(json.loads(SHARED_INFRA_SCHEMA_PATH.read_text())["properties"]["infra"]["properties"])
 
-        assert {section for section in shared if f".Values.infra.{section}" in library} == shared - {"rdmaResource"}
+        assert {section for section in shared if f".Values.infra.{section}" in library} == shared

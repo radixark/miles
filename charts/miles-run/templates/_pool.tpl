@@ -13,6 +13,17 @@
 {{- $gated := eq $role "inference" }}
 {{- $name := $pool.objectName }}
 {{- $labels := dict "context" $context "component" $pool.name }}
+{{- $resources := default dict $pool.resources }}
+{{- if $gated }}
+{{- $limits := deepCopy ($resources.limits | default dict) }}
+{{- $resources = deepCopy $resources }}
+{{- $_ := set $limits "nvidia.com/gpu" 0 }}
+{{- $ignored := set $resources "limits" $limits }}
+{{- with $resources.requests }}
+{{- $alsoIgnored := set $resources "requests" (set (deepCopy .) "nvidia.com/gpu" 0) }}
+{{- end }}
+{{- end }}
+{{- $hasGpu := or $gated (gt (int (dig "limits" "nvidia.com/gpu" 0 $resources)) 0) }}
 apiVersion: leaderworkerset.x-k8s.io/v1
 kind: LeaderWorkerSet
 metadata:
@@ -44,13 +55,18 @@ spec:
           {{- end }}
         {{- end }}
       spec:
-        {{- include "miles-run.podDefaultsFor" (dict "context" $context "gated" $gated) | nindent 8 }}
+        {{- include "miles-run.podDefaultsFor" (dict "context" $context "gated" $gated "cpuOnly" (not $hasGpu)) | nindent 8 }}
         {{- if $role }}
         hostIPC: true
         {{- end }}
         {{- if $gated }}
         schedulingGates:
           - name: "miles.radixark.io/colocate-pairing"
+        {{- end }}
+        {{- if $hasGpu }}
+        {{- with include "miles-common.rdmaResourceClaims" $context }}
+        {{- . | nindent 8 }}
+        {{- end }}
         {{- end }}
         containers:
           - name: {{ $pool.containerName | default "worker" | quote }}
@@ -62,7 +78,12 @@ spec:
             {{- if $pool.hostedLayout }}
             {{- $shmMount = "- name: dev-shm\n  mountPath: \"/dev/shm\"" }}
             {{- end }}
-            {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" $shmMount) | nindent 12 }}
+            {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" $shmMount "cpuOnly" (not $hasGpu)) | nindent 12 }}
+            {{- if $hasGpu }}
+            {{- with include "miles-common.gpuSecurityContext" $context }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- end }}
             command:
               {{- range $pool.command }}
               - {{ . | quote }}
@@ -91,22 +112,16 @@ spec:
                 containerPort: {{ .port }}
               {{- end }}
             {{- end }}
-            {{- $resources := default dict $pool.resources }}
-            {{- if $gated }}
-            {{- $limits := deepCopy ($resources.limits | default dict) }}
-            {{- $resources = deepCopy $resources }}
-            {{- $_ := set $limits "nvidia.com/gpu" 0 }}
-            {{- $ignored := set $resources "limits" $limits }}
-            {{- with $resources.requests }}
-            {{- $alsoIgnored := set $resources "requests" (set (deepCopy .) "nvidia.com/gpu" 0) }}
-            {{- end }}
-            {{- end }}
             {{- /* A pod that holds GPUs runs a weight-transfer endpoint, and its RDMA transport needs the
                    node's devices; a gated pod holds them too, behind a limit of zero. */ -}}
+            {{- if $hasGpu }}
             {{- with $context.Values.infra.rdmaResource }}
-            {{- if hasKey ($resources.limits | default dict) "nvidia.com/gpu" }}
             {{- $resources = deepCopy $resources }}
             {{- include "miles-common.addRdmaLimit" (dict "resources" $resources "rdmaResource" .) }}
+            {{- end }}
+            {{- if $context.Values.infra.rdmaResourceClaimTemplate }}
+            {{- $resources = deepCopy $resources }}
+            {{- include "miles-common.addRdmaClaim" (dict "resources" $resources) }}
             {{- end }}
             {{- end }}
             {{- /* The API server stores a LeaderWorkerSet's quantities as strings, and a helm upgrade writes
@@ -126,7 +141,7 @@ spec:
         {{- if $replacesShm }}
         {{- $shmVolume = "- name: dev-shm\n  emptyDir:\n    medium: Memory" }}
         {{- end }}
-        {{- $volumes := compact (list (include "miles-common.volumes" $context | trim) $shmVolume) | join "\n" }}
+        {{- $volumes := compact (list (include "miles-common.volumesFor" (dict "context" $context "includeGpuOnly" $hasGpu) | trim) $shmVolume) | join "\n" }}
         {{- with $volumes }}
         volumes:
           {{- . | nindent 10 }}

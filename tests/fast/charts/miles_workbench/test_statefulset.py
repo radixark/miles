@@ -92,6 +92,32 @@ class TestWorkbenchStatefulSet:
         assert container(objects)["resources"]["limits"] == {}
         assert "dev-shm" not in [volume["name"] for volume in pod_spec(objects)["volumes"]]
 
+    def test_cpu_workbench_uses_cpu_image_while_gpu_workbench_keeps_gpu_image(self):
+        """A CPU-only workbench avoids pulling a large CUDA image onto small CPU nodes when cpuImage is set."""
+        cpu_args = (
+            "--set",
+            "infra.cpuImage.repository=registry.local/miles-cpu",
+            "--set",
+            "infra.cpuImage.tag=slim-v1",
+            "--set",
+            "infra.rdmaResourceClaimTemplate=default-rdma",
+            "--set-json",
+            'infra.gpuCapabilities=["IPC_LOCK"]',
+        )
+        cpu_objects = render(*cpu_args)
+        gpu_objects = render(*cpu_args, "--set-string", "resources.limits.nvidia\\.com/gpu=8")
+
+        assert container(cpu_objects)["image"] == "registry.local/miles-cpu:slim-v1"
+        assert "resourceClaims" not in pod_spec(cpu_objects)
+        assert "securityContext" not in container(cpu_objects)
+
+        assert container(gpu_objects)["image"] == "radixark/miles:dev"
+        assert pod_spec(gpu_objects)["resourceClaims"] == [
+            {"name": "rdma", "resourceClaimTemplateName": "default-rdma"}
+        ]
+        assert container(gpu_objects)["resources"]["claims"] == [{"name": "rdma"}]
+        assert container(gpu_objects)["securityContext"] == {"capabilities": {"add": ["IPC_LOCK"]}}
+
     def test_the_pod_carries_its_service_account_token(self):
         """helm and kubectl inside the pod act as the chart's ServiceAccount, so its token must be mounted."""
         spec = pod_spec(render())

@@ -114,9 +114,12 @@ infra-values
 
 {{- define "miles-workbench.resources" -}}
 {{- $resources := deepCopy (.Values.resources | default dict) }}
-{{- with .Values.infra.rdmaResource }}
 {{- if include "miles-workbench.holdsGpus" $ }}
+{{- with .Values.infra.rdmaResource }}
 {{- include "miles-common.addRdmaLimit" (dict "resources" $resources "rdmaResource" .) }}
+{{- end }}
+{{- if .Values.infra.rdmaResourceClaimTemplate }}
+{{- include "miles-common.addRdmaClaim" (dict "resources" $resources) }}
 {{- end }}
 {{- end }}
 {{- toYaml $resources }}

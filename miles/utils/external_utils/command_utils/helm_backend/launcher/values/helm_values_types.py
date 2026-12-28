@@ -187,6 +187,33 @@ class Image(ValuesModel):
     ) = None
 
 
+class OptionalImage(ValuesModel):
+    """Image override that may be left empty ({}) to fall back to infra.image."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "anyOf": [
+                {"maxProperties": 0},
+                {"required": ["repository", "tag"]},
+            ]
+        }
+    )
+
+    repository: Annotated[str, Field(min_length=1)] | None = None
+    tag: Annotated[str, Field(min_length=1)] | None = None
+    pull_policy: Literal["Always", "IfNotPresent", "Never"] | None = None
+    pull_secrets: (
+        list[Annotated[str, Field(min_length=1, max_length=_KUBERNETES_NAME_MAX, pattern=_DNS_SUBDOMAIN)]] | None
+    ) = None
+
+    @model_validator(mode="after")
+    def _all_or_nothing_image_ref(self) -> OptionalImage:
+        has_any = any(v is not None for v in (self.repository, self.tag, self.pull_policy, self.pull_secrets))
+        if has_any and (self.repository is None or self.tag is None):
+            raise ValueError("cpuImage must set both repository and tag when non-empty")
+        return self
+
+
 def _assert_one_source(volume: ValuesModel, sources: tuple[str, ...]) -> None:
     declared = [
         source for source in sources if getattr(volume, to_snake(source)) is not None
@@ -225,6 +252,7 @@ class VolumeEntry(ValuesModel):
     persistent_volume_claim: PersistentVolumeClaimSource | None = None
     empty_dir: EmptyDirSource | None = None
     mounts: Annotated[list[VolumeMount], Field(min_length=1)]
+    gpu_only: bool | None = None
 
     @model_validator(mode="after")
     def _declares_exactly_one_source(self) -> VolumeEntry:
@@ -255,14 +283,43 @@ class Scheduling(ValuesModel):
     affinity: dict[str, Any] | None = None
 
 
+_LinuxCapability = Annotated[str, Field(min_length=1, pattern=r"^[A-Z0-9_]+$")]
+
+
 class InfraValues(ValuesModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "if": {
+                "required": ["rdmaResource"],
+                "properties": {"rdmaResource": {"minLength": 1}},
+            },
+            "then": {
+                "properties": {"rdmaResourceClaimTemplate": {"maxLength": 0}},
+            },
+        }
+    )
+
     image: Image
+    cpu_image: OptionalImage | None = None
     volumes: list[VolumeEntry]
     paths: Paths | None = None
     dev_shm: DevShm | None = None
     rdma_resource: _OptionalExtendedResource | None = None
+    rdma_resource_claim_template: (
+        Annotated[str, Field(max_length=_KUBERNETES_NAME_MAX, pattern=_OPTIONAL_DNS_SUBDOMAIN)] | None
+    ) = None
+    gpu_capabilities: list[_LinuxCapability] | None = None
     scheduling: Scheduling | None = None
     env: _EnvVars | None = None
+
+    @model_validator(mode="after")
+    def _rdma_modes_are_mutually_exclusive(self) -> InfraValues:
+        if self.rdma_resource and self.rdma_resource_claim_template:
+            raise ValueError(
+                "infra.rdmaResource and infra.rdmaResourceClaimTemplate are mutually exclusive: "
+                "set one for device-plugin RDMA or DRA RDMA, not both"
+            )
+        return self
 
 
 class RbacSection(ValuesModel):
