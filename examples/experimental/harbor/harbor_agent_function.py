@@ -62,11 +62,13 @@ dir is missing.
 """
 
 import asyncio
+import functools
 import json
 import logging
 import math
 import os
 import re
+import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -509,6 +511,165 @@ def _failed(exit_status: str) -> dict[str, Any]:
     return {"reward": 0.0, "exit_status": exit_status, "eval_report": {}, "agent_metrics": {}}
 
 
+# --- sandbox telemetry -----------------------------------------------------
+
+
+def _load_report_sandbox() -> Callable[..., None] | None:
+    """Lazy import: launchers (``launch_common``) and standalone Harbor runs have no trainer deps."""
+    try:
+        from miles.rollout.agentic.sandbox_reporter import report_sandbox
+    except Exception:
+        logger.debug("sandbox telemetry unavailable", exc_info=True)
+        return None
+    return report_sandbox
+
+
+def _sandbox_key(config: Any) -> str:
+    trial_name = getattr(
+        config, "trial_name", None
+    )  # config-access-exempt: offline TrialConfig doubles may omit Harbor's generated trial_name
+    if isinstance(trial_name, str) and trial_name.strip():
+        return trial_name.strip()
+    return uuid.uuid4().hex
+
+
+def _environment_sandbox_id(env: Any) -> str | None:
+    """Best-effort provider sandbox id from a Harbor ``BaseEnvironment``."""
+    if env is None:
+        return None
+    for attr in ("sandbox_id", "_sandbox_id"):
+        value = getattr(
+            env, attr, None
+        )  # config-access-exempt: Harbor environment backends expose sandbox ids under backend-specific attributes
+        if isinstance(value, str) and value:
+            return value
+    sandbox = getattr(
+        env, "_sandbox", None
+    )  # config-access-exempt: Harbor E2B, Daytona, Modal, and Novita environments hold their SDK sandbox handle on _sandbox
+    if sandbox is not None:
+        for attr in ("sandbox_id", "object_id", "id"):
+            value = getattr(
+                sandbox, attr, None
+            )  # config-access-exempt: provider SDK sandbox handles name their identifier sandbox_id, object_id, or id
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
+def _trial_result_error(result: Any) -> str | None:
+    """Error summary for a finished Harbor ``TrialResult``, or None when the sandbox ran cleanly."""
+    exc = getattr(
+        result, "exception_info", None
+    )  # config-access-exempt: Harbor results without an exception omit exception details
+    if exc is not None:
+        exc_type = (
+            getattr(
+                exc, "exception_type", None
+            )  # config-access-exempt: partial Harbor exception records may lack the exception type
+            or "Exception"
+        )
+        # policy truncation, not a sandbox failure
+        if exc_type in _OUTPUT_LIMIT_EXCEPTIONS:
+            return None
+        # Harbor includes raw provider stdout and stderr in exception messages.
+        return exc_type
+    if (
+        getattr(result, "verifier_result", None) is None
+    ):  # config-access-exempt: failed Harbor trials may not produce verifier results
+        return "AgentError: trial finished without verifier result"
+    return None
+
+
+class _TrialSandboxReporter:
+    """Best-effort ``report_sandbox`` lifecycle reporter for one Harbor trial."""
+
+    def __init__(self, *, sandbox_key: str, task: str | None, provider: str | None):
+        self._sandbox_key = sandbox_key
+        self._task = task
+        self._provider = provider
+        self._sandbox_id: str | None = None
+        self._last_status: str | None = None
+        self._last_error: str | None = None
+        self._report_fn = _load_report_sandbox()
+
+    def _emit(self, *, status: str = "healthy", env: Any = None, error: str | None = None) -> None:
+        if self._report_fn is None:
+            return
+        try:
+            prev_sandbox_id = self._sandbox_id
+            if env is not None and (sandbox_id := _environment_sandbox_id(env)) is not None:
+                self._sandbox_id = sandbox_id
+            # Trial.run records an env.start/exec exception again; skip the duplicate
+            if (
+                status == "error"
+                and self._last_status == "error"
+                and self._last_error == error
+                and self._sandbox_id == prev_sandbox_id
+            ):
+                return
+            self._report_fn(
+                self._sandbox_key,
+                task=self._task,
+                provider=self._provider,
+                sandbox_id=self._sandbox_id,
+                status=status,
+                error=error,
+            )
+        except Exception:
+            logger.debug("sandbox telemetry report dropped", exc_info=True)
+        else:
+            self._last_status = status
+            if error is not None:
+                self._last_error = error
+
+    def start(self) -> None:
+        self._emit(status="healthy")
+
+    def heartbeat(self, env: Any = None) -> None:
+        self._emit(status="healthy", env=env)
+
+    def error(self, message: str, *, env: Any = None) -> None:
+        self._emit(status="error", env=env, error=message)
+
+    def finish(self) -> None:
+        self._emit(status="finished")
+
+    def attach(self, trial: Any) -> None:
+        """Wrap ``trial.agent_environment`` start/exec so sandbox_id and command heartbeats flow live."""
+        if self._report_fn is None:
+            return
+        env = getattr(
+            trial, "agent_environment", None
+        )  # config-access-exempt: offline FakeTrial doubles may omit Harbor's agent_environment
+        if env is None:
+            return
+        self._wrap_env_method(env, "start")
+        self._wrap_env_method(env, "exec")
+
+    def _wrap_env_method(self, env: Any, method_name: str) -> None:
+        orig = getattr(
+            env, method_name, None
+        )  # config-access-exempt: optional wrapping of Harbor BaseEnvironment start and exec methods
+        if not callable(orig):
+            return
+
+        @functools.wraps(orig)
+        async def wrapped(*args, **kwargs):
+            try:
+                outcome = await orig(*args, **kwargs)
+            except Exception as e:
+                self.error(type(e).__name__, env=env)
+                raise
+            else:
+                self.heartbeat(env=env)
+                return outcome
+
+        try:
+            setattr(env, method_name, wrapped)
+        except Exception:
+            logger.debug("could not wrap %s.%s for sandbox telemetry", type(env).__name__, method_name, exc_info=True)
+
+
 # --- entry -----------------------------------------------------------------
 
 
@@ -578,18 +739,32 @@ async def run(
     _ensure_provider_key()
     config = build_trial_config(metadata, session_url, request_kwargs, api_key=api_key)
 
+    reporter = _TrialSandboxReporter(
+        sandbox_key=_sandbox_key(config),
+        task=str(instance_id) if instance_id else None,
+        provider=config.environment.type.value,
+    )
+    reporter.start()
     try:
         trial = await Trial.create(config)
+        reporter.attach(trial)
         # wait_for cancels the coroutine on expiry; Trial.run handles the
         # cancellation and stops its environment.
         result = await asyncio.wait_for(trial.run(), timeout=trial_timeout_s)
     except asyncio.TimeoutError:
         # The policy may be what is stalling, so this is a negative sample.
+        reporter.error(f"TimeoutError: trial exceeded {trial_timeout_s}s")
         logger.error(f"Harbor trial for {instance_id} exceeded {trial_timeout_s}s; scoring 0")
         return _failed("TimeLimitExceeded")
     except Exception as e:
+        reporter.error(type(e).__name__)
         logger.error(f"Harbor trial for {instance_id} failed: {e}", exc_info=True)
         return _failed("AgentError")
+    else:
+        if result_error := _trial_result_error(result):
+            reporter.error(result_error)
+    finally:
+        reporter.finish()
 
     out = trial_result_to_metadata(result)
     out["trial_dir"] = str(trial.paths.trial_dir)

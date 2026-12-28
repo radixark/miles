@@ -49,6 +49,20 @@ shapes would save little compute for a compile each. With the launcher's setting
 the smoke recipe) a cold run's step 0 ended 34:40 after launch instead of 40:48, and the step itself took 16 s
 instead of 31 min; that warmup compiled four power-of-two lengths (1024 to 8192) in 32 min of the trainer's init.
 
+`--max-running-requests N` caps the requests each sglang server decodes at once (and sizes its torch.compile
+batch bucket), as on `run_multislice_tpu_sync.py`. Left unset, it is the samples of one rollout step (`--rollout-batch-size` x `--n-samples-per-prompt`:
+128 for `bench` and `full`, 32 for `smoke` and `two_step`, after any override of either flag in `--extra-args`), so a
+step's samples decode as one wave. The cap is set by the `sglang` command, which derives it from its own `--recipe`
+and `--extra-args`: give the `sglang` and `train` commands the same `--recipe` and `--extra-args` (the `sglang`
+command reads only the two batch flags from `--extra-args`), and pass `--max-running-requests` to the `sglang`
+command. Both commands print the number they derive (`sglang: engine running-request cap ...`, `train: ... samples
+per rollout step`); a cap below the train side's count splits each step into sequential waves that each wait for
+their longest sample. On the multi-host Qwen3.5-35B-A3B GRPO launcher this one descends from (not in this repo; 64
+v7x chips, 4 x TP16 engines, 512 requests per engine per step), raising the cap from 256 to 512 took the step from
+30.8 s to 23.8 s (two seeds; GSM8K unchanged); this launcher's `bench` and `full` commands keep the 128 they had. A
+larger bucket costs a one-time compile in the first steps. miles itself sends at most `--sglang-server-concurrency`
+(512) requests to an engine at once, so a cap above 512 also needs that flag raised through `--extra-args`.
+
 ## Run
 
 One launcher per model family, each with the same `prepare`, `sglang` and `train` commands. Run all
@@ -90,8 +104,10 @@ checkpoint it serves, and the Qwen3.5 launcher's adds dapo-math's "Answer:" inst
    sglang, without waiting for it:
 
    ```bash
-   python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang
+   python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang --recipe full
    ```
+
+   Pass it the same `--recipe` (and `--extra-args`) as `train`: the engine sizes its running-request cap from them.
 
 4. Train on devices 0-3:
 
@@ -103,6 +119,20 @@ checkpoint it serves, and the Qwen3.5 launcher's adds dapo-math's "Answer:" inst
    rollouts, the fewest that send trained weights to the engine; `--recipe bench` runs 4 rollouts at full shapes
    without eval, for timing. `--compile-cache-dir <dir>` reuses compiled programs across runs.
    Pass extra `train.py` flags through `--extra-args`.
+
+`--engine-tp 1` or `--engine-tp 2` (both `sglang` and `train`, same value) serves the policy as 4 TP1 or 2 TP2
+servers side by side on devices 4-7 instead of one TP4 server: each gets its own devices, slice ranks and port
+(`--sglang-port`, +10, ...), and the trainer drives them as that many external engines, with weights synced to each
+over ICI. The first server logs to the terminal; the others log to `sglang-<port>.log` in the directory the `sglang`
+command runs from, overwritten on every launch. When one server exits the command stops the others and exits with
+its status. A small model's decode step is bound by its per-token latency, not by throughput, so splitting the
+engine devices into independent servers raises the batch's throughput by the number of servers: on tpu7x with
+Qwen3.5-0.8B at 512 samples per step, 16 TP1 servers on the same chips as 2 TP8 ones took the step from 22.1 s to
+14.6 s (GSM8K unchanged). A TP4 or larger server stays right for a model whose weights or KV cache need the HBM of 4
+devices, and every MoE launcher (each fixes `--ep-size 4`, the engine's 4 devices) takes `--engine-tp 4` only: the
+trainer's argument check rejects a MoE engine whose size or `--sglang-ep-size` differs from the trainer's 4 ranks.
+ICI weight sync (radixark/miles#5137) feeds every server in the shared slice. `--opd` serves the policy as one
+server only: a second server would take `--sglang-port` + 10, the OPD teacher's default port.
 
 wandb is on when `WANDB_API_KEY` is set. On `sglang-torchtpu` builds that include upstream SGLang's admin-endpoint
 gate (`sgl-project/sglang#49896`), export a shared `SGLANG_ADMIN_API_KEY` in both the `sglang` and `train` shells so

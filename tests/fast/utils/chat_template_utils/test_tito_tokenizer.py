@@ -1410,13 +1410,13 @@ class TestParserBinding:
     def test_resolve_raises_on_reasoning_mismatch(self):
         from miles.utils.chat_template_utils import resolve_reasoning_and_tool_call_parser
 
-        with pytest.raises(ValueError, match="--reasoning-parser='glm45' disagrees"):
+        with pytest.raises(ValueError, match="--sglang-reasoning-parser='glm45' disagrees"):
             resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN3, user_reasoning_parser="glm45")
 
     def test_resolve_raises_on_tool_call_mismatch(self):
         from miles.utils.chat_template_utils import resolve_reasoning_and_tool_call_parser
 
-        with pytest.raises(ValueError, match="--tool-call-parser='glm47' disagrees"):
+        with pytest.raises(ValueError, match="--sglang-tool-call-parser='glm47' disagrees"):
             resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN3, user_tool_call_parser="glm47")
 
     def test_resolve_accepts_user_value_when_family_unbound(self):

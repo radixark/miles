@@ -20,9 +20,8 @@ from functools import cache
 
 import numpy as np
 import torch
-
-from miles_gpu_delta.utils import profiling
-from miles_gpu_delta.utils.nvcomp import _load_library, _NvcompApi
+from miles_gpu_delta.utils import gap, profiling
+from miles_gpu_delta.utils.nvcomp import _Alignments, _load_library, _NvcompApi
 from miles_gpu_delta.utils.publication import FRAME_BYTES, MAX_FRAME_BYTES
 from miles_gpu_delta.utils.transfer import (
     GATHER_MAX_CTAS,
@@ -89,7 +88,7 @@ def decoder_backend(device, inner_codec):
     """Hardware DE for Snappy/LZ4 on SM100/SM103; CUDA decoding for Bitcomp and on other devices."""
     if inner_codec in {"snappy", "lz4"}:
         return "hardware" if torch.cuda.get_device_capability(device) in {(10, 0), (10, 3)} else "cuda"
-    elif inner_codec == "bitcomp":
+    elif inner_codec in {"bitcomp", "gap"}:
         return "cuda"
     else:
         raise ValueError(f"unsupported GPU delta inner codec: {inner_codec}")
@@ -345,15 +344,121 @@ class NvcompDecoder(_NvcompApi):
         )
 
 
+class GapDecoder(NvcompDecoder):
+    """Triton SM decoder for sparse gap frames with descriptor-aware direct scatter-XOR."""
+
+    supports_direct_apply = True
+
+    def __init__(self, device: torch.device, gap_bytes: int | None = None, frame_bytes: int = FRAME_BYTES):
+        self.device = torch.device(device)
+        if self.device.type != "cuda" or self.device.index is None:
+            raise ValueError("Delta decoder requires an explicit CUDA device")
+        self.gap_bytes = gap.gap_bytes_for_frame(frame_bytes) if gap_bytes is None else gap_bytes
+        if type(self.gap_bytes) is not int or self.gap_bytes not in (1, 2, 3):
+            raise ValueError(f"Unsupported gap byte width: {self.gap_bytes!r}")
+        self.change_bytes = self.gap_bytes + 1
+        self.inner_codec = "gap"
+        self.backend = decoder_backend(self.device, "gap")
+        self.hardware = False
+        self._label = f"gap{self.gap_bytes}/cuda"
+        self._options = None
+        # Permit up to 100%-dense frames for this gap width while enforcing the decoded width cap in _frame_geometry.
+        self._max_decoded_bytes = min(MAX_FRAME_BYTES, 1 << (8 * self.gap_bytes))
+        self.maximum_chunk_bytes = self.change_bytes * self._max_decoded_bytes
+        self.alignments = _Alignments(input=1, output=gap.ALIGNMENT, temp=1)
+        self._decode_kernel = gap.compiled_decode(self.device.index, self.gap_bytes)
+        self._validate_kernel = gap.compiled_validate(self.device.index, self.gap_bytes)
+        self._scatter_kernel = gap.compiled_scatter(self.device.index, self.gap_bytes)
+        self._gather_kernel = compiled_gather_h2d(self.device.index)
+
+    def _frame_geometry(self, table, counts, input_base, input_bytes, direct_counts=None):
+        geometry, bounds, remainders = super()._frame_geometry(
+            table, counts, input_base, input_bytes, direct_counts=direct_counts
+        )
+        if table.shape[1]:
+            encoded = table[1]
+            decoded = table[2]
+            if int(decoded.max()) > self._max_decoded_bytes:
+                raise ValueError(
+                    f"Gap decoded frame length exceeds gap{self.gap_bytes} limit {self._max_decoded_bytes}"
+                )
+            if np.any(encoded % self.change_bytes) or np.any(encoded > self.change_bytes * decoded):
+                raise ValueError(
+                    f"Gap frames hold {self.change_bytes} bytes per change and at most one change per decoded byte"
+                )
+        return geometry, bounds, remainders
+
+    def temporary_bytes(self, batch, cuda_stream) -> int:
+        del batch, cuda_stream
+        return 0
+
+    def _check(self, status):
+        del status
+
+    def _decode(
+        self,
+        inputs,
+        encoded_sizes,
+        decoded_sizes,
+        actual_sizes,
+        count,
+        temporary,
+        temporary_bytes,
+        outputs,
+        options,
+        statuses,
+        cuda_stream,
+    ):
+        del temporary, temporary_bytes, options
+        if count:
+            self._decode_kernel[(count, 1, 1)](
+                inputs, encoded_sizes, decoded_sizes, actual_sizes, outputs, statuses, stream=cuda_stream
+            )
+
+    def _validate(self, inputs, encoded_sizes, decoded_sizes, actual_sizes, count, statuses, cuda_stream):
+        if count:
+            self._validate_kernel[(count, 1, 1)](
+                inputs, encoded_sizes, decoded_sizes, actual_sizes, statuses, stream=cuda_stream
+            )
+
+    def _scatter(
+        self,
+        inputs,
+        encoded_sizes,
+        job_frames,
+        job_rel_bases,
+        job_desc_offs,
+        job_targets,
+        descriptors,
+        error,
+        njobs,
+        cuda_stream,
+    ):
+        if njobs:
+            self._scatter_kernel[(njobs, 1, 1)](
+                inputs,
+                encoded_sizes,
+                job_frames,
+                job_rel_bases,
+                job_desc_offs,
+                job_targets,
+                descriptors,
+                error,
+                stream=cuda_stream,
+            )
+
+
 def decoder_cache_key(inner_codec: str, frame_bytes: int = FRAME_BYTES):
     """Cache key for a receiver decoder instance."""
-    del frame_bytes
+    if inner_codec == "gap":
+        return ("gap", gap.gap_bytes_for_frame(frame_bytes))
     return inner_codec
 
 
 def create_decoder(device, inner_codec: str, frame_bytes: int = FRAME_BYTES):
     """Instantiate the receiver's decoder for ``inner_codec``."""
-    del frame_bytes
+    if inner_codec == "gap":
+        return GapDecoder(device, frame_bytes=frame_bytes)
     return NvcompDecoder(device, inner_codec)
 
 
