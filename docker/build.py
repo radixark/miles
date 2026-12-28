@@ -51,6 +51,12 @@ VARIANTS = {
         "dockerfile": "docker/Dockerfile.tpu",
         "build_args": {},
     },
+    "ppu": {
+        "platforms": ["linux/amd64"],
+        "tag_postfix": "-ppu",
+        "dockerfile": "docker/Dockerfile.ppu",
+        "build_args": {},
+    },
     "xpu": {
         "image": "radixark/miles",
         "platforms": ["linux/amd64"],
@@ -212,6 +218,7 @@ class Variant(str, Enum):
     cu13_aarch64 = "cu13-aarch64"
     rubin = "rubin"
     tpu = "tpu"
+    ppu = "ppu"
     xpu = "xpu"
     rocm724_mi35x = "rocm724-mi35x"
     rocm10_mi35x = "rocm10-mi35x"

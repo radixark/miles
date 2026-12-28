@@ -15,12 +15,18 @@ class _Cell:
         self.is_pending_weights_or_serving = True
         self.is_pending_weights = True
         self.is_errored = False
+        self.is_serving = False
 
-    async def mark_weights_ready(self) -> None:
+    async def mark_weights_ready(self, *, weight_version=None) -> None:
         self.is_pending_weights = False
+        self.is_serving = True
 
     async def mark_errored(self) -> None:
         self.is_errored = True
+
+
+async def _prepare_weight_update() -> None:
+    pass
 
 
 def make_checksum_controller(
@@ -48,6 +54,7 @@ def make_checksum_controller(
             engine_gpu_offsets=list(range(len(cells))),
             engine_cell_ids=list(cells),
             check_weights=check_weights,
+            prepare_weight_update=_prepare_weight_update,
         )
     }
     return controller

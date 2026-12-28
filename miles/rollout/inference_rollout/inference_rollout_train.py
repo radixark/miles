@@ -32,18 +32,18 @@ async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[li
     assert not state.aborted
     state.aborted = True
 
-    # Dynamo has no SGLang /workers discovery endpoint; abort its Miles-managed engines directly.
-    provider = state.inference_controller_provider if args.dynamo_config is not None else None
+    # The controller owns the engine addresses and credentials for each model.
+    provider = state.inference_controller_provider
     if args.dynamo_config is not None and provider is None:
         raise ValueError("Dynamo abort requires the inference-controller provider")
     if provider is not None:
         # Match the router actually used by generation, which may differ from the trainer model.
         if args.sglang_model_routers is None:
-            raise ValueError("Dynamo abort requires resolved per-model routers")
+            raise ValueError("Rollout abort requires resolved per-model routers")
         router = (args.sglang_router_ip, args.sglang_router_port)
         model_ids = [name for name, address in args.sglang_model_routers.items() if address == router]
         if len(model_ids) != 1:
-            raise ValueError(f"Dynamo abort requires one model for rollout router {router!r}; got {model_ids}")
+            raise ValueError(f"Rollout abort requires one model for rollout router {router!r}; got {model_ids}")
         model_id = model_ids[0]
         try:
             await provider.get_handle(inference_controller_worker_name()).abort_model(model_id=model_id)

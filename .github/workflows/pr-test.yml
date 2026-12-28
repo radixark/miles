@@ -59,6 +59,9 @@ on:
         description: 'Git ref (branch, tag, or SHA) to test, e.g. release/v0.3.0.'
         required: true
         type: string
+      release_branch:
+        description: 'Group release reruns by branch while testing an immutable SHA.'
+        type: string
       cadence:
         description: 'Explicit CI cadence (regular/nightly/weekly/release). Release cuts use release: weekly scope, no baseline writes.'
         required: false
@@ -69,6 +72,18 @@ on:
         required: false
         type: string
         default: ''
+    secrets:
+      # Only PR image builds use these. Release cuts pass the test secrets below.
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+      HF_TOKEN:
+        required: false
+      WANDB_API_KEY:
+        required: false
+      NEON_DATABASE_URL:
+        required: false
 
 permissions:
   contents: read
@@ -79,9 +94,9 @@ concurrency:
   # The prefix is a literal, not github.workflow: in a called workflow that
   # context resolves to the *caller's* name, which would collapse the CUDA
   # and ROCm groups of one release-branch-cut run into the same group and
-  # let them cancel each other. inputs.ref (workflow_call only) groups
-  # release CI by branch, so a ② re-dispatch cancels the stale previous run.
-  group: pr-test-${{ github.event.number || github.event.schedule || inputs.ref || github.run_id }}
+  # let them cancel each other. Group release cuts by branch even though
+  # the suites now check out the exact commit captured by the caller.
+  group: pr-test-${{ github.event.number || github.event.schedule || inputs.release_branch || inputs.ref || github.run_id }}
   cancel-in-progress: true
 
 # `resolve-ci-policy` passes trigger-specific facts to `ci_policy.py`, which
@@ -164,7 +179,9 @@ jobs:
     uses: ./.github/workflows/_build-pr-ci-image.yml
     with:
       arch: amd64
-    secrets: inherit
+    secrets: &dockerhub-secrets
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   # The same image built for arm64; a stage that runs on arm64 would require it.
   docker-build-arm64:
@@ -184,7 +201,7 @@ jobs:
     uses: ./.github/workflows/_build-pr-ci-image.yml
     with:
       arch: arm64
-    secrets: inherit
+    secrets: *dockerhub-secrets
 
   # Gate on this build alone. Without an `if` the default success() spans the whole
   # dependency closure, so a stage-a-cpu failure skipped this and every GPU stage even
@@ -244,7 +261,8 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size 4
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-    secrets: inherit
+    secrets: &cpu-secrets
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
   # Stage B: CPU-only bucket for slower CPU tests that don't fit stage-a-cpu's
   # fast budget. Waits for Stage A; skipped when resolve-ci-policy selects no
@@ -264,7 +282,7 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size 4
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-    secrets: inherit
+    secrets: *cpu-secrets
 
   stage-b-2-gpu-h200:
     needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
@@ -289,7 +307,9 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-    secrets: inherit
+    secrets: &cuda-secrets
+      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
+      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
 
   stage-c-8-gpu-h100:
     needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
@@ -314,7 +334,7 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-    secrets: inherit
+    secrets: *cuda-secrets
 
   # A Kubernetes runner holds one node and runs one shard at a time. Each shard runs on one cluster
   # backend: one the run asks for, or another for the tests that cannot run on it (run_suite.py).
@@ -342,7 +362,7 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-    secrets: inherit
+    secrets: *cuda-secrets
 
   stage-c-4-gpu-h200:
     needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
@@ -369,7 +389,7 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-    secrets: inherit
+    secrets: *cuda-secrets
 
   stage-c-2-gpu-h200:
     needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
@@ -394,7 +414,7 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-    secrets: inherit
+    secrets: *cuda-secrets
 
   # Select both B200 suites into one pool of independently runnable tests.
   stage-c-b200:
@@ -415,4 +435,4 @@ jobs:
       raw_labels: ${{ needs.resolve-ci-policy.outputs.raw_labels }}
       run_8_gpu: ${{ !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-8-gpu-b200') }}
       run_4_gpu: ${{ !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-4-gpu-b200') }}
-    secrets: inherit
+    secrets: *cuda-secrets

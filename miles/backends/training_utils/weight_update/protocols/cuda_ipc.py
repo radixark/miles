@@ -43,6 +43,8 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
     non-colocated engine tail over NCCL from the global source rank.
     """
 
+    joins_engine_group = True
+
     required_placement = WeightUpdatePlacement(gather_pp=True)
     supports_lora = True
 

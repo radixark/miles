@@ -3,11 +3,15 @@
 import math
 import os
 from argparse import Namespace
+from typing import TYPE_CHECKING
 
 from miles.utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sampling
 
+if TYPE_CHECKING:
+    from miles.backends.sglang_utils.sglang_config import SglangConfig
 
-def validate_score_centering_args(args: Namespace) -> None:
+
+def validate_score_centering_args(args: Namespace, *, sglang: "SglangConfig") -> None:
     if args.loss_type != "score_centering":
         return
     if args.rollout_top_logprobs_num <= 0:
@@ -40,18 +44,25 @@ def validate_score_centering_args(args: Namespace) -> None:
             args, option
         ):  # config-access-exempt: option is selected from the required compatibility field names
             raise ValueError(f"Score centering is incompatible with --{option.replace('_', '-')}: {reason}")
-    speculative = args.sglang_speculative_algorithm
+    for settings in sglang.generating_engine_args():
+        _validate_speculation(
+            settings["speculative_algorithm"],
+            settings["speculative_accept_threshold_single"],
+            settings["speculative_accept_threshold_acc"],
+        )
+    if os.environ.get("SGLANG_RETURN_ORIGINAL_LOGPROB", "").lower() in ("1", "true"):
+        raise ValueError("Score centering requires SGLANG_RETURN_ORIGINAL_LOGPROB=0 on rollout servers")
+
+
+def _validate_speculation(speculative: str | None, single: float, acc: float) -> None:
+    # FIXME: speculative decoding should not be refused; lift this once SGLang returns EAGLE's sampling support.
     if speculative and speculative.upper() != "DFLASH":
         raise ValueError(
             f"Score centering is incompatible with --sglang-speculative-algorithm {speculative}: "
             "only DFLASH's candidate log-probs are verified"
         )
-    if speculative and (
-        args.sglang_speculative_accept_threshold_single != 1.0 or args.sglang_speculative_accept_threshold_acc != 1.0
-    ):
+    if speculative and (single != 1.0 or acc != 1.0):
         raise ValueError(
             "Score centering with DFLASH requires --sglang-speculative-accept-threshold-single and "
             "--sglang-speculative-accept-threshold-acc of 1.0: lower thresholds accept draft tokens the target would not sample"
         )
-    if os.environ.get("SGLANG_RETURN_ORIGINAL_LOGPROB", "").lower() in ("1", "true"):
-        raise ValueError("Score centering requires SGLANG_RETURN_ORIGINAL_LOGPROB=0 on rollout servers")

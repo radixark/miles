@@ -1,8 +1,11 @@
 """AllGatherTokenDispatcher on two gloo EP ranks, with a per-row loop standing in for the grouped GEMMs.
 
 Each rank's MoE output and the gradients of its tokens, routing scores and own experts must equal one rank routing
-every token over all experts, also when every token picks the same rank's experts (the worst-case buffer fill).
+every token over all experts, also when every token picks the same rank's experts (the worst-case buffer fill);
+under a capacity factor, the reference skips the rows each rank drops past its buffer.
 """
+
+import functools
 
 import pytest
 import torch
@@ -40,29 +43,52 @@ def _routing(world_size: int, *, skewed: bool):
     return x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD
 
 
-def _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD):
+def _kept_rows(ids_TK, world_size: int, capacity: int):
+    """Each rank keeps the first `capacity` rows of its experts by (position in its rank's microbatch, rank, k)."""
+    experts_per_rank = _NUM_EXPERTS // world_size
+    kept_TK = torch.zeros(ids_TK.shape, dtype=torch.bool)
+    for rank in range(world_size):
+        own_rows = sorted(
+            (t % _TOKENS_PER_RANK, t // _TOKENS_PER_RANK, k)
+            for t in range(ids_TK.shape[0])
+            for k in range(_TOP_K)
+            if int(ids_TK[t, k]) // experts_per_rank == rank
+        )
+        for position, source_rank, k in own_rows[:capacity]:
+            kept_TK[source_rank * _TOKENS_PER_RANK + position, k] = True
+    return kept_TK
+
+
+def _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD, kept_TK):
     x_TD, scores_TK, weight_EDD = (t.clone().requires_grad_() for t in (x_TD, scores_TK, weight_EDD))
     out_TD = sum(
-        scores_TK[:, k, None] * torch.einsum("td,tdf->tf", x_TD, weight_EDD[ids_TK[:, k]]) for k in range(_TOP_K)
+        (kept_TK[:, k, None] * scores_TK[:, k, None]) * torch.einsum("td,tdf->tf", x_TD, weight_EDD[ids_TK[:, k]])
+        for k in range(_TOP_K)
     )
     out_TD.backward(grad_out_TD)
     return out_TD.detach(), x_TD.grad, scores_TK.grad, weight_EDD.grad
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int, port: int, capacity_factor: float | None) -> None:
     init_gloo(rank, world_size, port=port)
     from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 
     mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
     AllGatherTokenDispatcher.ep_mesh = property(lambda self: mesh)
-    dispatcher = AllGatherTokenDispatcher(AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K))
+    dispatcher = AllGatherTokenDispatcher(
+        AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=capacity_factor)
+    )
     shard = slice(rank * _TOKENS_PER_RANK, (rank + 1) * _TOKENS_PER_RANK)
     num_local_experts = _NUM_EXPERTS // world_size
     local_experts = slice(rank * num_local_experts, (rank + 1) * num_local_experts)
+    capacity = dispatcher._capacity(_TOKENS_PER_RANK, world_size)
 
     for skewed in (False, True):
         x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD = _routing(world_size, skewed=skewed)
-        expected = _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD)
+        kept_TK = _kept_rows(ids_TK, world_size, capacity)
+        if capacity_factor is not None and skewed:
+            assert not kept_TK.all()  # the cap drops rows
+        expected = _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD, kept_TK)
 
         x_local = x_TD[shard].clone().requires_grad_()
         scores_local = scores_TK[shard].clone().requires_grad_()
@@ -71,8 +97,10 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         routed_ND, num_tokens_per_local_expert_e, metadata = dispatcher.dispatch(
             x_local, scores_local, ids_TK[shard], counts_E
         )
-        # the buffer holds every routed row of every rank
-        assert routed_ND.shape == (world_size * _TOKENS_PER_RANK * _TOP_K, _DIM)
+        assert routed_ND.shape == (capacity, _DIM)
+        if capacity_factor == 1.5 and skewed and rank == 0:
+            # rank 0's two experts get 12 rows each; the 18-row buffer keeps the first 9 positions of both
+            assert num_tokens_per_local_expert_e.tolist() == [9, 9]
         routed_out_ND = _grouped_linear(routed_ND, num_tokens_per_local_expert_e, weight_local)
         out_TD = dispatcher.combine(routed_out_ND, metadata, x_local)
         out_TD.backward(grad_out_TD[shard])
@@ -85,5 +113,76 @@ def _worker(rank: int, world_size: int, port: int) -> None:
             )
 
 
-def test_allgather_dispatch_equals_routing_every_token_on_one_rank():
-    run_multiprocess(_worker, world_size=2)
+@pytest.mark.parametrize("capacity_factor", [None, 1.0, 1.5])
+def test_allgather_dispatch_equals_routing_every_token_on_one_rank(capacity_factor):
+    run_multiprocess(functools.partial(_worker, capacity_factor=capacity_factor), world_size=2)
+
+
+def _cross_rank_padding_worker(rank: int, world_size: int, port: int) -> None:
+    init_gloo(rank, world_size, port=port)
+    from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher, valid_token_mask
+
+    mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
+    AllGatherTokenDispatcher.ep_mesh = property(lambda self: mesh)
+    # 12 routed rows/rank -> capacity 15; rank 0 has 1 real token (2 rows) + 5 pad, rank 1 has 6 real tokens (12 rows).
+    dispatcher = AllGatherTokenDispatcher(
+        AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=1.25)
+    )
+    shard = slice(rank * _TOKENS_PER_RANK, (rank + 1) * _TOKENS_PER_RANK)
+    num_local_experts = _NUM_EXPERTS // world_size
+    local_experts = slice(rank * num_local_experts, (rank + 1) * num_local_experts)
+
+    x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD = _routing(world_size, skewed=True)
+    valid_all_T = torch.tensor([True] + [False] * (_TOKENS_PER_RANK - 1) + [True] * _TOKENS_PER_RANK)
+    # Every real row across both ranks (14 total) fits inside capacity=15; only 1 pad row (rank 0, pos 1, k 0) enters.
+    kept_TK = torch.zeros_like(ids_TK, dtype=torch.bool)
+    kept_TK[0, :] = True  # rank 0 real token
+    kept_TK[_TOKENS_PER_RANK:, :] = True  # all 6 rank 1 real tokens
+    kept_TK[1, 0] = True  # earliest padding row fills the 15th slot
+    expected = _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD, kept_TK)
+
+    x_local = x_TD[shard].clone().requires_grad_()
+    scores_local = scores_TK[shard].clone().requires_grad_()
+    weight_local = weight_EDD[local_experts].clone().requires_grad_()
+    counts_E = torch.bincount(ids_TK[shard].flatten(), minlength=_NUM_EXPERTS)
+    with valid_token_mask(valid_all_T[shard]):
+        routed_ND, num_tokens_per_local_expert_e, metadata = dispatcher.dispatch(
+            x_local, scores_local, ids_TK[shard], counts_E
+        )
+    routed_out_ND = _grouped_linear(routed_ND, num_tokens_per_local_expert_e, weight_local)
+    out_TD = dispatcher.combine(routed_out_ND, metadata, x_local)
+    out_TD.backward(grad_out_TD[shard])
+
+    got = (out_TD.detach(), x_local.grad, scores_local.grad, weight_local.grad)
+    want = (expected[0][shard], expected[1][shard], expected[2][shard], expected[3][local_experts])
+    for name, actual, reference in zip(("out", "dx", "dscores", "dweight"), got, want, strict=True):
+        torch.testing.assert_close(actual, reference, msg=lambda m, name=name: f"rank={rank} {name}: {m}")
+
+
+def test_short_rank_padding_does_not_evict_long_rank_real_tokens():
+    run_multiprocess(_cross_rank_padding_worker, world_size=2)
+
+
+def test_capacity_clamps_huge_finite_factor_without_overflow():
+    from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
+
+    dispatcher = AllGatherTokenDispatcher(
+        AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=1e308)
+    )
+    assert dispatcher._capacity(_TOKENS_PER_RANK, ep_size=2) == 2 * _TOKENS_PER_RANK * _TOP_K
+
+
+def test_gather_and_sum_copies_accumulate_bf16_in_fp32():
+    """Summing 1.0 + 16 * (1/512) in bf16 rounds every increment away to 1.0; fp32 accumulation yields 1.03125."""
+    from miles.backends.torchtitan_utils.allgather_token_dispatcher import _GatherCopies, _SumCopies
+
+    rows = torch.tensor([[1.0]] + [[1.0 / 512.0]] * 16, dtype=torch.bfloat16)
+    indices = torch.zeros(rows.shape[0], dtype=torch.int32)
+    expected = torch.tensor([[1.03125]], dtype=torch.bfloat16)
+
+    summed = _SumCopies.apply(rows, indices, 1)
+    assert torch.equal(summed, expected)
+
+    tokens = torch.zeros((1, 1), dtype=torch.bfloat16, requires_grad=True)
+    _GatherCopies.apply(tokens, indices).backward(rows)
+    assert torch.equal(tokens.grad, expected)

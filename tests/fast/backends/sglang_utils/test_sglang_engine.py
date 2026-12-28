@@ -74,6 +74,16 @@ class TestComputeEngineLaunchCmd:
 
         assert parsed.device == "cuda"
 
+    def test_default_device_follows_current_platform(self, monkeypatch):
+        """When --sglang-device is unset, the command uses current_platform.device_type instead of hardcoding cuda."""
+        monkeypatch.setattr(sglang_engine.current_platform, "device_type", "tpu")
+        args = make_engine_args()
+        args.sglang.base_args["device"] = None
+
+        parsed = parse_server_args_argv(shlex.split(_cmd(args=args))[3:])
+
+        assert parsed.device == "tpu"
+
     def test_the_command_launches_sglang_with_the_allocated_addressing(self):
         """The rendered launch_server command carries the addr map."""
         tokens = shlex.split(_cmd())
