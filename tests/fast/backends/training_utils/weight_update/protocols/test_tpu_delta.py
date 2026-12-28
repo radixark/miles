@@ -510,3 +510,22 @@ def test_hsdp_sends_each_shard_once_and_preserves_the_manifest(placements):
         finally:
             dist.destroy_process_group()
     assert sorted(routes) == [(0, 0, 2), (0, 2, 2)]
+
+
+class _ServerInfo:
+    def __init__(self, info):
+        self._info = info
+
+    def submit_client_call(self, _method: str):
+        return type("_Done", (), {"result": lambda _self: self._info})()
+
+
+def test_fp8_engines_pass_only_with_layered_reload(monkeypatch) -> None:
+    fp8 = {"c0": _ServerInfo({"quantization": "fp8", "dtype": "bfloat16"})}
+    monkeypatch.delenv("SGLANG_TPU_DELTA_LAYERED_RELOAD", raising=False)
+    with pytest.raises(ValueError, match="SGLANG_TPU_DELTA_LAYERED_RELOAD=1"):
+        _assert_engines_serve_bf16(fp8)
+    monkeypatch.setenv("SGLANG_TPU_DELTA_LAYERED_RELOAD", "1")
+    _assert_engines_serve_bf16(fp8)
+    with pytest.raises(ValueError, match="quantization 'awq'"):
+        _assert_engines_serve_bf16({"c0": _ServerInfo({"quantization": "awq", "dtype": "bfloat16"})})

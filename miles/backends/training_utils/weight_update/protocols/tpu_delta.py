@@ -14,6 +14,7 @@ import hmac
 import importlib.util
 import json
 import logging
+import os
 import re
 import socket
 import threading
@@ -871,16 +872,23 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         }
 
 
+# set on every host when the FP8 engines reload layer by layer (sglang_tpu tpu_delta_layered)
+_LAYERED_RELOAD_ENV = "SGLANG_TPU_DELTA_LAYERED_RELOAD"
+
+
 def _assert_engines_serve_bf16(cell_updaters_of_cell_id: dict) -> None:
     for cell_id, updater in cell_updaters_of_cell_id.items():
         server_info = updater.submit_client_call("get_server_info").result()
         if server_info is None:
             raise RuntimeError(f"tpu-delta could not read get_server_info() from cell {cell_id}")
         quantization = server_info.get("quantization")
+        # an FP8 engine with layered reload re-quantizes each layer from its BF16 host mirror: the wire stays BF16
+        if quantization == "fp8" and os.environ.get(_LAYERED_RELOAD_ENV) == "1":
+            continue
         if quantization is not None:
             raise ValueError(
                 f"tpu-delta requires unquantized BF16 rollout engines, but cell {cell_id} serves "
-                f"--quantization {quantization!r}"
+                f"--quantization {quantization!r} (FP8 engines need {_LAYERED_RELOAD_ENV}=1 on every host)"
             )
         # The receiver checks the resolved model dtype when the server reports "auto".
         dtype = server_info.get("dtype")
