@@ -26,10 +26,10 @@ training. Tinker accepts only these group names and rejects `--exclude-modules`.
 
 ## Run
 
-The gateway validates requests with the `tinker==0.36.0` request models and rejects clients on any other SDK version, patch releases included; install that exact version on the serving node and the client (`tinker-cookbook` only requires `tinker>=0.35`, so pin the SDK explicitly):
+The gateway validates requests with the `tinker==0.39.2` request models and rejects clients on any other SDK version, patch releases included; install that exact version on the serving node and the client (`tinker-cookbook` only requires `tinker>=0.35`, so pin the SDK explicitly):
 
 ```bash
-pip install "tinker==0.36.0"
+pip install "tinker==0.39.2"
 ```
 
 Start the gateway:
@@ -40,6 +40,10 @@ python examples/multi_lora/serve_qwen3_30b_a3b_tinker.py serve     # Tinker API 
 ```
 
 Checkpoints default to `<output_dir>/checkpoints/<run_id>`; use `--save-dir` to choose another root.
+
+Adapters run on Megatron-Bridge by default. `--megatron-to-hf-mode raw` runs them as miles-native LoRA
+instead, which serves dense models only: download one, pass it as `--hf-checkpoint` with its `--model-type` (a `scripts/models` entry) and `--ep 1`
+(`prepare` fetches only Qwen3-30B-A3B).
 
 The launcher sets `--log-probs-chunk-size 1024`, which computes log-probs in 1024-token chunks
 to bound peak GPU memory on long sequences. To override it, add

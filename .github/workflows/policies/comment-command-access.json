@@ -13,7 +13,8 @@
         {"id": 258897383, "login": "vedant-harmonic"},
         {"id": 109944218, "login": "JessicaJiang-123"},
         {"id": 214322989, "login": "XinyuJiangCMU"},
-        {"id": 13900043, "login": "michaelzhang-ai"}
+        {"id": 13900043, "login": "michaelzhang-ai"},
+        {"id": 195740905, "login": "bingxche"}
       ]
     },
     "repo_write_access": {
@@ -31,6 +32,7 @@
       "allowed_labels": [
         "bypass-fastfail",
         "run-ci-agentic",
+        "run-ci-algorithm",
         "run-ci-amd",
         "run-ci-blackwell-only",
         "run-ci-ckpt",
@@ -49,7 +51,9 @@
         "run-ci-miles-plugin",
         "run-ci-model-scripts",
         "run-ci-mooncake",
+        "run-ci-multimodal",
         "run-ci-multi-policy",
+        "run-ci-pd",
         "run-ci-precision",
         "run-ci-qwen35",
         "run-ci-replay",
@@ -58,9 +62,12 @@
         "run-ci-sglang",
         "run-ci-short",
         "run-ci-torchtitan",
+        "run-ci-tpu",
         "run-ci-weight-update",
         "run-on-blackwell",
-        "run-on-hopper"
+        "run-on-hopper",
+        "run-on-kubernetes",
+        "run-on-ray"
       ]
     },
     "clear_labels": {

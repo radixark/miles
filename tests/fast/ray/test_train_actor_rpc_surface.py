@@ -20,6 +20,8 @@ DRIVEN_METHODS = (
     "wake_up",
     "clear_memory",
     "save_model",
+    "finalize_save",
+    "finalize_weights_export",
     "export_hf",
     "update_weights",
     "get_train_parallel_config",

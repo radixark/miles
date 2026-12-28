@@ -11,7 +11,11 @@ from tests.fast.backends.megatron_utils.lora.native.naming_stub import named
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.hf_adapter import export_lora_hf_named, load_lora_adapter_hf
 from miles.backends.megatron_utils.lora.native.merge import merge_lora_into_weights
-from miles.backends.megatron_utils.lora.native.modules.linear import iter_adapters
+from miles.backends.megatron_utils.lora.native.modules.linear import (
+    assert_every_adapter_slotted,
+    iter_adapters,
+    iter_multi_lora_adapters,
+)
 from miles.backends.megatron_utils.lora.native.modules.moe import _grouped_linear
 from miles.backends.megatron_utils.lora.native.registry import MODEL_SPECS, resolve_adapter_targets
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
@@ -36,7 +40,10 @@ class _GroupedLinear(nn.Module):
     def __init__(self, num_experts, out_features, in_features):
         super().__init__()
         for index in range(num_experts):
-            self.register_parameter(f"weight{index}", nn.Parameter(torch.randn(out_features, in_features)))
+            weight = nn.Parameter(torch.randn(out_features, in_features))
+            # MCore reduces expert weights over expert DP under EP > 1 or ETP != TP, the cases these tests build
+            weight.allreduce = False
+            self.register_parameter(f"weight{index}", weight)
 
     def forward(self, x, tokens_per_expert):
         weights = torch.stack([getattr(self, f"weight{i}") for i in range(len(tokens_per_expert))])
@@ -78,9 +85,9 @@ def _moe(num_experts=3, intermediate=5):
     return moe
 
 
-def _context(targets=None, *, sequence_parallel=False, tp_size=1, tp_rank=0):
+def _context(targets=None, *, sequence_parallel=False, tp_size=1, tp_rank=0, num_slots=None):
     return AttachContext(
-        lora=LoRAConfig(rank=RANK, alpha=4, dropout=0.0, target_modules=targets),
+        lora=LoRAConfig(rank=RANK, alpha=4, dropout=0.0, target_modules=targets, num_slots=num_slots),
         transformer_config=SimpleNamespace(
             hidden_size=HIDDEN,
             sequence_parallel=sequence_parallel,
@@ -112,12 +119,12 @@ def _single_rank_comms(monkeypatch):
     monkeypatch.setattr(parallel_state, "get_expert_model_parallel_world_size", lambda: 2)
 
 
-def _model(*, include_fc2=True, sequence_parallel=False):
+def _model(*, include_fc2=True, sequence_parallel=False, num_slots=None):
     """Layer 3: MLA attention + dense MLP. Layer 4: KDA attention + routed and shared experts."""
     leaves = ("w1", "w3", "w2") if include_fc2 else ("w1", "w3")
     targets = [f"{PREFIX}*.block_sparse_moe.experts.*.{leaf}" for leaf in leaves]
     targets += [f"{PREFIX}*.{block}.{leaf}" for block, leaf in _NON_EXPERT_TARGETS]
-    context = _context(tuple(targets), sequence_parallel=sequence_parallel)
+    context = _context(tuple(targets), sequence_parallel=sequence_parallel, num_slots=num_slots)
     model = nn.Module()
     model.mla, model.dense, model.kda, model.moe = _attention(False), _mlp(), _attention(True), _moe()
     K3.attention.attach(model.mla, None, named(context, f"{PREFIX}3.self_attn."))
@@ -188,6 +195,7 @@ def test_the_checkpoint_probe_exports_one_adapter_at_a_time(monkeypatch):
     model = _model()
     slots = object.__new__(checkpoint.NativeAdapterSlots)
     slots._model = [model]
+    slots._multi_lora = False
     batch_sizes = []
 
     def export(adapters, dtype):
@@ -374,6 +382,45 @@ def test_expert_grad_flags():
     assert experts.lora_fc1_adapter.w1_B.allreduce is False
 
 
+def test_mxfp4_uint8_expert_hosts_preserve_allreduce_flag():
+    """Synthetic BF16 refs built for uint8 MXFP4 hosts must inherit .allreduce=False for DDP and checkpointing."""
+    moe = nn.Module()
+    moe.config = SimpleNamespace(moe_latent_size=LATENT, moe_ffn_hidden_size=5, expert_tensor_parallel_size=1)
+    moe.experts = nn.Module()
+    moe.experts.num_local_experts = 3
+    for attr, out_features, in_features, packed_cols in (
+        ("linear_fc1", 10, LATENT, 4),
+        ("linear_fc2", LATENT, 5, 3),
+    ):
+        host = nn.Module()
+        host.in_features = in_features
+        host.params_dtype = torch.bfloat16
+        for idx in range(3):
+            weight = nn.Parameter(torch.zeros(out_features, packed_cols, dtype=torch.uint8), requires_grad=False)
+            weight.allreduce = False
+            host.register_parameter(f"weight{idx}", weight)
+        setattr(moe.experts, attr, host)
+
+    targets = tuple(f"{PREFIX}*.block_sparse_moe.experts.*.{leaf}" for leaf in ("w1", "w3", "w2"))
+    K3.experts.attach(moe, None, named(_context(targets), f"{PREFIX}4.block_sparse_moe.experts."))
+    fc1_params = list(moe.experts.lora_fc1_adapter.parameters())
+    fc2_params = list(moe.experts.lora_fc2_adapter.parameters())
+    assert fc1_params and fc2_params
+    assert all(p.dtype == torch.bfloat16 and p.allreduce is False for p in (*fc1_params, *fc2_params))
+    assert moe.experts.lora_fc1_adapter.w1_A.shape == (RANK, LATENT)
+
+
+def test_expert_adapters_reduce_like_their_expert_weights_without_ep(monkeypatch):
+    """At EP 1 the TP ranks' experts see different sequence-parallel tokens; MCore reduces the expert weights over
+    expert DP, which spans them, and the adapters must follow."""
+    from megatron.core import parallel_state
+
+    monkeypatch.setattr(parallel_state, "get_expert_model_parallel_world_size", lambda: 1)
+    experts = _model(sequence_parallel=True).moe.experts
+    params = [*experts.lora_fc1_adapter.parameters(), *experts.lora_fc2_adapter.parameters()]
+    assert params and all(param.allreduce is False for param in params)
+
+
 def test_kda_o_proj_delta_stays_a_partial_sum(monkeypatch):
     """KDA's out_proj output is reduced by the layer after the adapter adds its delta: a reduce inside
     the adapter would apply it tp_size times. Summing the per-rank outputs must give W + s*B@A."""
@@ -404,3 +451,15 @@ def test_kda_o_proj_delta_stays_a_partial_sum(monkeypatch):
         output = output + attention.linear_attn.out_proj(inputs[:, columns])
 
     torch.testing.assert_close(output, inputs @ (weight + scale * lora_b @ lora_a).t())
+
+
+def test_slots_wrap_every_dense_host_and_leave_the_grouped_experts_outside():
+    """The specs' own attach builds slot modules; the grouped experts have none, which a multi-LoRA attach refuses."""
+    model = _model(num_slots=3)
+
+    multi_adapters = list(iter_multi_lora_adapters([model]))
+    assert {len(multi_adapter.adapters) for multi_adapter in multi_adapters} == {3}
+    blocks = {name.rsplit(".", 1)[0] for name, module in model.named_modules() if module in multi_adapters}
+    assert {"mla", "dense", "moe.shared_experts"} <= blocks, blocks
+    with pytest.raises(AssertionError, match="sit outside the slots"):
+        assert_every_adapter_slotted([model])

@@ -2,6 +2,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,8 @@ def run_check(
 ):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    # Exercise gh_api's retries without sleeping between mocked failures.
+    (bin_dir / "sleep").symlink_to(shutil.which("true"))
     gh = bin_dir / "gh"
     gh.write_text(
         f"#!{sys.executable}\n"
@@ -325,6 +328,10 @@ def test_sglang_publish_uploads_into_the_history_release(tmp_path, arch, build_a
 
 @pytest.mark.parametrize("job", ["publish", "publish-sglang"])
 def test_wheels_publish_scopes_the_ci_app_token(job):
+    assert (
+        WORKFLOW["jobs"][job]["environment"]
+        == "${{ github.event_name == 'workflow_dispatch' && 'release' || 'publish' }}"
+    )
     token = next(
         step["with"]
         for step in WORKFLOW["jobs"][job]["steps"]

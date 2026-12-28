@@ -121,6 +121,11 @@ def validate_multi_policy_args(args, *, megatron_config: MegatronConfig) -> None
         f"mode drives one policy per rollout round"
     )
     assert not args.use_critic, "multi policy training does not support --use-critic"
+    assert args.keep_recent_checkpoints is None, "multi policy training does not support --keep-recent-checkpoints"
+    assert args.custom_checkpointer_path is None, (
+        "multi policy training does not support --custom-checkpointer-path: train_multi_policy.py saves through its "
+        "own path, so the checkpointer would only resolve --load"
+    )
     assert not args.debug_rollout_only, (
         "multi policy training does not support --debug-rollout-only: it sizes the placement group for one "
         "trainer, while every policy still asks for a slice of its own"
@@ -128,10 +133,6 @@ def validate_multi_policy_args(args, *, megatron_config: MegatronConfig) -> None
     assert args.async_unused_samples_handler != "retry", (
         "multi policy training does not support --async-unused-samples-handler retry: one generate call feeds "
         "every policy, so recycling its prompts for one of them regenerates the data of all the others"
-    )
-    assert not args.async_submit_within_staleness, (
-        "multi policy training does not support --async-submit-within-staleness: one producer feeds every policy, "
-        "while each policy trains at its own pace"
     )
     assert (
         args.ckpt_step is None
