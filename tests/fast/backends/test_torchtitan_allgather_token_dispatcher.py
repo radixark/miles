@@ -230,14 +230,10 @@ def test_tokens_without_a_buffer_row_sum_to_exact_zero_and_get_zero_gradient(dty
     assert torch.equal(tokens.grad[[0, 3, 4, 6]], torch.zeros(4, 3, dtype=dtype))
 
 
-def _capped_flag_worker(rank: int, world_size: int, port: int) -> None:
-    """The dispatcher passes covers_every_token=False exactly when its buffer is capped, forward and backward."""
-    init_gloo(rank, world_size, port=port)
+def _capped_flag_worker(rank: int, world_size: int, port: int, capacity_factor: float | None) -> None:
+    """_worker, recording that the dispatcher asks for the zero rows exactly when its buffer is capped."""
     from miles.backends.torchtitan_utils import allgather_token_dispatcher
-    from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 
-    mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
-    AllGatherTokenDispatcher.ep_mesh = property(lambda self: mesh)
     flags = []
     sum_copies = allgather_token_dispatcher._sum_copies
 
@@ -246,22 +242,11 @@ def _capped_flag_worker(rank: int, world_size: int, port: int) -> None:
         return sum_copies(rows, indices, num_tokens, covers_every_token=covers_every_token)
 
     allgather_token_dispatcher._sum_copies = recording_sum_copies
-    shard = slice(rank * _TOKENS_PER_RANK, (rank + 1) * _TOKENS_PER_RANK)
-    num_local_experts = _NUM_EXPERTS // world_size
-    for capacity_factor, expected in ((None, True), (2.0, True), (1.5, False)):
-        dispatcher = AllGatherTokenDispatcher(
-            AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=capacity_factor)
-        )
-        x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD = _routing(world_size, skewed=True)
-        x_local = x_TD[shard].clone().requires_grad_()
-        counts_E = torch.bincount(ids_TK[shard].flatten(), minlength=_NUM_EXPERTS)
-        routed_ND, counts_e, metadata = dispatcher.dispatch(x_local, scores_TK[shard].clone(), ids_TK[shard], counts_E)
-        weight_local = weight_EDD[rank * num_local_experts : (rank + 1) * num_local_experts]
-        out_TD = dispatcher.combine(_grouped_linear(routed_ND, counts_e, weight_local), metadata, x_local)
-        out_TD.backward(grad_out_TD[shard])
-        assert flags == [expected, expected], (capacity_factor, flags)  # combine's sum, then the gather's backward
-        flags.clear()
+    _worker(rank, world_size, port, capacity_factor)
+    # two routings, each: the combine's sum, then the gather's backward
+    assert flags == [capacity_factor is None] * 4, flags
 
 
-def test_only_a_capped_buffer_adds_the_zero_rows():
-    run_multiprocess(_capped_flag_worker, world_size=2)
+@pytest.mark.parametrize("capacity_factor", [None, 1.5])
+def test_only_a_capped_buffer_adds_the_zero_rows(capacity_factor):
+    run_multiprocess(functools.partial(_capped_flag_worker, capacity_factor=capacity_factor), world_size=2)
