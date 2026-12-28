@@ -217,8 +217,6 @@ jobs:
           esac
           namespace=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
           release="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-          echo "K8S_NAMESPACE=$namespace" >> "$GITHUB_ENV"
-          echo "DRIVER_RELEASE=$release" >> "$GITHUB_ENV"
           driver_label="$DRIVER_LABEL_KEY=$RUNNER_NAME"
           # A release of this runner that is still installed belongs to a job that died before its cleanup step.
           # Drivers go first, and each release's pods must be gone before the next listing, for the reason the
@@ -234,6 +232,10 @@ jobs:
           done
           # The pods of those releases are gone, so what this runner's /dev/shm directory holds is a dead job's.
           find "${MILES_K8S_CI_DEV_SHM:?the runner pod sets it}" -mindepth 1 -delete
+          # Only now, since the last step clears /dev/shm when these are set: after a failure above, a dead job's
+          # pod may still use it.
+          echo "K8S_NAMESPACE=$namespace" >> "$GITHUB_ENV"
+          echo "DRIVER_RELEASE=$release" >> "$GITHUB_ENV"
           helm dependency build charts/miles-workbench
           # A node can hold an older image under a moving tag such as `dev` and start pods from it, so pin the
           # tag's current digest on Docker Hub. The tag stays in the reference for reading; the runs the driver
