@@ -118,17 +118,23 @@ def _small_config(model_type, overrides):
 def test_native_model_coverage():
     # These entries use custom code, a Miles alias, or a version newer than the pinned Transformers.
     non_native = {
+        "beam",
         "deepseek_v32",
         "deepseek_v41",
+        "ergo",
         "kimi_k2",
         "kimi_k25",
         "kimi_k3",
+        "kimi_k31",
         "mimo",
         "mimo_v2",
         "joyai_llm_flash",
         "inkling_model",
         "inkling_mm_model",
         "inkling_text",
+        "inkling2",
+        "inkling2_mm_model",
+        "qwen4_moe",
     }
     assert set(_NATIVE_MODELS) == set(_HF_LORA_MODELS) - non_native
 
@@ -301,6 +307,13 @@ def test_layouts_name_the_native_specs_projections(model_type, group, overrides)
     native_spec = getattr(MODEL_SPECS[model_type], group)
     native_leaves = {binding.projection.hf_leaf for binding in native_spec.layout.singles}
     assert {target.rsplit(".", 1)[1] for target in getattr(layout, group)} == native_leaves
+
+
+def test_glm5_default_targets_leave_kv_b_proj_frozen():
+    """SGLang's DSA prefill rejects a kv_b_proj adapter; GLM-4.7-Flash shares the layout builder but not that limit."""
+    glm5 = get_hf_lora_targets(_small_config("glm_moe_dsa", {}).to_dict())
+    glm47_flash = get_hf_lora_targets(_small_config("glm4_moe_lite", {}).to_dict())
+    assert set(glm47_flash.attention) - set(glm5.attention) == {"model.layers.*.self_attn.kv_b_proj"}
 
 
 # remote-code families: config fields and checkpoint projection names of XiaomiMiMo/MiMo-7B-RL and

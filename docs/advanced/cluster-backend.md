@@ -48,6 +48,34 @@ The recipe defaults to `/root/models`, `/root/datasets` and `/root/shared_data`;
 with `python scripts/run_qwen3_4b.py prepare`, or pass `--model-dir`, `--data-dir` and
 `--output-dir` to point the recipe elsewhere.
 
+### Colocate
+
+Under `--colocate` the engines share the trainer's GPUs, and Kubernetes gives a GPU to one pod.
+`--kubernetes-colocate-mode` picks how an engine reaches those GPUs.
+
+| Mode | Where a colocated engine runs | Trainer pod | Status |
+|---|---|---|---|
+| `same-pod` (default) | a process of the trainer pod that holds the GPUs | any part of a node | maintained |
+| `pairing` | a zero-GPU pod of its own, which a controller pins to the trainer's node | whole nodes only | unmaintained, may be removed |
+
+Under `same-pod`, each trainer pod runs the engines on its GPUs as processes of its own container,
+next to the trainer ranks:
+
+- **Partial nodes work.** A trainer pod may hold any part of a node; trainer and engines see exactly
+  the GPUs the device plugin gave that pod.
+- **An engine fits in one trainer pod or spans whole ones.** For an engine wider than a trainer pod,
+  pass `--num-gpus-per-node` equal to `--actor-num-gpus-per-node`; it then runs as a multi-node
+  engine with one node per trainer pod. A layout that would split an engine unevenly across pods is
+  refused at launch.
+- **One pod, one fate.** If a trainer rank or an engine exits, its pod exits and the whole trainer
+  cell is recreated with its engines. No other cell holds the training state, so the run fails and
+  has to be relaunched from its checkpoint. The launch refuses more than one trainer cell and train
+  fault tolerance: a colocated run cannot yet lose engines while it goes on.
+- **Logs.** A trainer pod's log carries every process, each line prefixed with `[trainer/<rank>]` or
+  `[<pool>/<cell>/<worker>]`.
+- **Shared memory.** These pods mount a `/dev/shm` of their own in place of an `infra.devShm` host path;
+  an `infra.devShm` emptyDir is already their own and is kept.
+
 ### Observability
 
 **Built in**
@@ -121,6 +149,11 @@ file and the shared checkpoints. Where Pod Security forbids `hostPath`, replace 
 
 Any path in `infra.yaml` — a `hostPath`, a `mountPath`, a `subPath`, `infra.paths.runsRoot` — may
 name `${NAMESPACE}`, which the chart replaces with the namespace it is installed into.
+
+Where a device plugin hands pods the node's RDMA devices, name its resource in `infra.rdmaResource`
+(for example `rdma/hca_shared_devices_a`). Every pool pod that holds GPUs, and a workbench that holds
+GPUs, then asks for one; without it a pod has no `/dev/infiniband`, and Mooncake moves weights over
+TCP instead of RDMA without failing.
 
 `charts/miles-run/values.yaml` shows the full shape, and each chart's `values.schema.json` is the
 authoritative field list.

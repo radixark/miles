@@ -87,8 +87,11 @@ documents failure handling.
 ## Supported models
 
 Multi-LoRA runs on models with [Megatron-Bridge LoRA](/advanced/lora#lora-training-implementations)
-support that SGLang can serve LoRA for, within the constraints below. Models with only
-[native LoRA](/advanced/lora#native-lora) support train a single adapter today.
+support that SGLang can serve LoRA for, within the constraints below. On
+[native LoRA](/advanced/lora#native-lora) (`--megatron-to-hf-mode raw`) the slots cover dense
+projections and lm_head: grouped expert adapters are refused at startup, and so are GDN `in_proj`
+and GLM-5.3 KDA slots under context parallelism. The gateway has not yet been run end to end on
+native.
 
 | Model | Launcher / CI |
 |---|---|
@@ -106,19 +109,20 @@ support that SGLang can serve LoRA for, within the constraints below. Models wit
 
 The trainer rejects a multi-LoRA launch that breaks any of these constraints:
 
-- `--megatron-to-hf-mode bridge`: the adapter slots are Megatron-Bridge adapters.
+- On native LoRA (`--megatron-to-hf-mode raw`): no expert adapters, and context parallel size 1 for GDN
+  `in_proj` / GLM-5.3 KDA slots.
 - Separate training and sampling GPUs: no `--colocate` and no `--offload-train`,
   because each adapter's gradients stay in GPU buffers between calls.
 - `--pipeline-model-parallel-size 1` and `--qkv-format thd`.
 - Adam optimizer in BF16, without the distributed optimizer.
-- For adapters on MoE experts: grouped-GEMM experts, expert tensor parallel size 1,
+- On Bridge, for adapters on MoE experts: grouped-GEMM experts, expert tensor parallel size 1,
   BF16 experts (no FP8/FP4 training), and all of `gate_proj`, `up_proj` and
   `down_proj` targeted. The rollout engines may still serve a quantized base.
 - SGLang without attention DP, and with one tokenizer worker.
 
 ## Tinker compatibility
 
-The gateway implements the `tinker==0.36.0` wire schema and rejects clients on
+The gateway implements the `tinker==0.39.2` wire schema and rejects clients on
 any other SDK version when they connect, patch releases included; pin that
 version on the client, with `tinker-cookbook==0.5.9` for the cookbook. The
 cookbook only requires `tinker>=0.35`, so install the SDK pin explicitly. It supports:
@@ -134,6 +138,18 @@ cookbook only requires `tinker>=0.35`, so install the SDK pin explicitly. It sup
   window shared by training and inference (see
   [Context window](/examples/multi-lora#context-window)). Outputs are sampled
   tokens with their logprobs, `prompt_logprobs`, and `topk_prompt_logprobs`.
+- Inflight sampling (`save_weights_and_get_sampling_client(kind="inflight")`):
+  each training model has one inflight adapter on the engines, and every inflight
+  save replaces it in place for all of the model's inflight clients. A save returns
+  once it is on disk; the engines load it afterwards, so an older client can
+  sample the previous save for a moment, and a generation that is running takes the
+  new weights at its next token. A client never samples a save older than the one
+  that created it. Each client has its own prefix cache, which is kept across
+  saves, so new tokens can be generated over prefixes computed with older weights.
+  Logprobs are those of the distribution each token was sampled from; treat the
+  samples as off-policy. Inflight saves take no name or TTL; later inflight
+  saves delete the older ones, and a model's last ones stay on disk. Requires
+  engines without pipeline parallelism.
 
 - Checkpoints: `ttl_seconds` on every save, `set_checkpoint_ttl`, and
   `delete_checkpoint`. Expired checkpoints are deleted by the gateway.
@@ -156,7 +172,7 @@ not survive a restart; saved checkpoints do.
 1. Launch the [Qwen3-30B-A3B gateway](/examples/multi-lora) on one 8-GPU node and
    run its single- and multi-tenant smoke checks.
 2. Point a Tinker client or a `tinker-cookbook` recipe at the gateway URL, with
-   `tinker==0.36.0` and `tinker-cookbook==0.5.9`.
+   `tinker==0.39.2` and `tinker-cookbook==0.5.9`.
 3. For agentic RL with your own sandbox or harness, use the
    [tinker_agent client](/examples/multi-lora/tinker-agent), or the
    [Harbor integration](/examples/multi-lora/harbor-tinker) for Harbor tasks.

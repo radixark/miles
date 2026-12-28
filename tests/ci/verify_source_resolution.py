@@ -1,4 +1,5 @@
 import os
+from importlib.metadata import entry_points
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -17,6 +18,12 @@ def main() -> None:
     module_roots["radix_transfer_plugins"] = (
         Path(os.environ["SGLANG_SOURCE_ROOT"]).resolve().parent / "radix_transfer_plugins"
     )
+    gpu_delta_root = module_roots["miles"] / "packages" / "miles-gpu-delta"
+    if gpu_delta_root.is_dir():
+        module_roots["miles_gpu_delta"] = gpu_delta_root
+    # A Megatron Bridge override staged on the Megatron-LM tree must shadow the image's Bridge.
+    if (module_roots["megatron.core"] / "megatron" / "bridge").is_dir():
+        module_roots["megatron.bridge"] = module_roots["megatron.core"]
     for module_name, expected_root in module_roots.items():
         spec = find_spec(module_name)
         if spec is None or spec.origin is None:
@@ -27,6 +34,15 @@ def main() -> None:
         except ValueError as exc:
             raise RuntimeError(f"{module_name} resolved to {origin}, expected {expected_root}") from exc
         print(f"{module_name}: {origin}")
+    if gpu_delta_root.is_dir():
+        entries = list(entry_points(group="sglang.srt.plugins").select(name="miles_gpu_delta"))
+        expected_ep = "miles_gpu_delta.receiver.integration:register"
+        if [entry.value for entry in entries] != [expected_ep]:
+            raise RuntimeError(
+                f"sglang.srt.plugins entry point miles_gpu_delta resolved to {[e.value for e in entries]}, "
+                f"expected {[expected_ep]}"
+            )
+        print(f"sglang.srt.plugins[miles_gpu_delta]: {entries[0].value}")
 
 
 if __name__ == "__main__":

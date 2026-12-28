@@ -13,7 +13,7 @@ register_cuda_ci(
 )
 register_rocm_ci(
     est_time=1100,
-    suite="nightly-stage-c-8-gpu-mi350",
+    suite="stage-c-8-gpu-mi350",
     labels=["megatron", "model-scripts"],
 )
 
@@ -28,7 +28,7 @@ register_ci_gate(metric_key="perf/actor_train_mfu")
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         model_name="Kimi-K3-4layer-64experts",
         train_mode="full",
         mode="normal",

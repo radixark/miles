@@ -1,12 +1,13 @@
 from tests.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=220, suite="stage-b-cpu", labels=["rollout"])
+register_cpu_ci(est_time=130, suite="stage-b-cpu", labels=["rollout"])
 
+from dataclasses import replace
 import numpy as np
-import pybase64
 import pytest
 import torch
 from PIL import Image
+from sglang.srt.state_capturer.routed_experts_codec import BASE64_INT32, ZSTD, RoutedExpertsEncoder
 from tests.fast.fixtures.generation_fixtures import GenerateEnv, generation_env, listify, make_sample, run_generate
 from transformers import AutoProcessor
 
@@ -50,6 +51,7 @@ def expected_request(
     return_indexer_topk: bool = False,
     image_data: list[str] | None = None,
     extra_key: str | None = None,
+    token_space: bool = False,
 ) -> dict:
     result = {
         "input_ids": input_ids or PROMPT_TOKENS,
@@ -62,6 +64,9 @@ def expected_request(
         result["return_indexer_topk"] = return_indexer_topk
     if image_data is not None:
         result["image_data"] = image_data
+    if token_space:
+        result["mm_token_expansion_start_len"] = 0
+        result["return_prompt_token_ids"] = True
     if extra_key is not None:
         result["extra_key"] = extra_key
     return result
@@ -201,7 +206,7 @@ class TestEndpointRouting:
             requested_urls.append(url)
             return {"text": "", "meta_info": {"finish_reason": {"type": "stop"}}}
 
-        monkeypatch.setattr(single_turn, "post", fake_post)
+        monkeypatch.setattr("miles.router.dynamo.api_client.post", fake_post)
         state = GenerateState(generation_env.args)
         generate_input = GenerateFnInput(
             state=state,
@@ -296,14 +301,15 @@ class TestRoutedExperts:
         ],
         indirect=True,
     )
-    def test_routed_experts_enabled_and_parsed(self, variant, generation_env):
+    @pytest.mark.parametrize("encoding", [BASE64_INT32, ZSTD])
+    def test_routed_experts_enabled_and_parsed(self, variant, generation_env, encoding):
         num_layers, moe_router_topk = generation_env.args.num_layers, 4
         num_tokens = len(PROMPT_TOKENS) + len(RESPONSE_TOKENS)
         routed_experts_array = np.arange((num_tokens - 1) * num_layers * moe_router_topk, dtype=np.int32).reshape(
             num_tokens - 1, num_layers, moe_router_topk
         )
 
-        routed_experts_str = pybase64.b64encode(routed_experts_array.tobytes()).decode("ascii")
+        routed_experts_str = RoutedExpertsEncoder(encoding).encode(routed_experts_array)
         generation_env.mock_server.process_fn = lambda _: ProcessResult(
             text=RESPONSE_TEXT,
             finish_reason="stop",
@@ -358,7 +364,6 @@ class TestMetaInfo:
         "generation_env",
         [
             {
-                "args_kwargs": {"sglang_speculative_algorithm": "EAGLE"},
                 "process_fn_kwargs": {
                     "spec_num_correct_drafts": 10,
                     "spec_num_proposed_drafts": 15,
@@ -446,10 +451,10 @@ class TestBoundaryConditions:
             weight_versions=[],
         )
 
-    @pytest.mark.parametrize("generation_env", [{"args_kwargs": {"rollout_max_context_len": 5}}], indirect=True)
-    def test_prompt_exceeds_max_context_len_returns_truncated(self, variant, generation_env):
+    @pytest.mark.parametrize("generation_env", [{"args_kwargs": {"max_seq_len": 5}}], indirect=True)
+    def test_prompt_exceeds_max_seq_len_returns_truncated(self, variant, generation_env):
         if variant == "old_sglang_rollout":
-            pytest.skip("old_sglang_rollout does not support rollout_max_context_len")
+            pytest.skip("old_sglang_rollout does not support max_seq_len")
         result = _run_generate(variant, generation_env)
         assert result.requests == []
         tokens = PROMPT_TOKENS if variant == "multi_turn" else []
@@ -470,15 +475,15 @@ class TestBoundaryConditions:
     @pytest.mark.parametrize(
         "generation_env,expected_max_new_tokens",
         [
-            ({"args_kwargs": {"rollout_max_context_len": 10}}, 10 - PROMPT_TOKEN_LEN),
-            ({"args_kwargs": {"rollout_max_context_len": 8}}, 8 - PROMPT_TOKEN_LEN),
-            ({"args_kwargs": {"rollout_max_context_len": 100}}, DEFAULT_MAX_NEW_TOKENS),
+            ({"args_kwargs": {"max_seq_len": 10}}, 10 - PROMPT_TOKEN_LEN),
+            ({"args_kwargs": {"max_seq_len": 8}}, 8 - PROMPT_TOKEN_LEN),
+            ({"args_kwargs": {"max_seq_len": 100}}, DEFAULT_MAX_NEW_TOKENS),
         ],
         indirect=["generation_env"],
     )
     def test_moderate_length_input_adjusts_max_new_tokens(self, variant, generation_env, expected_max_new_tokens):
         if variant == "old_sglang_rollout":
-            pytest.skip("old_sglang_rollout does not support rollout_max_context_len")
+            pytest.skip("old_sglang_rollout does not support max_seq_len")
         result = _run_generate(variant, generation_env)
         assert len(result.requests) == 1
         assert result.requests[0]["sampling_params"]["max_new_tokens"] == expected_max_new_tokens
@@ -487,12 +492,12 @@ class TestBoundaryConditions:
 
     @pytest.mark.parametrize(
         "generation_env",
-        [{"args_kwargs": {"rollout_max_context_len": PROMPT_TOKEN_LEN}}],
+        [{"args_kwargs": {"max_seq_len": PROMPT_TOKEN_LEN}}],
         indirect=True,
     )
     def test_adjusted_max_new_tokens_zero_returns_truncated(self, variant, generation_env):
         if variant == "old_sglang_rollout":
-            pytest.skip("old_sglang_rollout does not support rollout_max_context_len")
+            pytest.skip("old_sglang_rollout does not support max_seq_len")
         result = _run_generate(variant, generation_env)
         assert result.requests == []
         tokens = PROMPT_TOKENS if variant == "multi_turn" else []
@@ -559,3 +564,24 @@ class TestMultimodal:
             multimodal_inputs=multimodal_inputs,
             multimodal_train_inputs=actual_mti,
         )
+
+    @pytest.mark.parametrize("generation_env", [{"args_kwargs": {"model_name": VLM_MODEL_NAME}}], indirect=True)
+    def test_token_space_sends_template_ids_and_paths_only(self, variant, generation_env, tmp_path):
+        if variant == "multi_turn":
+            pytest.skip("not tested yet")
+        image_path = tmp_path / "red.png"
+        Image.new("RGB", (64, 64), color="red").save(image_path)
+        multimodal_inputs = {"images": [str(image_path)]}
+        # Only the request Miles builds is under test, so the flag goes onto the parsed args: on the command line the
+        # argument check would reject it, since token space runs on the Megatron backend only.
+        args = generation_env.args.model_copy(update={"multimodal_token_space_processing": True})
+        env = replace(generation_env, args=args)
+
+        result = _run_generate(variant, env, _make_sample(multimodal_inputs=multimodal_inputs))
+
+        # Miles runs no processor: SGLang expands the placeholders and the trainer builds the tensors.
+        assert result.requests == [
+            expected_request(variant, input_ids=PROMPT_TOKENS, image_data=[str(image_path)], token_space=True)
+        ]
+        assert result.sample.multimodal_train_inputs is None
+        assert result.sample.multimodal_inputs == multimodal_inputs

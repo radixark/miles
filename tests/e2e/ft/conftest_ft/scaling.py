@@ -162,7 +162,6 @@ def _build_train_args(*, mode: FTTestMode, dump_dir: Path) -> str:
         + "--mini-ft-controller-enable "
         + "--trainer-heartbeat-checker-first-wait 0 "
         + f"--rollout-health-check-interval {ROLLOUT_HEALTH_CHECK_INTERVAL_SECONDS} "
-        + "--mooncake-replica-num 2 "
         + f"--init-expected-num-cells {mode.rollout_num_engines} "
         + f"--trainer-init-expected-num-cells {mode.num_cells if trainer_ft_enabled else 1} "
         + weight_transfer_args

@@ -9,6 +9,7 @@ import torch.distributed as dist
 from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from safetensors.torch import save_file
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 from miles.backends.megatron_utils.lora import bridge_checkpoint_loader
@@ -27,6 +28,8 @@ from miles.tinker.core.utils import build_parametrization_fields
 from miles.utils import distributed_utils
 from miles.utils.distributed_utils import init_gloo_group
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
+
+register_cpu_ci(est_time=140, suite="stage-b-cpu", labels=["lora", "ckpt"])
 
 Q, K = "model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.k_proj"
 TARGETS = get_hf_lora_targets({"model_type": "qwen3", "num_hidden_layers": 1})
@@ -568,6 +571,14 @@ def _slots_of(pieces, real_rank):
     return slots
 
 
+def test_global_shapes_leave_out_the_vocab_padding():
+    """Only the TP rank holding padded head rows has the piece; an imported source would be checked for it."""
+    head_b = HfPiece("lm_head.lora_B", (10, 4), (5, 0), torch.arange(20).view(5, 4))
+    padding = HfPiece("lm_head.lora_B.vocab_padding", (2, 4), (0, 0), torch.arange(20, 28).view(2, 4))
+
+    assert _slots_of([head_b, padding], real_rank=2).global_shapes(2) == {"lm_head.lora_B": (10, 2)}
+
+
 def _trim_a_tp_split_rank(rank, world_size, port):
     init_gloo(rank, world_size, port=port)
     init_gloo_group()
@@ -603,7 +614,10 @@ def _offloaded_optimizer():
 
     param = torch.nn.Parameter(torch.zeros(2))
     hdo = HybridDeviceOptimizer.__new__(HybridDeviceOptimizer)
-    hdo.state, hdo.param_groups, hdo.param_to_inner_param = {}, [{"params": [param]}], {param: torch.ones(2)}
+    master = torch.ones(2)
+    hdo.state, hdo.param_groups, hdo.param_to_inner_param = {}, [{"params": [param]}], {param: master}
+    hdo.inner_param_to_orig_param = {master: param}
+    hdo.gpu_optimizer, hdo.cpu_optimizers = None, [torch.optim.AdamW([master])]
     stepped = []
     hdo.dummy_step = lambda: stepped.append(True)
     sub = DistributedOptimizer.__new__(DistributedOptimizer)

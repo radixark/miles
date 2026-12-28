@@ -57,12 +57,15 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             input.sampling_params,
             evaluation=input.evaluation,
             kv_cache_namespace=sample.kv_cache_namespace,
+            request_priority=sample.request_priority,
         )
         if payload is None:
             sample.status = halt_status
             break
         output = await post(url, payload, headers=compute_routing_headers(args, sample))
-        await update_sample_from_response(args, sample, payload=payload, output=output, update_loss_mask=True)
+        await update_sample_from_response(
+            args, sample, payload=payload, output=output, update_loss_mask=True, tokenizer=tokenizer
+        )
         finish_reason = output["meta_info"]["finish_reason"]["type"]
         if finish_reason == "abort":
             break
@@ -96,7 +99,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         if turn == max_tool_turns:
             messages.append({"role": "user", "content": prompts.SQL_LIMIT_PROMPT})
         observation_ids = _observation_ids(tokenizer, messages, last_token_id=sample.tokens[-1])
-        if args.rollout_max_context_len and len(sample.tokens) + len(observation_ids) >= args.rollout_max_context_len:
+        if args.max_seq_len and len(sample.tokens) + len(observation_ids) >= args.max_seq_len:
             sample.status = Sample.Status.TRUNCATED
             break
         append_observation_tokens(sample, observation_ids, tokenizer=tokenizer)

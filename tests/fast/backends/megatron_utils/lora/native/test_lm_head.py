@@ -11,6 +11,7 @@ from tests.fast.fixtures.args_fixtures import make_trainer_config
 
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.merge import merge_lora_into_weights
+from miles.backends.megatron_utils.lora.native.modules.linear import assert_every_adapter_slotted
 from miles.backends.megatron_utils.lora.native.modules.lm_head import LoRAOutputHead
 from miles.backends.megatron_utils.lora.native.naming import ConverterNaming
 from miles.backends.megatron_utils.lora.native.registry import MODEL_SPECS, resolve_adapter_targets
@@ -302,6 +303,17 @@ def test_specs_without_a_head_adapter_still_refuse_it(model_type, head):
         )
 
 
+def test_inkling2_unembed_uses_one_adapter_per_slot():
+    model = _Model(tied=False)
+    context = _context(None)
+    context = dataclasses.replace(context, lora=dataclasses.replace(context.lora, num_slots=2))
+    assert MODEL_SPECS["inkling2"].lm_head.attach(model, _ARGS, context) == 1
+    assert_every_adapter_slotted([model])
+    first, second = model.lora_lm_head_adapter.adapters
+    assert first.hf_prefix == second.hf_prefix == "model.llm.unembed."
+    assert first.head_B is not second.head_B
+
+
 def test_native_declares_its_head_rows_under_the_models_own_head_name(monkeypatch):
     """Inkling's native head is language_model.lm_head; the family's unembed name is lm_head."""
     import miles.backends.megatron_utils.lora.native.checkpoint as native_checkpoint
@@ -311,7 +323,7 @@ def test_native_declares_its_head_rows_under_the_models_own_head_name(monkeypatc
     head.hf_prefix = "language_model.lm_head."
     monkeypatch.setattr(native_checkpoint, "iter_adapters", lambda model: [head])
     slots = native_checkpoint.NativeAdapterSlots.__new__(native_checkpoint.NativeAdapterSlots)
-    slots._model = []
+    slots._model, slots._multi_lora = [], False
     slots.targets = dataclasses.replace(
         get_hf_lora_targets({"model_type": "qwen3", "num_hidden_layers": 1}), vocab_size=16
     )
