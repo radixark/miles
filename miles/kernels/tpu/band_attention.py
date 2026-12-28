@@ -18,6 +18,10 @@ _SUBLANES, _LANES = 8, 128
 _MASK_VALUE = -1e30
 
 
+def _block_size(group: int, head_dim: int, window: int) -> int:
+    return 128 if group == 8 and head_dim == 64 and window == 2048 else BLOCK
+
+
 def _reach(window: int) -> int:
     """Rows before a block that its window reaches, rounded up to whole lanes."""
     return -(-(window - 1) // _LANES) * _LANES
@@ -124,14 +128,15 @@ def band_forward(q, k, v, segment_ids, *, window: int, interpret: bool = False):
     and the `window - 1` tokens before it within its segment. Returns out [B, Hq, L, D] and lse [B, Hq, L] float32."""
     batch, num_kv_heads, seq_len, head_dim = k.shape
     group, reach = q.shape[1] // num_kv_heads, _reach(window)
+    block = _block_size(group, head_dim, window)
     q_seg, _ = _segments(segment_ids)
     _, kv_seg = _segments(segment_ids, before=reach)
-    # left padding makes every block's slice [i * BLOCK, i * BLOCK + reach + BLOCK) of the padded rows in bounds
+    # left padding makes every block's slice [i * block, i * block + reach + block) of the padded rows in bounds
     k, v = (jnp.pad(x, ((0, 0), (0, 0), (reach, 0), (0, 0))) for x in (k, v))
-    tile = pl.BlockSpec((None, None, group, BLOCK, head_dim), lambda b, h, i: (b, h, 0, i, 0))
-    stat = pl.BlockSpec((None, None, group, BLOCK, _LANES), lambda b, h, i: (b, h, 0, i, 0))
+    tile = pl.BlockSpec((None, None, group, block, head_dim), lambda b, h, i: (b, h, 0, i, 0))
+    stat = pl.BlockSpec((None, None, group, block, _LANES), lambda b, h, i: (b, h, 0, i, 0))
     kv_slice = pl.BlockSpec(
-        (None, None, pl.Element(reach + BLOCK), pl.Element(head_dim)), lambda b, h, i: (b, h, i * BLOCK, 0)
+        (None, None, pl.Element(reach + block), pl.Element(head_dim)), lambda b, h, i: (b, h, i * block, 0)
     )
     out, lse = pl.pallas_call(
         functools.partial(_forward_kernel, window=window, reach=reach),
@@ -139,13 +144,13 @@ def band_forward(q, k, v, segment_ids, *, window: int, interpret: bool = False):
             jax.ShapeDtypeStruct((batch, num_kv_heads, group, seq_len, head_dim), q.dtype),
             jax.ShapeDtypeStruct((batch, num_kv_heads, group, seq_len, _LANES), jnp.float32),
         ),
-        grid=(batch, num_kv_heads, seq_len // BLOCK),
+        grid=(batch, num_kv_heads, seq_len // block),
         in_specs=[
             tile,
             kv_slice,
             kv_slice,
-            pl.BlockSpec((None, BLOCK, _LANES), lambda b, h, i: (b, i, 0)),
-            pl.BlockSpec((None, pl.Element(_SUBLANES), pl.Element(reach + BLOCK)), lambda b, h, i: (b, 0, i * BLOCK)),
+            pl.BlockSpec((None, block, _LANES), lambda b, h, i: (b, i, 0)),
+            pl.BlockSpec((None, pl.Element(_SUBLANES), pl.Element(reach + block)), lambda b, h, i: (b, 0, i * block)),
         ],
         out_specs=(tile, stat),
         compiler_params=_params(),
@@ -159,18 +164,19 @@ def band_backward(q, k, v, out, lse, grad_out, segment_ids, *, window: int, inte
     """Gradients of `band_forward`; dq is with respect to the pre-scaled q."""
     batch, num_kv_heads, seq_len, head_dim = k.shape
     group, reach = q.shape[1] // num_kv_heads, _reach(window)
+    block = _block_size(group, head_dim, window)
     delta = jnp.sum(out.astype(jnp.float32) * grad_out.astype(jnp.float32), axis=-1)
     q, do = _heads(q, num_kv_heads), _heads(grad_out.astype(q.dtype), num_kv_heads)
     lse, delta = _heads(lse, num_kv_heads), _heads(delta, num_kv_heads)
-    tile = pl.BlockSpec((None, None, group, BLOCK, head_dim), lambda b, h, i: (b, h, 0, i, 0))
-    stat = pl.BlockSpec((None, None, group, BLOCK, _LANES), lambda b, h, i: (b, h, 0, i, 0))
-    params = dict(grid=(batch, num_kv_heads, seq_len // BLOCK), compiler_params=_params(), interpret=interpret)
+    tile = pl.BlockSpec((None, None, group, block, head_dim), lambda b, h, i: (b, h, 0, i, 0))
+    stat = pl.BlockSpec((None, None, group, block, _LANES), lambda b, h, i: (b, h, 0, i, 0))
+    params = dict(grid=(batch, num_kv_heads, seq_len // block), compiler_params=_params(), interpret=interpret)
 
     # dq: q blocks against the kv rows they see, as in the forward
     q_seg, _ = _segments(segment_ids)
     _, kv_seg = _segments(segment_ids, before=reach)
     kv_slice = pl.BlockSpec(
-        (None, None, pl.Element(reach + BLOCK), pl.Element(head_dim)), lambda b, h, i: (b, h, i * BLOCK, 0)
+        (None, None, pl.Element(reach + block), pl.Element(head_dim)), lambda b, h, i: (b, h, i * block, 0)
     )
     k_left, v_left = (jnp.pad(x, ((0, 0), (0, 0), (reach, 0), (0, 0))) for x in (k, v))
     dq = pl.pallas_call(
@@ -183,8 +189,8 @@ def band_backward(q, k, v, out, lse, grad_out, segment_ids, *, window: int, inte
             tile,
             stat,
             stat,
-            pl.BlockSpec((None, BLOCK, _LANES), lambda b, h, i: (b, i, 0)),
-            pl.BlockSpec((None, pl.Element(_SUBLANES), pl.Element(reach + BLOCK)), lambda b, h, i: (b, 0, i * BLOCK)),
+            pl.BlockSpec((None, block, _LANES), lambda b, h, i: (b, i, 0)),
+            pl.BlockSpec((None, pl.Element(_SUBLANES), pl.Element(reach + block)), lambda b, h, i: (b, 0, i * block)),
         ],
         out_specs=tile,
         name="band_attention_bwd_dq",
@@ -194,14 +200,14 @@ def band_backward(q, k, v, out, lse, grad_out, segment_ids, *, window: int, inte
     # dk/dv: kv blocks against the q rows that see them; right padding keeps the last blocks' slices in bounds
     q_seg, _ = _segments(segment_ids, after=reach)
     _, kv_seg = _segments(segment_ids)
-    q_rows = pl.Element(BLOCK + reach)
+    q_rows = pl.Element(block + reach)
     q_slice = pl.BlockSpec(
-        (None, None, pl.Element(group), q_rows, pl.Element(head_dim)), lambda b, h, j: (b, h, 0, j * BLOCK, 0)
+        (None, None, pl.Element(group), q_rows, pl.Element(head_dim)), lambda b, h, j: (b, h, 0, j * block, 0)
     )
     stat_slice = pl.BlockSpec(
-        (None, None, pl.Element(group), q_rows, pl.Element(_LANES)), lambda b, h, j: (b, h, 0, j * BLOCK, 0)
+        (None, None, pl.Element(group), q_rows, pl.Element(_LANES)), lambda b, h, j: (b, h, 0, j * block, 0)
     )
-    kv_block = pl.BlockSpec((None, None, BLOCK, head_dim), lambda b, h, j: (b, h, j, 0))
+    kv_block = pl.BlockSpec((None, None, block, head_dim), lambda b, h, j: (b, h, j, 0))
     right = ((0, 0), (0, 0), (0, 0), (0, reach))
     dk, dv = pl.pallas_call(
         functools.partial(_dkv_kernel, window=window),
@@ -213,8 +219,8 @@ def band_backward(q, k, v, out, lse, grad_out, segment_ids, *, window: int, inte
             q_slice,
             stat_slice,
             stat_slice,
-            pl.BlockSpec((None, q_rows, pl.Element(_LANES)), lambda b, h, j: (b, j * BLOCK, 0)),
-            pl.BlockSpec((None, _SUBLANES, BLOCK), lambda b, h, j: (b, 0, j)),
+            pl.BlockSpec((None, q_rows, pl.Element(_LANES)), lambda b, h, j: (b, j * block, 0)),
+            pl.BlockSpec((None, _SUBLANES, block), lambda b, h, j: (b, 0, j)),
         ],
         out_specs=(kv_block, kv_block),
         name="band_attention_bwd_dkv",
