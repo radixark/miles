@@ -20,7 +20,7 @@ class TestFsdpCheckpointConfigFields:
         worker = fsdp_checkpoint_sdk
         worker.args = make_trainer_args(train_backend="fsdp", save=str(tmp_path), no_save_optim=omit_optimizer)
 
-        checkpoint.save(worker, iteration=3)
+        checkpoint.save(worker, iteration=3, save_root=str(tmp_path))
 
         saved = tmp_path / "iter_0000004"
         assert (saved / "model" / "state.pt").exists()
@@ -35,7 +35,7 @@ class TestFsdpCheckpointConfigFields:
         """Explicit no-load-optim preserves live optimizer settings while still loading requested model weights."""
         worker = fsdp_checkpoint_sdk
         expected = worker.model.weight.detach().clone()
-        checkpoint.save(worker, iteration=3)
+        checkpoint.save(worker, iteration=3, save_root=str(tmp_path))
         worker.args = make_trainer_args(
             train_backend="fsdp", load=str(tmp_path), ckpt_step=4, no_load_optim=omit_optimizer
         )

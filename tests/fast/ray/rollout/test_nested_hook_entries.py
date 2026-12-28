@@ -107,6 +107,7 @@ class TestNestedHookEntries:
             load_debug_rollout_data=None,
             debug_train_only=False,
             eval_uses_snapshots=False,
+            check_weight_update_replay_dir=None,
             starts_inference_engines=False,
             rollout_function_path=_hook("train", train_setting=1),
             eval_function_path=_hook("eval", eval_setting=2),
@@ -118,6 +119,7 @@ class TestNestedHookEntries:
                     name="eval", path="unused", custom_generate_function_path=_hook("dataset", dataset_setting=7)
                 )
             ],
+            rollout_dataset_functions={},
         )
         executor = RolloutExecutor.__new__(RolloutExecutor)
         executor.args = args

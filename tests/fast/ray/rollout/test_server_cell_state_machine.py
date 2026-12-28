@@ -5,7 +5,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from tests.fast.ray.rollout.conftest import make_args, track_server_cell
+from tests.fast.ray.rollout.conftest import make_args, make_serving_registry, track_server_cell
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.ray.rollout import server_cell as server_cell_module
@@ -49,6 +49,7 @@ def _make_meta(**overrides) -> ServerCellMetadata:
             "worker_name": "inference-engine-0-0-0-0",
             "needs_offload": False,
             "update_weights": True,
+            "health_check_timeout_seconds": 20,
             "workers_hash": "pseudo-hash-0",
             **overrides,
         }
@@ -80,7 +81,7 @@ class _RecordingRouterApiClient:
 class _RecordingApiClient:
     calls: list[tuple[str, dict]] = []
 
-    def __init__(self, server_url: str, api_key: str | None = None):
+    def __init__(self, server_url: str, api_key: str | None = None, admin_api_key: str | None = None):
         self.server_url = server_url
         self.api_key = api_key
 
@@ -99,7 +100,7 @@ class _ResultApiClient:
     results: dict[str, dict] = {}
     errors: dict[str, Exception] = {}
 
-    def __init__(self, server_url: str, api_key: str | None = None):
+    def __init__(self, server_url: str, api_key: str | None = None, admin_api_key: str | None = None):
         self.server_url = server_url
         self.api_key = api_key
 
@@ -114,6 +115,9 @@ class _ResultApiClient:
             "check_weights",
             dict(action=action, allow_quant_error=allow_quant_error, selector=selector, skip_list=skip_list),
         )
+
+    async def get_server_info(self):
+        return await self._record("get_server_info", {})
 
     async def _record(self, name: str, kwargs: dict):
         _ResultApiClient.calls.append((name, kwargs))
@@ -164,7 +168,7 @@ def _make_cell(
         ServerCell(
             args=make_args(**(args_overrides or {})),
             meta=_make_meta(**meta_overrides),
-            router_api_client=router or _RecordingRouterApiClient(),
+            serving_registry=make_serving_registry(router or _RecordingRouterApiClient()),
             provider=_StubProvider(),
         )
     )
@@ -628,6 +632,156 @@ class TestTick:
         await cell.tick()
 
         assert isinstance(cell._state, StatePendingWeights)
+
+    async def test_retrying_initialization_after_a_failed_reset_does_not_re_snapshot_weights(
+        self, cell_env, monkeypatch
+    ):
+        """A reset that fails on the wire may already have scrambled engine weights, so a retry must keep the original baseline."""
+
+        class _FlakyResetApiClient(_RecordingApiClient):
+            reset_failures = 1
+
+            async def check_weights(self, **kwargs):
+                await super().check_weights(**kwargs)
+                if kwargs["action"] == "reset_tensors" and _FlakyResetApiClient.reset_failures > 0:
+                    _FlakyResetApiClient.reset_failures -= 1
+                    raise RuntimeError("transient ReadError after server scrambled weights")
+
+        monkeypatch.setattr(server_cell_module, "SGLangApiClient", _FlakyResetApiClient)
+        cell = _make_cell(args_overrides=dict(check_weight_update_equal=True))
+        await cell.init()
+
+        with pytest.raises(RuntimeError, match="transient ReadError"):
+            await cell.tick()
+        assert cell.is_initializing
+
+        await cell.tick()
+
+        assert isinstance(cell._state, StatePendingWeights)
+        checker_actions = [kwargs["action"] for name, kwargs in cell_env["memory_calls"] if name == "check_weights"]
+        assert checker_actions == ["snapshot", "reset_tensors", "reset_tensors"]
+
+    async def test_retrying_initialization_after_a_failed_memory_reconfiguration_does_not_re_snapshot_weights(
+        self, result_api_client
+    ):
+        """Releasing memory discards the loaded weights, so retrying a failed resume must not overwrite the pre-release baseline."""
+        result_api_client.errors["resume_memory_occupation"] = RuntimeError("engine refused to resume its weights")
+        cell = _make_cell(needs_offload=True, args_overrides=dict(check_weight_update_equal=True))
+        await cell.init()
+
+        with pytest.raises(RuntimeError, match="refused to resume"):
+            await cell.tick()
+        assert cell.is_initializing
+
+        result_api_client.errors.pop("resume_memory_occupation")
+        await cell.tick()
+
+        assert isinstance(cell._state, StatePendingWeights)
+        checker_actions = [kwargs["action"] for name, kwargs in result_api_client.calls if name == "check_weights"]
+        assert checker_actions == ["snapshot", "reset_tensors"]
+
+
+class TestRoutedExpertsForcingCapability:
+    _FORCING = dict(use_rollout_routing_replay_forcing=True)
+
+    async def test_a_trained_engine_reporting_the_capability_joins_the_router(self, result_api_client):
+        result_api_client.results["get_server_info"] = {"routed_experts_forcing": {"version": 1, "max_tokens": 4096}}
+        router = _RecordingRouterApiClient()
+        cell = _make_cell(router=router, args_overrides=self._FORCING)
+        await cell.init()
+        await cell.tick()
+
+        await cell.mark_weights_ready()
+
+        assert cell.is_serving
+        assert [name for name, _kwargs in router.calls] == ["add_worker"]
+
+    async def test_a_trained_engine_without_the_capability_fails_the_weight_sync(self, result_api_client):
+        """Miles drops the launch arg for an SGLang without forcing, so the weight sync fails instead of
+        publishing the engine."""
+        result_api_client.results["get_server_info"] = {}
+        router = _RecordingRouterApiClient()
+        cell = _make_cell(router=router, args_overrides=self._FORCING)
+        await cell.init()
+        await cell.tick()
+        assert cell.is_pending_weights
+
+        with pytest.raises(RuntimeError, match="reports no routed_experts_forcing capability"):
+            await cell.mark_weights_ready()
+
+        assert router.calls == []
+
+    async def test_a_frozen_engine_serves_without_the_capability(self, result_api_client):
+        """Sessions reach only the trained model; a frozen model's engines run without forcing."""
+        result_api_client.results["get_server_info"] = {}
+        cell = _make_cell(update_weights=False, args_overrides=self._FORCING)
+        await cell.init()
+
+        await cell.tick()
+
+        assert cell.is_serving
+
+
+@pytest.fixture
+def slow_probe(cell_env, monkeypatch):
+    """A startup probe the test resolves by hand, with ticks that do not wait for it."""
+    probes: list[asyncio.Future[bool]] = []
+    timeouts: list[float] = []
+
+    async def _probe(server_url: str, api_key, timeout: float = 5.0) -> bool:
+        timeouts.append(timeout)
+        probes.append(asyncio.get_running_loop().create_future())
+        return await probes[-1]
+
+    monkeypatch.setattr(server_cell_module, "probe_server_healthy", _probe)
+    monkeypatch.setattr(server_cell_module, "STARTUP_PROBE_WAIT_PER_TICK_SECONDS", 0.01)
+    return SimpleNamespace(probes=probes, timeouts=timeouts)
+
+
+class TestStartupProbeAcrossTicks:
+    async def test_one_probe_stays_in_flight_until_it_answers(self, slow_probe):
+        """Every probe is a request the engine must finish, so stacking them keeps it from ever going idle."""
+        cell = _make_cell()
+        await cell.init()
+
+        await cell.tick()
+        await cell.tick()
+        assert isinstance(cell._state, StateInitializing)
+        slow_probe.probes[0].set_result(True)
+        await cell.tick()
+
+        assert len(slow_probe.probes) == 1
+        assert isinstance(cell._state, StatePendingWeights)
+
+    async def test_a_failed_probe_is_replaced_on_the_next_tick(self, slow_probe):
+        cell = _make_cell()
+        await cell.init()
+        await cell.tick()
+
+        slow_probe.probes[0].set_result(False)
+        await cell.tick()
+        await cell.tick()
+
+        assert len(slow_probe.probes) == 2
+
+    async def test_disposing_a_cell_abandons_its_running_probe(self, slow_probe):
+        cell = _make_cell()
+        await cell.init()
+        await cell.tick()
+
+        await cell.dispose()
+        await asyncio.sleep(0)
+
+        assert slow_probe.probes[0].cancelled()
+
+    async def test_the_probe_outlasts_the_engines_health_check_budget_but_not_a_dead_address(self, slow_probe):
+        cell = _make_cell(health_check_timeout_seconds=160)
+        await cell.init()
+
+        await cell.tick()
+
+        (timeout,) = slow_probe.timeouts
+        assert (timeout.read, timeout.connect) == (165.0, 5.0)
 
 
 def _pretend_started_long_ago(cell: ServerCell) -> None:

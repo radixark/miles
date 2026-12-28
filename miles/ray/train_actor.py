@@ -6,23 +6,28 @@ import random
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-import ray
 import torch
 import torch.distributed as dist
 
 import miles.utils.eval_config
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
+from miles.backends.training_utils.data.token_space_media_process import (
+    RolloutEngineProcessorArgs,
+    TrainerProcessor,
+    build_trainer_processor,
+)
 from miles.backends.training_utils.types import TrainStepOutput
-from miles.platforms import current_platform
+from miles.backends.training_utils.weight_update.weights_export import WeightsExport
+from miles.platforms import current_platform, tpu_shared_slice
 from miles.ray.rollout.inference_controller import UpdatableEngines
-from miles.utils import object_store
+from miles.utils import object_store, observers
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.process_identity import TrainProcessIdentity
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
-from miles.utils.distributed_utils import init_gloo_group, one_rank_at_a_time
+from miles.utils.distributed_utils import init_gloo_group, one_rank_per_node_at_a_time
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.flops_utils import ModelFlops, model_flops_from_hf_config
 from miles.utils.ft_utils.heartbeat_utils import HeartbeatStatus, SimpleHeartbeat
@@ -31,9 +36,10 @@ from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger, rebind_env_reporting
 from miles.utils.memory_utils import clear_memory, print_memory
-from miles.utils.misc import NodeProbeMixin, get_current_node_ip, get_free_port
+from miles.utils.misc import NodeProbeMixin, get_current_node_ip, get_free_port, to_local_gpu_id
 from miles.utils.object_store import StoreObjectRef
-from miles.utils.output_store.config import output_store_reader
+from miles.utils.output_store.config import trainer_output_store
+from miles.utils.port_range import service_port_range
 from miles.utils.processing_utils import load_processor, load_tokenizer
 from miles.utils.test_utils.det_process_group import DET_NCCL_BACKEND_NAME, register_det_nccl_backend
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand, fault_hook_controller
@@ -43,6 +49,11 @@ from miles.utils.workers.rpc.common.metadata import rpc
 from miles.utils.workers.rpc.common.wire_types import Pickled
 from miles.utils.workers.serving.utils import override_env
 from miles.utils.workers.serving.worker_identity import read_worker_in_pod_index
+
+if TYPE_CHECKING:
+    from radix_transfer_plugins import OutputStore
+
+    from miles.backends.training_utils.weight_update.updater import WeightUpdater
 
 logger = logging.getLogger(__name__)
 
@@ -68,15 +79,17 @@ class WeightUpdateOutput:
         return cls(weight_version=weight_version, failed_cell_ids=tuple(failed_cell_ids))
 
 
-def get_local_gpu_id():
+def _held_gpu_ids(gpu_ids: list[int]) -> list[int]:
+    # a train rank in a Kubernetes pod runs outside any Ray worker, on the pod GPU of its index
+    if CELL_INDEX_ENV_VAR in os.environ:
+        return [read_worker_in_pod_index(os.environ)]
+    return list(gpu_ids)
+
+
+def get_local_gpu_id(gpu_ids: list[int]) -> int:
     if CELL_INDEX_ENV_VAR in os.environ:
         return read_worker_in_pod_index(os.environ)
-
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES") or os.environ.get("HIP_VISIBLE_DEVICES")
-    if not cvd:
-        return ray.get_gpu_ids()[0]
-    else:
-        return cvd.split(",").index(str(ray.get_gpu_ids()[0]))
+    return to_local_gpu_id(gpu_ids[0])
 
 
 def _get_nvml_pci_bus_id(device: int) -> str:
@@ -86,8 +99,12 @@ def _get_nvml_pci_bus_id(device: int) -> str:
 
 
 class TrainRayActor(NodeProbeMixin):
-    # This worker's reader of the SGLang output store; set in __init__ with --use-output-store.
-    output_store_read: Callable | None = None
+    # The trainer's token-space processor, built once in load_hf_assets when --multimodal-token-space-processing is on.
+    token_space_processor: TrainerProcessor | None = None
+    # This worker's client of the SGLang output store; set in __init__ with --use-output-store.
+    output_store: "OutputStore | None" = None
+    # built by a backend that pushes weights to rollout engines
+    weight_updater: "WeightUpdater | None" = None
 
     def __init__(
         self,
@@ -97,6 +114,7 @@ class TrainRayActor(NodeProbeMixin):
         rank: int,
         role: Literal["actor", "critic"],
         cell_index: int,
+        gpu_ids: list[int],
     ):
         self._init_once = InitOnce(type(self).__name__)
 
@@ -109,10 +127,11 @@ class TrainRayActor(NodeProbeMixin):
 
         os.environ["WORLD_SIZE"] = str(self._world_size)
         os.environ["RANK"] = str(self._rank)
-        # TODO: currently this doesn't work as ray has already set torch.cuda.device_count().
-        # os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        # os.environ["LOCAL_RANK"] = str(ray.get_gpu_ids()[0])
-        os.environ["LOCAL_RANK"] = str(get_local_gpu_id())
+        os.environ["LOCAL_RANK"] = str(get_local_gpu_id(gpu_ids))
+        if args.update_weight_transfer_mode == "ici":
+            # at construction, not in init(): the engine sharing the slice cannot finish starting (and be
+            # discovered) until the trainer joins it, and init() runs after discovery
+            tpu_shared_slice.join(tpu_shared_slice.spec(), job_rank=self._rank, job_size=self._world_size)
 
         configure_logger(
             args,
@@ -125,7 +144,8 @@ class TrainRayActor(NodeProbeMixin):
         )
 
         object_store.init_instance(args)
-        self.output_store_read = output_store_reader(args)
+        self.output_store = trainer_output_store(args)
+        observers.start_process("train", rank=rank, gpus=lambda: _held_gpu_ids(gpu_ids))
 
     @functools.cached_property
     def _model_flops(self) -> ModelFlops | None:
@@ -158,7 +178,10 @@ class TrainRayActor(NodeProbeMixin):
         return lambda seq_lens: model_flops.train_flops(seq_lens, trains_indexers) / dist.get_world_size() / 1e12
 
     def load_hf_assets(self, *, with_processor: bool = False) -> None:
-        with one_rank_at_a_time():
+        # A hub id downloads into a cache that may be shared across nodes, so it keeps one global turn per rank.
+        # A local directory usually downloads nothing (an `auto_map` naming another hub repo still does), so only
+        # ranks on one node, which share its Hugging Face modules cache, take turns.
+        with one_rank_per_node_at_a_time(per_node=os.path.isdir(self.args.hf_checkpoint)):
             self.hf_config = load_hf_config(self.args.hf_checkpoint)
             self.tokenizer = load_tokenizer(
                 self.args.hf_checkpoint, chat_template_path=self.args.chat_template_path, trust_remote_code=True
@@ -167,9 +190,22 @@ class TrainRayActor(NodeProbeMixin):
                 self.hf_config, "vision_config"
             ):  # config-access-exempt: HF text-only configurations omit vision_config
                 self.processor = load_processor(self.args.hf_checkpoint, trust_remote_code=True)
+        # Built once per rank: it carries the processor clones and I/O threads every rebuild shares.
+        self.token_space_processor = (
+            build_trainer_processor(
+                RolloutEngineProcessorArgs.from_sglang_config(self.args.sglang, hf_checkpoint=self.args.hf_checkpoint),
+                mm_processor_worker_num=self.args.trainer_mm_processor_worker_num,
+                mm_io_worker_num=self.args.trainer_mm_io_worker_num,
+                device=current_platform.current_device(),
+            )
+            if self.args.multimodal_token_space_processing
+            else None
+        )
 
     def propose_master_addr_and_port(self) -> tuple[str, int]:
-        return get_current_node_ip(), get_free_port(start_port=random.randint(20000, 21000))
+        low, high = service_port_range()
+        start_port = random.randint(low, min(low + 1000, high))
+        return get_current_node_ip(), get_free_port(start_port=start_port, port_range=(low, high))
 
     def configure_master_addr_and_port(self, *, master_addr: str, master_port: int) -> None:
         os.environ["MASTER_ADDR"] = master_addr
@@ -205,19 +241,19 @@ class TrainRayActor(NodeProbeMixin):
 
         current_platform.bind_device_before_process_group(int(os.environ.get("LOCAL_RANK", 0)))
 
+        backend = args.backend.distributed_backend or current_platform.dist_backend
         if args.debug_deterministic_collective:
             register_det_nccl_backend()
-            assert args.backend.distributed_backend == DET_NCCL_BACKEND_NAME
+            assert backend == DET_NCCL_BACKEND_NAME
             logger.info("Deterministic collectives: training world uses the det_nccl backend")
 
-        # FSDP2's CPU offload steps the optimizer on host tensors, which needs a CPU backend alongside NCCL
-        backend = args.backend.distributed_backend
+        # FSDP2's CPU offload steps the optimizer on host tensors, which needs a CPU backend alongside the device's
         if (
             args.train_backend in ("fsdp", "torchtitan")
             and args.backend.optimizer_cpu_offload
             and args.backend.fsdp_cpu_backend
         ):
-            backend = f"cpu:{args.backend.fsdp_cpu_backend},cuda:{args.backend.distributed_backend}"
+            backend = f"cpu:{args.backend.fsdp_cpu_backend},{current_platform.device_type}:{backend}"
             logger.info(f"FSDP CPU offload enabled, using hybrid backend: {backend}")
 
         with override_env({"TORCH_NCCL_DUMP_ON_TIMEOUT": "0"} if args.indep_dp else {}):
@@ -305,8 +341,17 @@ class TrainRayActor(NodeProbeMixin):
         raise NotImplementedError
 
     @abc.abstractmethod
-    def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
+    def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
+        """Save this trainer's state for ``rollout_id`` into its save root, or into ``<save root>/<save_subdir>``."""
         raise NotImplementedError
+
+    def _save_root(self, save_subdir: str | None) -> str:
+        save = self.args.backend.save
+        return save if save_subdir is None else os.path.join(save, save_subdir)
+
+    def finalize_save(self, wait: bool = False) -> bool:
+        """Finish the pending checkpoint save; False while it is still being written. Collective on every rank."""
+        return True
 
     def export_hf(self, rollout_id: int, path: str) -> None:
         """Export current weights as an HF checkpoint to ``path`` (eval snapshots)."""
@@ -314,9 +359,21 @@ class TrainRayActor(NodeProbeMixin):
 
     @abc.abstractmethod
     def update_weights(
-        self, info: UpdatableEngines, debug_weight_update_id: str, rollout_id: int | None
+        self,
+        info: UpdatableEngines,
+        debug_weight_update_id: str,
+        rollout_id: int | None,
+        export_dir: str | None = None,
     ) -> WeightUpdateOutput:
+        """Push the weights to the rollout engines; with ``export_dir``, also write them there as an HF checkpoint
+        in the background (finalize_weights_export)."""
         raise NotImplementedError
+
+    def finalize_weights_export(self, export_dir: str, *, wait: bool = False) -> WeightsExport | None:
+        """This rank's share of the weights export into ``export_dir``; None when it did not run here."""
+        if self.weight_updater is None:
+            return None
+        return self.weight_updater.finalize_weights_export(export_dir, wait=wait)
 
     @abc.abstractmethod
     def _get_parallel_config(self):
