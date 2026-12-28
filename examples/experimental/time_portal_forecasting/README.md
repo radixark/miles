@@ -75,9 +75,9 @@ defaults and the made-up questions, on one node of eight H200s:
 |---|---|---|
 | Episodes that gave a probability | 64 of 64 | 64 of 64 |
 | Tool errors | 0 | 0 |
-| `rollout/raw_reward` | 0.52 | 0.54 |
-| `train/train_rollout_logprob_abs_diff` | 0.015 | 0.015 |
-| Step time | 15.6 min | 13.9 min |
+| `train/train_rollout_logprob_abs_diff` | 0.0155 | 0.0158 |
+| Step time | 11.5 min | 9.5 min |
 
-A reward near 0.5 and a high `forecast/confident_wrong_frac` are expected here: the model finds no trace of the made-up
-places and mostly answers close to 0%, while half of the made-up outcomes are Yes.
+`rollout/raw_reward` was 0.50 at step 0. A reward near 0.5 and a high `forecast/confident_wrong_frac` are expected here:
+the model finds no trace of the made-up places and mostly answers close to 0%, while half of the made-up outcomes are
+Yes. For the same reason, this run does not show how the model uses real odds.
