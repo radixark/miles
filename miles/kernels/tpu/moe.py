@@ -71,7 +71,7 @@ class _RestoreSlots(torch.autograd.Function):
         return grad[order], None
 
 
-def grouped_experts(x, ids, scores, gate_up, down, *, activation, output_dtype=None):
+def grouped_experts(x, ids, scores, gate_up, down, *, activation, output_dtype=None, interleaved=False):
     """Train packed experts with fixed token and top-k counts, including empty experts.
 
     The router chooses ids and scores [T, K]. Weights have HF layout [E, 2F, D] and [E, D, F].
@@ -81,7 +81,9 @@ def grouped_experts(x, ids, scores, gate_up, down, *, activation, output_dtype=N
     offsets = counts.cumsum(0, dtype=torch.int32)
     order = torch.argsort(ids.flatten(), stable=True)
     rows = x[order // ids.shape[1]]
-    gate, up = torch._grouped_mm(rows, gate_up.mT, offs=offsets).chunk(2, -1)
+    # Split the projected rows rather than repacking an entire expert bank at each step.
+    projected = torch._grouped_mm(rows, gate_up.mT, offs=offsets)
+    gate, up = projected.unflatten(-1, (-1, 2)).unbind(-1) if interleaved else projected.chunk(2, -1)
     out = torch._grouped_mm(activation(gate, up), down.mT, offs=offsets)
     slots = _RestoreSlots.apply(out, order).view(*ids.shape, -1)
     return (slots.float() * scores.float().unsqueeze(-1)).sum(1).to(output_dtype or x.dtype)

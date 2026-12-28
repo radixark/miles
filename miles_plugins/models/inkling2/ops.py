@@ -10,8 +10,7 @@ from torch.nn.attention.flex_attention import AuxRequest, create_block_mask
 
 from miles.utils.mxfp8 import mxfp8_quantize
 from miles.utils.nvfp4 import FP4_E2M1_MAX, nvfp4_quantize_1d, nvfp4_weight_e4m3_max
-from miles_plugins.mbridge.inkling2 import dequantize_mxfp8, dequantize_nvfp4
-from miles_plugins.models.inkling.ops import flex_compiled
+from miles_plugins.models.inkling2.quantization import dequantize_mxfp8, dequantize_nvfp4
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
@@ -192,12 +191,17 @@ CAPPED_SWIGLU_CHUNK_ROWS = 32768
 
 def _capped_swiglu_rows(fc1_out: torch.Tensor, probs: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
     gate, up = torch.chunk(fc1_out.float(), 2, dim=-1)
+    return (situ(gate, up, gate_cap, up_cap) * probs.float()).to(fc1_out.dtype)
+
+
+def situ(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
+    """SiTU caps the gate multiplier, but takes the sigmoid of the original gate."""
     sigmoid = torch.sigmoid(gate)
     if gate_cap > 0:
         gate = gate_cap * torch.tanh(gate / gate_cap)
     if up_cap > 0:
         up = up_cap * torch.tanh(up / up_cap)
-    return (gate * sigmoid * up * probs.float()).to(fc1_out.dtype)
+    return gate * sigmoid * up
 
 
 class _CappedSwiGLU(torch.autograd.Function):
@@ -326,6 +330,9 @@ def relative_attention(
     covers all T keys. Packed sequences never attend across boundaries. lse is the
     natural-log normalizer.
     """
+    # Only the Megatron path needs this optional GPU dependency.
+    from miles_plugins.models.inkling.ops import flex_compiled
+
     total_q, total = q.shape[0], k.shape[0]
     extent = rel_logits.shape[-1]
     segment = torch.repeat_interleave(
