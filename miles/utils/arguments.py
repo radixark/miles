@@ -4,7 +4,7 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -54,7 +54,7 @@ from miles.utils.args.schema import reset_arg
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.config_snapshot.generated_value_registry import generated_value_registry
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
-from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType
+from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType, resolve_reasoning_and_tool_call_parser
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.file_arg_utils import resolve_file_arg
@@ -63,7 +63,7 @@ from miles.utils.hf_utils.config import is_dsa, load_hf_config
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
-from miles.utils.lora.utils import is_lora_enabled, lora_sync_sends_base
+from miles.utils.lora.utils import is_lora_enabled, is_multi_lora_enabled, lora_sync_sends_base
 from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp, pp_layer_splits
 from miles.utils.msc_utils import reject_msc_checkpoint_args, storage_path
 from miles.utils.object_store_config import (
@@ -81,7 +81,14 @@ from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
 from miles.utils.weight_version import samples_must_carry_published_versions
 from miles.utils.workers.argv_utils import with_relax_parser_required_args, with_suppressed_parser_help
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH, DNS_LABEL_PATTERN
-from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend, resolve_worker_comm_backend
+from miles.utils.workers.types import (
+    ClusterBackend,
+    DeployComponent,
+    KubernetesColocateMode,
+    WorkerCommBackend,
+    resolve_kubernetes_colocate_mode,
+    resolve_worker_comm_backend,
+)
 from miles.utils.workers.worker_provider.static import parse_host_and_port
 from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
@@ -118,6 +125,35 @@ def supports_partial_target_weight_update(args) -> bool:
     from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
 
     return get_weight_transfer_protocol_class(args).supports_partial_target
+
+
+def check_pd_weight_update(args, receiver_types: Iterable[WorkerType]) -> None:
+    """Reject a weight update that cannot serve prefill and decode engines. ``receiver_types`` are the types of the
+    engines that receive it: those in the launch config at startup, those actually found before each dispatch."""
+    if {WorkerType.PREFILL, WorkerType.DECODE}.isdisjoint(receiver_types):
+        return
+    if args.debug_train_only or args.debug_rollout_only:
+        return
+    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+
+    protocol_class = get_weight_transfer_protocol_class(args)
+    assert protocol_class.supports_pd, (
+        f"{protocol_class.__name__} (--update-weight-transfer-mode {args.update_weight_transfer_mode}) does not support "
+        "prefill-decode disaggregation. A custom protocol tested with it declares supports_pd = True."
+    )
+    assert args.debug_skip_weight_update or args.pause_generation_mode == "in_place", (
+        "Weight updates of prefill-decode engines require --pause-generation-mode in_place, because paused KV transfers "
+        "can block a cache flush. --fully-async --colocate cannot pause in place, so it cannot run them."
+    )
+
+
+def _check_pd_weight_update_args(args, *, sglang: SglangConfig) -> None:
+    if DeployComponent(args.deploy_component) is DeployComponent.INFERENCE:
+        return  # it sends no weights, so its transfer options are not used
+    receiver_types = set(sglang.weight_receiver_types)
+    if args.rollout_external_router_pd and not is_multi_lora_enabled(args):  # multi-LoRA never updates the base
+        receiver_types |= {WorkerType.PREFILL, WorkerType.DECODE}
+    check_pd_weight_update(args, receiver_types)
 
 
 def _resolve_rollout_functions(args) -> None:
@@ -468,6 +504,7 @@ def parse_args_and_get_parser(
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
+    _check_pd_weight_update_args(args, sglang=sglang)
     _check_tpu_sync_speculation(args, sglang=sglang)
     validate_score_centering_args(args, sglang=sglang)
     args.require_prefill_weight_versions = _resolve_require_prefill_weight_versions(args, sglang=sglang)
@@ -982,6 +1019,24 @@ def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
 _FT_DEFAULT_COMPONENTS: list[str] = ["rollout", "weight_update"]
 
 
+def _resolve_kubernetes_colocate_mode(args: argparse.Namespace) -> None:
+    mode = resolve_kubernetes_colocate_mode(
+        cluster_backend=ClusterBackend(args.cluster_backend),
+        colocate=args.colocate,
+        requested=args.kubernetes_colocate_mode,
+    )
+    args.kubernetes_colocate_mode = None if mode is None else mode.value
+    if mode is KubernetesColocateMode.PAIRING:
+        logger.warning(
+            f"--kubernetes-colocate-mode {mode.value} is unmaintained and may be removed; "
+            f"{KubernetesColocateMode.SAME_POD.value} is the supported mode"
+        )
+    assert not (mode is KubernetesColocateMode.SAME_POD and "train" in args.ft_components), (
+        f"--colocate with train fault tolerance is not supported yet under --kubernetes-colocate-mode {mode.value}: "
+        "healing a trainer cell restarts its pods and the engines in them, and a colocated run cannot yet lose engines"
+    )
+
+
 def _resolve_ft_components(args: argparse.Namespace) -> list[str]:
     if not args.use_fault_tolerance:
         if args.ft_components is not None:
@@ -1427,6 +1482,7 @@ def miles_validate_args(args):
         raise ValueError(f"--train-gc-freeze supports --train-backend megatron only, not {args.train_backend}")
 
     args.ft_components = _resolve_ft_components(args)
+    _resolve_kubernetes_colocate_mode(args)
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (
         "rollout fault tolerance needs a partial-target weight update (--update-weight-transfer-mode p2p or a "
         "custom protocol that declares supports_partial_target, no --colocate): a rollout cell may be stopped "
@@ -1603,6 +1659,14 @@ def miles_validate_args(args):
         user_kwargs = dict(args.apply_chat_template_kwargs or {})
         user_kwargs.update(resolved_kwargs)
         args.apply_chat_template_kwargs = user_kwargs
+
+        # Without its parsers an engine returns reasoning and tool calls as plain content, so an agent sees no
+        # tool call and the episode ends early without an error.
+        args.sglang_reasoning_parser, args.sglang_tool_call_parser = resolve_reasoning_and_tool_call_parser(
+            tito_model,
+            user_reasoning_parser=args.sglang_reasoning_parser,
+            user_tool_call_parser=args.sglang_tool_call_parser,
+        )
 
     if args.chat_template_path is not None:
         if not os.path.isfile(args.chat_template_path):
@@ -1891,6 +1955,7 @@ def miles_validate_args(args):
             args.actor_num_gpus_per_node = min(8, args.rollout_num_gpus)
             args.actor_num_nodes = args.rollout_num_gpus // args.actor_num_gpus_per_node
         args.colocate = False
+        args.kubernetes_colocate_mode = None
         args.offload_train = args.offload_rollout = False
         # The forced value wins over the user's: no trainer runs, so a disk target would only trip
         # its --offload-train requirement on a recipe reused for a rollout-only run.
@@ -1957,7 +2022,6 @@ def miles_validate_args(args):
             "P2P weight transfer mode is not compatible with --colocate. "
             "Please use broadcast mode or disable colocate."
         )
-        assert args.prefill_num_servers is None, "P2P weight transfer mode has not been tested when PD is enabled."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p (RDMA) weight transfer."
 
     if args.update_weight_transfer_mode == "disk-delta":
@@ -1966,9 +2030,6 @@ def miles_validate_args(args):
             "weights via CUDA IPC (only a handle crosses processes), so the delta bookkeeping "
             "(snapshot + diff + encode) is pure overhead."
         )
-        assert (
-            args.prefill_num_servers is None
-        ), "Disk-delta weight transfer mode has not been tested when PD is enabled."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for disk-delta weight transfer."
         assert args.update_weight_disk_dir, (
             "--update-weight-transfer-mode=disk-delta requires --update-weight-disk-dir to point at "
@@ -1992,7 +2053,6 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "tpu-sync weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "tpu-sync weight transfer needs disaggregated engines; drop --colocate."
-        assert args.prefill_num_servers is None, "tpu-sync weight transfer does not support PD yet."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
         assert (
             args.pipeline_model_parallel_size == 1
@@ -2004,7 +2064,6 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "ICI weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.prefill_num_servers is None, "ICI weight transfer does not support prefill-decode disaggregation."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
         assert (
             not args.use_critic
@@ -2033,9 +2092,6 @@ def miles_validate_args(args):
             "and does not support multi-LoRA."
         )
         assert not args.colocate, "--update-weight-transfer-mode=http-lora is for non-colocated engines"
-        assert (
-            args.prefill_num_servers is None
-        ), "--update-weight-transfer-mode=http-lora has not been tested when PD is enabled."
         assert args.http_lora_ship == "tensors" or args.update_weight_disk_dir, (
             "--http-lora-ship path requires --update-weight-disk-dir as the staging directory (shared with "
             "the engines, or replicated by --custom-update-weight-post-write-path)."
