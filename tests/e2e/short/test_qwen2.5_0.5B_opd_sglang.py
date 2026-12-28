@@ -8,9 +8,14 @@ from tests.ci.ci_register import register_cuda_ci, register_rocm_ci
 from miles.utils.external_utils import command_utils
 
 register_cuda_ci(
-    est_time=300, suite="stage-c-4-gpu-h200", labels=["short"], hardware=["hopper", "blackwell"], nightly=True
+    est_time=300,
+    suite="stage-c-4-gpu-h200",
+    labels=["short"],
+    hardware=["hopper", "blackwell"],
+    nightly=True,
+    num_gpus=4,
 )
-register_rocm_ci(est_time=300, suite="nightly-stage-c-4-gpu-mi350", labels=["short"])
+register_rocm_ci(est_time=300, suite="stage-c-4-gpu-mi350", labels=["short"], nightly=True)
 
 TIGHT_DEVICE_MEMORY = command_utils.get_bool_env_var("MILES_TEST_TIGHT_DEVICE_MEMORY", "1")
 
@@ -93,7 +98,7 @@ def execute():
     teacher_process = None
 
     # Restrict CUDA_VISIBLE_DEVICES to training GPUs before Ray starts
-    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(train_gpus)
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(train_gpus)  # backend-parity-exempt: ray start reads it
 
     def launch_teacher():
         nonlocal teacher_process

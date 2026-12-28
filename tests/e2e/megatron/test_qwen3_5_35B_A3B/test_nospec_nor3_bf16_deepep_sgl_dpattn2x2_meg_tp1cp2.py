@@ -11,13 +11,16 @@ from tests.ci.ci_register import register_cuda_ci
 from tests.ci.metric_history import register_ci_gate
 from tests.e2e.megatron.test_qwen3_5_35B_A3B._common import CaseConfig, execute, prepare
 
-register_cuda_ci(est_time=1500, suite="stage-c-4-gpu-h200", labels=["megatron", "qwen35"], hardware=["hopper"])
+register_cuda_ci(
+    est_time=1500, suite="stage-c-4-gpu-h200", labels=["megatron", "qwen35"], hardware=["hopper"], num_gpus=4
+)
 
 register_ci_gate(metric_key="train/grad_norm")
 register_ci_gate(metric_key="train/ppo_kl")
 register_ci_gate(metric_key="train/train_rollout_logprob_abs_diff")
 register_ci_gate(metric_key="train/train_rollout_kl")
 register_ci_gate(metric_key="rollout/raw_reward")
+register_ci_gate(metric_key="perf/actor_train_mfu")
 
 CASE = CaseConfig(
     # tp1/cp2/ep4 on 4x H200: dense DP2 with CP2 and no TP.
@@ -31,8 +34,7 @@ CASE = CaseConfig(
     max_tokens_per_gpu=4096,
     # One TP4 engine: attention TP2 x DP2, EP4.
     rollout_num_gpus_per_engine=4,
-    sglang_dp_size=2,
-    sglang_enable_dp_attention=True,
+    sglang_attn_dp_size=2,
     sglang_ep_size=4,
     use_deepep=True,
     # "auto" would dispatch FP8 for this BF16 model on the DeepGEMM runner.
@@ -40,7 +42,6 @@ CASE = CaseConfig(
     use_spec=False,
     enable_mtp_training=False,
     use_r3=False,
-    check_weight_update_selector="target",
     # miles has no VLM/vision implementation on the training side, so vision weights are
     # never synced; exclude them from the weight-equality check.
     check_weight_update_skip_list=("visual",),

@@ -3,15 +3,18 @@ from types import SimpleNamespace
 
 import pytest
 import ray
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.ray.train.conftest import get_raw_actor_handles, make_alive_cell, make_cell
 
-from miles.backends.megatron_utils.ft.types import TrainStepOutcome
+from miles.backends.training_utils.types import TrainStepOutcome
 from miles.ray.train.group import TrainerController
 from miles.utils import object_store
 from miles.utils.data import RolloutDataPack
 from miles.utils.ft_utils.health_checker import ActivenessTracker
 from miles.utils.object_store import _MooncakeStoreObjectRef
 from miles.utils.retry_utils import NonRetryableError
+
+register_cpu_ci(est_time=100, suite="stage-b-cpu", labels=["algorithm", "ft-short"])
 
 
 async def _noop_run_after_step(**kwargs) -> None:
@@ -197,7 +200,7 @@ class TestSaveModelNeedsAnAliveCellToRetryOnto:
         with pytest.raises(NonRetryableError) as excinfo:
             await group.save_model(3)
 
-        assert "All cells failed during execute_first_alive#save_model" in str(excinfo.value)
+        assert "All cells failed during execute_on#save_model" in str(excinfo.value)
         assert "Injected failure in save_model" in str(excinfo.value.__cause__)
         assert uninitialized_cell.is_uninitialized
 

@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass, field
+from typing import Literal
 
 from miles.utils.external_utils import command_utils
 
@@ -19,8 +20,7 @@ class CaseConfig:
     rollout_num_gpus_per_engine: int
     etp_size: int = 1
     sglang_ep_size: int = None
-    sglang_dp_size: int = None
-    sglang_enable_dp_attention: bool = False
+    sglang_attn_dp_size: int = None
     sglang_max_running_requests: int = 512
     use_deepep: bool = False
     use_fp8_rollout: bool = False
@@ -28,19 +28,22 @@ class CaseConfig:
     use_bridge: bool = False
     use_r3: bool = False
     use_mooncake: bool = False
+    # Send the replay arrays through the output store (--use-output-store) instead of inline.
+    use_output_store: bool = False
     max_tokens_per_gpu: int = 8192
     colocate: bool = True
     rollout_num_gpus: int = None
     update_weight_transfer_mode: str = None
     num_rollout: int = 2
     fully_async: bool = False
+    optimizer: Literal["adam", "dist_muon"] = "adam"
     extra_args: str = ""
     extra_env_vars: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
+        if self.optimizer not in ("adam", "dist_muon"):
+            raise ValueError(f"unsupported optimizer: {self.optimizer}")
         # Validation only — topology values are passed explicitly, not inferred.
-        if self.fully_async and self.colocate:
-            raise ValueError("fully_async requires colocate=False: train_async.py rejects colocation")
         if self.num_gpus_per_node % (self.cp_size * self.pp_size) != 0:
             raise ValueError(
                 "num_gpus_per_node must be divisible by cp_size * pp_size: "
@@ -55,7 +58,7 @@ class CaseConfig:
                 f"{rollout_pool=} {self.rollout_num_gpus_per_engine=}"
             )
         if self.update_weight_transfer_mode is not None:
-            assert self.update_weight_transfer_mode == "broadcast"
+            assert self.update_weight_transfer_mode in ("broadcast", "broadcast_packed", "disk-delta")
 
 
 def prepare(case: CaseConfig, *, need_fp8: bool, need_int4: bool, all_bridge: bool) -> None:
@@ -65,10 +68,11 @@ def prepare(case: CaseConfig, *, need_fp8: bool, need_int4: bool, all_bridge: bo
     if need_fp8:
         U.exec_command_cpu("hf download Qwen/Qwen3-30B-A3B-FP8 --local-dir /root/models/Qwen3-30B-A3B-FP8")
     if need_int4:
-        U.exec_command_gpu(
+        U.exec_command_gpu_once(
             f"python tools/convert_hf_to_int4_direct.py "
             f"--model-dir /root/models/{MODEL_NAME} "
-            f"--save-dir /root/models/{MODEL_NAME}-INT4"
+            f"--save-dir /root/models/{MODEL_NAME}-INT4",
+            f"/root/models/{MODEL_NAME}-INT4",
         )
     U.hf_download_dataset("zhuzilin/dapo-math-17k")
     U.hf_download_dataset("zhuzilin/aime-2024")
@@ -95,7 +99,7 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
 
     enable_eval = bool(int(os.environ.get("MILES_TEST_ENABLE_EVAL", "0")))
 
-    ref_load = f"/root/models/{MODEL_NAME}" if case.use_bridge else f"/root/{MODEL_NAME}_torch_dist"
+    ref_load = f"/root/models/{MODEL_NAME}" if case.use_bridge else f"/root/models/{MODEL_NAME}_torch_dist"
     if case.use_int4_rollout:
         ckpt_args = f"--hf-checkpoint /root/models/{MODEL_NAME}-INT4/ " f"--ref-load {ref_load} "
         # Fake QAT swaps in straight-through weight tensors, while TE's fused wgrad
@@ -145,7 +149,7 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
         f"--max-tokens-per-gpu {case.max_tokens_per_gpu} "
     )
 
-    if TIGHT_HOST_MEMORY:
+    if TIGHT_HOST_MEMORY and case.optimizer == "adam":
         perf_args += "--exp-avg-dtype fp16 "
         perf_args += "--exp-avg-sq-dtype fp16 "
         perf_args += "--main-params-dtype fp16 "
@@ -165,16 +169,24 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
     )
 
     optimizer_args = (
-        "--optimizer adam "
+        f"--optimizer {case.optimizer} "
         "--lr 1e-6 "
         "--lr-decay-style constant "
         "--weight-decay 0.1 "
         "--adam-beta1 0.9 "
         "--adam-beta2 0.98 "
-        "--optimizer-cpu-offload "
-        "--overlap-cpu-optimizer-d2h-h2d "
-        "--use-precision-aware-optimizer "
     )
+    if case.optimizer == "dist_muon":
+        # Muon offloads through LayerWise; HybridDeviceOptimizer is Adam-only.
+        optimizer_args += (
+            "--chunked-optimizer-state-offload "
+            "--optimizer-state-offload-fraction 1.0 "
+            "--optimizer-state-offload-chunk-size-mb 1024 "
+        )
+    else:
+        optimizer_args += (
+            "--optimizer-cpu-offload " "--overlap-cpu-optimizer-d2h-h2d " "--use-precision-aware-optimizer "
+        )
 
     sglang_args = (
         f"--rollout-num-gpus-per-engine {case.rollout_num_gpus_per_engine} "
@@ -191,10 +203,8 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
             sglang_args += "--sglang-moe-runner-backend deep_gemm "
     if case.sglang_ep_size is not None:
         sglang_args += f"--sglang-expert-parallel-size {case.sglang_ep_size} "
-    if case.sglang_dp_size is not None:
-        sglang_args += f"--sglang-data-parallel-size {case.sglang_dp_size} "
-    if case.sglang_enable_dp_attention:
-        sglang_args += "--sglang-enable-dp-attention "
+    if case.sglang_attn_dp_size is not None:
+        sglang_args += f"--sglang-attn-dp-size {case.sglang_attn_dp_size} "
 
     ci_args = "--ci-test "
     if case.use_fp8_rollout or case.use_int4_rollout:
@@ -211,7 +221,8 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
     )
     if case.colocate:
         misc_args += "--colocate "
-        misc_args += "--rematerialize-param-from-master-weight "
+        if case.optimizer == "adam":
+            misc_args += "--rematerialize-param-from-master-weight "
     else:
         misc_args += f"--rollout-num-gpus {case.rollout_num_gpus} "
 
@@ -224,7 +235,9 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
     if case.fully_async:
         misc_args += "--fully-async "
 
-    if case.use_mooncake:
+    if case.use_output_store:
+        misc_args += command_utils.get_output_store_args()
+    elif case.use_mooncake:
         misc_args += command_utils.get_mooncake_object_store_args()
 
     if case.use_deepep:

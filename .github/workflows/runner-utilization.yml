@@ -57,13 +57,15 @@ jobs:
         timeout-minutes: 55
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOURS: ${{ (github.event_name == 'pull_request' && '0.34') || inputs.hours || '24' }}
+          FILTER: ${{ inputs.filter }}
         run: |
           # PR-trigger is a smoke check; scan a 20-minute window (0.34h) to
           # bound API cost. schedule / dispatch run the full report.
           python scripts/ci/runner_utilization_report.py \
-            --repo ${{ github.repository }} \
-            --hours ${{ (github.event_name == 'pull_request' && '0.34') || inputs.hours || '24' }} \
-            ${{ inputs.filter && format('--filter {0}', inputs.filter) || '' }} \
+            --repo "$GITHUB_REPOSITORY" \
+            --hours "$HOURS" \
+            ${FILTER:+--filter "$FILTER"} \
             --output report.md
           cat report.md
           cat report.md >> "$GITHUB_STEP_SUMMARY"

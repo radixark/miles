@@ -50,7 +50,7 @@ from types import SimpleNamespace
 
 from tests.ci.ci_register import register_cuda_ci
 
-from miles.rollout.agentic.credentials import PROVIDER_CREDENTIALS
+from miles.rollout.agentic.credentials import PROVIDER_CREDENTIALS, resolve_provider
 from miles.utils.external_utils import command_utils
 
 register_cuda_ci(
@@ -59,12 +59,19 @@ register_cuda_ci(
     hardware=["hopper"],
     labels=["agentic"],
     disabled="CI runners hold no sandbox credential; run it manually on a GPU devbox that has one",
+    num_gpus=2,
 )
 
 REPO = Path(__file__).resolve().parents[3]
 HARBOR_EXAMPLE_DIR = REPO / "examples" / "experimental" / "harbor"
 sys.path.insert(0, str(HARBOR_EXAMPLE_DIR))
-from launch_common import agentic_pythonpath_dirs, agentic_train_args, harbor_env_vars  # noqa: E402
+from launch_common import (  # noqa: E402
+    METADATA_KEY,
+    agentic_pythonpath_dirs,
+    agentic_train_args,
+    harbor_env_vars,
+    preflight_task_dirs,
+)
 
 TB2_REPO = "https://github.com/laude-institute/terminal-bench-2.git"
 TASKS_DIR = "/root/datasets/terminal-bench-2"  # native Harbor task dirs; cloned in prepare()
@@ -83,11 +90,6 @@ def harbor_worker_env() -> dict[str, str]:
     Building it is also the credential and SDK preflight: the launcher raises
     with the provider's provision hint when either is missing.
     """
-    # bound each trial so the smoke stays a smoke: a looping agent would
-    # otherwise run to the engine's context limit. fix-git takes terminus
-    # well over 12 of its one-command turns, so the cap leaves room to solve.
-    os.environ.setdefault("AGENT_TRIAL_TIMEOUT", "1200")
-    os.environ.setdefault("HARBOR_AGENT_MAX_ITERATIONS", "30")
     args = SimpleNamespace(
         harbor_env_type=os.environ.get("HARBOR_ENV_TYPE", ""),
         harbor_env_kwargs=os.environ.get("HARBOR_ENV_KWARGS", ""),
@@ -98,7 +100,15 @@ def harbor_worker_env() -> dict[str, str]:
         # every registered provider's key-file argument, so a new backend needs no change here
         **{spec["arg_attr"]: os.environ.get(spec["file_env_var"], "") for spec in PROVIDER_CREDENTIALS.values()},
     )
-    return harbor_env_vars(args)
+    return {
+        # bound each trial so the smoke stays a smoke: a looping agent would
+        # otherwise run to the engine's context limit. fix-git takes terminus
+        # well over 12 of its one-command turns, so the cap leaves room to solve.
+        # harbor_env_vars forwards a value set in the environment over these.
+        "AGENT_TRIAL_TIMEOUT": "1200",
+        "HARBOR_AGENT_MAX_ITERATIONS": "30",
+        **harbor_env_vars(args),
+    }
 
 
 def probe_e2b_endpoint() -> None:
@@ -109,7 +119,7 @@ def probe_e2b_endpoint() -> None:
     enough to prove it answers.
     """
     api_url = os.environ.get("E2B_API_URL", "").strip()
-    if os.environ.get("HARBOR_ENV_TYPE", "").strip().lower() != "e2b" or not api_url:
+    if resolve_provider(os.environ.get("HARBOR_ENV_TYPE", "").strip().lower()) != "e2b" or not api_url:
         return
     try:
         request = urllib.request.Request(f"{api_url}/nodes", headers={"X-API-Key": "probe"})
@@ -147,7 +157,7 @@ def execute(worker_env: dict[str, str]):
     rollout_args = (
         f"--prompt-data {PROMPT_DATA} "
         "--input-key prompt "
-        "--metadata-key metadata "
+        f"--metadata-key {METADATA_KEY} "
         "--num-rollout 1 "
         "--rollout-batch-size 1 "
         "--n-samples-per-prompt 2 "
@@ -168,19 +178,16 @@ def execute(worker_env: dict[str, str]):
     # accepts for skipping megatron init
     misc_args = (
         f"--actor-num-nodes 1 --actor-num-gpus-per-node {NUM_GPUS} --colocate "
-        "--train-backend fsdp --debug-rollout-only --ci-test "
+        "--train-backend fsdp --debug-rollout-only --ci-test --no-enable-sample-ownership-checker "
     )
     train_args = f"{ckpt_args} {rollout_args} {agent_args} {sglang_args} {command_utils.get_default_wandb_args(__file__)} {misc_args}"
 
-    extra_env_vars = {
-        "PYTHONPATH": ":".join([*agentic_pythonpath_dirs(), str(REPO)]),
-        **worker_env,
-    }
     U.execute_train(
         train_args=train_args,
         num_gpus_per_node=NUM_GPUS,
         megatron_model_type=None,
-        extra_env_vars=extra_env_vars,
+        extra_env_vars=worker_env,
+        extra_python_paths=agentic_pythonpath_dirs(),
     )
 
 
@@ -198,6 +205,7 @@ if __name__ == "__main__":
     worker_env = harbor_worker_env()
     probe_e2b_endpoint()
     prepare()
+    preflight_task_dirs(PROMPT_DATA, TASKS_DIR)
     for proxy_var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
         os.environ.pop(proxy_var, None)
     execute(worker_env)

@@ -2,24 +2,29 @@ import logging
 import time
 import traceback
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 
+from miles.platforms import current_platform
 from miles.utils.memory_utils import print_memory
+
+if TYPE_CHECKING:
+    from miles.utils.args.runtime import TrainerConfig
 
 logger = logging.getLogger(__name__)
 
 
 class TrainProfiler:
-    def __init__(self, args):
+    def __init__(self, args: "TrainerConfig") -> None:
         self.args = args
         self._torch_profiler_overall = None
         self._memory_profiler_overall = None
 
-        if args.use_pytorch_profiler and ("train_overall" in args.profile_target):
-            self._torch_profiler_overall = _create_torch_profiler(args, name="train_overall")
+        if _torch_profiler_enabled(args, name="train_overall"):
+            self._torch_profiler_overall = _WindowProfiler(args, name="train_overall")
 
-        if args.record_memory_history and ("train_overall" in args.profile_target):
+        if args.backend.record_memory_history and ("train_overall" in args.profile_target):
             self._memory_profiler_overall = _BaseMemoryProfiler.create(args)
             self._memory_profiler_overall.start()
 
@@ -30,6 +35,10 @@ class TrainProfiler:
     def step(self, rollout_id: int):
         if self._torch_profiler_overall is not None:
             self._torch_profiler_overall.step()
+            if self.args.num_rollout is not None and rollout_id >= self.args.num_rollout - 1:
+                # a run that ends inside the window still writes what it recorded
+                self._torch_profiler_overall.stop()
+                self._torch_profiler_overall = None
 
         if (
             self._memory_profiler_overall is not None
@@ -45,36 +54,83 @@ class TrainProfiler:
         return _profile_simple_loop(iterator, self.args, name="train_log_probs")
 
 
-def _profile_simple_loop(iterator, args, name):
-    if not (args.use_pytorch_profiler and (name in args.profile_target)):
+def _torch_profiler_enabled(args: "TrainerConfig", name: str) -> bool:
+    if not (args.backend.use_pytorch_profiler and name in args.profile_target):
+        return False
+    # Megatron's --profile-ranks: an empty list profiles every rank.
+    return not args.backend.profile_ranks or torch.distributed.get_rank() in args.backend.profile_ranks
+
+
+def _profile_simple_loop(iterator, args: "TrainerConfig", name: str):
+    if not _torch_profiler_enabled(args, name=name):
         yield from iterator
         return
 
-    torch_profiler = _create_torch_profiler(args, name=name)
+    torch_profiler = _WindowProfiler(args, name=name)
     torch_profiler.start()
-    for item in iterator:
-        yield item
-        torch_profiler.step()
+    try:
+        for item in iterator:
+            yield item
+            torch_profiler.step()
+    finally:
+        # the window ends with the loop, even one shorter than the window or cut short by an error: a loop shorter
+        # than the window still writes what it recorded, and no session outlives it (one runs per process)
+        torch_profiler.stop()
 
 
-def _create_torch_profiler(args, name):
+class _WindowProfiler:
+    """torch.profiler on the --profile-step-start .. --profile-step-end - 1 window, a step being the work between two
+    step() calls counted from start(). The device finishes the window's last step before the trace ends, so the trace
+    holds that step's device work and not only its dispatch; stop() inside the window ends and writes the trace."""
+
+    def __init__(self, args: "TrainerConfig", name: str) -> None:
+        self._window = range(args.backend.profile_step_start, args.backend.profile_step_end)
+        self._steps = 0
+        self._profiler = _create_torch_profiler(args, name=name)
+
+    def start(self) -> None:
+        self._steps = 0
+        self._profiler.start()
+
+    def step(self) -> None:
+        self._steps += 1
+        if self._window and self._steps == self._window.stop:
+            _synchronize_device()
+        self._profiler.step()
+
+    def stop(self) -> None:
+        if self._steps in self._window:
+            _synchronize_device()
+        self._profiler.stop()
+
+
+def _synchronize_device() -> None:
+    if torch.accelerator.is_available():
+        torch.accelerator.synchronize()
+
+
+def _create_torch_profiler(args: "TrainerConfig", name: str) -> torch.profiler.profile:
+    rank = torch.distributed.get_rank()
     return torch.profiler.profile(
+        # the platform's device activity and options (TPU: torch_tpu's Kineto plugin); None on CUDA
+        activities=current_platform.profiler_activities(),
+        experimental_config=current_platform.profiler_experimental_config(args, rank),
         schedule=torch.profiler.schedule(
             # TODO the train_actor and train_log_probs ones may need to have different args to control step
-            wait=max(args.profile_step_start - 1, 0),
-            warmup=1 if args.profile_step_start > 0 else 0,
-            active=args.profile_step_end - args.profile_step_start,
+            wait=max(args.backend.profile_step_start - 1, 0),
+            warmup=1 if args.backend.profile_step_start > 0 else 0,
+            active=args.backend.profile_step_end - args.backend.profile_step_start,
             repeat=1,
         ),
         on_trace_ready=torch.profiler.tensorboard_trace_handler(
-            args.tensorboard_dir,
-            worker_name=f"{name}_rank_{torch.distributed.get_rank()}",
+            args.backend.tensorboard_dir,
+            worker_name=f"{name}_rank_{rank}",
             use_gzip=True,
         ),
-        record_shapes=True,
-        with_stack=True,
-        profile_memory=True,
-        with_flops=True,
+        # As in Megatron's own profiler: shapes and stacks only on request, memory and FLOPs never (no Megatron flag).
+        # Per-op recording turns one large-model train step into a trace of tens of GB per rank.
+        record_shapes=args.backend.pytorch_profiler_collect_shapes,
+        with_stack=args.backend.pytorch_profiler_collect_callstack,
     )
 
 
@@ -87,10 +143,10 @@ class _BaseMemoryProfiler:
         }[args.memory_recorder]
         return c(args)
 
-    def __init__(self, args):
+    def __init__(self, args: "TrainerConfig") -> None:
         self._path_dump = (
             Path(args.memory_snapshot_dir)
-            / f"memory_snapshot_time{time.time()}_rank{torch.distributed.get_rank()}_{args.memory_snapshot_path}"
+            / f"memory_snapshot_time{time.time()}_rank{torch.distributed.get_rank()}_{args.backend.memory_snapshot_path}"
         )
 
     def start(self):

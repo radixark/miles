@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+from typing import Literal
 
 from miles.utils.external_utils import command_utils
 
@@ -24,8 +25,7 @@ class CaseConfig:
     tp_size: int
     ep_size: int
     sglang_ep_size: int = None
-    sglang_dp_size: int = None
-    sglang_enable_dp_attention: bool = False
+    sglang_attn_dp_size: int = None
     use_deepep: bool = False
     sglang_deepep_mode: str = "auto"
     # None keeps "auto", which dispatches FP8 even for a BF16 model on the DeepGEMM runner.
@@ -38,6 +38,8 @@ class CaseConfig:
     # Off: no draft runs, the trainer builds no MTP layer, and the weight check covers the target only.
     use_spec: bool = True
     use_r3: bool = True
+    # Send the replay arrays through the output store (--use-output-store) instead of inline.
+    use_output_store: bool = False
     # "bshd" (Megatron only) trains fixed micro-batches of micro_batch_size samples instead of
     # dynamic THD batches.
     qkv_format: str = "thd"
@@ -49,9 +51,12 @@ class CaseConfig:
     update_weight_transfer_mode: str = None
     num_rollout: int = 2
     fully_async: bool = False
+    optimizer: Literal["adam", "dist_muon"] = "adam"
     extra_args: str = ""
 
     def __post_init__(self):
+        if self.optimizer not in ("adam", "dist_muon"):
+            raise ValueError(f"unsupported optimizer: {self.optimizer}")
         # Validation only — topology values are passed explicitly, not inferred.
         if self.fully_async and self.colocate:
             raise ValueError("fully_async requires colocate=False: train_async.py rejects colocation")
@@ -69,13 +74,13 @@ class CaseConfig:
                 f"{rollout_pool=} {self.rollout_num_gpus_per_engine=}"
             )
         if self.update_weight_transfer_mode is not None:
-            assert self.update_weight_transfer_mode == "broadcast"
-        if self.sglang_enable_dp_attention and (
-            self.sglang_dp_size is None or self.rollout_num_gpus_per_engine % self.sglang_dp_size != 0
-        ):
+            assert self.update_weight_transfer_mode in ("broadcast", "p2p")
+        if self.update_weight_transfer_mode == "p2p" and self.colocate:
+            raise ValueError("p2p weight updates require colocate=False: the engines are written from other GPUs")
+        if self.sglang_attn_dp_size is not None and self.rollout_num_gpus_per_engine % self.sglang_attn_dp_size != 0:
             raise ValueError(
-                "SGLang DP attention needs sglang_dp_size dividing the engine TP: "
-                f"{self.rollout_num_gpus_per_engine=} {self.sglang_dp_size=}"
+                "SGLang DP attention needs sglang_attn_dp_size dividing the engine TP: "
+                f"{self.rollout_num_gpus_per_engine=} {self.sglang_attn_dp_size=}"
             )
         # At attention TP 4 the checkpoint's kv_b_proj shard is 5 x (192 + 256) = 2240 rows, not a
         # multiple of its 128-row FP8 blocks, so SGLang cannot load it.
@@ -99,7 +104,7 @@ class CaseConfig:
 
     @property
     def sglang_attn_tp_size(self) -> int:
-        return self.rollout_num_gpus_per_engine // (self.sglang_dp_size if self.sglang_enable_dp_attention else 1)
+        return self.rollout_num_gpus_per_engine // (self.sglang_attn_dp_size or 1)
 
 
 def prepare(case: CaseConfig) -> None:
@@ -128,7 +133,7 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
 
     # The BF16 model still backs the torch_dist conversion and --ref-load.
     hf_checkpoint = f"/root/models/{MODEL_NAME}-FP8" if case.use_fp8_rollout else f"/root/models/{MODEL_NAME}"
-    ckpt_args = f"--hf-checkpoint {hf_checkpoint} " f"--ref-load /root/{MODEL_NAME}_torch_dist "
+    ckpt_args = f"--hf-checkpoint {hf_checkpoint} " f"--ref-load /root/models/{MODEL_NAME}_torch_dist "
 
     rollout_args = (
         "--prompt-data /root/datasets/dapo-math-17k/dapo-math-17k.jsonl "
@@ -171,7 +176,7 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
     else:
         perf_args += f"--use-dynamic-batch-size --max-tokens-per-gpu {case.max_tokens_per_gpu} "
 
-    if TIGHT_HOST_MEMORY:
+    if TIGHT_HOST_MEMORY and case.optimizer == "adam":
         perf_args += "--exp-avg-dtype fp16 "
         perf_args += "--exp-avg-sq-dtype fp16 "
         perf_args += "--main-params-dtype fp16 "
@@ -189,16 +194,24 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
         grpo_args += "--use-rollout-routing-replay "
 
     optimizer_args = (
-        "--optimizer adam "
+        f"--optimizer {case.optimizer} "
         "--lr 1e-6 "
         "--lr-decay-style constant "
         "--weight-decay 0.1 "
         "--adam-beta1 0.9 "
         "--adam-beta2 0.98 "
-        "--optimizer-cpu-offload "
-        "--overlap-cpu-optimizer-d2h-h2d "
-        "--use-precision-aware-optimizer "
     )
+    if case.optimizer == "dist_muon":
+        # Muon offloads through LayerWise; HybridDeviceOptimizer is Adam-only.
+        optimizer_args += (
+            "--chunked-optimizer-state-offload "
+            "--optimizer-state-offload-fraction 1.0 "
+            "--optimizer-state-offload-chunk-size-mb 1024 "
+        )
+    else:
+        optimizer_args += (
+            "--optimizer-cpu-offload " "--overlap-cpu-optimizer-d2h-h2d " "--use-precision-aware-optimizer "
+        )
 
     sglang_args = (
         f"--rollout-num-gpus-per-engine {case.rollout_num_gpus_per_engine} " "--sglang-mem-fraction-static 0.7 "
@@ -211,10 +224,8 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
             "--sglang-speculative-eagle-topk 1 "
             "--sglang-speculative-num-draft-tokens 3 "
         )
-    if case.sglang_dp_size is not None:
-        sglang_args += f"--sglang-dp-size {case.sglang_dp_size} "
-    if case.sglang_enable_dp_attention:
-        sglang_args += "--sglang-enable-dp-attention "
+    if case.sglang_attn_dp_size is not None:
+        sglang_args += f"--sglang-attn-dp-size {case.sglang_attn_dp_size} "
 
     if case.use_deepep:
         sglang_args += f"--sglang-moe-a2a-backend deepep --sglang-deepep-mode {case.sglang_deepep_mode} "
@@ -230,24 +241,23 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
             # by default on H200), and --max-running-requests is split over the DP ranks.
             tokens_per_request = 3 if case.use_spec else 1
             decode_bs = DEEPEP_LOW_LATENCY_MAX_TOKENS_PER_RANK // tokens_per_request
-            attn_dp_size = case.sglang_dp_size if case.sglang_enable_dp_attention else 1
+            attn_dp_size = case.sglang_attn_dp_size or 1
             sglang_args += (
                 f"--sglang-max-running-requests {decode_bs * attn_dp_size} "
                 f"--sglang-cuda-graph-max-bs-decode {decode_bs} "
             )
     if case.sglang_ep_size is not None:
         sglang_args += f"--sglang-expert-parallel-size {case.sglang_ep_size} "
+    if case.update_weight_transfer_mode == "p2p":
+        # publish destination addresses for P2P writes
+        sglang_args += "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine "
 
+    mtp_args = ""
     if case.use_spec:
-        mtp_args = "--enable-mtp-training " "--mtp-loss-scaling-factor 0.2 "
-    else:
-        # The model script always passes --mtp-num-layers 1, and Megatron adds an MTP loss whenever the
-        # layer exists, even without --enable-mtp-training; this later flag overrides it.
-        mtp_args = "--mtp-num-layers 0 "
+        # The checkpoint's one MTP layer, repeated at three depths.
+        mtp_args = "--enable-mtp-training --mtp-num-layers 3 --mtp-use-repeated-layer --mtp-loss-scaling-factor 0.2 "
 
     ci_args = "--ci-test "
-    if not case.use_spec:
-        ci_args += "--check-weight-update-selector target "
     if case.use_fp8_rollout:
         ci_args += "--check-weight-update-allow-quant-error "
 
@@ -270,6 +280,8 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
 
     if case.fully_async:
         misc_args += "--fully-async "
+    if case.use_output_store:
+        misc_args += command_utils.get_output_store_args()
 
     if case.use_deepep:
         misc_args += "--moe-token-dispatcher-type flex --moe-enable-deepep "
@@ -295,10 +307,6 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
 
 def execute(case: CaseConfig, *, wandb_file: str) -> None:
     U = command_utils.default_config().create_backend()
-    if case.use_r3:
-        # Loosen replay mismatch threshold for GLM-4.7-Flash
-        os.environ["MILES_TEST_R3_THRESHOLD"] = "0.05"
-
     train_args = build_train_args(case, wandb_file=wandb_file)
 
     U.execute_train(
@@ -306,4 +314,10 @@ def execute(case: CaseConfig, *, wandb_file: str) -> None:
         num_gpus_per_node=case.num_gpus_per_node + (0 if case.colocate else case.rollout_num_gpus),
         megatron_model_type=MODEL_TYPE,
         train_script="train_async.py" if case.fully_async else "train.py",
+        extra_env_vars={
+            # CI hosts lack nvidia_peermem; use dmabuf
+            **({"WITH_NVIDIA_PEERMEM": "0"} if case.update_weight_transfer_mode == "p2p" else {}),
+            # Loosen replay mismatch threshold for GLM-4.7-Flash
+            **({"MILES_TEST_R3_THRESHOLD": "0.05"} if case.use_r3 else {}),
+        },
     )
