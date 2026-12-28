@@ -20,8 +20,7 @@ class CaseConfig:
     rollout_num_gpus_per_engine: int
     etp_size: int = 1
     sglang_ep_size: int = None
-    sglang_dp_size: int = None
-    sglang_enable_dp_attention: bool = False
+    sglang_attn_dp_size: int = None
     sglang_max_running_requests: int = 512
     use_deepep: bool = False
     use_fp8_rollout: bool = False
@@ -29,6 +28,8 @@ class CaseConfig:
     use_bridge: bool = False
     use_r3: bool = False
     use_mooncake: bool = False
+    # Send the replay arrays through the output store (--use-output-store) instead of inline.
+    use_output_store: bool = False
     max_tokens_per_gpu: int = 8192
     colocate: bool = True
     rollout_num_gpus: int = None
@@ -57,7 +58,7 @@ class CaseConfig:
                 f"{rollout_pool=} {self.rollout_num_gpus_per_engine=}"
             )
         if self.update_weight_transfer_mode is not None:
-            assert self.update_weight_transfer_mode in ("broadcast", "broadcast_packed")
+            assert self.update_weight_transfer_mode in ("broadcast", "broadcast_packed", "disk-delta")
 
 
 def prepare(case: CaseConfig, *, need_fp8: bool, need_int4: bool, all_bridge: bool) -> None:
@@ -202,10 +203,8 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
             sglang_args += "--sglang-moe-runner-backend deep_gemm "
     if case.sglang_ep_size is not None:
         sglang_args += f"--sglang-expert-parallel-size {case.sglang_ep_size} "
-    if case.sglang_dp_size is not None:
-        sglang_args += f"--sglang-data-parallel-size {case.sglang_dp_size} "
-    if case.sglang_enable_dp_attention:
-        sglang_args += "--sglang-enable-dp-attention "
+    if case.sglang_attn_dp_size is not None:
+        sglang_args += f"--sglang-attn-dp-size {case.sglang_attn_dp_size} "
 
     ci_args = "--ci-test "
     if case.use_fp8_rollout or case.use_int4_rollout:
@@ -236,7 +235,9 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
     if case.fully_async:
         misc_args += "--fully-async "
 
-    if case.use_mooncake:
+    if case.use_output_store:
+        misc_args += command_utils.get_output_store_args()
+    elif case.use_mooncake:
         misc_args += command_utils.get_mooncake_object_store_args()
 
     if case.use_deepep:

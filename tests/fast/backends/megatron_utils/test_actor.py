@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from tests.fast.fixtures.args_fixtures import make_trainer_config
 from tests.fast.utils.test_utils.fault_injector.fakes import _arm_marker_hook
 
 from miles.backends.training_utils.model_companion import ModelCompanion
@@ -134,6 +135,72 @@ def test_actor_ref_actor_switch_restores_model_companion(
     assert torch.equal(weight, torch.tensor([2.0]))
 
 
+@pytest.mark.parametrize(("loss_coeff", "trains_indexers"), [(None, False), (0.0, False), (0.1, True)])
+def test_train_tflops_counts_indexer_backward_only_under_an_indexer_loss(
+    actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, loss_coeff: float | None, trains_indexers: bool
+) -> None:
+    """The indexer loss coefficient is a Megatron flag, so it is read off the trainer config's backend."""
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    train_actor = object.__new__(actor_module.MegatronTrainRayActor)
+    train_actor.args = make_trainer_config(dsa_indexer_loss_coeff=loss_coeff)
+    train_actor._model_flops = SimpleNamespace(
+        has_indexers=True, train_flops=lambda seq_lens, trains_indexers: (2e12 if trains_indexers else 1e12)
+    )
+
+    assert train_actor._train_tflops([8]) == (2.0 if trains_indexers else 1.0)
+
+
+def _colocated_lora_actor(actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, **args) -> object:
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    real_empty_like = torch.empty_like
+    monkeypatch.setattr(
+        torch,
+        "empty_like",
+        lambda tensor, **kwargs: real_empty_like(
+            tensor, **{key: value for key, value in kwargs.items() if key != "pin_memory"}
+        ),
+    )
+    train_actor = object.__new__(actor_module.MegatronTrainRayActor)
+    train_actor.args = SimpleNamespace(
+        colocate=True,
+        offload_rollout=True,
+        offload_train_target="disk",
+        lora_rank=4,
+        keep_old_actor=False,
+        megatron_to_hf_mode="bridge",
+        **args,
+    )
+    train_actor.with_ref = False
+    train_actor.with_opd_teacher = False
+    train_actor._asleep = True
+    train_actor._active_model_tag = "actor"
+    train_actor.model = [torch.nn.Module()]
+    train_actor.model[0].add_module(
+        "model_companion", ModelCompanion(pipeline_rank=0, chunk_index=0, replica_id=(0, 0, 0))
+    )
+    train_actor.model[0].register_parameter("frozen_base", torch.nn.Parameter(torch.ones(2), requires_grad=False))
+    train_actor.model[0].register_parameter("trained_base", torch.nn.Parameter(torch.ones(2)))
+    train_actor.model[0].register_parameter("adapter", torch.nn.Parameter(torch.ones(2)))
+    train_actor.weights_backuper = TensorBackuper.create(source_getter=train_actor._actor_weights_to_back_up)
+    train_actor.weights_backuper.backup("actor")
+    return train_actor
+
+
+@pytest.mark.parametrize("sync_sends_base", [False, True], ids=["sync-skips-base", "sync-sends-base"])
+def test_colocated_lora_host_backup_holds_the_frozen_base_only_when_the_sync_sends_it(
+    actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, sync_sends_base: bool
+) -> None:
+    """The weight sync reads this backup while the trainer is offloaded. A frozen base the sync
+    never sends would cost the whole model per rank in pinned host memory."""
+    train_actor = _colocated_lora_actor(actor_module, monkeypatch, lora_sync_sends_base=sync_sends_base)
+
+    backed_up = set(train_actor.weights_backuper.get("actor"))
+
+    assert {"vp_stages.0.adapter", "vp_stages.0.trained_base"} <= backed_up
+    assert any("model_companion" in name for name in backed_up)
+    assert ("vp_stages.0.frozen_base" in backed_up) is sync_sends_base
+
+
 class TestSendCheckpoint:
     def test_healing_before_the_first_train_step_is_refused_without_sending(
         self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch
@@ -217,7 +284,7 @@ class _FakeWeightUpdater:
         assert pool == "rollout"
         return nullcontext()
 
-    def update_weights(self, *, weight_version: int) -> None:
+    def update_weights(self, *, weight_version: int, export_dir: str | None = None) -> None:
         self.weight_versions.append(weight_version)
         reach_fault_hook(FaultHookName.TRAINER_WEIGHT_UPDATE_BEFORE_SEND)
         if self.error is not None:
@@ -326,3 +393,39 @@ class TestUpdateWeightsFaultHookContext:
         reach_fault_hook(FaultHookName.TRAINER_WEIGHT_UPDATE_BEFORE_ALL_GATHER)
 
         assert log == []
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_post_save_hook_finalizes_async_save_on_every_rank(
+    actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, rank: int
+) -> None:
+    """Megatron's async-save finalize is a collective, so a post-save hook must not limit it to rank 0."""
+    import megatron.training.checkpointing as megatron_checkpointing
+
+    import miles.utils.function_registry as function_registry
+
+    events: list[str] = []
+    actor = object.__new__(actor_module.MegatronTrainRayActor)
+    actor.args = SimpleNamespace(
+        debug_rollout_only=False,
+        save_hf=None,
+        custom_megatron_post_save_hook_path="hook.path",
+        backend=SimpleNamespace(async_save=True, save="/ckpt", mutable=nullcontext),
+    )
+    actor.role = "actor"
+    actor._heartbeat = Mock()
+    actor.model = actor.optimizer = actor.opt_param_scheduler = actor.adapter_slots = None
+    actor._schedule_first_rollout = None
+    actor._async_save_root = actor._unsynced_save = None
+    monkeypatch.setattr(actor_module, "save", lambda *args, **kwargs: events.append("save"))
+    monkeypatch.setattr(actor_module, "is_lora_model", lambda model: True)
+    monkeypatch.setattr(actor_module, "is_empty_async_queue", lambda: True)
+    monkeypatch.setattr(actor_module, "maybe_finalize_async_save", lambda blocking: events.append("finalize"))
+    monkeypatch.setattr(actor_module, "compute_custom_function_config", lambda args, path: None)
+    monkeypatch.setattr(actor_module.dist, "get_rank", lambda: rank)
+    monkeypatch.setattr(megatron_checkpointing, "get_checkpoint_name", lambda *args, **kwargs: "/ckpt/iter_3")
+    monkeypatch.setattr(function_registry, "load_function", lambda path: lambda *args: events.append("hook"))
+
+    actor.save_model(rollout_id=3)
+
+    assert events == ["finalize", "save", "finalize", *(["hook"] if rank == 0 else [])]

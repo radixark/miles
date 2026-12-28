@@ -16,7 +16,7 @@ register_cuda_ci(
 )
 register_rocm_ci(
     est_time=500,
-    suite="nightly-stage-c-4-gpu-mi350",
+    suite="stage-c-4-gpu-mi350",
     labels=["megatron", "weight-update"],
 )
 
@@ -25,6 +25,7 @@ register_ci_gate(metric_key="train/ppo_kl")
 register_ci_gate(metric_key="train/train_rollout_logprob_abs_diff")
 register_ci_gate(metric_key="train/train_rollout_kl")
 register_ci_gate(metric_key="rollout/raw_reward")
+register_ci_gate(metric_key="perf/actor_train_mfu")
 
 
 def prepare():
@@ -106,6 +107,7 @@ def execute():
         "--update-weight-transfer-mode disk-delta "
         "--update-weight-disk-dir /root/delta-updates "
         "--update-weight-local-checkpoint-dir /root/delta-local-ckpt "
+        "--check-weight-update-replay-dir /root/delta-replay-check "
     )
 
     train_args = (

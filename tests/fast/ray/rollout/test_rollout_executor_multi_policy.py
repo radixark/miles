@@ -6,12 +6,14 @@ from typing import Any
 
 import pytest
 from tests.fast.fixtures.driver_fakes import FakeObjectStore
+from tests.fast.ray.rollout.conftest import FakeInferenceTopologyProvider
 from tests.fast.train_parallel_config_utils import make_train_parallel_config
 
 from miles.ray.rollout import rollout_executor as rollout_executor_module
 from miles.ray.rollout.output_snapshotter import _RolloutExecutorOutputSnapshotter
 from miles.ray.rollout.rollout_executor import RolloutExecutor
 from miles.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainInput
+from miles.utils.args.component_rollout import InferenceRuntimeImmutState, InferenceRuntimeMutState
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.timer import Timer
 from miles.utils.weight_version import (
@@ -22,16 +24,11 @@ from miles.utils.weight_version import (
 
 @pytest.fixture(autouse=True)
 def _quiet_rollout_pipeline(monkeypatch):
-    Timer().timers.clear()
-    Timer().start_time.clear()
     monkeypatch.setattr(rollout_executor_module, "save_debug_rollout_data", lambda *a, **kw: None)
     monkeypatch.setattr(rollout_executor_module, "convert_samples_to_train_data", lambda *a, **kw: {})
     monkeypatch.setattr(rollout_executor_module, "split_train_data_by_dp", lambda *a, **kw: [])
     monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", lambda: FakeObjectStore())
     monkeypatch.setattr(rollout_executor_module, "assert_weight_version_is_published", lambda *a, **kw: None)
-    yield
-    Timer().timers.clear()
-    Timer().start_time.clear()
 
 
 def _make_executor() -> RolloutExecutor:
@@ -50,8 +47,14 @@ def _make_executor() -> RolloutExecutor:
         debug_train_only=False,
         debug_skip_weight_update=False,
         lora_rank=0,
+        lora_adapter_path=None,
         update_weights_interval=1,
         ci_inject_missing_prefetched_batch_bug=False,
+        starts_inference_engines=True,
+        inference_runtime_mut_state=InferenceRuntimeMutState(),
+    )
+    executor._inference_controller_provider = FakeInferenceTopologyProvider(
+        InferenceRuntimeImmutState(engine_count=2, gpu_count=2)
     )
     executor._output_snapshotter = _RolloutExecutorOutputSnapshotter(args=executor.args)
     executor.data_source = Namespace()
@@ -61,6 +64,7 @@ def _make_executor() -> RolloutExecutor:
     executor._train_parallel_configs_of_model_id = {}
     executor._rollouts_since_publish_of_model_id = defaultdict(int)
     executor.last_get_rollout_id_of_model_id = {}
+    executor._unreleased_store_refs = {}
     executor._eval_lock = asyncio.Lock()
     executor._eval_fleet = None
     executor._metric_checker = None
@@ -350,7 +354,14 @@ class TestRolloutTimerNaming:
             asyncio.gather(executor.get(0, trainer_model_id="a"), executor.get(0, trainer_model_id="b")), timeout=5
         )
 
-        assert sorted(Timer().log_dict()) == ["a/rollout", "b/rollout"]
+        assert sorted(Timer().log_dict()) == [
+            "a/convert_train_data",
+            "a/rollout",
+            "a/store_train_data",
+            "b/convert_train_data",
+            "b/rollout",
+            "b/store_train_data",
+        ]
         assert sorted(logged) == ["a", "b"]
 
     async def test_a_single_policy_run_keeps_the_timer_and_metric_names_it_had(self, monkeypatch):
@@ -367,7 +378,7 @@ class TestRolloutTimerNaming:
 
         await executor.get(0)
 
-        assert list(Timer().log_dict()) == ["rollout"]
+        assert list(Timer().log_dict()) == ["rollout", "convert_train_data", "store_train_data"]
         assert logged == [None]
 
 

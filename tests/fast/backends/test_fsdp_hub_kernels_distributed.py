@@ -9,6 +9,9 @@ from pathlib import Path
 import pytest
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from tests.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=30, suite="stage-b-cpu", labels=["fsdp"])
 
 _SCENARIOS = (
     "success",
@@ -85,7 +88,7 @@ def _worker(rank: int, rendezvous: str, strict: bool) -> None:
                         )
                         patch.setattr(loader, "load_mapping", lambda args, altered=altered: altered)
                     elif scenario == "different_strict":
-                        args.kernel_strict = not strict
+                        args.backend.kernel_strict = not strict
 
                 hub = None
                 try:

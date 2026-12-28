@@ -9,10 +9,11 @@ zero-padded up to 64 or 128) or the TileLang kernel. The backward runs cuDNN's D
 group, d_v = 512) or the TileLang kernel. Both forwards emit the log-sum-exp in log2 space with the sink
 folded in (FlashMLA's is converted); the TileLang backward takes it as is, cuDNN takes it back in natural log
 without the sink, with the indices compacted valid-first. Which kernels run and how the TileLang ones are tiled
-is a SparseAttentionConfig: measured rows live in _TUNED, keyed by (arch major, RoPE tail, TP-local heads);
+is a SparseAttentionConfig: measured rows live in _TUNED, keyed by (CUDA major or ROCm gfx name, RoPE tail, TP-local heads);
 callers may pass their own.
 """
 
+import inspect
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -28,6 +29,13 @@ try:
     from cudnn import DSA as cudnn_dsa
 except ImportError:
     cudnn_dsa = None
+
+# sgl-flash-mla (FlashMLA 2026.09.30+) defaults to its current kernels, whose sparse prefill is SM100-only;
+# its legacy side is the kernel the older flash_mla build ships, and returns the same natural-log LSE
+_FLASH_MLA_HAS_LEGACY = (
+    flash_mla_sparse_fwd is not None and "use_legacy" in inspect.signature(flash_mla_sparse_fwd).parameters
+)
+_FLASH_MLA_LEGACY_ARCH_MAJOR = 9
 
 _LOG2_E = 1.4426950408889634
 _LN_2 = 0.6931471805599453
@@ -76,6 +84,15 @@ _TUNED = {
     ),
     (9, False, 32): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=4),
     (9, False, 64): SparseAttentionConfig(backward_backend="cudnn", backward_split_store=4),
+    # gfx950: carry the measured 256-thread forward and safe 2-way backward store.
+    ("gfx950", True, 8): SparseAttentionConfig(forward_backend="tilelang", backward_stages=1),
+    ("gfx950", True, 16): SparseAttentionConfig(forward_backend="tilelang", backward_stages=1),
+    ("gfx950", True, 32): SparseAttentionConfig(forward_backend="tilelang", backward_stages=1),
+    ("gfx950", True, 64): SparseAttentionConfig(forward_backend="tilelang", backward_stages=1),
+    ("gfx950", False, 8): SparseAttentionConfig(forward_backend="tilelang", backward_stages=1),
+    ("gfx950", False, 16): SparseAttentionConfig(forward_backend="tilelang", backward_stages=1),
+    ("gfx950", False, 32): SparseAttentionConfig(forward_backend="tilelang", backward_stages=1),
+    ("gfx950", False, 64): SparseAttentionConfig(forward_backend="tilelang", backward_stages=1),
 }
 
 # (arch major, heads bucket) where the TileLang backward beat cuDNN at topk <= _SHORT_TOPK (sliding-window layers)
@@ -91,13 +108,17 @@ def _pad_topk_block(indices, multiple: int):
 
 
 def _default_config(q, kv, topk: int, d_v: int) -> SparseAttentionConfig:
-    arch_major = torch.cuda.get_device_capability(q.device)[0]
+    arch_key = (
+        torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
+        if torch.version.hip is not None
+        else torch.cuda.get_device_capability(q.device)[0]
+    )
     heads_per_group = q.shape[2] // kv.shape[2]
     heads_bucket = min(max(8, 1 << (heads_per_group - 1).bit_length()), 64)
-    config = _TUNED.get((arch_major, q.shape[-1] > d_v, heads_bucket), SparseAttentionConfig())
+    config = _TUNED.get((arch_key, q.shape[-1] > d_v, heads_bucket), SparseAttentionConfig())
     flash_mla_supported = (
         flash_mla_sparse_fwd is not None
-        and arch_major in _FLASH_MLA_ARCH_MAJORS
+        and arch_key in _FLASH_MLA_ARCH_MAJORS
         and d_v == 512
         and q.shape[-1] in _FLASH_MLA_HEAD_DIMS
         and kv.shape[2] == 1
@@ -107,13 +128,13 @@ def _default_config(q, kv, topk: int, d_v: int) -> SparseAttentionConfig:
         config = replace(config, forward_backend="tilelang", forward_threads=128 if heads_bucket < 64 else 256)
     cudnn_supported = (
         cudnn_dsa is not None
-        and arch_major in _CUDNN_ARCH_MAJORS
+        and arch_key in _CUDNN_ARCH_MAJORS
         and d_v == 512
         and q.shape[-1] in _CUDNN_HEAD_DIMS
         and kv.shape[2] == 1
         and q.shape[2] > 1
     )
-    is_short_topk = topk <= _SHORT_TOPK and (arch_major, heads_bucket) in _TILELANG_BACKWARD_SHORT_TOPK
+    is_short_topk = topk <= _SHORT_TOPK and (arch_key, heads_bucket) in _TILELANG_BACKWARD_SHORT_TOPK
     if config.backward_backend == "cudnn" and (is_short_topk or not cudnn_supported):
         config = replace(config, backward_backend="tilelang")
     return config
@@ -168,6 +189,12 @@ def _cudnn_backward(q, kv, out, grad_out, indices, lse, attn_sink, sm_scale):
     return dq, grads["dkv"].view(kv.shape), d_sink
 
 
+def _flash_mla_legacy_kwargs(device: torch.device) -> dict:
+    if _FLASH_MLA_HAS_LEGACY and torch.cuda.get_device_capability(device)[0] == _FLASH_MLA_LEGACY_ARCH_MAJOR:
+        return {"use_legacy": True}
+    return {}
+
+
 def _flash_mla_forward(q, kv, indices, attn_sink, sm_scale):
     batch, seq_len, heads, _ = q.shape
     seq_len_kv = kv.shape[1]
@@ -179,7 +206,13 @@ def _flash_mla_forward(q, kv, indices, attn_sink, sm_scale):
         sink = None if attn_sink is None else torch.nn.functional.pad(attn_sink, (0, padded_heads - heads))
     flat_indices = _flat_indices(_pad_topk_block(indices, _FLASH_MLA_TOPK_MULTIPLE), seq_len_kv)
     out, _, lse = flash_mla_sparse_fwd(
-        q, kv.reshape(batch * seq_len_kv, 1, -1), flat_indices.unsqueeze(1), sm_scale, d_v=512, attn_sink=sink
+        q,
+        kv.reshape(batch * seq_len_kv, 1, -1),
+        flat_indices.unsqueeze(1),
+        sm_scale,
+        d_v=512,
+        attn_sink=sink,
+        **_flash_mla_legacy_kwargs(q.device),
     )
     out, lse = out[:, :heads].contiguous(), lse[:, :heads] * _LOG2_E
     if attn_sink is not None:

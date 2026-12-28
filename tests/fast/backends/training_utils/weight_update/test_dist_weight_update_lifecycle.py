@@ -7,9 +7,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 from miles.utils import async_utils
+from miles.utils.args.runtime import TrainerConfig
 
 _UPDATER_MODULE = "miles.backends.training_utils.weight_update.updater"
 _SESSION_MODULE = "miles.backends.training_utils.weight_update.session"
@@ -78,6 +80,9 @@ def _make_updater(
     pause_generation_mode: str = "retract",
     begin_sync_result: bool = True,
     weight_update_ft: bool = False,
+    placement: WeightUpdatePlacement | None = None,
+    yields_rank_local_experts: bool = False,
+    **config_overrides,
 ) -> WeightUpdater:
     begin_sync_versions: list[int] = []
 
@@ -107,16 +112,19 @@ def _make_updater(
         finalize=MagicMock(),
         after_engines_resumed=MagicMock(),
     )
-    iterator = MagicMock()
+    iterator = MagicMock(
+        placement=placement or WeightUpdatePlacement(gather_pp=True),
+        yields_rank_local_experts=yields_rank_local_experts,
+    )
     iterator.iter_hf_weights.return_value = iter([])
-    args = Namespace(
+    args = TrainerConfig.model_construct(
         pause_generation_mode=pause_generation_mode,
         check_lora_weight_equal=False,
-        sglang_speculative_algorithm=None,
         enable_mtp_training=False,
         fully_async=False,
         colocate=True,
         update_weight_transfer_mode="broadcast",
+        **config_overrides,
     )
     with patch(f"{_UPDATER_MODULE}.get_weight_transfer_protocol", return_value=protocol):
         return WeightUpdater(
@@ -213,7 +221,7 @@ class TestWeightUpdateSessionFrame:
         for method in phases:
             assert _engines_called(calls, method) == list(range(_ENGINE_COUNT))
         assert _kwargs_of(calls, "pause_generation") == [{"mode": pause_generation_mode}] * _ENGINE_COUNT
-        assert _kwargs_of(calls, "begin_weight_update") == [{"selector": "all", "sync_base": True}] * _ENGINE_COUNT
+        assert _kwargs_of(calls, "begin_weight_update") == [{"selector": "target", "sync_base": True}] * _ENGINE_COUNT
         assert _kwargs_of(calls, "update_weight_version") == [{"weight_version": "1"}] * _ENGINE_COUNT
 
     def test_in_place_pause_mode_skips_the_flush(self):
@@ -238,8 +246,7 @@ class TestWeightUpdateSessionFrame:
             weight_update_ft=True,
         )
 
-        updater.args.colocate = False
-        updater.args.update_weight_transfer_mode = "p2p"
+        updater.args = updater.args.model_copy(update={"colocate": False, "update_weight_transfer_mode": "p2p"})
         _run(updater)
 
         phases = _PREPARE_PHASES + _FINALIZE_PHASES
@@ -323,7 +330,7 @@ class TestPreparationFailure:
     def test_non_partial_transfers_stop_before_sending(self, failed_method: str, colocate: bool) -> None:
         """A failed preparation must prevent writes to an engine that is not ready."""
         updater = _make_updater(_make_engines([], failing_method=failed_method))
-        updater.args.colocate = colocate
+        updater.args = updater.args.model_copy(update={"colocate": colocate})
         updater._hf_weight_iterator.iter_hf_weights.return_value = iter([{"weight": object()}])
 
         with pytest.raises(RuntimeError, match=f"{failed_method} failed"):
@@ -343,3 +350,31 @@ class TestFinalizationFailure:
             _run(updater)
 
         updater.protocol.after_engines_resumed.assert_not_called()
+
+
+@pytest.mark.parametrize(("enable_mtp_training", "selector"), [(False, "target"), (True, "all")])
+def test_connect_and_the_weight_update_session_cover_the_same_runners(
+    enable_mtp_training: bool, selector: str
+) -> None:
+    calls: list[tuple[int, str, dict]] = []
+    updater = _make_updater(_make_engines(calls))
+    updater.args = updater.args.model_copy(update={"enable_mtp_training": enable_mtp_training})
+    updater.protocol.connect = MagicMock()
+    updater.connect_rollout_engines([], None, None, [])
+    assert updater.protocol.connect.call_args.kwargs["selector"] == selector
+
+    _run(updater)
+    assert [kwargs["selector"] for kwargs in _kwargs_of(calls, "begin_weight_update")] == [selector] * _ENGINE_COUNT
+
+
+@pytest.mark.parametrize("gather_ep,buckets_sent", [(True, 0), (False, 1)])
+def test_a_rank_that_does_not_send_gathered_tensors_still_sends_the_experts_only_it_holds(gather_ep, buckets_sent):
+    """Without the EP gather a bucket on a non-sender rank is that rank's own experts; dropping it would lose them."""
+    updater = _make_updater(_make_engines([]))
+    updater.protocol.is_sender = False
+    updater._hf_weight_iterator.placement = SimpleNamespace(gather_pp=False, gather_ep=gather_ep)
+    updater._hf_weight_iterator.iter_hf_weights.return_value = iter([[("experts.0.weight", MagicMock())]])
+
+    _run(updater, rank=1)
+
+    assert updater.protocol.send_bucket.call_count == buckets_sent

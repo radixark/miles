@@ -127,20 +127,19 @@ def _parallelism(args: ScriptArgs) -> tuple[int, int, int, int]:
 def _sglang_args(args: ScriptArgs) -> str:
     total_gpus = args.num_nodes * args.num_gpus_per_node
     if _is_pruned(args):
-        gpus_per_engine, dp_size, mem_fraction = args.num_gpus_per_node, 2, 0.6
+        gpus_per_engine, attn_dp_size, mem_fraction = args.num_gpus_per_node, 2, 0.6
     else:
         # The 550B does not fit one 8-GPU engine.
-        gpus_per_engine, dp_size, mem_fraction = 32, 4, 0.7
+        gpus_per_engine, attn_dp_size, mem_fraction = 32, 4, 0.7
     assert total_gpus % gpus_per_engine == 0, f"{total_gpus=} must be a multiple of {gpus_per_engine=}"
-    attn_tp = gpus_per_engine // dp_size
+    attn_tp = gpus_per_engine // attn_dp_size
     assert (
-        gpus_per_engine % dp_size == 0 and 8 % attn_tp == 0
-    ), f"attn_tp = {gpus_per_engine}/{dp_size} = {attn_tp} must divide Mamba n_groups=8"
+        gpus_per_engine % attn_dp_size == 0 and 8 % attn_tp == 0
+    ), f"attn_tp = {gpus_per_engine}/{attn_dp_size} = {attn_tp} must divide Mamba n_groups=8"
     return (
         f"--rollout-num-gpus-per-engine {gpus_per_engine} "
         f"--sglang-ep-size {gpus_per_engine} "
-        f"--sglang-dp-size {dp_size} "
-        "--sglang-enable-dp-attention "
+        f"--sglang-attn-dp-size {attn_dp_size} "
         f"--sglang-mem-fraction-static {mem_fraction} "
     )
 

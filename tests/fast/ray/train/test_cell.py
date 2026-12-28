@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 import ray
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.ray.train import conftest as train_conftest
 from tests.fast.ray.train.conftest import (
     RecordingHealthChecker,
@@ -15,7 +16,9 @@ from miles.ray.train import cell as cell_module
 from miles.utils.workers.rpc.client.misc import ServerRestartedError
 from miles.utils.workers.worker_handle import BaseWorkerHandle
 from miles.utils.workers.worker_info import WorkerInfo
-from miles.utils.workers.worker_provider.ray import RayWorkerProvider
+from miles.utils.workers.worker_manager.client import ManagerWorkerProvider
+
+register_cpu_ci(est_time=140, suite="stage-b-cpu", labels=["algorithm", "ft-short"])
 
 pytestmark = pytest.mark.asyncio
 
@@ -40,10 +43,10 @@ class TestInitialState:
     def test_a_cell_refuses_worker_infos_without_callable_handles(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Every described trainer rank must have a handle or the collective would silently omit it."""
 
-        def _no_handles(_provider: RayWorkerProvider, _infos: list[WorkerInfo]) -> dict[str, BaseWorkerHandle]:
+        def _no_handles(_provider: ManagerWorkerProvider, _infos: list[WorkerInfo]) -> dict[str, BaseWorkerHandle]:
             return {}
 
-        monkeypatch.setattr(RayWorkerProvider, "get_handles_of_worker_infos", _no_handles)
+        monkeypatch.setattr(ManagerWorkerProvider, "get_handles_of_worker_infos", _no_handles)
 
         with pytest.raises(AssertionError, match="holds workers that cannot be called"):
             make_cell(actor_count=2)
@@ -204,7 +207,7 @@ class TestAsyncInit:
         cell = make_cell(actor_count=2)
         info = make_indep_dp_info()
 
-        results = await cell.init(indep_dp_info=info, indep_dp_store_addr="10.0.0.9:1234")
+        results = await cell.init(ckpt_load_config=None, indep_dp_info=info, indep_dp_store_addr="10.0.0.9:1234")
 
         assert len(results) == 2
         assert cell.is_alive
@@ -225,7 +228,7 @@ class TestAsyncInit:
         cell = make_cell(actor_count=1, health_checker=checker)
         checker.observe_alive = lambda: cell.is_alive
 
-        await cell.init(indep_dp_info=make_indep_dp_info(), indep_dp_store_addr=None)
+        await cell.init(ckpt_load_config=None, indep_dp_info=make_indep_dp_info(), indep_dp_store_addr=None)
 
         assert checker.start_count == 1
         assert checker.alive_when_started is True
@@ -304,7 +307,7 @@ class TestAsyncInitFailure:
             ray.get(handle.set_fail_methods.remote(["init"]))
 
         with pytest.raises(RuntimeError, match="Injected failure"):
-            await cell.init(indep_dp_info=make_indep_dp_info(), indep_dp_store_addr=None)
+            await cell.init(ckpt_load_config=None, indep_dp_info=make_indep_dp_info(), indep_dp_store_addr=None)
 
         assert not cell.is_alive
         for handle in get_raw_actor_handles(cell):
