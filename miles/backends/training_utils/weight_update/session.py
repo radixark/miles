@@ -86,12 +86,11 @@ def maybe_resume_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUp
     async_utils.wait_futures([updater.submit_client_call("continue_generation") for updater in cell_updaters])
 
 
-def weight_update_selector(*, speculative_algorithm: str | None, enable_mtp_training: bool) -> str:
+def weight_update_selector(*, enable_mtp_training: bool) -> str:
     """Engine runners a weight sync covers. A speculative draft is synced only when the
-    trainer trains its MTP layers (--enable-mtp-training); any other draft keeps its startup weights."""
-    if speculative_algorithm and not enable_mtp_training:
-        return "target"
-    return "all"
+    trainer trains its MTP layers (--enable-mtp-training); any other draft keeps its startup weights.
+    An engine without a draft runs only the target, so both selectors cover the same weights there."""
+    return "all" if enable_mtp_training else "target"
 
 
 def begin_weight_update(
