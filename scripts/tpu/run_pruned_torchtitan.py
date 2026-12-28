@@ -1,19 +1,6 @@
 """Run a pinned, full-width decoder subset through TPU rollout, GRPO and ICI weight transfer.
 
-Use the Miles TPU image with access to the pinned Hugging Face repositories. Set the same
-SGLANG_ADMIN_API_KEY in both shells. Run prepare once, then keep sglang running while train runs
-in the other shell.
-
-Args:
-    --model-name: Policy to prepare, serve and train. Defaults to Qwen3.5-35B-A3B.
-    --recipe: Use two_step for PR validation or smoke for the three-rollout nightly check.
-    --model-dir: Local directory shared by all three commands for model weights.
-    --data-dir: Local directory for the math datasets.
-
-Example:
-    python -m scripts.tpu.run_pruned_torchtitan prepare --model-name Qwen3.5-35B-A3B
-    python -m scripts.tpu.run_pruned_torchtitan sglang --model-name Qwen3.5-35B-A3B --recipe two_step
-    python -m scripts.tpu.run_pruned_torchtitan train --model-name Qwen3.5-35B-A3B --recipe two_step
+Set the same `SGLANG_ADMIN_API_KEY` in both shells; run `prepare`, keep `sglang` running, then run `train`.
 """
 
 from dataclasses import dataclass
@@ -21,7 +8,7 @@ from shlex import quote
 from typing import Literal
 
 import typer
-from scripts.tpu.pruned_checkpoints import checkpoint
+from scripts.tpu.pruned_checkpoints import CHECKPOINTS, checkpoint
 from scripts.tpu.torchtitan_launch import (
     QWEN35_ENGINE_ARGS,
     QWEN35_ENGINE_ENV,
@@ -43,34 +30,39 @@ class PrunedArgs(ScriptArgs):
     recipe: Literal["two_step", "smoke"] = "two_step"
 
     @property
+    def single_file(self) -> bool:
+        return CHECKPOINTS[self.model_name].get("single_file", False)
+
+    @property
     def model(self) -> TitanTpuModel:
-        _, revision = checkpoint(self.model_name)
+        repo, revision = checkpoint(self.model_name)
         qwen = self.model_name.startswith("Qwen3.5-")
+        suffix = repo.rsplit("/", 1)[-1].removeprefix(f"{self.model_name}-").removesuffix("-TPU")
+        # A previous download can leave an index behind even when hf download excludes it.
+        layout = "-single" if self.single_file else ""
         return TitanTpuModel(
-            name=f"{self.model_name}-2layer-{revision[:12]}",
-            titan_model_name="pruned",
+            name=f"{self.model_name}-{suffix}-{revision[:12]}{layout}",
+            titan_model_name="qwen3_5" if qwen else "deepseek_v3",
             titan_model_flavor=self.model_name.removeprefix("Qwen3.5-") if qwen else "671B",
             sglang_args="--ep-size 4 " + (QWEN35_ENGINE_ARGS if qwen else "--attention-backend pallas_tpu_mla "),
             sglang_env=QWEN35_ENGINE_ENV if qwen else "",
-            # The direct tracer binds MLA's derived KV weights across ICI updates.
+            # under the direct tracer the engine refuses weight updates: its programs bind MLA's w_kc and w_vc
             compile_tracer="direct" if qwen else "dynamo",
-            # A pruned policy rarely solves math. A stable reward bit per output gives GRPO varying advantages.
+            # stable hash bit gives GRPO signal on pruned outputs
             rollout_args="--rm-type deterministic_random ",
-            # Shard large expert banks to bound reshapes and FP32 reductions (96.45 GiB for V3/R1 without EP).
-            train_args="--optimizer-cpu-offload --sglang-ep-size 4 "
-            + ("" if self.model_name == "Qwen3.5-35B-A3B" else "--expert-model-parallel-size 4 "),
+            # EP=4 keeps every 4-layer model comfortably inside v7x 2x2x1 HBM
+            train_args="--optimizer-cpu-offload --sglang-ep-size 4 --expert-model-parallel-size 4 ",
         )
 
 
 def _prepare(args: PrunedArgs) -> None:
     repo, revision = checkpoint(args.model_name)
     path = f"{args.model_dir}/{args.model.name}"
-    fp8 = args.model_name.startswith("DeepSeek-")
-    src = f"{path}-fp8" if fp8 else path
-    commands = [f"hf download {repo} --revision {revision} --local-dir {quote(src)}"]
-    if fp8:
-        commands.append(f"python3 -m scripts.tpu.prepare_deepseek_bf16 {quote(src)} {quote(path)}")
-    prepare_model_and_data(args, commands)
+    download = f"hf download {repo} --revision {revision} --local-dir {quote(path)}"
+    if args.single_file:
+        # TorchTitan expects a shard number in every indexed filename. model.safetensors has none.
+        download += " --exclude model.safetensors.index.json"
+    prepare_model_and_data(args, [download])
 
 
 app = typer.Typer()

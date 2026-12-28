@@ -145,7 +145,10 @@ def pack(tensors: list[torch.Tensor]) -> torch.Tensor:
     for tensor, (_, size) in zip(tensors, regions, strict=True):
         assert tensor.dtype.itemsize % 2 == 0, f"cannot pack {tensor.dtype} into 16-bit words"
         words = tensor.detach().reshape(-1).view(torch.int16)
-        pieces += [words, words.new_zeros(size // 2 - words.numel())]
+        pieces.append(words)
+        pad_words = size // 2 - words.numel()
+        if pad_words:
+            pieces.append(words.new_zeros(pad_words))
     # one concatenation: writing each tensor into a slice of a preallocated buffer rewrites the whole buffer per
-    # tensor on TPU
-    return torch.cat(pieces)
+    # tensor on TPU; skipping zero-length pads halves torch.cat arity for aligned weights
+    return pieces[0] if len(pieces) == 1 and pieces[0].storage_offset() == 0 else torch.cat(pieces)
