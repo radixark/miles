@@ -88,6 +88,27 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     # on every exit path the outstanding release lands before the executor's final audit and disposal
     disposer.add(settle_release)
 
+    async def settle_weight_update() -> None:
+        if args.tpu_sync_return_after_d2h:
+            await actor_model.wait_pending_weight_update()
+
+    async def settle_weight_update_on_exit(succeeded: bool) -> None:
+        if not args.tpu_sync_return_after_d2h:
+            return
+        try:
+            await actor_model.wait_pending_weight_update()
+        except Exception:
+            if succeeded:
+                raise
+            logger.exception("Failed to drain pending background weight update during error teardown")
+
+    disposer.add_exit(settle_weight_update_on_exit)
+
+    async def settle_prefetched_rollout(rollout_future):
+        if not args.fully_async:
+            await settle_weight_update()
+        return await rollout_future
+
     async def save_training_model(model, rollout_id, force_sync, save_subdir):
         if args.use_critic and args.offload_train:
             await model.onload()
@@ -134,7 +155,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         # Sync the last generation
         if rollout_data_next_future is not None:
-            rollout_data_curr_ref = await rollout_data_next_future
+            rollout_data_curr_ref = await settle_prefetched_rollout(rollout_data_next_future)
             rollout_data_next_future = None
 
         has_next_rollout = rollout_id + 1 < args.num_rollout
@@ -177,7 +198,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         if not args.fully_async and rollout_data_next_future is not None and checkpointer.save_due(rollout_id):
             # InferenceRolloutFn does not checkpoint in-flight prompts; settle the prefetched rollout so
             # _output_snapshotter captures it alongside the data_source cursor that already drew it.
-            rollout_data_curr_ref = await rollout_data_next_future
+            rollout_data_curr_ref = await settle_prefetched_rollout(rollout_data_next_future)
             rollout_data_next_future = None
         await checkpointer.after_train(rollout_id)
 
@@ -191,7 +212,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         if weight_update_due:
             if not args.fully_async and rollout_data_next_future is not None:
                 # sync generate before update weights to prevent update weight in the middle of generation
-                rollout_data_curr_ref = await rollout_data_next_future
+                rollout_data_curr_ref = await settle_prefetched_rollout(rollout_data_next_future)
                 rollout_data_next_future = None
             await update_weights(
                 args,
@@ -213,6 +234,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await checkpointer.after_update_weights(rollout_id)
 
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout):
+            await settle_weight_update()
             await inference_controller.prepare_eval()
             await eval_dispatcher.dispatch(rollout_id, force=rollout_id == args.num_rollout - 1)
 
@@ -226,6 +248,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_id,
             )
             break
+    await settle_weight_update()
     await settle_release()
 
 

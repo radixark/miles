@@ -284,6 +284,8 @@ class RolloutRelatedConfig(BaseConfig):
                 "on the engine). "
                 "'tpu-sync' transfers local FSDP/EP shards over DCN via google/tpu-sync (Raiden) to "
                 "independent multi-slice sglang-torchtpu engines through /plugin_weight_update. "
+                "'tpu-delta' transfers lossless BF16-to-BF16 gap-byteplane + zstd-1 deltas over direct TCP "
+                "to host-mirror sglang-torchtpu receivers through /plugin_weight_update. "
                 "'http-lora' is LoRA-only: rank 0 hands the adapter to each engine's LoRA load route over "
                 "HTTP (see --http-lora-ship), so the trainer and the engines need not share a vendor, an "
                 "interconnect, or a host. "
@@ -422,9 +424,21 @@ class RolloutRelatedConfig(BaseConfig):
         int,
         Arg(help="Tree broadcast group size for tpu-sync DCN weight transfer."),
     ] = 16
+    tpu_sync_num_groups: A[
+        int,
+        Arg(
+            help=(
+                "Transfer rounds per tpu-sync weight sync, each a contiguous range of layers. An engine stages one "
+                "round's weights in HBM at a time, so more rounds lower its staging peak; a model whose staging does "
+                "not fit next to its weights needs several."
+            )
+        ),
+    ] = 1
     tpu_sync_registration_timeout: A[
         float,
-        Arg(help="Seconds to wait for trainer and rollout units to register with the tpu-sync controller."),
+        Arg(
+            help="Seconds to wait for trainer and rollout units to register with the tpu-sync / tpu-delta controller."
+        ),
     ] = 120.0
     tpu_sync_release_staging_hbm: A[
         bool,
@@ -436,6 +450,17 @@ class RolloutRelatedConfig(BaseConfig):
             ),
         ),
     ] = True
+    tpu_sync_return_after_d2h: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "With train_async.py (with or without --fully-async), return from steady-state tpu-delta weight "
+                "updates right after trainer D2H and HBM release, running encode/send/install in background threads "
+                "overlapped with the next training step. Sync #1 and full re-anchors always run synchronously."
+            ),
+        ),
+    ] = False
 
 
 class RolloutRelatedRolloutOnlyConfig(BaseConfig):
