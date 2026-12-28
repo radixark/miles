@@ -70,6 +70,22 @@ def test_get_topk_fn_preserves_partial_padding():
     torch.testing.assert_close(topk_fn(scores, 3), replayed_top_indices)
 
 
+def test_rollout_rows_wider_than_the_forward_topk_drop_their_padding():
+    # The engine pads every row to the model's top-k width; a context with fewer keys selects fewer.
+    replayed_top_indices = torch.tensor([[3, -1, 1, -1], [-1, -1, -1, -1], [0, 2, -1, -1]], dtype=torch.int32)
+    manager = _make_replay_manager(replayed_top_indices)
+
+    expected = torch.tensor([[3, 1], [-1, -1], [0, 2]], dtype=torch.int32)
+    torch.testing.assert_close(manager.get_replay_indices(3, 2), expected)
+
+
+def test_rollout_rows_with_more_picks_than_the_forward_topk_are_refused():
+    manager = _make_replay_manager(torch.tensor([[3, 1, 0, -1]], dtype=torch.int32))
+
+    with pytest.raises(AssertionError, match="more picks than the 2 this forward selects"):
+        manager.get_replay_indices(1, 2)
+
+
 def _make_routing_replay_manager(top_indices):
     manager = RoutingReplayManager()
     manager.enabled = True
