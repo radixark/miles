@@ -51,6 +51,11 @@ def test_without_mtp_lr_megatron_keeps_its_own_overrides() -> None:
     assert _mtp_lr_overrides(SimpleNamespace(mtp_lr=None), OptimizerConfig(lr=POLICY_LR)) is None
 
 
+def test_matching_the_policy_lr_does_not_split_checkpoint_groups() -> None:
+    """Explicitly using the policy LR must keep the same groups as omitting --mtp-lr."""
+    assert _mtp_lr_overrides(SimpleNamespace(mtp_lr=POLICY_LR), OptimizerConfig(lr=POLICY_LR)) is None
+
+
 class _Layer(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()

@@ -286,7 +286,8 @@ def setup_model_and_optimizer(
 def _mtp_lr_overrides(args: TrainerConfig, config: OptimizerConfig) -> dict[ParamKey, ParamGroupOverride] | None:
     # --mtp-lr: the MTP layers' own peak learning rate. Overrides given to Megatron replace its standard ones
     # (no weight decay on biases and norms, --decoupled-lr), so the MTP override extends them.
-    if args.mtp_lr is None:
+    # An explicit override equal to the policy LR would split groups that have the same checkpoint key.
+    if args.mtp_lr is None or args.mtp_lr == config.lr:
         return None
     return {**get_standard_config_overrides(config), ParamKey(name="*mtp.*"): ParamGroupOverride(max_lr=args.mtp_lr)}
 
