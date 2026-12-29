@@ -1821,7 +1821,7 @@ def test_build_trainer_config_calls_protocol_validate_model_config(tmp_path, sin
         @classmethod
         def validate_model_config(cls, args, model_config):
             seen.append(type(model_config).__name__)
-            if args.titan_model_name == "glm4_moe_lite":
+            if args.backend.titan_model_name == "glm4_moe_lite":
                 raise ValueError("protocol rejected model")
 
         def connect(self, *args, **kwargs):
