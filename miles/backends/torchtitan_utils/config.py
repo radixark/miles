@@ -689,8 +689,16 @@ def build_trainer_config(
             tp_degree=parallelism.tensor_parallel_degree,
         )
     if with_lora:
+        if args.hf_lora_layout is None:
+            raise ValueError(
+                f"{args.backend.titan_model_name} has no HF LoRA layout, so its adapters cannot be served"
+            )
         model = lora.convert_model_config(
-            model, hf_targets=args.hf_lora_targets, rank=args.lora_rank, alpha=args.lora_alpha
+            model,
+            hf_targets=args.hf_lora_targets,
+            layout=args.hf_lora_layout,
+            rank=args.lora_rank,
+            alpha=args.lora_alpha,
         )
     compile_backend = _compile_backend()
     if compile_backend is not None:

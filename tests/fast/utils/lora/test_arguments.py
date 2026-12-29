@@ -168,7 +168,9 @@ def _single_lora_args(**overrides):
 )
 def test_beam_training_refuses_an_adapter_on_the_output_layer(monkeypatch, targets, debug_rollout_only, refused):
     """Beam's trainer would add a head adapter after the logit softcap and SGLang before it, with no error."""
-    hf_config = SimpleNamespace(model_type="beam", to_dict=lambda: {"model_type": "beam"})
+    hf_config = SimpleNamespace(
+        model_type="beam", to_dict=lambda: {"model_type": "beam", "mlp_layer_types": ["dense"]}
+    )
     monkeypatch.setattr(lora_arguments, "load_hf_config", lambda path: hf_config)
     monkeypatch.setattr(lora_arguments, "_resolve_lora_targets", lambda args, config: targets)
     monkeypatch.setattr(

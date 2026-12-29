@@ -403,6 +403,10 @@ _HF_LORA_MODELS = {
     "glm5_next": _HfLoraModelSpec(
         _glm5_next_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True
     ),
+    # dense; the attention output gate (self_attn.gate_proj) stays out until sglang's LoRA serves it
+    "muse_glimmer": _HfLoraModelSpec(
+        _dense_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True
+    ),
     "mimo_v2": _HfLoraModelSpec(_mimo_v2_targets),
     "ergo": _HfLoraModelSpec(_ergo_targets, unembed="output"),
     "beam": _HfLoraModelSpec(
@@ -457,6 +461,14 @@ def get_hf_lora_targets(hf_config: dict) -> HfLoraTargets:
         vocab_size=text_config.get("vocab_size"),
         packed_expert_gate_up_layout=spec.packed_expert_gate_up_layout,
     )
+
+
+def resolve_hf_lora_layout(hf_config: dict) -> list[str] | None:
+    """Every HF projection the model's LoRA layout serves; None for a model without a layout table, which
+    only takes explicit targets."""
+    if hf_config["model_type"] not in _HF_LORA_MODELS:
+        return None
+    return resolve_hf_lora_targets(hf_config, target_modules=list(LORA_TARGET_GROUPS))
 
 
 def unembed_lora_targets(targets: list[str], hf_config: dict) -> list[str]:

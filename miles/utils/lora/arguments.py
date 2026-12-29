@@ -26,6 +26,7 @@ from miles.utils.lora.hf_lora_targets import (
     get_hf_lora_targets,
     has_hf_lora_targets,
     parse_lora_targets,
+    resolve_hf_lora_layout,
     resolve_hf_lora_targets,
 )
 from miles.utils.lora.utils import (
@@ -79,6 +80,7 @@ def validate_lora_args(args):
     if not args.debug_rollout_only:
         assert_unembed_lora_is_supported(args.hf_lora_targets, hf_config.to_dict())
     args.lora_adapter_targets = list(args.hf_lora_targets)
+    args.hf_lora_layout = resolve_hf_lora_layout(hf_config.to_dict())
     if args.lora_adapter_path is not None and not args.debug_rollout_only:
         _validate_megatron_bridge_source(args)
     if args.train_backend == "megatron" and args.megatron_to_hf_mode == "bridge":
