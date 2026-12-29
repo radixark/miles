@@ -56,9 +56,9 @@ class MediaItem:
         """The item at ``rows`` of its sample's processor tensors ``sample_inputs``, its content hashed once."""
         digest = hashlib.blake2b(digest_size=8)
         for key, (start, end) in sorted(rows.items()):
-            data = sample_inputs[key][start:end].detach().cpu().contiguous().reshape(-1)
-            digest.update(key.encode())
-            digest.update(data.view(torch.uint8).numpy().tobytes())
+            tensor = sample_inputs[key][start:end].detach().cpu().contiguous()
+            digest.update(f"{key}:{tensor.dtype}:{tuple(tensor.shape)}:".encode())
+            digest.update(tensor.reshape(-1).view(torch.uint8).numpy().tobytes())
         return cls(placeholder_token_id, placeholder_spans, rows, int.from_bytes(digest.digest(), "little"))
 
     @property
