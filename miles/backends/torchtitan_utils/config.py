@@ -650,7 +650,10 @@ def build_trainer_config(
 
     params_on_device = args.backend.titan_params_on_device
     hf_config = load_hf_config(hf_assets_path)
-    ties_embeddings = hf_text_config(hf_config).tie_word_embeddings
+    # Transformers reads the loaded outer model's flag, including its default. The decoder can disagree.
+    ties_embeddings = getattr(hf_config, "tie_word_embeddings", None)  # config-access-exempt: Muse Glimmer omits it
+    if ties_embeddings is None:
+        ties_embeddings = hf_text_config(hf_config).tie_word_embeddings
     if ties_embeddings and args.backend.pipeline_model_parallel_size > 1:
         raise ValueError(
             "the checkpoint ties lm_head to the embedding, which torchtitan cannot do across pipeline "
