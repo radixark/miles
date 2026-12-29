@@ -76,6 +76,10 @@ class SessionStateV2:
         """Capture the committed tree for collection. Caller holds the lock."""
         return replace(self, tree=self.tree.snapshot())
 
+    def clear(self) -> None:
+        """Break trajectory tree cycles so nodes drop at refcount zero."""
+        self.tree.clear()
+
     def latest(self) -> TrajectoryNode | None:
         """The most recently committed generation (always a leaf), or ``None``
         before the first commit. Its root->node path is the single-chain view."""
@@ -285,7 +289,7 @@ class SessionRegistryV2(SessionRegistry):
         session = self.sessions.pop(session_id, None)
         if session is None:
             raise SessionNotFoundError(f"session not found: session_id={session_id}")
-        session.tree.clear()
+        session.clear()
 
     def compute_mismatch(self, leaf: TrajectoryNode) -> list[dict] | None:
         """Compare *leaf*'s accumulated token IDs against canonical chat template

@@ -112,23 +112,68 @@ async def test_v2_collect_and_delete_reclaim_nodes_without_cyclic_gc_and_trim_he
     core = v2._build_core()
     try:
         sid = await v2._make_session(core, v2._two_turn_records(), v2._ACCUMULATED)
-        node_refs = [weakref.ref(node) for node in core.registry.get_session(sid).tree.nodes]
-        trim_calls: list[bool] = []
-        monkeypatch.setattr(session_core_module, "_trim_libc_heap", lambda: trim_calls.append(True))
+        live_session = core.registry.get_session(sid)
+        live_session.tree.nodes[0].delta_messages.extend(
+            [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]
+        )
+        session_ref = weakref.ref(live_session)
+        node_refs = [weakref.ref(node) for node in live_session.tree.nodes]
+        del live_session
+
+        snapshot_node_refs: list[weakref.ReferenceType] = []
+        session_cls = type(core.registry.get_session(sid))
+        orig_snapshot = session_cls.snapshot
+
+        def tracking_snapshot(self):
+            snap = orig_snapshot(self)
+            snapshot_node_refs.extend(weakref.ref(node) for node in snap.tree.nodes)
+            return snap
+
+        monkeypatch.setattr(session_cls, "snapshot", tracking_snapshot)
+
+        reclaimed_at_trim: list[tuple[bool, bool]] = []
+        monkeypatch.setattr(
+            session_core_module,
+            "_trim_libc_heap",
+            lambda: reclaimed_at_trim.append((session_ref() is None, all(ref() is None for ref in node_refs))),
+        )
 
         was_enabled = gc.isenabled()
         gc.disable()
         try:
             collect_response = await core.collect_samples(sid, max_seq_len=None)
             assert collect_response.status_code == 200
-            assert trim_calls == []
+            assert snapshot_node_refs
+            assert all(ref() is None for ref in snapshot_node_refs)
+            assert reclaimed_at_trim == []
 
             delete_response = await core.delete_session(sid)
             assert delete_response.status_code == 204
-            assert trim_calls == [True]
-            assert all(ref() is None for ref in node_refs)
+            assert reclaimed_at_trim == [(True, True)]
         finally:
             if was_enabled:
                 gc.enable()
+    finally:
+        await core.close()
+
+
+async def test_v1_delete_releases_session_before_trim_heap(monkeypatch):
+    core = v1._build_core()
+    try:
+        sid = await v1._make_session(core, [_make_record([1, 2], [3, 4], [-0.1, -0.2])], [1, 2, 3, 4])
+        session = core.registry.get_session(sid)
+        session_ref = weakref.ref(session)
+        del session
+
+        reclaimed_at_trim: list[bool] = []
+        monkeypatch.setattr(
+            session_core_module,
+            "_trim_libc_heap",
+            lambda: reclaimed_at_trim.append(session_ref() is None),
+        )
+
+        delete_response = await core.delete_session(sid)
+        assert delete_response.status_code == 204
+        assert reclaimed_at_trim == [True]
     finally:
         await core.close()

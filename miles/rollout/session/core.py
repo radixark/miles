@@ -58,6 +58,8 @@ logger = logging.getLogger(__name__)
 
 try:
     _libc_malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
+    _libc_malloc_trim.argtypes = [ctypes.c_size_t]
+    _libc_malloc_trim.restype = ctypes.c_int
 except (OSError, AttributeError):
     _libc_malloc_trim = None
 
@@ -465,7 +467,10 @@ class SessionCore:
             self.registry.remove_session(session_id)
         finally:
             session.lock.release()
-        await self._delete_store_refs(session.store_refs.kept_by_session(samples_received=samples_received))
+        refs_to_delete = session.store_refs.kept_by_session(samples_received=samples_received)
+        del session
+        await self._delete_store_refs(refs_to_delete)
+        del refs_to_delete
         _trim_libc_heap()
         return Response(status_code=204)
 
