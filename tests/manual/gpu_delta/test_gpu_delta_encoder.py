@@ -672,7 +672,7 @@ def test_default_stream_encoder_roundtrips_batch_h2d_threshold(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     monkeypatch.setenv("GPU_DELTA_ENCODER_USE_DEFAULT_STREAM", "1")
-    enc = GpuBatchEncoder(device=torch.device("cuda:0"))
+    enc = gpu_delta_encoder.GpuBatchEncoder(device=torch.device("cuda:0"))
     assert enc.stream.cuda_stream == 0
     tensors = [torch.full((2 * 1024 * 1024,), i & 0xFF, dtype=torch.uint8, pin_memory=True) for i in range(16)]
     encoded = enc.encode_device(tensors)
