@@ -1,6 +1,8 @@
 # Robot use on LIBERO
 
 Train or evaluate a vision model on LIBERO with Miles and CPU MuJoCo.
+Training and evaluation use Miles session server v2. The OpenAI HTTP path stays
+`/v1/chat/completions`. Omit `--use-session-server` from `--extra-args`.
 Run the commands from the root of your Miles checkout.
 
 | Interface | Launcher | Actions | Perception |

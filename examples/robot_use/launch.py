@@ -120,7 +120,10 @@ class Recipe(command_utils.ExecuteTrainConfig):
         seconds = min(self.episode_minutes, self.eval_episode_minutes) * 60
         if seconds < 1 or any(x is not None and x < 1 for x in workers + limits):
             raise ValueError("LIBERO requires positive call, time, token and worker limits")
-        # Session v1 truncates at collection. The engine must enforce the same limit at generation.
+        # Bare --use-session-server selects v1. Do not let extra arguments change the session protocol.
+        if ArgvManipulator.is_defined(extra, "--use-session-server"):
+            raise ValueError("Robot launchers select session v2. Omit --use-session-server from --extra-args.")
+        # Keep the engine and collection limits aligned, including for multimodal observations.
         for flag in ("--max-seq-len", "--sglang-context-length"):
             if int(ArgvManipulator.get_effective(extra, flag) or self.context_length) != self.context_length:
                 raise ValueError(f"{flag} conflicts with --context-length. Use --context-length to set both limits.")
@@ -246,7 +249,7 @@ def execute(args: Recipe, script: str):
     agent = (
         "--custom-generate-function-path examples.robot_use.generate.generate "
         "--custom-agent-function-path examples.robot_use.agent.run_agent --custom-agent-function-mode inline "
-        "--custom-rm-path examples.robot_use.agent.success_reward --use-session-server "
+        "--custom-rm-path examples.robot_use.agent.success_reward --use-session-server v2 "
         f"--tito-model {args.profile.tito} --session-server-workers {args.engine_n} "
         f"--input-key prompt --apply-chat-template-kwargs '{template}' --max-seq-len {args.context_length} "
     )

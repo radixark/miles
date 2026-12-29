@@ -47,7 +47,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --custom-agent-function-path examples.robot_use.agent.run_agent
   --custom-agent-function-mode inline
   --custom-rm-path examples.robot_use.agent.success_reward
-  --use-session-server
+  --use-session-server v2
   --tito-model qwen35
   --session-server-workers 4
   --input-key prompt

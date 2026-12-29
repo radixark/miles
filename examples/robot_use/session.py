@@ -1,4 +1,4 @@
-"""Send append-only robot conversations to the Miles session server."""
+"""Send robot conversations through the OpenAI endpoint of Miles session server v2."""
 
 from __future__ import annotations
 

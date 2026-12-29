@@ -27,9 +27,20 @@ def submit(commands, tmp_path):
         call_entrypoint(recipe, "execute", dict(libero_bundles="/tasks", **kwargs), tmp_path)
         argv = shlex.split(commands[-1])
         env = json.loads(ArgvManipulator.get_effective(argv, "--runtime-env-json"))["env_vars"]
-        return argv[argv.index("--") + 1 :], env
+        train_args = argv[argv.index("--") + 1 :]
+        assert ArgvManipulator.get(train_args, "--use-session-server") == ["v2"]
+        return train_args, env
 
     return record
+
+
+@pytest.mark.parametrize("mode", ["train", "eval"])
+@pytest.mark.parametrize(
+    "extra", ["--use-session-server", "--use-session-server v1", "--use-session-server=v1", "--use-session-server=v2"]
+)
+def test_robot_launchers_keep_session_v2(mode, extra):
+    with pytest.raises(ValueError, match="session v2"):
+        pear.ScriptArgs(mode=mode, libero_bundles="/tasks", extra_args=extra)
 
 
 def test_async_capacity_and_optional_cpu_limit(submit):
@@ -194,7 +205,9 @@ def test_fast_rua_uses_the_native_libero_environment(commands, tmp_path):
     args = coder.ScriptArgs(**options)
     assert args.interface == "fast-rua" and args.eval_max_cells is None
     call_entrypoint(coder, "execute", options, tmp_path)
-    env = json.loads(ArgvManipulator.get_effective(shlex.split(commands[-1]), "--runtime-env-json"))["env_vars"]
+    argv = shlex.split(commands[-1])
+    assert ArgvManipulator.get(argv[argv.index("--") + 1 :], "--use-session-server") == ["v2"]
+    env = json.loads(ArgvManipulator.get_effective(argv, "--runtime-env-json"))["env_vars"]
     assert env["RUA_HARNESS_ROOT"] == "/fast/harness"
     assert env["RUA_HARNESS_LIBERO_ENV"] == "/libero/env.sh"
     assert "LIBERO_BUNDLES" not in env
