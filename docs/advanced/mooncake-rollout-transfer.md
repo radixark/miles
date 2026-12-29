@@ -267,6 +267,10 @@ cells each trainer waits for at startup (`--trainer-init-expected-num-cells`). A
 reports this count times the contributing pods per cell. Keeping the startup count fixed
 lets the pool scale without changing the controller template.
 A zero-capacity trainer reports zero segments and can rely on other trainers for storage.
+The deployment identity is an RPC wire contract, so readers ignore unknown fields from
+newer revisions. Upgrading to the revision that introduced replica and segment reporting
+still requires restarting the primary and every trainer deployment together; an earlier
+primary rejects these fields, while the new primary rejects trainers that do not report them.
 
 ## Replay data through the output store
 

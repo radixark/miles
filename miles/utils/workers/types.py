@@ -1,6 +1,6 @@
 from enum import Enum
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 
@@ -86,6 +86,9 @@ def parse_hot_restart(value: str) -> list[HotRestartComponent]:
 
 
 class DeploymentIdentity(FrozenStrictBaseModel):
+    # RPC readers must tolerate fields added by a newer Miles revision.
+    model_config = ConfigDict(extra="ignore")
+
     run_uuid: str
     deploy_component: str
     deploy_instance_id: str | None = None

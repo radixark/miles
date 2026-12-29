@@ -7,9 +7,18 @@ from tests.fast.ray.specs.test_train import (
 )
 
 from miles.utils.object_store_config import mooncake_trainer_segment_env
+from miles.utils.workers.types import DeploymentIdentity
 
 
 class TestTrainerControllerDeploymentIdentity:
+    def test_the_identity_ignores_fields_from_a_newer_revision(self) -> None:
+        """A split RPC reader stays compatible when a later revision extends the identity."""
+        identity = DeploymentIdentity.model_validate(
+            {"run_uuid": "run", "deploy_component": "trainer", "future_wire_field": "value"}
+        )
+
+        assert identity == DeploymentIdentity(run_uuid="run", deploy_component="trainer")
+
     def test_the_identity_records_the_declared_trainer_id(self) -> None:
         """A split trainer controller must identify which trainer entry it serves."""
         capability = _controller_providers()
