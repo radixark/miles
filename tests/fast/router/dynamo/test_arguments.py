@@ -117,6 +117,7 @@ def test_router_and_dynamo_configuration_must_agree(frontend_args, router, confi
     [
         {"rollout_external": True},
         {"fully_async": True, "colocate": True},
+        {"colocate": True, "update_weights_interval": 2},
         {"sglang_router_policy": "manual"},
         {"debug_skip_weight_update": True},
     ],

@@ -62,6 +62,8 @@ def validate_frontend_args(args: Namespace, *, sglang: "SglangConfig") -> None:
         raise ValueError("Dynamo currently supports one model with aggregated SGLang engines")
     if args.fully_async and args.colocate:
         raise ValueError("Dynamo fully-async colocation needs admission deferred until the driver's resume")
+    if args.colocate and args.update_weights_interval > 1:
+        raise ValueError("Dynamo colocation requires --update-weights-interval 1 to readmit workers after offload")
     if args.sglang_router_policy is not None:
         raise ValueError("--sglang-router-policy does not apply to Dynamo; configure frontend.router_mode instead")
     if args.debug_skip_weight_update:

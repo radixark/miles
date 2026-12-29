@@ -230,6 +230,8 @@ class _FakeUpdatableCell:
             worker_type=worker_type,
         )
         self.api_client = api_client
+        self.kv_released = False
+        self.is_uninitialized = False
         self.marked_ready = 0
         self.marked_errored = 0
         self.finished_versions: list[str | None] = []
@@ -1190,10 +1192,12 @@ class TestEnsureCellsReady:
 class TestMemoryLifecycleFanOut:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("split_offload", [False, True])
-    async def test_colocated_dynamo_withdraws_before_offload_and_restores_kv_before_transfer(self, split_offload):
-        srv = _RecordingServer(update_weights=True)
+    async def test_withdraws_before_offload_and_keeps_kv_released_during_transfer(self, split_offload):
+        cell = _FakeUpdatableCell("hash")
+        cell.kv_released = True
+        srv = _RecordingServer({"engine-0": cell}, update_weights=True)
         controller = _make_controller({"default": srv})
-        controller.args = make_args(colocate=True, offload_rollout=True, dynamo_config=object(), ft_components=[])
+        controller.args = make_args(colocate=True, offload_rollout=True, ft_components=[])
         srv.prepare_weight_update = AsyncMock(side_effect=lambda: srv.calls.append(("prepare_weight_update",)))
         srv.onload = AsyncMock(side_effect=lambda tags: srv.calls.append(("restore", tags)))
 
@@ -1206,10 +1210,9 @@ class TestMemoryLifecycleFanOut:
 
         srv.calls.clear()
         info = await controller.start_update_weights()
-        assert srv.calls == [
-            ("prepare_weight_update",),
-            ("restore", [GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_CUDA_GRAPH]),
-        ]
+        assert srv.calls == [("prepare_weight_update",)]
+        assert info.kv_offloaded_cell_ids == {"engine-0"}
+        assert not info[:0].kv_offloaded_cell_ids
         await controller.end_update_weights(
             snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes, failed_cell_ids=[]
         )
@@ -1218,7 +1221,7 @@ class TestMemoryLifecycleFanOut:
     async def test_failed_dynamo_withdrawal_prevents_memory_release_and_restore(self):
         srv = _RecordingServer(update_weights=True)
         controller = _make_controller({"default": srv})
-        controller.args = make_args(colocate=True, offload_rollout=True, dynamo_config=object(), ft_components=[])
+        controller.args = make_args(colocate=True, offload_rollout=True, ft_components=[])
         srv.prepare_weight_update = AsyncMock(side_effect=RuntimeError("withdraw failed"))
 
         with pytest.raises(RuntimeError, match="withdraw failed"):
