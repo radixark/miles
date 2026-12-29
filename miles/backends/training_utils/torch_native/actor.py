@@ -469,7 +469,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
         self.weight_updater.reconnect_if_needed(info)
         print_memory("before update_weights")
         next_version = self._published_weight_version + 1
-        if self.weight_updater.update_weights(weight_version=next_version, export_dir=export_dir):
+        if self.weight_updater.update_weights(
+            weight_version=next_version, export_dir=export_dir, kv_offloaded_cell_ids=info.kv_offloaded_cell_ids
+        ):
             self._published_weight_version = next_version
         print_memory("after update_weights")
 

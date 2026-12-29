@@ -924,7 +924,9 @@ class _RecordingWeightUpdater:
     def verify_engine_version(self, rollout_engines: list[Any], *, weight_version: int) -> None:
         pass
 
-    def update_weights(self, weight_version: int, export_dir: str | None = None) -> None:
+    def update_weights(
+        self, weight_version: int, export_dir: str | None = None, kv_offloaded_cell_ids: frozenset[str] = frozenset()
+    ) -> None:
         assert self.active_receiver_pool is not None
         self.update_weights_calls += 1
 
