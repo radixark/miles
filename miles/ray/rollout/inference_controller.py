@@ -7,7 +7,7 @@ from typing import Any
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
 from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin, InferenceControllerEvalFleet
 from miles.ray.rollout.rollout_server import RolloutServer, create_rollout_servers
@@ -197,6 +197,9 @@ class InferenceController:
     async def _offload(self, tags: list[str] | None):
         await self._health_monitoring_pause(None)
         for srv in self.servers.values():
+            if srv.update_weights:
+                # Withdraw while the worker is still healthy, before releasing any region.
+                await srv.prepare_weight_update()
             await srv.offload(tags=tags)
 
     @requires_lock
@@ -265,6 +268,10 @@ class InferenceController:
                 cell_id: cell.meta.workers_hash for cell_id, cell in srv.normal_server_cells.items()
             },
             receiver_pool=receiver_pool,
+            engine_worker_types=srv.engine_worker_types,
+            kv_offloaded_cell_ids=frozenset(
+                cell_id for cell_id, cell in srv.normal_server_cells.items() if self.args.colocate and cell.kv_released
+            ),
         )
 
     @lock_exempt
@@ -565,12 +572,18 @@ class UpdatableEngines:
     engine_cell_ids: list[str]
     snapshot_cell_id_to_hashes: dict[str, str]
     receiver_pool: str = "rollout"
+    engine_worker_types: list[WorkerType] | None = None
+    kv_offloaded_cell_ids: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         num_engines = len(self.rollout_engines)
         assert (
             len(self.engine_gpu_counts) == len(self.engine_gpu_offsets) == len(self.engine_cell_ids) == num_engines
         ), "Per-engine metadata lists must be aligned with the rollout engines"
+        if self.engine_worker_types is not None:
+            assert (
+                len(self.engine_worker_types) == num_engines
+            ), "engine_worker_types must be aligned with the rollout engines"
         assert len(set(self.engine_cell_ids)) == num_engines, "Each engine must name its own cell"
         assert set(self.snapshot_cell_id_to_hashes) == set(
             self.engine_cell_ids
@@ -588,6 +601,8 @@ class UpdatableEngines:
             engine_cell_ids=cell_ids,
             snapshot_cell_id_to_hashes={c: self.snapshot_cell_id_to_hashes[c] for c in cell_ids},
             receiver_pool=self.receiver_pool,
+            kv_offloaded_cell_ids=self.kv_offloaded_cell_ids.intersection(cell_ids),
+            engine_worker_types=None if self.engine_worker_types is None else self.engine_worker_types[s],
         )
 
 

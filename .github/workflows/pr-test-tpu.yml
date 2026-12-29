@@ -89,8 +89,15 @@ jobs:
           # a +ep suffix trains a MoE with --expert-model-parallel-size 4 (experts split over the trainer's devices);
           # a +opd suffix runs on-policy distillation (--opd, with opd-teacher serving the teacher on devices 6-7)
           declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180 [qwen3_4b+opd]=120)
-          # the map is the one row list: nightly and run-ci-tpu run every row it has
+          # the map is the full nightly row list; PRs skip redundant variants so the suite fits in fewer waves
           all="${!timeout[*]}"
+          pr_rows=""
+          for entry in $all; do
+            case "$entry" in
+              qwen3_4b|qwen3_30b_a3b|qwen3_5:Qwen3.8-27B) ;;
+              *) pr_rows="${pr_rows} ${entry}" ;;
+            esac
+          done
           recipe=smoke
           compile_cache_bucket=""
           case "$EVENT_NAME" in
@@ -101,7 +108,7 @@ jobs:
                   echo "::error::TPU CI cannot run on a fork PR (no cluster credentials); push the branch to radixark/miles"
                   exit 1
                 fi
-                selected="$all"
+                selected="${pr_rows# }"
                 recipe=two_step
                 # sglang-torchtpu's CI bucket, writable by every tpu-ci pod; objects expire after 7 days
                 compile_cache_bucket=sglang-torchtpu-ci-compile-cache

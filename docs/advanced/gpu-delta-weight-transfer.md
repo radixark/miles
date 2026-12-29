@@ -134,11 +134,14 @@ fallback.
 `--update-weight-buffer-size` bounds each canonical input batch; a larger single tensor
 stands alone. An owner's complete compact inner-codec payload must fit in HBM through
 finalization, and host snapshots must fit in RAM; there is no out-of-memory fallback.
-Each owner pins its committed target, the next target and the HF base;
-`GPU_DELTA_KEEP_HF_BASE=0` (development guide) drops the HF base after the first commit,
-and HF-relative publications (engine recovery and `--save-engine-weights-format gpu-delta`
-exports) then read it from `--hf-checkpoint` (keep the default `1` when exporting frequently
-if host RAM permits).
+Each owner backs its rolling committed target and next target with one exact-sized
+contiguous pinned host slab per snapshot (avoiding `CachingHostAllocator` power-of-2
+rounding and coalescing batch H2D uploads). `GPU_DELTA_KEEP_HF_BASE` defaults to `auto`,
+which retains an in-place unpinned copy of the HF base only when periodic
+`--save-engine-weights-format gpu-delta` exports are configured and otherwise recycles the
+startup HF slab after the first commit (keeping two exact pinned slabs total; rare
+replacement recovery then reads `--hf-checkpoint` on demand through a bounded temporary
+staging slab). Set `GPU_DELTA_KEEP_HF_BASE=1` or `0` to override explicitly.
 Inner frames default to 1 MiB (configurable via `GPU_DELTA_FRAME_BYTES` up to 4 MiB); the
 receiver checks actual encoded and decoded lengths against its device limit.
 
