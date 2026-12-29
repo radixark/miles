@@ -3,7 +3,8 @@
 
 Verifies that no ``.tmp`` staging files remain, all shards declared in ``model.safetensors.index.json``
 (or single-file ``model.safetensors``) are present with stable byte sizes, and writes each file atomically
-via ``.<name>.tmp`` -> rename while advising ``POSIX_FADV_DONTNEED`` on flushed destination files.
+via ``.<name>.tmp`` -> rename while syncing written windows with ``fdatasync`` before advising
+``POSIX_FADV_DONTNEED`` so pulled shards are evicted from destination OS page cache.
 
 Usage:
     python tools/pull_hf_ckpt.py \\
@@ -24,6 +25,25 @@ from pathlib import Path
 from typing import Any
 
 CHUNK_BYTES = 4 * 1024 * 1024
+SYNC_WINDOW_BYTES = 64 * 1024 * 1024
+
+
+def _sync_file_data(fd: int) -> None:
+    if hasattr(os, "fdatasync"):
+        os.fdatasync(fd)
+    else:
+        os.fsync(fd)
+
+
+def _drop_page_cache(fd: int, offset: int, nbytes: int) -> None:
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        os.posix_fadvise(fd, offset, nbytes, os.POSIX_FADV_DONTNEED)
+
+
+def _sync_and_drop_page_cache(fd: int, offset: int, nbytes: int) -> None:
+    # Linux POSIX_FADV_DONTNEED ignores dirty pages; sync the written range first so pages are evicted.
+    _sync_file_data(fd)
+    _drop_page_cache(fd, offset, nbytes)
 
 
 def fetch_json(url: str, *, timeout_s: float = 30.0) -> dict[str, Any]:
@@ -91,20 +111,31 @@ def download_file(src_url: str, dst: Path, expected_size: int, *, timeout_s: flo
     if dst.is_file() and dst.stat().st_size == expected_size:
         return
     staging_path = dst.with_name(f".{dst.name}.tmp")
-    with urllib.request.urlopen(src_url, timeout=timeout_s) as response, staging_path.open("wb") as handle:
-        while True:
-            chunk = response.read(CHUNK_BYTES)
-            if not chunk:
-                break
-            handle.write(chunk)
-        handle.flush()
-        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-            os.posix_fadvise(handle.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-    actual_size = staging_path.stat().st_size
-    if actual_size != expected_size:
+    try:
+        with urllib.request.urlopen(src_url, timeout=timeout_s) as response, staging_path.open("wb") as staging_file:
+            fd = staging_file.fileno()
+            written_nbytes = 0
+            synced_offset = 0
+            while True:
+                chunk = response.read(CHUNK_BYTES)
+                if not chunk:
+                    break
+                staging_file.write(chunk)
+                written_nbytes += len(chunk)
+                window_nbytes = written_nbytes - synced_offset
+                if window_nbytes >= SYNC_WINDOW_BYTES:
+                    staging_file.flush()
+                    _sync_and_drop_page_cache(fd, synced_offset, window_nbytes)
+                    synced_offset = written_nbytes
+            staging_file.flush()
+            _sync_and_drop_page_cache(fd, 0, 0)
+        actual_size = staging_path.stat().st_size
+        if actual_size != expected_size:
+            raise RuntimeError(f"Size mismatch for {dst.name}: got {actual_size}, expected {expected_size}")
+        staging_path.replace(dst)
+    except BaseException:
         staging_path.unlink(missing_ok=True)
-        raise RuntimeError(f"Size mismatch for {dst.name}: got {actual_size}, expected {expected_size}")
-    staging_path.replace(dst)
+        raise
 
 
 def pull_checkpoint(
@@ -146,7 +177,8 @@ def pull_checkpoint(
     )
 
     completed_bytes = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
         futures = {
             executor.submit(download_file, url, target, size): (target.name, size)
             for url, target, size in pending_downloads
@@ -162,6 +194,11 @@ def pull_checkpoint(
                     f"{completed_bytes / 1e6 / elapsed_s:.0f} MB/s)",
                     flush=True,
                 )
+    except BaseException:
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
 
     for shard in sorted(expected_shards):
         if not (dst_dir / shard).is_file():

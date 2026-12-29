@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import posixpath
+import stat
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,17 +31,17 @@ def _safe_resolve(root: Path, url_path: str) -> Path | None:
         return resolved_root
     if rel.startswith("..") or "/../" in f"/{rel}/":
         return None
-    target = (resolved_root / rel).resolve()
     try:
+        target = (resolved_root / rel).resolve()
         target.relative_to(resolved_root)
-    except ValueError:
+    except (OSError, RuntimeError, ValueError):
         return None
     return target
 
 
-def _drop_page_cache(fd: int, offset: int, length: int) -> None:
+def _drop_page_cache(fd: int, offset: int, nbytes: int) -> None:
     if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-        os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+        os.posix_fadvise(fd, offset, nbytes, os.POSIX_FADV_DONTNEED)
 
 
 def make_handler(root: Path, max_bytes_per_sec: float) -> type[BaseHTTPRequestHandler]:
@@ -54,15 +55,37 @@ def make_handler(root: Path, max_bytes_per_sec: float) -> type[BaseHTTPRequestHa
 
         def do_GET(self) -> None:
             target = _safe_resolve(resolved_root, self.path.split("?", 1)[0])
-            if target is None or not target.exists():
+            if target is None:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
 
-            if target.is_dir():
+            try:
+                target_stat = target.stat()
+            except OSError:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+
+            if stat.S_ISDIR(target_stat.st_mode):
+                try:
+                    children = sorted(target.iterdir())
+                except OSError:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
                 entries = []
-                for entry in sorted(target.iterdir()):
-                    stat = entry.stat()
-                    entries.append({"name": entry.name, "is_dir": entry.is_dir(), "size": stat.st_size})
+                for entry in children:
+                    try:
+                        resolved_entry = entry.resolve(strict=True)
+                        resolved_entry.relative_to(resolved_root)
+                        entry_stat = resolved_entry.stat()
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+                    entries.append(
+                        {
+                            "name": entry.name,
+                            "is_dir": stat.S_ISDIR(entry_stat.st_mode),
+                            "size": entry_stat.st_size,
+                        }
+                    )
                 body = json.dumps({"entries": entries}).encode()
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/json")
@@ -71,21 +94,35 @@ def make_handler(root: Path, max_bytes_per_sec: float) -> type[BaseHTTPRequestHa
                 self.wfile.write(body)
                 return
 
-            size = target.stat().st_size
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
-            self.end_headers()
-
-            fd = os.open(str(target), os.O_RDONLY)
             try:
+                fd = os.open(str(target), os.O_RDONLY)
+            except PermissionError:
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            except OSError:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+
+            try:
+                file_stat = os.fstat(fd)
+                if not stat.S_ISREG(file_stat.st_mode):
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                size = file_stat.st_size
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+
                 if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_SEQUENTIAL"):
                     os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
                 offset = 0
                 started_at = time.monotonic()
                 while offset < size:
-                    buf = os.pread(fd, CHUNK_BYTES, offset)
+                    read_nbytes = min(CHUNK_BYTES, size - offset)
+                    buf = os.pread(fd, read_nbytes, offset)
                     if not buf:
+                        self.close_connection = True
                         break
                     self.wfile.write(buf)
                     nbytes = len(buf)
@@ -95,6 +132,8 @@ def make_handler(root: Path, max_bytes_per_sec: float) -> type[BaseHTTPRequestHa
                         lag_s = (offset / max_bytes_per_sec) - (time.monotonic() - started_at)
                         if lag_s > 0.005:
                             time.sleep(lag_s)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
             finally:
                 _drop_page_cache(fd, 0, 0)
                 os.close(fd)

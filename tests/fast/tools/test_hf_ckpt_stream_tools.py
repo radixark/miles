@@ -133,8 +133,12 @@ def test_verify_and_stability_wait_reject_incomplete_or_staging_exports(
         assert sizes["model-00002-of-00002.safetensors"] == len(saved_bytes)
 
 
-def test_download_file_cleans_up_staging_file_on_size_mismatch(tmp_path: Path) -> None:
-    """A truncated response must unlink its .tmp file rather than leaving corrupt bytes behind."""
+def test_download_file_cleans_up_staging_file_on_size_mismatch_and_stream_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Truncated responses and mid-stream read exceptions must unlink .tmp rather than leaving partial files."""
+    import tools.pull_hf_ckpt as pull_mod
+
     src_root = tmp_path / "src"
     src_root.mkdir()
     (src_root / "shard.bin").write_bytes(b"abcd")
@@ -146,3 +150,151 @@ def test_download_file_cleans_up_staging_file_on_size_mismatch(tmp_path: Path) -
             download_file(f"{base_url}/shard.bin", dst, expected_size=10)
     assert not dst.exists()
     assert list(dst.parent.iterdir()) == []
+
+    class BrokenStream:
+        def __init__(self) -> None:
+            self._reads = 0
+
+        def __enter__(self) -> BrokenStream:
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            pass
+
+        def read(self, _nbytes: int) -> bytes:
+            self._reads += 1
+            if self._reads == 1:
+                return b"partial-bytes"
+            raise TimeoutError("simulated mid-stream network timeout")
+
+    monkeypatch.setattr(pull_mod.urllib.request, "urlopen", lambda *_a, **_kw: BrokenStream())
+    with pytest.raises(TimeoutError, match="mid-stream"):
+        download_file("http://example.invalid/shard.bin", dst, expected_size=100)
+    assert not dst.exists()
+    assert list(dst.parent.iterdir()) == []
+
+
+def test_download_file_syncs_before_dropping_page_cache_per_window_and_on_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each sync window and final close must flush data to disk before POSIX_FADV_DONTNEED."""
+    import os
+
+    import tools.pull_hf_ckpt as pull_mod
+
+    src_root = tmp_path / "src"
+    src_root.mkdir()
+    payload = b"w" * 24
+    (src_root / "shard.bin").write_bytes(payload)
+    dst = tmp_path / "dst" / "shard.bin"
+    dst.parent.mkdir()
+
+    monkeypatch.setattr(pull_mod, "CHUNK_BYTES", 8)
+    monkeypatch.setattr(pull_mod, "SYNC_WINDOW_BYTES", 16)
+
+    caller_thread = threading.current_thread()
+    events: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(pull_mod, "_sync_file_data", lambda fd: events.append(("sync", fd, 0)))
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+    monkeypatch.setattr(
+        os,
+        "posix_fadvise",
+        lambda fd, offset, nbytes, advice: (
+            events.append((f"fadvise:{advice}", offset, nbytes))
+            if threading.current_thread() is caller_thread
+            else None
+        ),
+        raising=False,
+    )
+
+    with _serve_dir(src_root) as base_url:
+        download_file(f"{base_url}/shard.bin", dst, expected_size=len(payload))
+
+    assert dst.read_bytes() == payload
+    kinds = [kind for kind, _, _ in events]
+    # Window at 16 bytes (sync -> fadvise(0, 16)), then final sync -> fadvise(0, 0).
+    assert kinds == ["sync", "fadvise:4", "sync", "fadvise:4"]
+    assert [(offset, nbytes) for kind, offset, nbytes in events if kind == "fadvise:4"] == [(0, 16), (0, 0)]
+
+
+def test_pull_checkpoint_cancels_queued_shards_on_first_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With workers=1 and multiple pending files, a failure on the first download cancels remaining queued tasks."""
+    import tools.pull_hf_ckpt as pull_mod
+
+    src_root = tmp_path / "src"
+    ckpt = src_root / "hf_step_30"
+    _write_sharded_checkpoint(ckpt)
+    for idx in range(5):
+        (ckpt / f"extra_{idx}.json").write_text("{}")
+    dst = tmp_path / "dst"
+
+    attempted: list[str] = []
+
+    def failing_download(src_url: str, target: Path, expected_size: int, *, timeout_s: float = 900.0) -> None:
+        attempted.append(target.name)
+        raise RuntimeError(f"boom on {target.name}")
+
+    with _serve_dir(src_root) as base_url:
+        monkeypatch.setattr(pull_mod, "download_file", failing_download)
+        with pytest.raises(RuntimeError, match="boom on"):
+            pull_checkpoint(f"{base_url}/hf_step_30", dst, workers=1)
+
+    # Without cancel_futures=True all 9 queued files would execute; with cancellation at most one
+    # already-dequeued worker item can run before shutdown(cancel_futures=True) drains the queue.
+    assert 1 <= len(attempted) <= 2
+    assert list(dst.glob("*.tmp")) == []
+
+
+def test_server_directory_listing_and_streaming_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Listing skips broken/external symlinks and vanished .tmp files; streaming opens before 200 and clamps pread."""
+    import os
+
+    import tools.serve_hf_ckpt_safe as serve_mod
+
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"outside")
+    root = tmp_path / "served"
+    root.mkdir()
+    (root / "good.bin").write_bytes(b"0123456789")
+    (root / "broken_link").symlink_to(root / "does_not_exist")
+    (root / "external_link").symlink_to(outside)
+
+    with _serve_dir(root) as base_url:
+        real_iterdir = Path.iterdir
+        monkeypatch.setattr(
+            Path,
+            "iterdir",
+            lambda self: (
+                [*real_iterdir(self), self / ".vanished_shard.safetensors.tmp"]
+                if self == root.resolve()
+                else real_iterdir(self)
+            ),
+        )
+        listing = json.loads(urllib.request.urlopen(f"{base_url}/", timeout=5).read())["entries"]
+        assert [entry["name"] for entry in listing] == ["good.bin"]
+        monkeypatch.setattr(Path, "iterdir", real_iterdir)
+
+        # Simulate os.open failing with PermissionError: server must return 403 before sending 200 OK headers.
+        real_open = os.open
+        monkeypatch.setattr(os, "open", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")))
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"{base_url}/good.bin", timeout=5)
+        assert exc_info.value.code == 403
+        monkeypatch.setattr(os, "open", real_open)
+
+        # Simulate file growing on disk after fstat: server must clamp os.pread to the advertised Content-Length.
+        real_pread = os.pread
+
+        def growing_pread(fd: int, nbytes: int, offset: int) -> bytes:
+            with (root / "good.bin").open("ab") as extra_writer:
+                extra_writer.write(b"EXTRA_APPENDED_BYTES")
+            return real_pread(fd, nbytes, offset)
+
+        monkeypatch.setattr(serve_mod, "CHUNK_BYTES", 4)
+        monkeypatch.setattr(os, "pread", growing_pread)
+        with urllib.request.urlopen(f"{base_url}/good.bin", timeout=5) as resp:
+            body = resp.read()
+            assert int(resp.headers["Content-Length"]) == 10
+        assert body == b"0123456789"
