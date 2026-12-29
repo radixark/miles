@@ -85,12 +85,8 @@ def convert_samples_to_train_data(
 ):
     """Convert inference generated samples to training data.
 
-    Numeric ``np.ndarray`` fields on ``Sample`` (e.g. ``rollout_routed_experts``) are marked read-only and
-    shared with the rollout output snapshotter. ``custom_convert_samples_to_train_data_func`` and
-    ``custom_reward_post_process_func`` must replace an array attribute with a copy
-    (``sample.x = sample.x.copy()``) rather than mutating it in place, and must not bypass the flag via
-    ``setflags(write=True)`` or in-place writes through ``torch.from_numpy()`` / ``torch.as_tensor()`` (which
-    only emits a warning).
+    Hooks can receive read-only NumPy arrays, including during checkpoint replay. To edit a field, assign
+    a writable copy to the sample first (e.g. ``sample.x = sample.x.copy()``).
     """
     if (f := custom_convert_samples_to_train_data_func) is not None:
         fn_args = compute_custom_function_config(args, args.custom_convert_samples_to_train_data_path)
@@ -396,9 +392,7 @@ def _post_process_rewards(
 ):
     """Post-process sample rewards.
 
-    Numeric ``np.ndarray`` fields on ``Sample`` are read-only and shared with the rollout output snapshotter;
-    ``custom_reward_post_process_func`` must replace arrays (``sample.x = sample.x.copy()``) instead of
-    mutating them in place or bypassing the flag via ``setflags(write=True)`` / ``torch.from_numpy()``.
+    The same read-only array handling as in :func:`convert_samples_to_train_data` applies to reward hooks.
     """
     if (f := custom_reward_post_process_func) is not None:
         fn_args = compute_custom_function_config(args, args.custom_reward_post_process_path)

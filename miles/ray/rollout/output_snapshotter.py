@@ -27,22 +27,15 @@ _SCALAR_LIST_FIELDS = frozenset(
 _IMMUTABLE_SCALAR_TYPES = (bool, int, float, str, bytes)
 
 
-def _has_immutable_base(array: np.ndarray) -> bool:
-    base = array.base
-    while isinstance(base, np.ndarray):
-        if base.flags.writeable:
-            return False
+def _clone_ndarray(array: np.ndarray) -> np.ndarray:
+    """Share only immutable bytes, with a separate ndarray for shape and dtype changes."""
+    base = array
+    while type(base) is np.ndarray and not base.flags.writeable:
         base = base.base
-    return base is None or type(base) is bytes
+    if type(base) is bytes:
+        return array.view()
 
-
-def _freeze_ndarray(array: np.ndarray) -> np.ndarray:
-    """Return a read-only numeric array, sharing standalone owned or immutable-base buffers without copying."""
-    if not array.flags.writeable and _has_immutable_base(array):
-        return array
-    if array.base is None and array.flags.owndata:
-        array.setflags(write=False)
-        return array
+    # Even a read-only owner can have writable views created before its flag changed.
     copied = array.copy()
     copied.setflags(write=False)
     return copied
@@ -58,18 +51,14 @@ def _clone_sample(sample: Any, memo: dict[int, Any]) -> Any:
         if name in _SCALAR_LIST_FIELDS and type(value) is list:
             cloned.__dict__[name] = value.copy()
         elif type(value) is np.ndarray and not value.dtype.hasobject:
-            cloned.__dict__[name] = _freeze_ndarray(value)
+            cloned.__dict__[name] = _clone_ndarray(value)
         else:
             cloned.__dict__[name] = copy.deepcopy(value, memo)
     return cloned
 
 
 def _clone_entry(entry: "_OutputSnapshotEntry") -> "_OutputSnapshotEntry":
-    """Isolate a snapshot entry without deep-walking millions of scalar list elements or copying large arrays.
-
-    Standalone numeric ``np.ndarray`` fields on ``Sample`` (e.g. ``rollout_routed_experts``) are marked read-only in
-    place and shared; views backed by writable buffers and all other mutable fields are copied.
-    """
+    """Isolate a snapshot entry without walking individual scalar list elements or copying immutable buffers."""
     memo: dict[int, Any] = {}
     if type(entry.data) is list:
         data = [_clone_sample(item, memo) for item in entry.data]
@@ -86,18 +75,7 @@ class _RolloutExecutorOutputSnapshotter:
     def capture(
         self, *, trainer_model_id: str | None, rollout_id: int, data: list[Sample], metadata: dict[str, Any]
     ) -> None:
-        """Store an isolated snapshot of a newly generated rollout batch for checkpoint replay.
-
-        Standalone owned numeric ``np.ndarray`` fields on exact ``Sample`` instances (e.g.
-        ``rollout_routed_experts``) are marked read-only in place via ``setflags(write=False)`` and shared
-        zero-copy with the snapshot; views backed by writable buffers are copied and marked read-only. Callers
-        that need to edit such an array must replace the attribute with a copy (e.g.
-        ``sample.x = sample.x.copy()``) rather than mutating it in place.
-
-        Note: NumPy's read-only flag is a convention, not a hard barrier; calling ``setflags(write=True)`` or
-        writing in place through ``torch.from_numpy()`` / ``torch.as_tensor()`` (which only emits a warning)
-        bypasses it and will corrupt the retained snapshot.
-        """
+        """Capture an isolated batch for checkpoint replay without changing the caller's array flags."""
         key = _OutputSnapshotKey(trainer_model_id=trainer_model_id, rollout_id=rollout_id)
         assert key not in self._snapshots, (
             f"rollout {rollout_id} of trainer model {trainer_model_id} was captured before; "
@@ -114,8 +92,7 @@ class _RolloutExecutorOutputSnapshotter:
     def get(self, *, trainer_model_id: str | None, rollout_id: int) -> "_OutputSnapshotEntry | None":
         """Return an isolated clone of a restored batch for single-use replay, or ``None`` if absent.
 
-        Numeric ``np.ndarray`` fields on exact ``Sample`` instances are likewise read-only and shared with the
-        retained ``REPLAYED`` snapshot under the same replace-on-write convention as :meth:`capture`.
+        Numeric arrays on replayed ``Sample`` instances are read-only. Hooks that edit them must first make a copy.
         """
         if self._args.ci_inject_missing_prefetched_batch_bug:
             assert self._args.ci_test

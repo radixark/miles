@@ -177,8 +177,49 @@ class TestRolloutExecutorOutputSnapshotter:
 
         assert resumed.get(trainer_model_id=None, rollout_id=3).data == [Sample(index=7, tokens=[1])]
 
-    def test_scalar_lists_and_ndarrays_are_isolated_without_copying_owned_arrays(self, tmp_path: Path) -> None:
-        """Scalar lists are shallow-copied; owned numeric arrays are frozen and shared; writable views are copied."""
+    @pytest.mark.parametrize("readonly_owner", [False, True])
+    def test_capture_isolates_owned_arrays_from_existing_writable_views(
+        self, tmp_path: Path, readonly_owner: bool
+    ) -> None:
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
+        expected = np.arange(6, dtype=np.uint8).reshape(2, 1, 3)
+        owner = expected.copy()
+        alias = owner[:, 0, :]
+        if readonly_owner:
+            owner.setflags(write=False)
+        sample = Sample(rollout_routed_experts=owner)
+        snapshotter.capture(trainer_model_id=None, rollout_id=5, data=[sample], metadata={})
+
+        # Marking the owner read-only never revokes write access through an earlier view.
+        alias[0, 0] = 99
+        snapshotter.save(tmp_path)
+        restored = _RolloutExecutorOutputSnapshotter(args=_args())
+        restored.load(tmp_path)
+        replayed = restored.get(trainer_model_id=None, rollout_id=5).data[0]
+        np.testing.assert_array_equal(replayed.rollout_routed_experts, expected)
+        assert owner.flags.writeable == (not readonly_owner)
+
+    def test_sharing_immutable_bytes_keeps_array_shapes_independent(self, tmp_path: Path) -> None:
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
+        experts = np.frombuffer(bytes(range(6)), dtype=np.uint8).reshape(2, 1, 3)
+        sample = Sample(rollout_routed_experts=experts)
+        snapshotter.capture(trainer_model_id=None, rollout_id=5, data=[sample], metadata={})
+        captured = snapshotter._snapshots[(None, 5)].data[0].rollout_routed_experts
+        assert np.shares_memory(captured, experts)
+        experts.shape = (6,)
+        assert captured.shape == (2, 1, 3)
+
+        snapshotter.save(tmp_path)
+        restored = _RolloutExecutorOutputSnapshotter(args=_args())
+        restored.load(tmp_path)
+        replayed = restored.get(trainer_model_id=None, rollout_id=5).data[0]
+        replayed.rollout_routed_experts.shape = (6,)
+        restored.save(tmp_path)
+        resumed = _RolloutExecutorOutputSnapshotter(args=_args())
+        resumed.load(tmp_path)
+        assert resumed.get(trainer_model_id=None, rollout_id=5).data[0].rollout_routed_experts.shape == (2, 1, 3)
+
+    def test_scalar_lists_and_ndarrays_are_isolated(self, tmp_path: Path) -> None:
         snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
         owned = np.arange(6, dtype=np.uint8).reshape(2, 3).copy()
         raw_bytes = np.array([10, 20, 30], dtype=np.int32).tobytes()
@@ -205,14 +246,11 @@ class TestRolloutExecutorOutputSnapshotter:
         )
         snapshotter.capture(trainer_model_id=None, rollout_id=5, data=[sample], metadata={"m": [1]})
 
-        # Owned numeric arrays and bytes-backed read-only views are shared zero-copy and immutable.
         captured = snapshotter._snapshots[(None, 5)].data[0]
-        assert captured.rollout_routed_experts is owned
-        assert not owned.flags.writeable
-        with pytest.raises(ValueError, match="read-only"):
-            owned[0, 0] = 99
-        assert captured.rollout_indexer_topk is bytes_view
-        assert not bytes_view.flags.writeable
+        owned[0, 0] = 99
+        assert not captured.rollout_routed_experts.flags.writeable
+        assert np.shares_memory(captured.rollout_indexer_topk, bytes_view)
+        assert not captured.rollout_indexer_topk.flags.writeable
 
         # Views backed by a writable buffer (even read-only views) are copied and frozen so base writes stay isolated.
         backing[:] = -1.0

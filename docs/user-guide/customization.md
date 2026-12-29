@@ -161,7 +161,7 @@ from the response before grading.
 
 Hook to normalize rewards differently from the default GRPO normalization.
 
-Numeric `np.ndarray` fields on each `Sample` (for example `rollout_routed_experts`) are marked read-only and shared with checkpoint snapshots. To edit an array, replace the attribute with a copy (`sample.x = sample.x.copy()`) rather than mutating it in place. NumPy's read-only flag is a convention only — do not bypass it with `setflags(write=True)` or in-place writes through `torch.from_numpy()` / `torch.as_tensor()` (which only emits a warning).
+See [handling read-only sample arrays](#handling-read-only-sample-arrays) when editing NumPy fields.
 
 ---
 
@@ -274,7 +274,12 @@ def convert_samples_to_train_data(args, samples) -> dict:
     }
 ```
 
-Numeric `np.ndarray` fields on each `Sample` (for example `rollout_routed_experts`) are marked read-only and shared with checkpoint snapshots. To edit an array, replace the attribute with a copy (`sample.x = sample.x.copy()`) rather than mutating it in place. NumPy's read-only flag is a convention only — do not bypass it with `setflags(write=True)` or in-place writes through `torch.from_numpy()` / `torch.as_tensor()` (which only emits a warning).
+#### Handling read-only sample arrays
+
+Reward post-processing and training-data conversion hooks can receive read-only NumPy arrays on a `Sample`,
+including `rollout_routed_experts` during checkpoint replay. To edit the values, first replace the field with
+a writable copy, for example `sample.rollout_routed_experts = sample.rollout_routed_experts.copy()`.
+This also applies before in-place updates through `torch.from_numpy()` or `torch.as_tensor()`.
 
 ---
 
