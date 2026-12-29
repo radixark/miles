@@ -19,7 +19,11 @@ from typing import TYPE_CHECKING, Any
 from sglang.srt.server_args import ServerArgs
 
 from miles.utils.environ import use_legacy_rollout_v1
-from miles.utils.object_store_config import _parse_size, compute_mooncake_store_config
+from miles.utils.object_store_config import (
+    _parse_size,
+    apply_mooncake_handshake_defaults,
+    compute_mooncake_store_config,
+)
 from miles.utils.workers.argv_utils import _record_field_names
 from miles.utils.workers.types import DeployComponent
 
@@ -174,6 +178,7 @@ def sweep_output_store(args: argparse.Namespace) -> int:
     then. Each field of an object is its own key.
     """
     # mooncake ships with SGLang and the Mooncake object store backend; it is not a Miles dependency.
+    apply_mooncake_handshake_defaults()
     from mooncake.store import MooncakeDistributedStore
 
     store = MooncakeDistributedStore()
@@ -194,6 +199,7 @@ def sweep_output_store(args: argparse.Namespace) -> int:
 def connect_output_store(config: dict[str, Any]) -> OutputStore:
     """A client of the output store ``config`` names, for this process."""
     # radix_transfer_plugins ships with SGLang and is not a Miles dependency.
+    apply_mooncake_handshake_defaults()
     from radix_transfer_plugins import OutputStore, create_backend
 
     # This node's address and device, resolved as Miles resolves its own Mooncake client's

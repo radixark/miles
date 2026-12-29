@@ -7,6 +7,23 @@ from typing import Any
 MOONCAKE_MASTER_PORT = 50051
 MOONCAKE_MASTER_ADDRESS_KEY = "master_server_address"
 
+# Mooncake 0.3.13 SocketHandShakePlugin defaults to listen(fd, 128) and a 5 s connect timeout,
+# which overflows at large trainer scale (e.g. 96 ranks x 8 IB HCAs = 768 simultaneous handshakes).
+MOONCAKE_HANDSHAKE_DEFAULTS: dict[str, str] = {
+    "MC_HANDSHAKE_LISTEN_BACKLOG": "4096",
+    "MC_HANDSHAKE_CONNECT_TIMEOUT": "30",
+}
+
+
+def compute_mooncake_handshake_env_vars() -> dict[str, str]:
+    return {key: os.environ.get(key, default) for key, default in MOONCAKE_HANDSHAKE_DEFAULTS.items()}
+
+
+def apply_mooncake_handshake_defaults() -> None:
+    for key, default in MOONCAKE_HANDSHAKE_DEFAULTS.items():
+        os.environ.setdefault(key, default)
+
+
 _GLOBAL_SEGMENT_SIZE_KEY = "global_segment_size"
 _MISSING = object()
 
