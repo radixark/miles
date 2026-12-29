@@ -92,6 +92,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     metadata = {**metadata, "session_server_id": tracer.session_server_id}
 
     agent_metadata = None
+    agent_failed = False
     collect_failed = False
     cancelled = False
     t_start = time.monotonic()
@@ -113,7 +114,11 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         )
         logger.debug(f"{log_prefix} Agent function returned in {time.monotonic()-t_start:.1f}s")
     except Exception as e:
+        agent_failed = True
         logger.warning(f"{log_prefix} Agent function failed: {e}", exc_info=True)
+        if input.evaluation:
+            raise
+
     except BaseException:
         cancelled = True
         raise
@@ -160,6 +165,12 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         return GenerateFnOutput(samples=[sample] if use_v2 else sample)
 
     samples = result.samples
+    if agent_failed:
+        # Partial model calls from a failed agent are not a completed episode.
+        # Skip reward dispatch and let the buffer retry the whole prompt group.
+        for sample in samples:
+            sample.status = Sample.Status.ABORTED
+            sample.reward = None
     if use_v2:
         try:
             session_rollout_metrics = _validated_session_rollout_metrics(result.session_metadata, tracer.session_id)

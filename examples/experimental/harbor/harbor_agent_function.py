@@ -74,10 +74,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from aenv_cli import preflight_aenv
 
 from miles.rollout.agentic.credentials import PROVIDER_CREDENTIALS, resolve_provider, resolve_provider_api_key
 from miles.rollout.agentic.session import openai_session_url
+
+if __package__:
+    from .aenv_cli import preflight_aenv
+else:
+    from aenv_cli import preflight_aenv
 
 logger = logging.getLogger(__name__)
 
