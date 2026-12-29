@@ -27,7 +27,9 @@ your permissions. Use only reviewed files and workspaces.
 
 ## Run
 
-Use a fresh Linux process per episode from the Miles root. Set `OV` to a
+Use a fresh Linux process per episode from the Miles root. On minimal Linux
+images, provide `libGL.so.1` (Debian package `libgl1`). The OvStage library
+loads it even for CPU-only replay. Set `OV` to a
 Python 3.12 interpreter with `ovphysx==0.8.1.45833638316`,
 `physx-usd-schemas==25.11.3.46979832480`, `newton-usd-schemas==0.9.0`,
 NumPy and SciPy. For RGB-D, assign one visible GPU and set `WARP` to a
