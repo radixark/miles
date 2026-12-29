@@ -18,9 +18,10 @@ stateless `/generate` interface.
 
 **Media need `--multimodal-token-space-processing`.** With it, a chat request may carry images, audio or video
 parts (data URLs or shared paths). The server writes each item once under `--shared-media-dir`, named by content,
-and stores the path in the session. TITO renders one placeholder per item. The session keeps each turn as the
+and stores the path in the session; with `--inline-media` instead, every item travels and is stored as a base64
+data URL, so no filesystem needs to be shared. TITO renders one placeholder per item. The session keeps each turn as the
 expanded IDs SGLang returned for it, merges the next turn onto them, sets `mm_token_expansion_start_len` to the
-length it keeps, and SGLang expands the placeholders after it. The collected sample carries the expanded tokens and the media paths
+length it keeps, and SGLang expands the placeholders after it. The collected sample carries the expanded tokens and the media references
 (`multimodal_inputs`); the trainer rebuilds the processor inputs from them. Without the flag, a request with
 media is refused with a 400. Needs an SGLang whose chat endpoint keeps the message media of an `input_ids`
 request at `mm_token_expansion_start_len` 0.
@@ -255,8 +256,21 @@ its episode at the limit instead of looping on replies SGLang auto-truncated.
 There is no auto-detection. Pick the family matching your model. Each named
 family resolves a maintainer-verified `FIXED_TEMPLATE` registration from
 `--tito-model` alone. The registration owns the bundled Jinja or
-HuggingFace-native template, fixed template arguments, and the bundled SGLang
-reasoning and tool-call parsers.
+HuggingFace-native template and the fixed template arguments.
+
+Most named families also register their SGLang reasoning and tool-call parsers.
+On the engines it launches, Miles then sets `--sglang-reasoning-parser` and
+`--sglang-tool-call-parser` for you: you can omit the flags, and a value that
+disagrees with the registered one is an error. In these cases Miles sets nothing
+and checks nothing, so set the parsers yourself. Without them the agent receives
+no `tool_calls`, and its episode can end after the first reply:
+
+| Case | What to set |
+|---|---|
+| `kimi25` | `--sglang-reasoning-parser kimi_k2 --sglang-tool-call-parser kimi_k2_raw_id` |
+| `inkling` | `--sglang-reasoning-parser inkling --sglang-tool-call-parser inkling` |
+| `default` | Both flags, with the parsers your model needs |
+| Engines Miles does not launch, such as `--rollout-external-engine-addrs` | `--reasoning-parser` and `--tool-call-parser` where you start the engines |
 
 A named family rejects `--chat-template-path` overrides and conflicting fixed
 arguments. Use `--tito-model default` for a custom or checkpoint-native renderer,
@@ -274,9 +288,10 @@ but treat it as best-effort until it passes the checks below.
 | GLM-5.3 / GLM-5.3-Flash (text sessions) | `glm53` |
 | NVIDIA Nemotron 3 Nano / Super / Ultra | `nemotron3` |
 | Kimi K2.5 / K2.6 | `kimi25` / `kimi26` |
+| Kimi K3 / K3.1 | `kimi_k3` |
 | MiniMax M2.5 / M2.7 | `minimax_m25` / `minimax_m27` |
 | DeepSeek-V3.2 / V4 / V4.1 | `deepseekv32` / `deepseekv4` / `deepseekv41` |
-| Inkling / Inkling-Small | `inkling` |
+| Inkling / Inkling-Small / Inkling2 | `inkling` |
 | Unregistered model or custom template (best-effort) | `default` |
 
 More model families and verification history live in
@@ -327,7 +342,7 @@ The GPU check runs three rollout steps:
 
 - **Spec rollout.** After a tool call, it appends each role the family can
   append; after a reply to a prompt that asks for no tool (sent with
-  `tool_choice: "none"` as a guard), it appends a `tool` message. Each gets the
+  `tool_choice: "none"` as a guard when the family supports it), it appends a `tool` message. Each gets the
   status the continuation roles decide, 200 or 400. It also rolls back twice,
   appends a `system` message and injects `assistant` messages where the family
   accepts them. Accepted turns must show no special-token or non-assistant

@@ -14,6 +14,7 @@ from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator import (
@@ -42,6 +43,35 @@ class TestWeightUpdatePlacement:
         full = WeightUpdatePlacement(gather_pp=True)
         assert resolve_placement(keep_pp, full) == full
         assert resolve_placement(full, keep_pp) == full
+
+    @pytest.mark.parametrize(
+        "forced,spreads",
+        [
+            (WeightUpdatePlacement(gather_pp=False, spread_across_replicas=True), True),
+            (WeightUpdatePlacement(gather_pp=False), False),
+            (None, False),
+        ],
+    )
+    def test_gathered_tensors_are_spread_only_by_an_iterator_that_can(self, forced, spreads):
+        required = WeightUpdatePlacement(gather_pp=False, spread_across_replicas=True)
+
+        assert resolve_placement(required, forced).spread_across_replicas is spreads
+
+    def test_an_iterator_that_can_spread_does_not_unless_required(self):
+        forced = WeightUpdatePlacement(gather_pp=False, spread_across_replicas=True)
+
+        assert not resolve_placement(WeightUpdatePlacement(gather_pp=False), forced).spread_across_replicas
+
+    def test_resolve_joins_gather_fsdp_and_updates_is_full_gather(self):
+        local_fsdp = WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
+        assert not local_fsdp.is_full_gather
+        assert not WeightUpdatePlacement(gather_pp=True, gather_fsdp=False).is_full_gather
+        full = WeightUpdatePlacement(gather_pp=True)
+        assert full.is_full_gather
+        assert resolve_placement(local_fsdp, full) == full
+        assert resolve_placement(local_fsdp, WeightUpdatePlacement(gather_pp=False)) == WeightUpdatePlacement(
+            gather_pp=False
+        )
 
 
 class _StubIterator(HfWeightIteratorBase):
@@ -121,6 +151,13 @@ def _tower_checkpoint(tmp_path, *, indexed: bool):
         "visual.blocks.0.norm1.weight": torch.full((3,), 2.0),
         "model.visual.merger.bias": torch.full((1,), 3.0),
         "audio.encoder.weight": torch.full((2,), 4.0),
+        # DeepSeek-V4.1: the tower, the aligner, the span vectors, and the per-layer image routing bias are frozen;
+        # the text routing bias is trained and owned by Megatron.
+        "vision.blocks.0.attn.wqkv.weight": torch.full((2,), 5.0),
+        "aligner.w1.bias": torch.full((2,), 6.0),
+        "image_start": torch.full((2,), 7.0),
+        "layers.0.ffn.gate.bias_vl": torch.full((2,), 8.0),
+        "layers.0.ffn.gate.bias": torch.full((2,), 9.0),
     }
     save_file(tensors, str(tmp_path / "model-00001-of-00001.safetensors"))
     if indexed:
@@ -142,8 +179,12 @@ def test_only_tower_keys_stream_with_or_without_an_index(tmp_path):
         with patch(f"{_TOWERS_MODULE}.current_platform.current_device", return_value=torch.device("cpu")):
             units = list(checkpoint_towers.iter_checkpoint_tower_units(ckpt, materialize=True))
         assert _tower_names(units) == [
+            "aligner.w1.bias",
             "audio.encoder.weight",
+            "image_start",
+            "layers.0.ffn.gate.bias_vl",
             "model.visual.merger.bias",
+            "vision.blocks.0.attn.wqkv.weight",
             "visual.blocks.0.norm1.weight",
         ]
         assert torch.equal(

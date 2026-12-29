@@ -132,7 +132,6 @@ class TestConfigToArgv:
             rollout_indexer_topk_num_streams=None,
             replay_layer_splits=[],
             use_sampling_support_replay=False,
-            sglang_speculative_algorithm=None,
             num_layers=None,
             moe_router_topk=None,
             save_debug_trajectory_data=None,
@@ -140,6 +139,8 @@ class TestConfigToArgv:
             lora_adapter_path=None,
             lora_train_only=False,
             use_session_server="v2",
+            session_server_auth=True,
+            session_server_auth_token_file="/run/secrets/session-token",
             session_message_matcher="strict",
             pause_generation_mode=None,
             session_sample_picker_path="miles.rollout.session.v2.picker_hub.drop_same_prompt_retries",
@@ -150,6 +151,7 @@ class TestConfigToArgv:
             output_store_backend_config={"master_server_address": "10.0.0.1:50051", "local_hostname": None},
             multimodal_token_space_processing=True,
             shared_media_dir="/shared/media",
+            inline_media=False,
         )
         assert parse_config_argv(SessionServerConfig, config_to_argv(session_config)) == session_config
 

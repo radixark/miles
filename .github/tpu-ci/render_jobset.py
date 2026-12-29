@@ -22,6 +22,7 @@ def render(
     true_on_policy: bool,
     fp8: bool,
     ep: bool,
+    opd: bool,
     recipe: str,
     compile_cache_bucket: str,
     queue: str,
@@ -64,6 +65,7 @@ def render(
                     {"name": "TRUE_ON_POLICY", "value": str(true_on_policy).lower()},
                     {"name": "FP8", "value": str(fp8).lower()},
                     {"name": "EP", "value": str(ep).lower()},
+                    {"name": "OPD", "value": str(opd).lower()},
                     {"name": "RECIPE", "value": recipe},
                     # gated checkpoints; optional so the pod still starts without the secret
                     {
@@ -153,6 +155,9 @@ def main() -> None:
     parser.add_argument(
         "--ep", choices=["true", "false"], default="false", help="train with --expert-model-parallel-size 4"
     )
+    parser.add_argument(
+        "--opd", choices=["true", "false"], default="false", help="run on-policy distillation (--opd and opd-teacher)"
+    )
     parser.add_argument("--recipe", default="smoke")
     parser.add_argument("--compile-cache-bucket", default="", help="GCS bucket for the trainer's compile cache")
     parser.add_argument("--queue", default="tpu-prgate-1h", help="Kueue LocalQueue in the tpu-ci namespace")
@@ -169,6 +174,7 @@ def main() -> None:
         true_on_policy=args.true_on_policy == "true",
         fp8=args.fp8 == "true",
         ep=args.ep == "true",
+        opd=args.opd == "true",
         recipe=args.recipe,
         compile_cache_bucket=args.compile_cache_bucket,
         queue=args.queue,

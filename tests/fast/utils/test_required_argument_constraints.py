@@ -39,14 +39,6 @@ class TestRequiredArgumentConstraints:
 
         assert args.balance_by_flops and args.use_dynamic_batch_size
 
-    @pytest.mark.parametrize("transfer", ["p2p", "disk-delta"])
-    def test_partial_weight_transfers_reject_disaggregated_prefill_before_storage_setup(self, transfer: str) -> None:
-        """Unsupported PD transfers fail on topology before disk paths or checkpoint assets are accessed."""
-        args = _parse_megatron_args(["--update-weight-transfer-mode", transfer, "--prefill-num-servers", "1"])
-
-        with pytest.raises(AssertionError, match="has not been tested when PD is enabled"):
-            miles_validate_args(args)
-
     @pytest.mark.parametrize("dispatcher", ["allgather", "alltoall"])
     def test_variable_length_training_retains_a_compatible_backend_dispatcher(self, dispatcher: str) -> None:
         """Real parsing normalizes incompatible dispatchers before the backend is transported."""

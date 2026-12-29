@@ -35,6 +35,7 @@ from miles.rollout.checkpoint_eval import CheckpointEvalFn, EvalSkip
 from miles.rollout.data_source import RolloutDataResumeMismatch
 from miles.rollout.fully_async_data_buffer import Group
 from miles.rollout.inference_rollout.compatibility import load_rollout_function
+from miles.rollout.on_policy_distillation import wait_teachers_ready
 from miles.utils import object_store, observers
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.custom_view import ImmutableNamespace, compute_custom_function_config
@@ -60,7 +61,7 @@ from miles.utils.output_store.dropped import store_refs_of, take_dropped_refs
 from miles.utils.output_store.plan import StorePlanError
 from miles.utils.simple_checkpointer import atomic_save_folder
 from miles.utils.timer import timer
-from miles.utils.tracking_utils.tracking import init_tracking
+from miles.utils.tracking_utils.tracking import finish_tracking, init_tracking
 from miles.utils.weight_version import assert_samples_weight_version_sane, assert_weight_version_is_published
 from miles.utils.workers.rpc.common.metadata import DedicatedRpcLoopWorker
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider
@@ -117,6 +118,17 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         if self.args.load_debug_rollout_data is None:  # replayed rollouts call no agent function
             await call_agent_preflight_hook(self.args)
 
+    async def wait_teachers_ready(self) -> None:
+        """Block until every OPD teacher server answers /health; a no-op for runs without one."""
+        # a train-only run (a rollout replay among them) scores no rollouts, so it runs without its teacher
+        if self.args.use_opd and self.args.opd_type == "sglang" and not self.args.debug_train_only:
+            await wait_teachers_ready(self.args)
+
+    def _raise_if_disposed(self) -> None:
+        # A sibling startup failure can trigger dispose while this init RPC is still running.
+        if self._disposed:
+            raise RuntimeError("Rollout executor was disposed during initialization")
+
     @init_once
     async def init(self) -> None:
         args = self.args
@@ -125,10 +137,13 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             await resolve_router_addrs(args, router_providers=self._router_providers)
             await wait_session_server_ready(args, provider=self._session_server_provider)
         await self._refresh_inference_runtime_mut_state()
+        self._raise_if_disposed()
 
         # TODO make args immutable
         init_tracking(args, primary=False, router_addr=f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
-        object_store.init_instance(args, contribute_segment=False)
+        await asyncio.to_thread(object_store.init_instance, args, contribute_segment=False)
+        self._raise_if_disposed()
+
         if args.use_output_store:
             store = connect_output_store(output_store_backend_config(args))
             self._delete_store_refs = store.delete_many
@@ -151,7 +166,11 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                 self.eval_generate_rollout = None
             else:
                 fn_args = _compute_rollout_function_config(args, self.args.rollout_function_path)
-                rollout_input = RolloutFnConstructorInput(args=fn_args, data_source=self.data_source)
+                rollout_input = RolloutFnConstructorInput(
+                    args=fn_args,
+                    data_source=self.data_source,
+                    inference_controller_provider=self._inference_controller_provider,
+                )
                 self.generate_rollout = load_rollout_function(rollout_input, self.args.rollout_function_path)
                 if self.args.eval_function_path == self.args.rollout_function_path:
                     # Reuse the instance so train and eval share one state (and stateful
@@ -159,7 +178,11 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                     self.eval_generate_rollout = self.generate_rollout
                 else:
                     fn_args = _compute_rollout_function_config(args, self.args.eval_function_path)
-                    eval_input = RolloutFnConstructorInput(args=fn_args, data_source=self.data_source)
+                    eval_input = RolloutFnConstructorInput(
+                        args=fn_args,
+                        data_source=self.data_source,
+                        inference_controller_provider=self._inference_controller_provider,
+                    )
                     self.eval_generate_rollout = load_rollout_function(eval_input, self.args.eval_function_path)
         else:
             self.generate_rollout = load_function(self.args.rollout_function_path)
@@ -189,6 +212,9 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         if self._disposed or self._init_once.state is InitState.NOT_INITED:
             return
         self._disposed = True
+        # This actor is a secondary W&B writer, which uploads its rows in the background and never marks the run
+        # finished. Finish it before the driver kills the actor, or its last rows, the final eval's among them, are lost.
+        finish_tracking()
 
         if self.generate_rollout is not None and not self.use_legacy_rollout_v1:
             await maybe_await(self.generate_rollout.dispose())
@@ -457,13 +483,16 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     # TODO the train and eval rollout functions will become one object, so one save/load is enough here
     # async but never awaits: the RPC layer runs sync methods on a thread, and an await-free coroutine is atomic against the rollout coroutines on this loop
-    async def save(self, rollout_id: int, completed_rollout_ids: dict[str, int] | None = None) -> None:
+    async def save(
+        self, rollout_id: int, completed_rollout_ids: dict[str, int] | None = None, *, save_subdir: str | None = None
+    ) -> None:
         assert self.args.save is not None, "the orchestration only saves when --save is set"
 
         self._output_snapshotter.discard_completed(
             completed_rollout_ids={None: rollout_id} if completed_rollout_ids is None else completed_rollout_ids
         )
-        target = compute_rollout_checkpoint_dir(self.args.save, rollout_id=rollout_id)
+        save_root = self.args.save if save_subdir is None else Path(self.args.save) / save_subdir
+        target = compute_rollout_checkpoint_dir(save_root, rollout_id=rollout_id)
         with atomic_save_folder(target) as dir_temp:
             self.data_source.save(dir_temp / _DATA_SOURCE_DIRNAME)
             if not self.use_legacy_rollout_v1:

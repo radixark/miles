@@ -26,6 +26,8 @@ def test_bridge_provider_receives_backend_runtime_options_and_preserves_unset_ov
         decoder_last_pipeline_num_layers=7 if explicit_options else None,
         moe_router_bias_update_rate=0.125 if explicit_options else None,
         moe_aux_loss_coeff=0.25 if explicit_options else None,
+        moe_router_load_balancing_type="seq_aux_loss" if explicit_options else None,
+        moe_z_loss_coeff=0.001 if explicit_options else None,
         fp4="e2m1",
         fp4_param_gather=True,
         first_last_layers_bf16=True,
@@ -37,6 +39,8 @@ def test_bridge_provider_receives_backend_runtime_options_and_preserves_unset_ov
         num_layers_in_last_pipeline_stage=13,
         moe_router_bias_update_rate=0.5,
         moe_aux_loss_coeff=0.75,
+        moe_router_load_balancing_type="global_aux_loss",
+        moe_z_loss_coeff=None,
     )
     same_name_fields = set(vars(args.backend)) - {
         "dsa_kernel_backend",
@@ -47,6 +51,8 @@ def test_bridge_provider_receives_backend_runtime_options_and_preserves_unset_ov
         "moe_aux_loss_coeff",
         "cross_entropy_loss_fusion",
         "cross_entropy_fusion_impl",
+        "moe_router_load_balancing_type",
+        "moe_z_loss_coeff",
         # renamed on the way to the provider, as in core_transformer_config_from_args
         "fp8_param_gather",
         "fp4_param_gather",
@@ -65,6 +71,8 @@ def test_bridge_provider_receives_backend_runtime_options_and_preserves_unset_ov
     assert provider.num_layers_in_last_pipeline_stage == (7 if explicit_options else 13)
     assert provider.moe_router_bias_update_rate == (0.125 if explicit_options else 0.5)
     assert provider.moe_aux_loss_coeff == (0.25 if explicit_options else 0.75)
+    assert provider.moe_router_load_balancing_type == ("seq_aux_loss" if explicit_options else "global_aux_loss")
+    assert provider.moe_z_loss_coeff == (0.001 if explicit_options else None)
     assert provider.dsa_kernel_backend == "cudnn"
 
 
@@ -131,3 +139,15 @@ def test_bridge_provider_sets_every_precision_field() -> None:
     }
 
     assert precision_fields - no_command_line_flag == set(BRIDGE_PRECISION_FIELDS) | {"quant_recipe"}
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_bridge_provider_keeps_its_permute_fusion_unless_turned_off(disabled: bool) -> None:
+    """Bridge MoE providers turn the fused permute on by themselves; Megatron's --moe-permute-fusion has no
+    negative form, so only --no-moe-permute-fusion turns it off, and leaving it out keeps the provider's value."""
+    args = _runtime_args(no_moe_permute_fusion=disabled)
+    provider = SimpleNamespace(experimental_attention_variant="dsv4_hybrid", moe_permute_fusion=True)
+
+    _apply_bridge_runtime_config(provider, args)
+
+    assert provider.moe_permute_fusion is not disabled

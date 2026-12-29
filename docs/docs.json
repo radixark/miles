@@ -167,6 +167,7 @@
         "pages": [
          "models/glm/index",
          "models/glm/glm5-3-flash",
+         "models/glm/glm5-4",
          "models/glm/glm5-3",
          "models/glm/glm5-2",
          "models/glm/glm5",
@@ -247,6 +248,7 @@
        "advanced/p2p-weight-transfer",
        "advanced/mooncake-rollout-transfer",
        "advanced/disaggregated-rollout",
+       "advanced/gpu-delta-weight-transfer",
        "advanced/disk-offload"
       ]
      },
@@ -292,6 +294,7 @@
        "examples/ppo",
        "examples/retool-v2",
        "examples/swe-agent-harbor-docker",
+       "examples/tpu",
        "examples/text-to-sql"
       ]
      },
@@ -438,7 +441,9 @@
      "hardware-platforms/overview",
      "hardware-platforms/nvidia-gpus",
      "hardware-platforms/amd-gpus",
-     "hardware-platforms/google-tpus"
+     "hardware-platforms/mt-gpus",
+     "hardware-platforms/google-tpus",
+     "hardware-platforms/thead-ppus"
     ]
    }
   ]

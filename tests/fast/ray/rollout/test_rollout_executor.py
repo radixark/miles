@@ -639,12 +639,8 @@ class TestGetPhaseTimers:
             rollout_executor_module.event_analyzer, "run_sample_ownership_analysis", lambda *, args: None
         )
         timers = Timer()
-        timers.reset()
         timers.event_sinks.append(lambda name, t0, t1: phases.append((name, t0, t1)))
-        try:
-            pack = await executor.get(rollout_id=7)
-        finally:
-            timers.event_sinks.pop()
+        pack = await executor.get(rollout_id=7)
 
         assert pack.data_ref == shards
         assert [name for name, _t0, _t1 in phases] == ["convert_train_data", "store_train_data"]
@@ -685,7 +681,6 @@ class TestGetPhaseTimers:
             rollout_executor_module.event_analyzer, "run_sample_ownership_analysis", lambda *, args: None
         )
         timers = Timer()
-        timers.reset()
 
         packs = await asyncio.gather(
             executor.get(rollout_id=7, trainer_model_id="policy_a"),

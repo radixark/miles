@@ -76,6 +76,12 @@ The MoE launchers train with every expert on each rank (EP 1). `qwen3_30b_a3b+ep
 `miles/backends/torchtitan_utils/allgather_token_dispatcher.py` dispatches tokens to them, and ICI sync hands engine EP
 rank r trainer rank r's experts. Any MoE launcher takes the `+ep` suffix.
 
+## OPD row
+
+`qwen3_4b+opd` runs Qwen3-4B with `--opd` and an `opd-teacher` server (Qwen3-8B) in the three-job shared slice:
+trainer on devices 0-1, TP4 student engine on 2-5, and TP2 teacher on 6-7. It covers `SGLANG_TPU_ENABLE_PROMPT_LOGPROB`,
+startup teacher readiness (`wait_teachers_ready`), `PaddedRows` with `--use-opd`, and `train/opd_reverse_kl`.
+
 ## One-time setup (cluster admins)
 
 - **Workload Identity Federation.** The provider

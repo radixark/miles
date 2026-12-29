@@ -53,7 +53,6 @@ class _Broken(Observer):
 def install(monkeypatch):
     """Installs observers as if their packages registered entry points; undoes everything they hooked into."""
     monkeypatch.setattr(observers_module, "get_current_node_ip", lambda: "10.0.0.1")
-    sinks_before = list(Timer().event_sinks)
 
     def _install(*observers: Observer) -> Observers:
         SingletonMeta._instances.pop(Observers, None)
@@ -63,7 +62,6 @@ def install(monkeypatch):
 
     yield _install
     SingletonMeta._instances.pop(Observers, None)
-    Timer().event_sinks[:] = sinks_before
     TrajectoryLifecycle().sink = None
 
 

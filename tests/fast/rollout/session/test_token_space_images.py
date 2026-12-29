@@ -233,9 +233,10 @@ def _samples(core, session_id: str, version: str) -> list[Sample]:
     return decode_samples_and_merge_input_sample(reply.body, Sample(), fields=fields).samples
 
 
+@pytest.mark.parametrize("inline", [False, True], ids=["shared", "inline"])
 @pytest.mark.parametrize("version", ["v1", "v2"])
 def test_images_flow_through_the_session_server_in_token_space(
-    version, tokenizer, processor_core, trainer_processor, tmp_path
+    version, inline, tokenizer, processor_core, trainer_processor, tmp_path
 ):
     from miles.backends.training_utils.data.token_space_media_process import (
         compute_multimodal_train_inputs,
@@ -244,7 +245,8 @@ def test_images_flow_through_the_session_server_in_token_space(
 
     pad_id = tokenizer.convert_tokens_to_ids(IMAGE_PAD)
     engine = TokenSpaceEngine(processor_core, tokenizer)
-    core, registry = _make_core(version, tokenizer, engine, tmp_path)
+    media = {"shared_media_dir": None, "inline_media": True} if inline else {}
+    core, registry = _make_core(version, tokenizer, engine, tmp_path, **media)
     session_id = registry.create_session()
     first, second = _data_url(64, 64, (200, 10, 10)), _data_url(96, 64, (5, 5, 5))
 
@@ -264,9 +266,12 @@ def test_images_flow_through_the_session_server_in_token_space(
     start = body2["mm_token_expansion_start_len"]
     assert body2["input_ids"][:start] == engine.prompts[0] + engine.output_ids
     assert body2["input_ids"][start:].count(pad_id) == 1
-    # Both images reach the engine as shared paths, under the media dir, named by content.
+    # Both images reach the engine as shared paths, under the media dir, named by content, or inline as sent.
     paths = _image_urls(body2["messages"])
-    assert len(paths) == 2 and all(path.startswith(str(tmp_path.resolve())) for path in paths)
+    if inline:
+        assert paths == [first, second] and not any(tmp_path.iterdir())
+    else:
+        assert len(paths) == 2 and all(path.startswith(str(tmp_path.resolve())) for path in paths)
     assert _image_urls(body1["messages"]) == paths[:1]
 
     samples = _samples(core, session_id, version)

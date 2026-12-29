@@ -74,6 +74,16 @@ class TestComputeEngineLaunchCmd:
 
         assert parsed.device == "cuda"
 
+    def test_default_device_follows_current_platform(self, monkeypatch):
+        """When --sglang-device is unset, the command uses current_platform.device_type instead of hardcoding cuda."""
+        monkeypatch.setattr(sglang_engine.current_platform, "device_type", "tpu")
+        args = make_engine_args()
+        args.sglang.base_args["device"] = None
+
+        parsed = parse_server_args_argv(shlex.split(_cmd(args=args))[3:])
+
+        assert parsed.device == "tpu"
+
     def test_the_command_launches_sglang_with_the_allocated_addressing(self):
         """The rendered launch_server command carries the addr map."""
         tokens = shlex.split(_cmd())
@@ -105,6 +115,17 @@ class TestComputeEngineLaunchCmd:
         parsed = parse_server_args_argv(shlex.split(cmd)[3:])
         assert parsed.disaggregation_mode == "prefill"
         assert parsed.disaggregation_bootstrap_port == 20090
+        assert parsed.load_balance_method == "round_robin"
+
+    def test_a_prefill_command_preserves_an_explicit_load_balance_method(self):
+        """An explicit CLI --sglang-load-balance-method overrides prefill's default round_robin."""
+        cmd = _cmd(
+            worker_type=WorkerType.PREFILL,
+            args=make_engine_args(sglang_load_balance_method="total_requests"),
+            addr_overrides=dict(disaggregation_bootstrap_port=20090),
+        )
+        parsed = parse_server_args_argv(shlex.split(cmd)[3:])
+        assert parsed.load_balance_method == "total_requests"
 
     def test_the_command_names_the_seed_its_actor_was_given(self):
         """sglang draws its own seed unless the argv names one, so the seed must survive the rendering."""

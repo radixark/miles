@@ -190,6 +190,8 @@ class LaunchCommandContext(WorkerLaunchContext):
     reachable_host: str
     pool_addrs: dict[str, list[NamedHostAndPorts]]
     local_gpu_ids: list[int]
+    # For Kubernetes, all pods of a pool share one command, so each pod fills in its own cell index when it starts.
+    cell_index_in_command: str
 
 
 class BaseCommandSpec(BaseSpec):
