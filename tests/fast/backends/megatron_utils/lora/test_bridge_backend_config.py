@@ -36,6 +36,7 @@ class TestLoraBridgeBackendConfiguration:
             "attention_backend",
             "moe_router_dtype",
             "moe_router_use_torch_mm",
+            "use_fused_weighted_squared_relu",
         ):
             assert vars(provider)[field] == vars(bridge_args.backend)[field]
         assert provider.bias_activation_fusion is True
