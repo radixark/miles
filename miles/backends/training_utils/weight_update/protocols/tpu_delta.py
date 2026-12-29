@@ -409,9 +409,12 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             args.pipeline_model_parallel_size == 1
         ), "tpu-delta weight transfer does not support pipeline parallelism yet."
         assert not args.enable_mtp_training, "tpu-delta weight transfer does not support MTP yet."
-        if args.titan_fp8_recipe is not None:
+        # --titan-fp8-recipe keeps BF16 parameters, so the wire stays BF16; the FP8 engines it trains against
+        # take a BF16 delta only through the layered reload
+        if args.titan_fp8_recipe is not None and os.environ.get(_LAYERED_RELOAD_ENV) != "1":
             raise ValueError(
-                "tpu-delta supports BF16-to-BF16 weight sync only; disable --titan-fp8-recipe or use tpu-sync"
+                f"tpu-delta with --titan-fp8-recipe needs FP8 engines with the layered reload: set "
+                f"{_LAYERED_RELOAD_ENV}=1 on every host, or use tpu-sync"
             )
         if importlib.util.find_spec("zstandard") is None:
             raise ImportError("tpu-delta requires the 'zstandard' package to be installed")
@@ -437,7 +440,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         self._seen_names.clear()
         with agree_on_failure_context(context="[tpu-delta] check engine dtype"):
             if dist.get_rank() == 0:
-                _assert_engines_serve_bf16(self.cell_updaters_of_cell_id)
+                _assert_engines_serve_bf16(
+                    self.cell_updaters_of_cell_id, require_fp8=self.args.titan_fp8_recipe is not None
+                )
 
     def shutdown(self) -> None:
         self._close_conns()
@@ -876,16 +881,21 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
 _LAYERED_RELOAD_ENV = "SGLANG_TPU_DELTA_LAYERED_RELOAD"
 
 
-def _assert_engines_serve_bf16(cell_updaters_of_cell_id: dict) -> None:
+def _assert_engines_serve_bf16(cell_updaters_of_cell_id: dict, *, require_fp8: bool = False) -> None:
     for cell_id, updater in cell_updaters_of_cell_id.items():
         server_info = updater.submit_client_call("get_server_info").result()
         if server_info is None:
             raise RuntimeError(f"tpu-delta could not read get_server_info() from cell {cell_id}")
         quantization = server_info.get("quantization")
+        # --titan-fp8-recipe trains the W8A8 FP8 forward the engine serves; a BF16 engine samples from another policy
+        if require_fp8 and quantization != "fp8":
+            raise ValueError(
+                f"--titan-fp8-recipe trains with W8A8 FP8 linears, but cell {cell_id} serves --quantization "
+                f"{quantization}; launch it with --quantization fp8 --tpu-fp8-runtime channelwise"
+            )
         # an FP8 engine with layered reload re-quantizes each layer from its BF16 host mirror: the wire stays BF16
-        if quantization == "fp8" and os.environ.get(_LAYERED_RELOAD_ENV) == "1":
-            continue
-        if quantization is not None:
+        layered_fp8 = quantization == "fp8" and os.environ.get(_LAYERED_RELOAD_ENV) == "1"
+        if quantization is not None and not layered_fp8:
             raise ValueError(
                 f"tpu-delta requires unquantized BF16 rollout engines, but cell {cell_id} serves "
                 f"--quantization {quantization!r} (FP8 engines need {_LAYERED_RELOAD_ENV}=1 on every host)"

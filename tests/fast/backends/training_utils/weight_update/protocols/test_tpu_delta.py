@@ -195,8 +195,14 @@ def test_factory_and_validate_args() -> None:
         UpdateWeightTpuDelta.validate_args(_args(colocate=True))
     with pytest.raises(AssertionError, match="LoRA"):
         UpdateWeightTpuDelta.validate_args(_args(lora_rank=8))
-    with pytest.raises(ValueError, match="BF16-to-BF16"):
-        UpdateWeightTpuDelta.validate_args(_args(titan_fp8_recipe="rowwise"))
+
+
+def test_validate_args_takes_fp8_recipe_only_with_layered_reload(monkeypatch) -> None:
+    monkeypatch.delenv("SGLANG_TPU_DELTA_LAYERED_RELOAD", raising=False)
+    with pytest.raises(ValueError, match="SGLANG_TPU_DELTA_LAYERED_RELOAD=1"):
+        UpdateWeightTpuDelta.validate_args(_args(titan_fp8_recipe="rowwise_with_gw_hp"))
+    monkeypatch.setenv("SGLANG_TPU_DELTA_LAYERED_RELOAD", "1")
+    UpdateWeightTpuDelta.validate_args(_args(titan_fp8_recipe="rowwise_with_gw_hp"))
 
 
 def test_speculation_check_rejects_tpu_delta_per_group_override() -> None:
@@ -529,3 +535,16 @@ def test_fp8_engines_pass_only_with_layered_reload(monkeypatch) -> None:
     _assert_engines_serve_bf16(fp8)
     with pytest.raises(ValueError, match="quantization 'awq'"):
         _assert_engines_serve_bf16({"c0": _ServerInfo({"quantization": "awq", "dtype": "bfloat16"})})
+
+
+def test_fp8_recipe_requires_fp8_engines(monkeypatch) -> None:
+    monkeypatch.setenv("SGLANG_TPU_DELTA_LAYERED_RELOAD", "1")
+    bf16 = {"c0": _ServerInfo({"quantization": None, "dtype": "bfloat16"})}
+    fp8 = {"c0": _ServerInfo({"quantization": "fp8", "dtype": "bfloat16"})}
+    with pytest.raises(ValueError, match="--quantization None"):
+        _assert_engines_serve_bf16(bf16, require_fp8=True)
+    _assert_engines_serve_bf16(fp8, require_fp8=True)
+    _assert_engines_serve_bf16(bf16)
+    # the dtype check still applies to a layered FP8 engine
+    with pytest.raises(ValueError, match="--dtype 'float16'"):
+        _assert_engines_serve_bf16({"c0": _ServerInfo({"quantization": "fp8", "dtype": "float16"})}, require_fp8=True)
