@@ -11,6 +11,37 @@ from miles.utils.run_uuid import RUN_UUID_LENGTH
 
 class TestCheckpointLoadInputs:
     @pytest.mark.parametrize("no_load_optim", [False, True])
+    @pytest.mark.parametrize("finetune", [False, True])
+    def test_service_adapter_uses_only_the_frozen_actors_weights(
+        self, tmp_path: Path, no_load_optim: bool, finetune: bool
+    ) -> None:
+        base, critic = tmp_path / "base", tmp_path / "critic"
+        for root, step in [(base, 9), (critic, 3)]:
+            root.mkdir()
+            (root / "latest_checkpointed_iteration.txt").write_text(str(step))
+        args = parse_megatron_test_config(
+            "--advantage-estimator",
+            "ppo",
+            "--load",
+            str(base),
+            "--critic-load",
+            str(critic),
+            *(["--finetune"] if finetune else []),
+            *(["--no-load-optim"] if no_load_optim else []),
+        )
+        args = args.model_copy(update={"resolved_adapter_step": 3, "lora_adapter_path": "/run/iter_0000003/adapter"})
+        actor, value = args.raw_megatron.trainers
+        weights = compute_trainer_ckpt_load_config(args, actor)
+        paired = compute_trainer_ckpt_load_config(args, value)
+
+        assert weights.load == str(base)
+        assert weights.finetune and weights.no_load_optim and weights.no_load_rng
+        assert weights.adapter_no_load_optim is no_load_optim
+        assert paired.load == str(critic) and paired.resume_from_ckpt
+        assert not paired.finetune and not paired.no_load_rng
+        assert bool(paired.no_load_optim) is no_load_optim
+
+    @pytest.mark.parametrize("no_load_optim", [False, True])
     def test_checkpoint_creation_changes_runtime_loading_inputs(self, tmp_path: Path, no_load_optim: bool) -> None:
         """A fresh launch loads reference weights while a repeated launch restores saved state."""
         load = tmp_path / "run"

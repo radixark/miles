@@ -57,6 +57,7 @@ from miles.utils.hot_restart import (
     wait_trainers_idle,
     wait_until_worker_not_initialized,
 )
+from miles.utils.lora.utils import resolved_adapter_checkpoint
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook_async
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.workers.backend_capability.base import BackendCapability
@@ -422,6 +423,12 @@ def _resumed_checkpoint_root(args: OrchestratorConfig, rollout_id: int) -> str |
     # (or {save}/trainers/{trainer_id}/iter_N/adapter for a named trainer) has its rollout side in {save}
     if args.lora_adapter_path is None or args.debug_disable_optimizer:
         return args.load
+    if selected := resolved_adapter_checkpoint(args):
+        root, step = selected
+        if step != rollout_id:
+            raise ValueError(f"Adapter step {step} cannot resume rollout {rollout_id}")
+        # If retention removed this attempt, let the executor fail instead of reading the frozen base's cursor.
+        return str(root)
     adapter = Path(args.lora_adapter_path)
     if adapter.name != "adapter" or adapter.parent.name != f"iter_{rollout_id:07d}":
         return args.load

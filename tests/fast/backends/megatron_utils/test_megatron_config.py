@@ -57,6 +57,7 @@ def _make_args(megatron_config: str | None = None, **overrides) -> Namespace:
         eps_clip_high=None,
         save=None,
         load=None,
+        resolved_adapter_step=None,
         advantage_estimator="grpo",
         use_critic=False,
         num_steps_per_rollout=None,

@@ -26,6 +26,9 @@ def _args(
         save=str(save) if save else None,
         load=str(load) if load else None,
         requested_load=str(one) if (one := requested_load or load) else None,
+        resolved_adapter_step=None,
+        lora_adapter_path=None,
+        debug_disable_optimizer=False,
         megatron_config=megatron_config,
         train_backend="megatron",
         enable_sample_ownership_checker=True,
@@ -62,6 +65,32 @@ class TestSnapshotRestoreRoundtrip:
 
         assert (events / "main.jsonl").read_text() == "committed\n"
         assert not (events / "straggler.jsonl").exists()
+
+    @pytest.mark.parametrize("has_events,weights_only", [(True, False), (False, False), (True, True)])
+    @pytest.mark.parametrize("finetune", [False, True])
+    def test_service_adapter_owns_the_event_history_even_when_the_base_has_a_tracker(
+        self, tmp_path: Path, has_events: bool, weights_only: bool, finetune: bool
+    ) -> None:
+        base, attempt, events = tmp_path / "base", tmp_path / "attempt", tmp_path / "events"
+        args = _args(event_dir=events, load=base, finetune=finetune)
+        _write_tracker(base, "9")
+        events.mkdir()
+        (events / "main.jsonl").write_text("base")
+        _snapshot(args, ckpt=base, iteration=9)
+        args.lora_adapter_path = str(attempt / "iter_0000000/adapter")
+        args.resolved_adapter_step = 0
+        args.debug_disable_optimizer = weights_only
+        if has_events:
+            (events / "main.jsonl").write_text("adapter")
+            _snapshot(args, ckpt=attempt, iteration=0)
+        (events / "main.jsonl").write_text("stale")
+
+        event_logger_checkpoint.restore(args)
+
+        if has_events and not weights_only:
+            assert (events / "main.jsonl").read_text() == "adapter"
+        else:
+            _assert_moved_aside(tmp_path, events, stale="stale")
 
     def test_a_named_trainer_restores_from_the_tracker_in_its_own_namespace(self, tmp_path: Path) -> None:
         """Such a run writes every trainer's checkpoints, tracker included, under `<save>/trainers/<trainer_id>/`."""
