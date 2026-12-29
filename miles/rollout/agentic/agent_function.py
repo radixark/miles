@@ -12,6 +12,7 @@ It is a plain subprocess rather than a Ray task because
 import asyncio
 import contextlib
 import ctypes
+import errno
 import logging
 import os
 import pickle
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import threading
 import traceback
+import weakref
 from collections.abc import Awaitable, Callable
 from typing import Any, BinaryIO, NoReturn
 
@@ -131,12 +133,14 @@ class _AgentProcess:
         stdin: asyncio.StreamWriter,
         stdout: asyncio.StreamReader,
         exited: asyncio.Future[int],
+        pidfd: "_Pidfd | None",
     ):
         self._popen = popen
         self.pid = popen.pid
         self.stdin = stdin
         self.stdout = stdout
         self._exited = exited
+        self._pidfd = pidfd
 
     @property
     def returncode(self) -> int | None:
@@ -146,9 +150,14 @@ class _AgentProcess:
         return await asyncio.shield(self._exited)
 
     def send_signal(self, sig: signal.Signals) -> None:
-        # Popen skips a process it has already reaped. While the exit thread is still inside its wait, Popen cannot
-        # check and signals anyway: a pid reused in the moment between the exit and the reap would get it, as with
-        # asyncio's ThreadedChildWatcher.
+        # Through the pidfd until the process is reaped, so a process that took its pid cannot get the signal. The
+        # loop reaps it and closes the pidfd on this thread, the loop's, so the pidfd cannot close in between.
+        if self._pidfd is not None and self._pidfd.fd is not None:
+            signal.pidfd_send_signal(self._pidfd.fd, sig)
+            return
+        # Popen skips a process it has already reaped. Without a pidfd, while the exit thread is still inside its
+        # wait, Popen cannot check and signals anyway: a pid reused in the moment between the exit and the reap would
+        # get it, as with asyncio's ThreadedChildWatcher.
         self._popen.send_signal(sig)
 
 
@@ -175,6 +184,7 @@ async def _start_agent_process(env: dict[str, str]) -> _AgentProcess:
         # connected before the process starts, so a call cancelled here leaves no process behind
         writer, reader, reading = await _open_streams(stdin, stdout)
         popen: subprocess.Popen | None = None
+        pidfd: _Pidfd | None = None
         try:
             popen = subprocess.Popen(
                 [sys.executable, "-c", _CHILD_BOOTSTRAP, str(os.getpid())],
@@ -183,19 +193,26 @@ async def _start_agent_process(env: dict[str, str]) -> _AgentProcess:
                 env=env,
             )
             exited: asyncio.Future[int] = loop.create_future()
-            # a thread per process waits for its exit, as asyncio's ThreadedChildWatcher does
-            threading.Thread(target=_wait_for_exit, args=(popen, loop, exited), daemon=True).start()
+            if (pidfd_number := _open_pidfd(popen.pid)) is not None:
+                pidfd = _Pidfd(pidfd_number)
+                # readable once the process exits, so the loop reaps it without a thread of its own
+                loop.add_reader(pidfd_number, _reap, popen, pidfd, exited)
+            else:
+                # a thread per process waits for its exit, as asyncio's ThreadedChildWatcher does
+                threading.Thread(target=_wait_for_exit, args=(popen, loop, exited), daemon=True).start()
         except BaseException:
             writer.close()
             reading.close()
-            if popen is not None:  # no thread to wait for it, as when the process is at its thread limit
+            if pidfd is not None:
+                pidfd.close()
+            if popen is not None:  # nothing waits for it, as when the process is at its thread limit
                 popen.kill()
                 popen.wait()
             raise
     finally:
         stdin_child.close()
         stdout_child.close()
-    return _AgentProcess(popen, writer, reader, exited)
+    return _AgentProcess(popen, writer, reader, exited, pidfd)
 
 
 async def _open_streams(
@@ -217,6 +234,42 @@ async def _open_streams(
         (reading if reading is not None else stdout).close()
         raise
     return writer, reader, reading
+
+
+def _open_pidfd(pid: int) -> int | None:
+    """A pidfd for ``pid``, or None where there is none: macOS, Linux before 5.3, a sandbox that refuses it."""
+    pidfd_open = getattr(os, "pidfd_open", None)  # config-access-exempt: os.pidfd_open exists only on Linux
+    if pidfd_open is None:
+        return None
+    try:
+        return pidfd_open(pid)
+    except OSError as error:
+        if error.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES):
+            return None
+        raise
+
+
+class _Pidfd:
+    """A process's pidfd: closed once the loop has reaped the process, or once dropped if the loop closed first.
+
+    The rollout's loop runs until its process exits; a caller's own loop can close while an agent process still runs
+    its leftover cleanup. The pidfd then closes with the process's last reference, and ``subprocess`` reaps the
+    process when the next one starts."""
+
+    def __init__(self, fd: int):
+        self.fd: int | None = fd
+        self._close = weakref.finalize(self, os.close, fd)
+
+    def close(self) -> None:
+        self._close()  # closes the fd at most once
+        self.fd = None
+
+
+def _reap(popen: subprocess.Popen, pidfd: _Pidfd, exited: asyncio.Future[int]) -> None:
+    asyncio.get_running_loop().remove_reader(pidfd.fd)
+    returncode = popen.wait()  # readable once the process has exited, so this only reaps it
+    pidfd.close()
+    _set_exit(exited, returncode)
 
 
 def _wait_for_exit(popen: subprocess.Popen, loop: asyncio.AbstractEventLoop, exited: asyncio.Future[int]) -> None:

@@ -2,6 +2,8 @@
 
 import asyncio
 import contextlib
+import errno
+import gc
 import itertools
 import os
 import subprocess
@@ -10,6 +12,7 @@ import textwrap
 import threading
 import time
 import types
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -50,6 +53,24 @@ async def _wait_until_gone(pid: int, timeout_s: float) -> bool:
     while _is_running(pid) and time.monotonic() < deadline:
         await asyncio.sleep(0.1)
     return not _is_running(pid)
+
+
+def _is_reaped(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)  # a zombie still answers
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@pytest.fixture
+def without_pidfds(monkeypatch):
+    """A system that refuses pidfds, as a sandbox can; macOS has none."""
+
+    def refuse(pid: int, flags: int = 0) -> int:
+        raise OSError(errno.ENOSYS, "Function not implemented")
+
+    monkeypatch.setattr(os, "pidfd_open", refuse, raising=False)
 
 
 def test_inline_runs_on_the_calling_process(run):
@@ -147,7 +168,7 @@ def test_a_call_cancelled_while_its_process_starts_leaves_nothing_behind(monkeyp
 
 
 @pytest.mark.filterwarnings("error::ResourceWarning", "error::pytest.PytestUnraisableExceptionWarning")
-def test_a_process_whose_exit_thread_cannot_start_is_killed_and_its_streams_closed(monkeypatch, run):
+def test_a_process_whose_exit_thread_cannot_start_is_killed_and_its_streams_closed(monkeypatch, run, without_pidfds):
     started: list[subprocess.Popen] = []
     real_popen = subprocess.Popen
 
@@ -174,6 +195,91 @@ def test_a_process_whose_exit_thread_cannot_start_is_killed_and_its_streams_clos
         assert await _wait_for_fds(before) == before
 
     run(main())
+
+
+def test_without_pidfds_a_thread_waits_for_each_process(without_pidfds, tmp_path, run):
+    pid_file, cleaned_up = tmp_path / "agent_pid", tmp_path / "cleaned_up"
+
+    async def calls() -> bool:
+        assert (await call_agent_function(stubs.report_pid, mode="subproc"))["ppid"] == os.getpid()
+        # signalled through Popen, as the cancel's SIGTERM is
+        call = asyncio.create_task(
+            call_agent_function(
+                stubs.wait_until_cancelled, mode="subproc", pid_file=str(pid_file), cleaned_up=str(cleaned_up)
+            )
+        )
+        while not pid_file.exists():
+            await asyncio.sleep(0.1)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        return await _wait_until_gone(int(pid_file.read_text()), timeout_s=30)
+
+    assert run(asyncio.wait_for(calls(), timeout=120)), "the cancelled agent never exited"
+    assert cleaned_up.exists(), "the cancelled agent never ran its cleanup"
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="pidfds exist only on Linux")
+def test_running_agent_processes_hold_no_thread_each(tmp_path, run):
+    async def calls() -> tuple[int, int]:
+        await call_agent_function(stubs.report_pid, mode="subproc")  # starts what is started once
+        before = threading.active_count()
+        pid_files = [tmp_path / f"agent_pid_{i}" for i in range(8)]
+        running = [
+            asyncio.create_task(
+                call_agent_function(
+                    stubs.wait_until_cancelled, mode="subproc", pid_file=str(pid_file), cleaned_up=str(tmp_path / "_")
+                )
+            )
+            for pid_file in pid_files
+        ]
+        while not all(pid_file.exists() for pid_file in pid_files):
+            await asyncio.sleep(0.1)
+        during = threading.active_count()
+        for call in running:
+            call.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+        assert all([await _wait_until_gone(int(pid_file.read_text()), timeout_s=30) for pid_file in pid_files])
+        return before, during
+
+    before, during = run(asyncio.wait_for(calls(), timeout=120))
+    assert during == before
+
+
+@pytest.mark.parametrize("pidfds", [True, False], ids=["pidfd", "exit-thread"])
+# dropped while it still runs its cleanup, a process's Popen says so
+@pytest.mark.filterwarnings("ignore:subprocess .* is still running:ResourceWarning")
+def test_a_process_still_running_when_its_loop_closes_leaves_no_fd_open_and_is_reaped(tmp_path, request, run, pidfds):
+    if pidfds and not hasattr(os, "pidfd_open"):
+        pytest.skip("pidfds exist only on Linux")
+    if not pidfds:
+        request.getfixturevalue("without_pidfds")
+    deadline = time.monotonic() + 60
+
+    def collected_until(done: Callable[[], bool]) -> bool:
+        # once its loop has closed, what holds the call's process and pidfd goes with the garbage collector
+        while not done() and time.monotonic() < deadline:
+            gc.collect()
+            time.sleep(0.05)
+        return done()
+
+    # starts what is started once; its loop closes before its process exits, too
+    warm_up = run(call_agent_function(stubs.report_pid, mode="subproc"))["pid"]
+    assert collected_until(lambda: not _is_running(warm_up))
+    gc.collect()
+    before = _open_fds()
+    # the call returns before its process's leftover cleanup ends, and the loop closes with it
+    pid = run(call_agent_function(stubs.leave_cleanup_thread, mode="subproc", marker=str(tmp_path / "m"), delay_s=1.0))
+    assert collected_until(lambda: _open_fds() <= before), "its pidfd or streams stayed open"
+    assert collected_until(lambda: not _is_running(pid)), "the process never finished its cleanup"
+
+    # Without a pidfd its exit thread reaps it; with one, subprocess does when a process starts after it can be
+    # reaped, which can come a moment after it shows as a zombie, while its other threads exit.
+    def reaped_by_the_next_start() -> bool:
+        subprocess.run([sys.executable, "-c", ""], check=True)
+        return _is_reaped(pid)
+
+    assert collected_until(reaped_by_the_next_start), "nothing reaped the process once its loop had closed"
 
 
 def test_what_the_agent_prints_does_not_reach_the_result(run):
