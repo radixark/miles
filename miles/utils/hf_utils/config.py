@@ -18,6 +18,8 @@ from pathlib import Path
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, PretrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
+from miles.utils.hf_utils.muse_spark_config import register_muse_spark_configs
+
 
 @dataclass(frozen=True)
 class _HFConfigAlias:
@@ -155,10 +157,7 @@ def register_hf_config_aliases() -> None:
     except ImportError:
         pass
 
-    try:
-        import sglang.srt.configs.muse_spark  # noqa: F401
-    except ImportError:
-        pass
+    register_muse_spark_configs()
 
     # Ergo exports ship no config code; sglang's config class is the only definition of model_type "ergo"
     try:

@@ -142,6 +142,7 @@ def test_native_model_coverage():
         "deepseek_v32",
         "deepseek_v41",
         "ergo",
+        "muse_spark",
         "kimi_k2",
         "kimi_k25",
         "kimi_k3",
