@@ -147,7 +147,6 @@ def register_hf_config_aliases() -> None:
             )
             auto_cls.register(compat_config, compat_model_cls, exist_ok=alias.override_hf_native)
         _REGISTERED_ALIASES.add(alias.model_type)
-    register_muse_spark_configs()
 
     try:
         import sglang.srt.configs.inkling  # noqa: F401
@@ -158,10 +157,7 @@ def register_hf_config_aliases() -> None:
     except ImportError:
         pass
 
-    try:
-        import sglang.srt.configs.muse_spark  # noqa: F401
-    except ImportError:
-        pass
+    register_muse_spark_configs()
 
     # Ergo exports ship no config code; sglang's config class is the only definition of model_type "ergo"
     try:

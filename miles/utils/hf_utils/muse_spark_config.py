@@ -5,7 +5,7 @@ audio towers under their own sections. Only the text section needs attribute acc
 the flops table, the torchtitan model builder); the tower sections stay plain mappings.
 """
 
-from transformers import AutoConfig, PretrainedConfig
+from transformers import CONFIG_MAPPING, AutoConfig, PretrainedConfig
 
 
 class MuseSparkTextConfig(PretrainedConfig):
@@ -24,6 +24,14 @@ class MuseSparkConfig(PretrainedConfig):
 
 
 def register_muse_spark_configs() -> None:
-    # exist_ok: an sglang build that serves Muse Spark registers the same model types in the same process
-    for config in (MuseSparkTextConfig, MuseSparkConfig):
-        AutoConfig.register(config.model_type, config, exist_ok=True)
+    # SGLang registers both types on first import. Never replace a provider already in this process.
+    configs = (MuseSparkTextConfig, MuseSparkConfig)
+    if not any(config.model_type in CONFIG_MAPPING for config in configs):
+        try:
+            import sglang.srt.configs.muse_spark  # noqa: F401
+        except ImportError:
+            pass
+
+    for config in configs:
+        if config.model_type not in CONFIG_MAPPING:
+            AutoConfig.register(config.model_type, config)

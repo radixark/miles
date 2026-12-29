@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -59,6 +60,39 @@ class TestLoadHfConfig:
         with patch("transformers.AutoConfig.from_pretrained", return_value=SimpleNamespace()):
             load_hf_config(str(tmp_path))
             load_hf_config(str(tmp_path))
+
+    def test_repeated_loads_preserve_registered_muse_spark_configs(self, tmp_path, monkeypatch):
+        from transformers import CONFIG_MAPPING, PretrainedConfig
+
+        from miles.utils.hf_utils.config import load_hf_config
+
+        class ServingConfig(PretrainedConfig):
+            model_type = "muse_spark"
+
+        class ServingTextConfig(PretrainedConfig):
+            model_type = "muse_spark_text"
+
+        for cls in (ServingConfig, ServingTextConfig):
+            monkeypatch.setitem(CONFIG_MAPPING._extra_content, cls.model_type, cls)
+        _write_config_json(str(tmp_path), {"model_type": "muse_spark"})
+        for _ in range(2):
+            assert type(load_hf_config(str(tmp_path))) is ServingConfig
+            assert CONFIG_MAPPING["muse_spark_text"] is ServingTextConfig
+
+    def test_muse_spark_fallback_without_sglang(self, monkeypatch):
+        from transformers import CONFIG_MAPPING
+
+        from miles.utils.hf_utils.muse_spark_config import (
+            MuseSparkConfig,
+            MuseSparkTextConfig,
+            register_muse_spark_configs,
+        )
+
+        monkeypatch.setitem(sys.modules, "sglang.srt.configs.muse_spark", None)
+        monkeypatch.setattr(CONFIG_MAPPING, "_extra_content", {})
+        register_muse_spark_configs()
+        assert CONFIG_MAPPING["muse_spark"] is MuseSparkConfig
+        assert CONFIG_MAPPING["muse_spark_text"] is MuseSparkTextConfig
 
     def test_native_support_raises_without_override(self, tmp_path):
         """If transformers ships native support for an alias, registration must fail loud."""
