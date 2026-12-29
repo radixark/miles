@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import time
 from collections import defaultdict
@@ -104,6 +105,8 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         self._session_server_provider = session_server_provider
         self._inference_controller_provider = inference_controller_provider
         self._output_snapshotter = _RolloutExecutorOutputSnapshotter(args=args)
+        # The running conversions of captured batches, each with the event it sets once its drops are logged.
+        self._conversions: dict[asyncio.Task, asyncio.Event] = {}
         # Output store refs of each rollout's trained and dropped samples, deleted once it has trained.
         # Every rollout get() began is here until its release, so one left at dispose was never trained.
         self._unreleased_store_refs: dict[int, dict[str, Any]] = {}
@@ -276,31 +279,70 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         # The dp schedule and a custom convert may leave rows out of the train data: collect from the samples.
         self._unreleased_store_refs[rollout_id] = store_refs_of(data) | take_dropped_refs()
 
+        with SampleOwnershipRecorder.suppress_drop_logging() if replay is not None else nullcontext():
+            drops_recorded = asyncio.Event()
+            conversion = asyncio.create_task(
+                self._convert_and_store(
+                    data, metadata=metadata, trainer_model_id=trainer_model_id, drops_recorded=drops_recorded
+                )
+            )
+        # no await since the capture: a save must find the batch either not captured or listed here
+        self._conversions[conversion] = drops_recorded
+        conversion.add_done_callback(self._forget_conversion)
+        # shielded: cancelling get does not stop the worker thread, which goes on recording drops
+        return await asyncio.shield(conversion)
+
+    async def _convert_and_store(
+        self,
+        data: list[Group],
+        *,
+        metadata: dict[str, Any],
+        trainer_model_id: str | None,
+        drops_recorded: asyncio.Event,
+    ) -> RolloutDataPack:
+        """Turn a batch into stored train data. ``drops_recorded`` is set once every drop it causes here is logged."""
         # Per-model names like "rollout": multi-policy runs call get() concurrently and the put awaits.
         timer_prefix = "" if trainer_model_id is None else f"{trainer_model_id}/"
-        with SampleOwnershipRecorder.suppress_drop_logging() if replay is not None else nullcontext():
-            with timer(f"{timer_prefix}convert_train_data"):
-                train_data = convert_samples_to_train_data(
+        # Off the loop: convert, split, and put run in worker threads so the fully-async producer keeps generating.
+        with timer(f"{timer_prefix}convert_train_data"):
+            train_data = await asyncio.to_thread(
+                convert_samples_to_train_data,
+                self.args,
+                data,
+                metadata=metadata,
+                custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
+                custom_reward_post_process_func=self.custom_reward_post_process_func,
+            )
+        sample_indices = train_data.get("sample_indices")
+        store = object_store.get_instance()
+        with timer(f"{timer_prefix}store_train_data"):
+            if self.args.delay_split_train_data_by_dp:
+                drops_recorded.set()
+                data_ref = await asyncio.to_thread(store.put, value=train_data, value_spec=ROLLOUT_DATA_VALUE_SPEC)
+            else:
+                shards = await asyncio.to_thread(
+                    split_train_data_by_dp,
                     self.args,
-                    data,
-                    metadata=metadata,
-                    custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
-                    custom_reward_post_process_func=self.custom_reward_post_process_func,
+                    train_data,
+                    self._train_parallel_configs_of_model_id[trainer_model_id],
                 )
-            sample_indices = train_data.get("sample_indices")
-            store = object_store.get_instance()
-            # Off the loop: the fully-async producer keeps generating on it.
-            with timer(f"{timer_prefix}store_train_data"):
-                if self.args.delay_split_train_data_by_dp:
-                    data_ref = await asyncio.to_thread(store.put, value=train_data, value_spec=ROLLOUT_DATA_VALUE_SPEC)
-                else:
-                    shards = split_train_data_by_dp(
-                        self.args, train_data, self._train_parallel_configs_of_model_id[trainer_model_id]
-                    )
-                    data_ref = await asyncio.to_thread(
-                        lambda: [store.put(value=shard, value_spec=ROLLOUT_DATA_VALUE_SPEC) for shard in shards]
-                    )
-            return RolloutDataPack(sample_indices=sample_indices, data_ref=data_ref)
+                drops_recorded.set()
+
+                def _put_shards():
+                    with ThreadPoolExecutor(max_workers=max(1, len(shards))) as pool:
+                        return list(pool.map(lambda s: store.put(value=s, value_spec=ROLLOUT_DATA_VALUE_SPEC), shards))
+
+                data_ref = await asyncio.to_thread(_put_shards)
+        return RolloutDataPack(sample_indices=sample_indices, data_ref=data_ref)
+
+    def _forget_conversion(self, conversion: asyncio.Task) -> None:
+        # set here too for a conversion that failed: get raises its error, and a save must not wait for it
+        self._conversions.pop(conversion).set()
+
+    async def _wait_captured_batches_recorded(self) -> None:
+        """Return once every captured batch has logged its drops, without yielding to the loop after that."""
+        while unrecorded := [event for event in self._conversions.values() if not event.is_set()]:
+            await unrecorded[0].wait()
 
     async def release(self, rollout_id: int) -> None:
         """Delete the output store objects of rollout ``rollout_id``, which has trained."""
@@ -494,6 +536,9 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         save_root = self.args.save if save_subdir is None else Path(self.args.save) / save_subdir
         target = compute_rollout_checkpoint_dir(save_root, rollout_id=rollout_id)
         with atomic_save_folder(target) as dir_temp:
+            # A restored batch replays without logging its drops again, so the event log saved with it must hold them.
+            # The last await: the saves below stay atomic against the rollout coroutines.
+            await self._wait_captured_batches_recorded()
             self.data_source.save(dir_temp / _DATA_SOURCE_DIRNAME)
             if not self.use_legacy_rollout_v1:
                 if self.generate_rollout is not None:

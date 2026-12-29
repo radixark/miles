@@ -281,3 +281,77 @@ def test_compact_session_object_store_and_iterator(single_rank, ray_local_mode, 
         loss, metrics = score_centering_loss_function(args, current, scores, lambda v: (v * mask).sum() / mask.sum())
         outputs.append((loss, torch.autograd.grad(loss, scores)[0], metrics))
     torch.testing.assert_close(outputs[0], outputs[1])
+
+
+@pytest.mark.parametrize(
+    "case,expected_compacted",
+    [
+        ("empty_rows", True),
+        ("width_zero", True),
+        ("width_one", True),
+        ("mixed_zero_rows", True),
+        ("negative_padding_neg100", False),
+        ("non_neginf_on_zero_row", False),
+        ("wrong_count", False),
+        ("second_sample_invalid", False),
+    ],
+)
+def test_compaction_edge_cases_and_batch_atomicity(case, expected_compacted):
+    from miles.ray.rollout.train_data_conversion import _compact_candidate_ids
+
+    def _valid(rows=4, width=4, zero_rows=()):
+        sup_lens = np.full(rows, min(2, width) if width > 0 else 1, dtype=np.int64)
+        offsets = np.concatenate(([0], np.cumsum(sup_lens)))
+        support = np.arange(1, int(offsets[-1]) + 1, dtype=np.int32)
+        dense = np.full((rows, width), -1, dtype=np.int32)
+        logps = np.full((rows, width), -np.inf, dtype=np.float32)
+        for r in range(rows):
+            if r in zero_rows or width == 0:
+                continue
+            a, b = int(offsets[r]), int(offsets[r + 1])
+            dense[r, : b - a] = support[a:b]
+            logps[r, : b - a] = -0.5
+        return dense, logps, torch.from_numpy(support), torch.from_numpy(offsets)
+
+    if case == "empty_rows":
+        samples = [
+            (
+                np.empty((0, 4), dtype=np.int32),
+                np.empty((0, 4), dtype=np.float32),
+                torch.empty(0, dtype=torch.int32),
+                torch.zeros(1, dtype=torch.int64),
+            )
+        ]
+    elif case == "width_zero":
+        samples = [_valid(rows=3, width=0, zero_rows=(0, 1, 2))]
+    elif case == "width_one":
+        samples = [_valid(rows=3, width=1, zero_rows=(1,))]
+    elif case == "mixed_zero_rows":
+        samples = [_valid(rows=5, width=4, zero_rows=(0, 3)), _valid(rows=4, width=4)]
+    elif case == "negative_padding_neg100":
+        d, logps, s, o = _valid(rows=3, width=4, zero_rows=(1,))
+        d[1, 0] = -100
+        samples = [(d, logps, s, o)]
+    elif case == "non_neginf_on_zero_row":
+        d, logps, s, o = _valid(rows=3, width=4, zero_rows=(1,))
+        logps[1, 2] = -2.0
+        samples = [(d, logps, s, o)]
+    elif case == "wrong_count":
+        d, logps, s, o = _valid(rows=3, width=4)
+        d[0, 1] = -1
+        samples = [(d, logps, s, o)]
+    else:
+        good = _valid(rows=3, width=4)
+        d, logps, s, o = _valid(rows=3, width=4, zero_rows=(0,))
+        d[0, 0] = -2
+        samples = [good, (d, logps, s, o)]
+
+    data = {
+        "rollout_topk_token_ids": [x[0] for x in samples],
+        "rollout_topk_log_probs": [x[1] for x in samples],
+        "rollout_sampling_mask_ids": [x[2] for x in samples],
+        "rollout_sampling_mask_offsets": [x[3] for x in samples],
+    }
+    _compact_candidate_ids(data)
+    assert ("rollout_topk_lengths" in data) is expected_compacted
+    assert ("rollout_topk_token_ids" not in data) is expected_compacted
