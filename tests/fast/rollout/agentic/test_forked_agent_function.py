@@ -46,7 +46,7 @@ from miles.rollout.agentic.agent_function import call_agent_function
 from miles.utils.test_utils import agent_function_stubs as stubs
 from miles.utils.test_utils import forked_agent_function_stubs as forked_stubs
 
-register_cpu_ci(est_time=45, suite="stage-b-cpu", labels=["rollout"])
+register_cpu_ci(est_time=50, suite="stage-b-cpu", labels=["rollout"])
 
 # Each test that starts a forkserver costs that server's start-up, so tests share one where they leave it as they
 # found it. Those that kill or drop their server, or need it fresh, preload modules of their own.
@@ -545,3 +545,78 @@ def test_an_idle_process_pool_made_on_first_use_does_not_hold_the_process(run):
         return await subproc_tests._wait_until_gone(pid, timeout_s=30)
 
     assert run(call_and_watch()), "an idle process pool held the agent process"
+
+
+def test_a_call_whose_forkserver_dies_before_answering_stops_watching_the_socket_it_closes(monkeypatch, run):
+    control, server_end = socket.socketpair()
+    control.setblocking(False)
+    held: list[int] = []
+
+    def receive_then_die() -> None:
+        # the call's fds stay open, as in the forked processes of a server that died: no EOF reaches the call
+        _, fds, _, _ = socket.recv_fds(server_end, 1, 3)
+        held.extend(fds)
+        exited.set_result(-signal.SIGKILL)
+
+    exited: concurrent.futures.Future = concurrent.futures.Future()
+    threading.Thread(target=receive_then_die, daemon=True).start()
+    dying: concurrent.futures.Future = concurrent.futures.Future()
+    dying.set_result(forked_agent_function._ForkServer(control, exited))
+    monkeypatch.setitem(forked_agent_function._forkservers, ("cmd", forked_stubs.__name__), dying)
+
+    async def fail_then_watch() -> list[str]:
+        with pytest.raises(OSError):
+            await _call("cmd")
+        # In the same loop iteration, so the fd numbers the failed call freed are taken again: one the loop still
+        # watched for the call cannot be watched for its new socket.
+        loop, failures = asyncio.get_running_loop(), []
+        for sock in [sock for _ in range(4) for sock in socket.socketpair()]:
+            try:
+                loop.add_writer(sock.fileno(), lambda: None)
+                loop.remove_writer(sock.fileno())
+            except OSError as error:
+                failures.append(f"fd {sock.fileno()}: {error!r}")
+            sock.close()
+        return failures
+
+    try:
+        assert run(fail_then_watch()) == [], "the loop still watched a socket the failed call had closed"
+    finally:
+        for fd in held:
+            os.close(fd)
+        control.close()
+        server_end.close()
+
+
+def test_a_forkserver_that_exits_before_it_is_ready_after_its_starter_was_cancelled_is_replaced(
+    tmp_path, write_module
+):
+    # imports slowly, so the call that starts its server can be cancelled first, then exits the first process
+    module = write_module(
+        f"""
+        import os, time
+        from pathlib import Path
+
+        time.sleep(1)
+        if not (marker := Path({str(tmp_path / "exited")!r})).exists():
+            marker.touch()
+            os._exit(1)
+        """
+    )
+
+    async def cancel_the_starter_then_call() -> set[int]:
+        starter = asyncio.ensure_future(_call(module))
+        await asyncio.sleep(0.3)
+        starter.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await starter
+        started = forked_agent_function._forkservers[(module, forked_stubs.__name__)]
+        deadline = time.monotonic() + 30
+        while not started.done() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert isinstance(started.exception(), ConnectionError)
+        step = await asyncio.gather(*(_call(module) for _ in range(4)))
+        return {reported["ppid"] for reported in step}
+
+    servers = asyncio.run(cancel_the_starter_then_call())
+    assert len(servers) == 1 and os.getpid() not in servers, "the step should fork from one new forkserver"

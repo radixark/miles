@@ -77,8 +77,12 @@ async def fork_agent_process(
 
 
 def _has_exited(started: "concurrent.futures.Future[_ForkServer | None]") -> bool:
-    if not started.done() or started.exception() is not None:
+    if not started.done():
         return False
+    if (error := started.exception()) is not None:
+        # One that exited before it was ready is replaced too: the calls waiting for it drop it, but when the only
+        # one was cancelled, nothing else would. A preload that failed to import stays, failing every call.
+        return isinstance(error, ConnectionError)
     server = started.result()
     return server is not None and server.exited
 
@@ -212,7 +216,14 @@ class _ForkServer:
                     return None if received is None else int.from_bytes(received, "big", signed=True)
             return None
         finally:
-            receiving.cancel()
+            if not receiving.done():
+                receiving.cancel()
+                # Waited for, as the caller closes the connection next and asyncio's loop stops watching it only
+                # an iteration after the cancel: a socket that took its fd number in between could not be watched.
+                # Not awaited directly, which would take a cancel of this call for the receive's own.
+                await asyncio.wait({receiving})
+            if not receiving.cancelled():
+                receiving.exception()  # retrieved, so an error the receive ended with is not logged as never retrieved
 
 
 async def _send_fds(control: socket.socket, fds: list[int]) -> None:
