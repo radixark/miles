@@ -10,6 +10,7 @@ def test_checkpoint_index_validates_and_reads_tensors(tmp_path):
     safetensors.numpy.save_file({"weight": expected}, tmp_path / "model.safetensors")
     index = CheckpointIndex(str(tmp_path))
 
+    assert "weight" in index and "missing" not in index
     index.validate("weight", dtype="F16", shape=(2, 3), nbytes=12)
     with pytest.raises(ValueError, match="absent from the canonical checkpoint"):
         index.validate("missing", dtype="F16", shape=(2, 3), nbytes=12)

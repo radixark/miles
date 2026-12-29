@@ -159,6 +159,7 @@ def test_the_iterator_streams_params_without_a_transform_unchanged():
     iterator.model = model
     iterator.args = SimpleNamespace(update_weight_buffer_size=1 << 30)
     iterator._sync_dtypes = {}
+    iterator._names_left_out = frozenset()
     iterator._arch_adapter = _adapter("qwen3_5_moe")
     with patch.object(hf_weight_iterator, "gather_full_param", lambda t, async_op=False: t):
         units = list(iterator._iter_hf_param_units(None, materialize=True))

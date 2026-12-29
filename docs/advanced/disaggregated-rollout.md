@@ -138,7 +138,10 @@ rollout fault tolerance requires. One that has been tested with prefill-decode d
 declares `supports_pd = True`; without it, miles refuses to update prefill and decode engines.
 One whose receivers cannot continue under a new sender
 declares `supports_sender_failover = False`, and a failed sync is then not retried from
-another trainer cell. `--colocate`
+another trainer cell. One that takes only the tensors `--hf-checkpoint` stores, under the
+names it stores them, declares `requires_checkpoint_tensor_names = True`, and the FSDP
+backend then leaves out a tied name whose weight the checkpoint stores under another
+name. `--colocate`
 always transfers over CUDA IPC, so it is rejected together with `custom`.
 
 ### Disk-delta publication and activation
