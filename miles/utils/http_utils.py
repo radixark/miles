@@ -1,4 +1,5 @@
 import asyncio
+import http.client
 import ipaddress
 import json
 import logging
@@ -11,7 +12,6 @@ import subprocess
 import time
 import urllib.parse
 
-import aiohttp
 import httpx
 import numpy as np
 import orjson
@@ -378,55 +378,77 @@ async def post_buffer_no_retry(
     Plain HTTP only. Transport failures remain httpx.TransportError for the rollout
     abort handler; non-2xx responses raise PostStatusError carrying the response body.
     """
-    return await asyncio.wait_for(_post_buffer(url, payload, headers=headers), timeout=timeout)
+    return await asyncio.wait_for(
+        asyncio.to_thread(_post_buffer_sync, url, payload, timeout=timeout, headers=headers),
+        timeout=timeout,
+    )
 
 
-async def _post_buffer(url: str, payload: dict, *, headers: dict[str, str] | None = None) -> np.ndarray:
-    if urllib.parse.urlsplit(url).scheme != "http":
+def _post_buffer_sync(url: str, payload: dict, *, timeout: float, headers: dict[str, str] | None = None) -> np.ndarray:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "http":
         raise ValueError(f"post_buffer_no_retry supports http:// only, got {url}")
-    request_headers = {**(headers or {}), "Connection": "close"}
+    if not parsed.hostname:
+        raise ValueError(f"post_buffer_no_retry requires a host, got {url}")
+    body_bytes = json.dumps(payload).encode("utf-8")
+    request_headers = {
+        **(headers or {}),
+        "Content-Type": "application/json",
+        "Content-Length": str(len(body_bytes)),
+        "Connection": "close",
+    }
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=timeout)
     try:
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=None),
-            auto_decompress=False,
-            skip_auto_headers={"Accept-Encoding"},
-            cookie_jar=aiohttp.DummyCookieJar(),
-        ) as client:
-            async with client.post(url, json=payload, headers=request_headers, allow_redirects=False) as response:
-                if not (200 <= response.status < 300):
-                    body = (await response.read()).decode(errors="replace")
-                    raise PostStatusError(url, response.status, body)
-                length = response.content_length
-                if length is None:
-                    raise httpx.RemoteProtocolError("reply without Content-Length")
-                # Private mmap avoids numpy huge-page compaction; prefault on a worker keeps page
-                # faults out of the event-loop copy into the reply buffer. mmap rejects length 0.
-                try:
-                    mapping = await asyncio.to_thread(
-                        mmap.mmap,
-                        -1,
-                        max(length, 1),
-                        flags=mmap.MAP_PRIVATE
-                        | mmap.MAP_ANONYMOUS
-                        | getattr(
-                            mmap, "MAP_POPULATE", 0
-                        ),  # config-access-exempt: MAP_POPULATE is an optional platform mmap constant
-                    )
-                except (OSError, OverflowError) as exc:
-                    raise httpx.ReadError(f"cannot allocate reply buffer for Content-Length {length}") from exc
-                reply = np.frombuffer(mapping, dtype=np.uint8)[:length]
-                view = memoryview(reply)
-                filled = 0
-                async for chunk in response.content.iter_any():
-                    view[filled : filled + len(chunk)] = chunk
-                    filled += len(chunk)
-                if filled != length:
-                    raise httpx.ReadError(f"connection closed after {filled} of {length} body bytes")
-                return reply
-    except aiohttp.ClientConnectorError as exc:
+        conn.request("POST", target, body=body_bytes, headers=request_headers)
+        response = conn.getresponse()
+        if not (200 <= response.status < 300):
+            body = response.read().decode(errors="replace")
+            raise PostStatusError(url, response.status, body)
+        content_length_hdr = response.getheader("Content-Length")
+        if content_length_hdr is None:
+            raise httpx.RemoteProtocolError("reply without Content-Length")
+        try:
+            length = int(content_length_hdr)
+        except ValueError as exc:
+            raise httpx.RemoteProtocolError(f"invalid Content-Length {content_length_hdr!r}") from exc
+        if length < 0:
+            raise httpx.RemoteProtocolError(f"invalid Content-Length {length}")
+        # Private mmap avoids numpy huge-page compaction; prefault keeps page faults
+        # out of the socket copy into the reply buffer. mmap rejects length 0.
+        try:
+            mapping = mmap.mmap(
+                -1,
+                max(length, 1),
+                flags=mmap.MAP_PRIVATE
+                | mmap.MAP_ANONYMOUS
+                | getattr(
+                    mmap, "MAP_POPULATE", 0
+                ),  # config-access-exempt: MAP_POPULATE is an optional platform mmap constant
+            )
+        except (OSError, OverflowError) as exc:
+            raise httpx.ReadError(f"cannot allocate reply buffer for Content-Length {length}") from exc
+        reply = np.frombuffer(mapping, dtype=np.uint8)[:length]
+        view = memoryview(reply)
+        filled = 0
+        while filled < length:
+            n = response.readinto(view[filled:])
+            if not n:
+                break
+            filled += n
+        if filled != length:
+            raise httpx.ReadError(f"connection closed after {filled} of {length} body bytes")
+        return reply
+    except (ConnectionRefusedError, socket.gaierror) as exc:
         raise httpx.ConnectError(str(exc)) from exc
-    except aiohttp.ClientError as exc:
+    except TimeoutError:
+        raise TimeoutError from None
+    except (http.client.HTTPException, OSError) as exc:
         raise httpx.ReadError(str(exc)) from exc
+    finally:
+        conn.close()
 
 
 def init_http_client(args):
