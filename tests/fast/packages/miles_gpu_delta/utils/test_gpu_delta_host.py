@@ -1024,6 +1024,32 @@ class TestHostSnapshot(unittest.TestCase):
             fcntl.flock(probe, fcntl.LOCK_UN)
 
 
+@pytest.mark.parametrize(
+    "fstype,admitted",
+    [("tmpfs", True), ("ext4", True), ("xfs", True), ("nfs4", False), ("fuse.sshfs", False), ("cifs", False)],
+)
+def test_host_cache_admits_tmpfs_or_local_disk_and_rejects_emulated_flock(tmp_path, monkeypatch, fstype, admitted):
+    # The innermost mount decides; NFS, CIFS and FUSE emulate flock with POSIX locks cohort reclamation cannot use.
+    root = tmp_path / "cache"
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "22 1 0:21 / / rw - overlay overlay rw\n"
+        f"23 22 0:22 / {str(tmp_path.resolve()).replace(' ', chr(92) + '040')} rw - {fstype} {fstype} rw\n"
+    )
+    real_open = open
+
+    def fake_open(path, *args, **kwargs):
+        return real_open(mountinfo if path == "/proc/self/mountinfo" else path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    monkeypatch.setenv("GPU_DELTA_HOST_CACHE_DIR", str(root))
+    if admitted:
+        assert host._cache_base() == root.resolve()
+    else:
+        with pytest.raises(ValueError, match="tmpfs or a local ext4/xfs disk"):
+            host._cache_base()
+
+
 @pytest.mark.parametrize("pause", ["after-mkdir", "before-live-lock"])
 def test_owner_reclaims_only_unlocked_cohorts_under_the_root_lock(tmp_path, pause):
     live = host._attach_namespace(tmp_path, tmp_path / "live", reclaim=False)

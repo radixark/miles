@@ -7,6 +7,8 @@ The encoder does not hash or copy canonical weights back to the CPU.
 
 from __future__ import annotations
 
+import os
+
 import contextlib
 import queue
 import threading
@@ -233,7 +235,8 @@ def _upload_spans_to_gpu(items, spans, device, stream, keepalive_list, alloc_pin
 
     gpu_buf = torch.empty(total, dtype=torch.uint8, device=device)
     dev_keep.append(gpu_buf)
-    if use_batch_memcpy_h2d(len(raw_lens), total):
+    # cuMemcpyBatchAsync rejects the legacy NULL stream selected by GPU_DELTA_ENCODER_USE_DEFAULT_STREAM=1.
+    if stream.cuda_stream != 0 and use_batch_memcpy_h2d(len(raw_lens), total):
         dst_ptrs = np.asarray(raw_dsts, dtype=np.uint64) + np.uint64(gpu_buf.data_ptr())
         src_ptrs = np.asarray(raw_srcs, dtype=np.uint64)
         sizes_arr = np.asarray(raw_lens, dtype=np.uint64)
@@ -528,7 +531,10 @@ class GpuBatchEncoder:
     def __init__(self, device: torch.device, codec: str, frame_bytes: int = FRAME_BYTES):
         validate_frame_bytes(frame_bytes)
         self.device, self.codec, self.frame_bytes = torch.device(device), codec, frame_bytes
-        self.stream = torch.cuda.Stream(device=self.device)
+        if os.environ.get("GPU_DELTA_ENCODER_USE_DEFAULT_STREAM") == "1":
+            self.stream = torch.cuda.default_stream(self.device)
+        else:
+            self.stream = torch.cuda.Stream(device=self.device)
         self._event = torch.cuda.Event()
         dev_idx = self.device.index
         self._host_meta = PinnedInt64Buffer(dev_idx)

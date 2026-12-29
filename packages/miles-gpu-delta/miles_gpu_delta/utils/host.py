@@ -60,8 +60,8 @@ def _cache_base():
                 mounts.append((len(mount.parts), right.split()[0]))
     # Also load-bearing for cohort reclamation: _is_live needs native per-description flock, which NFS,
     # CIFS and FUSE emulate with POSIX locks that an owner's own probe would take and drop.
-    if not mounts or max(mounts)[1] != "tmpfs":
-        raise ValueError("GPU_DELTA_HOST_CACHE_DIR must be on host-shared tmpfs")
+    if not mounts or max(mounts)[1] not in ("tmpfs", "ext4", "xfs"):
+        raise ValueError("GPU_DELTA_HOST_CACHE_DIR must be on host-shared tmpfs or a local ext4/xfs disk")
     return root
 
 

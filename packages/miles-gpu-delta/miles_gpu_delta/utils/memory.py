@@ -171,10 +171,10 @@ class HostMapping:
             self.driver = driver = _driver()
             self.context = _check(driver.cuCtxGetCurrent(), "cuCtxGetCurrent")
             self.address = ctypes.addressof(ctypes.c_ubyte.from_buffer(self.mapping))
-            _check(
-                driver.cuMemHostRegister(self.address, self.capacity, 0),
-                "cuMemHostRegister",
-            )
+            code = driver.cuMemHostRegister(self.address, self.capacity, 0)[0]
+            if code:
+                logger.warning("cuMemHostRegister failed (CUDA %s): H2D reads of this mapping stay pageable", code)
+                return
             self.registered = True
 
     def close(self):

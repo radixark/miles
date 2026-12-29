@@ -51,8 +51,7 @@ def test_shared_host_registration_owns_mapping_until_close(monkeypatch, pin, reg
     allocation = memory.HostMapping(mapping)
     assert not allocation.registered
     if registration_failure:
-        with pytest.raises(RuntimeError, match="cuMemHostRegister"):
-            allocation.pin()
+        allocation.pin()
         assert not allocation.registered
         allocation.close()
         assert len(calls) == 1
