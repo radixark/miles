@@ -110,6 +110,7 @@ def make_args(**overrides) -> Namespace:
         async_max_concurrent_samples=None,
         async_data_buffer_capacity_factor=1000.0,
         async_data_buffer_selection="fifo",
+        async_checkpoint_results="keep",
         async_unused_samples_handler="drop",
         custom_async_data_buffer_path=None,
         enable_sample_ownership_checker=False,

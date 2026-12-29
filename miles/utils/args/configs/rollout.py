@@ -157,6 +157,18 @@ class RolloutRelatedConfig(BaseConfig):
             ),
         ),
     ] = "drop"
+    async_checkpoint_results: A[
+        str,
+        Arg(
+            choices=["keep", "regenerate"],
+            help=(
+                "What a checkpoint of fully async mode holds of the samples that finished but have not trained: "
+                "keep (default) writes their results, replay arrays included, so a resume trains on them; "
+                "regenerate writes their prompts only, so the save is small and fast, and a resume generates "
+                "them again."
+            ),
+        ),
+    ] = "keep"
     custom_generate_function_path: A[
         CustomFunctionConfig | None,
         Arg(

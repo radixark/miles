@@ -270,3 +270,58 @@ async def test_a_group_blocked_in_put_is_restored_as_a_clean_retry(monkeypatch, 
     trained = [[sample.index for sample in group] for output in outputs for group in output.samples]
     assert trained == [[10, 11], [20, 21]]
     assert not restored._retry_buffer
+
+
+async def test_a_regenerating_checkpoint_holds_no_result_and_reruns_every_unfinished_group(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """The results are hundreds of GB of replay arrays, and only a resume after a crash would read them."""
+    args = _checkpoint_args(tmp_path, async_checkpoint_results="regenerate", async_unused_samples_handler="drop")
+    fn = make_fn(monkeypatch, args, FakeDataSource())
+    finished = make_group(6)
+    for sample in finished:
+        sample.response = "done"
+    await fn._output.put(DataBufferInput(prompt_group=finished, group=finished))
+    running = make_group(5)
+    fn._running_tasks.append(_RunningTask(prompt_group=running, task=asyncio.Future()))
+    queued = make_group(4)
+    for sample in queued:
+        sample.reset_for_retry()
+    fn._retry_buffer.append(queued)
+
+    fn.save(tmp_path)
+    restored = make_fn(monkeypatch, args, FakeDataSource())
+    restored.load(tmp_path)
+
+    assert sorted(group[0].group_index for group in restored._retry_buffer) == [4, 5, 6]
+    assert all(sample.response == "" for group in restored._retry_buffer for sample in group)
+    assert restored._output.state_dict() == []
+    assert len(fn._output.state_dict()) == 1 and all(sample.response != "" for sample in finished)
+
+
+async def test_a_regenerating_checkpoint_is_dropped_whole_when_the_data_is_reset(monkeypatch, tmp_path: Path) -> None:
+    args = _checkpoint_args(tmp_path, async_checkpoint_results="regenerate")
+    fn = make_fn(monkeypatch, args, FakeDataSource())
+    finished = make_group(6)
+    await fn._output.put(DataBufferInput(prompt_group=finished, group=finished))
+    fn.save(tmp_path)
+
+    restored = make_fn(monkeypatch, args, FakeDataSource())
+    restored.drop_saved_in_flight(tmp_path)
+
+    assert not restored._retry_buffer and restored._output.state_dict() == []
+
+
+async def test_a_checkpoint_that_kept_results_loads_under_regenerate(monkeypatch, tmp_path: Path) -> None:
+    """The flag decides what a save writes; a run may turn it on over checkpoints saved without it."""
+    fn = make_fn(monkeypatch, _checkpoint_args(tmp_path), FakeDataSource())
+    finished = make_group(6)
+    await fn._output.put(DataBufferInput(prompt_group=finished, group=finished))
+    fn.save(tmp_path)
+
+    restored = make_fn(
+        monkeypatch, _checkpoint_args(tmp_path, async_checkpoint_results="regenerate"), FakeDataSource()
+    )
+    restored.load(tmp_path)
+
+    assert [entry.group[0].group_index for entry in restored._output.state_dict()] == [6]

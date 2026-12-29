@@ -152,6 +152,7 @@ replaceable component with the following interface:
 | `get_metrics(trainer_model_id)` | The trainer, once per step | Report what the buffer did since the previous step. The trainer model id is always passed, and is `None` in a run of one policy |
 | `state_dict()` | Checkpoint save | Return every accepted entry needed to resume without loss or duplication |
 | `load_state_dict(state)` | Checkpoint load | Replace the buffer state with a previously returned state |
+| `held_prompt_groups()` | Checkpoint save, with `--async-checkpoint-results regenerate` | Return the prompt groups of the finished groups it holds, which a resume generates again |
 | `admits(in_flight)` | The rollout worker, before each submission | Whether one more group may start generating. The base class always admits; `--async-submit-within-staleness` requires a buffer that overrides it, as `DefaultDataBuffer` does |
 
 These methods are the whole interface: the worker and the trainer see nothing
@@ -216,6 +217,7 @@ Staleness control decides which of those groups training is allowed to see:
 | `--max-weight-staleness` | Maximum gap between a group's oldest weight version and the current engine version. Unset by default, which disables the filter |
 | `--async-unused-samples-handler` | What happens to a group training does not use, either aborted or too stale. The default `drop` discards it; `retry` recycles its prompts into the data source for regeneration. Dynamic-filter rejects are always dropped |
 | `--async-submit-within-staleness` | Also applies `--max-weight-staleness N` when the worker submits a group, instead of only when the trainer takes it. Off by default |
+| `--async-checkpoint-results` | What a checkpoint holds of the samples that finished but have not trained. The default `keep` writes their results, replay arrays included, and a resume trains on them. `regenerate` writes their prompts only and a resume generates them again: the save no longer stops the rollout for the time it takes to write the arrays, at the cost of that generation after a crash |
 
 The filter rejects a group only after all of it was generated. With
 `--async-submit-within-staleness`, the default buffer admits a new group only while the buffered

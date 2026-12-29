@@ -124,6 +124,10 @@ class DataBuffer(ABC):
     def load_state_dict(self, state: Any) -> None:
         raise NotImplementedError(f"{type(self).__name__} must implement load_state_dict() for checkpointing")
 
+    def held_prompt_groups(self) -> list[list[Sample]]:
+        """The prompt groups of the finished groups it holds, for a checkpoint that regenerates them."""
+        raise NotImplementedError(f"{type(self).__name__} must implement held_prompt_groups() for checkpointing")
+
     def admits(self, *, in_flight: int) -> bool:
         """Whether the producer may submit one more group while ``in_flight`` groups are generating.
 
@@ -316,6 +320,9 @@ class DefaultDataBuffer(DataBuffer):
     def state_dict(self) -> list[DataBufferInput]:
         return list(self._buffer)
 
+    def held_prompt_groups(self) -> list[list[Sample]]:
+        return [entry.prompt_group for entry in self._buffer]
+
     def load_state_dict(self, state: list[DataBufferInput]) -> None:
         assert not self._buffer
         for entry in state:
@@ -421,6 +428,10 @@ class DefaultMultiDataBuffer(DataBuffer):
 
     def load_state_dict(self, state: Any) -> None:
         logger.warning(MULTI_POLICY_CHECKPOINT_UNSUPPORTED)
+
+    def held_prompt_groups(self) -> list[list[Sample]]:
+        logger.warning(MULTI_POLICY_CHECKPOINT_UNSUPPORTED)
+        return []
 
     def drop_saved_state(self, state: Any, *, reason: str) -> None:
         logger.warning(MULTI_POLICY_CHECKPOINT_UNSUPPORTED)

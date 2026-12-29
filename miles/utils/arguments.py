@@ -168,6 +168,9 @@ def _resolve_rollout_functions(args) -> None:
             "--mask-offpolicy-in-partial-rollout does not re-extend the loss mask on the "
             "class-based rollout path yet; set MILES_USE_LEGACY_ROLLOUT_V1=1"
         )
+    assert (
+        args.fully_async or args.async_checkpoint_results == "keep"
+    ), "--async-checkpoint-results regenerate needs --fully-async: no other rollout checkpoint holds finished samples"
     if args.fully_async:
         assert (
             not use_legacy_rollout_v1()
