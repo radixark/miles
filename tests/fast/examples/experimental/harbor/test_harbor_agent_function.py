@@ -403,6 +403,91 @@ def test_run_returns_the_verdict_and_trial_dir(tasks_dir, fake_harbor):
     assert trial.config.agent.env["OPENAI_API_BASE"] == "http://trainer.tailnet:30000/sessions/s1/v1"
 
 
+@pytest.mark.parametrize("agent_name", ["terminus-2", "terminus-1", "terminus"])
+def test_run_routes_host_side_harnesses_to_cluster_base_url(tasks_dir, fake_harbor, agent_name):
+    """Host-side harnesses run inside the rollout worker and must dial the in-cluster URL."""
+    fake_harbor.result = _verdict(reward=1.0)
+
+    run_async(
+        haf.run(
+            "http://203.0.113.2:30000/sessions/s1",
+            [],
+            {},
+            {"instance_id": "task-1", "agent_name": agent_name},
+            cluster_base_url="http://10.0.0.2:30000/sessions/s1",
+        )
+    )
+
+    (trial,) = fake_harbor.created
+    expected_url = "http://10.0.0.2:30000/sessions/s1/v1"
+    assert trial.config.agent.kwargs["api_base"] == expected_url
+    assert trial.config.agent.env["OPENAI_API_BASE"] == expected_url
+
+
+@pytest.mark.parametrize(
+    "agent_name",
+    ["mini-swe-agent", "claude-code", "opencode", "some-other-installed-agent", None],
+    ids=["mini-swe-agent", "claude-code", "opencode", "default-binding", "omitted-agent-name"],
+)
+def test_run_keeps_in_sandbox_harnesses_on_external_base_url(tasks_dir, fake_harbor, agent_name):
+    """In-sandbox harnesses run outside the cluster and must keep dialing the external base_url."""
+    fake_harbor.result = _verdict(reward=1.0)
+    metadata = {"instance_id": "task-1"}
+    if agent_name is not None:
+        metadata["agent_name"] = agent_name
+
+    run_async(
+        haf.run(
+            "http://203.0.113.2:30000/sessions/s1",
+            [],
+            {},
+            metadata,
+            cluster_base_url="http://10.0.0.2:30000/sessions/s1",
+        )
+    )
+
+    (trial,) = fake_harbor.created
+    expected_base = "http://203.0.113.2:30000/sessions/s1"
+    if agent_name == "claude-code":
+        assert trial.config.agent.env["ANTHROPIC_BASE_URL"] == expected_base
+    elif agent_name == "opencode":
+        provider = trial.config.agent.kwargs["opencode_config"]["provider"]["openai-compatible"]
+        assert provider["options"]["baseURL"] == f"{expected_base}/v1"
+        assert trial.config.agent.env["OPENAI_BASE_URL"] == f"{expected_base}/v1"
+        assert trial.config.agent.env["OPENAI_API_BASE"] == f"{expected_base}/v1"
+    else:
+        assert trial.config.agent.env["OPENAI_API_BASE"] == f"{expected_base}/v1"
+
+
+@pytest.mark.parametrize(
+    ("cluster_base_url", "expected"),
+    [
+        (None, "http://10.0.0.2:30000/sessions/s1/v1"),
+        ("", "http://10.0.0.2:30000/sessions/s1/v1"),
+        ("http://10.0.0.2:30000/sessions/s1", "http://10.0.0.2:30000/sessions/s1/v1"),
+    ],
+    ids=["unset", "empty", "same-as-base-url"],
+)
+def test_run_host_side_harness_falls_back_to_base_url_without_separate_cluster_url(
+    tasks_dir, fake_harbor, cluster_base_url, expected
+):
+    fake_harbor.result = _verdict(reward=1.0)
+
+    run_async(
+        haf.run(
+            "http://10.0.0.2:30000/sessions/s1",
+            [],
+            {},
+            {"instance_id": "task-1", "agent_name": "terminus-2"},
+            cluster_base_url=cluster_base_url,
+        )
+    )
+
+    (trial,) = fake_harbor.created
+    assert trial.config.agent.kwargs["api_base"] == expected
+    assert trial.config.agent.env["OPENAI_API_BASE"] == expected
+
+
 @pytest.mark.parametrize(("api_key", "expected"), [(None, "dummy"), ("per-session-secret", "per-session-secret")])
 def test_run_keeps_worker_credentials_out_of_trials(tasks_dir, fake_harbor, monkeypatch, api_key, expected):
     fake_harbor.result = _verdict(reward=1.0)

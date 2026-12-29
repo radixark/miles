@@ -81,6 +81,13 @@ async def run_agent(base_url, prompt, request_kwargs, metadata, **kwargs):
 ```
 
 - `base_url` already includes `/sessions/<id>`; do not append the session path.
+  When an external session-server address is configured
+  (`--session-server-external-host` or `MILES_NODE_EXTERNAL_IP`), `base_url`
+  carries that external address for agents running outside the cluster.
+- `cluster_base_url` (passed when your function accepts it or `**kwargs`)
+  carries the in-cluster session URL. Agents that run inside the rollout worker
+  process should dial it rather than another node's external address; it equals
+  `base_url` when no external address is configured.
 - `prompt` is the input sample's OpenAI `messages` list.
 - `request_kwargs` contains the rollout sampling settings in
   `ChatCompletionRequest`-compatible form. For example, Miles maps
