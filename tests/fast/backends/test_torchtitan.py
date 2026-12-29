@@ -273,12 +273,13 @@ def test_the_triton_log_prob_kernel_is_refused_on_tpu(monkeypatch, on_tpu):
 def test_tpu_weights_reach_disaggregated_engines_over_supported_modes(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     for unsupported in (dict(update_weight_transfer_mode="broadcast"), dict(colocate=True)):
-        with pytest.raises(ValueError, match="update-weight-transfer-mode disk-delta or ici or tpu-sync"):
+        with pytest.raises(ValueError, match="update-weight-transfer-mode disk-delta or ici or tpu-delta or tpu-sync"):
             validate_torchtitan_args(_args(**{"update_weight_transfer_mode": "ici", **unsupported}))
     validate_torchtitan_args(_tpu_args())
-    # tpu-sync and disk-delta operate across independent slices and do not require MILES_TPU_SHARED_SLICE.
+    # tpu-sync, tpu-delta, and disk-delta operate across independent slices and do not require MILES_TPU_SHARED_SLICE.
     monkeypatch.delenv("MILES_TPU_SHARED_SLICE", raising=False)
     validate_torchtitan_args(_args(update_weight_transfer_mode="tpu-sync"))
+    validate_torchtitan_args(_args(update_weight_transfer_mode="tpu-delta"))
     validate_torchtitan_args(_args(update_weight_transfer_mode="disk-delta"))
 
 
@@ -1992,17 +1993,18 @@ def test_build_trainer_config_rejects_split_expert_adapter_for_tpu_sync(tmp_path
         dump_subdir="actor",
     )
     # DeepSeek-V3-style MoE adapter splits experts per rank -> rejected at startup.
-    with pytest.raises(ValueError, match="splits MoE routed experts per rank"):
-        build_trainer_config(
-            _config_args(
-                update_weight_transfer_mode="tpu-sync",
-                titan_model_name="glm4_moe_lite",
-                titan_model_flavor="4layer",
-            ),
-            hf_assets_path=hf,
-            lr_total_steps=1,
-            dump_subdir="actor",
-        )
+    for mode in ("tpu-sync", "tpu-delta"):
+        with pytest.raises(ValueError, match="splits MoE routed experts per rank"):
+            build_trainer_config(
+                _config_args(
+                    update_weight_transfer_mode=mode,
+                    titan_model_name="glm4_moe_lite",
+                    titan_model_flavor="4layer",
+                ),
+                hf_assets_path=hf,
+                lr_total_steps=1,
+                dump_subdir="actor",
+            )
 
 
 def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(tmp_path, rank_1_of_4_mesh):
