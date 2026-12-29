@@ -24,17 +24,16 @@ def _args(**overrides) -> Namespace:
     "unsupported",
     [
         dict(update_weight_transfer_mode="p2p"),
-        dict(update_weight_transfer_mode="disk-delta"),
         dict(colocate=True),
     ],
 )
 def test_xpu_refuses_the_weight_sync_modes_with_a_cuda_call_on_their_path(on_xpu, unsupported):
-    """p2p stages its replica on a CUDA device, disk-delta waits on a CUDA stream, colocate shares CUDA IPC handles."""
-    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or http-lora"):
+    """p2p stages its replica on a CUDA device, colocate shares CUDA IPC handles."""
+    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or disk-delta or http-lora"):
         validate_platform_args(_args(**unsupported))
 
 
-@pytest.mark.parametrize("mode", ["broadcast", "http-lora"])
+@pytest.mark.parametrize("mode", ["broadcast", "http-lora", "disk-delta"])
 def test_xpu_takes_the_weight_sync_modes_that_cross_no_cuda_call(on_xpu, mode):
     validate_platform_args(_args(update_weight_transfer_mode=mode))
 
@@ -51,7 +50,7 @@ def test_cuda_takes_every_mode_the_check_refuses_on_xpu():
 
 def test_an_xpu_fsdp_launch_is_refused_while_its_arguments_are_parsed(on_xpu):
     """The FSDP backend runs the check itself; before, only torchtitan read the platform's limits."""
-    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or http-lora"):
+    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or disk-delta or http-lora"):
         parse_fsdp_test_config("--colocate")
     with pytest.raises(ValueError, match="on .* use --log-probs-backend torch"):
         parse_fsdp_test_config("--log-probs-backend", "fused")
