@@ -65,6 +65,19 @@ def test_resource_enforcement_policy_uses_harbor_model(tasks_dir, monkeypatch):
     assert cfg.environment.memory_enforcement_policy.value == "limit"
 
 
+def test_agent_timeout_override_pins_real_harbor_agent_timeout_multiplier(tasks_dir, monkeypatch):
+    """Real Harbor Trial._compute_agent_timeout_sec must not multiply override_timeout_sec by timeout_multiplier=2.0."""
+    (tasks_dir / "task-1" / "task.toml").write_text("[agent]\ntimeout_sec = 3600\n")
+    monkeypatch.setenv("HARBOR_AGENT_TIMEOUT_SCALE", "1.5")
+    monkeypatch.setenv("HARBOR_AGENT_TIMEOUT_MAX", "4800")
+
+    cfg = haf.build_trial_config({"instance_id": "task-1", "agent_name": "mini-swe-agent"}, "http://s/v1", {})
+    assert isinstance(cfg, TrialConfig)
+    assert cfg.timeout_multiplier == 2.0
+    assert cfg.agent_timeout_multiplier == 1.0
+    assert cfg.agent.override_timeout_sec == 4800.0
+
+
 def test_the_trial_entrypoints_exist():
     from harbor.environments.base import BaseEnvironment
 

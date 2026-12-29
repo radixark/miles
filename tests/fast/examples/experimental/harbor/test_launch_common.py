@@ -17,7 +17,7 @@ def _args(**overrides):
         harbor_tasks_dir="/tasks",
         harbor_trials_dir="/trials",
         agent_model_name="model",
-        agent_timeout=5400,
+        agent_timeout=None,
         daytona_api_key_file="",
         e2b_api_key_file="",
         modal_config_file="",
@@ -90,6 +90,12 @@ def test_env_kwargs_and_server_knobs_are_forwarded_when_set(monkeypatch):
     monkeypatch.setenv("HARBOR_RESPONSE_LENGTH_POLICY", "abort")
     monkeypatch.setenv("HARBOR_OVERRIDE_CPUS", "2")
     monkeypatch.setenv("HARBOR_CPU_ENFORCEMENT_POLICY", "request")
+    monkeypatch.setenv("HARBOR_ACTIVE_TIMEOUT_ROUTER_URL", "http://127.0.0.1:31000")
+    monkeypatch.setenv("E2B_MAX_CONNECTIONS", "4096")
+    monkeypatch.setenv("E2B_START_MIN_GAP_SECS", "0.25")
+    monkeypatch.setenv("HARBOR_AGENT_TIMEOUT_SCALE", "1.5")
+    monkeypatch.setenv("HARBOR_AGENT_TIMEOUT_MAX", "28800")
+    monkeypatch.delenv("AGENT_TIMEOUT", raising=False)
     monkeypatch.delenv("HARBOR_MAX_SEQ_LEN", raising=False)
 
     env = launch_common.harbor_env_vars(_args(harbor_env_kwargs='{"auto_snapshot": true}'))
@@ -98,7 +104,41 @@ def test_env_kwargs_and_server_knobs_are_forwarded_when_set(monkeypatch):
     assert env["HARBOR_RESPONSE_LENGTH_POLICY"] == "abort"
     assert env["HARBOR_OVERRIDE_CPUS"] == "2"
     assert env["HARBOR_CPU_ENFORCEMENT_POLICY"] == "request"
+    assert env["HARBOR_ACTIVE_TIMEOUT_ROUTER_URL"] == "http://127.0.0.1:31000"
+    assert env["E2B_MAX_CONNECTIONS"] == "4096"
+    assert env["E2B_START_MIN_GAP_SECS"] == "0.25"
+    assert env["HARBOR_AGENT_TIMEOUT_SCALE"] == "1.5"
+    assert env["HARBOR_AGENT_TIMEOUT_MAX"] == "28800"
+    assert "AGENT_TIMEOUT" not in env  # per-task timeout policy must not be clobbered by the launcher default
     assert "HARBOR_MAX_SEQ_LEN" not in env
+
+
+def test_agent_timeout_default_and_active_timeout_router_forwarding(monkeypatch):
+    monkeypatch.setenv("E2B_API_KEY", "e2b_x")
+    for var in (
+        "AGENT_TIMEOUT",
+        "HARBOR_AGENT_TIMEOUT_SCALE",
+        "HARBOR_AGENT_TIMEOUT_MAX",
+        "HARBOR_ACTIVE_TIMEOUT",
+        "HARBOR_ACTIVE_TIMEOUT_ROUTER_URL",
+        "SGLANG_ROUTER_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    default_env = launch_common.harbor_env_vars(_args())
+    assert default_env["AGENT_TIMEOUT"] == "5400"
+
+    explicit_env = launch_common.harbor_env_vars(_args(agent_timeout=900))
+    assert explicit_env["AGENT_TIMEOUT"] == "900"
+
+    monkeypatch.setenv("HARBOR_ACTIVE_TIMEOUT", "1")
+    with pytest.raises(ValueError, match="HARBOR_ACTIVE_TIMEOUT"):
+        launch_common.harbor_env_vars(_args())
+
+    monkeypatch.setenv("SGLANG_ROUTER_URL", "http://127.0.0.1:31000")
+    active_env = launch_common.harbor_env_vars(_args())
+    assert active_env["HARBOR_ACTIVE_TIMEOUT"] == "1"
+    assert active_env["SGLANG_ROUTER_URL"] == "http://127.0.0.1:31000"
 
 
 def test_agentic_wiring_is_the_shipped_wiring():
