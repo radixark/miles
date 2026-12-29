@@ -9,6 +9,7 @@ from miles.ray.train import group as group_module
 from miles.ray.train.group import TrainerController
 from miles.utils import object_store
 from miles.utils.data import RolloutDataPack
+from miles.utils.ft_utils.health_checker import ActivenessTracker
 from miles.utils.object_store import _MooncakeStoreObjectRef
 from miles.utils.retry_utils import NonRetryableError, retry
 
@@ -41,6 +42,7 @@ def _make_controller(cells: list) -> TrainerController:
     group._role = "actor"
     group._witness_allocator = None
     group._indep_dp_quorum_id = 0
+    group._health_checker_activeness = ActivenessTracker(active=True)
     group._test_action_executor = SimpleNamespace(run_after_step=_noop_run_after_step)
     return group
 
