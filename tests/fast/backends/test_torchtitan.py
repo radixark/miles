@@ -301,17 +301,19 @@ def test_the_triton_log_prob_kernel_is_refused_on_xpu(monkeypatch, on_xpu):
     "unsupported",
     [
         dict(update_weight_transfer_mode="p2p"),
-        dict(update_weight_transfer_mode="disk-delta"),
         dict(update_weight_transfer_mode="ici"),
         dict(colocate=True),
     ],
 )
-def test_xpu_weights_reach_disaggregated_engines_by_broadcast_or_http_lora_only(monkeypatch, on_xpu, unsupported):
-    """Every other mode has a CUDA call on its path: a CUDA replica, a CUDA stream, CUDA IPC."""
+def test_xpu_weights_reach_disaggregated_engines_by_broadcast_disk_delta_or_http_lora_only(
+    monkeypatch, on_xpu, unsupported
+):
+    """Every other mode has a CUDA call on its path: a CUDA replica, CUDA IPC."""
     monkeypatch.setattr(torch, "__version__", "2.14.0")
-    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or http-lora"):
+    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or disk-delta or http-lora"):
         validate_torchtitan_args(_args(**unsupported))
     validate_torchtitan_args(_args(update_weight_transfer_mode="broadcast"))
+    validate_torchtitan_args(_args(update_weight_transfer_mode="disk-delta"))
     validate_torchtitan_args(_args(update_weight_transfer_mode="http-lora"))
 
 
