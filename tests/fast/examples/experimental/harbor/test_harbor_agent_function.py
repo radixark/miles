@@ -1039,26 +1039,60 @@ def test_run_reports_flow_through_real_sandbox_reporter_and_sandbox_health(
 
 
 def test_task_agent_timeout_scale_and_cap_respect_precedence_and_extend_trial_lifetime(tasks_dir, monkeypatch):
-    """Per-task task.toml timeout scales up to HARBOR_AGENT_TIMEOUT_MAX unless AGENT_TIMEOUT overrides it."""
+    """Per-task task.toml timeout scales up to HARBOR_AGENT_TIMEOUT_MAX without double-multiplying or capping tasks without timeout_sec."""
+    import launch_common
+
     (tasks_dir / "task-1" / "task.toml").write_text("[agent]\ntimeout_sec = 3600\n")
     (tasks_dir / "task-long").mkdir()
     (tasks_dir / "task-long" / "task.toml").write_text("[agent]\ntimeout_sec = 28800\n")
+    (tasks_dir / "task-no-toml").mkdir()
+    (tasks_dir / "task-empty-agent").mkdir()
+    (tasks_dir / "task-empty-agent" / "task.toml").write_text("[environment]\ncpus = 2\n")
 
     monkeypatch.setenv("HARBOR_AGENT_TIMEOUT_SCALE", "1.5")
     monkeypatch.setenv("HARBOR_AGENT_TIMEOUT_MAX", "28800")
 
+    # End-to-end launcher -> worker wiring: ScriptArgs default must not export AGENT_TIMEOUT over SCALE/MAX.
+    launcher_args = SimpleNamespace(
+        harbor_env_type="e2b",
+        harbor_env_kwargs="",
+        harbor_tasks_dir=str(tasks_dir),
+        harbor_trials_dir="/tmp/harbor_trials",
+        agent_model_name="model",
+        agent_timeout=None,
+        daytona_api_key_file="",
+        e2b_api_key_file="",
+        modal_config_file="",
+        novita_api_key_file="",
+    )
+    forwarded_env = launch_common.harbor_env_vars(launcher_args)
+    assert "AGENT_TIMEOUT" not in forwarded_env
+    for key, val in forwarded_env.items():
+        monkeypatch.setenv(key, val)
+
     short_cfg = haf.build_trial_config({"instance_id": "task-1"}, "http://s/v1", {})
     assert short_cfg.agent.override_timeout_sec == 5400.0
+    assert short_cfg.timeout_multiplier == 2.0
+    assert short_cfg.agent_timeout_multiplier == 1.0  # prevents Harbor from multiplying override_timeout_sec by 2.0
     assert short_cfg.environment.kwargs["max_lifetime_secs"] == 7200 + 1800
 
     long_cfg = haf.build_trial_config({"instance_id": "task-long"}, "http://s/v1", {})
     assert long_cfg.agent.override_timeout_sec == 28800.0
+    assert long_cfg.agent_timeout_multiplier == 1.0
+    assert haf._trial_timeout_s(long_cfg.agent.override_timeout_sec) == 30600
     # 28800s + 1800s trial cap + 1800s E2B lifetime slack -> sandbox is never killed mid-trial
     assert long_cfg.environment.kwargs["max_lifetime_secs"] == 30600 + 1800
+
+    # Tasks without [agent].timeout_sec fall back to Harbor's own default rather than turning MAX into a default.
+    for instance_id in ("task-no-toml", "task-empty-agent"):
+        untimed_cfg = haf.build_trial_config({"instance_id": instance_id}, "http://s/v1", {})
+        assert untimed_cfg.agent.override_timeout_sec is None
+        assert not hasattr(untimed_cfg, "agent_timeout_multiplier")
 
     monkeypatch.setenv("AGENT_TIMEOUT", "900")
     explicit_cfg = haf.build_trial_config({"instance_id": "task-long"}, "http://s/v1", {})
     assert explicit_cfg.agent.override_timeout_sec == 900.0
+    assert explicit_cfg.agent_timeout_multiplier == 1.0
 
     monkeypatch.delenv("AGENT_TIMEOUT")
     monkeypatch.setenv("HARBOR_AGENT_TIMEOUT_SCALE", "0")
@@ -1066,8 +1100,32 @@ def test_task_agent_timeout_scale_and_cap_respect_precedence_and_extend_trial_li
         haf.build_trial_config({"instance_id": "task-1"}, "http://s/v1", {})
 
 
-def test_e2b_max_connections_and_async_start_pacer_with_transient_retry(tasks_dir, fake_harbor, monkeypatch):
-    """E2B_MAX_CONNECTIONS configures pyqwest pools, and E2B_START_MIN_GAP_SECS paces starts and retries transient errors."""
+def test_active_timeout_includes_pause_allowance_in_sandbox_lifetime_caps(tasks_dir, monkeypatch):
+    """Under HARBOR_ACTIVE_TIMEOUT, E2B max_lifetime_secs and Daytona auto_stop_interval_mins cover pause allowance."""
+    monkeypatch.setenv("AGENT_TRIAL_TIMEOUT", "1800")  # 30m active trial cap
+    monkeypatch.setenv("HARBOR_ACTIVE_TIMEOUT", "1")
+    monkeypatch.setenv("SGLANG_ROUTER_URL", "http://127.0.0.1:31000")
+    monkeypatch.setenv("HARBOR_MAX_PAUSE_ALLOWANCE_SEC", "3600")  # 60m colocated pause allowance -> 90m max wall
+
+    e2b_cfg = haf.build_trial_config({"instance_id": "task-1"}, "http://s/v1", {})
+    assert e2b_cfg.environment.kwargs["max_lifetime_secs"] == 1800 + 3600 + 1800
+    monkeypatch.setenv("HARBOR_ENV_KWARGS", '{"max_lifetime_secs": 5400}')
+    with pytest.raises(ValueError, match="mid-trial"):
+        haf.build_trial_config({"instance_id": "task-1"}, "http://s/v1", {})
+
+    monkeypatch.delenv("HARBOR_ENV_KWARGS")
+    monkeypatch.setenv("HARBOR_ENV_TYPE", "daytona")
+    daytona_cfg = haf.build_trial_config({"instance_id": "task-1"}, "http://s/v1", {})
+    assert daytona_cfg.environment.kwargs["auto_stop_interval_mins"] == 90 + 30
+    monkeypatch.setenv("HARBOR_ENV_KWARGS", '{"auto_stop_interval_mins": 90}')
+    with pytest.raises(ValueError, match="mid-trial"):
+        haf.build_trial_config({"instance_id": "task-1"}, "http://s/v1", {})
+
+
+def test_e2b_max_connections_and_async_start_pacer_without_retrying_non_idempotent_start(
+    tasks_dir, fake_harbor, monkeypatch
+):
+    """E2B_MAX_CONNECTIONS configures pyqwest pools, and E2B_START_MIN_GAP_SECS paces starts without re-entering non-idempotent start()."""
     e2b_api = types.ModuleType("e2b.api")
     e2b_client_async = types.ModuleType("e2b.api.client_async")
     monkeypatch.setitem(sys.modules, "e2b.api", e2b_api)
@@ -1076,31 +1134,31 @@ def test_e2b_max_connections_and_async_start_pacer_with_transient_retry(tasks_di
     monkeypatch.setenv("E2B_START_MIN_GAP_SECS", "0.05")
 
     start_timestamps: list[float] = []
-    attempts = {"count": 0}
+    created_sandboxes: list[str] = []
 
-    class _FlakyEnv:
+    class _PostCreateFailingEnv:
+        def __init__(self, fail_post_create: bool):
+            self._fail_post_create = fail_post_create
+            self._sandbox = None
+
         async def start(self, force_build: bool = False):
             import time
 
             start_timestamps.append(time.monotonic())
-            attempts["count"] += 1
-            if attempts["count"] == 1:
-                raise RuntimeError("503 Service Unavailable")
-            self.sandbox_id = f"sbx-{attempts['count']}"
+            sbx_id = f"sbx-{len(created_sandboxes) + 1}"
+            created_sandboxes.append(sbx_id)
+            self._sandbox = SimpleNamespace(sandbox_id=sbx_id)
+            if self._fail_post_create:
+                # Simulates post-_create_sandbox failure (e.g. ensure_dirs timeout): retrying start() would leak sbx-1!
+                raise RuntimeError("504 Gateway Timeout during post-create setup")
 
         async def exec(self, command: str):
             return SimpleNamespace(stdout="", stderr="", return_code=0)
 
-    fake_harbor.env_factory = lambda cfg: _FlakyEnv()
+    envs = [_PostCreateFailingEnv(fail_post_create=True), _PostCreateFailingEnv(fail_post_create=False)]
+    fake_harbor.env_factory = lambda cfg: envs.pop(0)
 
     async def run_two_trials():
-        orig_attach = haf._attach_e2b_start_pacer
-        monkeypatch.setattr(
-            haf,
-            "_attach_e2b_start_pacer",
-            lambda trial, *, min_gap_s: orig_attach(trial, min_gap_s=min_gap_s, retry_backoff_base_s=0.01),
-        )
-
         async def run_trial(trial):
             await trial.agent_environment.start(force_build=False)
             return _verdict(reward=1.0)
@@ -1112,27 +1170,28 @@ def test_e2b_max_connections_and_async_start_pacer_with_transient_retry(tasks_di
         )
 
     outs = run_async(run_two_trials())
-    assert [o["exit_status"] for o in outs] == ["Submitted", "Submitted"]
+    assert [o["exit_status"] for o in outs] == ["AgentError", "Submitted"]
     assert e2b_api.max_connections == 4096 and e2b_api.pool_max_idle_per_host == 512
     assert e2b_client_async.max_connections == 4096 and e2b_client_async.pool_max_idle_per_host == 512
-    assert attempts["count"] == 3  # 1 transient 503 + 2 successful starts
-    assert len(start_timestamps) == 3
+    assert created_sandboxes == ["sbx-1", "sbx-2"]  # failed start() ran once, leaking no extra sandboxes
+    assert len(start_timestamps) == 2
     assert start_timestamps[1] - start_timestamps[0] >= 0.04
-    assert start_timestamps[2] - start_timestamps[1] >= 0.04
 
     monkeypatch.setenv("E2B_MAX_CONNECTIONS", "0")
     with pytest.raises(ValueError, match="E2B_MAX_CONNECTIONS"):
         run_async(haf.preflight(None))
 
 
-def test_active_clock_freezes_trial_and_agent_phase_timers_while_engines_pause(tasks_dir, fake_harbor, monkeypatch):
-    """Colocated engine pauses (/ready == 503) do not consume active trial or inner agent-phase timeouts."""
+def test_active_clock_freezes_on_503_but_not_connection_errors_and_requires_reachable_workers(
+    tasks_dir, fake_harbor, monkeypatch
+):
+    """Colocated engine pauses (/ready == 503) freeze timers, whereas dead/unreachable workers keep timers moving and missing /workers fails loudly."""
     import json
     import threading
     import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    state = {"ready": True}
+    state = {"ready_status": 200, "workers_urls": None}
 
     class _RouterHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: object) -> None:
@@ -1141,14 +1200,17 @@ def test_active_clock_freezes_trial_and_agent_phase_timers_while_engines_pause(t
         def do_GET(self) -> None:
             if self.path == "/workers":
                 port = self.server.server_port
-                body = json.dumps({"workers": [{"url": f"http://127.0.0.1:{port}"}]}).encode()
+                urls = state["workers_urls"]
+                if urls is None:
+                    urls = [f"http://127.0.0.1:{port}"]
+                body = json.dumps({"workers": [{"url": u} for u in urls]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/ready":
-                self.send_response(200 if state["ready"] else 503)
+                self.send_response(state["ready_status"])
                 self.end_headers()
             else:
                 self.send_response(404)
@@ -1158,25 +1220,39 @@ def test_active_clock_freezes_trial_and_agent_phase_timers_while_engines_pause(t
     with pytest.raises(ValueError, match="HARBOR_ACTIVE_TIMEOUT"):
         run_async(haf.preflight(None))
 
+    # Unreachable /workers in run() must raise before creating a trial instead of failing open.
+    monkeypatch.setenv("HARBOR_ACTIVE_TIMEOUT_ROUTER_URL", "http://127.0.0.1:1")
+    with pytest.raises(RuntimeError, match="HARBOR_ACTIVE_TIMEOUT"):
+        run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+    assert fake_harbor.created == []
+
     server = ThreadingHTTPServer(("127.0.0.1", 0), _RouterHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     router_url = f"http://127.0.0.1:{server.server_port}"
     try:
+        # Empty /workers list also fails loudly before trial creation.
+        state["workers_urls"] = []
+        monkeypatch.setenv("HARBOR_ACTIVE_TIMEOUT_ROUTER_URL", router_url)
+        with pytest.raises(RuntimeError, match="returned no rollout workers"):
+            run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+        assert fake_harbor.created == []
+        state["workers_urls"] = None
 
         class _AgentTimeoutError(Exception):
             pass
 
         sys.modules["harbor.trial.trial"].AgentTimeoutError = _AgentTimeoutError
 
-        async def verify_pause_survival_and_active_expiry():
+        async def verify_pause_survival_and_dead_worker_behavior():
             clock = haf._EngineActiveClock(router_url, poll_interval_s=0.03)
+            clock.ensure_workers_discovered_sync()
 
             async def survive_pause() -> str:
                 await asyncio.sleep(0.08)
-                state["ready"] = False
+                state["ready_status"] = 503
                 await asyncio.sleep(0.35)
-                state["ready"] = True
+                state["ready_status"] = 200
                 await asyncio.sleep(0.08)
                 return "ok"
 
@@ -1187,19 +1263,33 @@ def test_active_clock_freezes_trial_and_agent_phase_timers_while_engines_pause(t
             class _PhaseTrial:
                 async def _run_agent_phase(self, *, timeout_sec=None):
                     assert timeout_sec is None
-                    state["ready"] = False
+                    state["ready_status"] = 503
                     await asyncio.sleep(0.25)
-                    state["ready"] = True
+                    state["ready_status"] = 200
                     await asyncio.sleep(1.0)
 
+            phase_clock = haf._EngineActiveClock(router_url, poll_interval_s=0.03)
+            phase_clock.ensure_workers_discovered_sync()
             phase_trial = _PhaseTrial()
-            haf._attach_active_timeout(phase_trial, haf._EngineActiveClock(router_url, poll_interval_s=0.03))
+            haf._attach_active_timeout(phase_trial, phase_clock)
             t1 = time.monotonic()
             with pytest.raises(_AgentTimeoutError, match="engine_paused="):
                 await phase_trial._run_agent_phase(timeout_sec=0.18)
             assert 0.35 <= (time.monotonic() - t1) <= 0.85
 
-        run_async(verify_pause_survival_and_active_expiry())
+            # Non-503 errors (500) and dead-worker connection errors must NOT freeze active timers.
+            state["ready_status"] = 500
+            err_clock = haf._EngineActiveClock(router_url, poll_interval_s=0.03)
+            err_clock.ensure_workers_discovered_sync()
+            assert err_clock._probe_engines_awake_sync() is True
+
+            state["workers_urls"] = ["http://127.0.0.1:1"]
+            dead_clock = haf._EngineActiveClock(router_url, poll_interval_s=0.03)
+            dead_clock.ensure_workers_discovered_sync()
+            assert dead_clock._probe_engines_awake_sync() is True
+            assert dead_clock._workers_fetched_ts == 0.0  # triggers /workers refresh on next probe
+
+        run_async(verify_pause_survival_and_dead_worker_behavior())
     finally:
         server.shutdown()
         server.server_close()

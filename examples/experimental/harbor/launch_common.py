@@ -18,6 +18,7 @@ HARBOR_EXAMPLE_DIR = Path(__file__).resolve().parent
 HARBOR_DOCKER_EXAMPLE_DIR = HARBOR_EXAMPLE_DIR.parents[1] / "swe-agent-harbor-docker"
 # the --metadata-key every Harbor launcher passes: the column holding each row's instance_id
 METADATA_KEY = "metadata"
+DEFAULT_AGENT_TIMEOUT = 5400
 
 
 def agentic_pythonpath_dirs() -> list[str]:
@@ -88,8 +89,17 @@ def harbor_env_vars(args) -> dict[str, str]:
         "HARBOR_TASKS_DIR": args.harbor_tasks_dir,
         "HARBOR_TRIALS_DIR": args.harbor_trials_dir,
         "AGENT_MODEL_NAME": args.agent_model_name,
-        "AGENT_TIMEOUT": str(args.agent_timeout),
     }
+    has_task_timeout_policy = bool(
+        os.environ.get("HARBOR_AGENT_TIMEOUT_SCALE", "").strip()
+        or os.environ.get("HARBOR_AGENT_TIMEOUT_MAX", "").strip()
+    )
+    if args.agent_timeout is not None:
+        env["AGENT_TIMEOUT"] = str(args.agent_timeout)
+    elif raw_agent_timeout := os.environ.get("AGENT_TIMEOUT", "").strip():
+        env["AGENT_TIMEOUT"] = raw_agent_timeout
+    elif not has_task_timeout_policy:
+        env["AGENT_TIMEOUT"] = str(DEFAULT_AGENT_TIMEOUT)
     if args.harbor_env_kwargs:
         env["HARBOR_ENV_KWARGS"] = args.harbor_env_kwargs
     if spec := PROVIDER_CREDENTIALS.get(resolve_provider(env_type)):
@@ -129,11 +139,16 @@ def harbor_env_vars(args) -> dict[str, str]:
         "HARBOR_ACTIVE_TIMEOUT",
         "HARBOR_ACTIVE_TIMEOUT_ROUTER_URL",
         "HARBOR_MAX_PAUSE_ALLOWANCE_SEC",
+        "SGLANG_ROUTER_URL",
         "E2B_MAX_CONNECTIONS",
         "E2B_START_MIN_GAP_SECS",
     ):
         if value := os.environ.get(var, "").strip():
             env[var] = value
+    if env.get("HARBOR_ACTIVE_TIMEOUT", "").lower() in ("1", "true", "t") and not (
+        env.get("HARBOR_ACTIVE_TIMEOUT_ROUTER_URL") or env.get("SGLANG_ROUTER_URL")
+    ):
+        raise ValueError("HARBOR_ACTIVE_TIMEOUT requires HARBOR_ACTIVE_TIMEOUT_ROUTER_URL or SGLANG_ROUTER_URL")
     return env
 
 

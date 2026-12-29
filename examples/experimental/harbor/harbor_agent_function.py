@@ -46,12 +46,12 @@ Env vars (read on the rollout worker):
   HARBOR_ACTIVE_TIMEOUT / HARBOR_ACTIVE_TIMEOUT_ROUTER_URL / HARBOR_MAX_PAUSE_ALLOWANCE_SEC
                          when enabled (via router URL or ``HARBOR_ACTIVE_TIMEOUT=1``
                          with ``SGLANG_ROUTER_URL``), freeze agent and trial timers
-                         while colocated SGLang workers report ``/ready != 200``
+                         while colocated SGLang workers report ``/ready == 503``
                          (capped by ``HARBOR_MAX_PAUSE_ALLOWANCE_SEC``, default 14400)
   E2B_MAX_CONNECTIONS / E2B_START_MIN_GAP_SECS
                          optional E2B HTTP connection-pool cap and pure-async
-                         minimum gap (seconds) with transient-error retries
-                         between sandbox creations at high concurrency
+                         minimum gap (seconds) between sandbox starts at high
+                         concurrency
   AGENT_MODEL_NAME       model name handed to the agent (default "model")
   AGENT_MAX_INPUT_TOKENS / AGENT_MAX_OUTPUT_TOKENS, HARBOR_MAX_SEQ_LEN,
   HARBOR_AGENT_MAX_ITERATIONS, HARBOR_RESPONSE_LENGTH_POLICY,
@@ -104,16 +104,6 @@ logger = logging.getLogger(__name__)
 _DEFAULT_AGENT_TRIAL_TIMEOUT_S = 7200
 _DEFAULT_MAX_PAUSE_ALLOWANCE_S = 14400.0
 _SAFE_INSTANCE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_E2B_TRANSIENT_START_TOKENS = (
-    "timeout",
-    "connection",
-    "502",
-    "503",
-    "504",
-    "429",
-    "unreachable",
-    "sandbox not found",
-)
 
 # Harbor exception class names -> the exit_status vocabulary the reward path reads.
 _TIMEOUT_EXCEPTIONS = {"AgentTimeoutError", "VerifierTimeoutError", "EnvironmentStartTimeoutError"}
@@ -390,7 +380,7 @@ def _resolve_agent_timeout_sec(task_path: Path) -> float | None:
         if isinstance(agent_section, dict) and agent_section.get("timeout_sec") is not None:
             scaled = float(agent_section["timeout_sec"]) * (scale if scale is not None else 1.0)
             return min(cap, scaled) if cap is not None else scaled
-    return cap
+    return None
 
 
 def _environment_config(*, agent_timeout_sec: float | None = None):
@@ -407,25 +397,28 @@ def _environment_config(*, agent_timeout_sec: float | None = None):
     kwargs = json.loads(os.getenv("HARBOR_ENV_KWARGS", "{}") or "{}")
     provider = resolve_provider(env_type.value)
     trial_s = _trial_timeout_s(agent_timeout_sec)
+    pause_s = math.ceil(_max_pause_allowance_sec()) if _active_timeout_router_url() is not None else 0
+    max_wall_s = trial_s + pause_s
     if provider == "daytona":
         # a killed worker never reaches Harbor's teardown, and Harbor's Daytona defaults (0) never reclaim;
-        # the stop timer outlasts the trial cap because an in-sandbox agent looks idle to Daytona
-        trial_min = math.ceil(trial_s / 60)
-        kwargs.setdefault("auto_stop_interval_mins", trial_min + 30)
+        # the stop timer outlasts the trial's wall-clock cap (including any colocated pause allowance)
+        # because an in-sandbox agent looks idle to Daytona
+        max_wall_min = math.ceil(max_wall_s / 60)
+        kwargs.setdefault("auto_stop_interval_mins", max_wall_min + 30)
         kwargs.setdefault("auto_delete_interval_mins", 1440)
-        if int(kwargs["auto_stop_interval_mins"]) <= trial_min:
+        if int(kwargs["auto_stop_interval_mins"]) <= max_wall_min:
             raise ValueError(
                 f"auto_stop_interval_mins={kwargs['auto_stop_interval_mins']} would stop a Daytona sandbox "
-                f"mid-trial: AGENT_TRIAL_TIMEOUT allows {trial_min} minutes"
+                f"mid-trial: trial and pause allowance allow {max_wall_min} minutes"
             )
     elif provider == "e2b":
         # renewals keep a sandbox alive as long as Harbor runs; servers that read this end it soon after
-        # the trial cap (the 30 minutes of slack is an estimate)
-        kwargs.setdefault("max_lifetime_secs", trial_s + 30 * 60)
-        if int(kwargs["max_lifetime_secs"]) <= trial_s:
+        # the trial's wall-clock cap (including any colocated pause allowance, plus 30 minutes of slack)
+        kwargs.setdefault("max_lifetime_secs", max_wall_s + 30 * 60)
+        if int(kwargs["max_lifetime_secs"]) <= max_wall_s:
             raise ValueError(
                 f"max_lifetime_secs={kwargs['max_lifetime_secs']} would end an E2B sandbox mid-trial: "
-                f"AGENT_TRIAL_TIMEOUT allows {trial_s} seconds"
+                f"trial and pause allowance allow {max_wall_s} seconds"
             )
     overrides = {}
     for field, var in (
@@ -483,6 +476,10 @@ def build_trial_config(
 
     task_path = _task_path(tasks_dir, str(metadata.get("instance_id", "")))
     agent_timeout_sec = _resolve_agent_timeout_sec(task_path)
+    if agent_timeout_sec is not None:
+        # AGENT_TIMEOUT and HARBOR_AGENT_TIMEOUT_SCALE/MAX already express the
+        # resolved agent budget; keep timeout_multiplier for verifier/build only.
+        extra["agent_timeout_multiplier"] = 1.0
     return TrialConfig(
         task=TaskConfig(path=task_path),
         agent=AgentConfig(
@@ -807,7 +804,7 @@ def _get_e2b_pacer() -> _E2BStartPacer:
     return pacer
 
 
-def _attach_e2b_start_pacer(trial: Any, *, min_gap_s: float, retry_backoff_base_s: float = 5.0) -> None:
+def _attach_e2b_start_pacer(trial: Any, *, min_gap_s: float) -> None:
     if min_gap_s <= 0:
         return
     env = getattr(
@@ -821,25 +818,10 @@ def _attach_e2b_start_pacer(trial: Any, *, min_gap_s: float, retry_backoff_base_
 
     @functools.wraps(orig_start)
     async def paced_start(*args: Any, **kwargs: Any) -> Any:
-        pacer = _get_e2b_pacer()
-        last_exc: Exception | None = None
-        for attempt in range(3):
-            await pacer.wait_turn(min_gap_s)
-            try:
-                return await orig_start(*args, **kwargs)
-            except Exception as exc:
-                last_exc = exc
-                msg = f"{type(exc).__name__}: {exc}".lower()
-                if attempt < 2 and any(tok in msg for tok in _E2B_TRANSIENT_START_TOKENS):
-                    backoff_s = retry_backoff_base_s * (3**attempt)
-                    logger.warning(
-                        f"E2B start transient error (attempt {attempt + 1}/3), retrying in {backoff_s}s: {exc}"
-                    )
-                    await asyncio.sleep(backoff_s)
-                    continue
-                raise
-        assert last_exc is not None
-        raise last_exc
+        # Pace only; Harbor's E2BEnvironment._create_sandbox owns transient create
+        # retries, while start() as a whole is non-idempotent after sandbox creation.
+        await _get_e2b_pacer().wait_turn(min_gap_s)
+        return await orig_start(*args, **kwargs)
 
     try:
         env.start = paced_start
@@ -864,7 +846,7 @@ def _max_pause_allowance_sec() -> float:
 
 
 class _EngineActiveClock:
-    """Clock advancing only while colocated SGLang rollout workers report ``/ready == 200``."""
+    """Clock advancing unless colocated SGLang rollout workers report HTTP 503 on ``/ready``."""
 
     def __init__(self, router_url: str, *, poll_interval_s: float = 2.0) -> None:
         self._router_url = router_url.rstrip("/")
@@ -875,6 +857,7 @@ class _EngineActiveClock:
         self._is_awake = True
         self._worker_urls: list[str] = []
         self._workers_fetched_ts = 0.0
+        self._warned_unreachable = False
         self._rot_idx = 0
         self._waiters = 0
         self._task: asyncio.Task[None] | None = None
@@ -892,39 +875,87 @@ class _EngineActiveClock:
         self._advance()
         return self._active_s, self._paused_s
 
+    def _fetch_worker_urls_sync(self) -> list[str]:
+        with urllib.request.urlopen(f"{self._router_url}/workers", timeout=2.0) as resp:
+            payload = json.loads(resp.read())
+        workers = payload.get("workers", payload) if isinstance(payload, dict) else payload
+        if not isinstance(workers, list):
+            return []
+        return [w["url"].rstrip("/") for w in workers if isinstance(w, dict) and w.get("url")]
+
+    def ensure_workers_discovered_sync(self) -> None:
+        if self._worker_urls:
+            return
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                urls = self._fetch_worker_urls_sync()
+            except Exception as exc:
+                last_exc = exc
+                urls = []
+            if urls:
+                self._worker_urls = urls
+                self._workers_fetched_ts = time.monotonic()
+                return
+            if attempt < 2:
+                time.sleep(0.2)
+        if last_exc is not None:
+            raise RuntimeError(
+                f"HARBOR_ACTIVE_TIMEOUT could not query {self._router_url}/workers: {last_exc}"
+            ) from last_exc
+        raise RuntimeError(f"HARBOR_ACTIVE_TIMEOUT router {self._router_url}/workers returned no rollout workers")
+
     def _probe_engines_awake_sync(self) -> bool:
         now = time.monotonic()
         if not self._worker_urls or (now - self._workers_fetched_ts) >= 30.0:
             try:
-                with urllib.request.urlopen(f"{self._router_url}/workers", timeout=2.0) as resp:
-                    payload = json.loads(resp.read())
-                workers = payload.get("workers", payload) if isinstance(payload, dict) else payload
-                urls = [w["url"].rstrip("/") for w in workers if isinstance(w, dict) and w.get("url")]
+                urls = self._fetch_worker_urls_sync()
+            except Exception as exc:
+                logger.warning(f"Failed refreshing SGLang workers from {self._router_url}/workers: {exc}")
+                if not self._worker_urls:
+                    return True
+            else:
                 if urls:
                     self._worker_urls = urls
                     self._workers_fetched_ts = now
-            except Exception:
-                if not self._worker_urls:
-                    # fail-open when the router cannot be queried yet
-                    return True
-
-        if not self._worker_urls:
-            return True
+                else:
+                    logger.warning(f"SGLang router {self._router_url}/workers returned no rollout workers")
+                    if not self._worker_urls:
+                        return True
 
         count = len(self._worker_urls)
         start = self._rot_idx % count
         self._rot_idx += 1
+        saw_paused_503 = False
+        last_err: Exception | None = None
         for offset in range(count):
             url = self._worker_urls[(start + offset) % count]
             try:
                 with urllib.request.urlopen(f"{url}/ready", timeout=1.5) as resp:
                     if resp.status == 200:
+                        self._warned_unreachable = False
                         return True
-            except urllib.error.HTTPError:
-                continue
-            except Exception:
-                continue
-        return False
+            except urllib.error.HTTPError as exc:
+                with contextlib.closing(exc):
+                    if exc.code == 503:
+                        saw_paused_503 = True
+                    else:
+                        last_err = exc
+            except Exception as exc:
+                last_err = exc
+        if saw_paused_503:
+            self._warned_unreachable = False
+            return False
+        # Connection errors, timeouts, or non-503 responses indicate dead or unreachable
+        # workers rather than a colocated pause; keep timers advancing and re-query /workers.
+        self._workers_fetched_ts = 0.0
+        if not self._warned_unreachable:
+            self._warned_unreachable = True
+            logger.warning(
+                f"All SGLang workers unreachable or unhealthy on /ready (last error: {last_err}); "
+                "keeping active trial timers running"
+            )
+        return True
 
     async def _poll_loop(self) -> None:
         pause_started_ts: float | None = None
@@ -936,7 +967,7 @@ class _EngineActiveClock:
                 self._is_awake = awake
                 if not awake:
                     pause_started_ts = now
-                    logger.info("Colocated SGLang engines paused (/ready != 200); freezing active trial timers")
+                    logger.info("Colocated SGLang engines paused (/ready == 503); freezing active trial timers")
                 else:
                     paused_dur = (now - pause_started_ts) if pause_started_ts is not None else 0.0
                     pause_started_ts = None
@@ -1141,6 +1172,10 @@ async def run(
     active_router_url = _active_timeout_router_url()
     max_pause_allowance_s = _max_pause_allowance_sec()
     trial_timeout_s = _trial_timeout_s(config.agent.override_timeout_sec)
+    active_clock: _EngineActiveClock | None = None
+    if active_router_url is not None:
+        active_clock = _get_engine_active_clock(active_router_url)
+        await asyncio.to_thread(active_clock.ensure_workers_discovered_sync)
 
     reporter = _TrialSandboxReporter(
         sandbox_key=_sandbox_key(config),
@@ -1153,13 +1188,12 @@ async def run(
         if e2b_min_gap_s > 0:
             _attach_e2b_start_pacer(trial, min_gap_s=e2b_min_gap_s)
         reporter.attach(trial)
-        if active_router_url is not None:
-            clock = _get_engine_active_clock(active_router_url)
-            _attach_active_timeout(trial, clock, max_pause_allowance_sec=max_pause_allowance_s)
+        if active_clock is not None:
+            _attach_active_timeout(trial, active_clock, max_pause_allowance_sec=max_pause_allowance_s)
             result = await _wait_for_active_seconds(
                 trial.run(),
                 trial_timeout_s,
-                clock=clock,
+                clock=active_clock,
                 max_pause_allowance_sec=max_pause_allowance_s,
             )
         else:

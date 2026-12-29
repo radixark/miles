@@ -63,7 +63,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     harbor_tasks_dir: str = os.environ.get("HARBOR_TASKS_DIR", "/root/harbor_tasks")
     harbor_trials_dir: str = os.environ.get("HARBOR_TRIALS_DIR", "/tmp/harbor_trials")
     agent_model_name: str = os.environ.get("AGENT_MODEL_NAME", "model")
-    agent_timeout: int = int(os.environ.get("AGENT_TIMEOUT", "5400"))
+    agent_timeout: int | None = int(_v) if (_v := os.environ.get("AGENT_TIMEOUT", "").strip()) else None
     # provider key files; the launcher forwards the PATH, workers read the file
     daytona_api_key_file: str = os.environ.get("DAYTONA_API_KEY_FILE", "")
     e2b_api_key_file: str = os.environ.get("E2B_API_KEY_FILE", "")
