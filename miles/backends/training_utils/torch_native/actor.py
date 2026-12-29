@@ -94,6 +94,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
     max_samples_per_microbatch: int | None = None
     _pending_save: PendingSave | None = None
     _pending_verify_version: tuple[Sequence, int] | None = None
+    _pending_delta: tuple[str, int] | None = None
+    _delta_candidate: tuple[str, int] | None = None
 
     def _step_runner(self) -> StepRunner:
         raise NotImplementedError
@@ -449,10 +451,23 @@ class TorchNativeTrainRayActor(TrainRayActor):
         if self.weight_updater is None:
             return
         pending_verify, self._pending_verify_version = self._pending_verify_version, None
+        pending_delta, self._pending_delta = self._pending_delta, None
         self.weight_updater.wait_pending_sync()
+        if pending_delta is not None:
+            self._delta_candidate = pending_delta
+            self._published_weight_version = pending_delta[1]
         if pending_verify is not None and self.args.ci_test:
             rollout_engines, weight_version = pending_verify
             self.weight_updater.verify_engine_version(rollout_engines, weight_version=weight_version)
+
+    def _prepare_delta_attempt(self, info: UpdatableEngines) -> None:
+        # A local send or a background join cannot authorize reuse of a published policy.
+        self.wait_pending_weight_update()
+        matches = self._delta_candidate is not None and self._delta_candidate == info.published_delta
+        if not _true_on_every_rank(matches):
+            self.weight_updater.protocol.invalidate_baseline()
+        self._delta_candidate = None
+        self.weight_updater.protocol.set_target_snapshot(info.snapshot_cell_id_to_hashes)
 
     @timer
     def update_weights(
@@ -466,27 +481,35 @@ class TorchNativeTrainRayActor(TrainRayActor):
             return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
         if self._pending_verify_version is not None:
             self.wait_pending_weight_update()
+        if self.args.update_weight_transfer_mode == "tpu-delta":
+            self._prepare_delta_attempt(info)
         self.weight_updater.reconnect_if_needed(info)
         print_memory("before update_weights")
-        next_version = self._published_weight_version + 1
+        version = self._published_weight_version
         if self.weight_updater.update_weights(
-            weight_version=next_version, export_dir=export_dir, kv_offloaded_cell_ids=info.kv_offloaded_cell_ids
+            weight_version=version + 1, export_dir=export_dir, kv_offloaded_cell_ids=info.kv_offloaded_cell_ids
         ):
-            self._published_weight_version = next_version
+            version += 1
+            delta = self.args.update_weight_transfer_mode == "tpu-delta"
+            if delta and self.weight_updater.has_pending_sync:
+                # Return the proposed ordinal to PendingWeightUpdate, but persist it only after a successful join.
+                self._pending_delta = (debug_weight_update_id, version)
+            else:
+                self._published_weight_version = version
+                if delta:
+                    self._delta_candidate = (debug_weight_update_id, version)
         print_memory("after update_weights")
 
-        if self.args.ci_test and self._published_weight_version > 0:
+        if self.args.ci_test and version > 0:
             if self.weight_updater.has_pending_sync:
-                self._pending_verify_version = (info.rollout_engines, self._published_weight_version)
+                self._pending_verify_version = (info.rollout_engines, version)
             else:
-                self.weight_updater.verify_engine_version(
-                    info.rollout_engines, weight_version=self._published_weight_version
-                )
+                self.weight_updater.verify_engine_version(info.rollout_engines, weight_version=version)
         # only a colocated engine, which onloads its KV cache next, needs the memory the sync left cached
         if self.args.colocate:
             clear_memory()
         return WeightUpdateOutput(
-            weight_version=self._published_weight_version,
+            weight_version=version,
             failed_cell_ids=(),
             pending_weight_update=self.weight_updater.has_pending_sync,
         )

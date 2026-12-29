@@ -108,6 +108,7 @@ class HfWeightIteratorBase(ABC):
         weights: Mapping[str, torch.Tensor] | None,
         *,
         include_base: bool = True,
+        include_checkpoint_towers: bool = True,
         adapters: Sequence[tuple[str, object]] = (),
         materialize: bool = True,
     ) -> Iterator[list[tuple[str, torch.Tensor]]]:
@@ -126,7 +127,11 @@ class HfWeightIteratorBase(ABC):
             for unit in self._iter_hf_adapter_units(adapter, materialize=materialize):
                 yield [(f"{lora_name}:{name}", tensor) for name, tensor in unit]
 
-        hf_param_units = self._iter_hf_param_units(weights, materialize=materialize) if include_base else iter(())
+        # Only TorchTitan supports omitting checkpoint-only towers. Preserve every other backend's signature.
+        options = {} if include_checkpoint_towers else {"include_checkpoint_towers": False}
+        hf_param_units = (
+            self._iter_hf_param_units(weights, materialize=materialize, **options) if include_base else iter(())
+        )
         assert not (adapters and self.placement.spread_across_replicas), "adapter tensors are not spread"
         for lora_name, adapter in adapters:
             hf_param_units = itertools.chain(hf_param_units, prefixed_units(lora_name, adapter))

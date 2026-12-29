@@ -573,6 +573,7 @@ class UpdatableEngines:
     snapshot_cell_id_to_hashes: dict[str, str]
     receiver_pool: str = "rollout"
     engine_worker_types: list[WorkerType] | None = None
+    published_delta: tuple[str, int] | None = None
     kv_offloaded_cell_ids: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:

@@ -2007,7 +2007,8 @@ def test_build_trainer_config_rejects_split_expert_adapter_for_tpu_sync(tmp_path
             )
 
 
-def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(tmp_path, rank_1_of_4_mesh):
+@pytest.mark.parametrize("mode", ["tpu-sync", "tpu-delta"])
+def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(tmp_path, rank_1_of_4_mesh, mode):
     """With gather_fsdp=False, TitanHfWeightIterator streams local DTensors and checkpoint towers on one path."""
     safetensors.torch.save_file(
         {
@@ -2066,7 +2067,7 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
     iterator = titan_weight_iterator.TitanHfWeightIterator.__new__(titan_weight_iterator.TitanHfWeightIterator)
     iterator.args = Namespace(
         hf_checkpoint=str(tmp_path),
-        update_weight_transfer_mode="tpu-sync",
+        update_weight_transfer_mode=mode,
         update_weight_buffer_size=1 << 30,
     )
     iterator.model = fake_trainer
@@ -2077,6 +2078,7 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
     iterator._owned_towers = None
 
     with (
+        patch.object(torch.accelerator, "empty_cache"),
         patch.object(titan_weight_iterator.current_platform, "current_device", return_value=torch.device("cpu")),
         patch.object(checkpoint_towers.current_platform, "current_device", return_value=torch.device("cpu")),
         patch.object(titan_weight_iterator, "gather_full_param", side_effect=AssertionError("must not gather")),
@@ -2089,6 +2091,7 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
         buckets = list(iterator.iter_hf_weights(None))
 
         emitted = dict(pair for bucket in buckets for pair in bucket)
+        assert iterator.checkpoint_tower_names == {"visual.blocks.0.norm.weight"}
         assert set(emitted) == {
             "model.layers.0.weight",
             "model.layers.0.mlp.experts.gate_up_proj",

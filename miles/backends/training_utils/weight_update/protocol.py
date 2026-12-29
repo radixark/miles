@@ -80,6 +80,10 @@ class WeightTransferProtocol(ABC):
         selector: str,
     ) -> None: ...
 
+    def iteration_options(self, iterator, *, exporting: bool) -> dict[str, bool]:
+        """Extra HF iterator options for this round. By default every base tensor participates."""
+        return {}
+
     def begin_sync(
         self,
         weight_version: int,

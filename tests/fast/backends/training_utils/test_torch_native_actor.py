@@ -70,6 +70,7 @@ class _Provider(TorchNativeTrainRayActor):
             data_pad_size_multiplier=1,
             qkv_format="thd",
             ci_test=False,
+            update_weight_transfer_mode="broadcast",
             use_sampling_support_replay=False,
             score_untrained_samples=False,
             save_debug_train_data=None,
@@ -436,8 +437,8 @@ class TestPublishedWeightVersion:
         actor.args.ci_test = True
         actor._published_weight_version = previous_version
         actor.weight_updater = MagicMock()
-        actor.weight_updater.has_pending_sync = False
         actor.weight_updater.update_weights.return_value = completed
+        actor.weight_updater.has_pending_sync = False
         info = SimpleNamespace(rollout_engines=[object()], kv_offloaded_cell_ids=frozenset())
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
         monkeypatch.setattr(base_module, "clear_memory", lambda: None)
@@ -669,3 +670,49 @@ def test_train_forwards_weight_updater_pop_metrics_to_perf_log(monkeypatch: pyte
     actor.weight_updater = None
     actor.train(rollout_id=8, rollout_data_ref=None)
     assert recorded[1]["extra_metrics"] == {}
+
+
+@pytest.mark.parametrize("receipt, remote_stale", [(("id", 7), False), (None, False), (("id", 7), True)])
+def test_delta_requires_matching_receipt_on_every_rank(monkeypatch, receipt, remote_stale):
+    actor = _Provider()
+    actor.weight_updater = MagicMock()
+    actor._delta_candidate = ("id", 7)
+    monkeypatch.setattr(base_module, "get_gloo_group", lambda: None)
+
+    def agree(matches, **kwargs):
+        if remote_stale:
+            matches.fill_(0)
+
+    monkeypatch.setattr(base_module.dist, "all_reduce", agree)
+    actor._prepare_delta_attempt(
+        SimpleNamespace(published_delta=receipt, snapshot_cell_id_to_hashes={"cell": "generation"})
+    )
+    actor.weight_updater.wait_pending_sync.assert_called_once()
+    assert actor.weight_updater.protocol.invalidate_baseline.called == (remote_stale or receipt is None)
+    actor.weight_updater.protocol.set_target_snapshot.assert_called_once_with({"cell": "generation"})
+    assert actor._delta_candidate is None
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_pending_delta_advances_version_only_after_successful_wait(monkeypatch, fails):
+    actor = _Provider()
+    actor.args.debug_train_only = False
+    actor.args.update_weight_transfer_mode = "tpu-delta"
+    actor._published_weight_version = 3
+    actor.weight_updater = MagicMock()
+    actor.weight_updater.has_pending_sync = True
+    info = SimpleNamespace(rollout_engines=[], published_delta=None, snapshot_cell_id_to_hashes={})
+    monkeypatch.setattr(base_module, "print_memory", lambda message: None)
+    monkeypatch.setattr(base_module, "_true_on_every_rank", lambda value: value)
+
+    output = TorchNativeTrainRayActor.update_weights.__wrapped__(actor, info, "attempt", rollout_id=1)
+    assert output.pending_weight_update and output.weight_version == 4
+    assert actor._published_weight_version == 3
+    if fails:
+        actor.weight_updater.wait_pending_sync.side_effect = RuntimeError("failed resume")
+        with pytest.raises(RuntimeError, match="failed resume"):
+            actor.wait_pending_weight_update()
+        actor.weight_updater.wait_pending_sync.side_effect = None
+    actor.wait_pending_weight_update()
+    assert actor._published_weight_version == (3 if fails else 4)
+    assert actor._delta_candidate == (None if fails else ("attempt", 4))

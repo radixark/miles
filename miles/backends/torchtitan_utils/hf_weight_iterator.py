@@ -133,7 +133,10 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
                     owned_towers.add(name)
                 if materialize:
                     yield [(name, self._to_engine_dtype(name, tensor, _prof=prof))]
-            if not include_checkpoint_towers or not has_checkpoint_towers(self.args.hf_checkpoint):
+            if not include_checkpoint_towers:
+                return
+            self.checkpoint_tower_names: set[str] = set()
+            if not has_checkpoint_towers(self.args.hf_checkpoint):
                 return
             if self._owned_towers is None:
                 if not self.placement.gather_pp and dist.is_initialized() and dist.get_world_size() > 1:
@@ -141,16 +144,14 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
                     dist.all_gather_object(gathered, owned_towers)
                     owned_towers = set().union(*gathered)
                 self._owned_towers = owned_towers
+            tower_iter = iter(
+                iter_checkpoint_tower_units(self.args.hf_checkpoint, materialize=materialize, skip=self._owned_towers)
+            )
             if prof is None:
-                yield from iter_checkpoint_tower_units(
-                    self.args.hf_checkpoint, materialize=materialize, skip=self._owned_towers
-                )
+                for unit in tower_iter:
+                    self.checkpoint_tower_names.update(name for name, _ in unit)
+                    yield unit
             else:
-                tower_iter = iter(
-                    iter_checkpoint_tower_units(
-                        self.args.hf_checkpoint, materialize=materialize, skip=self._owned_towers
-                    )
-                )
                 while True:
                     t0 = time.perf_counter()
                     try:
@@ -159,6 +160,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
                         prof["t_towers_iter"] += time.perf_counter() - t0
                         break
                     prof["t_towers_iter"] += time.perf_counter() - t0
+                    self.checkpoint_tower_names.update(name for name, _ in unit)
                     yield unit
         finally:
             if prof is not None:
