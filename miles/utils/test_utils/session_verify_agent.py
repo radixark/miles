@@ -720,6 +720,10 @@ def _journal_unplanned_prompt(input: GenerateFnInput) -> None:
     again. Without a metrics sidecar there is no run gate to tell. A run of one
     step has one kind, so a refill there mixes nothing.
     """
+    # Eval group_index is a prompt position inside the eval dataset, not a
+    # planned training prompt, so it says nothing about refill reads.
+    if input.evaluation:
+        return
     group_index, num_rollout = input.sample.group_index, input.args.num_rollout
     if group_index is None or num_rollout is None or num_rollout < 2:
         return

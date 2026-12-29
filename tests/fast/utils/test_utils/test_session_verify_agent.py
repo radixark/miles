@@ -395,8 +395,9 @@ def _unfinished_spec_sample(tito_model="qwen3", *, probes: int | None = 1):
     return _verified_sample([], expectations=expectations, unfinished="Tool call after user exhausted 4 resamples")
 
 
-def _generate_input(kind: SessionVerifyKind, tito_model="qwen3", *, group_index=0, num_rollout=2):
+def _generate_input(kind: SessionVerifyKind, tito_model="qwen3", *, group_index=0, num_rollout=2, evaluation=False):
     return SimpleNamespace(
+        evaluation=evaluation,
         sample=Sample(group_index=group_index, metadata={SESSION_VERIFY_KIND_KEY: str(kind)}),
         args=SimpleNamespace(
             tito_model=tito_model, session_verify_cycles=3, rollout_batch_size=16, num_rollout=num_rollout
@@ -542,14 +543,17 @@ def test_generate_journals_a_spec_sample_missing_probes(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("num_rollout", "group_index", "refilled"),
-    [(2, 31, False), (2, 32, True), (1, 16, False)],
-    ids=["last-planned-group", "first-refill-group", "single-step-refill"],
+    ("num_rollout", "group_index", "evaluation", "refilled"),
+    [(2, 31, False, False), (2, 32, False, True), (1, 16, False, False), (2, 32, True, False)],
+    ids=["last-planned-group", "first-refill-group", "single-step-refill", "eval-prompt"],
 )
-def test_generate_journals_a_prompt_past_the_planned_ones(monkeypatch, tmp_path, num_rollout, group_index, refilled):
+def test_generate_journals_a_prompt_past_the_planned_ones(
+    monkeypatch, tmp_path, num_rollout, group_index, evaluation, refilled
+):
     """Two steps of 16 prompt groups plan groups 0..31; a later group means a failed group was refilled.
 
-    A single step runs one kind, so its refill is not an error.
+    A single step runs one kind, so its refill is not an error. An eval
+    prompt's group_index is its position in the eval dataset, not a plan.
     """
     metrics_path = tmp_path / "metrics.jsonl"
     monkeypatch.setenv("MILES_SESSION_VERIFY_METRICS_PATH", str(metrics_path))
@@ -559,7 +563,9 @@ def test_generate_journals_a_prompt_past_the_planned_ones(monkeypatch, tmp_path,
 
     monkeypatch.setattr(session_verify_agent, "_base_generate", fake_base_generate)
 
-    input = _generate_input(SessionVerifyKind.NORMAL, group_index=group_index, num_rollout=num_rollout)
+    input = _generate_input(
+        SessionVerifyKind.NORMAL, group_index=group_index, num_rollout=num_rollout, evaluation=evaluation
+    )
     asyncio.run(session_verify_agent.generate(input))
 
     errors = [
