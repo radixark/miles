@@ -3,14 +3,38 @@ import functools
 import inspect
 import json
 import logging
+import re
 import time
+import types
 from collections.abc import Callable
 from typing import Any
 
 _PRUNE_CAP = 160
+_NEEDS_QUOTE_RE = re.compile(r'[ ="\\\n\r\t]')
+_LEVEL_BY_METHOD = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+    "warn": logging.WARNING,
+    "error": logging.ERROR,
+    "critical": logging.CRITICAL,
+    "exception": logging.ERROR,
+}
+
+
+def _is_enabled(log_fn: Callable[..., None]) -> bool:
+    if not isinstance(log_fn, types.MethodType):
+        return True
+    owner = log_fn.__self__
+    if not isinstance(owner, (logging.Logger, logging.LoggerAdapter)):
+        return True
+    level = _LEVEL_BY_METHOD.get(log_fn.__func__.__name__)
+    return level is None or owner.isEnabledFor(level)
 
 
 def log_structured(log_fn: Callable[..., None], *, tag: str = "", exc_info: bool = False, **fields: Any) -> None:
+    if not _is_enabled(log_fn):
+        return
     message = _to_logfmt(fields)
     log_fn(f"{tag} {message}" if tag else message, stacklevel=2, exc_info=exc_info)
 
@@ -114,7 +138,7 @@ def _format_scalar(value: Any) -> str:
 
 
 def _maybe_quote(text: str) -> str:
-    if text and any(ch in text for ch in (" ", "=", '"', "\\", "\n", "\r", "\t")):
+    if text and _NEEDS_QUOTE_RE.search(text):
         return _quote(text)
     return text
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from miles.utils.pydantic_utils import StrictBaseModel
@@ -23,6 +24,14 @@ MAX_POLL_TIMEOUT_SECONDS = 300.0
 class SubmitRequest(StrictBaseModel):
     call_id: str
     query: dict[str, Any]
+
+
+def encode_submit_request_body(*, call_id: str, query_json_bytes: bytes) -> bytes:
+    """Build the UTF-8 JSON body for ``SubmitRequest`` from pre-encoded ``query`` JSON bytes."""
+    if not isinstance(call_id, str):
+        raise TypeError(f"call_id must be a str, got {type(call_id).__name__}")
+    call_id_json = json.dumps(call_id, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return b'{"call_id":' + call_id_json + b',"query":' + query_json_bytes + b"}"
 
 
 class SubmitResponse(StrictBaseModel):
