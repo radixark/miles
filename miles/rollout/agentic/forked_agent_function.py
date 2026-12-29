@@ -333,6 +333,9 @@ def _serve_forks(control: socket.socket) -> NoReturn:
     signal.signal(signal.SIGCHLD, lambda *_: None)  # a handler, so a child's exit wakes poll through the pipe
     calls: dict[int, socket.socket] = {}  # forked pid -> the connection of the call it runs
     server_pid = os.getpid()
+    # Held for the next call, and closed just before each receive: a message whose fds find no free one here arrives
+    # without them, so this keeps one free for the call's connection, which goes first, and its answer.
+    spare = _open_spare()
     # poll, not select: the control socket keeps the rollout process's fd number, which can be past select's 1024
     poller = select.poll()
     poller.register(control, select.POLLIN)
@@ -344,17 +347,27 @@ def _serve_forks(control: socket.socket) -> NoReturn:
             os.read(wakeup_r, 4096)
             _report_exits(calls)
         if serving and control.fileno() in ready:
+            if spare is not None:
+                os.close(spare)
             message, fds, _, _ = socket.recv_fds(control, 1, 3)
             if not message:  # the rollout process let go of this forkserver: finish the calls, then exit
                 serving = False
                 poller.unregister(control)
                 continue
-            if not fds:  # cut short with no fd left here: nowhere to answer, nothing to close
+            if not fds:  # a native thread of a preloaded module took the spare's fd first: nowhere to answer
+                spare = _open_spare()
                 continue
             connection, fds = socket.socket(fileno=fds[0]), fds[1:]
-            pid = _fork_call(
-                server_pid, fds, inherited=[control, connection, *calls.values()], pipe=(wakeup_r, wakeup_w)
-            )
+            if (spare := _open_spare()) is None:
+                # the connection took the last free fd, and keeping the call would leave none for the next one
+                pid = -errno.EMFILE
+            else:
+                pid = _fork_call(
+                    server_pid,
+                    fds,
+                    inherited=[control, connection, *calls.values()],
+                    own_fds=(wakeup_r, wakeup_w, spare),
+                )
             for fd in fds:
                 os.close(fd)
             with contextlib.suppress(OSError):  # the caller gave up on the call
@@ -363,10 +376,19 @@ def _serve_forks(control: socket.socket) -> NoReturn:
                 calls[pid] = connection
             else:
                 connection.close()
+            if spare is None:  # the call's fds are closed, so there is room for it again
+                spare = _open_spare()
     _exit(0)
 
 
-def _fork_call(server_pid: int, fds: list[int], inherited: list[socket.socket], pipe: tuple[int, int]) -> int:
+def _open_spare() -> int | None:
+    try:
+        return os.open(os.devnull, os.O_RDONLY)
+    except OSError:  # no fd left
+        return None
+
+
+def _fork_call(server_pid: int, fds: list[int], inherited: list[socket.socket], own_fds: tuple[int, ...]) -> int:
     """Fork the call's process and return its pid, or minus the errno that kept it from starting."""
     if len(fds) != 2:  # a message cut short: this process had no fd left for the call's stdin or stdout
         return -errno.EMFILE
@@ -375,7 +397,7 @@ def _fork_call(server_pid: int, fds: list[int], inherited: list[socket.socket], 
     except OSError as error:  # out of processes or memory: this call fails, the others go on
         return -(error.errno or errno.EAGAIN)
     if pid == 0:
-        _forked_main(server_pid, fds, inherited=inherited, pipe=pipe)
+        _forked_main(server_pid, fds, inherited=inherited, own_fds=own_fds)
     return pid
 
 
@@ -405,13 +427,15 @@ def _make_stdio(call_r: int, result_w: int) -> None:
         os.close(fd)
 
 
-def _forked_main(server_pid: int, fds: list[int], inherited: list[socket.socket], pipe: tuple[int, int]) -> NoReturn:
+def _forked_main(
+    server_pid: int, fds: list[int], inherited: list[socket.socket], own_fds: tuple[int, ...]
+) -> NoReturn:
     try:
         signal.set_wakeup_fd(-1)
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         for sock in inherited:
             sock.close()
-        for fd in pipe:
+        for fd in own_fds:  # the forkserver's wakeup pipe and spare fd
             os.close(fd)
         _make_stdio(*fds)
         # numpy's global generator, unlike Python's random, does not reseed itself in a forked process, so every

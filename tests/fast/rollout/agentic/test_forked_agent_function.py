@@ -484,14 +484,51 @@ def test_a_call_the_forkserver_cannot_fork_fails_alone(monkeypatch, run):
     server_end.close()
 
 
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="Linux delivers a message whose fds find no free one without them; macOS fails the receive instead",
+)
+def test_a_call_that_finds_the_forkserver_without_a_free_fd_fails_rather_than_waits(run, write_module):
+    # takes every fd left when the server starts polling, after it opened the last fd of its own
+    module = write_module(
+        """
+        import os, resource, select
+
+        _poll = select.poll
+
+        def _take_every_fd_left_then_poll():
+            select.poll = _poll
+            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+            try:
+                while True:
+                    os.open(os.devnull, os.O_RDONLY)
+            except OSError:
+                return _poll()
+
+        select.poll = _take_every_fd_left_then_poll
+        """
+    )
+
+    async def calls() -> None:
+        for _ in range(2):  # the first call leaves the server able to answer the next
+            with pytest.raises(OSError) as raised:
+                await asyncio.wait_for(_call(module), 30)
+            assert raised.value.errno == errno.EMFILE, "the call should fail at once, not wait for an answer"
+            started = forked_agent_function._forkservers[(module, forked_stubs.__name__)]
+            assert not forked_agent_function._has_exited(started), "the forkserver should stay for the other calls"
+
+    run(calls())
+
+
 def test_the_forkserver_answers_a_call_it_cannot_fork_with_the_errno(monkeypatch):
     def no_process_left() -> int:
         raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
 
     monkeypatch.setattr(os, "fork", no_process_left)
-    assert forked_agent_function._fork_call(0, [5, 6], inherited=[], pipe=(7, 8)) == -errno.EAGAIN
+    assert forked_agent_function._fork_call(0, [5, 6], inherited=[], own_fds=(7, 8, 9)) == -errno.EAGAIN
     # a message cut short, without the call's stdin or stdout
-    assert forked_agent_function._fork_call(0, [5], inherited=[], pipe=(7, 8)) == -errno.EMFILE
+    assert forked_agent_function._fork_call(0, [5], inherited=[], own_fds=(7, 8, 9)) == -errno.EMFILE
 
 
 def test_a_forkserver_whose_report_is_cut_short_fails_the_call(write_module):
