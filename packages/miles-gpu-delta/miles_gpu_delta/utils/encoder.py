@@ -7,9 +7,8 @@ The encoder does not hash or copy canonical weights back to the CPU.
 
 from __future__ import annotations
 
-import os
-
 import contextlib
+import os
 import queue
 import threading
 import time
@@ -21,7 +20,6 @@ import numpy as np
 import torch
 import triton
 import triton.language as tl
-
 from miles_gpu_delta.utils.gap import GapCompressor, _highest_nz_byte_in_u64, _word_nz_info
 from miles_gpu_delta.utils.memory import PinnedHostSlab
 from miles_gpu_delta.utils.nvcomp import NvcompCompressor
