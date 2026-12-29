@@ -27,8 +27,10 @@ class _PullTarget(NamedTuple):
     readers: frozenset[_Reader]
 
 
-def _build_runner_senders(configs_by_role, assignments, cells, *, replicas_by_role, model_path):
+def _build_runner_senders(configs_by_role, assignments, cells, *, replicas_by_role, model_path, seed_indices=None):
     engines = {a.rollout_engine_rank: a.rollout_engine_indices for a in assignments}
+    if seed_indices is not None:
+        engines = {rank: seed_indices.intersection(indices) for rank, indices in engines.items()}
     endpoints = {0: None}
     if len(cells) > 1:
         indices = {i for assigned in engines.values() for i in assigned}
@@ -36,6 +38,7 @@ def _build_runner_senders(configs_by_role, assignments, cells, *, replicas_by_ro
         endpoints = {i: future.result()["dist_init_addr"] for i, future in info.items()}
 
     for role, configs in configs_by_role.items():
+        configs = {rank: config for rank, config in configs.items() if engines[rank]}
         if not configs:
             continue
         if role not in replicas_by_role:

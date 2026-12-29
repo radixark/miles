@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_rank_assignment import (
         RolloutEngineRankAssignment,
     )
+    from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
 
     _WorkerBinding = tuple[str, TrainerTensorsMetadata]
     _NamedTensors = list[tuple[str, torch.Tensor]]
@@ -67,9 +68,12 @@ class UpdateWeightFromModelExpressNixl(UpdateWeightP2P):
     packs them into buffers and MX tells the assigned readers what is ready.
 
     after_base_weights() signals the end of the stream. finalize() waits for
-    the pulls to succeed, records the Miles version on the engines, and waits
-    for all senders to release the MX version before rank zero retires it and
-    resumes generation.
+    the trainer pulls to succeed. With peer fanout, only seeds read trainer
+    buffers. Set --modelexpress-config '{"type":"nixl","seed_indices":[0,2]}'
+    to select engines by zero-based GPU offset order. Configure MX source order
+    on the engines as TRAINER,GENERATOR for seeds and GENERATOR for followers.
+    After all senders release their shards, followers pull the same
+    version from seeds. Generation stays paused until every engine is current.
     """
 
     # One sender must publish every layer for its assigned rollout rank.
@@ -82,6 +86,15 @@ class UpdateWeightFromModelExpressNixl(UpdateWeightP2P):
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
+        if "seed_indices" in args.modelexpress_config:
+            indices = args.modelexpress_config["seed_indices"]
+            if not (
+                isinstance(indices, list)
+                and indices
+                and all(type(i) is int and i >= 0 for i in indices)
+                and len(set(indices)) == len(indices)
+            ):
+                raise ValueError("ModelExpress seed_indices must be a non-empty list of unique nonnegative integers")
         assert not args.sglang_modelexpress_config, "Miles sets --sglang-modelexpress-config automatically"
         assert args.sglang_enable_engine_info_bootstrap, "ModelExpress requires --sglang-enable-engine-info-bootstrap"
         assert (
@@ -92,6 +105,8 @@ class UpdateWeightFromModelExpressNixl(UpdateWeightP2P):
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
+        indices = args.modelexpress_config.get("seed_indices")
+        self._seed_indices = frozenset(indices) if indices is not None else None
         self._timeout = args.update_weight_engine_request_timeout
         self._trainer: ModelExpressTrainerClient | None = None
         self._mesh: TrainerMesh | None = None
@@ -107,13 +122,18 @@ class UpdateWeightFromModelExpressNixl(UpdateWeightP2P):
     def connect(
         self, rollout_engines: Sequence[SGLangApiClient], engine_gpu_counts: Sequence[int], *args: Any, **kwargs: Any
     ) -> None:
+        expected_ranks = sum(engine_gpu_counts)
+        if self._seed_indices is not None:
+            if not self._seed_indices or not self._seed_indices < set(range(len(engine_gpu_counts))):
+                raise ValueError("ModelExpress fanout requires valid seed indices and at least one follower")
+            expected_ranks = sum(engine_gpu_counts[i] for i in self._seed_indices)
         assignments = _all_ranks_call(self._connect_readers, rollout_engines, engine_gpu_counts, *args, **kwargs)
         # Discovery can omit failed engines. Check the readers we actually found
         # across all trainers before any sender publishes its slots.
         readers = [reader for group in assignments for reader in group]
         target_count = sum(role == "target" for _, _, role in readers)
-        if len(set(readers)) != len(readers) or target_count != sum(engine_gpu_counts):
-            raise ValueError("trainer-packed pull requires one publisher per rollout rank")
+        if len(set(readers)) != len(readers) or target_count != expected_ranks:
+            raise ValueError("trainer-packed pull requires one publisher per trainer reader rank")
         # A target-only pull would leave draft buckets waiting for acknowledgements.
         if any(role == "draft" for _, _, role in readers):
             raise ValueError("ModelExpress NIXL does not support trained MTP drafts")
@@ -137,6 +157,7 @@ class UpdateWeightFromModelExpressNixl(UpdateWeightP2P):
                 configs_by_runner_role,
                 assignments,
                 cells,
+                seed_indices=self._seed_indices,
                 replicas_by_role=self._model_replicas_by_runner_role,
                 model_path=self.args.hf_checkpoint,
             )
@@ -191,7 +212,7 @@ class UpdateWeightFromModelExpressNixl(UpdateWeightP2P):
         # Resume generation only after every sender has released the version.
         self._on_driver(self._complete_rollout_pull, weight_version)
         _all_ranks_call(self._release_version)
-        self._on_driver(self._retire_and_resume)
+        self._on_driver(self._retire_and_resume, weight_version)
         self._version = self._refit = None
 
     def _on_driver(self, action: Callable[..., _T], *args: Any) -> _T:
@@ -271,6 +292,11 @@ class UpdateWeightFromModelExpressNixl(UpdateWeightP2P):
     def _pull_into_rollout(self) -> None:
         cells = list(self.cell_updaters_of_cell_id.values())
         maybe_pause_engines(self.args, cells)
+        if self._seed_indices is not None:
+            cells = [cells[i] for i in sorted(self._seed_indices)]
+        self._pull_weights(cells)
+
+    def _pull_weights(self, cells: Sequence[_RolloutCellUpdater]) -> None:
         # Shared slots cannot drain until every assigned engine starts pulling.
         pulls = [
             cell.submit_client_call("update_weights_from_modelexpress", weight_version=self._version.version_id)
@@ -283,17 +309,34 @@ class UpdateWeightFromModelExpressNixl(UpdateWeightP2P):
 
     def _complete_rollout_pull(self, weight_version: int) -> None:
         self._refit.result()
-        cells = list(self.cell_updaters_of_cell_id.values())
-        # SGLang pulls by MX version ID. Miles tracks the numeric training version.
-        set_weight_version(cells, weight_version)
+        if self._seed_indices is None:
+            set_weight_version(list(self.cell_updaters_of_cell_id.values()), weight_version)
 
     def _release_version(self) -> None:
         if self._trainer is not None:
             self._trainer.release_version(version=self._version)
 
-    def _retire_and_resume(self) -> None:
+    def _retire_and_resume(self, weight_version: int) -> None:
+        cells = list(self.cell_updaters_of_cell_id.values())
+        if self._seed_indices is not None:
+            # A follower lease blocks trainer shard removal. Start followers only
+            # after all senders release, while the MX version is still discoverable.
+            self._pull_weights([cell for i, cell in enumerate(cells) if i not in self._seed_indices])
+            self._verify_peer_installation(cells)
+            set_weight_version(cells, weight_version)
+            if any(cell.is_errored for cell in cells):
+                raise RuntimeError("Failed to record the Miles version after ModelExpress fanout")
         self._control.delete_weight_version(self._version.version_id)
-        maybe_resume_engines(self.args, list(self.cell_updaters_of_cell_id.values()))
+        maybe_resume_engines(self.args, cells)
+
+    def _verify_peer_installation(self, cells: Sequence[_RolloutCellUpdater]) -> None:
+        """Read the installed MX revision before Miles replaces it with the numeric training step."""
+        versions = wait_futures([cell.submit_client_call("get_weight_version") for cell in cells])
+        for cell, installed in zip(cells, versions, strict=True):
+            if installed != self._version.version_id:
+                raise RuntimeError(
+                    f"ModelExpress expected {self._version.version_id} on {cell.cell_id}, got {installed}"
+                )
 
     def _shutdown(self) -> None:
         if self._executor is not None:

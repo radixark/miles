@@ -21,7 +21,7 @@ def pull(p2p_protocol):
 
 
 @pytest.fixture
-def protocol(monkeypatch, pull, p2p_protocol):
+def protocol(monkeypatch, pull, p2p_protocol, request):
     from miles.backends.training_utils.weight_update.protocols.utils import transfer_buffers
 
     monkeypatch.setattr(
@@ -42,6 +42,8 @@ def protocol(monkeypatch, pull, p2p_protocol):
         custom_weight_transfer_protocol_path=None,
         colocate=False,
     )
+    if hasattr(request, "param"):  # config-access-exempt: pytest only sets param for indirect cases
+        args.modelexpress_config["seed_indices"] = request.param
     args.sglang = Mock()
     args.sglang.common_value.return_value = 1
     monkeypatch.setattr(pull.atexit, "register", Mock())
@@ -373,3 +375,87 @@ def test_rollout_failure_waits_for_every_submitted_pull(protocol, pull, monkeypa
     with pytest.raises(RuntimeError, match="failed pull"):
         protocol._pull_into_rollout()
     cells[1].submit_client_call.return_value.result.assert_called_once()
+
+
+@pytest.mark.parametrize("indices", [(), (-1,), (2,), (0, 1)])
+def test_peer_fanout_requires_seeds_and_followers(protocol, indices):
+    protocol._seed_indices = frozenset(indices)
+    with pytest.raises(ValueError, match="seed indices"):
+        protocol.connect([Mock(), Mock()], [1, 1])
+
+
+@pytest.mark.parametrize("indices", [None, [], [-1], [0, 0], [True], "0", [0.5]])
+def test_invalid_seed_indices_fail_at_launch(pull, indices):
+    with pytest.raises(ValueError, match="seed_indices"):
+        pull.UpdateWeightFromModelExpressNixl.validate_args(
+            SimpleNamespace(modelexpress_config={"seed_indices": indices})
+        )
+
+
+@pytest.mark.parametrize("protocol", [[1]], indirect=True)
+def test_peer_readers_only_include_seed_ranks(protocol, p2p_sender, make_rollout_api):
+    protocol.args.hf_checkpoint = "/model"
+    apis = [
+        make_rollout_api(
+            name, gpu_count=2, moe_runner_backend="triton", speculative_args={"dist_init_addr": f"{name}:1234"}
+        )
+        for name in ("follower", "seed")
+    ]
+    p2p_sender.connect(protocol, apis)
+    assert protocol._readers == {("seed:1234", 0, "target"), ("seed:1234", 1, "target")}
+
+
+@pytest.mark.parametrize("failure", [None, "pull", "stale", "record"])
+@pytest.mark.parametrize("protocol", [[0, 2]], indirect=True)
+def test_peer_fanout_waits_for_release_and_checks_versions(protocol, pull, monkeypatch, failure):
+    cells = [Mock(cell_id=str(i), is_errored=False) for i in range(3)]
+    protocol.cell_updaters_of_cell_id = {cell.cell_id: cell for cell in cells}
+    events = Mock()
+    monkeypatch.setattr(pull, "maybe_pause_engines", events.pause)
+    monkeypatch.setattr(pull, "maybe_resume_engines", events.resume)
+    monkeypatch.setattr(pull, "set_weight_version", events.record)
+    protocol._trainer.release_version = events.release
+    protocol._control.delete_weight_version = events.delete
+    ref = protocol._version
+
+    def submit(index, method, **kwargs):
+        future = Mock()
+        if method == "get_weight_version":
+            events.read(index)
+            future.result.return_value = "old" if failure == "stale" and index == 1 else ref.version_id
+        else:
+            assert method == "update_weights_from_modelexpress"
+            events.pull(index, kwargs["weight_version"])
+            future.result.return_value = {"success": failure != "pull" or index != 1, "error": "peer failed"}
+        return future
+
+    for i, cell in enumerate(cells):
+        cell.submit_client_call.side_effect = lambda method, i=i, **kw: submit(i, method, **kw)
+    protocol._pull_into_rollout()
+    if failure:
+        if failure == "record":
+            cells[1].is_errored = True
+        message = {"pull": "peer failed", "stale": "got old", "record": "Failed to record"}[failure]
+        with pytest.raises(RuntimeError, match=message):
+            protocol.finalize(7)
+        assert protocol._version is ref
+        if failure != "record":
+            events.record.assert_not_called()
+        events.delete.assert_not_called()
+        events.resume.assert_not_called()
+        return
+
+    protocol.finalize(7)
+    assert events.mock_calls == [
+        call.pause(protocol.args, cells),
+        call.pull(0, ref.version_id),
+        call.pull(2, ref.version_id),
+        call.release(version=ref),
+        call.pull(1, ref.version_id),
+        call.read(0),
+        call.read(1),
+        call.read(2),
+        call.record(cells, 7),
+        call.delete(ref.version_id),
+        call.resume(protocol.args, cells),
+    ]
