@@ -285,7 +285,8 @@ def compute_mis_weights(
         all_weights.append(weights)
         all_modified_masks.append(modified_mask)
 
-    # Apply batch normalization if enabled (normalize to mean=1.0 across entire batch)
+    # Apply batch normalization if enabled (normalize to mean=1.0 across the sequences of this call).
+    # The loss calls this once per micro-batch on each DP rank, so the mean does not cover the whole step.
     if args.tis_batch_normalize:
         # Compute mean based on TIS aggregation level
         tis_level = args.tis_level if args.use_tis else "token"
