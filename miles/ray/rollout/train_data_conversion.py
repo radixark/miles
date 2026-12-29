@@ -415,41 +415,53 @@ def split_train_data_by_dp(
     When the training backend can consume a rollout-side schedule, the shards
     also carry the precomputed micro-batch layout; otherwise this falls back to
     the legacy split (the training side schedules locally)."""
-    if can_precompute_dp_schedule(args, data, train_parallel_config):
-        shards = split_train_data_by_dp_scheduled_raw(args, data, train_parallel_config=train_parallel_config)
-    else:
-        rollout_ids = data.get("rollout_ids", [])
-        if "dynamic_global_batch_size" in data and (
-            len(set(rollout_ids)) < len(rollout_ids)
-            or data["dynamic_global_batch_size"] % train_parallel_config.dp_size != 0
-        ):
-            raise ValueError(
-                "--use-dynamic-global-batch-size counts a compact batch in rollouts, which only the rollout-side "
-                "DP schedule trains; this batch is scheduled on the training side"
-            )
-        shards = split_train_data_by_dp_raw(
-            args,
-            data,
-            dp_size=train_parallel_config.dp_size,
-            rows_multiple_of=train_parallel_config.micro_batch_alignment,
+    refusal = compute_dp_schedule_refusal(args, data, train_parallel_config)
+    if refusal is None:
+        return split_train_data_by_dp_scheduled_raw(args, data, train_parallel_config=train_parallel_config)
+    # The training side counts rows, so it would split a rollout's rows across steps and average by rows.
+    rollout_ids = data.get("rollout_ids", [])
+    num_rollouts = len(set(rollout_ids))
+    if num_rollouts < len(rollout_ids):
+        raise ValueError(
+            f"a compact batch ({len(rollout_ids)} rows over {num_rollouts} rollouts) trains only through the "
+            f"rollout-side DP schedule, which refused it: {refusal}"
         )
-    return shards
+    if "dynamic_global_batch_size" in data and data["dynamic_global_batch_size"] % train_parallel_config.dp_size != 0:
+        raise ValueError(
+            f"--use-dynamic-global-batch-size gave {data['dynamic_global_batch_size']} rollouts, which do not "
+            f"divide over dp_size={train_parallel_config.dp_size}; only the rollout-side DP schedule trains such a "
+            f"batch, which refused it: {refusal}"
+        )
+    logger.info(f"Training-side DP schedule: the rollout side cannot schedule this batch: {refusal}")
+    return split_train_data_by_dp_raw(
+        args,
+        data,
+        dp_size=train_parallel_config.dp_size,
+        rows_multiple_of=train_parallel_config.micro_batch_alignment,
+    )
 
 
-def can_precompute_dp_schedule(
+def compute_dp_schedule_refusal(
     args: Any, data: dict[str, Any], train_parallel_config: TrainParallelConfig | None
-) -> bool:
-    """Whether the rollout side can precompute the full DP/mbs schedule."""
-    if train_parallel_config is None or not train_parallel_config.supports_precomputed_schedule:
-        return False
+) -> str | None:
+    """Why the rollout side cannot precompute the full DP/mbs schedule, or None when it can."""
+    if train_parallel_config is None:
+        return "the training backend advertises no train parallel config"
+    if not train_parallel_config.supports_precomputed_schedule:
+        return "the training backend does not support a precomputed schedule"
     if is_multi_lora_enabled(args):
-        return False
-    if "multimodal_train_inputs" in data or "multimodal_inputs" in data:
-        return False
+        return "multi-LoRA batches keep their per-adapter shapes"
+    # token-space media refs are sliced per row and their tokens arrive expanded; only raw processor tensors
+    # change the lengths the schedule packs
+    if "multimodal_train_inputs" in data:
+        return "the batch carries multimodal_train_inputs, processor tensors whose lengths the schedule cannot know"
     if "rollout_ids" not in data:
-        return False
+        return "the batch carries no rollout_ids"
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
-    return len(set(data["rollout_ids"])) >= global_batch_size
+    num_rollouts = len(set(data["rollout_ids"]))
+    if num_rollouts < global_batch_size:
+        return f"{num_rollouts} distinct rollouts are fewer than the global batch size {global_batch_size}"
+    return None
 
 
 def split_train_data_by_dp_scheduled_raw(
@@ -487,6 +499,7 @@ def split_train_data_by_dp_scheduled_raw(
     num_trained_rows = sum(len(partition) for partition in trained_partitions)
     logger.info(
         f"Rollout-side DP schedule: num_samples={len(total_lengths)}, "
+        f"rows_with_media={sum(has_media(refs) for refs in data.get('multimodal_inputs', ()))}, "
         f"num_rollouts={schedule.num_rollouts}, num_microbatches={schedule.num_microbatches}, "
         f"rows_without_gradient={len(rows_without_gradient)} "
         f"({sum(total_lengths[row] for row in rows_without_gradient)} tokens), "

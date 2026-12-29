@@ -250,25 +250,28 @@ class TestCompactDynamicGlobalBatchSize:
             self._train_data(config, dynamic_global_batch_steps=2)
 
     @pytest.mark.parametrize(
-        "groups",
+        ("groups", "message"),
         [
-            None,
-            [
+            (None, "a compact batch .5 rows over 4 rollouts. trains only through the rollout-side DP schedule"),
+            (
                 [
-                    [make_sample(index=0, rollout_id=0)],
-                    [make_sample(index=1, rollout_id=1)],
-                    [make_sample(index=2, rollout_id=2)],
-                ]
-            ],
+                    [
+                        [make_sample(index=0, rollout_id=0)],
+                        [make_sample(index=1, rollout_id=1)],
+                        [make_sample(index=2, rollout_id=2)],
+                    ]
+                ],
+                "3 rollouts, which do not divide over dp_size=2; only the rollout-side DP schedule trains",
+            ),
         ],
         ids=["multi_sample_rollout", "unaligned_single_sample_rollouts"],
     )
-    def test_the_training_side_schedule_refuses_a_compact_batch(self, groups):
+    def test_the_training_side_schedule_refuses_a_compact_batch(self, groups, message):
         """It counts samples, so it would split the batch's rollouts across steps."""
         config = make_train_parallel_config(dp_size=2)
         args, data = self._train_data(config, groups=groups)
 
-        with pytest.raises(ValueError, match="only the rollout-side DP schedule trains"):
+        with pytest.raises(ValueError, match=f"{message}.*does not support a precomputed schedule"):
             split_train_data_by_dp(args, data, train_parallel_config=config)
 
 

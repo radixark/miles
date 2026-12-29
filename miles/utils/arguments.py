@@ -1822,9 +1822,10 @@ def miles_validate_args(args):
         assert args.max_tokens_per_gpu is not None, "max_tokens_per_gpu must be set when use_dynamic_batch_size is set"
 
     # --use-dynamic-global-batch-size has two motivations:
-    # 1. compaction/subagent rollouts: static micro-batching cannot guarantee alignment
-    #    when the physical sample count is data-dependent, so --use-dynamic-batch-size
-    #    is required.
+    # 1. a per-batch rollout count that varies (the group-close policy, sample filtering): static
+    #    micro-batching cannot guarantee alignment then, so --use-dynamic-batch-size is required.
+    #    Compaction alone does not need it: the rollout-side schedule counts --global-batch-size in
+    #    rollouts, and a batch of full groups holds exactly that many.
     # 2. multi-LoRA (auto-enabled, no compaction/subagent): the per-round sample count is
     #    a config-shaped multiple of dp_size trained as exactly one step on the legacy
     #    training-side schedule; static micro-batching stays valid there.
