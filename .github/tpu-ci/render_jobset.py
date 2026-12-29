@@ -84,7 +84,6 @@ def render(
                     {"name": "tmp", "mountPath": "/tmp"},
                     {"name": "data", "mountPath": "/data"},
                 ],
-                "securityContext": {"privileged": True},
             }
         ],
     }
