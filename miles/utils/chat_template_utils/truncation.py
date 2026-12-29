@@ -105,7 +105,7 @@ class TruncationGrammar:
 
         Partial tool-call arguments are left as sampled.
         """
-        prompt_text, completion_text = _decode_turn(tokenizer, token_ids, completion_start, message_boundary_ids)
+        prompt_text, completion_text = self._decode_turn(tokenizer, token_ids, completion_start, message_boundary_ids)
         stack, _ = self.scan(completion_text, self.opened_by(prompt_text))
         # A closing marker written as several tokens can be cut partway; a single-token one cannot.
         marker_is_text = bool(stack) and len(tokenizer.encode(stack[-1].close_marker, add_special_tokens=False)) > 1
@@ -115,7 +115,7 @@ class TruncationGrammar:
     def cut_kind(
         self, token_ids: list[int], completion_start: int, *, tokenizer: Any, message_boundary_ids: set[int]
     ) -> str:
-        prompt_text, completion_text = _decode_turn(tokenizer, token_ids, completion_start, message_boundary_ids)
+        prompt_text, completion_text = self._decode_turn(tokenizer, token_ids, completion_start, message_boundary_ids)
         stack, _ = self.scan(completion_text, self.opened_by(prompt_text))
         if any(pair in self.tool_blocks for pair in stack):
             return "tool_call"
@@ -128,7 +128,7 @@ class TruncationGrammar:
         end-of-turn token at ``turn_end - 1``; a family without one ends the turn at ``turn_end``.
         """
         start, end = span
-        prompt_text, turn_text = _decode_turn(tokenizer, token_ids[:end], start, message_boundary_ids)
+        prompt_text, turn_text = self._decode_turn(tokenizer, token_ids[:end], start, message_boundary_ids)
         stack, problems = self.scan(turn_text, self.opened_by(prompt_text))
         if stack:
             problems.append("unclosed: " + ", ".join(repr(pair.close_marker) for pair in reversed(stack)))
@@ -188,22 +188,18 @@ class TruncationGrammar:
                 closer += _skip_whitespace_overlap(text + closer, pair.close)
         return closer + (self.end_of_turn or "")
 
-
-def _decode_turn(
-    tokenizer: Any, token_ids: list[int], completion_start: int, message_boundary_ids: set[int]
-) -> tuple[str, str]:
-    """Decode the turn's prompt text after its last message boundary, and its sampled text.
-
-    The prompt text holds the generation prompt, which may open reasoning.
-    """
-    boundary = next(
-        (i for i in range(completion_start - 1, -1, -1) if token_ids[i] in message_boundary_ids),
-        0,
-    )
-    return (
-        tokenizer.decode(token_ids[boundary:completion_start]),
-        tokenizer.decode(token_ids[completion_start:]),
-    )
+    def _decode_turn(
+        self, tokenizer: Any, token_ids: list[int], completion_start: int, message_boundary_ids: set[int]
+    ) -> tuple[str, str]:
+        """Decode the generation prompt (which may open reasoning) and the sampled text for marker matching."""
+        boundary = next(
+            (i for i in range(completion_start - 1, -1, -1) if token_ids[i] in message_boundary_ids),
+            0,
+        )
+        return (
+            tokenizer.decode(token_ids[boundary:completion_start]),
+            tokenizer.decode(token_ids[completion_start:]),
+        )
 
 
 def _started_marker(text: str, marker: str, openers: list[str]) -> int:

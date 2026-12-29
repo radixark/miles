@@ -283,6 +283,7 @@ but treat it as best-effort until it passes the checks below.
 | Qwen3.6 | `qwen36` |
 | Qwen3.8-27B | `qwen38small` |
 | Qwen3.8-Flash-Next | `qwen4exp` |
+| Qwen4-35B-A3B | `qwen4` |
 | Qwen3-Thinking-2507 / Qwen3-Next | `qwennext` |
 | GLM-4.7 / 5 / 5.2 | `glm47` |
 | GLM-5.3 / GLM-5.3-Flash (text sessions) | `glm53` |
