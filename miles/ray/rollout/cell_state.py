@@ -19,6 +19,7 @@ class StateInitializing(FrozenStrictBaseModel):
 
 class StatePendingWeights(FrozenStrictBaseModel):
     addr_info: CellAddrInfo
+    pending_admission_version: str | None = None
 
 
 class StateServing(FrozenStrictBaseModel):

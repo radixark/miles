@@ -455,7 +455,7 @@ def _compute_spec_inference_engine(
             PortInfo(name="nccl", static_port=10000, allow_dynamic=True),
             *(
                 [PortInfo(name="disaggregation_bootstrap", static_port=11000, allow_dynamic=True)]
-                if server_group_config.worker_type == WorkerType.PREFILL
+                if server_group_config.worker_type == WorkerType.PREFILL and args.dynamo_config is None
                 else []
             ),
             PortInfo(name="engine_info_bootstrap", static_port=12000, mode="master", allow_dynamic=True),
