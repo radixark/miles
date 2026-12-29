@@ -1503,3 +1503,69 @@ class TestAiohttpRolloutClient:
             bg.loop.call_soon_threadsafe(bg.loop.stop)
             bg._thread.join(timeout=5.0)
             bg.loop.close()
+
+    async def test_post_large_json_uses_orjson_and_preserves_fallbacks(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """_AiohttpResponse integrates with _decode_response_json across orjson, BOM, text, and invalid-UTF-8 paths."""
+        threshold = http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES
+        small_payload = {"ok": True}
+        large_payload = {"text": "x" * (threshold + 1024)}
+        large_bytes = json.dumps(large_payload).encode("utf-8")
+        bom_payload = {"text": "y" * threshold}
+        bom_bytes = b"\xef\xbb\xbf" + json.dumps(bom_payload).encode("utf-8")
+        bad_json_bytes = b"not-json-" + b"a" * threshold
+        bad_utf8_bytes = b'{"s": "' + b"\xff" * threshold + b'"}'
+        bad_utf8_calls = 0
+
+        async def handle_small(_request: web.Request) -> web.Response:
+            return web.json_response(small_payload)
+
+        async def handle_large(_request: web.Request) -> web.Response:
+            return web.Response(body=large_bytes, content_type="application/json")
+
+        async def handle_bom(_request: web.Request) -> web.Response:
+            return web.Response(body=bom_bytes, content_type="application/json")
+
+        async def handle_bad_json(_request: web.Request) -> web.Response:
+            return web.Response(body=bad_json_bytes, content_type="text/plain")
+
+        async def handle_bad_utf8(_request: web.Request) -> web.Response:
+            nonlocal bad_utf8_calls
+            bad_utf8_calls += 1
+            if bad_utf8_calls == 1:
+                return web.Response(body=bad_utf8_bytes, content_type="application/json")
+            return web.Response(body=large_bytes, content_type="application/json")
+
+        orjson_calls: list[int] = []
+        real_loads = orjson.loads
+
+        def spy_loads(content: bytes) -> Any:
+            orjson_calls.append(len(content))
+            return real_loads(content)
+
+        async def no_wait(_delay: float) -> None:
+            pass
+
+        monkeypatch.setattr(http_utils.orjson, "loads", spy_loads)
+        monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+
+        app = web.Application()
+        app.router.add_post("/small", handle_small)
+        app.router.add_post("/large", handle_large)
+        app.router.add_post("/bom", handle_bom)
+        app.router.add_post("/bad-json", handle_bad_json)
+        app.router.add_post("/bad-utf8", handle_bad_utf8)
+        runner, base_url = await self._start_server(app)
+        try:
+            async with http_utils._AiohttpRolloutClient(max_connections=8) as client:
+                assert await http_utils._post(client, f"{base_url}/small", {}) == small_payload
+                assert orjson_calls == []
+
+                assert await http_utils._post(client, f"{base_url}/large", {}) == large_payload
+                assert orjson_calls == [len(large_bytes)]
+
+                assert await http_utils._post(client, f"{base_url}/bom", {}) == bom_payload
+                assert await http_utils._post(client, f"{base_url}/bad-json", {}) == bad_json_bytes.decode("utf-8")
+                assert await http_utils._post(client, f"{base_url}/bad-utf8", {}) == large_payload
+                assert bad_utf8_calls == 2
+        finally:
+            await runner.cleanup()
