@@ -69,6 +69,7 @@ def _info(engines) -> SimpleNamespace:
         engine_gpu_counts=[1] * n,
         engine_gpu_offsets=list(range(n)),
         engine_cell_ids=[f"cell-{i}" for i in range(n)],
+        kv_offloaded_cell_ids=frozenset(),
         snapshot_cell_id_to_hashes={},
     )
 
@@ -90,6 +91,20 @@ class TestRankZeroPausesOnceAroundEverySendersJoin:
         assert events.index("broadcast:True") > max(events.index(e) for e in paused)
         assert events.index("join") > events.index("broadcast:True")
         assert min(events.index(e) for e in resumed) > events.index("barrier")
+
+    def test_offloaded_pipeline_joins_without_waiting_on_a_pause(self, monkeypatch) -> None:
+        events: list[str] = []
+        updater, _ = _updater(monkeypatch, events)
+        info = _info([_Engine("idle", 2, events), _Engine("active", 2, events)])
+        info.kv_offloaded_cell_ids = frozenset({"cell-0"})
+
+        updater.reconnect(info)
+
+        assert "join" in events
+        assert [e for e in events if e.startswith(("pause", "continue"))] == [
+            "pause:active:retract",
+            "continue:active",
+        ]
 
     def test_another_rank_never_pauses_or_resumes(self, monkeypatch) -> None:
         """A faster sender cannot unpause the engines under a slower one: only rank 0 resumes, after all joins."""

@@ -140,7 +140,13 @@ def _make_updater(
         )
 
 
-def _run(updater: WeightUpdater, *, rank: int = 0, weight_version: int = 1) -> None:
+def _run(
+    updater: WeightUpdater,
+    *,
+    rank: int = 0,
+    weight_version: int = 1,
+    kv_offloaded_cell_ids: frozenset[str] = frozenset(),
+) -> None:
     with (
         patch(f"{_UPDATER_MODULE}.dist") as dist_mock,
         patch(f"{_UPDATER_MODULE}.get_gloo_group", return_value=MagicMock()),
@@ -148,7 +154,7 @@ def _run(updater: WeightUpdater, *, rank: int = 0, weight_version: int = 1) -> N
         dist_mock.get_rank.return_value = rank
         dist_mock.get_world_size.return_value = 1
         dist_mock.all_gather_object.side_effect = lambda results, value, group: results.__setitem__(0, value)
-        return updater.update_weights(weight_version=weight_version)
+        return updater.update_weights(weight_version=weight_version, kv_offloaded_cell_ids=kv_offloaded_cell_ids)
 
 
 def _phases(calls: list[tuple[int, str, dict]]) -> list[str]:
@@ -224,6 +230,22 @@ class TestWeightUpdateSessionFrame:
         assert _kwargs_of(calls, "pause_generation") == [{"mode": pause_generation_mode}] * _ENGINE_COUNT
         assert _kwargs_of(calls, "begin_weight_update") == [{"selector": "target", "sync_base": True}] * _ENGINE_COUNT
         assert _kwargs_of(calls, "update_weight_version") == [{"weight_version": "1"}] * _ENGINE_COUNT
+
+    def test_only_resident_engines_pause_but_both_receive_the_version(self):
+        calls = []
+        updater = _make_updater(_make_engines(calls))
+        _run(updater, kv_offloaded_cell_ids=frozenset({"cell-0"}))
+
+        for method in ("pause_generation", "flush_cache", "continue_generation"):
+            assert _engines_called(calls, method) == [1]
+        for method in ("begin_weight_update", "end_weight_update", "update_weight_version"):
+            assert _engines_called(calls, method) == [0, 1]
+
+        # A later update may reuse the connection with KV resident on both.
+        calls.clear()
+        _run(updater, weight_version=2)
+        assert _engines_called(calls, "pause_generation") == [0, 1]
+        assert _engines_called(calls, "continue_generation") == [0, 1]
 
     def test_in_place_pause_mode_skips_the_flush(self):
         """in_place pause keeps the running requests, so their cache must survive."""

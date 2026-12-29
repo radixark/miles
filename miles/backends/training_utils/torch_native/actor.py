@@ -486,7 +486,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
         self.weight_updater.reconnect_if_needed(info)
         print_memory("before update_weights")
         version = self._published_weight_version
-        if self.weight_updater.update_weights(weight_version=version + 1, export_dir=export_dir):
+        if self.weight_updater.update_weights(
+            weight_version=version + 1, export_dir=export_dir, kv_offloaded_cell_ids=info.kv_offloaded_cell_ids
+        ):
             version += 1
             delta = self.args.update_weight_transfer_mode == "tpu-delta"
             if delta and self.weight_updater.has_pending_sync:
