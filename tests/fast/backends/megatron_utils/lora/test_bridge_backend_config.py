@@ -1,8 +1,10 @@
 from argparse import Namespace
+from types import SimpleNamespace
 
 import pytest
 
 from miles.backends.megatron_utils.lora.bridge import _setup_lora_model_via_bridge
+from miles.backends.megatron_utils.model_provider import _apply_bridge_runtime_config
 
 
 class TestLoraBridgeBackendConfiguration:
@@ -46,6 +48,19 @@ class TestLoraBridgeBackendConfiguration:
         assert provider.ddp_config.use_distributed_optimizer is use_distributed
         assert provider.ddp_config.grad_reduce_in_fp32 is True
         assert provider.ddp_config.finalized is True
+
+    def test_provider_receives_the_full_parameter_launch_args(
+        self, bridge_args: Namespace, bridge_provider: object
+    ) -> None:
+        """A launch arg the full-parameter Bridge path honors must not be dropped under LoRA."""
+        full_parameter = SimpleNamespace(experimental_attention_variant="dsv4_hybrid")
+        _apply_bridge_runtime_config(full_parameter, bridge_args)
+
+        [provider] = _setup_lora_model_via_bridge(bridge_args)
+
+        lora_overrides = {"moe_token_dispatcher_type": "alltoall", "mtp_num_layers": None}
+        for field, value in vars(full_parameter).items():
+            assert vars(provider)[field] == lora_overrides.get(field, value), field
 
     def test_provider_receives_the_precision_recipe(self, bridge_args: Namespace, bridge_provider: object) -> None:
         """A LoRA model built through the bridge must not drop the precision flags and train in BF16."""

@@ -109,6 +109,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --save /personal/checkpoints/260101-000000-000 
   --attention-dropout 0.0
   --hidden-dropout 0.0
+  --attention-softmax-in-fp32
   --update-weight-buffer-size 536870912
   --actor-num-nodes 1
   --actor-num-gpus-per-node 8
