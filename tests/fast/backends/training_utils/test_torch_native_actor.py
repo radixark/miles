@@ -436,8 +436,14 @@ class TestPublishedWeightVersion:
         actor.args.ci_test = True
         actor._published_weight_version = previous_version
         actor.weight_updater = MagicMock()
+        actor.weight_updater.has_pending_sync = False
         actor.weight_updater.update_weights.return_value = completed
-        info = SimpleNamespace(rollout_engines=[object()], kv_offloaded_cell_ids=frozenset())
+        info = SimpleNamespace(
+            rollout_engines=[object()],
+            kv_offloaded_cell_ids=frozenset(),
+            published_protocol_receipt=None,
+            snapshot_cell_id_to_hashes={},
+        )
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
         monkeypatch.setattr(base_module, "clear_memory", lambda: None)
 
@@ -469,13 +475,19 @@ class TestPublishedWeightVersion:
         actor.args.colocate = colocate
         actor._published_weight_version = 0
         actor.weight_updater = MagicMock()
+        actor.weight_updater.has_pending_sync = False
         clears = []
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
         monkeypatch.setattr(base_module, "clear_memory", lambda: clears.append(True))
 
         TorchNativeTrainRayActor.update_weights.__wrapped__(
             actor,
-            SimpleNamespace(rollout_engines=[], kv_offloaded_cell_ids=frozenset()),
+            SimpleNamespace(
+                rollout_engines=[],
+                kv_offloaded_cell_ids=frozenset(),
+                published_protocol_receipt=None,
+                snapshot_cell_id_to_hashes={},
+            ),
             debug_weight_update_id="update-1",
             rollout_id=1,
         )
@@ -488,13 +500,19 @@ class TestPublishedWeightVersion:
         actor.args.debug_train_only = False
         actor._published_weight_version = 3
         actor.weight_updater = MagicMock()
+        actor.weight_updater.has_pending_sync = False
         actor.weight_updater.update_weights.side_effect = RuntimeError("transfer failed")
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
 
         with pytest.raises(RuntimeError, match="transfer failed"):
             TorchNativeTrainRayActor.update_weights.__wrapped__(
                 actor,
-                SimpleNamespace(rollout_engines=[], kv_offloaded_cell_ids=frozenset()),
+                SimpleNamespace(
+                    rollout_engines=[],
+                    kv_offloaded_cell_ids=frozenset(),
+                    published_protocol_receipt=None,
+                    snapshot_cell_id_to_hashes={},
+                ),
                 debug_weight_update_id="update-1",
                 rollout_id=1,
             )
@@ -526,6 +544,7 @@ class TestFailedTargetStopsTraining:
         actor.args.ci_test = ci_test
         actor._published_weight_version = 3
         actor.weight_updater = MagicMock()
+        actor.weight_updater.has_pending_sync = False
         error = ConnectionError(f"Failed update targets: {failed_cell_ids}")
         cell_updater = _RolloutCellUpdater(
             args=SimpleNamespace(ft_components=[]), cell_id=failed_cell_ids[0], api_client=None
@@ -536,7 +555,12 @@ class TestFailedTargetStopsTraining:
         with pytest.raises(ConnectionError) as raised:
             TorchNativeTrainRayActor.update_weights.__wrapped__(
                 actor,
-                SimpleNamespace(rollout_engines=[object(), object()], kv_offloaded_cell_ids=frozenset()),
+                SimpleNamespace(
+                    rollout_engines=[object(), object()],
+                    kv_offloaded_cell_ids=frozenset(),
+                    published_protocol_receipt=None,
+                    snapshot_cell_id_to_hashes={},
+                ),
                 debug_weight_update_id="update-4",
                 rollout_id=1,
             )

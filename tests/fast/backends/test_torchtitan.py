@@ -557,7 +557,13 @@ def test_lora_targets_bypass_megatrons_native_spec(monkeypatch):
     assert args.lora_adapter_targets == ["q_proj"]
 
 
-def _config_args(*, update_weight_transfer_mode: str = "broadcast", **overrides: object) -> Namespace:
+def _config_args(
+    *,
+    update_weight_transfer_mode: str = "broadcast",
+    custom_weight_transfer_protocol_path=None,
+    colocate: bool = False,
+    **overrides: object,
+) -> Namespace:
     base = dict(
         optimizer="adam",
         titan_model_name="qwen3",
@@ -595,7 +601,9 @@ def _config_args(*, update_weight_transfer_mode: str = "broadcast", **overrides:
     return Namespace(
         backend=TorchtitanArgsNamespace(**{**base, **overrides}),
         true_on_policy_mode=False,
+        colocate=colocate,
         update_weight_transfer_mode=update_weight_transfer_mode,
+        custom_weight_transfer_protocol_path=custom_weight_transfer_protocol_path,
     )
 
 

@@ -654,7 +654,9 @@ async def update_weights(
 
     info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
     receipt_key = (args.run_uuid, trainer_model_id, info.receiver_pool)
-    info = replace(info, published_protocol_receipt=_published_protocol_receipts.get(receipt_key))
+    receipt = _published_protocol_receipts.get(receipt_key)
+    if receipt is not None:
+        info = replace(info, published_protocol_receipt=receipt)
     replay_checkpoint_dir = None
     try:
         output: WeightUpdateOutput = await actor_model.update_weights(
