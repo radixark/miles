@@ -14,6 +14,7 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.torchtitan_utils import lora_names
+from miles.backends.torchtitan_utils.lora_names import ROUTED_EXPERTS
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
 from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import (
@@ -123,7 +124,8 @@ def hf_adapter_weights(trainer, *, complete_across_pp: bool) -> Iterator[tuple[s
     """The LoRA adapter as HF PEFT tensors, gathered like the base weights. Only the adapter
     tensors visit the GPU, so an offloaded frozen base stays on the host."""
     adapter_state = {
-        k: v.to(current_platform.current_device())
+        # a routed-expert factor is split by expert under EP; the adapter restacks the full tensor
+        k: gather_full_param(v) if ROUTED_EXPERTS in k else v.to(current_platform.current_device())
         for part in trainer.model_parts
         for k, v in part.state_dict().items()
         if lora_names.is_adapter_key(k)
@@ -142,16 +144,13 @@ def _stage_process_groups(stage_ranks: tuple[tuple[int, ...], ...]) -> tuple:
     return tuple(dist.new_group(list(ranks)) for ranks in stage_ranks)
 
 
-_GROUPED_EXPERTS = ".routed_experts."
-
-
 def adapter_splits_experts_per_rank(sd_adapter) -> bool:
     """Whether ``sd_adapter`` converts grouped routed experts into per-expert HF keys (which differ per rank)."""
     from_hf_map = (
         getattr(sd_adapter, "from_hf_map", None) or {}
     )  # config-access-exempt: StateDictAdapter subclasses expose from_hf_map
     return any(
-        _GROUPED_EXPERTS in tt_key and hf_key.count("{}") > tt_key.count("{}")
+        ROUTED_EXPERTS in tt_key and hf_key.count("{}") > tt_key.count("{}")
         for hf_key, tt_key in from_hf_map.items()
         if isinstance(tt_key, str)
     )
@@ -174,17 +173,17 @@ def _hf_weights_on_device(
         if trainer.parallelism.get_optional_mesh("pp") is not None:
             raise NotImplementedError("local FSDP weight export does not support PP yet")
         device = current_platform.current_device()
-        dense = {k: _on_device(v, device) for k, v in state.items() if _GROUPED_EXPERTS not in k}
+        dense = {k: _on_device(v, device) for k, v in state.items() if ROUTED_EXPERTS not in k}
         yield from sorted(sd_adapter.to_hf(dense).items())
-        for key in sorted(k for k in state if _GROUPED_EXPERTS in k):
+        for key in sorted(k for k in state if ROUTED_EXPERTS in k):
             yield from sorted(sd_adapter.to_hf({key: _on_device(state[key], device)}).items())
         return
     layout = _StageLayout.from_trainer(trainer, complete_across_pp=complete_across_pp)
 
-    dense = {k: v for k, v in state.items() if _GROUPED_EXPERTS not in k}
+    dense = {k: v for k, v in state.items() if ROUTED_EXPERTS not in k}
     yield from layout.stream(sd_adapter.to_hf(dense))
 
-    mine = sorted(k for k in state if _GROUPED_EXPERTS in k)
+    mine = sorted(k for k in state if ROUTED_EXPERTS in k)
     if local_experts:
         assert (
             engine_size is not None and engine_dtypes is not None
@@ -247,7 +246,7 @@ def _split_local_experts(
         # the adapter records the split under the names it converts to, which may not be the grouped key's own
         # (DeepSeek-V3's splits w13 into w1_EFD and w3_EFD first)
         template = re.sub(r"(\d+)", "{}", key, count=1)
-        experts_prefix = template[: template.index(_GROUPED_EXPERTS) + len(_GROUPED_EXPERTS)]
+        experts_prefix = template[: template.index(ROUTED_EXPERTS) + len(ROUTED_EXPERTS)]
         splits = {span for name, span in sd_adapter.local_experts_indices.items() if name.startswith(experts_prefix)}
         assert len(splits) == 1, f"the adapter split {key} into expert ranges {sorted(splits)}, expected one"
         ((start, end),) = splits
