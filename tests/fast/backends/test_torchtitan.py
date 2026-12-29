@@ -2100,6 +2100,14 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
         assert tuple(emitted["model.layers.0.mlp.experts.gate_up_proj"].shape) == (8, 4, 3)
         assert not isinstance(emitted["visual.blocks.0.norm.weight"], DTensor)
 
+        # include_checkpoint_towers=False skips iter_checkpoint_tower_units without touching model tensors.
+        with patch.object(
+            titan_weight_iterator, "iter_checkpoint_tower_units", side_effect=AssertionError("must not load towers")
+        ):
+            no_tower_buckets = list(iterator.iter_hf_weights(None, include_checkpoint_towers=False))
+        no_tower_emitted = dict(pair for bucket in no_tower_buckets for pair in bucket)
+        assert set(no_tower_emitted) == {"model.layers.0.weight", "model.layers.0.mlp.experts.gate_up_proj"}
+
         # PP mesh is refused when gather_fsdp=False.
         fake_trainer.parallelism = SimpleNamespace(get_optional_mesh=lambda axis: object() if axis == "pp" else None)
         with pytest.raises(NotImplementedError, match="does not support PP"):

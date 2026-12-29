@@ -109,6 +109,7 @@ class TestUpdateWeightsEmptyBaseIteration:
         protocol = MagicMock()
         protocol.use_weight_update_session = True
         protocol.needs_base_resync_for_lora = False
+        protocol.include_checkpoint_towers = True
         protocol.is_sender = True
         protocol.group_name = "test"
         protocol.begin_sync.return_value = True

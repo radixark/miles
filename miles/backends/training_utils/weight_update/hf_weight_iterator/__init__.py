@@ -110,6 +110,7 @@ class HfWeightIteratorBase(ABC):
         include_base: bool = True,
         adapters: Sequence[tuple[str, object]] = (),
         materialize: bool = True,
+        include_checkpoint_towers: bool = True,
     ) -> Iterator[list[tuple[str, torch.Tensor]]]:
         """Model weights as size-bounded buckets of HF-named GPU tensors;
         atomic update groups are never split across buckets.
@@ -126,7 +127,13 @@ class HfWeightIteratorBase(ABC):
             for unit in self._iter_hf_adapter_units(adapter, materialize=materialize):
                 yield [(f"{lora_name}:{name}", tensor) for name, tensor in unit]
 
-        hf_param_units = self._iter_hf_param_units(weights, materialize=materialize) if include_base else iter(())
+        hf_param_units = (
+            self._iter_hf_param_units(
+                weights, materialize=materialize, include_checkpoint_towers=include_checkpoint_towers
+            )
+            if include_base
+            else iter(())
+        )
         assert not (adapters and self.placement.spread_across_replicas), "adapter tensors are not spread"
         for lora_name, adapter in adapters:
             hf_param_units = itertools.chain(hf_param_units, prefixed_units(lora_name, adapter))
@@ -143,6 +150,7 @@ class HfWeightIteratorBase(ABC):
         weights: Mapping[str, torch.Tensor] | None,
         *,
         materialize: bool,
+        include_checkpoint_towers: bool = True,
     ) -> Iterator[list[tuple[str, torch.Tensor]]]:
         """Backend hook: one unit per training-side parameter, holding every HF
         tensor it converted into (a weight, or weight + quant scales), honoring
