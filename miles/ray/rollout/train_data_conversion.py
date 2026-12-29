@@ -38,6 +38,7 @@ ROLLOUT_DATA_TENSOR_DTYPES = {
     "rollout_sampling_mask_offsets": "int64",
     "teacher_log_probs": "float32",
     "opd_reverse_kl": "float32",
+    "token_loss_weights": "float32",
     "rollout_routed_experts": "int32",
     "rollout_indexer_topk": "int32",
 }
@@ -232,6 +233,13 @@ def convert_samples_to_train_data(
 
     if samples[0].opd_reverse_kl is not None:
         train_data["opd_reverse_kl"] = [sample.opd_reverse_kl for sample in samples]
+
+    has_token_loss_weights = [sample.token_loss_weights is not None for sample in samples]
+    if any(has_token_loss_weights):
+        assert args.loss_type == "sft_loss" and all(
+            has_token_loss_weights
+        ), "Sample.token_loss_weights is read only by --loss-type sft_loss, and then every sample must carry it"
+        train_data["token_loss_weights"] = [sample.token_loss_weights for sample in samples]
 
     x = metadata.get("dynamic_global_batch_size")
     assert args.use_dynamic_global_batch_size == (x is not None)
@@ -636,6 +644,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "prompt",
             "teacher_log_probs",
             "opd_reverse_kl",
+            "token_loss_weights",
             "seq_witness_ids",
             "weight_versions",
             "adapter_slots",

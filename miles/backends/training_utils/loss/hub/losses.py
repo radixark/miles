@@ -508,6 +508,11 @@ def sft_loss_function(
     )
 
     log_probs = log_probs_and_entropy["log_probs"]
+    if (token_loss_weights := batch.get("token_loss_weights")) is not None:
+        log_probs = [
+            log_prob * weights.to(device=log_prob.device, dtype=log_prob.dtype)
+            for log_prob, weights in zip(log_probs, token_loss_weights, strict=True)
+        ]
     log_probs = torch.cat(log_probs, dim=0)
     loss = -sum_of_sample_mean(log_probs)
 
