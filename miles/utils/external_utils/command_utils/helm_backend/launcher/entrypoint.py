@@ -108,7 +108,7 @@ def execute_train(
     run_uuid = _resolve_run_uuid(config, installed_payload=installed_payload)
     env = train_env_vars(request, {}, config=config)
     chart = chart_dir(repo_base_dir=repo_base_dir)
-    infra = InfraInfo.load(chart, list(config.helm_values))
+    infra, values_run_env = InfraInfo.load_with_run_env(chart, list(config.helm_values))
     shared_root = InfraInfo.shared_root(infra, namespace=namespace)
     worker_argv, args = _compute_train_argv(
         request,
@@ -117,7 +117,7 @@ def execute_train(
         release=release,
         namespace=namespace,
         env=env,
-        infra_env=infra.env or {},
+        trainer_pod_env=pod_environment(env=env, infra_env=infra.env or {}, values_run_env=values_run_env),
         ci_event_root=Path(shared_root),
     )
     deploy_component = DeployComponent(args.deploy_component)
@@ -172,6 +172,7 @@ def execute_train(
             env=env,
             extra_python_paths=request.extra_python_paths,
             infra_env=infra.env or {},
+            values_run_env=values_run_env,
             colocate_mode=colocate_mode,
             all_args=_dump_args_for_trainer_pod(args) if colocate_mode is KubernetesColocateMode.SAME_POD else {},
             mooncake_plan=_compute_mooncake_plan(args),
@@ -371,7 +372,7 @@ def _compute_train_argv(
     release: str,
     namespace: str,
     env: dict[str, str],
-    infra_env: dict[str, str] | None = None,
+    trainer_pod_env: dict[str, str],
     ci_event_root: Path | None = None,
 ) -> tuple[list[str], Any]:
     argv = [*shlex.split(shell_safe_model_args(request.megatron_model_type)), *shlex.split(request.train_args)]
@@ -389,7 +390,7 @@ def _compute_train_argv(
     # parsing imports every custom function the args name, and the pods find those on extra_python_paths;
     # sglang and Megatron are imported before this, so the parser stays the image's even when a path leads with its own
     with override_argv(argv), override_env(env), override_sys_path(request.extra_python_paths):
-        args = parse_args(trainer_pod_env=pod_environment(env=env, infra_env=infra_env or {}))
+        args = parse_args(trainer_pod_env=trainer_pod_env)
     assert LAUNCHER_REPORT_ENV_VAR not in args.train_env_vars
 
     wandb_run_id = _resolve_wandb_run_id(args, installed_payload=installed_payload)

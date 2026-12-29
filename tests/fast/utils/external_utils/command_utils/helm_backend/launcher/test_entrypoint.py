@@ -172,6 +172,7 @@ def _compute_train_argv(
         release="r",
         namespace="rl",
         env={},
+        trainer_pod_env={},
     )
 
 

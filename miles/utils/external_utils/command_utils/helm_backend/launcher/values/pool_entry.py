@@ -142,7 +142,8 @@ def _command_env_of_spec(
             scheduling = compute_trainer_scheduling(spec.args, scaling)
             contributes = mooncake_has_segment_capacity(
                 spec.args.mooncake_store_init_kwargs,
-                environ=pod_environment(env=plan.env, infra_env=plan.infra_env) | spec.args.train_env_vars,
+                environ=pod_environment(env=plan.env, infra_env=plan.infra_env, values_run_env=plan.values_run_env)
+                | spec.args.train_env_vars,
             )
             segments_per_cell = scheduling.pods_per_cell() if contributes else 0
             # The startup gate is stable across resizes. Encoding the live replica count here

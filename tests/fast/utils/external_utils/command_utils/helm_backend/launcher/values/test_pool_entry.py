@@ -261,13 +261,21 @@ class TestTheAccountAPoolRunsUnder:
 
 class TestSplitTrainerMooncakeSegmentEnv:
     def test_split_ft_trainer_controller_receives_kubernetes_segment_bounds_in_env(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
     ):
         """A split K8s FT trainer controller reports its pod segment bounds to primary via env."""
         from megatron.training import arguments as megatron_arguments
         from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
+        from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.test_misc import (
+            RUN_CHART_DIR,
+            _written,
+        )
 
         from miles.ray.specs.train import TrainerControllerSpec, TrainerSpec
+        from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import (
+            InfraInfo,
+            pod_environment,
+        )
         from miles.utils.object_store_config import (
             MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV,
             MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV,
@@ -334,6 +342,13 @@ class TestSplitTrainerMooncakeSegmentEnv:
         [zero_entry] = build_values_as_launched([spec], zero_plan, scaling=scaling).run.static_workers
         assert zero_entry.env[MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV] == "0"
         assert zero_entry.env[MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV] == "0"
+
+        values = _written(tmp_path, {"run": {"env": {key: "0"}}})
+        infra, run_env = InfraInfo.load_with_run_env(RUN_CHART_DIR, [values])
+        from_file = plan.model_copy(update={"values_run_env": run_env, "infra_env": infra.env or {}})
+        [file_entry] = build_values_as_launched([spec], from_file, scaling=scaling).run.static_workers
+        assert file_entry.env[MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV] == "0"
+        assert pod_environment(env={key: "1gb"}, infra_env={}, values_run_env=run_env)[key] == "1gb"
 
         client = TrainerControllerSpec.create(
             spec.args.model_copy(
