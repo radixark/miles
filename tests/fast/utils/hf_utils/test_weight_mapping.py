@@ -49,6 +49,11 @@ def test_native_dsv4_remap_passes_nextn_context(tmp_path, monkeypatch, name):
     remap = Mock(return_value="mapped")
     monkeypatch.setitem(
         sys.modules,
+        "sglang.srt.model_loader.deepseek_v4_names",
+        SimpleNamespace(remap_weight_name_to_dpsk_hf_format=remap),
+    )
+    monkeypatch.setitem(
+        sys.modules,
         "sglang.srt.models.deepseek_v4",
         SimpleNamespace(DeepseekV4ForCausalLM=SimpleNamespace(remap_weight_name_to_dpsk_hf_format=remap)),
     )
