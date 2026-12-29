@@ -6,6 +6,8 @@ Wire format matches ``sglang_tpu/rl/weight_sync/gap_byteplane.py`` byte for byte
     base_version(u32) target_version(u32) payload_len(u64).
   - MSG_SHARD payload: meta_len(u32) + UTF-8 JSON meta + raw body bytes.
   - MSG_SYNC_DONE payload: sender_rank(u32) + shard_count(u32).
+  - MSG_RELAY_SHARD payload: hops_left(u16) + MSG_SHARD payload (full syncs only).
+  - MSG_RELAY_DONE payload: hops_left(u16) + MSG_SYNC_DONE payload (full syncs only).
   - GAP_BP_ZSTD1 body: zstd(<IB(count, gap_bytes) + LE gap byte planes + <u2 new values).
     Carries new BF16 bit patterns (not XOR), so shard applies are idempotent and
     receivers never need a separate XOR reference snapshot.
@@ -39,6 +41,8 @@ logger = logging.getLogger(__name__)
 MAGIC = b"TBD1"
 MSG_SHARD = 1
 MSG_SYNC_DONE = 2
+MSG_RELAY_SHARD = 3
+MSG_RELAY_DONE = 4
 FULL_BASE_VERSION = 0xFFFFFFFF
 
 ENCODING_UNCHANGED = 0
@@ -48,6 +52,7 @@ ENCODING_GAP_BP_ZSTD1 = 2
 HEADER_STRUCT = struct.Struct("<4sB16sIIQ")
 META_LEN_STRUCT = struct.Struct("<I")
 SYNC_DONE_STRUCT = struct.Struct("<II")
+RELAY_HOPS_STRUCT = struct.Struct("<H")
 GAP_HEADER_STRUCT = struct.Struct("<IB")
 _MAX_U32 = 0xFFFFFFFF
 _MAX_META_BYTES = 1 << 20
@@ -911,13 +916,13 @@ def apply_gap_byteplane_zstd(
     return apply_gap_bp_raw(dst_u8, raw, count=count, gap_bytes=gap_bytes)
 
 
-def encode_shard_header(meta: dict[str, Any]) -> bytes:
+def encode_shard_header(meta: dict[str, Any], *, prefix: bytes = b"") -> bytes:
     meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
-    return META_LEN_STRUCT.pack(len(meta_bytes)) + meta_bytes
+    return prefix + META_LEN_STRUCT.pack(len(meta_bytes)) + meta_bytes
 
 
-def encode_shard_payload(meta: dict[str, Any], body: bytes) -> bytes:
-    return encode_shard_header(meta) + body
+def encode_shard_payload(meta: dict[str, Any], body: bytes, *, prefix: bytes = b"") -> bytes:
+    return encode_shard_header(meta, prefix=prefix) + body
 
 
 def decode_shard_payload(payload: memoryview | bytes) -> tuple[dict[str, Any], memoryview]:

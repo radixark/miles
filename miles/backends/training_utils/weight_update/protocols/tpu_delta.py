@@ -48,19 +48,25 @@ from miles.backends.training_utils.weight_update.protocols.tpu_sync import (
     _LocalWeight,
     _ShardBlock,
 )
-from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
+from miles.backends.training_utils.weight_update.rollout_cell_updater import (
+    _RolloutCellUpdater,
+    create_rollout_cell_updaters,
+)
 from miles.utils.disk_delta import NUM_WORKERS
 from miles.utils.distributed_utils import agree_on_failure_context, get_gloo_group
 from miles.utils.gap_byteplane import (
     ENCODING_FULL_RAW,
     ENCODING_UNCHANGED,
     FULL_BASE_VERSION,
+    MSG_RELAY_DONE,
+    MSG_RELAY_SHARD,
     MSG_SHARD,
     MSG_SYNC_DONE,
+    RELAY_HOPS_STRUCT,
     SYNC_DONE_STRUCT,
     adler32_u32,
     encode_gap_byteplane_zstd,
-    encode_shard_payload,
+    encode_shard_header,
     stream_id_to_bytes,
     write_frame,
 )
@@ -235,6 +241,9 @@ class _RegistrationServer:
             raise ValueError(
                 f"[tpu-delta] registration field 'tp_shard_non_expert' must be a bool, got {tp_shard_non_expert!r}"
             )
+        supports_relay = body.get("supports_relay", False)
+        if not isinstance(supports_relay, bool):
+            raise ValueError(f"[tpu-delta] registration field 'supports_relay' must be a bool, got {supports_relay!r}")
         if tp_rank >= tp_size:
             raise ValueError(f"[tpu-delta] invalid tp_rank={tp_rank} for tp_size={tp_size} in {job_name}")
         if ep_rank >= ep_size:
@@ -246,6 +255,7 @@ class _RegistrationServer:
             "ep_rank": ep_rank,
             "ep_size": ep_size,
             "tp_shard_non_expert": tp_shard_non_expert,
+            "supports_relay": supports_relay,
         }
         with self._lock:
             existing = self._endpoints[job_name].get(tp_rank)
@@ -695,12 +705,16 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         stream_bytes: bytes,
         base_version: int,
         target_version: int,
+        relay_hops: int = 0,
     ) -> tuple[dict[_SliceKey, np.ndarray], int, int, int]:
         new_snapshots: dict[_SliceKey, np.ndarray] = {}
         sent_counts = {addr: 0 for addr in all_addrs}
         raw_bytes = 0
         wire_bytes = 0
         dirty_shards = 0
+        hops_prefix = RELAY_HOPS_STRUCT.pack(relay_hops) if relay_hops > 0 else b""
+        shard_msg_type = MSG_RELAY_SHARD if relay_hops > 0 else MSG_SHARD
+        done_msg_type = MSG_RELAY_DONE if relay_hops > 0 else MSG_SYNC_DONE
         send_error: BaseException | None = None
         try:
             for key, prev_key, new_u8, encoding, body, checksum, nbytes in encoded_list:
@@ -720,29 +734,31 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                     "adler32": checksum,
                 }
                 shard_body = new_u8.tobytes() if body is None else body
-                payload = encode_shard_payload(meta, shard_body)
+                shard_header = encode_shard_header(meta, prefix=hops_prefix)
                 dirty_shards += 1
-                wire_bytes += len(payload)
+                wire_bytes += len(shard_header) + len(shard_body)
                 for addr in routes_by_key[key]:
                     sock = self._get_conn(addr)
                     write_frame(
                         sock,
-                        msg_type=MSG_SHARD,
+                        msg_type=shard_msg_type,
                         stream_id_bytes=stream_bytes,
                         base_version=base_version,
                         target_version=target_version,
-                        payload=payload,
+                        payload=shard_header,
+                        body=shard_body,
                     )
                     sent_counts[addr] += 1
-                del payload, shard_body
+                del shard_header, shard_body
             for addr, count in sent_counts.items():
+                done_payload = SYNC_DONE_STRUCT.pack(rank, count)
                 write_frame(
                     self._get_conn(addr),
-                    msg_type=MSG_SYNC_DONE,
+                    msg_type=done_msg_type,
                     stream_id_bytes=stream_bytes,
                     base_version=base_version,
                     target_version=target_version,
-                    payload=SYNC_DONE_STRUCT.pack(rank, count),
+                    payload=hops_prefix + done_payload if hops_prefix else done_payload,
                 )
         except BaseException as exc:  # noqa: BLE001
             send_error = exc
@@ -809,6 +825,50 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             tot_dirty,
         )
 
+    def _begin_receive_on_engines(
+        self,
+        updaters: list[_RolloutCellUpdater],
+        *,
+        base_version: int,
+        target_version: int,
+        is_full: bool,
+        relay_enabled: bool,
+    ) -> list[_RolloutCellUpdater]:
+        expected_senders = list(range(dist.get_world_size()))
+        next_by_cell: dict[str, list[str]] = {}
+        if relay_enabled:
+            n_eng = len(updaters)
+            for idx, u in enumerate(updaters):
+                next_eps = self._endpoint_table[updaters[(idx + 1) % n_eng].cell_id]
+                next_by_cell[u.cell_id] = [ep["data_addr"] for ep in next_eps]
+        return _call_engines(
+            updaters,
+            "tpu_delta.begin_receive",
+            lambda u: {
+                "stream_id": self._stream_id,
+                "base_version": base_version,
+                "target_version": target_version,
+                "is_full": is_full,
+                "expected_senders": expected_senders,
+                **({"relay_next_by_tp": next_by_cell[u.cell_id]} if relay_enabled else {}),
+            },
+            flush_cache=False,
+        )
+
+    def _engine_lanes(self, cell_id: str) -> list[tuple[int, int, int, int]]:
+        return [
+            (int(ep["tp_rank"]), int(ep["tp_size"]), int(ep["ep_rank"]), int(ep["ep_size"]))
+            for ep in self._endpoint_table[cell_id]
+        ]
+
+    def _can_relay_full(self, updaters: list[_RolloutCellUpdater]) -> bool:
+        if len(updaters) < 2:
+            return False
+        if not all(ep["supports_relay"] for u in updaters for ep in self._endpoint_table[u.cell_id]):
+            return False
+        ref_lanes = self._engine_lanes(updaters[0].cell_id)
+        return all(self._engine_lanes(u.cell_id) == ref_lanes for u in updaters[1:])
+
     def after_base_weights(self) -> None:
         t0 = self._iter_t0 if self._iter_t0 is not None else time.perf_counter()
         rank = dist.get_rank()
@@ -835,8 +895,14 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             target_version: int = sync_meta["target_version"]
             is_full: bool = sync_meta["is_full"]
             endpoint_table: dict[str, list[dict[str, Any]]] = sync_meta["endpoints"]
-            all_endpoints = [ep for eps in endpoint_table.values() for ep in eps]
-            all_addrs = [ep["data_addr"] for ep in all_endpoints]
+            relay_root_cell_ids: list[str] | None = sync_meta["relay_root_cell_ids"]
+            relay_hops = len(relay_root_cell_ids) - 1 if relay_root_cell_ids is not None else 0
+            if relay_root_cell_ids is not None:
+                root_cell = relay_root_cell_ids[rank % len(relay_root_cell_ids)]
+                target_endpoints = endpoint_table[root_cell]
+            else:
+                target_endpoints = [ep for eps in endpoint_table.values() for ep in eps]
+            target_addrs = [ep["data_addr"] for ep in target_endpoints]
             t_prep = time.perf_counter()
 
             if is_full:
@@ -846,7 +912,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                 encoded_list, meta_by_key, routes_by_key = self._build_routes_and_encode(
                     local_weights,
                     rank=rank,
-                    all_endpoints=all_endpoints,
+                    all_endpoints=target_endpoints,
                     is_full=is_full,
                 )
             t_enc = time.perf_counter()
@@ -856,10 +922,11 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                 meta_by_key,
                 routes_by_key,
                 rank=rank,
-                all_addrs=all_addrs,
+                all_addrs=target_addrs,
                 stream_bytes=stream_bytes,
                 base_version=base_version,
                 target_version=target_version,
+                relay_hops=relay_hops,
             )
             t_send = time.perf_counter()
 
@@ -910,7 +977,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         weight_shapes: dict[str, list[int]],
         weight_dtypes: dict[str, str],
     ) -> dict[str, Any]:
-        updaters = list(self.cell_updaters_of_cell_id.values())
+        updaters = [u for u in self.cell_updaters_of_cell_id.values() if not u.is_errored]
         if not updaters:
             raise RuntimeError("[tpu-delta] no rollout engines available for weight sync")
         need_init = [u for u in updaters if u.cell_id not in self._registered_cells]
@@ -940,31 +1007,35 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             for u in need_init:
                 self._endpoint_table[u.cell_id] = registered[_engine_job_name(u.cell_id)]
                 self._registered_cells.add(u.cell_id)
+            # Drop any engine marked errored by init_receiver before _can_relay_full reads _endpoint_table.
+            updaters = [u for u in updaters if not u.is_errored]
+            if not updaters:
+                raise RuntimeError("[tpu-delta] no rollout engines available for weight sync")
             # Re-anchor all participating engines together when a fresh receiver joins.
             self._committed_version = None
 
         is_full = self._committed_version is None
         base_version = FULL_BASE_VERSION if is_full else self._committed_version
         target_version = 1 if is_full else self._committed_version + 1
-        expected_senders = list(range(dist.get_world_size()))
-        updaters = _call_engines(
+        relay_enabled = is_full and self._can_relay_full(updaters)
+        initial_count = len(updaters)
+        updaters = self._begin_receive_on_engines(
             updaters,
-            "tpu_delta.begin_receive",
-            lambda _u: {
-                "stream_id": self._stream_id,
-                "base_version": base_version,
-                "target_version": target_version,
-                "is_full": is_full,
-                "expected_senders": expected_senders,
-            },
-            flush_cache=False,
+            base_version=base_version,
+            target_version=target_version,
+            is_full=is_full,
+            relay_enabled=relay_enabled,
         )
+        # If begin_receive dropped an engine, fall back to direct fanout (receivers ignore relay_next_addr on MSG_SHARD).
+        if relay_enabled and len(updaters) != initial_count:
+            relay_enabled = False
         return {
             "stream_id": self._stream_id,
             "base_version": base_version,
             "target_version": target_version,
             "is_full": is_full,
             "endpoints": {u.cell_id: self._endpoint_table[u.cell_id] for u in updaters},
+            "relay_root_cell_ids": [u.cell_id for u in updaters] if relay_enabled else None,
         }
 
 
