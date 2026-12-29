@@ -424,7 +424,7 @@ def _apply_critical_derived_overrides(ans: Namespace, *, base: Namespace, traine
         ans.tokenizer_model = ans.hf_checkpoint
     if "mtp_num_layers" in trainer.overrides:
         resolve_mtp_num_layers(ans)
-    if "min_lr" in trainer.overrides:
+    if _MTP_LR_CHECK_INPUTS & set(trainer.overrides):
         assert_valid_mtp_lr(ans)
     _resolve_moe_permute_fusion(ans, trainer=trainer)
 
@@ -462,6 +462,10 @@ def resolve_mtp_num_layers(args: Namespace) -> None:
     args.mtp_num_layers = None
 
 
+# What assert_valid_mtp_lr reads: a policy that overrides one of them is checked again.
+_MTP_LR_CHECK_INPUTS = frozenset({"enable_mtp_training", "mtp_lr", "lr", "min_lr", "lr_warmup_init"})
+
+
 def assert_valid_mtp_lr(args: Namespace) -> None:
     """--mtp-lr is the max_lr of the MTP param groups, so it obeys the bounds Megatron's scheduler puts on --lr."""
     if args.mtp_lr is None:
@@ -471,6 +475,22 @@ def assert_valid_mtp_lr(args: Namespace) -> None:
     assert args.mtp_lr >= max(args.min_lr, args.lr_warmup_init), (
         f"--mtp-lr {args.mtp_lr} must be at least --min-lr {args.min_lr} "
         f"and --lr-warmup-init {args.lr_warmup_init}"
+    )
+    # A peak equal to the policy's gives the MTP layers no param groups of their own.
+    if args.mtp_lr != args.lr:
+        _assert_megatron_pairs_param_groups_by_max_lr(args)
+
+
+def _assert_megatron_pairs_param_groups_by_max_lr(args: Namespace) -> None:
+    # imported on use: this module is also imported where Megatron is not
+    from megatron.core.optimizer.optimizer import param_group_identifier_keys
+
+    # The MTP groups differ from the policy's only in max_lr. A checkpoint load that pairs saved and live groups
+    # without it resumes both at one learning rate, or fails to load under a non-distributed optimizer.
+    assert "max_lr" in param_group_identifier_keys, (
+        f"--mtp-lr {args.mtp_lr} differs from --lr {args.lr}, but this Megatron-LM pairs a checkpoint's param groups "
+        f"by {param_group_identifier_keys}, not by max_lr, so a resume could not tell the MTP groups from the "
+        "policy's. Use a Megatron-LM that has NVIDIA/Megatron-LM#4705, or set --mtp-lr to --lr."
     )
 
 

@@ -491,6 +491,18 @@ class TestMtpLrValidation:
         """Megatron pairs saved and live param groups by their max_lr too, so every optimizer resumes with --mtp-lr."""
         parse_megatron_test_config(*_MTP_TRAINING_ARGS, *extra)
 
+    def test_an_mtp_lr_of_its_own_needs_a_megatron_that_pairs_param_groups_by_max_lr(self, monkeypatch):
+        """A Megatron that pairs a checkpoint's param groups without max_lr would resume the MTP layers and the
+        policy at one learning rate. A peak equal to --lr makes no MTP groups, so it needs nothing of Megatron."""
+        monkeypatch.setattr(
+            "megatron.core.optimizer.optimizer.param_group_identifier_keys",
+            ("wd_mult", "lr_mult", "is_expert_parallel", "is_decoupled_lr"),
+        )
+
+        parse_megatron_test_config(*_MTP_TRAINING_ARGS, "--lr", "1e-5", "--mtp-lr", "1e-5")
+        with pytest.raises(AssertionError, match="--mtp-lr 3e-05 differs from --lr 1e-05"):
+            parse_megatron_test_config(*_MTP_TRAINING_ARGS, "--lr", "1e-5", "--mtp-lr", "3e-5")
+
 
 class TestEventDirectoryDefaults:
     @staticmethod
