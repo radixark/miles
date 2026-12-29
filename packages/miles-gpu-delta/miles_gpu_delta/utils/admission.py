@@ -6,6 +6,7 @@ from miles_gpu_delta.utils.publication import (
     ADMITTED_LOAD_FORMATS,
     configured_codec,
     configured_frame_bytes,
+    configured_inplace_snapshot,
     configured_keep_hf_base,
     configured_skip_payload_hash,
 )
@@ -44,6 +45,8 @@ def validate_gpu_delta_args(args):
     configured_frame_bytes()
     # The writer records this policy in every publication, and requesters follow the publication.
     configured_skip_payload_hash()
-    configured_keep_hf_base()
+    keep_hf_base = configured_keep_hf_base()
+    if configured_inplace_snapshot() and keep_hf_base:
+        raise ValueError("GPU_DELTA_INPLACE_SNAPSHOT=1 requires GPU_DELTA_KEEP_HF_BASE=0")
     assert not args.mtp_num_layers, "GPU delta requires a static receiver MTP draft"
     _validate_load_formats(args.sglang_load_format, args.sglang_speculative_draft_load_format)

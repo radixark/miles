@@ -459,6 +459,16 @@ def configured_keep_hf_base() -> bool | None:
         raise ValueError("GPU_DELTA_KEEP_HF_BASE must be 0, 1, or auto")
 
 
+def configured_inplace_snapshot() -> bool:
+    value = os.environ.get("GPU_DELTA_INPLACE_SNAPSHOT", "0")
+    if value == "0":
+        return False
+    elif value == "1":
+        return True
+    else:
+        raise ValueError("GPU_DELTA_INPLACE_SNAPSHOT must be 0 or 1")
+
+
 def validate_frame_bytes(frame_bytes) -> None:
     if type(frame_bytes) is not int or not 0 < frame_bytes <= MAX_FRAME_BYTES:
         raise ValueError("GPU-delta frame_bytes must be a positive integer at most 4 MiB")
