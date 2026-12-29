@@ -312,6 +312,7 @@ class TestSplitTrainerMooncakeSegmentEnv:
             spec,
             plan=LAYOUT,
             addresses={},
+            placement=ColocatePlacement(),
             static_connections=StaticConnConfig(),
             scaling=ScalingConfig.slice_from(args),
         )
@@ -324,6 +325,7 @@ class TestSplitTrainerMooncakeSegmentEnv:
             unsplit_spec,
             plan=LAYOUT,
             addresses={},
+            placement=ColocatePlacement(),
             static_connections=StaticConnConfig(),
             scaling=ScalingConfig.slice_from(unsplit),
         )
