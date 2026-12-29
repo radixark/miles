@@ -47,6 +47,7 @@ from miles.rollout.generate_utils.openai_endpoint_utils import OpenAIEndpointTra
 from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils.function_registry import load_function
+from miles.utils.http_utils import PostStatusError
 from miles.utils.output_store.dropped import record_dropped_samples
 from miles.utils.retry_utils import NonRetryableError
 from miles.utils.rollout_data_config import lower_limit
@@ -125,8 +126,11 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             collect_kwargs["agent_metadata"] = agent_metadata
         try:
             result = await tracer.collect_samples(input.sample, **collect_kwargs)
-        # Costs this sample, not the run; a non-2xx still raises, and a 424 session contract error stops the rollout.
-        except (TimeoutError, httpx.TransportError) as e:
+        # Costs this sample, not the run; HTTP 422 drops only this sample so one bad assembly never aborts the rollout,
+        # while other non-2xx statuses and StorePlanError (424) still raise.
+        except (TimeoutError, httpx.TransportError, PostStatusError) as e:
+            if isinstance(e, PostStatusError) and e.status != 422:
+                raise
             collect_failed = True
             logger.warning(f"{log_prefix} Failed collecting samples: {e!r}", exc_info=True)
         else:
