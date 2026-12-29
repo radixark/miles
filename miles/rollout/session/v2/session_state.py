@@ -28,7 +28,12 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from miles.rollout.session.config import SessionServerConfig
-from miles.rollout.session.errors import MessageValidationError, RoutingReplayForcingRefusedError, TokenizationError
+from miles.rollout.session.errors import (
+    MessageValidationError,
+    RoutingReplayForcingRefusedError,
+    SessionNotFoundError,
+    TokenizationError,
+)
 from miles.rollout.session.linear_trajectory import (
     SessionRegistry,
     assert_continuation_roles,
@@ -108,13 +113,13 @@ class SessionStateV2:
             if had_tip:
                 self.forcing_tips[key] = tip_before
             else:
-                del self.forcing_tips[key]
+                self.forcing_tips.pop(key, None)
 
         return key, restore_forcing_tip
 
     def snapshot(self) -> "SessionStateV2":
         """Capture the committed tree for collection. Caller holds the lock."""
-        return replace(self, tree=self.tree.snapshot())
+        return replace(self, tree=self.tree.snapshot(), forcing_tips={})
 
     def latest(self) -> TrajectoryNode | None:
         """The most recently committed generation (always a leaf), or ``None``
@@ -320,6 +325,12 @@ class SessionRegistryV2(SessionRegistry):
             max_seq_len=max_seq_len,
         )
         return session_id
+
+    def remove_session(self, session_id: str) -> None:
+        session = self.sessions.pop(session_id, None)
+        if session is None:
+            raise SessionNotFoundError(f"session not found: session_id={session_id}")
+        session.forcing_tips.clear()
 
     def compute_mismatch(self, leaf: TrajectoryNode) -> list[dict] | None:
         """Compare *leaf*'s accumulated token IDs against canonical chat template

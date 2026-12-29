@@ -104,7 +104,7 @@ def _serve_router(extra_args: dict | None = None):
         server = UvicornThreadServer(server_obj.app, host="127.0.0.1", port=port)
         server.start()
         try:
-            yield SimpleNamespace(url=f"http://127.0.0.1:{port}", backend=backend)
+            yield SimpleNamespace(url=f"http://127.0.0.1:{port}", backend=backend, server=server_obj)
         finally:
             server.stop()
 
@@ -1036,6 +1036,56 @@ class TestRoutingReplayForcingV2:
             reply_samples = self._collect(env.url, session_id)
             assert reply_samples.empty_reason is None
             assert len(reply_samples.samples) == 3
+
+    def test_snapshot_and_remove_session_release_forcing_tips_and_closed_restore_is_noop(self):
+        from miles.rollout.session.errors import SessionNotFoundError
+        from miles.rollout.session.v2.core import _never_generated
+        from miles.rollout.session.v2.session_state import SessionStateV2
+        from miles.rollout.session.v2.tree_trajectory import TrajectoryNode
+
+        assert _never_generated({"status_code": 400}) is True
+        assert _never_generated({"status_code": 422}) is True
+        for ambiguous in (
+            {"status_code": 408},
+            {"status_code": 499},
+            {"status_code": 500},
+            {"status_code": 502, "transport_error": "timeout"},
+            {"status_code": 400, "transport_error": "other"},
+        ):
+            assert _never_generated(ambiguous) is False
+
+        state = SessionStateV2()
+        tip = TrajectoryNode(
+            seq=0,
+            parent=None,
+            delta_messages=[],
+            token_ids=[1, 2],
+            completion_span=(1, 2),
+            committed_at=0.0,
+            response_id="r0",
+            record=None,
+            finish_reason="stop",
+        )
+        key, restore_root = state.reserve_forcing_key("sid-1", None, 0)
+        assert key == "sid-1"
+        state.forcing_tips.clear()
+        restore_root()
+        assert state.forcing_tips == {}
+
+        state.forcing_tips[key] = tip
+        snap = state.snapshot()
+        assert snap.forcing_tips == {}
+        assert state.forcing_tips[key] is tip
+
+        with _serve_router(self.FORCING) as env:
+            session_id = _create_session(env.url)
+            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 200
+            live_session = env.server._core.registry.get_session(session_id)
+            assert live_session.forcing_tips[session_id] is not None
+            assert requests.delete(f"{env.url}/sessions/{session_id}", timeout=5.0).status_code == 204
+            assert live_session.forcing_tips == {}
+            with pytest.raises(SessionNotFoundError):
+                env.server._core.registry.remove_session(session_id)
 
     @staticmethod
     def _engine_reply(abort_message, counters):

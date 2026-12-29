@@ -295,7 +295,8 @@ class SessionCoreV2(SessionCore):
         if result["status_code"] != 200:
             if restore_forcing_tip is not None and _never_generated(result):
                 async with session.lock:
-                    restore_forcing_tip()
+                    if not session.closing:
+                        restore_forcing_tip()
             return proxy_result_to_response(result)
 
         try:
