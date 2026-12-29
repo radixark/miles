@@ -397,7 +397,7 @@ class TestCreatePlacementGroups:
         assert info.resource == "GPU"
         assert info.pg_reordered_bundle_indices == [2, 1, 0]
         assert info.pg_reordered_gpu_ids == [4, 5, 0]
-        assert info.pg_reordered_visibility == [{"CUDA_VISIBLE_DEVICES": "4,5"}] * 2 + [{}]
+        assert info.pg_reordered_node_env == [{"CUDA_VISIBLE_DEVICES": "4,5"}] * 2 + [{}]
 
     def test_each_role_views_the_shared_pg_from_its_own_offset(self, monkeypatch):
         """Roles share one placement group; the critic reuses the actor slice and rollout starts after it."""
@@ -1635,6 +1635,22 @@ class TestTakeOverTrainers:
             ),
             handles={"alpha-actor": alpha, "beta-actor": beta},
         )
+
+        # A pure client cannot save the other trainer's only segment.
+        beta.get_deployment_identity.return_value = beta.get_deployment_identity.return_value.model_copy(
+            update={"mooncake_total_segments": 0, "mooncake_max_segments_per_cell": 0}
+        )
+        with pytest.raises(AssertionError, match="leaves no store segment outside"):
+            await take_over_trainers(
+                self._args(
+                    deploy_component="primary",
+                    object_store_backend="mooncake",
+                    ft_components=[],
+                    mooncake_replica_num=2,
+                    trainer_controller_addrs=["alpha-actor=10.0.0.5:1234", "beta-actor=10.0.0.6:1234"],
+                ),
+                handles={"alpha-actor": alpha, "beta-actor": beta},
+            )
 
         legacy_ft = _make_trainer_handle()
         legacy_ft.get_deployment_identity = AsyncMock(return_value=self._identity(mooncake_replica_num=2))

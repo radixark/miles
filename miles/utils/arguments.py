@@ -72,6 +72,7 @@ from miles.utils.object_store_config import (
     assert_mooncake_segments_survive_cell_loss,
     compute_mooncake_init_kwargs_from_env,
     compute_mooncake_init_kwargs_vanilla,
+    mooncake_has_segment_capacity,
 )
 from miles.utils.output_store.config import check_output_store_args
 from miles.utils.rollout_data_config import RolloutDatasetConfig, check_dataset_length_limits, load_rollout_data_config
@@ -1006,11 +1007,16 @@ def _validate_shared_object_store(args: argparse.Namespace, *, component: Deploy
 def _kubernetes_mooncake_segment_bounds(args: argparse.Namespace) -> tuple[int, int]:
     """Return `(total_segments, max_segments_per_cell)` for Kubernetes trainers this launch deploys.
 
-    On Kubernetes each trainer pod has one `LOCAL_RANK == 0` process, so each cell contributes
-    `scheduling.pods_per_cell()` Mooncake segments.
+    On Kubernetes each nonzero-capacity trainer pod contributes one segment from LOCAL_RANK=0.
     """
-    schedulings = [
-        compute_trainer_scheduling(
+    total_segments = max_segments_per_cell = 0
+    for trainer in resolve_megatron_config(args, base_args={}).trainers:
+        if not mooncake_has_segment_capacity(
+            trainer.overrides.get("mooncake_store_init_kwargs", args.mooncake_store_init_kwargs),
+            environ=os.environ | trainer.overrides.get("train_env_vars", args.train_env_vars),
+        ):
+            continue
+        scheduling = compute_trainer_scheduling(
             argparse.Namespace(
                 trainer_role=trainer.role,
                 trainer_actor_index=trainer.actor_index,
@@ -1025,10 +1031,9 @@ def _kubernetes_mooncake_segment_bounds(args: argparse.Namespace) -> tuple[int, 
             ),
             args,
         )
-        for trainer in resolve_megatron_config(args, base_args={}).trainers
-    ]
-    total_segments = sum(scheduling.num_cells * scheduling.pods_per_cell() for scheduling in schedulings)
-    max_segments_per_cell = max(scheduling.pods_per_cell() for scheduling in schedulings)
+        segments = scheduling.pods_per_cell()
+        total_segments += scheduling.num_cells * segments
+        max_segments_per_cell = max(max_segments_per_cell, segments)
     return total_segments, max_segments_per_cell
 
 

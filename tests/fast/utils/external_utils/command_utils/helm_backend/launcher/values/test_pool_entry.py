@@ -325,6 +325,17 @@ class TestSplitTrainerMooncakeSegmentEnv:
         for key, expected in mooncake_trainer_segment_env(total_segments=4, max_segments_per_cell=2).items():
             assert entry.env is not None and entry.env[key] == expected
 
+        client = TrainerControllerSpec.create(
+            spec.args.model_copy(
+                update={
+                    "mooncake_store_init_kwargs": {"master_server_address": "master:50051", "global_segment_size": 0}
+                }
+            )
+        )
+        [client_entry] = build_values_as_launched([client], plan, scaling=scaling).run.static_workers
+        assert client_entry.env[MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV] == "0"
+        assert client_entry.env[MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV] == "0"
+
         unsplit = parse_megatron_test_config("--cluster-backend", "kubernetes")
         [unsplit_spec] = [TrainerControllerSpec.create(cfg) for cfg in TrainerControllerSpec.slice_configs(unsplit)]
         unsplit_entry = pool_entry.build_entry(

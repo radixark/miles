@@ -61,7 +61,12 @@ from miles.utils.hot_restart import (
     wait_until_worker_not_initialized,
 )
 from miles.utils.misc import to_local_gpu_id
-from miles.utils.object_store_config import ObjectStoreBackend, assert_mooncake_segments_survive_cell_loss
+from miles.utils.object_store_config import (
+    MOONCAKE_GLOBAL_SEGMENT_SIZE_ENV,
+    ObjectStoreBackend,
+    assert_mooncake_segments_survive_cell_loss,
+    mooncake_has_segment_capacity,
+)
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook_async
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.workers.backend_capability.base import BackendCapability
@@ -77,10 +82,11 @@ logger = logging.getLogger(__name__)
 class InfoActor:
     def get_ip_and_gpu_id(self, *, probe_local_rank: bool):
         # The trainer may override a node's mask. Its spec is known for a slot only after sorting.
-        visibility = {}
+        node_env = {}
         if probe_local_rank:
-            visibility = {k: os.environ[k] for k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES") if k in os.environ}
-        return ray.util.get_node_ip_address(), os.environ.get(NODE_RANK_ENV_VAR), ray.get_gpu_ids()[0], visibility
+            keys = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", MOONCAKE_GLOBAL_SEGMENT_SIZE_ENV)
+            node_env = {key: os.environ[key] for key in keys if key in os.environ}
+        return ray.util.get_node_ip_address(), os.environ.get(NODE_RANK_ENV_VAR), ray.get_gpu_ids()[0], node_env
 
 
 def _node_sort_keys(bundle_nodes) -> dict[str, str]:
@@ -129,7 +135,7 @@ class PlacementGroupInfo(NamedTuple):
     pg_reordered_bundle_indices: list[int]
     pg_reordered_gpu_ids: list[int]
     resource: str = "GPU"
-    pg_reordered_visibility: list[dict[str, str]] | None = None
+    pg_reordered_node_env: list[dict[str, str]] | None = None
 
 
 def _create_placement_group(num_gpus, *, probe_local_rank: bool) -> PlacementGroupInfo:
@@ -167,7 +173,7 @@ def _create_placement_group(num_gpus, *, probe_local_rank: bool) -> PlacementGro
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
     # Map from logical index -> physical GPU ID and node visibility
     pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
-    pg_reordered_visibility = [node_infos[i][3] for i in pg_reordered_bundle_indices] if probe_local_rank else None
+    pg_reordered_node_env = [node_infos[i][3] for i in pg_reordered_bundle_indices] if probe_local_rank else None
 
     for i in range(num_bundles):
         actual_bundle_index = pg_reordered_bundle_indices[i]
@@ -177,7 +183,7 @@ def _create_placement_group(num_gpus, *, probe_local_rank: bool) -> PlacementGro
         )
 
     return PlacementGroupInfo(
-        pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids, pg_reordered_visibility=pg_reordered_visibility
+        pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids, pg_reordered_node_env=pg_reordered_node_env
     )
 
 
@@ -295,11 +301,7 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
             pg_info.pg_reordered_bundle_indices[rollout_offset:],
             pg_info.pg_reordered_gpu_ids[rollout_offset:],
             pg_info.resource,
-            (
-                pg_info.pg_reordered_visibility[rollout_offset:]
-                if pg_info.pg_reordered_visibility is not None
-                else None
-            ),
+            (pg_info.pg_reordered_node_env[rollout_offset:] if pg_info.pg_reordered_node_env is not None else None),
         ),
     }
     if args.use_critic:
@@ -333,16 +335,18 @@ def validate_ray_mooncake_store_layout(args, *, specs: list[BaseSpec], pgs: dict
         scheduling = spec.scheduling(scaling)
         pg = pgs[scheduling.pg_name]
         # Resolve only trainer slots: rollout-only GPUs can lie outside the trainer's mask.
-        visibility = pg.pg_reordered_visibility
+        node_env = pg.pg_reordered_node_env
         gpus_per_cell = scheduling.gpus_per_cell()
         for cell_index in range(scheduling.num_cells):
             cell_start = scheduling.pg_slot_offset + cell_index * gpus_per_cell
             cell_segments = 0
             for slot in range(cell_start, cell_start + gpus_per_cell):
                 gpu_id = int(pg.pg_reordered_gpu_ids[slot])
-                if visibility is not None:
-                    gpu_id = to_local_gpu_id(gpu_id, environ=visibility[slot] | spec.args.train_env_vars)
-                cell_segments += int(gpu_id == 0)
+                env = (node_env[slot] if node_env is not None else {}) | spec.args.train_env_vars
+                if to_local_gpu_id(gpu_id, environ=env) == 0 and mooncake_has_segment_capacity(
+                    spec.args.mooncake_store_init_kwargs, environ=env
+                ):
+                    cell_segments += 1
             total_segments += cell_segments
             max_segments_per_cell = max(max_segments_per_cell, cell_segments)
 

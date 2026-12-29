@@ -174,7 +174,7 @@ class TestValidateRayMooncakeStoreLayout:
                 pg="pg-sentinel",
                 pg_reordered_bundle_indices=list(range(len(gpu_ids))),
                 pg_reordered_gpu_ids=gpu_ids,
-                pg_reordered_visibility=(
+                pg_reordered_node_env=(
                     [{"CUDA_VISIBLE_DEVICES": mask} for mask in masks] if masks else [{} for _ in gpu_ids]
                 ),
             )
@@ -299,6 +299,25 @@ class TestValidateRayMooncakeStoreLayout:
         # Each trainer's GPU 4 maps to LOCAL_RANK 0. Rollout GPU 12 is outside that mask.
         pgs = self._pgs(list(range(4, 12)) * 2 + [12])
         assert validate_ray_mooncake_store_layout(args, specs=self._trainer_specs(args), pgs=pgs) == (2, 1)
+
+    def test_only_positive_capacity_nodes_supply_segments(self) -> None:
+        pgs = self._pgs(list(range(8)) * 2)
+        pgs["actor"].pg_reordered_node_env[0]["MOONCAKE_GLOBAL_SEGMENT_SIZE"] = "0"
+        args = self._all_args(replica_num=2)
+        with pytest.raises(AssertionError, match="1 segment"):
+            validate_ray_mooncake_store_layout(args, specs=self._trainer_specs(args), pgs=pgs)
+
+        explicit = self._all_args(
+            replica_num=2, extra=("--mooncake-store-init-kwargs", '{"global_segment_size":"1gb"}')
+        )
+        assert validate_ray_mooncake_store_layout(explicit, specs=self._trainer_specs(explicit), pgs=pgs) == (2, 1)
+
+        client = self._split_trainer_args(replica_num=2).model_copy(
+            update={"train_env_vars": {"MOONCAKE_GLOBAL_SEGMENT_SIZE": "0"}}
+        )
+        assert validate_ray_mooncake_store_layout(
+            client, specs=self._trainer_specs(client), pgs=self._pgs(list(range(8)))
+        ) == (0, 0)
 
     def test_partially_occupied_node_missing_local_rank_zero_is_refused(self) -> None:
         """On unmasked nodes only GPU 0 gets LOCAL_RANK=0, so a second node starting at GPU 4 leaves only one segment."""

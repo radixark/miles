@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shlex
 from typing import Any
 
@@ -28,7 +29,11 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.place
     sentinel_to_placeholder,
     sentinels_to_placeholders,
 )
-from miles.utils.object_store_config import ObjectStoreBackend, mooncake_trainer_segment_env
+from miles.utils.object_store_config import (
+    ObjectStoreBackend,
+    mooncake_has_segment_capacity,
+    mooncake_trainer_segment_env,
+)
 from miles.utils.workers.argv_utils import config_json_for_argv, python_argv_prefix
 from miles.utils.workers.connection_config import StaticConnConfig, build_worker_annotations
 from miles.utils.workers.env_vars import OMP_NUM_THREADS_ENV_VAR
@@ -132,12 +137,15 @@ def _command_env_of_spec(
             and ObjectStoreBackend(spec.args.object_store_backend) is ObjectStoreBackend.MOONCAKE
         ):
             scheduling = compute_trainer_scheduling(spec.args, scaling)
-            pods_per_cell = scheduling.pods_per_cell()
+            contributes = mooncake_has_segment_capacity(
+                spec.args.mooncake_store_init_kwargs, environ=os.environ | spec.args.train_env_vars
+            )
+            segments_per_cell = scheduling.pods_per_cell() if contributes else 0
             # The startup gate is stable across resizes. Encoding the live replica count here
             # would change the controller pod template and prevent a replicas-only upgrade.
             return mooncake_trainer_segment_env(
-                total_segments=spec.args.trainer_init_expected_num_cells * pods_per_cell,
-                max_segments_per_cell=pods_per_cell,
+                total_segments=spec.args.trainer_init_expected_num_cells * segments_per_cell,
+                max_segments_per_cell=segments_per_cell,
             )
         return {}
 

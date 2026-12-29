@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+MOONCAKE_GLOBAL_SEGMENT_SIZE_ENV = "MOONCAKE_GLOBAL_SEGMENT_SIZE"
 MOONCAKE_MASTER_PORT = 50051
 MOONCAKE_MASTER_ADDRESS_KEY = "master_server_address"
 MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV = "MILES_MOONCAKE_TRAINER_TOTAL_SEGMENTS"
@@ -101,8 +102,10 @@ class _MooncakeStoreField:
     treats_falsy_as_unset: bool = True
 
 
-def _resolve_field(field: _MooncakeStoreField, *, init_kwargs: dict[str, Any]) -> Any:
-    for value in (init_kwargs.get(field.init_kwarg, _MISSING), os.environ.get(field.env_var, _MISSING)):
+def _resolve_field(
+    field: _MooncakeStoreField, *, init_kwargs: dict[str, Any], environ: Mapping[str, str] = os.environ
+) -> Any:
+    for value in (init_kwargs.get(field.init_kwarg, _MISSING), environ.get(field.env_var, _MISSING)):
         if value is not _MISSING and (value or not field.treats_falsy_as_unset):
             return value
     if (default_factory := field.default_factory) is not None:
@@ -125,6 +128,22 @@ def _local_hostname() -> str:
     import ray
 
     return ray.util.get_node_ip_address()
+
+
+# Layout validation needs the same size as setup without resolving unrelated fields like the local host.
+_SEGMENT_SIZE_FIELD = _MooncakeStoreField(
+    init_kwarg=_GLOBAL_SEGMENT_SIZE_KEY,
+    config_key=_GLOBAL_SEGMENT_SIZE_KEY,
+    env_var=MOONCAKE_GLOBAL_SEGMENT_SIZE_ENV,
+    parse=_parse_size,
+    default=8 * 1024**3,
+    treats_falsy_as_unset=False,
+)
+
+
+def mooncake_has_segment_capacity(init_kwargs: dict[str, Any] | None, *, environ: Mapping[str, str]) -> bool:
+    size = _resolve_field(_SEGMENT_SIZE_FIELD, init_kwargs=init_kwargs or {}, environ=environ)
+    return _SEGMENT_SIZE_FIELD.parse(size) > 0
 
 
 _MOONCAKE_STORE_FIELDS: tuple[_MooncakeStoreField, ...] = (
@@ -171,12 +190,5 @@ _MOONCAKE_STORE_FIELDS: tuple[_MooncakeStoreField, ...] = (
         parse=str,
         default="",
     ),
-    _MooncakeStoreField(
-        init_kwarg=_GLOBAL_SEGMENT_SIZE_KEY,
-        config_key=_GLOBAL_SEGMENT_SIZE_KEY,
-        env_var="MOONCAKE_GLOBAL_SEGMENT_SIZE",
-        parse=_parse_size,
-        default=8 * 1024**3,
-        treats_falsy_as_unset=False,
-    ),
+    _SEGMENT_SIZE_FIELD,
 )

@@ -2188,6 +2188,35 @@ class TestTrainerFaultToleranceMooncakeReplicas:
 
         miles_validate_args(self._parse([*base, "--mooncake-replica-num", "3"], tp=8, pp=2))
 
+    def test_zero_capacity_pods_do_not_count_toward_kubernetes_survival(self) -> None:
+        base = [
+            "--cluster-backend",
+            "kubernetes",
+            "--mooncake-replica-num",
+            "2",
+            "--mooncake-store-init-kwargs",
+            '{"master_server_address":"master:50051", "global_segment_size":0}',
+        ]
+        with pytest.raises(AssertionError, match="0 segment"):
+            miles_validate_args(self._parse(base))
+        # A split client can rely on sibling trainers and must not inflate the per-cell replica floor.
+        miles_validate_args(
+            self._parse(
+                [
+                    *base,
+                    "--deploy-component",
+                    "trainer",
+                    *_SPLIT_RUN_UUID_ARGS,
+                    "--actor-num-nodes",
+                    "2",
+                    "--actor-num-gpus-per-node",
+                    "8",
+                ],
+                tp=8,
+                pp=2,
+            )
+        )
+
     def test_single_cell_kubernetes_is_refused_even_with_two_replicas(self) -> None:
         """One cell holds every segment, so no replica count can keep a copy outside it."""
         with pytest.raises(AssertionError, match="leaves no store segment outside a lost trainer cell"):
