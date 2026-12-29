@@ -4,13 +4,14 @@ from tests.e2e.deploy.conftest_deploy.hot_restart.scenario_hot_restart_determini
 
 register_cuda_ci(
     est_time=1400,
-    suite="stage-c-8-gpu-h200-k8s",
+    suite="stage-c-8-gpu-h200",
     labels=["deploy"],
-    # Only the hopper Kubernetes stage has a cluster: a blackwell dispatch would run it on a Ray stage.
     hardware=["hopper"],
     # Nightly: together they add 45 minutes to the regular Kubernetes shard, which one runner runs serially.
     nightly=True,
     num_gpus=8,
+    # Kubernetes only: hot restart exists only on the Kubernetes backend.
+    cluster_backends=["kubernetes"],
 )
 
 if __name__ == "__main__":

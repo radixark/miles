@@ -5,7 +5,8 @@ with session_verify_agent driving each multi-turn session through its spec rollo
 and assistant turns and rolls back. Deterministic inference with fixed per-sample seeds and one running request at a
 time makes both runs hold the same sessions, and --lr 0 keeps the weights, so every rollout does. The rolled-back
 picker leaves one sample per session. --save-debug-train-data keeps rollout_routed_experts as routing replay
-consumed it on each rank; every sample must come back with the same tokens and a byte-identical R3 on each CP rank.
+consumed it on each rank; every trained sample must come back with the same tokens and a byte-identical R3 on each CP
+rank.
 """
 
 import os
@@ -87,4 +88,4 @@ if __name__ == "__main__":
         os.environ.pop(proxy_var, None)
     execute("inline")
     execute("store")
-    assert_same_trainer_r3(DUMP_DIR, cp_size=CP_SIZE, num_samples=NUM_ROLLOUT * SESSIONS_PER_ROLLOUT)
+    assert_same_trainer_r3(DUMP_DIR, cp_size=CP_SIZE, num_rollout=NUM_ROLLOUT)

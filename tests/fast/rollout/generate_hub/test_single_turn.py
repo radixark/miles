@@ -206,7 +206,7 @@ class TestEndpointRouting:
             requested_urls.append(url)
             return {"text": "", "meta_info": {"finish_reason": {"type": "stop"}}}
 
-        monkeypatch.setattr(single_turn, "post", fake_post)
+        monkeypatch.setattr("miles.router.dynamo.api_client.post", fake_post)
         state = GenerateState(generation_env.args)
         generate_input = GenerateFnInput(
             state=state,
@@ -364,7 +364,6 @@ class TestMetaInfo:
         "generation_env",
         [
             {
-                "args_kwargs": {"sglang_speculative_algorithm": "EAGLE"},
                 "process_fn_kwargs": {
                     "spec_num_correct_drafts": 10,
                     "spec_num_proposed_drafts": 15,

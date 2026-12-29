@@ -13,9 +13,10 @@ from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
 from tests.fast.source_scan import REPO_ROOT
 
 from miles.ray import wiring
-from miles.ray.placement_group import PlacementGroupInfo
+from miles.ray.placement_group import PlacementGroupInfo, validate_ray_mooncake_store_layout
 from miles.ray.specs.train import TrainerSpec
 from miles.utils.object_store_config import mooncake_trainer_segment_env
+from miles.utils.workers import ray_worker_manager
 from miles.utils.workers.backend_capability import factory
 from miles.utils.workers.backend_capability.ray import RayBackendCapability
 from miles.utils.workers.types import ClusterBackend, WorkerCommBackend
@@ -29,20 +30,22 @@ class TestLaunchWorkerManager:
     def test_a_ray_run_launches_the_ray_worker_manager(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The Ray path is the one every existing run takes, and it must be untouched."""
         launched: list[Any] = []
+        monkeypatch.setattr(wiring, "compute_specs", lambda args: ["spec"])
         monkeypatch.setattr(
-            wiring,
-            "_launch_ray_worker_manager",
-            lambda args, *, worker_env, report_process_ends: launched.append(args),
+            factory,
+            "launch_ray_worker_manager",
+            lambda args, specs, *, worker_env, report_process_ends: launched.append((args, specs)),
         )
 
         args = SimpleNamespace(cluster_backend=ClusterBackend.RAY.value)
         wiring.launch_worker_manager(args)
 
-        assert launched == [args]
+        assert launched == [(args, ["spec"])]
 
     def test_a_kubernetes_run_launches_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Under Kubernetes the pods already exist, so launching actors would double the run."""
-        monkeypatch.setattr(wiring, "_launch_ray_worker_manager", _refuse_ray)
+        monkeypatch.setattr(wiring, "compute_specs", lambda args: [])
+        monkeypatch.setattr(factory, "launch_ray_worker_manager", _refuse_ray)
 
         assert wiring.launch_worker_manager(SimpleNamespace(cluster_backend=ClusterBackend.KUBERNETES.value)) is None
 
@@ -52,9 +55,9 @@ class TestShutdownWorkerManager:
         """The driver must release the exact manager it launched instead of sweeping processes by name."""
         events: list[object] = []
         manager = SimpleNamespace(shutdown=SimpleNamespace(remote=lambda: _resolved(events, "shutdown")))
-        monkeypatch.setattr(wiring.ray, "kill", lambda handle: events.append(("kill", handle)))
+        monkeypatch.setattr(ray_worker_manager.ray, "kill", lambda handle: events.append(("kill", handle)))
 
-        await wiring.shutdown_worker_manager(manager)
+        await wiring.shutdown_worker_manager(_launched_on_ray(monkeypatch, manager))
 
         assert events == ["shutdown", ("kill", manager)]
 
@@ -73,10 +76,10 @@ class TestShutdownWorkerManager:
 
         manager = SimpleNamespace(shutdown=SimpleNamespace(remote=fail_shutdown))
         killed: list[object] = []
-        monkeypatch.setattr(wiring.ray, "kill", killed.append)
+        monkeypatch.setattr(ray_worker_manager.ray, "kill", killed.append)
 
         with pytest.raises(RuntimeError) as exc_info:
-            await wiring.shutdown_worker_manager(manager)
+            await wiring.shutdown_worker_manager(_launched_on_ray(monkeypatch, manager))
 
         assert exc_info.value is error
         assert killed == [manager]
@@ -106,7 +109,7 @@ class TestShutdownWorkerManager:
 class TestComputeBackendCapability:
     def test_a_ray_run_is_answered_from_the_worker_manager(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The manager was launched by the driver's own first line; the capability only looks it up."""
-        monkeypatch.setattr(wiring, "_launch_ray_worker_manager", _refuse_ray)
+        monkeypatch.setattr(factory, "launch_ray_worker_manager", _refuse_ray)
         monkeypatch.setattr(factory.RayWorkerManager, "get_handle", staticmethod(lambda: object()))
 
         args = parse_megatron_test_config("--cluster-backend", ClusterBackend.RAY.value)
@@ -123,11 +126,13 @@ class TestComputeBackendCapability:
         assert stub.specs_computed_from == [args]
 
     def test_the_driver_is_only_reached_when_a_ray_run_needs_its_placement_groups(self) -> None:
-        """placement_group imports this module for the capability, so a top-level import back would deadlock both."""
+        """placement_group reaches the Ray worker manager for the capability, so a top-level import back would deadlock
+        both."""
         from miles.ray import placement_group
 
         assert placement_group.create_placement_groups is not None
         assert "create_placement_groups" not in vars(wiring)
+        assert "create_placement_groups" not in vars(ray_worker_manager)
 
 
 class TestTheWireTheWorkerManagerIsLaunchedWith:
@@ -139,10 +144,9 @@ class TestTheWireTheWorkerManagerIsLaunchedWith:
         from miles.ray import placement_group
 
         launched: list[WorkerCommBackend] = []
-        monkeypatch.setattr(wiring, "compute_specs", lambda args: [])
         monkeypatch.setattr(placement_group, "create_placement_groups", lambda args: {})
         monkeypatch.setattr(
-            wiring.RayWorkerManager,
+            ray_worker_manager.RayWorkerManager,
             "launch",
             staticmethod(
                 lambda args, specs, pgs, *, comm_backend, worker_env, report_process_ends: launched.append(
@@ -152,7 +156,7 @@ class TestTheWireTheWorkerManagerIsLaunchedWith:
         )
 
         args = SimpleNamespace(cluster_backend=ClusterBackend.RAY.value, worker_comm_backend=resolved)
-        wiring._launch_ray_worker_manager(args, worker_env=None, report_process_ends=False)
+        ray_worker_manager.launch_ray_worker_manager(args, [])
 
         assert launched == [WorkerCommBackend(resolved)]
 
@@ -243,14 +247,10 @@ class TestValidateRayMooncakeStoreLayout:
         under_replicated = self._all_args(replica_num=2)
 
         with pytest.raises(AssertionError, match="--mooncake-replica-num 3 or more"):
-            wiring.validate_ray_mooncake_store_layout(
-                under_replicated, specs=self._trainer_specs(under_replicated), pgs=pgs
-            )
+            validate_ray_mooncake_store_layout(under_replicated, specs=self._trainer_specs(under_replicated), pgs=pgs)
 
         replicated = self._all_args(replica_num=3)
-        assert wiring.validate_ray_mooncake_store_layout(
-            replicated, specs=self._trainer_specs(replicated), pgs=pgs
-        ) == (
+        assert validate_ray_mooncake_store_layout(replicated, specs=self._trainer_specs(replicated), pgs=pgs) == (
             3,
             2,
         )
@@ -281,16 +281,14 @@ class TestValidateRayMooncakeStoreLayout:
         )
         # Both nodes expose physical GPUs 4..7 via CUDA_VISIBLE_DEVICES=4,5,6,7 -> local_gpu_ids 0..3 each.
         masked_pgs = self._pgs([4, 5, 6, 7, 4, 5, 6, 7], local_gpu_ids=[0, 1, 2, 3, 0, 1, 2, 3])
-        assert wiring.validate_ray_mooncake_store_layout(
+        assert validate_ray_mooncake_store_layout(
             two_4gpu_args, specs=self._trainer_specs(two_4gpu_args), pgs=masked_pgs
         ) == (2, 1)
 
         # Three nodes with [0,1] (CVD=0,1), [2,3] (CVD=2,3), [0,1,2,3] (CVD=0,1,2,3): cell 0 holds 2 LOCAL_RANK=0 segments!
         hetero_pgs = self._pgs([0, 1, 2, 3, 0, 1, 2, 3], local_gpu_ids=[0, 1, 0, 1, 0, 1, 2, 3])
         with pytest.raises(AssertionError, match="--mooncake-replica-num 3 or more"):
-            wiring.validate_ray_mooncake_store_layout(
-                two_4gpu_args, specs=self._trainer_specs(two_4gpu_args), pgs=hetero_pgs
-            )
+            validate_ray_mooncake_store_layout(two_4gpu_args, specs=self._trainer_specs(two_4gpu_args), pgs=hetero_pgs)
 
     def test_partially_occupied_node_missing_local_rank_zero_is_refused(self) -> None:
         """On unmasked nodes only GPU 0 gets LOCAL_RANK=0, so a second node starting at GPU 4 leaves only one segment."""
@@ -319,7 +317,7 @@ class TestValidateRayMooncakeStoreLayout:
         pgs = self._pgs([0, 1, 2, 3, 4, 5, 6, 7], local_gpu_ids=[0, 1, 2, 3, 4, 5, 6, 7])
 
         with pytest.raises(AssertionError, match="leaves no store segment outside a lost trainer cell"):
-            wiring.validate_ray_mooncake_store_layout(args, specs=self._trainer_specs(args), pgs=pgs)
+            validate_ray_mooncake_store_layout(args, specs=self._trainer_specs(args), pgs=pgs)
 
     def test_split_trainer_allows_one_local_segment_and_exports_bounds_to_worker_env(
         self, monkeypatch: pytest.MonkeyPatch
@@ -331,29 +329,29 @@ class TestValidateRayMooncakeStoreLayout:
         specs = self._trainer_specs(two_replicas)
         one_node_pgs = self._pgs([0, 1, 2, 3, 4, 5, 6, 7])
 
-        assert wiring.validate_ray_mooncake_store_layout(two_replicas, specs=specs, pgs=one_node_pgs) == (1, 1)
+        assert validate_ray_mooncake_store_layout(two_replicas, specs=specs, pgs=one_node_pgs) == (1, 1)
 
         captured_env: list[dict[str, str] | None] = []
         monkeypatch.setattr(wiring, "compute_specs", lambda _args: specs)
         monkeypatch.setattr(placement_group, "create_placement_groups", lambda _args: one_node_pgs)
         monkeypatch.setattr(
-            wiring.RayWorkerManager,
+            ray_worker_manager.RayWorkerManager,
             "launch",
             staticmethod(
                 lambda _a, _s, _p, *, comm_backend, worker_env, report_process_ends: captured_env.append(worker_env)
             ),
         )
-        wiring._launch_ray_worker_manager(two_replicas, worker_env={"EXISTING": "1"}, report_process_ends=False)
+        wiring.launch_worker_manager(two_replicas, worker_env={"EXISTING": "1"}, report_process_ends=False)
         assert captured_env == [
             {"EXISTING": "1", **mooncake_trainer_segment_env(total_segments=1, max_segments_per_cell=1)}
         ]
 
         two_segments_in_one_cell = self._pgs([0, 1, 2, 3, 0, 1, 2, 3])
         with pytest.raises(AssertionError, match="--mooncake-replica-num 3 or more"):
-            wiring.validate_ray_mooncake_store_layout(two_replicas, specs=specs, pgs=two_segments_in_one_cell)
+            validate_ray_mooncake_store_layout(two_replicas, specs=specs, pgs=two_segments_in_one_cell)
 
         three_replicas = self._split_trainer_args(replica_num=3)
-        assert wiring.validate_ray_mooncake_store_layout(
+        assert validate_ray_mooncake_store_layout(
             three_replicas, specs=self._trainer_specs(three_replicas), pgs=two_segments_in_one_cell
         ) == (2, 2)
 
@@ -380,7 +378,7 @@ class TestValidateRayMooncakeStoreLayout:
             "4",
         )
         assert (
-            wiring.validate_ray_mooncake_store_layout(
+            validate_ray_mooncake_store_layout(
                 ray_store_args, specs=self._trainer_specs(ray_store_args), pgs=self._pgs([0, 1, 2, 3])
             )
             is None
@@ -401,7 +399,7 @@ class TestValidateRayMooncakeStoreLayout:
             "4",
         )
         assert (
-            wiring.validate_ray_mooncake_store_layout(
+            validate_ray_mooncake_store_layout(
                 no_train_ft_args, specs=self._trainer_specs(no_train_ft_args), pgs=self._pgs([0, 1, 2, 3])
             )
             is None
@@ -421,13 +419,13 @@ class TestValidateRayMooncakeStoreLayout:
         monkeypatch.setattr(wiring, "compute_specs", lambda _args: specs)
         monkeypatch.setattr(placement_group, "create_placement_groups", lambda _args: bad_pgs)
         monkeypatch.setattr(
-            wiring.RayWorkerManager,
+            ray_worker_manager.RayWorkerManager,
             "launch",
             staticmethod(lambda *a, **kw: launched.append((a, kw))),
         )
 
         with pytest.raises(AssertionError, match="--mooncake-replica-num 3 or more"):
-            wiring._launch_ray_worker_manager(args, worker_env=None, report_process_ends=False)
+            wiring.launch_worker_manager(args, worker_env=None, report_process_ends=False)
 
         assert launched == []
 
@@ -443,10 +441,18 @@ def stub_kubernetes_capability(monkeypatch: pytest.MonkeyPatch) -> KubernetesCap
 
     monkeypatch.setattr(wiring, "compute_specs", lambda args: stub.specs_computed_from.append(args) or [])
     monkeypatch.setattr(factory, "compute_helm_backend_capability", lambda **kwargs: stub.capability)
-    monkeypatch.setattr(wiring, "_launch_ray_worker_manager", _refuse_ray)
+    monkeypatch.setattr(factory, "launch_ray_worker_manager", _refuse_ray)
 
     return stub
 
 
-def _refuse_ray(args: Any) -> None:
+def _refuse_ray(args: Any, specs: list[Any], **_: Any) -> None:
     raise AssertionError("the Kubernetes path must not launch Ray workers")
+
+
+def _launched_on_ray(monkeypatch: pytest.MonkeyPatch, handle: Any) -> factory.LaunchedWorkerManager:
+    monkeypatch.setattr(wiring, "compute_specs", lambda args: [])
+    monkeypatch.setattr(factory, "launch_ray_worker_manager", lambda args, specs, **_: handle)
+    launched = wiring.launch_worker_manager(SimpleNamespace(cluster_backend=ClusterBackend.RAY.value))
+    assert launched is not None
+    return launched

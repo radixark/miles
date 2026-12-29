@@ -1,3 +1,4 @@
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -14,6 +15,7 @@ from torchtitan.training_engine import TrainingEngine
 
 from miles import platforms
 from miles.backends.torchtitan_utils import routing_replay
+from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher, valid_token_mask
 from miles.backends.torchtitan_utils.host_adamw import install_host_adamw
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 
@@ -30,10 +32,14 @@ def _force_sum_reduction(model_parts: list[torch.nn.Module]) -> None:
 
 
 def _compile_blocks(model_parts: list[torch.nn.Module], *, backend: str) -> None:
-    # the forward only: FSDP's hooks stay eager around each compiled block
+    # the forward only: FSDP's hooks stay eager around each compiled block. Wrap the whole compiled block as
+    # spmd_safe so collectives inside it fuse with surrounding ops; partial spmd_safe inside a compiled+remat block
+    # miscompiles on torch_tpu and is rejected by newer torch_tpu's whole-graph spmd_safe check.
     for model in model_parts:
         for block in model.get_submodule("layers").children():
-            block.forward = torch.compile(block.forward, backend=backend, fullgraph=True)
+            block.forward = torch.compile(
+                platforms.current_platform.spmd_safe(block.forward), backend=backend, fullgraph=True
+            )
 
 
 class _TrainingEngine(TrainingEngine):
@@ -212,21 +218,77 @@ class TitanTrainer(Configurable):
             return_outputs=False,
         )
 
+    def _valid_token_masks(self, batches: list) -> list[torch.Tensor | None]:
+        has_capped = any(
+            isinstance(m, AllGatherTokenDispatcher) and m.capacity_factor is not None
+            for part in self.model_parts
+            for m in part.modules()
+        )
+        if not has_capped:
+            return [None] * len(batches)
+        return [
+            self.align_token_side_channel(torch.ones(batch["tokens"].numel(), dtype=torch.bool), pad_value=0).to(
+                self.device
+            )
+            for batch in batches
+        ]
+
+    @contextlib.contextmanager
+    def _pp_valid_token_masks(self, valid_masks: list[torch.Tensor | None], *, has_probe: bool):
+        if all(m is None for m in valid_masks):
+            yield
+            return
+        handles = []
+        active_cm: dict[int, contextlib.AbstractContextManager] = {}
+        for part in self.model_parts:
+            part_id = id(part)
+            state = {"idx": 0, "skip_probe": has_probe}
+
+            def pre_hook(_mod, _args, _part_id=part_id, _state=state):
+                if _state["skip_probe"]:
+                    _state["skip_probe"] = False
+                    mask = valid_masks[0]
+                else:
+                    mask = valid_masks[_state["idx"] % len(valid_masks)]
+                    _state["idx"] += 1
+                cm = valid_token_mask(mask)
+                cm.__enter__()
+                active_cm[_part_id] = cm
+
+            def post_hook(_mod, _args, _out, _part_id=part_id):
+                cm = active_cm.pop(_part_id, None)
+                if cm is not None:
+                    cm.__exit__(None, None, None)
+
+            handles.append(part.register_forward_pre_hook(pre_hook))
+            handles.append(part.register_forward_hook(post_hook))
+        try:
+            yield
+        finally:
+            for handle in handles:
+                handle.remove()
+            for cm in active_cm.values():
+                cm.__exit__(None, None, None)
+
     def run_forward_backward(self, batches, loss_closure: Callable) -> list[dict]:
         batches = list(batches)
         self.loss_fn.arm(batches, loss_closure, is_training=True)
         prepared = self._microbatch_inputs(batches)
+        valid_masks = self._valid_token_masks(batches)
         with routing_replay.consumption_guard(self.model_parts, len(batches)), self.parallelism.activate_spmd():
             if self.parallelism.pp_enabled:
+                has_probe = self._pipeline_will_infer_metadata(has_backward=True)
                 self._bypass_schedule_probe(has_backward=True)
                 microbatches = self._pipeline_microbatches(prepared)
-                self.engine.pp_schedule.step(**microbatches)
+                with self._pp_valid_token_masks(valid_masks, has_probe=has_probe):
+                    self.engine.pp_schedule.step(**microbatches)
                 for loss in microbatches["losses"] or []:
                     self.engine.loss += loss.detach()
             else:
                 for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
                     self._defer_gradient_reduction(is_last_microbatch=index == len(prepared) - 1)
-                    pred = self.model_parts[0](inputs, **model_kwargs)
+                    with valid_token_mask(valid_masks[index]):
+                        pred = self.model_parts[0](inputs, **model_kwargs)
                     loss, _ = self.loss_fn(pred, labels)
                     del pred
                     with spmd.no_typecheck():
@@ -238,13 +300,18 @@ class TitanTrainer(Configurable):
         batches = list(batches)
         self.loss_fn.arm(batches, compute, is_training=False)
         prepared = self._microbatch_inputs(batches)
+        valid_masks = self._valid_token_masks(batches)
         with routing_replay.consumption_guard(self.model_parts, len(batches)), self.parallelism.activate_spmd():
             if self.parallelism.pp_enabled:
+                has_probe = self._pipeline_will_infer_metadata(has_backward=False)
                 self._bypass_schedule_probe(has_backward=False)
-                self.engine.pp_schedule.eval(**self._pipeline_microbatches(prepared))
+                with self._pp_valid_token_masks(valid_masks, has_probe=has_probe):
+                    self.engine.pp_schedule.eval(**self._pipeline_microbatches(prepared))
             else:
-                for inputs, labels, model_kwargs, _ in prepared:
-                    self.loss_fn(self.model_parts[0](inputs, **model_kwargs), labels)
+                for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
+                    with valid_token_mask(valid_masks[index]):
+                        pred = self.model_parts[0](inputs, **model_kwargs)
+                    self.loss_fn(pred, labels)
                 self._reshard_kept_params()
         return self.loss_fn.collect() if self.has_last_stage() else []
 
@@ -274,7 +341,7 @@ class TitanTrainer(Configurable):
             grad_norm=float(grad_norm.item()), extra_metrics=self.engine.optim.lr_schedulers.get_metrics()
         )
 
-    def configure_loss_reduction(self) -> None:
+    def configure_loss_reduction(self, *, gather_cp_logits: bool) -> None:
         dims = self.parallelism
         self.loss_fn.set_gradient_scale(1.0 / (dims.dp_replicate * dims.dp_shard * dims.cp))
         if not dims.cp_enabled:
@@ -283,7 +350,7 @@ class TitanTrainer(Configurable):
             torch._dynamo.config.recompile_limit,
             2 * (self.config.training.max_context_length // _CP_LENGTH_BUCKET + 1),
         )
-        self.loss_fn.set_context_parallel(self.parallelism.get_mesh("cp"))
+        self.loss_fn.set_context_parallel(self.parallelism.get_mesh("cp"), gather_cp_logits=gather_cp_logits)
 
     def configure_fixed_shape_compile(self, *, num_passes: int) -> None:
         """Each pass compiles once for the fixed shape; fullgraph blocks fail past dynamo's recompile limit."""
@@ -291,10 +358,20 @@ class TitanTrainer(Configurable):
             return
         # a second length would otherwise make dynamo mark the dimension dynamic, which the backend rejects
         torch._dynamo.config.automatic_dynamic_shapes = False
+        # imported here: config imports this module
+        from miles.backends.torchtitan_utils.config import TpuFlashInnerAttention
+
         # blocks of one class share a forward, and a class can guard on a per-block flag (DeepSeek-V3-style dense
         # first layers before MoE ones), so each class may hold two graphs per pass; true on-policy blocks share one
-        # forward over three graphs: the first block, and the later ones with a gated-delta-net or an attention
-        num_graphs = (3 if self.config.true_on_policy else 2) * num_passes
+        # forward over three graphs: the first block, and the later ones with a gated-delta-net or an attention;
+        # each attention window (full or sliding) is another kernel, so another graph of the same forward
+        windows = {
+            module.window_size
+            for model in self.model_parts
+            for module in model.modules()
+            if isinstance(module, TpuFlashInnerAttention)
+        }
+        num_graphs = (3 if self.config.true_on_policy else 2) * max(len(windows), 1) * num_passes
         torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, num_graphs)
         if self.parallelism.ep_enabled:
             # RoutedExperts.forward pushes and pops the EP mesh on a Python list inside the compiled checkpointed

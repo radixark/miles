@@ -3,6 +3,7 @@
 import re
 
 from miles.utils.mxfp4 import mxfp4_quantize
+from miles_plugins.models.ergo.weight_mapping import expert_slab_to_mxfp4
 
 _ROUTED_EXPERT_LINEARS = ("linear_fc1", "linear_fc2")
 
@@ -33,3 +34,10 @@ def quantize_params_mxfp4(converted_named_params):
             ]
         )
     return quantized_named_params
+
+
+def quantize_expert_slab_params_mxfp4(megatron_name, converted_named_params):
+    """A `quant_method: mxfp4` checkpoint (Ergo's MXFP4 release) packs only the routed-expert slabs."""
+    if not is_routed_expert_param(megatron_name):
+        return converted_named_params
+    return [quantized for name, param in converted_named_params for quantized in expert_slab_to_mxfp4(name, param)]

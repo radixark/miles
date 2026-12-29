@@ -32,10 +32,11 @@ ENV CUDA_HOME=/usr/local/cuda \
 
 # ======================================== Apt dependencies =============================================
 
+# wget for older Ray/KubeRay exec readiness probes
 RUN test "$(uname -m)" = aarch64 && \
     apt-get update && apt-get install -y --no-install-recommends \
       build-essential cmake ninja-build git ca-certificates patch \
-      python3.12-dev libnuma-dev libopenmpi-dev libibverbs-dev libzstd-dev rsync && \
+      python3.12-dev libnuma-dev libopenmpi-dev libibverbs-dev libzstd-dev rsync wget && \
     rm -rf /var/lib/apt/lists/*
 
 # ====================================== Python dependencies ============================================
@@ -142,6 +143,10 @@ RUN python3 -m pip install 'torch==2.15.0.dev20260818+cu134' 'setuptools==80.9.0
 
 COPY docker/install-kube-tools.sh /tmp/install-kube-tools.sh
 RUN bash /tmp/install-kube-tools.sh "${TARGETARCH}" && rm -f /tmp/install-kube-tools.sh
+
+RUN --mount=type=bind,source=docker/install_checkpoint_upload.py,target=/tmp/install_checkpoint_upload.py \
+    --mount=type=bind,source=setup.py,target=/tmp/setup.py \
+    python3 /tmp/install_checkpoint_upload.py /tmp/setup.py
 
 # ====================================== Install main package ============================================
 

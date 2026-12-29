@@ -3,7 +3,7 @@ from tests.e2e.torchtitan._common import CaseConfig, execute, prepare
 
 register_cuda_ci(
     est_time=400,
-    suite="stage-c-8-gpu-h200-k8s",
+    suite="stage-c-8-gpu-h200",
     labels=["torchtitan", "weight-update"],
     hardware=["hopper"],
     num_gpus=8,

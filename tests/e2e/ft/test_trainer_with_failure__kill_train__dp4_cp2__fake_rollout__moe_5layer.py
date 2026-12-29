@@ -7,8 +7,8 @@ from tests.ci.ci_register import register_cuda_ci, register_rocm_ci
 from tests.e2e.ft.conftest_ft.scenario_trainer_with_failure import run_ci
 
 register_cuda_ci(
-    est_time=2100,
-    suite="stage-c-8-gpu-h200-k8s",
+    est_time=2300,
+    suite="stage-c-8-gpu-h200",
     labels=["ft-short"],
     hardware=["hopper", "blackwell"],
 )

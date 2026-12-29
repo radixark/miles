@@ -175,7 +175,7 @@ class Sample:
     # prompt
     prompt: str | list[dict[str, str]] = ""
     tokens: list[int] = field(default_factory=list)
-    multimodal_inputs: dict[str, Any] = None  # raw media; in token space the shared paths (media_refs.py)
+    multimodal_inputs: dict[str, Any] = None  # raw media; in token space the media references (media_refs.py)
     multimodal_train_inputs: dict[str, Any] = None  # processed multimodal data, e.g. pixel_values, etc.
     # response
     response: str = ""
@@ -508,9 +508,8 @@ class Sample:
         Update the sample with new information from meta_info returned by the rollout engine.
         And extract
         """
-        if args.sglang.common_value("speculative_algorithm"):
-            # cannot directly use spec info from sglang because of partial rollout.
-            self.spec_info.add(meta_info=meta_info)
+        # cannot directly use spec info from sglang because of partial rollout.
+        self.spec_info.add(meta_info=meta_info)
 
         # Collect prefix cache statistics
         self.prefix_cache_info.add(meta_info=meta_info)

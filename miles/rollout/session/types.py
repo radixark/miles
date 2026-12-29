@@ -7,6 +7,8 @@ class CreateSessionRequest(StrictBaseModel):
     extra_key: str | None = None
     priority: StrictInt | None = None
     evaluation: StrictBool = False
+    # v2 only: each turn's prompt and reply must fit it. None = turns are not fitted.
+    max_seq_len: StrictInt | None = Field(default=None, ge=1)
     # the caller resolves rollout/eval/dataset values; the session only fills fields a request omits
     temperature: StrictFloat | None = None
     top_p: StrictFloat | None = None

@@ -1,4 +1,4 @@
-"""release-wheel.yml publishes exactly the tagged version, once, and marks an rc as a prerelease."""
+"""Docker and wheel releases use the exact version tag. Wheels publish once and mark an rc as a prerelease."""
 
 import os
 import subprocess
@@ -84,6 +84,44 @@ def test_a_failed_wheel_dispatch_fails_the_tag_workflow(tmp_path):
     (tmp_path / ".github/workflows/release-wheel.yml").touch()
     _fake_gh(tmp_path, "sys.exit('release-wheel.yml' in args)")
     assert _run(DISPATCH, tmp_path, {"VERSION": "0.3.0"})[0].returncode == 1
+
+
+# --- the release tag in release-docker.yml -------------------------------------------------------------
+
+DOCKER = yaml.safe_load((ROOT / ".github/workflows/release-docker.yml").read_text())
+DOCKER_RESOLVE = _step(DOCKER, "build-and-publish", "Resolve version and ref")
+
+
+@pytest.mark.parametrize(
+    "event,inputs,version",
+    [
+        ("workflow_dispatch", {"INPUT_VERSION": "0.3.0", "INPUT_REF": "v0.3.0"}, "0.3.0"),
+        ("workflow_dispatch", {"INPUT_VERSION": "0.3.0rc1", "INPUT_REF": ""}, "0.3.0rc1"),
+        ("push", {"GITHUB_REF_NAME": "v0.3.0.post2"}, "0.3.0.post2"),
+    ],
+)
+def test_docker_release_checks_out_the_exact_tag(tmp_path, event, inputs, version):
+    result, outputs, _ = _run(DOCKER_RESOLVE, tmp_path, {"GITHUB_EVENT_NAME": event, **inputs})
+    assert result.returncode == 0, result.stderr
+    assert outputs == {"version": version, "ref": f"refs/tags/v{version}"}
+    steps = DOCKER["jobs"]["build-and-publish"]["steps"]
+    checkout = next(step["with"] for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["ref"] == "${{ steps.resolve.outputs.ref }}"
+    assert checkout["persist-credentials"] is False
+
+
+@pytest.mark.parametrize(
+    "event,inputs",
+    [
+        ("workflow_dispatch", {"INPUT_VERSION": "0.3.0", "INPUT_REF": "v0.3.1"}),
+        ("workflow_dispatch", {"INPUT_VERSION": "0.3.0\n0.3.1", "INPUT_REF": ""}),
+        ("push", {"GITHUB_REF_NAME": "v0.3.0-dev"}),
+    ],
+)
+def test_docker_release_rejects_mismatched_or_invalid_tags(tmp_path, event, inputs):
+    result, outputs, _ = _run(DOCKER_RESOLVE, tmp_path, {"GITHUB_EVENT_NAME": event, **inputs})
+    assert result.returncode == 1
+    assert outputs == {}
 
 
 # --- the version and the sglang wheel a release stamps ---------------------------------------------------

@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from miles.backends.training_utils.data.context_parallel import (
     CPLayout,
+    allgather_cp_rows,
     natural_to_local_cp_rows,
     slice_log_prob_with_cp,
     slice_with_cp,
@@ -31,6 +32,7 @@ from miles.utils.object_store import ObjectStoreGetResult
 from miles.utils.output_store.plan import is_segments_column
 from miles.utils.ray_utils import Box
 from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
+from miles.utils.timer import timer
 from miles.utils.types import RolloutBatch
 
 if TYPE_CHECKING:
@@ -64,17 +66,19 @@ def get_rollout_data(
     """
     # Fetch data through ray on CPU, not sure if this will be performance bottleneck.
     # Both first pp stage and the last pp stage will receive the data.
-    rollout_data, store_get_result = process_rollout_data(
-        args,
-        rollout_data_ref,
-        dp_rank=get_parallel_state().effective_dp.rank,
-        train_parallel_config=train_parallel_config,
-        witness_info=witness_info,
-        output_store=output_store,
-    )
-    rollout_data = prepare_rollout_data(
-        args, rollout_data, sample_device=sample_device, token_space_processor=token_space_processor
-    )
+    with timer("rollout_data_fetch"):
+        rollout_data, store_get_result = process_rollout_data(
+            args,
+            rollout_data_ref,
+            dp_rank=get_parallel_state().effective_dp.rank,
+            train_parallel_config=train_parallel_config,
+            witness_info=witness_info,
+            output_store=output_store,
+        )
+    with timer("rollout_data_prepare"):
+        rollout_data = prepare_rollout_data(
+            args, rollout_data, sample_device=sample_device, token_space_processor=token_space_processor
+        )
     return rollout_data, store_get_result
 
 
@@ -438,7 +442,16 @@ def get_batch(
                     cp_size=cp_size,
                     cp_rank=parallel_state.cp.rank,
                 )
-            return positions + sample_offsets[sample_index]
+            if qkv_format == "bshd":
+                return positions + sample_offsets[sample_index]
+            # allgather CP holds one contiguous chunk of the padded stream; the pad sits at the end, so the
+            # natural offsets stay valid there.
+            return allgather_cp_rows(
+                positions,
+                sample_offset=sample_offsets[sample_index],
+                cp_rank=parallel_state.cp.rank,
+                local_len=cu_seqlens_host[-1] // cp_size,
+            )
 
         multimodal_data = {}  # key -> concatenated tensor
         multimodal_num_items = {}  # key -> list of item counts per sequence
@@ -605,7 +618,8 @@ def get_data_iterator(
     assert (
         global_batch_size % dp_size == 0
     ), f"global_batch_size ({global_batch_size}) must be divisible by dp_size ({dp_size}) for the training-side schedule"
-    num_local_gbs = global_batch_size // dp_size
+    # The rollout side sends fewer rows when it left out the ones that cannot change the gradient.
+    num_local_gbs = rollout_data.get("num_local_rows_per_step", global_batch_size // dp_size)
     num_steps_per_rollout = num_local_samples // num_local_gbs
 
     if global_batch_size != args.backend.global_batch_size:
@@ -653,10 +667,12 @@ def get_data_iterator(
             )
 
         if vpp_size > 1:
-            # vpp requies the number of microbatches to be divisible by vpp_size
+            # Megatron's interleaved schedule takes micro-batches in groups of microbatch_group_size_per_vp_stage.
+            # Round up: rounding down packs above the token cap and can leave fewer than one group.
+            mb_group = microbatch_group_size_per_vp_stage
             num_microbatches = torch.clamp(
-                num_microbatches // microbatch_group_size_per_vp_stage * microbatch_group_size_per_vp_stage,
-                min=1,
+                (num_microbatches + mb_group - 1) // mb_group * mb_group,
+                max=max(num_local_gbs // mb_group * mb_group, 1),
             )
 
         num_microbatches = num_microbatches.tolist()

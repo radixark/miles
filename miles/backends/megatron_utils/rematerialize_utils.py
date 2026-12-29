@@ -7,7 +7,10 @@ from collections.abc import Callable, Iterator, Sequence
 import torch
 
 from miles.backends.megatron_utils.misc_utils import strip_param_name_prefix
-from miles.backends.megatron_utils.optimizer_utils import non_stub_optimizers
+from miles.backends.megatron_utils.optimizer_utils import (
+    is_chunked_optimizer_state_offload_enabled,
+    non_stub_optimizers,
+)
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.bf16_stochastic_rounding import is_bf16_stochastic_rounding_enabled, replay_stochastic_round_copy_back
 from miles.utils.tensor_backper import MainCastContext
@@ -36,7 +39,9 @@ def build_main_cast_context(args: TrainerConfig, *, model: Sequence[torch.nn.Mod
     )
     return MainCastContext(
         cast_main_to_params=_build_cast_main_to_params_fn(
-            optimizer, precision_aware=args.backend.use_precision_aware_optimizer
+            optimizer,
+            precision_aware=args.backend.use_precision_aware_optimizer,
+            chunked_offload=is_chunked_optimizer_state_offload_enabled(args),
         ),
         model_chunks=model,
         extras_getter=lambda: _named_restore_extras(model),
@@ -45,13 +50,17 @@ def build_main_cast_context(args: TrainerConfig, *, model: Sequence[torch.nn.Mod
     )
 
 
-def _build_cast_main_to_params_fn(optimizer, *, precision_aware: bool) -> Callable[[], None]:
+def _build_cast_main_to_params_fn(
+    optimizer, *, precision_aware: bool, chunked_offload: bool = False
+) -> Callable[[], None]:
     dist_opts = list(non_stub_optimizers(optimizer))
     if not precision_aware:
 
         def cast_mcore():
             for dist_opt in dist_opts:
                 dist_opt._copy_main_params_to_model_params()
+                if chunked_offload:
+                    dist_opt.offload_optimizer_state_for_forward()
 
         return cast_mcore
 

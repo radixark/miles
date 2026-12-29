@@ -29,11 +29,16 @@ def frontend_launch(
     return argv
 
 
-def frontend_env(
-    config: DynamoConfig,
-    *,
-    inherited_env: Mapping[str, str],
-) -> dict[str, str]:
+def frontend_command(config: DynamoConfig, *, address: Address, interpreter_prefix: Sequence[str]) -> list[str]:
+    removals = [arg for key, value in _frontend_env_overrides(config).items() if value is None for arg in ("-u", key)]
+    return ["env", *removals, *frontend_launch(config, address=address, interpreter_prefix=interpreter_prefix)]
+
+
+def frontend_env(config: DynamoConfig) -> dict[str, str]:
+    return {key: value for key, value in _frontend_env_overrides(config).items() if value is not None}
+
+
+def _frontend_env_overrides(config: DynamoConfig) -> dict[str, str | None]:
     managed = {
         # Listener addresses arrive via argv after worker port allocation.
         "DYN_HTTP_HOST": None,
@@ -45,7 +50,7 @@ def frontend_env(
     }
     if config.frontend.router_mode is not None:
         managed["DYN_ROUTER_MODE"] = config.frontend.router_mode
-    return runtime_env(config, inherited_env=inherited_env, options=config.frontend, managed_env=managed)
+    return runtime_env_overrides(config, options=config.frontend, managed_env=managed)
 
 
 def runtime_env(
@@ -55,6 +60,23 @@ def runtime_env(
     options: LaunchOptions | None = None,
     managed_env: Mapping[str, str | None] | None = None,
 ) -> dict[str, str]:
+    overrides = runtime_env_overrides(config, options=options, managed_env=managed_env)
+    env = dict(inherited_env)
+    for key, value in overrides.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    return env
+
+
+def runtime_env_overrides(
+    config: DynamoConfig,
+    *,
+    options: LaunchOptions | None = None,
+    managed_env: Mapping[str, str | None] | None = None,
+) -> dict[str, str | None]:
+    """Render launch-owned updates; None explicitly removes an inherited variable."""
     managed = dict(
         DYN_NAMESPACE=config.namespace,
         DYN_DISCOVERY_BACKEND=config.discovery.backend,
@@ -77,15 +99,8 @@ def runtime_env(
     for key, value in explicit.items():
         if key in managed and value != managed[key]:
             raise ValueError(f"{key} conflicts with the resolved Dynamo launch configuration")
-    env = {**inherited_env, **explicit}
-    # Run-owned identity/protocol values replace inherited shell settings. All other
-    # env survives; explicitly conflicting config values above are errors, not ignored.
-    for key, value in managed.items():
-        if value is None:
-            env.pop(key, None)
-        else:
-            env[key] = value
-    return env
+    # Run-owned identity/protocol values win; unrelated explicit options remain available.
+    return {**explicit, **managed}
 
 
 def launch_args(

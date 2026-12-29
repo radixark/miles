@@ -8,6 +8,7 @@ A label is a GitHub PR label that changes what CI runs or how it fails. Three ki
 |---|---|---|
 | Domain label | `run-ci-megatron` | selects which tests run |
 | Dispatch label | `run-on-blackwell` | selects which GPU generation runs them |
+| Cluster-backend label | `run-on-kubernetes`, `run-on-ray` | picks the cluster backend of the stages that can run either: Kubernetes without one, both with both |
 | Scope label | `run-ci-image` | run every enabled tag except `long`, `ft-short`, and `ft-long` |
 | Cadence/scope label | `nightly` | select nightly cadence and every enabled tag except `long` and `ft-long`, with fast-fail disabled |
 | Scope label | `run-ci-all` | run every enabled tag |
@@ -52,7 +53,7 @@ Each CUDA test declares `num_gpus`, the minimum count preserving all cases, and 
 | both | a test supporting both generations runs **twice**, once per generation |
 | `run-ci-blackwell-only` | every test that can *only* run on Blackwell, across all domains |
 
-`run-on-*` is what permits a test to execute outside its home stage. Without one — a plain PR, nightly, weekly, release, or a called workflow — nothing moves, so those runs select exactly what they always did.
+`run-on-hopper` / `run-on-blackwell` is what permits a test to execute outside its home stage. Without one — a plain PR, nightly, weekly, release, or a called workflow — nothing moves, so those runs select exactly what they always did.
 
 `run-ci-blackwell-only` and `run-on-blackwell` are one preposition apart and mean different things. The first runs the Blackwell-exclusive tests; the second moves whatever it can onto Blackwell. The `-only` suffix is the reminder.
 
@@ -60,13 +61,17 @@ The generation order `hopper, blackwell` is the default-dispatch preference: a t
 
 Each generation keeps its own performance baseline, keyed on the stage that executed the run — see [Metric history & regression gate](/developer/ci/03-metric-history-gate). A test dispatched to both owns two independent series, so Blackwell numbers never regress against Hopper ones.
 
+## Cluster-backend labels
+
+`run-on-kubernetes` and `run-on-ray` pick the [cluster backend](/developer/ci/00-stage#cluster-backend) of every stage that can run either. A pull request without one runs as if it carried `run-on-kubernetes`. `run-on-ray` runs those stages on Ray instead, for example to test a change to `miles/ray_backend/` before it merges; the two together run each test on every backend it supports, for example to test a change both backends share in one run. They select no tests by themselves and, like the dispatch labels, are independent of the domain labels: `run-ci-ft-short` + `run-on-ray` runs the `ft-short` tests on Ray. A test that supports none of the requested backends runs on the one it supports. Stages whose executor runs only Ray are unaffected. Scheduled runs pick the label by day, as [Broad CI scopes](#broad-ci-scopes) lists.
+
 ## Manage CI from PR comments
 
 The PR-comment entrypoint is a command gateway rather than a label handler. Each recognized comment becomes a typed request, and a code-defined static registry selects its fixed handler, policy key, and token capability. The JSON policy controls only access groups and per-command resource allowlists. The registry implements exact-label additions plus `/clear-labels`, `/rerun-failed-ci`, and `/rerun-test`.
 
 After the CI App is enabled, post `/<label>` as the entire comment on an open PR to append that exact label. The label must be a supported `run-ci-*` label or `bypass-fastfail` and must be listed in `.github/workflows/policies/comment-command-access.json`; for example, `/run-ci-short` appends only `run-ci-short`, while `/bypass-fastfail` appends only `bypass-fastfail`.
 
-A label command permits leading and trailing whitespace only; it cannot include arguments, prose, or a second command. Only `/rerun-test` takes arguments: one test-file path and an optional `--hw rocm` suffix. If the label is already present, the request succeeds as a no-op and does not emit another `labeled` event or rerun CI.
+A label command permits leading and trailing whitespace only; it cannot include arguments, prose, or a second command. Only `/rerun-test` takes arguments: one test-file path and at most one suffix, `--hw rocm` or `--cluster-backend` followed by `kubernetes` or `ray`. If the label is already present, the request succeeds as a no-op and does not emit another `labeled` event or rerun CI.
 
 Who may run each command — the identity bindings, the access groups in `.github/workflows/policies/comment-command-access.json`, the tier constraints, and the fork containment rule — is specified in [Command Identity](/developer/ci/05-command-identity). One label-specific resource fact stays here: the policy's `commands.add_label.allowed_labels` array controls which exact labels can be added through comments, and adding a `KNOWN_LABELS` entry does not expose it automatically.
 
@@ -90,11 +95,21 @@ For AMD, post the whole command with the ROCm selector:
 /rerun-test tests/fast-gpu/kernels/position/test_rope.py --hw rocm
 ```
 
-The plain command uses the CPU/CUDA registration. With `--hw rocm`, the resolver uses the file's enabled ROCm registration, and its suite supplies the GPU count for Spur. A file with more than one enabled ROCm registration fails resolution with the suite names. ROCm file runs take their image from the PR body's `ci-rocm-image-tag:`, as ROCm PR CI does, and otherwise use its default image; `ci-image-tag:` applies to CUDA runs only. ROCm file requests use the same access group as CUDA single-file reruns. On pull requests, `run-ci-amd` also [plans file jobs for changed ROCm tests outside the selected regular suites](/developer/ci/platforms/rocm#stages-and-executors) within the changed-file limit.
+To run a CUDA file on a named [cluster backend](/developer/ci/00-stage#cluster-backend), post the command with `--cluster-backend`:
 
-Merging the PR cancels its unfinished `Rerun Test` runs, including runs waiting for a runner or queued behind another run of the same file. The trusted `cancel-merged-file-ci.yml` workflow matches the PR number in the file run's name; it leaves completed runs and other PRs alone. Closing without merging does not cancel file runs. While the PR is open, repeated requests for the same file retain their existing queue order.
+```text
+/rerun-test tests/e2e/megatron/model_scripts/test_mimo_v2_6_flash_4layer_ci.py --cluster-backend ray
+```
 
-After GitHub confirms the workflow dispatch, the gateway reacts to the original command with 👍. When the dispatched `Rerun Test` workflow starts, that run posts a separate PR comment containing its running state, start time, and exact Actions run link:
+The plain command uses the CPU/CUDA registration. A CUDA file runs on Kubernetes when its home stage can and the test supports it, otherwise on the cluster backend the two share, as a run without a backend label would; PR labels such as `run-on-ray` do not reach it. With `--cluster-backend kubernetes` or `--cluster-backend ray` (or the `cluster_backend` input of a manual `Rerun Test` dispatch), the file runs on that backend; the resolver refuses the request, naming the command to post instead, when its home stage's executor or the file's `cluster_backends` registration does not run that backend, when the file is a CPU file, or in a manual dispatch that also selects ROCm.
+
+With `--hw rocm`, the resolver uses the file's enabled ROCm registration, and its suite supplies the GPU count for Spur. A file with more than one enabled ROCm registration fails resolution with the suite names. ROCm file runs take their image from the PR body's `ci-rocm-image-tag:`, as ROCm PR CI does, and otherwise use its default image; `ci-image-tag:` applies to CUDA runs only. ROCm file requests use the same access group as CUDA single-file reruns. On pull requests, `run-ci-amd` also [plans file jobs for changed ROCm tests outside the selected regular suites](/developer/ci/platforms/rocm#stages-and-executors) within the changed-file limit.
+
+Merging the PR cancels its unfinished `Rerun Test` runs, including runs waiting for a runner or queued behind another run of the same file. The trusted `cancel-merged-file-ci.yml` workflow matches the PR number in the file run's name and leaves completed runs and other PRs alone. If it requests cancellation for queued runs before they can announce themselves, a separate job posts one summary on the merged PR with up to ten run links. Closing without merging leaves running tests alone. Queued requests must still pass the open-PR check when they start. While the PR is open, repeated requests for the same file retain their existing queue order.
+
+After GitHub accepts the dispatch, the gateway reacts to the original command with 👍. At startup, `Rerun Test` checks that it is running from the default branch and that the requested SHA still heads the open PR. This check also applies to manual dispatches.
+
+If the PR closed or its head changed while queued, the startup check posts a **did not start** comment with the reason and Actions link, then stops before resolving or running the test. For a changed head, request a new run. A successful check posts a running comment instead.
 
 ```text
 ⏳ `tests/e2e/precision/test_hf_attention_cp_relayout.py` is **running** — [workflow run](https://github.com/radixark/miles/actions/runs/<run-id>)
@@ -116,7 +131,7 @@ For ROCm, the reviewed workflow revision supplies the Spur launcher and the exac
 
 Same-repository CUDA runs receive `NEON_DATABASE_URL` and apply the [metric-history gate](/developer/ci/03-metric-history-gate#rollout), so a gate failure also fails the file-run job and its status comment. Fork runs receive no Neon secret and explicitly skip the gate.
 
-The trust boundary ends after the resolver produces that fixed plan. The execution job intentionally installs and runs PR-controlled dependencies, configuration, imports, and test code; it is not a sandbox for hostile PR code. Same-repository and fork heads are accepted from any commenter the policy admits; a fork head's run receives no repository secrets, and the resolver derives fork-ness from the live pull request rather than a dispatch input. The command requires the fixed `run-ci-file.yml` workflow on the default branch. A later push does not change the already dispatched snapshot.
+The trust boundary ends after the resolver produces that fixed plan. The execution job intentionally installs and runs PR-controlled dependencies, configuration, imports, and test code; it is not a sandbox for hostile PR code. Only a confirmed same-repository head receives test secrets. A later push cannot retarget the verified snapshot.
 
 A file run honors the PR body's `ci-megatron-pr`, `ci-sglang-pr`, and `ci-megatron-bridge-pr` pins; CUDA file runs also honor `ci-image-tag`, while CPU file runs use the hosted bare environment. The gateway validates these inputs and forwards the pins for the selected backend. ROCm file runs resolve those refs as CUDA ones do. Without an image pin, CUDA and ROCm comment runs use the PR's published `pr-<N>` or `pr-<N>-rocm10-mi35x` tag from `radixark/miles`; if absent, they use the released `dev` or default ROCm image. An explicit `ci-image-tag` or `ci-rocm-image-tag` pin wins for these comment runs. The run writes no perf baseline, and its result is informational: it does not appear among the PR's required checks.
 
@@ -127,7 +142,7 @@ GitHub's recursion guard suppresses `GITHUB_TOKEN`-triggered events with the doc
 Label commands are the exception: a label added with `GITHUB_TOKEN` would never fire the `pull_request(labeled)` CI workflows, so they stay off until workflow owners complete the following steps and set the repository variable `CI_APP_ENABLED=true`. This switch gates label commands only; wheel publishing uses the same App credentials independently. A label command posted before that fails loudly with a pointer to this document instead of skipping silently.
 
 1. Use the `radixark-miles-ci` GitHub App installed on `radixark/miles` and `radixark/miles-wheels`, with `Issues: write`, `Pull requests: write`, and `Contents: write`. The label workflow requests only `Issues: write` and `Pull requests: write` on `radixark/miles`; [wheel publishing](/developer/ci/06-build-wheels#publish-setup) requests only `Contents: write` on `radixark/miles-wheels`. [Command Identity](/developer/ci/05-command-identity) explains the label token's permissions. The actions-capability and feedback jobs never receive an App token.
-2. Store the App client ID in the `radixark/miles` repository variable `CI_APP_CLIENT_ID` and its private key in the repository secret `CI_APP_PRIVATE_KEY`. Both workflows use these credentials.
+2. Follow [Publish setup](/developer/ci/06-build-wheels#publish-setup) to configure the shared App credentials. Only the authorized label job uses the `publish` environment in the comment workflow.
 3. Protect the final bytes under `.github/workflows/` that implement the command gateway—its workflows, handler, and policy: require code-owner review, enable stale-review dismissal or last-push approval, and explicitly accept administrators who can still bypass the rule as external trust roots.
 4. In the target repository, compare manually adding a test label with adding the same label through the App. Confirm that both trigger the expected CUDA, ROCm, and held-run approval consumers.
    Then run `/clear-labels`; confirm that it removes only the CI control labels and does not start another CUDA, ROCm, or held-run approval workflow.
@@ -159,14 +174,15 @@ ci-megatron-bridge-pr: #41
 ```
 
 The value may also be a branch, tag, or full commit SHA in `radixark/Megatron-Bridge`.
-CPU, CUDA, and ROCm jobs install the selected Bridge with `--no-deps --no-build-isolation`,
-leaving Torch, Megatron, and other runtime dependencies unchanged. CPU jobs use Python 3.12,
+CPU, CUDA, and ROCm jobs install the selected Bridge with `--no-deps --no-build-isolation`
+(`stage-c-8-gpu-h200` places its source on the staged Megatron-LM tree instead; see
+[k8s-workbench](/developer/ci/executors/k8s-workbench)), leaving Torch, Megatron, and other runtime dependencies unchanged. CPU jobs use Python 3.12,
 matching the Miles Docker runtime. Without the directive, jobs keep their existing Bridge
 installation (the hosted CPU environment does not install Bridge by default).
 
 Manual dispatch accepts `ci_megatron_bridge_pr`, which takes precedence over the PR body.
 `/rerun-test` forwards the directive too. Jobs log the resolved SHA, installed version,
-and import path. Use a full SHA for reproducible runs; changes requiring new binary
+and import path; `stage-c-8-gpu-h200` logs the SHA and import path, as it installs nothing. Use a full SHA for reproducible runs; changes requiring new binary
 runtime dependencies still need a compatible image.
 
 Editing a PR description alone does not trigger CI; start a new run after updating the pin.
@@ -178,7 +194,7 @@ The workflows of [`registered`](/developer/ci/07-execution#test-unit-strategies)
 
 These workflows treat `pull_request.closed` (including merges) as cancellation-only: each close event shares its workflow's PR concurrency group, cancels queued or running runs of that workflow, and starts no resolver or test jobs.
 
-They also expose reusable `workflow_call` entry points. Called runs group concurrency by `inputs.ref`, so redispatching the same release branch cancels the older run; each workflow's literal prefix (`pr-test-`, `pr-test-rocm-`) keeps the workflows in separate concurrency groups.
+They also expose reusable `workflow_call` entry points. Called runs group concurrency by `inputs.ref`. Release cuts pass `inputs.release_branch` to `pr-test.yml` as the grouping key so redispatching the same branch cancels the older run even when the commit changes. Each workflow has its own concurrency prefix.
 
 ## Policy resolution
 
@@ -187,7 +203,7 @@ Each of these workflows starts with a `resolve-ci-policy` job:
 - `pull_request`, `schedule`, and `workflow_dispatch` only say how the workflow started; none itself implies a cadence or domain scope.
 - The job passes trigger facts and, for PRs, the diff to `tests/ci/ci_policy.py`, which publishes the resolved policy and `skipped_stages` for `run_suite.py` and GPU job gates.
 - A scheduled run maps its exact UTC `github.event.schedule` cron to a cadence; an unknown cron fails.
-- A manual dispatch adds `--match-all-labels` to the GPU suites only; CPU selection remains unchanged.
+- A manual dispatch of `pr-test.yml` or `pr-test-rocm.yml` requires a `labels` input (PR labels, e.g. `nightly run-on-ray`) and resolves cadence, scope, and cluster backend as a PR carrying those labels; `run-ci-all` is how to run every label, and nothing widens implicitly. The `pr-test.yml` `stages` input names the CUDA stages to run and skips the others; ROCm takes `labels` but no `stages`. CPU selection is unchanged. The policy job fails an empty `labels`, a label that selects nothing (not a workflow, scope, or registered domain label), labels that together choose no test domain (such as `run-on-ray` alone), and a `stages` name that is not a CUDA stage.
 - A reusable `workflow_call` supplies an explicit cadence override because the called workflow inherits the caller's event name. Policy resolution deliberately runs the caller commit's `ci_policy.py`; only suite jobs check out the requested release ref.
 
 [Cadence eligibility](#cadence-eligibility) and [Broad CI scopes](#broad-ci-scopes) specify what each cadence and scope label selects, the cron and label that map to each, and their precedence. The resolved cadence and raw/synthetic labels are passed to `run_suite.py`, which computes one run policy.
@@ -210,11 +226,20 @@ The workflow's `resolve-ci-policy` job forwards trigger-specific facts or a call
 | nightly | resolved nightly cadence from the PR label, exact nightly cron, or local `--nightly` | every enabled tag except `long` and `ft-long`, incl. `ft-short` | `long`, `ft-long` | disabled on both levels (within-stage only for local runs) |
 | image | `run-ci-image` label | every enabled tag except `long` and FT tags | `long`, `ft-short`, `ft-long` | determined by cadence |
 
-Release and weekly have the same selection and fast-fail policy. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
+Release and weekly have the same scope and fast-fail policy; release carries no labels, so it asks for the [cluster backend](/developer/ci/00-stage#cluster-backend) Kubernetes, as `run-on-kubernetes` would. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
 
 Rows are in precedence order: when scope signals overlap, the higher row wins (`run-ci-all` > weekly/release full scope > nightly > `run-ci-image`, the branch order of `resolve_policy`). `run-ci-all` widens only the domain scope; regular cadence still does not admit `nightly=True` registrations.
 
-The generic triggers carry no policy. All scheduled runs use UTC: nightly is identified by the exact cron `0 15 * * 0-5`, and weekly by `0 15 * * 6`. Saturday weekly replaces that day's nightly rather than starting alongside it. A manual dispatch uses regular cadence and no PR labels; the GPU workflow commands explicitly add `--match-all-labels` so that operation runs the full regular GPU suites without changing cadence. A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
+The generic triggers carry no policy. All scheduled runs use UTC, and `tests/ci/ci_policy.py::SCHEDULE_POLICIES` maps each exact cron to a cadence and a [cluster-backend label](#cluster-backend-labels):
+
+| Cron | Days | Cadence | Backend label | Stages |
+|---|---|---|---|---|
+| `0 15 * * 1,3,5` | Monday, Wednesday, Friday | nightly | `run-on-kubernetes` | all |
+| `0 15 * * 2,4` | Tuesday, Thursday | nightly | `run-on-ray` | all |
+| `0 15 * * 6` | Saturday | weekly | `run-on-ray` | all |
+| `0 15 * * 0` | Sunday | weekly | `run-on-kubernetes` | CPU stages, and the CUDA stages that can run Kubernetes |
+
+Each weekend day runs weekly scope asking for one backend, so a long test that supports both runs on each every week; one that supports a single backend runs on it both days. Sunday's run exists only for that: it skips every stage that runs Ray in every run, which runs weekly scope once, on Saturday. A manual dispatch has no cadence of its own: it takes the one its required `labels` select (regular without `nightly`), so it runs only what those labels select ([Policy resolution](#policy-resolution)). A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
 
 A subtraction is not a per-test veto — it only stops that label from granting inclusion. A test carrying a subtracted label still runs when another of its labels is in the set, so a test that must stay outside the standard nightly scope must carry only labels that nightly subtracts.
 

@@ -7,7 +7,6 @@ trainer publishes deltas, the engine's /pull_weights patches its local checkpoin
 reloads it into the compiled graphs in place. scripts/trainium/README.md describes the environment both expect.
 """
 
-import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -108,7 +107,8 @@ def _trainer_env(args: ScriptArgs, model: TitanNeuronModel) -> dict[str, str]:
         "MILES_ACCELERATOR": "neuron",
         "NEURON_LOGICAL_NC_CONFIG": "2",
         "NEURON_RT_VISIBLE_CORES": f"0-{model.num_trainer_cores - 1}",
-        "PYTHONPATH": args.sglang_miles_pythonpath,
+        # no NVLink on a Trainium host; naming it spares execute_train's nvidia-smi probe
+        "NCCL_NVLS_ENABLE": "0",
     }
 
 
@@ -116,8 +116,6 @@ def execute_train(args: ScriptArgs, model: TitanNeuronModel, *, launcher_file: s
     """Train on cores 0..num_trainer_cores-1 against the sglang server."""
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
-    # exported rather than passed as extra_env_vars so execute_train skips its nvidia-smi probe
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
 
     rollout_args = (
         f"--prompt-data {args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl "
@@ -205,4 +203,5 @@ def execute_train(args: ScriptArgs, model: TitanNeuronModel, *, launcher_file: s
         num_gpus_per_node=model.num_trainer_cores,
         megatron_model_type=None,
         extra_env_vars=_trainer_env(args, model),
+        extra_python_paths=[args.sglang_miles_pythonpath],
     )

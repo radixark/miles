@@ -42,6 +42,18 @@ class TestBuildValues:
 
         assert built["run"]["orchestrator"] == {"command": ["python", "train.py"]}
 
+    def test_hands_the_chart_the_import_paths_the_run_adds(self):
+        """The chart alone sets PYTHONPATH, so this key is a run's only way to put a tree on it."""
+        plan = LAYOUT.model_copy(update={"extra_python_paths": ("/root/sglang/python", "/root/verifiers")})
+
+        built = build_values_as_launched([], plan, scaling=SCALING).as_values()
+
+        assert built["run"]["extraPythonPaths"] == ["/root/sglang/python", "/root/verifiers"]
+
+    def test_a_run_that_adds_no_import_path_leaves_the_chart_its_own(self):
+        """An empty list would still render a leading `:` onto every pod's PYTHONPATH."""
+        assert "extraPythonPaths" not in build_values_as_launched([], LAYOUT, scaling=SCALING).as_values()["run"]
+
     def test_hands_the_orchestrator_the_restart_stamp_the_plan_carries(self):
         """This is the only path from the plan to the annotation whose change rolls the orchestrator pod."""
         built = build_values_as_launched([], _stamped(naming.ORCHESTRATOR_COMPONENT), scaling=SCALING).as_values()

@@ -38,12 +38,16 @@ from miles.utils.types import Sample
 _INSTANCE_ID = "0123456789abcdef-0"
 
 
-def _create_session(url: str, *, extra_key: str | None = None, priority: int | None = None) -> str:
+def _create_session(
+    url: str, *, extra_key: str | None = None, priority: int | None = None, max_seq_len: int | None = None
+) -> str:
     body = {}
     if extra_key is not None:
         body["extra_key"] = extra_key
     if priority is not None:
         body["priority"] = priority
+    if max_seq_len is not None:
+        body["max_seq_len"] = max_seq_len
     return requests.post(f"{url}/sessions", json=body, timeout=5.0).json()["session_id"]
 
 
@@ -1078,6 +1082,14 @@ async def test_store_backed_turn_retries_only_connect_errors(
         expected_calls,
         expected_no_retry,
     )
+
+
+class TestSessionMaxSeqLen:
+    def test_v1_refuses_a_session_carrying_a_max_seq_len(self, router_env):
+        """Only session server v2 fits turns to the limit, so v1 must refuse it rather than silently drop it."""
+        response = requests.post(f"{router_env.url}/sessions", json={"max_seq_len": 4096}, timeout=5.0)
+
+        assert response.status_code == 500
 
 
 class TestSessionPriority:
