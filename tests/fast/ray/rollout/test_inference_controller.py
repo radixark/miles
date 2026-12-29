@@ -9,6 +9,7 @@ import pytest
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 from tests.fast.ray.rollout.conftest import make_args, make_serving_registry
 
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.ray.rollout import inference_controller as inference_controller_module
 from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin
@@ -130,6 +131,10 @@ class _RecordingServer:
     def engine_cell_ids(self) -> list[str]:
         return [cell.meta.cell_id for cell in self.engine_cells]
 
+    @property
+    def engine_worker_types(self) -> list[WorkerType]:
+        return [cell.meta.worker_type for cell in self.engine_cells]
+
     async def offload(self, tags=None):
         self.calls.append(("offload",))
         self.offload_tags.append(tags)
@@ -215,12 +220,14 @@ class _FakeUpdatableCell:
         api_client: object | None = None,
         num_gpus_per_engine: int = 1,
         gpu_offset: int = 0,
+        worker_type: WorkerType = WorkerType.REGULAR,
     ):
         self.meta = SimpleNamespace(
             workers_hash=workers_hash,
             cell_id=cell_id,
             num_gpus_per_engine=num_gpus_per_engine,
             gpu_offset=gpu_offset,
+            worker_type=worker_type,
         )
         self.api_client = api_client
         self.marked_ready = 0
@@ -973,6 +980,7 @@ class TestUpdatableModelSelection:
             engine_cell_ids=["eval-cell"],
             snapshot_cell_id_to_hashes={"eval-cell": "eval-incarnation"},
             receiver_pool="eval",
+            engine_worker_types=[WorkerType.REGULAR],
         )
         assert controller.context_lock.locked
         await controller.end_update_weights(info.snapshot_cell_id_to_hashes, failed_cell_ids=[])
@@ -1210,6 +1218,7 @@ class TestUpdatableEnginesPayload:
             engine_cell_ids=["engine-0", "engine-1"],
             snapshot_cell_id_to_hashes={"engine-0": "hash-a", "engine-1": "hash-b"},
             receiver_pool=receiver_pool,
+            engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE],
         )
 
         assert updatable[1:] == UpdatableEngines(
@@ -1219,6 +1228,7 @@ class TestUpdatableEnginesPayload:
             engine_cell_ids=["engine-1"],
             snapshot_cell_id_to_hashes={"engine-1": "hash-b"},
             receiver_pool=receiver_pool,
+            engine_worker_types=[WorkerType.DECODE],
         )
 
     @pytest.mark.asyncio
@@ -1227,10 +1237,20 @@ class TestUpdatableEnginesPayload:
         srv = _RecordingServer(
             {
                 "engine-0": _FakeUpdatableCell(
-                    "hash-a", cell_id="engine-0", api_client="client-0", num_gpus_per_engine=2, gpu_offset=0
+                    "hash-a",
+                    cell_id="engine-0",
+                    api_client="client-0",
+                    num_gpus_per_engine=2,
+                    gpu_offset=0,
+                    worker_type=WorkerType.PREFILL,
                 ),
                 "engine-1": _FakeUpdatableCell(
-                    "hash-b", cell_id="engine-1", api_client="client-1", num_gpus_per_engine=4, gpu_offset=2
+                    "hash-b",
+                    cell_id="engine-1",
+                    api_client="client-1",
+                    num_gpus_per_engine=4,
+                    gpu_offset=2,
+                    worker_type=WorkerType.DECODE,
                 ),
             },
             model_name="actor",
@@ -1249,6 +1269,7 @@ class TestUpdatableEnginesPayload:
             engine_gpu_offsets=[0, 2],
             engine_cell_ids=["engine-0", "engine-1"],
             snapshot_cell_id_to_hashes={"engine-0": "hash-a", "engine-1": "hash-b"},
+            engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE],
         )
 
     @pytest.mark.asyncio
@@ -1275,7 +1296,9 @@ class TestUpdatableEnginesPayload:
         assert updatable.engine_gpu_offsets == [0, 4]
         assert updatable.snapshot_cell_id_to_hashes == {"engine-early": "hash-early", "engine-late": "hash-late"}
 
-    @pytest.mark.parametrize("field", ["engine_gpu_counts", "engine_gpu_offsets", "engine_cell_ids"])
+    @pytest.mark.parametrize(
+        "field", ["engine_gpu_counts", "engine_gpu_offsets", "engine_cell_ids", "engine_worker_types"]
+    )
     def test_a_metadata_list_that_covers_fewer_engines_is_rejected(self, field: str) -> None:
         """Every metadata list must cover the same engines without silently truncating their pairing."""
         payload = dict(

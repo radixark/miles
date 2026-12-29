@@ -36,7 +36,7 @@ COPY docker/ppu_patch/sglang_*.patch /tmp/sglang-patches/
 
 # megatron model_scripts prepare_cmd shells out to rsync even for same-path
 # no-op syncs; the base image does not ship it.
-RUN apt-get update && apt-get install -y --no-install-recommends rsync && \
+RUN apt-get update && apt-get install -y --no-install-recommends rsync wget && \
     rm -rf /var/lib/apt/lists/*
 
 # ====================================== Install sglang-miles and Megatron-LM ============================

@@ -29,5 +29,6 @@ torch==2.11.0
 torchaudio==2.11.0
 torchvision==0.26.0
 typed-argument-parser>=1.10,<2
+uvloop==0.23.0  # SGLang's event loop, which Ray runs the rollout loop on: the agent function tests' [uvloop] cases
 wheel
 xgrammar==0.2.1
