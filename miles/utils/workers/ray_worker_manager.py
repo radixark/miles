@@ -206,7 +206,7 @@ def launch_ray_worker_manager(
 
     # TODO: pass in specs instead of args
     pgs = create_placement_groups(args)
-    segment_bounds = validate_ray_mooncake_store_layout(args, specs=specs, pgs=pgs)
+    segment_bounds = validate_ray_mooncake_store_layout(args, specs=specs, pgs=pgs, worker_env=worker_env)
     if segment_bounds is not None and DeployComponent(args.deploy_component) is DeployComponent.TRAINER:
         worker_env = {
             **(worker_env or {}),

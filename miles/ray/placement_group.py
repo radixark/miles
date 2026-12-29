@@ -316,7 +316,9 @@ def _needs_mooncake_layout(args) -> bool:
     )
 
 
-def validate_ray_mooncake_store_layout(args, *, specs: list[BaseSpec], pgs: dict) -> tuple[int, int] | None:
+def validate_ray_mooncake_store_layout(
+    args, *, specs: list[BaseSpec], pgs: dict, worker_env: dict[str, str] | None = None
+) -> tuple[int, int] | None:
     """Verify the realized Ray GPU placement leaves a Mooncake replica outside any lost trainer cell.
 
     Returns ``(total_segments, max_segments_per_cell)`` when checked, or ``None`` when the guard
@@ -336,13 +338,14 @@ def validate_ray_mooncake_store_layout(args, *, specs: list[BaseSpec], pgs: dict
         pg = pgs[scheduling.pg_name]
         # Resolve only trainer slots: rollout-only GPUs can lie outside the trainer's mask.
         node_env = pg.pg_reordered_node_env
+        trainer_env = (worker_env or {}) | spec.args.train_env_vars
         gpus_per_cell = scheduling.gpus_per_cell()
         for cell_index in range(scheduling.num_cells):
             cell_start = scheduling.pg_slot_offset + cell_index * gpus_per_cell
             cell_segments = 0
             for slot in range(cell_start, cell_start + gpus_per_cell):
                 gpu_id = int(pg.pg_reordered_gpu_ids[slot])
-                env = (node_env[slot] if node_env is not None else {}) | spec.args.train_env_vars
+                env = (node_env[slot] if node_env is not None else {}) | trainer_env
                 if to_local_gpu_id(gpu_id, environ=env) == 0 and mooncake_has_segment_capacity(
                     spec.args.mooncake_store_init_kwargs, environ=env
                 ):

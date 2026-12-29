@@ -307,6 +307,11 @@ class TestValidateRayMooncakeStoreLayout:
         with pytest.raises(AssertionError, match="1 segment"):
             validate_ray_mooncake_store_layout(args, specs=self._trainer_specs(args), pgs=pgs)
 
+        worker_env = {"MOONCAKE_GLOBAL_SEGMENT_SIZE": "1gb"}
+        assert validate_ray_mooncake_store_layout(
+            args, specs=self._trainer_specs(args), pgs=pgs, worker_env=worker_env
+        ) == (2, 1)
+
         explicit = self._all_args(
             replica_num=2, extra=("--mooncake-store-init-kwargs", '{"global_segment_size":"1gb"}')
         )
@@ -316,7 +321,7 @@ class TestValidateRayMooncakeStoreLayout:
             update={"train_env_vars": {"MOONCAKE_GLOBAL_SEGMENT_SIZE": "0"}}
         )
         assert validate_ray_mooncake_store_layout(
-            client, specs=self._trainer_specs(client), pgs=self._pgs(list(range(8)))
+            client, specs=self._trainer_specs(client), pgs=self._pgs(list(range(8))), worker_env=worker_env
         ) == (0, 0)
 
     def test_partially_occupied_node_missing_local_rank_zero_is_refused(self) -> None:
