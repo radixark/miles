@@ -94,6 +94,7 @@ def iter_py_launch_scripts() -> list[PyLaunchScript]:
             REPO_ROOT / "examples/experimental/beam_swe/run_beam_swe.py",
             REPO_ROOT / "examples/geo3k_vlm/run_geo3k_qwen3_8_27b.py",
             REPO_ROOT / "examples/geo3k_vlm/multi_turn/run_geo3k_deepseek_v4_1_multi_turn.py",
+            REPO_ROOT / "examples/geo3k_vlm/multi_turn/run_geo3k_qwen4_multi_turn.py",
             REPO_ROOT / "examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn_token_space.py",
         ]
     )
