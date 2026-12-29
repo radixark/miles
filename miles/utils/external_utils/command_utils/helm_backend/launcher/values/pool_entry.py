@@ -133,8 +133,10 @@ def _command_env_of_spec(
         ):
             scheduling = compute_trainer_scheduling(spec.args, scaling)
             pods_per_cell = scheduling.pods_per_cell()
+            # The startup gate is stable across resizes. Encoding the live replica count here
+            # would change the controller pod template and prevent a replicas-only upgrade.
             return mooncake_trainer_segment_env(
-                total_segments=scheduling.num_cells * pods_per_cell,
+                total_segments=spec.args.trainer_init_expected_num_cells * pods_per_cell,
                 max_segments_per_cell=pods_per_cell,
             )
         return {}

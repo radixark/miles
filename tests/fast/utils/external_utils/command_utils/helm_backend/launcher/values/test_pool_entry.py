@@ -267,7 +267,7 @@ class TestSplitTrainerMooncakeSegmentEnv:
         from megatron.training import arguments as megatron_arguments
         from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
 
-        from miles.ray.specs.train import TrainerControllerSpec
+        from miles.ray.specs.train import TrainerControllerSpec, TrainerSpec
         from miles.utils.object_store_config import (
             MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV,
             MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV,
@@ -292,6 +292,8 @@ class TestSplitTrainerMooncakeSegmentEnv:
             "--use-dynamic-batch-size",
             "--max-tokens-per-gpu",
             "1024",
+            "--trainer-init-expected-num-cells",
+            "2",
             "--actor-num-nodes",
             "4",
             "--actor-num-gpus-per-node",
@@ -308,14 +310,18 @@ class TestSplitTrainerMooncakeSegmentEnv:
             "3",
         )
         [spec] = [TrainerControllerSpec.create(cfg) for cfg in TrainerControllerSpec.slice_configs(args)]
-        entry = pool_entry.build_entry(
-            spec,
-            plan=LAYOUT,
-            addresses={},
-            placement=ColocatePlacement(),
-            static_connections=StaticConnConfig(),
-            scaling=ScalingConfig.slice_from(args),
-        )
+        trainer_spec = TrainerSpec.create(spec.args)
+        plan = LAYOUT.model_copy(update={"orchestrator_command": [], "state_file": ""})
+        scaling = ScalingConfig.slice_from(args)
+        initial = build_values_as_launched([spec, trainer_spec], plan, scaling=scaling).run
+        expanded = build_values_as_launched(
+            [spec, trainer_spec], plan, scaling=scaling.model_copy(update={"actor_num_nodes": 6})
+        ).run
+
+        assert initial.trainer_engines[0].replicas == 2
+        assert expanded.trainer_engines[0].replicas == 3
+        assert initial.static_workers == expanded.static_workers
+        [entry] = initial.static_workers
         for key, expected in mooncake_trainer_segment_env(total_segments=4, max_segments_per_cell=2).items():
             assert entry.env is not None and entry.env[key] == expected
 
