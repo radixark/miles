@@ -566,3 +566,100 @@ def test_recovery_payload_pageable_base_does_not_leak_caching_host_allocator():
         del payload
     finally:
         target_slab.close()
+
+
+@pytest.mark.parametrize("codec", ["gap-zstd", "gap", "bitcomp-zstd", "lz4"])
+def test_streaming_publisher_multi_chunk_roundtrips_bit_exact_and_bounds_hbm(tmp_path, monkeypatch, codec):
+    monkeypatch.setenv("GPU_DELTA_SKIP_PAYLOAD_HASH", "0")
+    device = torch.device("cuda", torch.cuda.current_device())
+    encoder = gpu_delta_encoder.GpuBatchEncoder(device, codec=codec, frame_bytes=1 << 16)
+    rng = np.random.default_rng(2026)
+    # 6 batches x 2 tensors (mixing sparse, dense, unchanged, empty, odd-tail lengths).
+    sizes = [131072 + 139, 65536, 98304 + 7, 0, 131072, 19, 65536 + 513, 65536, 131072, 131072, 32768, 4096]
+    names = [f"layer.{i:02d}.weight" for i in range(len(sizes))]
+    old_np = [rng.integers(0, 256, n, dtype=np.uint8) for n in sizes]
+    cur_np = [arr.copy() for arr in old_np]
+    for i, arr in enumerate(cur_np):
+        if i in (1, 3, 7) or not arr.size:
+            continue
+        arr[::64] ^= np.uint8((i % 7) + 1)
+    pairs = [(_pinned(a), _pinned(b)) for a, b in zip(old_np, cur_np, strict=True)]
+    plan = {name: {"dtype": "U8", "shape": [1, n]} for name, n in zip(names, sizes, strict=True)}
+    writer = PublicationWriter(
+        tmp_path,
+        stream_id="stream-test",
+        base_version=0,
+        target_version=1,
+        plan_digest="b" * 64,
+        frame_bytes=1 << 16,
+        codec=codec,
+    )
+    # Force multiple chunks so ping-pong D2H slabs and async finalize/publish threads all exercise.
+    publisher = encoder.open_streaming_publisher(writer, plan, chunk_inner_bytes=2048)
+    try:
+        for start in range(0, len(names), 2):
+            encoded = encoder.encode_device(pairs[start : start + 2])
+            publisher.submit(names[start : start + 2], encoded)
+        summary = publisher.finish()
+        shard = writer.finish_shard()
+    finally:
+        publisher.abort()
+        writer.close()
+    assert encoder.stream.query() and encoder._finalize_stream.query()
+    assert encoder.finalization_metrics["stream_chunks"] >= 2
+    assert summary.changed_bytes == sum(int(np.count_nonzero(a != b)) for a, b in zip(old_np, cur_np, strict=True))
+    descriptor = seal_publication(tmp_path, [shard])
+    state = {name: arr.copy() for name, arr in zip(names, old_np, strict=True)}
+    # Verify exact SHA-256 and bit-exact replay through independent CPU decoder.
+    path = Path(descriptor["manifest_path"])
+    manifest = read_publication_metadata(path)
+    blob = (path.parent / manifest["files"][0]["name"]).read_bytes()
+    assert sha256(blob) == manifest["files"][0]["sha256"]
+    for tensor in manifest["tensors"]:
+        outer = tensor.get("outer")
+        payload = blob[outer["encoded_offset"] : outer["encoded_offset"] + outer["encoded_bytes"]] if outer else b""
+        state[tensor["name"]] = _decode(tensor["frames"], payload, outer, state[tensor["name"]], codec, 1 << 16)
+    for name, expected in zip(names, cur_np, strict=True):
+        np.testing.assert_array_equal(state[name], expected)
+    encoder.clear_host_slab()
+
+
+@pytest.mark.parametrize("fail_stage", ["finalize", "publish"])
+def test_streaming_publisher_propagates_worker_failure_and_drains_without_deadlock(tmp_path, monkeypatch, fail_stage):
+    device = torch.device("cuda", torch.cuda.current_device())
+    encoder = gpu_delta_encoder.GpuBatchEncoder(device, codec="gap-zstd", frame_bytes=1 << 16)
+    writer = PublicationWriter(
+        tmp_path,
+        stream_id="stream-fail",
+        base_version=0,
+        target_version=1,
+        plan_digest="b" * 64,
+        frame_bytes=1 << 16,
+        codec="gap-zstd",
+    )
+    if fail_stage == "finalize":
+        monkeypatch.setattr(
+            encoder.outer_compressor,
+            "compress_spans",
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("injected finalize failure")),
+        )
+    else:
+        monkeypatch.setattr(
+            writer,
+            "add_encoded_slab",
+            lambda *a, **kw: (_ for _ in ()).throw(OSError("injected publish failure")),
+        )
+    before = _pinned(np.zeros(65536, dtype=np.uint8))
+    after = _pinned(np.full(65536, 9, dtype=np.uint8))
+    plan = {f"w{i}": {"dtype": "U8", "shape": [1, 65536]} for i in range(6)}
+    publisher = encoder.open_streaming_publisher(writer, plan, chunk_inner_bytes=4096)
+    try:
+        with pytest.raises(RuntimeError if fail_stage == "finalize" else OSError, match="injected"):
+            for i in range(6):
+                publisher.submit([f"w{i}"], encoder.encode_device([(before, after)]))
+            publisher.finish()
+    finally:
+        publisher.abort()
+        writer.close()
+    assert encoder.stream.query() and encoder._finalize_stream.query()
+    encoder.clear_host_slab()
