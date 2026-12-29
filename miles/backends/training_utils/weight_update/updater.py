@@ -132,6 +132,7 @@ class WeightUpdater:
         return True
 
     def reconnect(self, info: "UpdatableEngines") -> None:
+        self.wait_pending_sync()
         active_engines = [
             engine
             for cell_id, engine in zip(info.engine_cell_ids, info.rollout_engines, strict=True)
@@ -172,6 +173,13 @@ class WeightUpdater:
         if not ok[0]:
             raise RuntimeError("rank 0 failed to pause the pipeline-parallel engines before the weight-update connect")
         return paused
+
+    @property
+    def has_pending_sync(self) -> bool:
+        return self.protocol.has_pending_sync
+
+    def wait_pending_sync(self) -> None:
+        self.protocol.wait_pending_sync()
 
     def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
         if not rollout_engines:

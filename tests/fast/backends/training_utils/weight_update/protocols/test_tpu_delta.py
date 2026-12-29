@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import socketserver
@@ -10,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 from argparse import Namespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pytest
@@ -30,6 +31,8 @@ from miles.backends.training_utils.weight_update.protocols.tpu_delta import (
     _route_shard,
 )
 from miles.backends.training_utils.weight_update.protocols.tpu_sync import _ShardBlock
+from miles.ray import placement_group as pg_mod
+from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils import arguments, gap_byteplane
 from miles.utils.distributed_utils import RanksFailedError
 
@@ -49,6 +52,9 @@ def _args(**overrides) -> Namespace:
         update_weight_engine_request_timeout=30.0,
         ft_components=(),
         tpu_sync_registration_timeout=10.0,
+        tpu_sync_return_after_d2h=False,
+        fully_async=False,
+        log_inference_engine_weight_checksums=False,
     )
     defaults.update(overrides)
     return Namespace(**defaults)
@@ -517,7 +523,7 @@ def test_route_shard_tp_shards_large_non_expert_tensors() -> None:
     # Mixed tp_shard_non_expert across tp_size > 1 endpoints is rejected loudly.
     proto = UpdateWeightTpuDelta(_args())
     with pytest.raises(ValueError, match="mixed rollout tp_shard_non_expert"):
-        proto._build_routes_and_encode(
+        proto._collect_encode_jobs(
             [],
             rank=0,
             all_endpoints=[
@@ -538,7 +544,6 @@ def test_route_shard_tp_shards_large_non_expert_tensors() -> None:
                     "tp_shard_non_expert": False,
                 },
             ],
-            is_full=True,
         )
 
 
@@ -674,15 +679,14 @@ def test_send_bucket_skips_d2h_for_replicated_weights_on_nonzero_rank() -> None:
         assert len(proto._collected_weights) == 1
         assert proto._collected_weights[0][1].device.type == "meta"
         assert proto._d2h_buffers == {}
-        encoded, meta_by_key, routes = proto._build_routes_and_encode(
+        encode_jobs, meta_by_key, routes = proto._collect_encode_jobs(
             proto._collected_weights,
             rank=1,
             all_endpoints=[
                 {"data_addr": "h:1", "tp_size": 1, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": False}
             ],
-            is_full=True,
         )
-        assert encoded == []
+        assert encode_jobs == {}
         assert meta_by_key == {}
         assert routes == {}
 
@@ -700,15 +704,14 @@ def test_hsdp_sends_each_shard_once_and_preserves_the_manifest(placements):
             proto.send_bucket([("w", weight)])
             [(_, local, block)] = proto._collected_weights
             assert proto_mod._full_shape(local, block) == [4, 2]
-            encoded, _, destinations = proto._build_routes_and_encode(
+            encode_jobs, _, destinations = proto._collect_encode_jobs(
                 proto._collected_weights,
                 rank=rank,
                 all_endpoints=[
                     {"data_addr": "h:1", "tp_size": 1, "ep_size": 1, "ep_rank": 0, "tp_shard_non_expert": False}
                 ],
-                is_full=True,
             )
-            assert len(encoded) == len(proto._d2h_buffers) == len(destinations)
+            assert len(encode_jobs) == len(proto._d2h_buffers) == len(destinations)
             routes.extend(dst for _, _, dst in destinations)
         finally:
             dist.destroy_process_group()
@@ -758,9 +761,10 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
                 256,
                 2048,
             )
+            owner = proto_mod._replicated_owner("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", 4)
             assert (
                 by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"][0].device.type == "meta"
-            ) == (rank != 0)
+            ) == (rank != owner)
             # Small (< 1 MiB), dim-0-indivisible, and grouped-expert Shard(1) tensors keep block != None (no gather).
             assert by_name["model.language_model.layers.0.small_qkv.weight"][1].dim == 1
             assert by_name["model.language_model.layers.0.indiv_qkv.weight"][1].dim == 1
@@ -773,6 +777,7 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
                     global_shape=[256, 2048],
                     rank=rank,
                     endpoints=eps,
+                    world_size=4,
                 )
             )
         finally:
@@ -795,7 +800,8 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
         dist.destroy_process_group()
 
     # Mixed tp_size engines (1 and 2) gather Shard(1) non-expert and route full vs dim-0 slices.
-    dist.init_process_group("fake", rank=0, world_size=2, store=FakeStore())
+    owner = proto_mod._replicated_owner("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", 2)
+    dist.init_process_group("fake", rank=owner, world_size=2, store=FakeStore())
     try:
         mesh = init_device_mesh("cpu", (2,))
         proto = UpdateWeightTpuDelta(_args())
@@ -818,7 +824,13 @@ def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
         name, collected, block = proto._collected_weights[0]
         assert block is None
         assert _route_shard(
-            name=name, local_tensor=collected, block=None, global_shape=[256, 2048], rank=0, endpoints=mixed_eps
+            name=name,
+            local_tensor=collected,
+            block=None,
+            global_shape=[256, 2048],
+            rank=owner,
+            endpoints=mixed_eps,
+            world_size=2,
         ) == [("c0:1", None, None), ("tp0:1", (0, 0, 128), None), ("tp1:2", (0, 128, 128), None)]
     finally:
         dist.destroy_process_group()
@@ -1035,3 +1047,228 @@ def test_full_sync_uses_ring_relay_when_all_engines_support_it() -> None:
         for srv in servers:
             srv.shutdown()
             srv.server_close()
+
+
+def test_background_delta_sync_lifecycle_and_failure_reset() -> None:
+    tcp, fake_engine_cls, received_syncs, server_state = _start_loopback_receiver()
+    try:
+        args = _args(tpu_sync_return_after_d2h=True, fully_async=False)
+        proto = UpdateWeightTpuDelta(args)
+        assert proto.use_weight_update_session is False
+        events: list[str] = []
+        with (
+            _single_rank_dist(),
+            patch.object(proto_mod, "maybe_pause_engines", side_effect=lambda *_: events.append("pause")),
+            patch.object(proto_mod, "begin_weight_update", side_effect=lambda *_, **__: events.append("begin")),
+            patch.object(proto_mod, "end_weight_update", side_effect=lambda *_: events.append("end")),
+            patch.object(proto_mod, "set_weight_version", side_effect=lambda *_: events.append("version")),
+            patch.object(proto_mod, "maybe_resume_engines", side_effect=lambda *_: events.append("resume")),
+        ):
+            proto.connect([fake_engine_cls()], [1], [0], ["c0"], None, proto.required_placement, "all")
+            w0 = torch.zeros(1024, 64, dtype=torch.bfloat16)
+
+            # Sync 1 (full) runs synchronously inside the protocol-owned session.
+            assert proto.begin_sync(1, lambda **_: iter(()))
+            proto.send_bucket([("w", w0)])
+            proto.after_base_weights()
+            assert not proto.has_pending_sync
+            assert events == ["pause", "begin", "end", "version", "resume"]
+            assert proto._committed_version == 1
+
+            # Sync 2 (delta) returns after D2H with engine paused and runs encode/send/install in background.
+            events.clear()
+            w1 = w0.clone()
+            w1[1, 2] = 3.0
+            assert proto.begin_sync(2, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert proto.has_pending_sync
+            assert events[:2] == ["pause", "begin"]
+            proto.wait_pending_sync()
+            assert not proto.has_pending_sync
+            assert events == ["pause", "begin", "end", "version", "resume"]
+            assert proto._committed_version == 2
+            assert proto.update_weight_metrics["tpu_delta/bg_total_s"] >= 0.0
+            raw_bytes = w1.numel() * w1.element_size()
+            assert proto.update_weight_metrics["tpu_delta/bg_raw_bytes"] == float(raw_bytes)
+            assert proto.update_weight_metrics["tpu_delta/bg_wire_bytes"] > 0.0
+            assert proto.update_weight_metrics["tpu_delta/bg_dirty_shards"] == 1.0
+            assert received_syncs[1][2]["w"] == w1.view(torch.uint8).numpy().tobytes()
+
+            # Sync 3 background install failure resets state on wait_pending_sync().
+            server_state["fail_next_install"] = True
+            assert proto.begin_sync(3, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert proto.has_pending_sync
+            with pytest.raises(RanksFailedError, match="background transfer"):
+                proto.wait_pending_sync()
+            assert not proto.has_pending_sync
+            assert proto._committed_version is None
+            assert proto._registered_cells == set()
+
+            # Sync 4 (full re-anchor) preserves prior settled bg_* byte metrics.
+            bg_raw = proto.update_weight_metrics["tpu_delta/bg_raw_bytes"]
+            bg_wire = proto.update_weight_metrics["tpu_delta/bg_wire_bytes"]
+            bg_dirty = proto.update_weight_metrics["tpu_delta/bg_dirty_shards"]
+            assert proto.begin_sync(4, lambda **_: iter(()))
+            proto.send_bucket([("w", w1)])
+            proto.after_base_weights()
+            assert proto._committed_version == 1
+            assert proto.update_weight_metrics["tpu_delta/is_full"] == 1.0
+            assert proto.update_weight_metrics["tpu_delta/bg_raw_bytes"] == bg_raw
+            assert proto.update_weight_metrics["tpu_delta/bg_wire_bytes"] == bg_wire
+            assert proto.update_weight_metrics["tpu_delta/bg_dirty_shards"] == bg_dirty
+    finally:
+        proto.shutdown()
+        tcp.shutdown()
+        tcp.server_close()
+
+
+def test_bg_done_http_retry_and_failures() -> None:
+    stream_id = "deadbeef" * 4
+    reg = _RegistrationServer("127.0.0.1", stream_id=stream_id)
+    try:
+        real_urlopen = urllib.request.urlopen
+        attempts = 0
+
+        def _flaky_urlopen(req, timeout=None):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise urllib.error.URLError("transient")
+            return real_urlopen(req, timeout=timeout)
+
+        with patch.object(proto_mod.urllib.request, "urlopen", side_effect=_flaky_urlopen):
+            proto_mod._post_bg_json(
+                reg.address,
+                "/bg_done",
+                {"stream_id": stream_id, "bg_sync_id": 1, "target_version": 2, "rank": 1, "ok": True, "error": None},
+                timeout_s=5.0,
+            )
+        assert attempts == 2
+        reg.record_bg_done(
+            {"stream_id": stream_id, "bg_sync_id": 1, "target_version": 2, "rank": 0, "ok": True, "error": None}
+        )
+        reg.wait_for_bg_done(1, {0, 1}, timeout_s=1.0, target_version=2)
+
+        with pytest.raises(TimeoutError, match="ranks \\[2\\]"):
+            reg.wait_for_bg_done(1, {0, 1, 2}, timeout_s=0.05, target_version=2)
+
+        # Conflicting overwrite for the same (bg_sync_id, rank) is rejected.
+        with pytest.raises(ValueError, match="conflicting bg_done"):
+            reg.record_bg_done(
+                {"stream_id": stream_id, "bg_sync_id": 1, "target_version": 2, "rank": 1, "ok": False, "error": "x"}
+            )
+
+        # HTTPError fails immediately without retrying; total deadline caps retries.
+        http_calls = 0
+
+        def _http_400(req, timeout=None):
+            nonlocal http_calls
+            http_calls += 1
+            raise urllib.error.HTTPError(req.full_url, 400, "bad", {}, None)
+
+        with (
+            patch.object(proto_mod.urllib.request, "urlopen", side_effect=_http_400),
+            pytest.raises(urllib.error.HTTPError),
+        ):
+            proto_mod._post_bg_json(reg.address, "/bg_done", {"stream_id": stream_id}, timeout_s=5.0)
+        assert http_calls == 1
+
+        timeouts: list[float] = []
+
+        def _slow_fail(req, timeout=None):
+            timeouts.append(timeout)
+            time.sleep(0.06)
+            raise urllib.error.URLError("slow")
+
+        with (
+            patch.object(proto_mod.urllib.request, "urlopen", side_effect=_slow_fail),
+            pytest.raises(urllib.error.URLError),
+        ):
+            proto_mod._post_bg_json(reg.address, "/bg_done", {"stream_id": stream_id}, timeout_s=0.1, max_attempts=5)
+        assert len(timeouts) <= 2 and all(0.0 < t <= 0.1 for t in timeouts)
+
+        proto_mod._post_bg_json(
+            reg.address,
+            "/bg_done",
+            {"stream_id": stream_id, "bg_sync_id": 2, "target_version": 3, "rank": 1, "ok": False, "error": "boom"},
+            timeout_s=5.0,
+        )
+        with pytest.raises(RuntimeError, match="rank 1 failed for v=3: boom"):
+            reg.wait_for_bg_done(2, {0, 1}, timeout_s=1.0, target_version=3)
+    finally:
+        reg.shutdown()
+
+
+def test_abandon_engine_session_and_pending_weight_update_settle() -> None:
+    proto = UpdateWeightTpuDelta(_args(tpu_sync_return_after_d2h=True, fully_async=False))
+    events: list[str] = []
+
+    class _Cell:
+        is_errored = False
+
+    session = proto_mod._EngineSession(cells=[_Cell()])
+    session.begin_attempted = True
+    with (
+        patch.object(proto_mod, "end_weight_update", side_effect=lambda *_: events.append("end")),
+        patch.object(proto_mod, "maybe_resume_engines", side_effect=lambda *_: events.append("resume")),
+    ):
+        proto._abandon_engine_session(session)
+    assert events == ["end", "resume"]
+
+    order: list[str] = []
+
+    async def _slow_wait():
+        await asyncio.sleep(0.02)
+        order.append("wait")
+
+    actor = Namespace(wait_pending_weight_update=AsyncMock(side_effect=_slow_wait))
+    rollout = Namespace(set_weight_version=AsyncMock(side_effect=lambda v, **_: order.append(f"version:{v}")))
+    controller = Namespace(
+        end_update_weights=AsyncMock(side_effect=lambda **_: order.append("end") or []),
+        abort_update_weights=AsyncMock(side_effect=lambda: order.append("abort")),
+    )
+    info = Namespace(snapshot_cell_id_to_hashes={})
+    output = WeightUpdateOutput(weight_version=7, failed_cell_ids=(), pending_weight_update=True)
+    args = Namespace(
+        log_inference_engine_weight_checksums=False,
+        debug_train_only=False,
+        debug_rollout_only=False,
+    )
+    pending = pg_mod.PendingWeightUpdate(
+        args=args,
+        actor_model=actor,
+        rollout_executor=rollout,
+        inference_controller=controller,
+        info=info,
+        output=output,
+        rollout_id=1,
+        trainer_model_id=None,
+        replay_checkpoint_dir=None,
+    )
+
+    async def _concurrent_settle():
+        await asyncio.gather(pending.settle(), pending.settle())
+        await pending.settle()
+
+    asyncio.run(_concurrent_settle())
+    assert order == ["wait", "end", "version:7"]
+
+    order.clear()
+    failing_actor = Namespace(wait_pending_weight_update=AsyncMock(side_effect=RuntimeError("bg failed")))
+    failing_pending = pg_mod.PendingWeightUpdate(
+        args=args,
+        actor_model=failing_actor,
+        rollout_executor=rollout,
+        inference_controller=controller,
+        info=info,
+        output=output,
+        rollout_id=2,
+        trainer_model_id=None,
+        replay_checkpoint_dir=None,
+    )
+    with pytest.raises(RuntimeError, match="bg failed"):
+        asyncio.run(failing_pending.settle())
+    assert order == ["abort"]
