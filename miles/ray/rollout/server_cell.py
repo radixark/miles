@@ -76,6 +76,8 @@ class ServerCell:
     _health_checker: BaseHealthChecker = dataclasses.field(init=False)
     _env_reporter: EngineEnvReporter = dataclasses.field(init=False)
     _state: CellState = dataclasses.field(default_factory=StateUninitialized)
+    kv_released: bool = dataclasses.field(default=False, init=False)
+    _driver_paused: bool = dataclasses.field(default=False, init=False)
     _startup_probe: asyncio.Task[bool] | None = dataclasses.field(default=None, init=False)
 
     def __post_init__(self) -> None:
@@ -242,6 +244,8 @@ class ServerCell:
                 await api_client.release_memory_occupation()
                 await api_client.resume_memory_occupation(tags=[GPU_MEMORY_TYPE_WEIGHTS])
 
+            self.kv_released = True
+
         serve_without_weight_update: bool = not self.meta.update_weights or self.args.debug_rollout_only
         if not serve_without_weight_update and self.args.check_weight_update_equal:
             await self.check_weights(
@@ -280,6 +284,16 @@ class ServerCell:
 
     async def mark_weights_ready(self, *, weight_version: str | None = None) -> None:
         assert isinstance(self._state, StatePendingWeights), f"{self._state=}"
+        if self.serving_registry.withdraw_before_update and (self.kv_released or self._driver_paused):
+            # Keep the version private until the driver restores memory and resumes generation.
+            if weight_version is None:
+                raise ValueError("Deferred admission requires a completed weight version")
+            self._change_state(
+                "defer_admission",
+                StatePendingWeights,
+                self._state.model_copy(update={"pending_admission_version": weight_version}),
+            )
+            return
         if self.args.use_rollout_routing_replay_forcing:
             await self._check_routed_experts_forcing_capability()
         await self._register_with_router(addr_info=self._state.addr_info, weight_version=weight_version)
@@ -375,16 +389,40 @@ class ServerCell:
         logger.info(f"Cell {self.meta.cell_id} {debug_name} end new={self._state}")
 
     async def offload(self, tags: list[str] | None):
-        return await self.api_client.release_memory_occupation(tags=tags)
+        result = await self.api_client.release_memory_occupation(tags=tags)
+        if not tags or GPU_MEMORY_TYPE_KV_CACHE in tags:
+            self.kv_released = True
+        return result
 
     async def onload(self, tags: list[str] | None):
-        return await self.api_client.resume_memory_occupation(tags=tags)
+        result = await self.api_client.resume_memory_occupation(tags=tags)
+        if not tags or GPU_MEMORY_TYPE_KV_CACHE in tags:
+            self.kv_released = False
+            await self._maybe_admit()
+        return result
+
+    async def _maybe_admit(self) -> None:
+        if self.kv_released or self._driver_paused or not isinstance(self._state, StatePendingWeights):
+            return
+        if (version := self._state.pending_admission_version) is not None:
+            try:
+                await self.mark_weights_ready(weight_version=version)
+            except BaseException:
+                await self.mark_errored()
+                raise
 
     async def pause_generation(self, mode: str):
-        return await self.api_client.pause_generation(mode=mode)
+        if self.meta.update_weights:
+            await self.prepare_weight_update()
+        result = await self.api_client.pause_generation(mode=mode)
+        self._driver_paused = True
+        return result
 
     async def continue_generation(self):
-        return await self.api_client.continue_generation()
+        result = await self.api_client.continue_generation()
+        self._driver_paused = False
+        await self._maybe_admit()
+        return result
 
     async def flush_cache(self):
         return await self.api_client.flush_cache()
