@@ -93,6 +93,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
     # the most samples one microbatch may pack; a backend whose step holds a fixed number of sequences sets it
     max_samples_per_microbatch: int | None = None
     _pending_save: PendingSave | None = None
+    _pending_verify_version: tuple[Sequence, int] | None = None
+    _pending_update: tuple[int, object | None] | None = None
 
     def _step_runner(self) -> StepRunner:
         raise NotImplementedError
@@ -189,8 +191,18 @@ class TorchNativeTrainRayActor(TrainRayActor):
         return True
 
     def wait_pending_weight_update(self) -> None:
-        if self.weight_updater is not None:
-            self.weight_updater.wait_pending_sync()
+        if self.weight_updater is None:
+            return
+        pending_verify, self._pending_verify_version = self._pending_verify_version, None
+        pending_update, self._pending_update = self._pending_update, None
+        self.weight_updater.wait_pending_sync()
+        if pending_update is not None:
+            pending_version, pending_receipt = pending_update
+            self._published_weight_version = pending_version
+            self.weight_updater.protocol.record_candidate_receipt(pending_receipt)
+        if pending_verify is not None and self.args.ci_test:
+            rollout_engines, weight_version = pending_verify
+            self.weight_updater.verify_engine_version(rollout_engines, weight_version=weight_version)
 
     @timer
     def sleep(self) -> None:
@@ -463,32 +475,38 @@ class TorchNativeTrainRayActor(TrainRayActor):
             snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
         )
         print_memory("before update_weights")
-        next_version = self._published_weight_version + 1
+        version = self._published_weight_version
         published_receipt = None
         if self.weight_updater.update_weights(
-            weight_version=next_version, export_dir=export_dir, kv_offloaded_cell_ids=info.kv_offloaded_cell_ids
+            weight_version=version + 1, export_dir=export_dir, kv_offloaded_cell_ids=info.kv_offloaded_cell_ids
         ):
-            self._published_weight_version = next_version
+            version += 1
             published_receipt = self.weight_updater.protocol.make_receipt(
                 attempt_id=debug_weight_update_id,
-                weight_version=next_version,
+                weight_version=version,
                 snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
             )
-            self.weight_updater.protocol.record_candidate_receipt(published_receipt)
+            if self.weight_updater.has_pending_sync:
+                # Commit the version and candidate receipt only once wait_pending_weight_update() succeeds.
+                self._pending_update = (version, published_receipt)
+            else:
+                self._published_weight_version = version
+                self.weight_updater.protocol.record_candidate_receipt(published_receipt)
         print_memory("after update_weights")
 
-        if self.args.ci_test and self._published_weight_version > 0:
-            self.wait_pending_weight_update()
-            self.weight_updater.verify_engine_version(
-                info.rollout_engines, weight_version=self._published_weight_version
-            )
+        if self.args.ci_test and version > 0:
+            if self.weight_updater.has_pending_sync:
+                self._pending_verify_version = (info.rollout_engines, version)
+            else:
+                self.weight_updater.verify_engine_version(info.rollout_engines, weight_version=version)
         # only a colocated engine, which onloads its KV cache next, needs the memory the sync left cached
         if self.args.colocate:
             clear_memory()
         return WeightUpdateOutput(
-            weight_version=self._published_weight_version,
+            weight_version=version,
             failed_cell_ids=(),
             published_receipt=published_receipt,
+            pending_weight_update=self.weight_updater.has_pending_sync,
         )
 
 

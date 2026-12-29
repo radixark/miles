@@ -53,7 +53,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     maybe_start_mini_ft_controller(args)
 
     # always update weight first so that sglang has the loaded weights from training.
-    await update_weights(args, actor_model, rollout_executor, inference_controller)
+    pending_update = await update_weights(args, actor_model, rollout_executor, inference_controller)
+    assert pending_update is None, "synchronous train.py does not support background weight updates"
 
     if args.check_weight_update_equal:
         await inference_controller.check_weights(
@@ -164,7 +165,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 await offload_train()
                 if args.offload_rollout:
                     await inference_controller.onload_weights()
-            await update_weights(
+            pending_update = await update_weights(
                 args,
                 actor_model,
                 rollout_executor,
@@ -172,6 +173,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_id=rollout_id,
                 export_dir=await checkpointer.engine_weights_export_dir(rollout_id),
             )
+            assert pending_update is None, "synchronous train.py does not support background weight updates"
             if args.offload_rollout:
                 await inference_controller.onload_kv()
             await checkpointer.after_update_weights(rollout_id)
