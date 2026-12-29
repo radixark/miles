@@ -325,6 +325,16 @@ class TestSplitTrainerMooncakeSegmentEnv:
         for key, expected in mooncake_trainer_segment_env(total_segments=4, max_segments_per_cell=2).items():
             assert entry.env is not None and entry.env[key] == expected
 
+        # Helm's infra.env wins over run.env. Neither inherits a launcher-only variable.
+        key = "MOONCAKE_GLOBAL_SEGMENT_SIZE"
+        monkeypatch.setenv(key, "0")
+        assert build_values_as_launched([spec], plan, scaling=scaling).run.static_workers == [entry]
+        zero_plan = plan.model_copy(update={"infra_env": {key: "0"}, "env": {key: "1gb"}})
+        monkeypatch.delenv(key)
+        [zero_entry] = build_values_as_launched([spec], zero_plan, scaling=scaling).run.static_workers
+        assert zero_entry.env[MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV] == "0"
+        assert zero_entry.env[MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV] == "0"
+
         client = TrainerControllerSpec.create(
             spec.args.model_copy(
                 update={

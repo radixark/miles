@@ -52,7 +52,9 @@ def _stub_launch_inputs(
     monkeypatch.setattr(
         entrypoint,
         "parse_args",
-        lambda: LauncherArgs(kubernetes_colocate_mode=colocate_mode, deploy_component=deploy_component),
+        lambda *, trainer_pod_env: LauncherArgs(
+            kubernetes_colocate_mode=colocate_mode, deploy_component=deploy_component
+        ),
     )
     monkeypatch.setattr(MooncakeInfo, "plan_of_args", staticmethod(lambda args: None))
     monkeypatch.setattr(entrypoint, "_compute_orchestrator_command", launcher_args_orchestrator_command)

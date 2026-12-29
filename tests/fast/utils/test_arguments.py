@@ -2217,6 +2217,26 @@ class TestTrainerFaultToleranceMooncakeReplicas:
             )
         )
 
+    def test_kubernetes_uses_the_pod_environment_for_partial_init_kwargs(self, monkeypatch):
+        base = [
+            "--cluster-backend",
+            "kubernetes",
+            "--mooncake-replica-num",
+            "2",
+            "--mooncake-store-init-kwargs",
+            '{"master_server_address":"master:50051"}',
+        ]
+        key = "MOONCAKE_GLOBAL_SEGMENT_SIZE"
+        monkeypatch.setenv(key, "0")
+        miles_validate_args(self._parse(base), trainer_pod_env={})
+        monkeypatch.delenv(key)
+        with pytest.raises(AssertionError, match="0 segment"):
+            miles_validate_args(self._parse(base), trainer_pod_env={key: "0"})
+        miles_validate_args(
+            self._parse([*base, "--train-env-vars", '{"MOONCAKE_GLOBAL_SEGMENT_SIZE":"1gb"}']),
+            trainer_pod_env={key: "0"},
+        )
+
     def test_single_cell_kubernetes_is_refused_even_with_two_replicas(self) -> None:
         """One cell holds every segment, so no replica count can keep a copy outside it."""
         with pytest.raises(AssertionError, match="leaves no store segment outside a lost trainer cell"):
@@ -2301,7 +2321,7 @@ class TestTrainerFaultToleranceMooncakeReplicas:
         spec_schedulings = [
             TrainerSpec.create(cfg).scheduling(scaling) for cfg in TrainerSpec.slice_configs(all_config)
         ]
-        assert _kubernetes_mooncake_segment_bounds(valid) == (
+        assert _kubernetes_mooncake_segment_bounds(valid, trainer_pod_env={}) == (
             sum(s.num_cells * s.pods_per_cell() for s in spec_schedulings),
             max(s.pods_per_cell() for s in spec_schedulings),
         )

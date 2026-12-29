@@ -4,7 +4,7 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -296,9 +296,14 @@ def parse_args(
     add_custom_arguments: Callable[[argparse.ArgumentParser], argparse.ArgumentParser] | None = None,
     entry: str = "train",
     preprocess_args: Callable[[argparse.Namespace], None] | None = None,
+    *,
+    trainer_pod_env: Mapping[str, str] = os.environ,
 ) -> AllConfig:
     args, _ = parse_args_and_get_parser(
-        add_custom_arguments=add_custom_arguments, entry=entry, preprocess_args=preprocess_args
+        add_custom_arguments=add_custom_arguments,
+        entry=entry,
+        preprocess_args=preprocess_args,
+        trainer_pod_env=trainer_pod_env,
     )
     return args
 
@@ -340,6 +345,8 @@ def parse_args_and_get_parser(
     add_custom_arguments: Callable[[argparse.ArgumentParser], argparse.ArgumentParser] | None = None,
     entry: str = "train",
     preprocess_args: Callable[[argparse.Namespace], None] | None = None,
+    *,
+    trainer_pod_env: Mapping[str, str] = os.environ,
 ) -> tuple[AllConfig, argparse.ArgumentParser]:
     assert entry in ("train", "serve"), f"unknown entry {entry!r}"
     # Users may call `parse_args` very early, thus we ensure logger is configured here
@@ -415,7 +422,7 @@ def parse_args_and_get_parser(
     args.entry = entry
     if preprocess_args is not None:
         preprocess_args(args)
-    miles_validate_args(args)
+    miles_validate_args(args, trainer_pod_env=trainer_pod_env)
 
     if backend == "megatron":
         previous_arg_names = set(vars(args))
@@ -1004,7 +1011,9 @@ def _validate_shared_object_store(args: argparse.Namespace, *, component: Deploy
     )
 
 
-def _kubernetes_mooncake_segment_bounds(args: argparse.Namespace) -> tuple[int, int]:
+def _kubernetes_mooncake_segment_bounds(
+    args: argparse.Namespace, *, trainer_pod_env: Mapping[str, str]
+) -> tuple[int, int]:
     """Return `(total_segments, max_segments_per_cell)` for Kubernetes trainers this launch deploys.
 
     On Kubernetes each nonzero-capacity trainer pod contributes one segment from LOCAL_RANK=0.
@@ -1013,7 +1022,7 @@ def _kubernetes_mooncake_segment_bounds(args: argparse.Namespace) -> tuple[int, 
     for trainer in resolve_megatron_config(args, base_args={}).trainers:
         if not mooncake_has_segment_capacity(
             trainer.overrides.get("mooncake_store_init_kwargs", args.mooncake_store_init_kwargs),
-            environ=os.environ | trainer.overrides.get("train_env_vars", args.train_env_vars),
+            environ={**trainer_pod_env, **trainer.overrides.get("train_env_vars", args.train_env_vars)},
         ):
             continue
         scheduling = compute_trainer_scheduling(
@@ -1037,7 +1046,7 @@ def _kubernetes_mooncake_segment_bounds(args: argparse.Namespace) -> tuple[int, 
     return total_segments, max_segments_per_cell
 
 
-def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
+def _validate_store_survives_a_lost_trainer(args: argparse.Namespace, *, trainer_pod_env: Mapping[str, str]) -> None:
     if (
         "train" not in args.ft_components
         or ObjectStoreBackend(args.object_store_backend) is not ObjectStoreBackend.MOONCAKE
@@ -1047,7 +1056,9 @@ def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
     if ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES and component.selects(
         DeployComponent.TRAINER
     ):
-        total_segments, max_segments_per_cell = _kubernetes_mooncake_segment_bounds(args)
+        total_segments, max_segments_per_cell = _kubernetes_mooncake_segment_bounds(
+            args, trainer_pod_env=trainer_pod_env
+        )
         assert_mooncake_segments_survive_cell_loss(
             mooncake_replica_num=args.mooncake_replica_num,
             total_segments=total_segments if component is DeployComponent.ALL else None,
@@ -1513,7 +1524,7 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
         )
 
 
-def miles_validate_args(args):
+def miles_validate_args(args, *, trainer_pod_env: Mapping[str, str] = os.environ):
     from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -2532,7 +2543,7 @@ def miles_validate_args(args):
         validate_compile_warmup(args)
 
     _maybe_apply_dumper_overrides(args)
-    _validate_store_survives_a_lost_trainer(args)
+    _validate_store_survives_a_lost_trainer(args, trainer_pod_env=trainer_pod_env)
 
     args.api_server_port = _resolve_api_server_port(args)
     args.mini_ft_controller_enable = _resolve_mini_ft_controller_enable(args)

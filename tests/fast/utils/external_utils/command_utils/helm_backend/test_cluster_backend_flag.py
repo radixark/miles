@@ -115,7 +115,7 @@ def launch_argv(
         recorded.append(list(args.argv))
         return [_router()]
 
-    def fake_parse_args() -> LauncherArgs:
+    def fake_parse_args(*, trainer_pod_env) -> LauncherArgs:
         argv = list(sys.argv[1:])
         declared = declared_deploy_components(argv)
         backends = declared_cluster_backends(argv)

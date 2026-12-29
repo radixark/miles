@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import shlex
 from typing import Any
 
@@ -18,6 +17,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc 
     SECTION_OF_CATEGORY,
     TRAINER_ENGINES_SECTION,
     LaunchPlan,
+    pod_environment,
 )
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.placeholders import (
     CELL_INDEX_PLACEHOLDER,
@@ -99,7 +99,9 @@ def build_entry(
         ),
         ports=[PortEntry(name=compute_port_name(port.name), port=port.static_port) for port in spec.port_infos],
         env=_with_default_omp_num_threads(
-            _command_env_of_spec(spec, context, addresses=addresses, is_sub_node=is_sub_node, scaling=scaling),
+            _command_env_of_spec(
+                spec, context, plan=plan, addresses=addresses, is_sub_node=is_sub_node, scaling=scaling
+            ),
             scheduling=scheduling,
             plan=plan,
         )
@@ -125,6 +127,7 @@ def _command_env_of_spec(
     spec: BaseSpec,
     context: LaunchCommandContext,
     *,
+    plan: LaunchPlan,
     addresses: dict[str, dict[str, NamedHostAndPorts]],
     is_sub_node: bool,
     scaling: ScalingConfig,
@@ -138,7 +141,8 @@ def _command_env_of_spec(
         ):
             scheduling = compute_trainer_scheduling(spec.args, scaling)
             contributes = mooncake_has_segment_capacity(
-                spec.args.mooncake_store_init_kwargs, environ=os.environ | spec.args.train_env_vars
+                spec.args.mooncake_store_init_kwargs,
+                environ=pod_environment(env=plan.env, infra_env=plan.infra_env) | spec.args.train_env_vars,
             )
             segments_per_cell = scheduling.pods_per_cell() if contributes else 0
             # The startup gate is stable across resizes. Encoding the live replica count here

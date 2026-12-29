@@ -42,6 +42,11 @@ class MooncakePlan(FrozenStrictBaseModel):
     port: int
 
 
+def pod_environment(*, env: dict[str, str], infra_env: dict[str, str]) -> dict[str, str]:
+    # miles-run.releaseEnv uses Helm merge, where the first value (infra) wins.
+    return env | infra_env
+
+
 class LaunchPlan(FrozenStrictBaseModel):
     run_id: str
     release: str

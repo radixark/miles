@@ -57,6 +57,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc 
     LaunchPlan,
     MooncakeInfo,
     MooncakePlan,
+    pod_environment,
 )
 from miles.utils.external_utils.command_utils.helm_backend.naming import ReleaseName, RunFiles, RunNames
 from miles.utils.external_utils.command_utils.helm_backend.orchestrator.observer import wait_for_run
@@ -116,6 +117,7 @@ def execute_train(
         release=release,
         namespace=namespace,
         env=env,
+        infra_env=infra.env or {},
         ci_event_root=Path(shared_root),
     )
     deploy_component = DeployComponent(args.deploy_component)
@@ -369,6 +371,7 @@ def _compute_train_argv(
     release: str,
     namespace: str,
     env: dict[str, str],
+    infra_env: dict[str, str] | None = None,
     ci_event_root: Path | None = None,
 ) -> tuple[list[str], Any]:
     argv = [*shlex.split(shell_safe_model_args(request.megatron_model_type)), *shlex.split(request.train_args)]
@@ -386,7 +389,7 @@ def _compute_train_argv(
     # parsing imports every custom function the args name, and the pods find those on extra_python_paths;
     # sglang and Megatron are imported before this, so the parser stays the image's even when a path leads with its own
     with override_argv(argv), override_env(env), override_sys_path(request.extra_python_paths):
-        args = parse_args()
+        args = parse_args(trainer_pod_env=pod_environment(env=env, infra_env=infra_env or {}))
     assert LAUNCHER_REPORT_ENV_VAR not in args.train_env_vars
 
     wandb_run_id = _resolve_wandb_run_id(args, installed_payload=installed_payload)
