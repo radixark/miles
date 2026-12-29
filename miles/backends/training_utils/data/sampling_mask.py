@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from functools import partial
 
 import torch
 
@@ -80,12 +81,64 @@ def rollout_topk_candidate_ids(batch: RolloutBatch, sample: int, indices: torch.
     """
     if batch.get("rollout_topk_token_ids") is not None:
         return torch.as_tensor(batch["rollout_topk_token_ids"][sample])[indices].long()
-    lengths = torch.as_tensor(batch["rollout_topk_lengths"][sample])[indices]
-    offsets = torch.as_tensor(batch["rollout_sampling_mask_offsets"][sample])[indices]
-    support = torch.as_tensor(batch["rollout_sampling_mask_ids"][sample])
-    width = batch["rollout_topk_log_probs"][sample].shape[-1]
+    return _padded_support_rows(
+        torch.as_tensor(batch["rollout_sampling_mask_ids"][sample]),
+        starts=torch.as_tensor(batch["rollout_sampling_mask_offsets"][sample])[indices],
+        lengths=torch.as_tensor(batch["rollout_topk_lengths"][sample])[indices],
+        width=batch["rollout_topk_log_probs"][sample].shape[-1],
+    )
+
+
+def pack_selected_candidate_ids(
+    batch: RolloutBatch, *, labels: torch.Tensor, rows: torch.Tensor, cu_seqlens: Sequence[int]
+) -> torch.Tensor:
+    """``[T_local, 1 + K]`` ids to score per local row: its target from ``labels``, then its rollout candidates.
+
+    ``rows`` holds each local row's index in the input packed by ``cu_seqlens``, -1 on padding. Slots without a
+    candidate (padding, prompt rows, rows with fewer than K) are -1. ``DataIterator`` fills a field the rollout does
+    not carry with None, which counts as absent.
+    """
+    labels = labels.long().unsqueeze(-1)
+    if batch.get("rollout_topk_log_probs") is not None:
+        width = batch["rollout_topk_log_probs"][0].shape[-1]
+        candidate_ids = partial(rollout_topk_candidate_ids, batch)
+    elif batch.get("rollout_sampling_mask_ids") is not None:
+        offsets = [torch.as_tensor(x).cpu() for x in batch["rollout_sampling_mask_offsets"]]
+        width = max([1, *(int(x.diff().max()) for x in offsets if x.numel() > 1)])
+        candidate_ids = partial(_sampling_support_ids, batch["rollout_sampling_mask_ids"], offsets, width=width)
+    else:
+        return labels
+
+    rows = rows.cpu()
+    candidates = torch.full((rows.numel(), width), -1, dtype=torch.int32)
+    for sample, response_length in enumerate(batch["response_lengths"]):
+        # the row before a token scores it
+        end = cu_seqlens[sample + 1] - 1
+        start = end - response_length
+        in_response = (rows >= start) & (rows < end)
+        if in_response.any():
+            candidates[in_response] = candidate_ids(sample, rows[in_response] - start).to(torch.int32)
+    return torch.cat((labels, candidates.to(device=labels.device, dtype=torch.long)), dim=-1)
+
+
+def _sampling_support_ids(
+    supports: Sequence[torch.Tensor], offsets: list[torch.Tensor], sample: int, indices: torch.Tensor, *, width: int
+) -> torch.Tensor:
+    starts = offsets[sample][indices]
+    return _padded_support_rows(
+        torch.as_tensor(supports[sample]).cpu(),
+        starts=starts,
+        lengths=offsets[sample][indices + 1] - starts,
+        width=width,
+    )
+
+
+def _padded_support_rows(
+    support: torch.Tensor, *, starts: torch.Tensor, lengths: torch.Tensor, width: int
+) -> torch.Tensor:
+    """Rows ``support[start : start + length]`` as ``[len(starts), width]`` ids, padded with -1."""
     columns = torch.arange(width)
     valid = columns < lengths[:, None]
-    ids = torch.full((len(indices), width), -1, dtype=torch.long)
-    ids[valid] = support[(offsets[:, None] + columns)[valid]].long()
+    ids = torch.full((len(starts), width), -1, dtype=torch.long)
+    ids[valid] = support[(starts[:, None] + columns)[valid]].long()
     return ids
