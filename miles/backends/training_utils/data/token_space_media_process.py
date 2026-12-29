@@ -309,7 +309,7 @@ def _sample_train_inputs(
             mm_token_expansion_start_len=len(input_ids),
             image_device=trainer_processor.image_device,
             compute_mrope_positions=with_sglang_placement,
-            return_item_rows=with_media_items,
+            **({"return_item_rows": True} if with_media_items else {}),
         )
     )
     train_inputs = extract_multimodal_train_inputs(batch_feature)
