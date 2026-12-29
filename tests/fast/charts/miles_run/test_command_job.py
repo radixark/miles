@@ -195,3 +195,80 @@ class TestCommandJob:
     def test_is_absent_from_a_run(self):
         """Installing it with the release would rerun the whole command job on every helm upgrade."""
         assert objects_of_kind(render_run(), "Job") == []
+
+    def test_gpu_command_job_gets_shm_rdma_gpu_volumes_and_capabilities(self):
+        """Multi-node GPU conversion jobs need /dev/shm, RDMA, and GPU volumes/caps just like engine pools."""
+        job = single_object_of_kind(
+            render_run(
+                *ENABLE_COMMAND_JOB,
+                "--set",
+                "commandJob.completions=2",
+                "--set",
+                "commandJob.gpusPerPod=8",
+                "--set",
+                "infra.rdmaResourceClaimTemplate=default-rdma",
+                "--set-json",
+                'infra.gpuCapabilities=["IPC_LOCK","SYS_PTRACE"]',
+                "--set-json",
+                'infra.volumes=[{"name":"cluster-storage","hostPath":{"path":"/cluster-storage"},'
+                '"mounts":[{"mountPath":"/cluster-storage"}]},'
+                '{"name":"gib","hostPath":{"path":"/home/kubernetes/bin/gib"},'
+                '"mounts":[{"mountPath":"/usr/local/gib","readOnly":true}],"gpuOnly":true}]',
+                "--set",
+                "infra.cpuImage.repository=registry.local/miles-cpu",
+                "--set",
+                "infra.cpuImage.tag=slim-v1",
+            ),
+            "Job",
+        )
+        pod_spec = job["spec"]["template"]["spec"]
+        container = pod_spec["containers"][0]
+
+        assert container["image"] == "radixark/miles:dev"
+        assert pod_spec["resourceClaims"] == [{"name": "rdma", "resourceClaimTemplateName": "default-rdma"}]
+        assert container["resources"] == {"limits": {"nvidia.com/gpu": 8}, "claims": [{"name": "rdma"}]}
+        assert container["securityContext"] == {"capabilities": {"add": ["IPC_LOCK", "SYS_PTRACE"]}}
+        assert {"name": "dev-shm", "mountPath": "/dev/shm"} in container["volumeMounts"]
+        assert {"name": "gib", "mountPath": "/usr/local/gib", "readOnly": True} in container["volumeMounts"]
+        assert {"dev-shm", "gib"} <= {v["name"] for v in pod_spec["volumes"]}
+
+    def test_gpu_command_job_supports_extended_rdma_resource(self):
+        """Device-plugin RDMA clusters pass infra.rdmaResource into GPU command job limits."""
+        job = single_object_of_kind(
+            render_run(
+                *ENABLE_COMMAND_JOB,
+                "--set",
+                "commandJob.gpusPerPod=8",
+                "--set",
+                "infra.rdmaResource=rdma/hca_shared_devices_a",
+            ),
+            "Job",
+        )
+        assert job["spec"]["template"]["spec"]["containers"][0]["resources"] == {
+            "limits": {"nvidia.com/gpu": 8, "rdma/hca_shared_devices_a": 1}
+        }
+
+    def test_cpu_command_job_uses_cpu_image_and_omits_gpu_extras(self):
+        """A CPU-only command job (e.g. download) uses cpuImage and avoids /dev/shm, RDMA, and GPU volumes."""
+        job = single_object_of_kind(
+            render_run(
+                *ENABLE_COMMAND_JOB,
+                "--set",
+                "infra.rdmaResourceClaimTemplate=default-rdma",
+                "--set-json",
+                'infra.gpuCapabilities=["IPC_LOCK"]',
+                "--set",
+                "infra.cpuImage.repository=registry.local/miles-cpu",
+                "--set",
+                "infra.cpuImage.tag=slim-v1",
+            ),
+            "Job",
+        )
+        pod_spec = job["spec"]["template"]["spec"]
+        container = pod_spec["containers"][0]
+
+        assert container["image"] == "registry.local/miles-cpu:slim-v1"
+        assert "resourceClaims" not in pod_spec
+        assert "resources" not in container
+        assert "securityContext" not in container
+        assert "dev-shm" not in [v["name"] for v in pod_spec["volumes"]]

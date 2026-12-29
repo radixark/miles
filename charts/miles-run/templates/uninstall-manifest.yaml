@@ -24,13 +24,13 @@ data:
           labels:
             miles.radixark.io/uninstall-of: {{ .Release.Name | quote }}
         spec:
-          {{- include "miles-run.podDefaultsFor" (dict "context" . "gated" false "withoutPodAntiAffinity" true) | nindent 10 }}
+          {{- include "miles-run.podDefaultsFor" (dict "context" . "gated" false "withoutPodAntiAffinity" true "cpuOnly" true) | nindent 10 }}
           serviceAccountName: {{ include "miles-common.uninstallerServiceAccountName" . | quote }}
           restartPolicy: Never
           containers:
             - name: uninstall
-              image: {{ include "miles-common.image" . }}
-              imagePullPolicy: {{ .Values.infra.image.pullPolicy | quote }}
+              image: {{ include "miles-common.cpuImage" . }}
+              imagePullPolicy: {{ include "miles-common.cpuImagePullPolicy" . }}
               command:
                 - sh
                 - -c

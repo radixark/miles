@@ -151,9 +151,24 @@ Any path in `infra.yaml` — a `hostPath`, a `mountPath`, a `subPath`, `infra.pa
 name `${NAMESPACE}`, which the chart replaces with the namespace it is installed into.
 
 Where a device plugin hands pods the node's RDMA devices, name its resource in `infra.rdmaResource`
-(for example `rdma/hca_shared_devices_a`). Every pool pod that holds GPUs, and a workbench that holds
-GPUs, then asks for one; without it a pod has no `/dev/infiniband`, and Mooncake moves weights over
-TCP instead of RDMA without failing.
+(for example `rdma/hca_shared_devices_a`). Where the cluster exposes RDMA through Kubernetes
+Dynamic Resource Allocation (for example GKE DRANET), set `infra.rdmaResourceClaimTemplate`
+(for example `default-rdma`) instead. The two fields are mutually exclusive; every GPU pool pod,
+GPU `commandJob`, and GPU workbench attaches whichever one is configured. Without it a pod has no
+`/dev/infiniband`, and NCCL/Mooncake falls back to TCP.
+
+Two additional optional `infra` knobs support clusters with host RDMA libraries or small CPU nodes:
+
+- `volumes[].gpuOnly: true` and `infra.gpuCapabilities` (for example `["IPC_LOCK", "SYS_PTRACE"]`):
+  mount GPU-node-only host paths (such as `/home/kubernetes/bin/gib`) and add Linux capabilities only
+  on GPU pods so CPU pods do not fail on nodes that lack those host directories. `infra.paths.runsRoot`
+  may not live on a `gpuOnly` volume.
+- `infra.cpuImage`: optional lighter image (`repository`, `tag`, and optional `pullPolicy` /
+  `pullSecrets`) used by CPU-only pods (`orchestrator`, `mooncake-master`, `colocate-pairing`,
+  CPU `staticWorkers`, `uninstall`, CPU `commandJob`, and CPU-only `miles-workbench`). When left
+  empty (`{}`), every pod uses `infra.image`. A custom `cpuImage` must include `python` with Miles'
+  non-CUDA dependencies, `helm` and `kubectl` (for workbench and auto-uninstall), plus
+  `mooncake_master` or `sglang_router` if those components are enabled.
 
 `charts/miles-run/values.yaml` shows the full shape, and each chart's `values.schema.json` is the
 authoritative field list.

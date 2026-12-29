@@ -31,6 +31,20 @@ SHARED_INFRA_VARIANTS: list[list[str]] = [
         '{"name":"models","hostPath":{"path":"/models"},"mounts":[{"mountPath":"/models","readOnly":true}]},'
         '{"name":"scratch","emptyDir":{"medium":"Memory","sizeLimit":"8Gi"},"mounts":[{"mountPath":"/scratch"}]}]',
     ],
+    [
+        "--set",
+        "infra.rdmaResourceClaimTemplate=default-rdma",
+        "--set-json",
+        'infra.gpuCapabilities=["IPC_LOCK","SYS_PTRACE"]',
+        "--set-json",
+        'infra.cpuImage={"repository":"registry.local/miles-cpu","tag":"slim-v1",'
+        '"pullPolicy":"IfNotPresent","pullSecrets":["cpu-cred"]}',
+        "--set-json",
+        'infra.volumes=[{"name":"cluster-storage","hostPath":{"path":"/cluster-storage"},'
+        '"mounts":[{"mountPath":"/cluster-storage"}]},'
+        '{"name":"gib","hostPath":{"path":"/home/kubernetes/bin/gib"},'
+        '"mounts":[{"mountPath":"/usr/local/gib","readOnly":true}],"gpuOnly":true}]',
+    ],
 ]
 
 VARIANTS: dict[str, list[list[str]]] = {
@@ -38,6 +52,14 @@ VARIANTS: dict[str, list[list[str]]] = {
         *SHARED_INFRA_VARIANTS,
         ["--set", "rbac.create=false", "--set", "serviceAccount.name=preexisting"],
         ["--set", "rbac.leaderWorkerSets=false"],
+        [
+            "--set-string",
+            "resources.limits.nvidia\\.com/gpu=8",
+            "--set",
+            "infra.rdmaResourceClaimTemplate=default-rdma",
+            "--set-json",
+            'infra.gpuCapabilities=["IPC_LOCK"]',
+        ],
     ],
     "miles-run": [
         *SHARED_INFRA_VARIANTS,
@@ -54,6 +76,24 @@ VARIANTS: dict[str, list[list[str]]] = {
             "commandJob.name=convert",
             "--set",
             "commandJob.objectName=lint-convert",
+            "--set-json",
+            'commandJob.command=["bash"]',
+        ],
+        [
+            "--set",
+            "commandJob.enabled=true",
+            "--set",
+            "commandJob.name=convert-gpu",
+            "--set",
+            "commandJob.objectName=lint-convert-gpu",
+            "--set",
+            "commandJob.completions=2",
+            "--set",
+            "commandJob.gpusPerPod=8",
+            "--set",
+            "infra.rdmaResourceClaimTemplate=default-rdma",
+            "--set-json",
+            'infra.gpuCapabilities=["IPC_LOCK"]',
             "--set-json",
             'commandJob.command=["bash"]',
         ],
@@ -98,8 +138,26 @@ VARIANTS: dict[str, list[list[str]]] = {
 
 
 REJECTED_VARIANTS: dict[str, list[list[str]]] = {
-    "miles-workbench": [["--set", "infra.env.PYTHONPATH=/somewhere"]],
-    "miles-run": [["--set", "infra.env.PYTHONPATH=/somewhere"]],
+    "miles-workbench": [
+        ["--set", "infra.env.PYTHONPATH=/somewhere"],
+        [
+            "--set",
+            "infra.rdmaResource=rdma/hca_shared_devices_a",
+            "--set",
+            "infra.rdmaResourceClaimTemplate=default-rdma",
+        ],
+        ["--set", "infra.cpuImage.repository=registry.local/miles-cpu"],
+    ],
+    "miles-run": [
+        ["--set", "infra.env.PYTHONPATH=/somewhere"],
+        [
+            "--set",
+            "infra.rdmaResource=rdma/hca_shared_devices_a",
+            "--set",
+            "infra.rdmaResourceClaimTemplate=default-rdma",
+        ],
+        ["--set", "infra.cpuImage.repository=registry.local/miles-cpu"],
+    ],
 }
 
 

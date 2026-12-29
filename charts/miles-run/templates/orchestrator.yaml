@@ -45,13 +45,13 @@ spec:
         miles.radixark.io/restart-at: {{ . | quote }}
       {{- end }}
     spec:
-      {{- include "miles-run.podDefaults" . | nindent 6 }}
+      {{- include "miles-run.podDefaultsCpu" . | nindent 6 }}
       serviceAccountName: {{ .Values.run.objectNames.platformReadDelete | quote }}
       restartPolicy: Always
       containers:
         - name: orchestrator
           {{- $extraMounts := include "miles-run.uninstallManifestVolumeMount" . }}
-          {{- include "miles-run.containerDefaultsWith" (dict "context" . "extraMounts" $extraMounts) | nindent 10 }}
+          {{- include "miles-run.containerDefaultsWith" (dict "context" . "extraMounts" $extraMounts "cpuOnly" true) | nindent 10 }}
           command:
             - python
             - -m

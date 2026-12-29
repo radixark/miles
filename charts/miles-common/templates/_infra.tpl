@@ -3,8 +3,47 @@
 {{- printf "%s:%s" ($image.repository | default "") ($image.tag | default "") | quote }}
 {{- end }}
 
+{{- define "miles-common.cpuImage" -}}
+{{- $cpu := .Values.infra.cpuImage | default dict -}}
+{{- $image := .Values.infra.image | default dict -}}
+{{- if $cpu.repository -}}
+{{- $image = $cpu -}}
+{{- end -}}
+{{- printf "%s:%s" ($image.repository | default "") ($image.tag | default "") | quote }}
+{{- end }}
+
+{{- define "miles-common.cpuImagePullPolicy" -}}
+{{- $cpu := .Values.infra.cpuImage | default dict -}}
+{{- $base := .Values.infra.image | default dict -}}
+{{- if and $cpu.repository $cpu.pullPolicy -}}
+{{- $cpu.pullPolicy | quote }}
+{{- else -}}
+{{- $base.pullPolicy | quote }}
+{{- end -}}
+{{- end }}
+
 {{- define "miles-common.imagePullSecrets" -}}
 {{- with (.Values.infra.image | default dict).pullSecrets -}}
+imagePullSecrets:
+{{- range . }}
+  - name: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "miles-common.cpuImagePullSecrets" -}}
+{{- $cpu := .Values.infra.cpuImage | default dict -}}
+{{- $secrets := list -}}
+{{- if $cpu.repository -}}
+{{- if hasKey $cpu "pullSecrets" -}}
+{{- $secrets = $cpu.pullSecrets | default list -}}
+{{- else -}}
+{{- $secrets = (.Values.infra.image | default dict).pullSecrets | default list -}}
+{{- end -}}
+{{- else -}}
+{{- $secrets = (.Values.infra.image | default dict).pullSecrets | default list -}}
+{{- end -}}
+{{- with $secrets -}}
 imagePullSecrets:
 {{- range . }}
   - name: {{ . | quote }}
@@ -60,9 +99,16 @@ env:
 {{- $value | replace "${NAMESPACE}" .root.Release.Namespace -}}
 {{- end }}
 
+{{- define "miles-common.assertRdmaConfigValid" -}}
+{{- if and .Values.infra.rdmaResource .Values.infra.rdmaResourceClaimTemplate -}}
+{{- fail "infra.rdmaResource and infra.rdmaResourceClaimTemplate are mutually exclusive: set one for device-plugin RDMA or DRA RDMA, not both" -}}
+{{- end -}}
+{{- end }}
+
 {{- define "miles-common.assertInfraPathsResolve" -}}
-{{- $_ := include "miles-common.volumes" . -}}
-{{- $_ = include "miles-common.volumeMounts" . -}}
+{{- include "miles-common.assertRdmaConfigValid" . -}}
+{{- $_ := include "miles-common.volumesFor" (dict "context" . "includeGpuOnly" true) -}}
+{{- $_ = include "miles-common.volumeMountsFor" (dict "context" . "includeGpuOnly" true) -}}
 {{- $_ = include "miles-common.runsRoot" . -}}
 {{- end }}
 
@@ -73,8 +119,14 @@ env:
 {{- end }}
 
 {{- define "miles-common.volumes" -}}
-{{- $root := . -}}
-{{- range $volume := (.Values.infra.volumes | default list) }}
+{{- include "miles-common.volumesFor" (dict "context" . "includeGpuOnly" false) }}
+{{- end }}
+
+{{- define "miles-common.volumesFor" -}}
+{{- $root := .context -}}
+{{- $includeGpuOnly := .includeGpuOnly -}}
+{{- range $volume := ($root.Values.infra.volumes | default list) }}
+{{- if or $includeGpuOnly (not $volume.gpuOnly) }}
 {{- $source := $volume }}
 {{- with $volume.hostPath }}
 {{- $path := include "miles-common.interpolatePath" (dict "root" $root "field" (printf "infra.volumes[%s].hostPath.path" $volume.name) "value" .path) }}
@@ -82,6 +134,7 @@ env:
 {{- end }}
 - name: {{ $volume.name | quote }}
   {{- include "miles-common.volumeSource" $source | trim | nindent 2 }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -118,8 +171,14 @@ emptyDir:
 {{- end }}
 
 {{- define "miles-common.volumeMounts" -}}
-{{- $root := . -}}
-{{- range $volume := (.Values.infra.volumes | default list) }}
+{{- include "miles-common.volumeMountsFor" (dict "context" . "includeGpuOnly" false) }}
+{{- end }}
+
+{{- define "miles-common.volumeMountsFor" -}}
+{{- $root := .context -}}
+{{- $includeGpuOnly := .includeGpuOnly -}}
+{{- range $volume := ($root.Values.infra.volumes | default list) }}
+{{- if or $includeGpuOnly (not $volume.gpuOnly) }}
 {{- range $index, $mount := ($volume.mounts | default list) }}
 - name: {{ $volume.name | quote }}
   mountPath: {{ include "miles-common.mountPath" (dict "root" $root "volume" $volume "index" $index "mount" $mount) | quote }}
@@ -129,6 +188,7 @@ emptyDir:
   {{- if $mount.readOnly }}
   readOnly: true
   {{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -164,6 +224,9 @@ emptyDir:
 {{- if hasKey $effectiveVolume "emptyDir" }}
 {{- fail (printf "infra.paths.runsRoot is %s, which the emptyDir volume %s mounted at %s provides: an emptyDir belongs to a single pod, so the launcher, the orchestrator and every worker would each write into a directory of their own and no run would ever report a verdict" $runsRoot $effectiveVolume.name $effectiveMountPath) }}
 {{- end }}
+{{- if $effectiveVolume.gpuOnly }}
+{{- fail (printf "infra.paths.runsRoot is %s, which the gpuOnly volume %s mounted at %s provides: CPU pods such as the orchestrator and workbench do not mount gpuOnly volumes, so runsRoot must live on a shared volume" $runsRoot $effectiveVolume.name $effectiveMountPath) }}
+{{- end }}
 {{- if get $effective "readOnly" }}
 {{- fail (printf "infra.paths.runsRoot is %s, which the read-only mount %s provides: every run writes its state, values and exit file there, and this mount shadows any writable one it nests under" $runsRoot $effectiveMountPath) }}
 {{- end }}
@@ -174,4 +237,31 @@ emptyDir:
        chart decides which of its pods get it. */ -}}
 {{- define "miles-common.addRdmaLimit" -}}
 {{- $_ := set .resources "limits" (merge (dict .rdmaResource 1) (deepCopy (.resources.limits | default dict))) }}
+{{- end }}
+
+{{- /* Pod-level Kubernetes DRA ResourceClaimTemplate reference for RDMA devices (e.g. GKE DRANET). */ -}}
+{{- define "miles-common.rdmaResourceClaims" -}}
+{{- with .Values.infra.rdmaResourceClaimTemplate }}
+resourceClaims:
+  - name: rdma
+    resourceClaimTemplateName: {{ . | quote }}
+{{- end }}
+{{- end }}
+
+{{- /* Attaches the pod-level DRA RDMA claim to .resources.claims, in place. */ -}}
+{{- define "miles-common.addRdmaClaim" -}}
+{{- $claims := deepCopy (.resources.claims | default list) }}
+{{- $_ := set .resources "claims" (append $claims (dict "name" "rdma")) }}
+{{- end }}
+
+{{- /* Optional Linux capabilities for GPU containers (e.g. IPC_LOCK for RDMA memory registration). */ -}}
+{{- define "miles-common.gpuSecurityContext" -}}
+{{- with .Values.infra.gpuCapabilities }}
+securityContext:
+  capabilities:
+    add:
+    {{- range . }}
+      - {{ . | quote }}
+    {{- end }}
+{{- end }}
 {{- end }}

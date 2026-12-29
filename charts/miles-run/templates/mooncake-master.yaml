@@ -35,11 +35,11 @@ spec:
       labels:
         {{- include "miles-run.labels" $labels | nindent 8 }}
     spec:
-      {{- include "miles-run.podDefaults" . | nindent 6 }}
+      {{- include "miles-run.podDefaultsCpu" . | nindent 6 }}
       restartPolicy: Always
       containers:
         - name: mooncake-master
-          {{- include "miles-run.containerDefaults" . | nindent 10 }}
+          {{- include "miles-run.containerDefaultsCpu" . | nindent 10 }}
           command:
             - mooncake_master
             - --rpc_port

@@ -6,6 +6,8 @@ infra:
     tag: dev
     pullPolicy: Always
     pullSecrets: []
+  # Optional lighter image for CPU-only pods. Empty ({}) falls back to infra.image.
+  cpuImage: {}
   volumes:
     - name: cluster-storage
       hostPath:
@@ -23,6 +25,11 @@ infra:
   # Extended resource that hands a pod the node's RDMA devices, e.g. rdma/hca_shared_devices_a;
   # every pool pod that holds GPUs asks for one. Empty on a cluster whose pods need none.
   rdmaResource: ""
+  # Kubernetes DRA ResourceClaimTemplate name for RDMA devices (e.g. GKE DRANET default-rdma).
+  # Mutually exclusive with rdmaResource; empty when DRA RDMA is not used.
+  rdmaResourceClaimTemplate: ""
+  # Optional Linux capabilities added to GPU containers (e.g. ["IPC_LOCK", "SYS_PTRACE"]).
+  gpuCapabilities: []
   scheduling:
     nodeSelector: {}
     tolerations: []
