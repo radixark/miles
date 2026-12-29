@@ -168,13 +168,15 @@ class TestValidateRayMooncakeStoreLayout:
         monkeypatch.setattr(megatron_arguments, "get_device_arch_version", lambda: 10)
 
     @staticmethod
-    def _pgs(gpu_ids: list[int], *, local_gpu_ids: list[int] | None = None) -> dict[str, PlacementGroupInfo]:
+    def _pgs(gpu_ids: list[int], *, masks: list[str] | None = None) -> dict[str, PlacementGroupInfo]:
         return {
             "actor": PlacementGroupInfo(
                 pg="pg-sentinel",
                 pg_reordered_bundle_indices=list(range(len(gpu_ids))),
                 pg_reordered_gpu_ids=gpu_ids,
-                pg_reordered_local_gpu_ids=local_gpu_ids if local_gpu_ids is not None else gpu_ids,
+                pg_reordered_visibility=(
+                    [{"CUDA_VISIBLE_DEVICES": mask} for mask in masks] if masks else [{} for _ in gpu_ids]
+                ),
             )
         }
 
@@ -280,15 +282,23 @@ class TestValidateRayMooncakeStoreLayout:
             "2",
         )
         # Both nodes expose physical GPUs 4..7 via CUDA_VISIBLE_DEVICES=4,5,6,7 -> local_gpu_ids 0..3 each.
-        masked_pgs = self._pgs([4, 5, 6, 7, 4, 5, 6, 7], local_gpu_ids=[0, 1, 2, 3, 0, 1, 2, 3])
+        masked_pgs = self._pgs([4, 5, 6, 7, 4, 5, 6, 7], masks=["4,5,6,7"] * 8)
         assert validate_ray_mooncake_store_layout(
             two_4gpu_args, specs=self._trainer_specs(two_4gpu_args), pgs=masked_pgs
         ) == (2, 1)
 
         # Three nodes with [0,1] (CVD=0,1), [2,3] (CVD=2,3), [0,1,2,3] (CVD=0,1,2,3): cell 0 holds 2 LOCAL_RANK=0 segments!
-        hetero_pgs = self._pgs([0, 1, 2, 3, 0, 1, 2, 3], local_gpu_ids=[0, 1, 0, 1, 0, 1, 2, 3])
+        hetero_pgs = self._pgs([0, 1, 2, 3, 0, 1, 2, 3], masks=["0,1"] * 2 + ["2,3"] * 2 + ["0,1,2,3"] * 4)
         with pytest.raises(AssertionError, match="--mooncake-replica-num 3 or more"):
             validate_ray_mooncake_store_layout(two_4gpu_args, specs=self._trainer_specs(two_4gpu_args), pgs=hetero_pgs)
+
+    def test_trainer_mask_overrides_node_visibility_only_for_trainer_slots(self) -> None:
+        args = self._all_args(
+            replica_num=2, extra=("--train-env-vars", '{"CUDA_VISIBLE_DEVICES":"4,5,6,7,8,9,10,11"}')
+        )
+        # Each trainer's GPU 4 maps to LOCAL_RANK 0. Rollout GPU 12 is outside that mask.
+        pgs = self._pgs(list(range(4, 12)) * 2 + [12])
+        assert validate_ray_mooncake_store_layout(args, specs=self._trainer_specs(args), pgs=pgs) == (2, 1)
 
     def test_partially_occupied_node_missing_local_rank_zero_is_refused(self) -> None:
         """On unmasked nodes only GPU 0 gets LOCAL_RANK=0, so a second node starting at GPU 4 leaves only one segment."""
@@ -314,7 +324,7 @@ class TestValidateRayMooncakeStoreLayout:
             "--mooncake-replica-num",
             "2",
         )
-        pgs = self._pgs([0, 1, 2, 3, 4, 5, 6, 7], local_gpu_ids=[0, 1, 2, 3, 4, 5, 6, 7])
+        pgs = self._pgs([0, 1, 2, 3, 4, 5, 6, 7])
 
         with pytest.raises(AssertionError, match="leaves no store segment outside a lost trainer cell"):
             validate_ray_mooncake_store_layout(args, specs=self._trainer_specs(args), pgs=pgs)

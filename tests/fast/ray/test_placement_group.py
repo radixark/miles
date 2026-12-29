@@ -377,7 +377,7 @@ class TestCreatePlacementGroups:
 
         monkeypatch.setattr(placement_group_module, "_create_placement_group", _fake_create)
 
-    def test_mooncake_probe_keeps_local_ranks_aligned_with_rank_sorted_bundles(self, monkeypatch):
+    def test_mooncake_probe_keeps_visibility_aligned_with_rank_sorted_bundles(self, monkeypatch):
         # Node rank reverses IP order. On the first node physical GPU 4 is LOCAL_RANK 0.
         pg = MagicMock()
         monkeypatch.setattr(placement_group_module, "placement_group", lambda *a, **kw: pg)
@@ -386,9 +386,9 @@ class TestCreatePlacementGroups:
         monkeypatch.setattr(placement_group_module.ray, "kill", lambda actor: None)
         probe = MagicMock()
         probe.options.return_value.remote.return_value.get_ip_and_gpu_id.remote.side_effect = [
-            ("10.0.0.1", "1", 0, 0),
-            ("10.0.0.2", "0", 5, 1),
-            ("10.0.0.2", "0", 4, 0),
+            ("10.0.0.1", "1", 0, {}),
+            ("10.0.0.2", "0", 5, {"CUDA_VISIBLE_DEVICES": "4,5"}),
+            ("10.0.0.2", "0", 4, {"CUDA_VISIBLE_DEVICES": "4,5"}),
         ]
         monkeypatch.setattr(placement_group_module, "InfoActor", probe)
 
@@ -397,7 +397,7 @@ class TestCreatePlacementGroups:
         assert info.resource == "GPU"
         assert info.pg_reordered_bundle_indices == [2, 1, 0]
         assert info.pg_reordered_gpu_ids == [4, 5, 0]
-        assert info.pg_reordered_local_gpu_ids == [0, 1, 0]
+        assert info.pg_reordered_visibility == [{"CUDA_VISIBLE_DEVICES": "4,5"}] * 2 + [{}]
 
     def test_each_role_views_the_shared_pg_from_its_own_offset(self, monkeypatch):
         """Roles share one placement group; the critic reuses the actor slice and rollout starts after it."""
