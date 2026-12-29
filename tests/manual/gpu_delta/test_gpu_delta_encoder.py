@@ -667,13 +667,17 @@ def test_streaming_publisher_propagates_worker_failure_and_drains_without_deadlo
 
 def test_default_stream_encoder_roundtrips_batch_h2d_threshold(monkeypatch):
     """GPU_DELTA_ENCODER_USE_DEFAULT_STREAM=1 must bypass cuMemcpyBatchAsync on the legacy stream."""
-    import torch
-
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     monkeypatch.setenv("GPU_DELTA_ENCODER_USE_DEFAULT_STREAM", "1")
-    enc = gpu_delta_encoder.GpuBatchEncoder(device=torch.device("cuda:0"))
+    codec = "bitcomp-zstd"
+    enc = gpu_delta_encoder.GpuBatchEncoder(torch.device("cuda", torch.cuda.current_device()), codec=codec)
     assert enc.stream.cuda_stream == 0
-    tensors = [torch.full((2 * 1024 * 1024,), i & 0xFF, dtype=torch.uint8, pin_memory=True) for i in range(16)]
-    encoded = enc.encode_device(tensors)
-    assert len(encoded) == 16
+    old = [np.full(2 * 1024 * 1024, i & 0xFF, dtype=np.uint8) for i in range(16)]
+    current = [np.full(2 * 1024 * 1024, (i + 7) & 0xFF, dtype=np.uint8) for i in range(16)]
+    pairs = [(_pinned(before), _pinned(after)) for before, after in zip(old, current, strict=True)]
+    results = enc.finish_device(enc.encode_device(pairs))
+    assert len(results) == 16
+    for index, (frames, payload, outer, _changed, _metrics) in enumerate(results):
+        np.testing.assert_array_equal(_decode(frames, payload, outer, old[index], codec), current[index])
+    enc.clear_host_slab()
