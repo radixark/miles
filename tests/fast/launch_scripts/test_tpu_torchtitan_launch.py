@@ -86,7 +86,7 @@ class TestSubHostEngines:
         assert _flag(tokens, "--update-weight-transfer-mode") == "custom"
         assert (
             _flag(tokens, "--custom-weight-transfer-protocol-path")
-            == "tpu_weight_sync.integrations.miles.ici:UpdateWeightIci"
+            == "tpu_weight_sync.integrations.miles.ici.UpdateWeightIci"
         )
 
     def test_one_tp4_server_is_the_default_and_pins_no_rendezvous_port(

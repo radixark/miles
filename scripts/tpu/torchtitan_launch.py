@@ -57,7 +57,7 @@ _ONE_CHIP = _Layout(trainer_devices=1, engine_devices=1, topology="1,1,1,2")
 _OPD = _Layout(trainer_devices=2, engine_devices=4, topology="2,2,1,2", teacher_devices=2)
 # TpuPlatform.weight_transfer_modes; the launcher does not import torch_tpu to read it
 WEIGHT_TRANSFER_MODE = "custom"
-WEIGHT_TRANSFER_PROTOCOL_PATH = "tpu_weight_sync.integrations.miles.ici:UpdateWeightIci"
+WEIGHT_TRANSFER_PROTOCOL_PATH = "tpu_weight_sync.integrations.miles.ici.UpdateWeightIci"
 
 
 @dataclass(frozen=True)

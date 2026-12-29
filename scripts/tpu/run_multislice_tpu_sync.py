@@ -753,7 +753,7 @@ def train(args: ScriptArgs) -> None:
     )
     tpu_sync_args = (
         "--update-weight-transfer-mode custom "
-        "--custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden:UpdateWeightTpuSync "
+        "--custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync "
         f"--update-weight-engine-request-timeout {args.weight_update_timeout} "
         f"--update-weights-timeout {args.effective_update_weights_timeout} "
         f"--tpu-sync-parallelism {args.tpu_sync_parallelism} "
