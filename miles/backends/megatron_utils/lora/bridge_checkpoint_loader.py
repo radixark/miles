@@ -13,6 +13,7 @@ from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.fp8_utils import is_float8tensor
 from megatron.core.optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer import param_group_identifier_keys
 from megatron.core.utils import unwrap_model
 
 from miles.backends.megatron_utils.lora.utils import (
@@ -265,14 +266,46 @@ class MegatronBridgeCheckpointLoader:
         run_hyperparameters = [
             {k: v for k, v in g.items() if k not in ("params", "step")} for g in self._optimizer.param_groups
         ]
+        _adopt_run_schedule_bounds(_saved_param_groups(state), run_groups=self._optimizer.param_groups)
         try:
             self._optimizer.load_state_dict(state)
         except KeyError as exc:
-            # the DistributedOptimizer matches param groups by (wd_mult, lr_mult, is_expert_parallel,
-            # is_decoupled_lr) and raises a bare KeyError of the missing key
+            # the DistributedOptimizer matches param groups by param_group_identifier_keys and raises a bare
+            # KeyError of the missing key
             raise ValueError(f"{path} has no optimizer param group {exc} of this run's; pass --no-load-optim") from exc
         for group, hyperparameters in zip(self._optimizer.param_groups, run_hyperparameters, strict=True):
             group.update(hyperparameters)
+
+
+# The bounds of the lr and weight decay schedules. The run owns them, and a newer Megatron also pairs param groups by
+# them (param_group_identifier_keys).
+_SCHEDULE_BOUND_KEYS = ("max_lr", "min_lr", "start_wd", "end_wd")
+
+
+def _saved_param_groups(state: dict) -> list[dict]:
+    """The param groups of an optimizer's loaded state. A ChainedOptimizer of several keys each one's by its index."""
+    states = [state] if "optimizer" in state else list(state.values())
+    return [group for sub_state in states for group in sub_state["optimizer"]["param_groups"]]
+
+
+def _adopt_run_schedule_bounds(saved_groups: list[dict], *, run_groups: list[dict]) -> None:
+    """Gives each saved param group the schedule bounds of the run's group it loads into.
+
+    Megatron pairs a saved group with the live one of the same param_group_identifier_keys. Where those carry the
+    schedule bounds, a source trained at another peak lr would pair with no group of this run's. Here the groups
+    pair by the rest of the keys. A saved group with no single counterpart keeps its bounds, for Megatron to pair.
+    """
+
+    def identity(group: dict) -> tuple:
+        return tuple(group.get(key) for key in param_group_identifier_keys if key not in _SCHEDULE_BOUND_KEYS)
+
+    run_groups_by_identity: dict[tuple, list[dict]] = {}
+    for group in run_groups:
+        run_groups_by_identity.setdefault(identity(group), []).append(group)
+    for group in saved_groups:
+        counterparts = run_groups_by_identity.get(identity(group), [])
+        if len(counterparts) == 1:
+            group.update({key: counterparts[0][key] for key in _SCHEDULE_BOUND_KEYS if key in counterparts[0]})
 
 
 def _assert_reshardable_optimizer_state(path: Path, metadata: dict) -> None:
