@@ -1,6 +1,5 @@
 import asyncio
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -39,9 +38,6 @@ class _LegacyGenerateState:
     def __init__(self) -> None:
         self.aborted = False
         self.semaphore = asyncio.Semaphore(1)
-
-    def dp_rank_context(self) -> AbstractContextManager[None]:
-        return nullcontext()
 
 
 async def _no_op(*args, **kwargs) -> None:

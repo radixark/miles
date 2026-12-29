@@ -924,7 +924,9 @@ class _RecordingWeightUpdater:
     def verify_engine_version(self, rollout_engines: list[Any], *, weight_version: int) -> None:
         pass
 
-    def update_weights(self, weight_version: int, export_dir: str | None = None) -> None:
+    def update_weights(
+        self, weight_version: int, export_dir: str | None = None, kv_offloaded_cell_ids: frozenset[str] = frozenset()
+    ) -> None:
         assert self.active_receiver_pool is not None
         self.update_weights_calls += 1
 
@@ -978,6 +980,21 @@ def test_disaggregated_weight_sync_reads_host_backup_only_when_asleep(
     assert worker._get_actor_weights() == (host_weights if asleep else device_weights)
     assert worker.weights_backuper.get.call_count == int(asleep)
     assert worker._named_actor_weights.call_count == int(not asleep)
+
+
+@pytest.mark.parametrize("offload_train", [False, True])
+def test_colocated_lora_reads_memory_saver_backup_only_when_offloaded(
+    actor_module: Any, monkeypatch: pytest.MonkeyPatch, offload_train: bool
+) -> None:
+    worker = _weight_update_worker(actor_module, monkeypatch)
+    worker.args.colocate = True
+    worker.args.offload_train = offload_train
+    worker.args.offload_train_target = "cpu"
+    worker.with_ref = False
+    worker.with_opd_teacher = False
+    monkeypatch.setattr(actor_module, "is_lora_enabled", lambda _args: True)
+
+    assert worker._weight_sync_reads_tms_backup is offload_train
 
 
 @pytest.mark.parametrize("offload_train", [False, True])

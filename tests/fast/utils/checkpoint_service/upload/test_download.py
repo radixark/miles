@@ -113,6 +113,7 @@ class TestResolveRemoteLoad:
             **{
                 "load": "s3://bucket/run",
                 "load_download_dir": str(tmp_path / "dl"),
+                "load_download_range_concurrency": None,
                 "critic_load": None,
                 "save": None,
                 "critic_save": None,
@@ -123,13 +124,67 @@ class TestResolveRemoteLoad:
 
     def test_a_remote_load_becomes_the_downloaded_checkpoint_root(self, tmp_path, monkeypatch):
         store = _remote_with_steps(tmp_path, 4)
-        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier: store)
+        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
         args = self._args(tmp_path)
 
         resolve_remote_load(args)
 
         assert args.load == str(tmp_path / "dl" / "step_000000004" / "save")
         assert args.critic_load is None
+
+    def test_load_download_range_concurrency_is_forwarded_to_open_object_store(self, tmp_path, monkeypatch):
+        store = _remote_with_steps(tmp_path, 4)
+        opened_calls = []
+
+        def fake_open(uri, *, retrier, download_range_concurrency=None):
+            opened_calls.append((uri, download_range_concurrency))
+            return store
+
+        monkeypatch.setattr(download, "open_object_store", fake_open)
+        args = self._args(tmp_path, load_download_range_concurrency=128)
+
+        resolve_remote_load(args)
+
+        assert opened_calls == [("s3://bucket/run", 128)]
+
+    @pytest.mark.parametrize(
+        "overrides, message",
+        [
+            (
+                {"load": None, "load_download_dir": None, "load_download_range_concurrency": 64},
+                "--load-download-range-concurrency is only used with an s3:// --load",
+            ),
+            (
+                {"load": "/local/ckpt", "load_download_dir": None, "load_download_range_concurrency": 64},
+                "--load-download-range-concurrency is only used with an s3:// --load",
+            ),
+            (
+                {"load": "gs://bucket/run", "load_download_range_concurrency": 64},
+                "--load-download-range-concurrency is only supported for s3://",
+            ),
+            (
+                {"load_download_range_concurrency": 0},
+                "--load-download-range-concurrency must be a positive integer",
+            ),
+            (
+                {"load_download_range_concurrency": -4},
+                "--load-download-range-concurrency must be a positive integer",
+            ),
+            (
+                {"load_download_range_concurrency": True},
+                "--load-download-range-concurrency must be a positive integer",
+            ),
+        ],
+        ids=["no-load", "local-load", "gcs-load", "zero", "negative", "bool"],
+    )
+    def test_invalid_or_misplaced_load_download_range_concurrency_is_refused(
+        self, tmp_path, monkeypatch, overrides, message
+    ):
+        """A silent no-op on local/GCS loads or a non-positive concurrency must fail before opening a store."""
+        monkeypatch.setattr(download, "open_object_store", lambda *_, **__: pytest.fail("opened store"))
+
+        with pytest.raises(ValueError, match=message):
+            resolve_remote_load(self._args(tmp_path, **overrides))
 
     def test_a_remote_load_needs_a_download_dir(self, tmp_path):
         with pytest.raises(ValueError, match="--load-download-dir"):
@@ -146,7 +201,7 @@ class TestResolveRemoteLoad:
         """The run saves that step again; its manifest or a tombstone would refuse the upload forever."""
         store = _remote_with_steps(tmp_path, 0, 1)
         store.objects[read_remote_manifest(store, 1)["files"]["save"][0]["key"]] = b"corrupt"
-        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier: store)
+        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
 
         resolve_remote_load(self._args(tmp_path, save_upload_uri="s3://bucket/run/"))
 
@@ -167,7 +222,7 @@ class TestResolveRemoteLoad:
                 "download_file",
                 lambda key, path: path.write_bytes(b"torn") if "step_000000001" in key else download_file(key, path),
             )
-        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier: store)
+        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
 
         with pytest.raises(ValueError, match="leases it" if cause == "leased" else "remote copy is intact"):
             resolve_remote_load(self._args(tmp_path, save_upload_uri="s3://bucket/run/"))
@@ -185,7 +240,7 @@ class TestResolveRemoteLoad:
         store = _remote_with_steps(tmp_path, 0, 1, 2)
         store.objects[read_remote_manifest(store, 2)["files"]["save"][0]["key"]] = b"corrupt"
         store.objects[tombstone_key(1)] = b""
-        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier: store)
+        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
 
         with pytest.raises(ValueError, match=r"newer steps \[1\]"):
             resolve_remote_load(self._args(tmp_path, save_upload_uri="s3://bucket/run"))
@@ -194,7 +249,7 @@ class TestResolveRemoteLoad:
 
     def test_resuming_an_older_step_into_the_same_uri_is_refused_before_training(self, tmp_path, monkeypatch):
         store = _remote_with_steps(tmp_path, 0, 1)
-        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier: store)
+        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
 
         with pytest.raises(ValueError, match=r"newer steps \[1\] \(committed or pruned\) again"):
             resolve_remote_load(self._args(tmp_path, save_upload_uri="s3://bucket/run", ckpt_step=0))

@@ -156,3 +156,16 @@ def test_qwen3_5_gdn_hosts_name_the_linear_attn_block(tmp_path):
     assert naming.block_prefix(layer, qkv, ["in_proj_qkv"]) == "model.language_model.layers.1.linear_attn."
     out_proj = _weight(layer, "self_attention__linear_attn__out_proj__weight")
     assert naming.block_prefix(layer, out_proj, ["out_proj"]) == "model.language_model.layers.1.linear_attn."
+
+
+def test_plain_torch_hosts_are_named_at_their_local_shape():
+    """Qwen3.8-Next / Qwen4 run their GDN through plain nn.Linear hosts, which carry no MCore TP marker."""
+    layer = nn.Module()
+    layer.layer_number = 1
+    layer.self_attention = nn.Module()
+    layer.self_attention.linear_attn = nn.Module()
+    layer.self_attention.linear_attn.in_proj_z = nn.Linear(8, 6, bias=False)
+    naming = ConverterNaming(_GQA_ARGS, "qwen4_exp", tp_size=2, is_hf_name=_ANY)
+
+    weight = layer.self_attention.linear_attn.in_proj_z.weight
+    assert naming.block_prefix(layer, weight, ["in_proj_z"]) == "model.language_model.layers.0.linear_attn."

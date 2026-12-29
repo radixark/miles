@@ -10,7 +10,7 @@
 # release for the current arch picked from TARGETARCH — WHEELS_TAG_X86 on amd64,
 # WHEELS_TAG_ARM64 on arm64.
 
-ARG SGLANG_IMAGE_TAG=v1.0.0
+ARG SGLANG_IMAGE_TAG=v1.0.1
 FROM lmsysorg/sglang:${SGLANG_IMAGE_TAG} AS sglang
 
 # ======================================== Arguments =============================================
@@ -38,9 +38,8 @@ WORKDIR /root/
 
 # ======================================== Apt dependencies =============================================
 
-RUN apt update
-# ethtool for network diagnostics
-RUN apt install -y nvtop rsync dnsutils ethtool tmux
+# ethtool for network diagnostics; wget for older Ray/KubeRay exec readiness probes
+RUN apt update && apt install -y nvtop rsync dnsutils ethtool tmux wget
 
 # nccl-tests for diagnostics
 RUN git clone https://github.com/NVIDIA/nccl-tests.git /tmp/nccl-tests && \
@@ -85,21 +84,15 @@ RUN pip install /tmp/wheels/flash_attn-*.whl
 # re-runs @torch.library.custom_op("flash_attn_3::...") and double-registers.
 RUN pip install /tmp/wheels/flash_attn_3-*.whl
 
+# FlashAttention-4 (flash_attn.cute), with its backward: the FSDP backend's --attn-implementation flash_attention_4,
+# the Inkling attention ops and the Qwen3.5 vision tower on SM100 import it. The lmsysorg/sglang v0.5.23 base
+# installed this version; v1.0.0 instead vendors its own fork inside SGLang, which has no backward. Its dependencies
+# (nvidia-cutlass-dsl, quack-kernels, apache-tvm-ffi, torch-c-dlpack-ext) come with the base image.
+RUN pip install --no-deps flash-attn-4==4.0.0b37
+
 RUN pip install git+https://github.com/ISEEKYAN/mbridge.git@89eb10887887bc74853f89a4de258c0702932a1c --no-deps
 
-# fla 0.5.2 computes BK = triton.next_power_of_2(K) inside a @triton.jit KDA kernel, which this triton
-# rejects at the first GLM-5.3-Flash trainer forward. Fixed upstream by
-# https://github.com/fla-org/flash-linear-attention/pull/1108; drop the patch once a release has it.
-# fla 0.5.2 computes short-conv row offsets (row * D) in int32, which wraps once T * D >= 2**31: GLM-5.3-Flash KDA
-# (D = 3 * 64 * 128 = 24576) reads and writes out of bounds from row 87382 on. Fixed upstream in
-# flash-linear-attention 0.6.0; drop the patch with the bump.
-COPY docker/patch/fla_kda_hoist_next_power_of_2.patch /tmp/fla_kda_hoist_next_power_of_2.patch
-COPY docker/patch/fla_conv_int64_row_offsets.patch /tmp/fla_conv_int64_row_offsets.patch
-RUN pip install flash-linear-attention==0.5.2 && \
-    FLA_DIR=$(python3 -c 'import importlib.util; print(importlib.util.find_spec("fla").submodule_search_locations[0])') && \
-    patch --fuzz=0 -p1 -d "$FLA_DIR" < /tmp/fla_kda_hoist_next_power_of_2.patch && \
-    patch --fuzz=0 -p1 -d "$FLA_DIR" < /tmp/fla_conv_int64_row_offsets.patch && \
-    rm /tmp/fla_kda_hoist_next_power_of_2.patch /tmp/fla_conv_int64_row_offsets.patch
+RUN pip install flash-linear-attention==0.6.2
 # required for DeepSeek V4
 RUN pip install tilelang==0.1.14 apache-tvm-ffi==0.1.11
 # TileLang fp16 256-bit store fix on Blackwell: https://github.com/tile-ai/tilelang/pull/3158. Drop with TileLang > 0.1.14.
@@ -121,12 +114,14 @@ RUN pip install -v --no-deps --no-build-isolation "git+https://github.com/QwenLM
 # lspci, which a build host does not have, hence pciutils and the explicit target. Its setup.py
 # also stamps the wall clock into the version, so metadata and wheel builds that straddle a
 # second boundary disagree and pip rejects the wheel; pin the stamp for a deterministic version.
-RUN apt-get update && apt-get install -y --no-install-recommends pciutils && rm -rf /var/lib/apt/lists/* && \
+# Retry the two network reads once without repeating the build or changing either revision.
+RUN retry_once() { "$@" || { sleep 10 && "$@"; }; } && \
+    apt-get update && apt-get install -y --no-install-recommends pciutils && rm -rf /var/lib/apt/lists/* && \
     git init -q /tmp/DeepSelect && cd /tmp/DeepSelect && \
     git remote add origin https://github.com/deepseek-ai/DeepSelect.git && \
-    git fetch --depth 1 origin 0f03b68748b304863fdf0181a11458d04ae533a9 && \
+    retry_once git fetch --depth 1 origin 0f03b68748b304863fdf0181a11458d04ae533a9 && \
     git checkout -q 0f03b68748b304863fdf0181a11458d04ae533a9 && \
-    git submodule update --init --depth 1 csrc/3rdparty/cutlass && \
+    retry_once git submodule update --init --depth 1 csrc/3rdparty/cutlass && \
     sed -i 's/^datetime_rev = .*/datetime_rev = "0"/' setup.py && \
     DEEP_SELECT_BUILD_TARGET_PLATFORM=CUDA MAX_JOBS=${MAX_JOBS:-32} pip install --no-build-isolation . && \
     rm -rf /tmp/DeepSelect
@@ -208,7 +203,8 @@ RUN TMS_CUDA_MAJOR=$(python3 -c "import torch; print(torch.version.cuda.split('.
 RUN pip install "nvidia-modelopt[torch]>=0.37.0" --no-build-isolation
 RUN pip install git+https://github.com/radixark/Megatron-Bridge.git@a0c6d6e09b0bd4d208c2d936608319d5ab456d87 --no-deps --no-build-isolation
 RUN pip install megatron-energon --no-deps
-RUN pip install multi-storage-client --no-deps
+RUN --mount=type=bind,source=docker/install-msc.sh,target=/tmp/install-msc.sh \
+    bash /tmp/install-msc.sh
 
 # torchtitan backend: pinned to the v0.4.0 release commit because torchtitan tracks
 # torch nightly and its model/adapter layouts move; --no-deps keeps its torch and
@@ -222,6 +218,12 @@ RUN pip install "spmd_types==0.3.1" "torch_remat==0.2.2" "torch_checkpointing==0
 
 COPY requirements.txt /tmp/requirements.txt
 RUN rm -rf /usr/lib/python3/dist-packages/jwt /usr/lib/python3/dist-packages/PyJWT* && pip install -r /tmp/requirements.txt
+RUN --mount=type=bind,source=docker/install_checkpoint_upload.py,target=/tmp/install_checkpoint_upload.py \
+    --mount=type=bind,source=setup.py,target=/tmp/setup.py \
+    python3 /tmp/install_checkpoint_upload.py /tmp/setup.py
+
+# CUDA 13 nvCOMP C library required by packages/miles-gpu-delta (installed here so PR images carry it before merge).
+RUN pip install --no-deps "nvidia-libnvcomp-cu13==6.0.0.12"
 
 # The apt copy shadows the pip one in ldconfig and the loader interleaves the two,
 # so transformer_engine gets a mixed set of libcudnn sub-libraries. The packages are
@@ -259,12 +261,13 @@ RUN bash /tmp/install-kube-tools.sh "${TARGETARCH}" && rm -f /tmp/install-kube-t
 # ====================================== Install main package ============================================
 
 ARG MILES_COMMIT=main
-# the dashboard plugin is installed only when MILES_COMMIT already has it
+# the dashboard and gpu-delta plugins are installed only when MILES_COMMIT already has them
 RUN git clone https://github.com/radixark/miles.git /root/miles && \
     cd /root/miles && \
     git checkout ${MILES_COMMIT} && \
     pip install -e . --no-deps && \
-    if [ -d packages/miles-dashboard ]; then pip install -e packages/miles-dashboard --no-deps; fi
+    if [ -d packages/miles-dashboard ]; then pip install -e packages/miles-dashboard --no-deps; fi && \
+    if [ -d packages/miles-gpu-delta ]; then pip install -e packages/miles-gpu-delta --no-deps; fi
 
 # int4 fake-quant extension (source: miles/kernels/quant/int4_fake)
 RUN pip install /tmp/wheels/fake_int4_quant_cuda-*.whl
@@ -335,7 +338,8 @@ RUN rm -rf /tmp/wheels
 # ==================== Image smoke check ====================
 # The image must import its OpenTelemetry SDK as built: the dev images of 2026-12-04/05 shipped
 # opentelemetry-api 1.46 with sdk 1.45, which fails Ray's dashboard and with it `ray start`, and nothing caught it.
-RUN python3 -c "import opentelemetry.sdk.metrics, opentelemetry.sdk.trace"
+RUN python3 -c "import opentelemetry.sdk.metrics, opentelemetry.sdk.trace, \
+    miles.utils.checkpoint_service.upload.s3_store, miles.utils.checkpoint_service.upload.gcs_store"
 
 # The cu130 sglang base ships its baked Rust toolchain outside the default PATH.
 ENV PATH="/root/.cargo/bin:${PATH}"

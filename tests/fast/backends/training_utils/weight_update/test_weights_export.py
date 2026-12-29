@@ -14,7 +14,13 @@ from tests.fast.backends.training_utils.weight_update.test_dist_weight_update_li
 
 from miles.backends.training_utils.weight_update import weights_export
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
-from miles.backends.training_utils.weight_update.weights_export import WeightsExport, WeightsExportWriter
+from miles.backends.training_utils.weight_update.weights_export import (
+    EngineWeightsWriter,
+    WeightsExport,
+    WeightsExportWriter,
+    finish_engine_weights_export,
+    validate_engine_weights_export_args,
+)
 
 _UPDATER_MODULE = "miles.backends.training_utils.weight_update.updater"
 
@@ -168,6 +174,13 @@ class TestMerge:
             "b": "f1",
         }
 
+    def test_merge_keeps_the_format_and_refuses_shares_in_two_formats(self):
+        delta = WeightsExport(state="saved", files={"owner-0": "owner-0.bin"}, error=None, format="delta")
+
+        assert WeightsExport.merge([delta, delta]).format == "delta"
+        with pytest.raises(ValueError):
+            WeightsExport.merge([delta, WeightsExport(state="saved", files={}, error=None)])
+
 
 class TestUpdaterExport:
     def _update(self, updater, export_dir):
@@ -241,34 +254,6 @@ class TestUpdaterExport:
         export = updater.finalize_weights_export(str(tmp_path), wait=True)
         assert export.state == "failed" and "engine unreachable" in export.error
 
-    @pytest.mark.parametrize(
-        "iterator_change",
-        [
-            pytest.param({"placement": WeightUpdatePlacement(gather_pp=False)}, id="partial-gather"),
-            # each rank holds only its own experts, though the placement says full gather
-            pytest.param({"yields_rank_local_experts": True}, id="rank-local-experts"),
-        ],
-    )
-    def test_an_unsupported_export_fails_as_a_value_and_the_update_still_runs(self, tmp_path, iterator_change):
-        """A raise inside the update would be retried on every alive trainer cell and kill each one."""
-        updater = _make_updater(_make_engines([]))
-        updater._hf_weight_iterator.iter_hf_weights.return_value = iter(_buckets())
-        for name, value in iterator_change.items():
-            setattr(updater._hf_weight_iterator, name, value)
-
-        assert self._update(updater, str(tmp_path))
-
-        export = updater.finalize_weights_export(str(tmp_path), wait=True)
-        assert export.state == "failed" and export.error
-        assert not list(tmp_path.iterdir())
-
-    def test_a_lora_update_is_never_exported(self):
-        """A LoRA update streams adapter tensors, which do not form an HF checkpoint."""
-        updater = _make_updater(_make_engines([]))
-        updater.is_lora = True
-
-        assert "LoRA" in updater._export_refusal()
-
     def test_a_kept_result_never_answers_for_another_export(self, tmp_path):
         """Shard names repeat across exports, so an older export's file map would look valid for the new one."""
         (tmp_path / "step_1").mkdir()
@@ -293,3 +278,220 @@ def test_a_failed_host_copy_fails_the_export_without_raising_into_the_update(tmp
 
     export = writer.poll(wait=True)
     assert export.state == "failed" and "out of host memory" in export.error
+
+
+class _RecordingWriter(EngineWeightsWriter):
+    """A protocol's own format: it writes from what the protocol already holds, not from the update's buckets."""
+
+    consumes_buckets = False
+
+    def __init__(self, path) -> None:
+        self.path = path
+        self.calls: list = []
+
+    def add(self, index, bucket) -> None:
+        self.calls.append(("add", index))
+
+    def close(self, *, failed=None) -> None:
+        self.calls.append(("close", failed))
+
+    def poll(self, *, wait: bool) -> WeightsExport:
+        return WeightsExport(state="saved", files={"owner-0": "owner-0.bin"}, error=None, format="delta")
+
+
+class TestExportFormat:
+    def _update(self, updater, export_dir):
+        return TestUpdaterExport()._update(updater, export_dir)
+
+    def test_a_protocol_format_exports_through_the_protocol_writer_without_materializing(self, tmp_path):
+        """A rank that sends nothing must not convert the buckets for a writer that never reads them."""
+        updater = _make_updater(_make_engines([]), save_engine_weights_interval=1, save_engine_weights_format="delta")
+        updater.protocol.is_sender = False
+        writers = []
+        updater.protocol.engine_weights_writer = (
+            lambda export_dir, export_format: writers.append((export_format, _RecordingWriter(export_dir)))
+            or writers[-1][1]
+        )
+        updater._hf_weight_iterator.iter_hf_weights.return_value = iter(_buckets())
+
+        assert self._update(updater, str(tmp_path))
+
+        ((export_format, writer),) = writers
+        assert export_format == "delta" and writer.calls[-1] == ("close", None)
+        assert updater._hf_weight_iterator.iter_hf_weights.call_args.kwargs["materialize"] is False
+        assert updater.finalize_weights_export(str(tmp_path), wait=True).format == "delta"
+
+    @pytest.mark.parametrize(
+        "iterator_change",
+        [
+            pytest.param({"placement": WeightUpdatePlacement(gather_pp=False)}, id="partial-gather"),
+            # each rank holds only its own experts, though the placement says full gather
+            pytest.param({"yields_rank_local_experts": True}, id="rank-local-experts"),
+        ],
+    )
+    def test_an_hf_export_the_placement_cannot_produce_refuses_to_build_the_trainer(self, iterator_change):
+        """Every export would fail: a long run would otherwise commit every step without its engine weights."""
+        with pytest.raises(ValueError, match="--save-engine-weights-interval"):
+            _make_updater(_make_engines([]), save_engine_weights_interval=1, **iterator_change)
+
+    def test_the_placement_is_checked_only_when_the_run_exports(self):
+        _make_updater(_make_engines([]), placement=WeightUpdatePlacement(gather_pp=False))
+
+    def test_a_protocol_format_is_not_held_to_the_hf_placement(self):
+        _make_updater(
+            _make_engines([]),
+            save_engine_weights_interval=1,
+            save_engine_weights_format="delta",
+            placement=WeightUpdatePlacement(gather_pp=False),
+        )
+
+
+class TestSpreadPlacementExport:
+    """A spread placement yields each tensor on one rank only: that rank writes it, whatever its bucket index."""
+
+    def test_each_rank_writes_every_bucket_it_yields(self, tmp_path):
+        shares = []
+        for rank, buckets in enumerate((_buckets()[:2], _buckets()[2:])):
+            writer = WeightsExportWriter(tmp_path, rank=rank, world_size=2, split_by_index=False)
+            for index, bucket in enumerate(buckets):
+                writer.add(index, bucket)
+            writer.close()
+            shares.append(writer.poll(wait=True))
+
+        export = WeightsExport.merge(shares)
+
+        assert export.state == "saved"
+        assert set(export.files) == {name for bucket in _buckets() for name, _ in bucket}
+
+    def test_the_updater_builds_and_writes_own_buckets_for_a_spread_placement(self, tmp_path):
+        updater = _make_updater(
+            _make_engines([]),
+            save_engine_weights_interval=1,
+            placement=WeightUpdatePlacement(gather_pp=False, gather_ep=False, spread_across_replicas=True),
+        )
+        updater._hf_weight_iterator.iter_hf_weights.return_value = iter(_buckets())
+
+        assert TestUpdaterExport()._update(updater, str(tmp_path))
+
+        assert updater._weights_export._split_by_index is False
+        assert updater.finalize_weights_export(str(tmp_path), wait=True).state == "saved"
+
+
+class TestFinishExport:
+    def test_an_hf_export_gets_its_index_and_a_protocol_format_does_not(self, tmp_path):
+        hf_dir, delta_dir = tmp_path / "hf", tmp_path / "delta"
+        export = _export(hf_dir, world_size=1)
+        delta_dir.mkdir()
+        (delta_dir / "owner-0.bin").write_bytes(b"x")
+        delta = WeightsExport(state="saved", files={"owner-0": "owner-0.bin"}, error=None, format="delta")
+
+        assert finish_engine_weights_export(hf_dir, export) is None
+        assert finish_engine_weights_export(delta_dir, delta) is None
+
+        assert (hf_dir / "model.safetensors.index.json").is_file()
+        assert not (delta_dir / "model.safetensors.index.json").exists()
+
+    @pytest.mark.parametrize(
+        "export, error",
+        [
+            (None, "no export ran"),
+            (WeightsExport(state="failed", files={}, error="disk full"), "disk full"),
+            (WeightsExport(state="saved", files={}, error=None), "wrote no files"),
+        ],
+    )
+    def test_a_failed_export_is_removed_and_says_why(self, tmp_path, export, error):
+        (tmp_path / "weights").mkdir()
+
+        assert error in finish_engine_weights_export(tmp_path / "weights", export)
+        assert not (tmp_path / "weights").exists()
+
+
+def _export_args(tmp_path, **overrides) -> SimpleNamespace:
+    return SimpleNamespace(
+        **{
+            "save_engine_weights_interval": 2,
+            "save_engine_weights_format": "hf",
+            "save_interval": 2,
+            "update_weights_interval": 1,
+            "hf_checkpoint": str(tmp_path),
+            "lora_rank": 0,
+            "lora_adapter_path": None,
+            "debug_train_only": False,
+            "load_debug_rollout_data": None,
+            "debug_rollout_only": False,
+            "debug_skip_weight_update": False,
+            "colocate": True,
+            "update_weight_transfer_mode": "broadcast",
+            "custom_weight_transfer_protocol_path": None,
+            "http_lora_ship": "path",
+            "train_backend": "megatron",
+            "custom_checkpointer_path": None,
+            "megatron_config": None,
+            **overrides,
+        }
+    )
+
+
+class TestExportArgs:
+    @pytest.mark.parametrize(
+        "overrides, message",
+        [
+            ({"save_engine_weights_interval": 0}, "must be positive"),
+            ({"save_engine_weights_interval": 3}, "multiple of --save-interval"),
+            (
+                {"save_engine_weights_interval": 2, "update_weights_interval": 4},
+                "multiple of --update-weights-interval",
+            ),
+        ],
+    )
+    def test_an_interval_off_the_save_and_update_cadence_is_refused(self, tmp_path, overrides, message):
+        """An export step that is not a saved step, or has no weight update, would never be written."""
+        with pytest.raises(ValueError, match=message):
+            validate_engine_weights_export_args(_export_args(tmp_path, **overrides))
+
+    @pytest.mark.parametrize("hf_checkpoint", [None, "Qwen/Qwen3-4B"])
+    def test_an_export_needs_a_local_hf_checkpoint(self, tmp_path, hf_checkpoint):
+        """The export copies its config and tokenizer next to the weights so an engine can start from it."""
+        with pytest.raises(ValueError, match="must be a local directory"):
+            validate_engine_weights_export_args(_export_args(tmp_path, hf_checkpoint=hf_checkpoint))
+
+    @pytest.mark.parametrize(
+        "overrides, flag",
+        [
+            ({"debug_train_only": True}, "--debug-train-only"),
+            ({"load_debug_rollout_data": "rollout_{}.pt"}, "--load-debug-rollout-data"),
+            ({"debug_rollout_only": True}, "--debug-rollout-only"),
+            ({"debug_skip_weight_update": True}, "--debug-skip-weight-update"),
+        ],
+    )
+    def test_an_export_is_refused_without_weight_updates(self, tmp_path, overrides, flag):
+        """Without a weight update the export of a step would never be written."""
+        with pytest.raises(ValueError, match=flag):
+            validate_engine_weights_export_args(_export_args(tmp_path, **overrides))
+
+    @pytest.mark.parametrize("backend", ["fsdp", "torchtitan"])
+    def test_the_default_checkpointer_exports_only_beside_megatron_steps(self, tmp_path, backend):
+        """It writes iter_N/weights; FSDP saves rollout N into iter_{N+1} and torchtitan under its own tree."""
+        with pytest.raises(ValueError, match=f"--train-backend {backend} keeps its steps elsewhere"):
+            validate_engine_weights_export_args(_export_args(tmp_path, train_backend=backend))
+        validate_engine_weights_export_args(
+            _export_args(tmp_path, train_backend=backend, custom_checkpointer_path="checkpoint_service.plugin")
+        )
+
+    def test_the_default_checkpointer_exports_only_beside_its_own_iter_dirs(self, tmp_path):
+        """--megatron-config trainers save under <save>/trainers/<trainer_id>, not beside iter_N/weights."""
+        with pytest.raises(ValueError, match="--megatron-config trainers save under"):
+            validate_engine_weights_export_args(_export_args(tmp_path, megatron_config="trainers.yaml"))
+
+    def test_a_lora_run_is_refused(self, tmp_path):
+        """A LoRA update streams the adapter, so the export would hold the base weights without it."""
+        with pytest.raises(ValueError, match="LoRA"):
+            validate_engine_weights_export_args(_export_args(tmp_path, lora_rank=8))
+
+    def test_a_format_the_protocol_does_not_write_is_refused(self, tmp_path):
+        with pytest.raises(ValueError, match="--save-engine-weights-format 'delta'"):
+            validate_engine_weights_export_args(_export_args(tmp_path, save_engine_weights_format="delta"))
+
+    def test_a_supported_run_and_a_run_without_exports_pass(self, tmp_path):
+        validate_engine_weights_export_args(_export_args(tmp_path))
+        validate_engine_weights_export_args(_export_args(tmp_path, save_engine_weights_interval=None))
