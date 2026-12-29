@@ -1,5 +1,9 @@
 """Tests for miles.utils.audit_utils.event_logger.checkpoint."""
 
+import errno
+import os
+import shutil
+import stat
 from argparse import Namespace
 from pathlib import Path
 
@@ -95,6 +99,143 @@ class TestSnapshotRestoreRoundtrip:
 
         with pytest.raises(AssertionError, match="absent-events"):
             event_logger_checkpoint.snapshot(_args(event_dir=tmp_path / "absent-events"), directory=directory)
+
+
+def _refuse(path, *args, **kwargs) -> None:
+    raise OSError(524, "Unknown error 524", str(path))
+
+
+@pytest.fixture
+def mount_that_refuses_extended_attributes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An NFS mount that an object store backs: every file and folder has an attribute that can be read and not set.
+    The set fails with errno 524, the kernel's own "not supported", which shutil does not pass over."""
+    monkeypatch.setattr(os, "listxattr", lambda path=None, *, follow_symlinks=True: ["user.example"])
+    monkeypatch.setattr(os, "getxattr", lambda path, attribute, *, follow_symlinks=True: b"value")
+    monkeypatch.setattr(os, "setxattr", _refuse)
+
+
+@pytest.fixture
+def private_log(tmp_path: Path) -> Path:
+    """A log that only its owner can read, written under a umask that would give a new file more than that."""
+    previous = os.umask(0o022)
+    try:
+        log = tmp_path / "private-log"
+        (log / "workers").mkdir(parents=True)
+        for file in (log / "main.jsonl", log / "workers" / "0.jsonl"):
+            file.write_text(f"{file.name}\n")
+            file.chmod(0o600)
+            os.utime(file, (1_000_000_000, 1_000_000_000))
+        for folder in (log / "workers", log):
+            folder.chmod(0o700)
+        yield log
+    finally:
+        os.umask(previous)
+
+
+def _assert_private_log(copy: Path) -> None:
+    files = (copy / "main.jsonl", copy / "workers" / "0.jsonl")
+    assert [file.read_text() for file in files] == ["main.jsonl\n", "0.jsonl\n"]
+    assert {stat.S_IMODE(file.stat().st_mode) for file in files} == {0o600}
+    assert {stat.S_IMODE(folder.stat().st_mode) for folder in (copy, copy / "workers")} == {0o700}
+
+
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="the platform has no extended attributes")
+@pytest.mark.usefixtures("mount_that_refuses_extended_attributes")
+class TestAMountThatRefusesExtendedAttributes:
+    def test_copytree_fails_on_the_mount(self, tmp_path: Path, private_log: Path) -> None:
+        """The stand-in is the fault: shutil.copytree copies the bytes and then fails for every file and folder."""
+        with pytest.raises(shutil.Error) as failure:
+            shutil.copytree(private_log, tmp_path / "copy")
+
+        assert len(failure.value.args[0]) == 4
+
+    def test_snapshot_copies_the_log_with_its_permission_bits(self, tmp_path: Path, private_log: Path) -> None:
+        directory = tmp_path / "published" / "debug_events"
+
+        event_logger_checkpoint.snapshot(_args(event_dir=private_log), directory=directory)
+
+        _assert_private_log(directory)
+
+    def test_restore_copies_the_log_back_with_its_permission_bits(self, tmp_path: Path, private_log: Path) -> None:
+        ckpt = tmp_path / "ckpt"
+        snapshot = compute_rollout_checkpoint_dir(ckpt, rollout_id=3) / event_logger_checkpoint.SNAPSHOT_DIRNAME
+        snapshot.parent.mkdir(parents=True)
+        private_log.rename(snapshot)
+        _write_tracker(ckpt, "3")
+
+        event_logger_checkpoint.restore(_args(event_dir=tmp_path / "events", load=ckpt))
+
+        _assert_private_log(tmp_path / "events")
+
+    def test_another_error_of_the_metadata_fails_the_copy(
+        self, tmp_path: Path, private_log: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the mount's own refusal is passed over: a log with a part of its metadata lost must not be saved.
+        What the failed copy leaves on the disk still has the permission bits of the log."""
+
+        def fail(path, *args, **kwargs) -> None:
+            raise OSError(errno.EIO, "Input/output error", str(path))
+
+        monkeypatch.setattr(os, "setxattr", fail)
+        directory = tmp_path / "published" / "debug_events"
+
+        with pytest.raises(OSError):
+            event_logger_checkpoint.snapshot(_args(event_dir=private_log), directory=directory)
+
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        assert {stat.S_IMODE(file.stat().st_mode) for file in directory.rglob("*.jsonl")} == {0o600}
+
+
+class TestTheCopyIsCopytreesCopyWhereTheMountAllowsIt:
+    def test_snapshot_copies_the_times_and_the_permission_bits(self, tmp_path: Path, private_log: Path) -> None:
+        directory = tmp_path / "published" / "debug_events"
+
+        event_logger_checkpoint.snapshot(_args(event_dir=private_log), directory=directory)
+
+        times = (directory / "main.jsonl").stat()  # before a read of the copy, which can move its access time
+        assert (times.st_atime, times.st_mtime) == (1_000_000_000, 1_000_000_000)
+        _assert_private_log(directory)
+
+    def test_snapshot_refuses_a_directory_that_exists(self, tmp_path: Path, private_log: Path) -> None:
+        """A second save into the same directory must not mix two logs."""
+        directory = tmp_path / "published" / "debug_events"
+        directory.mkdir(parents=True)
+
+        with pytest.raises(FileExistsError):
+            event_logger_checkpoint.snapshot(_args(event_dir=private_log), directory=directory)
+
+    def test_snapshot_copies_what_a_link_points_to(self, tmp_path: Path, private_log: Path) -> None:
+        (private_log / "linked.jsonl").symlink_to(private_log / "main.jsonl")
+        (private_log / "linked-workers").symlink_to(private_log / "workers", target_is_directory=True)
+        directory = tmp_path / "published" / "debug_events"
+
+        event_logger_checkpoint.snapshot(_args(event_dir=private_log), directory=directory)
+
+        assert not (directory / "linked.jsonl").is_symlink()
+        assert (directory / "linked.jsonl").read_text() == "main.jsonl\n"
+        assert not (directory / "linked-workers").is_symlink()
+        assert (directory / "linked-workers" / "0.jsonl").read_text() == "0.jsonl\n"
+
+    def test_a_destination_inside_the_log_is_not_copied_into_itself(self, private_log: Path) -> None:
+        event_logger_checkpoint.snapshot(_args(event_dir=private_log), directory=private_log / "copy")
+
+        assert sorted(path.name for path in (private_log / "copy").iterdir()) == ["main.jsonl", "workers"]
+
+    def test_a_copy_that_fails_leaves_its_folder_with_the_bits_of_the_source(
+        self, tmp_path: Path, private_log: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A copy that fails at a file still gives its folder the permission bits of the log's folder."""
+
+        def fail(src, dst, **kwargs) -> None:
+            raise OSError(errno.EIO, "Input/output error", str(dst))
+
+        monkeypatch.setattr(shutil, "copyfile", fail)
+        directory = tmp_path / "published" / "debug_events"
+
+        with pytest.raises(OSError):
+            event_logger_checkpoint.snapshot(_args(event_dir=private_log), directory=directory)
+
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
 
 
 def _assert_moved_aside(tmp_path: Path, events: Path, *, stale: str) -> None:
