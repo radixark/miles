@@ -216,8 +216,9 @@ class TestDispose:
 
         assert disposed == ["train", "eval", "sweep"]
 
+    @pytest.mark.parametrize("analysis_fails", [False, True])
     async def test_dispose_closes_rollout_http_clients_on_their_owning_loops(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, analysis_fails: bool
     ) -> None:
         """Rollout clients live on both the actor loop and AsyncLoopThread; dispose closes all of them before exit."""
         monkeypatch.setattr(http_utils, "_http_clients", {})
@@ -261,8 +262,20 @@ class TestDispose:
 
         try:
             bg_client = await asyncio.wrap_future(bg.submit(_open_on_bg()))
-            await executor.dispose()
-            assert disposed == ["train", "eval", "sweep"]
+            if analysis_fails:
+
+                def fail_analysis(_args):
+                    raise RuntimeError("analysis failed")
+
+                monkeypatch.setattr(rollout_executor_module.event_analyzer, "run_analysis_from_args", fail_analysis)
+                with pytest.raises(RuntimeError, match="analysis failed"):
+                    await executor.dispose()
+                assert disposed == ["train"]
+                assert http_utils._http_clients == {}
+                assert local_client.is_closed and bg_client.is_closed
+            else:
+                await executor.dispose()
+                assert disposed == ["train", "eval", "sweep"]
         finally:
             bg.loop.call_soon_threadsafe(bg.loop.stop)
             bg._thread.join(timeout=5.0)

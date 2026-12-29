@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import ipaddress
 import json
 import logging
@@ -31,11 +32,12 @@ _CONNECT_ATTEMPT_TIMEOUT_SECONDS = 1.0
 _CONNECT_RETRY_INTERVAL_SECONDS = 0.5
 _LARGE_JSON_DECODE_THRESHOLD_BYTES = 65536
 _ROLLOUT_JSON_SERIALIZE = partial(json.dumps, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-# Raise aiohttp's 8,190-byte per-line/per-field parser limits to 100 KiB (httpcore's
-# AsyncHTTP11Connection.MAX_INCOMPLETE_EVENT_SIZE caps the whole header block at 100 KiB, so this
-# is no stricter than httpx) so responses with large headers still parse and expose x-should-retry.
-# Pure parser validation cap; does not pre-allocate per connection.
+# Keep large fields and gateway metadata readable so _post can see x-should-retry.
+# aiohttp added the separate 128-header limit and max_headers option in 3.13.4.
 _ROLLOUT_MAX_HEADER_BYTES = 102400
+_ROLLOUT_HEADER_OPTIONS = (
+    {"max_headers": 512} if "max_headers" in inspect.signature(aiohttp.ClientSession).parameters else {}
+)
 # Match httpx's default 5 s keepalive_expiry and miles/rollout/session/server.py's client TCPConnector
 # keepalive_timeout=5 (aligned with SGLang's default 5 s uvicorn timeout_keep_alive).
 _ROLLOUT_KEEPALIVE_TIMEOUT_SECONDS = 5.0
@@ -45,6 +47,10 @@ class ResponseDecodeError(ValueError):
     """Decoder failures are permanent unless the decoder explicitly allows retry."""
 
     retryable = False
+
+
+class _ResponseHeaderLimitError(httpx.RemoteProtocolError, ResponseDecodeError):
+    """Keep the HTTP error contract and prevent replay by both _post and the Ray fallback."""
 
 
 def _rebuild_http_status_error(
@@ -275,6 +281,10 @@ def _map_aiohttp_transport_errors(method: str, url: str):
     except aiohttp.ClientHttpProxyError as exc:
         raise httpx.ProxyError(str(exc), request=httpx.Request(method, url)) from exc
     except aiohttp.ClientError as exc:
+        # aiohttp discards the response headers on overflow, including any no-retry signal.
+        # It exposes no distinct exception type for this parser limit.
+        if isinstance(exc, aiohttp.ClientResponseError) and exc.message == "Too many headers received":
+            raise _ResponseHeaderLimitError(str(exc), request=httpx.Request(method, url)) from exc
         raise httpx.ReadError(str(exc), request=httpx.Request(method, url)) from exc
 
 
@@ -396,6 +406,9 @@ class _AiohttpRolloutClient:
         if max_connections < 1:
             raise ValueError(f"max_connections must be >= 1, got {max_connections}")
         self._max_connections = max_connections
+        # TCPConnector can reuse an idle connection before checking the global limit.
+        # Count in-flight requests across origins, including the entire streaming body.
+        self._request_slots = asyncio.Semaphore(max_connections)
         self._session: aiohttp.ClientSession | None = None
         self._closed = False
         # Cache environment proxy resolution per (scheme, netloc), matching httpx's per-client
@@ -442,36 +455,42 @@ class _AiohttpRolloutClient:
                 json_serialize=_ROLLOUT_JSON_SERIALIZE,
                 max_line_size=_ROLLOUT_MAX_HEADER_BYTES,
                 max_field_size=_ROLLOUT_MAX_HEADER_BYTES,
+                **_ROLLOUT_HEADER_OPTIONS,
             )
         return self._session
+
+    @asynccontextmanager
+    async def _open_response(self, method: str, url: str, *, json: Any, headers: dict[str, str] | None):
+        async with self._request_slots:
+            session = self._ensure_session()
+            proxy, proxy_auth = self._resolve_proxy(url)
+            # Pass proxy_auth despite aiohttp 3.14's DeprecationWarning (same as session/server.py):
+            # in aiohttp 3.x, proxy_headers only applies to HTTPS CONNECT tunnels and drops
+            # Proxy-Authorization on plain HTTP proxies.
+            with _map_aiohttp_transport_errors(method, url):
+                async with session.request(
+                    method,
+                    url,
+                    json=json,
+                    headers=headers,
+                    allow_redirects=False,
+                    proxy=proxy,
+                    proxy_auth=proxy_auth,
+                ) as resp:
+                    yield resp
 
     async def _request(
         self, method: str, url: str, *, json: Any = None, headers: dict[str, str] | None = None
     ) -> _AiohttpResponse:
-        session = self._ensure_session()
-        proxy, proxy_auth = self._resolve_proxy(url)
-        with _map_aiohttp_transport_errors(method, url):
-            # Pass proxy_auth despite aiohttp 3.14's DeprecationWarning (same as session/server.py):
-            # in aiohttp 3.x, proxy_headers only applies to HTTPS CONNECT tunnels and drops
-            # Proxy-Authorization on plain HTTP proxies.
-            async with session.request(
-                method,
-                url,
-                json=json,
-                headers=headers,
-                allow_redirects=False,
-                proxy=proxy,
-                proxy_auth=proxy_auth,
-            ) as resp:
-                content = await resp.read()
-                return _AiohttpResponse(
-                    method=method,
-                    url=url,
-                    status_code=resp.status,
-                    headers=resp.headers,
-                    raw_headers=resp.raw_headers,
-                    content=content,
-                )
+        async with self._open_response(method, url, json=json, headers=headers) as resp:
+            return _AiohttpResponse(
+                method=method,
+                url=url,
+                status_code=resp.status,
+                headers=resp.headers,
+                raw_headers=resp.raw_headers,
+                content=await resp.read(),
+            )
 
     async def post(self, url: str, *, json: Any = None, headers: dict[str, str] | None = None) -> _AiohttpResponse:
         return await self._request("POST", url, json=json, headers=headers)
@@ -490,22 +509,8 @@ class _AiohttpRolloutClient:
 
     @asynccontextmanager
     async def stream(self, method: str, url: str, *, json: Any = None, headers: dict[str, str] | None = None):
-        session = self._ensure_session()
-        proxy, proxy_auth = self._resolve_proxy(url)
-        with _map_aiohttp_transport_errors(method, url):
-            # Pass proxy_auth despite aiohttp 3.14's DeprecationWarning (same as session/server.py):
-            # in aiohttp 3.x, proxy_headers only applies to HTTPS CONNECT tunnels and drops
-            # Proxy-Authorization on plain HTTP proxies.
-            async with session.request(
-                method,
-                url,
-                json=json,
-                headers=headers,
-                allow_redirects=False,
-                proxy=proxy,
-                proxy_auth=proxy_auth,
-            ) as resp:
-                yield _AiohttpStreamResponse(method=method, url=url, resp=resp)
+        async with self._open_response(method, url, json=json, headers=headers) as resp:
+            yield _AiohttpStreamResponse(method=method, url=url, resp=resp)
 
     async def aclose(self) -> None:
         self._closed = True

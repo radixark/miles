@@ -1213,6 +1213,87 @@ class TestAiohttpRolloutClient:
         finally:
             await runner.cleanup()
 
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_warm_connection_waits_for_other_origin_at_global_limit(self, streaming: bool) -> None:
+        """A cached connection to A cannot bypass the single slot held by a request to B."""
+        busy = asyncio.Event()
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        async def handle_a(request: web.Request) -> web.Response:
+            return web.json_response({"origin": "a"})
+
+        async def handle_b(request: web.Request) -> web.StreamResponse:
+            response = web.StreamResponse()
+            await response.prepare(request)
+            await response.write(b'{"origin":')
+            busy.set()
+            await release.wait()
+            await response.write(b'"b"}')
+            return response
+
+        app_a, app_b = web.Application(), web.Application()
+        app_a.router.add_post("/", handle_a)
+        app_b.router.add_post("/", handle_b)
+        runner_a, url_a = await self._start_server(app_a)
+        runner_b, url_b = await self._start_server(app_b)
+        try:
+            async with asyncio.timeout(5), http_utils._AiohttpRolloutClient(max_connections=1) as client:
+                await client.post(url_a, json={})
+                session = client._ensure_session()
+
+                async def reuse_a():
+                    started.set()
+                    return await http_utils._post(
+                        client, url_a, {}, max_retries=1, response_decoder=None if streaming else _decode_json
+                    )
+
+                async with asyncio.TaskGroup() as tasks:
+                    first = tasks.create_task(
+                        http_utils._post(
+                            client, url_b, {}, max_retries=1, response_decoder=_decode_json if streaming else None
+                        )
+                    )
+                    await busy.wait()
+                    # Observe dispatch after the second task runs to its first suspension, without a timing race.
+                    with patch.object(session, "request", wraps=session.request) as send:
+                        second = tasks.create_task(reuse_a())
+                        await started.wait()
+                        send.assert_not_called()
+                    release.set()
+                assert first.result() == {"origin": "b"}
+                assert second.result() == {"origin": "a"}
+        finally:
+            release.set()
+            await runner_a.cleanup()
+            await runner_b.cleanup()
+
+    async def test_cancelled_stream_releases_slot(self) -> None:
+        decoding = asyncio.Event()
+
+        async def handle(request: web.Request) -> web.Response:
+            return web.json_response({"ok": True})
+
+        async def stall(response):
+            decoding.set()
+            await asyncio.Future()
+
+        app = web.Application()
+        app.router.add_post("/", handle)
+        runner, url = await self._start_server(app)
+        try:
+            async with asyncio.timeout(5), http_utils._AiohttpRolloutClient(max_connections=1) as client:
+                task = asyncio.create_task(http_utils._post(client, url, {}, max_retries=1, response_decoder=stall))
+                try:
+                    await decoding.wait()
+                finally:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                assert await http_utils._post(client, url, {}, max_retries=1) == {"ok": True}
+        finally:
+            await runner.cleanup()
+
     async def test_json_serialization_matches_httpx_compact_utf8_and_rejects_nan(self) -> None:
         """Matches httpx's compact non-ASCII JSON encoding and allow_nan=False contract."""
         received_bodies: list[bytes] = []
@@ -1430,6 +1511,47 @@ class TestAiohttpRolloutClient:
             assert get_calls() == 1
             assert exc_info.value.response.headers.get(NO_RETRY_HEADER) == "false"
             assert len(exc_info.value.response.headers["X-Large"]) == header_len
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("header_count", [129, 513])
+    async def test_many_headers_never_replay_post(self, streaming: bool, header_count: int, monkeypatch) -> None:
+        async def no_wait(_: float) -> None:
+            pass
+
+        monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+        fields = b"".join(f"X-Tag-{i}: 1\r\n".encode() for i in range(header_count - 3))
+        response = (
+            b"HTTP/1.1 502 Bad Gateway\r\n"
+            + fields
+            + b"Content-Length: 12\r\nConnection: close\r\nx-should-retry: false\r\n\r\nbackend lost"
+        )
+        server, port, calls, _ = await self._start_raw_tcp_server(response)
+        try:
+            async with http_utils._AiohttpRolloutClient(max_connections=1) as client:
+                with pytest.raises(httpx.HTTPError) as error:
+                    await http_utils._post(
+                        client,
+                        f"http://127.0.0.1:{port}/generate",
+                        {},
+                        max_retries=2,
+                        response_decoder=_decode_json if streaming else None,
+                    )
+            assert calls() == 1
+            if header_count > 512 and "max_headers" in inspect.signature(http_utils.aiohttp.ClientSession).parameters:
+                assert isinstance(error.value, httpx.RemoteProtocolError)
+                # The distributed path must still recognize the permanent decode failure after Ray serialization.
+                task_error = ray.exceptions.RayTaskError("do_post", str(error.value), error.value)
+                cause = ray.exceptions.RayTaskError.from_bytes(task_error.to_bytes()).as_instanceof_cause()
+                assert isinstance(cause, http_utils.ResponseDecodeError)
+                assert not cause.retryable
+            else:
+                assert isinstance(error.value, httpx.HTTPStatusError)
+                assert error.value.response.status_code == 502
+                assert error.value.response.headers[NO_RETRY_HEADER] == "false"
+                assert error.value.response.text == "backend lost"
         finally:
             server.close()
             await server.wait_closed()
