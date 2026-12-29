@@ -33,6 +33,7 @@ from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupCo
 from miles.backends.torchtitan_utils.arguments import build_torchtitan_parser
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
+from miles.backends.training_utils.weight_update.protocols.broadcast import UpdateWeightFromDistributed
 from miles.router.backend import RouterKind
 from miles.utils import arguments as arguments_module
 from miles.utils.args.configs.router import RouterConfig
@@ -57,6 +58,7 @@ from miles.utils.arguments import (
     _validate_deploy_component,
     _validate_fused_lm_head_lora_targets,
     _validate_rematerialize_param_from_master_weight,
+    check_pd_weight_update,
     get_miles_extra_args_provider,
     hf_validate_args,
     miles_validate_args,
@@ -439,7 +441,7 @@ class TestExternalRolloutValidation:
 
     def test_the_external_pd_router_flag_is_accepted_with_external_engines(self):
         """This is the only channel external PD has, so the guard must not close it."""
-        args = self._parse(EXTERNAL_ARGS + ["--rollout-external-router-pd"])
+        args = self._parse(EXTERNAL_ARGS + ["--rollout-external-router-pd", "--pause-generation-mode", "in_place"])
 
         miles_validate_args(args)
 
@@ -447,7 +449,7 @@ class TestExternalRolloutValidation:
 
     def test_the_same_args_stay_legal_on_an_internal_run(self):
         """The guards are about the combination, so each half alone must keep working."""
-        args = self._parse(["--prefill-num-servers", "1", "--num-rollout", "1"])
+        args = self._parse(["--prefill-num-servers", "1", "--num-rollout", "1", "--pause-generation-mode", "in_place"])
 
         miles_validate_args(args)
 
@@ -1154,6 +1156,63 @@ class TestClusterBackend:
         args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--use-distributed-post"])
 
         with pytest.raises(AssertionError, match="--use-distributed-post"):
+            miles_validate_args(args)
+
+    def test_a_colocated_kubernetes_run_defaults_to_same_pod(self):
+        """The previous path is unmaintained, so a run lands on it only by naming it."""
+        args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--colocate"])
+
+        miles_validate_args(args)
+
+        assert args.kubernetes_colocate_mode == "same-pod"
+
+    @pytest.mark.parametrize(
+        "backend_args", [["--cluster-backend", "ray", "--colocate"], ["--cluster-backend", "kubernetes"]]
+    )
+    def test_refuses_a_colocate_mode_where_it_has_no_effect(self, backend_args: list[str]):
+        """Only a colocated Kubernetes run reads the mode; elsewhere it would be a silent no-op."""
+        args = self._parse([*backend_args, "--num-rollout", "1", "--kubernetes-colocate-mode", "pairing"])
+
+        with pytest.raises(AssertionError, match="--kubernetes-colocate-mode pairing"):
+            miles_validate_args(args)
+
+    def test_a_debug_rollout_only_run_drops_the_colocate_mode_with_colocate(self):
+        """That run has no trainer to share gpus with, and its command line is the training run's plus one flag."""
+        args = self._parse(
+            [
+                "--cluster-backend",
+                "kubernetes",
+                "--num-rollout",
+                "1",
+                "--colocate",
+                "--kubernetes-colocate-mode",
+                "same-pod",
+                "--debug-rollout-only",
+            ]
+        )
+
+        miles_validate_args(args)
+
+        assert (args.colocate, args.kubernetes_colocate_mode) == (False, None)
+
+    @pytest.mark.parametrize("mode_args", [[], ["--kubernetes-colocate-mode", "same-pod"]])
+    def test_refuses_a_same_pod_run_that_heals_trainer_cells(self, mode_args: list[str]):
+        """Its engines run inside the trainer's pods, so a healed trainer cell would take live engines with it."""
+        args = self._parse(
+            [
+                "--cluster-backend",
+                "kubernetes",
+                "--num-rollout",
+                "1",
+                "--colocate",
+                "--use-fault-tolerance",
+                "--ft-components",
+                "train",
+                *mode_args,
+            ]
+        )
+
+        with pytest.raises(AssertionError, match="--colocate with train fault tolerance"):
             miles_validate_args(args)
 
     def test_a_kubernetes_run_may_use_the_output_store(self):
@@ -3127,6 +3186,38 @@ class TestTitoFixedTemplateConfiguration:
         miles_validate_args(args)
         assert args.chat_template_path is None
         assert args.apply_chat_template_kwargs == {"thinking_effort": "max"}
+
+    @pytest.mark.parametrize(
+        ("family", "parsers"),
+        [
+            ("qwen3", ("qwen3", "qwen")),
+            ("qwen38small", ("qwen3", "qwen3_coder")),
+            ("glm47", ("glm45", "glm47")),
+            ("deepseekv41", ("deepseek-v41", "deepseekv41")),
+        ],
+    )
+    def test_named_family_passes_its_parsers_to_the_engines(self, family, parsers):
+        args = self._parse(["--use-session-server", "--tito-model", family])
+        miles_validate_args(args)
+
+        assert (args.sglang_reasoning_parser, args.sglang_tool_call_parser) == parsers
+        base_args = SglangConfig.parse_args(args)[0].base_args
+        assert (base_args["reasoning_parser"], base_args["tool_call_parser"]) == parsers
+
+    @pytest.mark.parametrize(
+        "flag, value",
+        [("--sglang-reasoning-parser", "glm45"), ("--sglang-tool-call-parser", "glm47")],
+    )
+    def test_named_family_rejects_another_familys_parser(self, flag, value):
+        args = self._parse(["--use-session-server", "--tito-model", "qwen38small", flag, value])
+        with pytest.raises(ValueError, match=f"{flag}='{value}' disagrees with the parser"):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize("family", ["default", "kimi25", "inkling"])
+    def test_family_without_parsers_keeps_the_launch_values(self, family):
+        args = self._parse(["--use-session-server", "--tito-model", family, "--sglang-tool-call-parser", "qwen"])
+        miles_validate_args(args)
+        assert (args.sglang_reasoning_parser, args.sglang_tool_call_parser) == (None, "qwen")
 
     def test_named_family_rejects_custom_template(self):
         args = self._parse(
@@ -5628,6 +5719,117 @@ class TestNonGpuWholeHostArgValidation:
         )
         ici_config, _ = parse_args_and_get_parser()
         assert ici_config.update_weight_transfer_mode == "ici"
+
+
+class _UndeclaredProtocol(UpdateWeightFromDistributed):
+    supports_pd = False
+
+
+class TestPdWeightUpdateValidation:
+    """Weight updates of prefill and decode engines: the protocol declares support, and the pause must be in place."""
+
+    PD = (WorkerType.PREFILL, WorkerType.DECODE)
+    IN_PLACE = ["--pause-generation-mode", "in_place"]
+
+    @staticmethod
+    def _parse(tmp_path: Path, *extra: str, frozen_pd: bool = False):
+        pd_groups = (
+            "      - {worker_type: prefill, num_gpus: 1, num_gpus_per_engine: 1}\n"
+            "      - {worker_type: decode, num_gpus: 1, num_gpus_per_engine: 1}\n"
+        )
+        models = "sglang:\n"
+        if frozen_pd:
+            models += "  - name: default\n    server_groups:\n      - {worker_type: regular, num_gpus: 1, num_gpus_per_engine: 1}\n"
+            models += f"  - name: reward\n    model_path: /frozen\n    update_weights: false\n    server_groups:\n{pd_groups}"
+        else:
+            models += f"  - name: default\n    server_groups:\n{pd_groups}"
+        config = tmp_path / "engines.yaml"
+        config.write_text(models)
+        return parse_megatron_test_config(
+            "--rollout-num-gpus", "3" if frozen_pd else "2", "--rollout-num-gpus-per-engine", "1",
+            "--sglang-config", str(config), *extra,
+        )  # fmt: skip
+
+    @pytest.mark.parametrize(
+        ("options", "message"),
+        [
+            (["--update-weight-transfer-mode", "p2p", *IN_PLACE], "UpdateWeightP2P .* does not support"),
+            (["--update-weight-transfer-mode", "broadcast"], "--pause-generation-mode in_place"),
+        ],
+        ids=["protocol", "pause_mode"],
+    )
+    def test_startup_checks_the_server_groups_of_the_updated_model(self, tmp_path, options, message):
+        with pytest.raises(AssertionError, match=message):
+            self._parse(tmp_path, *options)
+
+    def test_startup_accepts_a_supported_update_and_ignores_a_frozen_pd_model(self, tmp_path):
+        self._parse(tmp_path, "--update-weight-transfer-mode", "broadcast_packed", *self.IN_PLACE)
+        self._parse(tmp_path, "--update-weight-transfer-mode", "p2p", frozen_pd=True)
+
+    @pytest.mark.parametrize("topology", [["--prefill-num-servers", "1"], ["--rollout-external-router-pd"]])
+    def test_every_way_to_configure_pd_is_checked(self, topology):
+        gpus = ["--rollout-num-gpus", "2", "--rollout-num-gpus-per-engine", "1"]
+        engines = EXTERNAL_ARGS if topology == ["--rollout-external-router-pd"] else gpus
+        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+            parse_megatron_test_config(*engines, *topology)
+
+    def test_external_pd_engines_are_checked_unless_multi_lora_keeps_their_base_frozen(self):
+        args = self._args(
+            deploy_component="all", rollout_external_router_pd=True, pause_generation_mode="retract", multi_lora=True
+        )
+        sglang = SimpleNamespace(weight_receiver_types=set())
+        arguments_module._check_pd_weight_update_args(args, sglang=sglang)
+
+        args.multi_lora = False
+        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+            arguments_module._check_pd_weight_update_args(args, sglang=sglang)
+
+    @staticmethod
+    def _args(**overrides) -> argparse.Namespace:
+        values = dict(
+            colocate=False,
+            custom_weight_transfer_protocol_path=None,
+            debug_rollout_only=False,
+            debug_skip_weight_update=False,
+            debug_train_only=False,
+            pause_generation_mode="in_place",
+            update_weight_transfer_mode="broadcast",
+        )
+        return argparse.Namespace(**(values | overrides))
+
+    @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "tpu-sync", "ici", "http-lora"])
+    def test_a_built_in_mode_that_does_not_declare_pd_is_rejected(self, mode):
+        args = self._args(update_weight_transfer_mode=mode, http_lora_ship="tensors")
+        with pytest.raises(AssertionError, match="does not support prefill-decode disaggregation"):
+            check_pd_weight_update(args, self.PD)
+
+    def test_a_custom_protocol_is_accepted_only_if_it_declares_pd(self):
+        args = self._args(update_weight_transfer_mode="custom", custom_weight_transfer_protocol_path="test.protocol")
+        with function_registry.temporary("test.protocol", UpdateWeightFromDistributed):
+            check_pd_weight_update(args, self.PD)
+        with function_registry.temporary("test.protocol", _UndeclaredProtocol):
+            with pytest.raises(AssertionError, match="declares supports_pd = True"):
+                check_pd_weight_update(args, self.PD)
+
+    def test_colocated_runs_are_judged_by_cuda_ipc_not_by_the_unused_mode(self):
+        check_pd_weight_update(self._args(colocate=True, update_weight_transfer_mode="p2p"), self.PD)
+
+    @pytest.mark.parametrize("mode", ["retract", "abort"])
+    def test_the_pause_mode_matters_only_when_weights_are_updated(self, mode):
+        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+            check_pd_weight_update(self._args(pause_generation_mode=mode), self.PD)
+        check_pd_weight_update(self._args(pause_generation_mode=mode, debug_skip_weight_update=True), self.PD)
+
+    @pytest.mark.parametrize("flag", ["debug_rollout_only", "debug_train_only"])
+    def test_runs_that_send_no_weights_are_not_checked(self, flag):
+        check_pd_weight_update(self._args(update_weight_transfer_mode="disk-delta", **{flag: True}), self.PD)
+
+    def test_an_inference_only_deployment_ignores_its_unused_transfer_options(self, tmp_path):
+        args = self._args(
+            deploy_component="inference", rollout_external_router_pd=False, pause_generation_mode="retract"
+        )
+        sglang = SimpleNamespace(weight_receiver_types=set(self.PD))
+        arguments_module._check_pd_weight_update_args(args, sglang=sglang)
 
 
 class TestPerEngineStartupChecks:
