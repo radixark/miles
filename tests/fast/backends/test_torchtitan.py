@@ -2104,3 +2104,104 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
         fake_trainer.parallelism = SimpleNamespace(get_optional_mesh=lambda axis: object() if axis == "pp" else None)
         with pytest.raises(NotImplementedError, match="does not support PP"):
             list(iterator.iter_hf_weights(None))
+
+
+def test_hf_weights_gather_fsdp_false_batches_grouped_experts_in_one_adapter_call(rank_1_of_4_mesh):
+    """Under gather_fsdp=False, grouped expert keys convert in a single sd_adapter.to_hf() call where shards live."""
+    expert_dt = {
+        f"layers.{layer}.feed_forward.routed_experts.{proj}.weight": DTensor.from_local(
+            torch.full((2, 4, 3), float(layer), dtype=torch.float32),
+            rank_1_of_4_mesh,
+            [Shard(0)],
+            shape=(8, 4, 3),
+            stride=(12, 3, 1),
+            run_check=False,
+        )
+        for layer in range(3)
+        for proj in ("w13", "w2")
+    }
+    calls: list[set[str]] = []
+
+    class _RecordingAdapter:
+        def to_hf(self, state):
+            calls.append(set(state))
+            return {
+                k.replace("feed_forward.routed_experts.w13.weight", "mlp.experts.gate_up_proj").replace(
+                    "feed_forward.routed_experts.w2.weight", "mlp.experts.down_proj"
+                ): v
+                for k, v in state.items()
+            }
+
+    class _FakePart(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._p = torch.nn.Parameter(torch.zeros(1))
+
+        def state_dict(self, *args, **kwargs):
+            return {"layers.0.weight": torch.zeros(2, 2), **expert_dt}
+
+    fake_trainer = SimpleNamespace(
+        config=SimpleNamespace(training=SimpleNamespace(enable_cpu_offload=False)),
+        model_parts=[_FakePart()],
+        parallelism=SimpleNamespace(get_optional_mesh=lambda axis: None),
+        engine=SimpleNamespace(state_dict_adapter=_RecordingAdapter()),
+    )
+
+    with patch.object(titan_weight_iterator.current_platform, "current_device", return_value=torch.device("cpu")):
+        emitted = list(
+            titan_weight_iterator.hf_weights(
+                fake_trainer, complete_across_pp=False, local_experts=False, gather_fsdp=False
+            )
+        )
+
+    assert len(calls) == 2
+    assert calls[0] == {"layers.0.weight"}
+    assert calls[1] == set(expert_dt)
+    assert len(emitted) == 1 + len(expert_dt)
+
+
+def test_hf_weights_gather_fsdp_false_keeps_splitting_adapter_per_key(rank_1_of_4_mesh):
+    """Adapters that split experts per rank (e.g. DeepSeek-V3/GLM) keep one to_hf() call per expert key."""
+    expert_dt = {
+        f"layers.{layer}.feed_forward.routed_experts.w13.weight": DTensor.from_local(
+            torch.zeros(2, 4, 3), rank_1_of_4_mesh, [Shard(0)], shape=(8, 4, 3), stride=(12, 3, 1), run_check=False
+        )
+        for layer in range(2)
+    }
+    calls: list[set[str]] = []
+
+    class _SplittingAdapter:
+        def to_hf(self, state):
+            calls.append(set(state))
+            return dict(state)
+
+    class _FakePart(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._p = torch.nn.Parameter(torch.zeros(1))
+
+        def state_dict(self, *args, **kwargs):
+            return {"layers.0.weight": torch.zeros(2, 2), **expert_dt}
+
+    fake_trainer = SimpleNamespace(
+        config=SimpleNamespace(training=SimpleNamespace(enable_cpu_offload=False)),
+        model_parts=[_FakePart()],
+        parallelism=SimpleNamespace(get_optional_mesh=lambda axis: None),
+        engine=SimpleNamespace(state_dict_adapter=_SplittingAdapter()),
+    )
+
+    with (
+        patch.object(titan_weight_iterator.current_platform, "current_device", return_value=torch.device("cpu")),
+        patch.object(titan_weight_iterator, "adapter_splits_experts_per_rank", return_value=True),
+    ):
+        list(
+            titan_weight_iterator.hf_weights(
+                fake_trainer, complete_across_pp=False, local_experts=False, gather_fsdp=False
+            )
+        )
+
+    assert calls == [
+        {"layers.0.weight"},
+        {"layers.0.feed_forward.routed_experts.w13.weight"},
+        {"layers.1.feed_forward.routed_experts.w13.weight"},
+    ]
