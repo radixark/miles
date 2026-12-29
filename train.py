@@ -7,6 +7,7 @@ from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
 from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.ray.specs.train import compute_trainer_configs
+from miles.utils.arguments import old_actor_scores_rollouts
 from miles.utils.async_utils import Disposer, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
@@ -24,6 +25,15 @@ logger = logging.getLogger(__name__)
 async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     args = startup_info.args
     assert not args.fully_async, "--fully-async requires the async driver: run train_async.py"
+    if old_actor_scores_rollouts(args) and args.update_weights_interval == 1:
+        logger.warning(
+            "--keep-old-actor with --update-weights-interval 1: this loop generates each rollout after the last "
+            "weight update, and each weight update gives the Megatron actor's old actor the weights of the update "
+            "before it. From the second rollout on, the old actor scores a rollout that follows a weight update with "
+            "weights one update older than the weights that generated it. Its log-probs are the PPO ratio's "
+            "denominator unless --use-rollout-logprobs is set. train_async.py without --fully-async keeps the two "
+            "matched from a fresh start."
+        )
     capability = init_orchestration_script(startup_info, disposer=disposer)
     trainer_handles = create_trainer_handles(
         args, trainer_configs=compute_trainer_configs(args), capability=capability

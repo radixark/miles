@@ -2717,6 +2717,15 @@ def validate_async_off_policy_correction(args) -> None:
     )
 
 
+def old_actor_scores_rollouts(args) -> bool:
+    """Whether the Megatron actor scores each trained rollout with old_actor: --keep-old-actor on that backend, and
+    the conditions of the actor's forward-only scoring pass (not skipped, and its log-probs are read)."""
+    if not (args.keep_old_actor and args.train_backend == "megatron"):
+        return False
+    log_probs_are_read = not args.use_rollout_logprobs or args.get_mismatch_metrics
+    return bool(args.compute_advantages_and_returns and not args.skip_actor_forward_only and log_probs_are_read)
+
+
 def _maybe_apply_dumper_overrides(args: argparse.Namespace) -> None:
     if not args.dumper_enable:
         return

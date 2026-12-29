@@ -13,6 +13,7 @@ from tests.fast.fixtures.driver_fakes import (
     FakeRolloutExecutor,
     FakeTrainingModel,
     FakeWorkerManager,
+    install_old_actor_weights,
 )
 
 from miles.backends.megatron_utils.megatron_config import MegatronTrainerConfig
@@ -234,6 +235,107 @@ class TestPipelinedGeneration:
         assert events.index("actor_train:1") < events.index("update_weights:1")
         assert events.index("update_weights:1") < events.index("generate_start:2")
         assert components.actor_model.trained == [0, 1, 2]
+
+
+class TestKeepOldActor:
+    @pytest.mark.parametrize("save_interval", [None, 1])
+    @pytest.mark.parametrize("update_weights_interval", [1, 2, 3])
+    async def test_old_actor_holds_the_weights_that_generated_each_trained_rollout(
+        self, monkeypatch: pytest.MonkeyPatch, update_weights_interval: int, save_interval: int | None
+    ):
+        """--keep-old-actor recomputes the ratio's denominator with old_actor: at every train step it must be
+        the weights the engines served when that rollout's generation started."""
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=7,
+            keep_old_actor=True,
+            update_weights_interval=update_weights_interval,
+            save_interval=save_interval,
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        weights = install_old_actor_weights(monkeypatch, train_async_driver, components, args)
+
+        await asyncio.wait_for(with_disposer(train_async_driver.train, _startup_info(args)), timeout=10)
+
+        assert components.actor_model.trained == list(range(7))
+        assert weights.denominators == weights.generators
+
+    async def test_keep_old_actor_starts_the_next_rollout_after_a_due_weight_update(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """With an interval above 1 the update makes the pushed weights the next denominator, so the rollout
+        trained after it is not generated before it; between updates the lookahead stays."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3, keep_old_actor=True, update_weights_interval=2)
+        _install_driver_fakes(monkeypatch, args, events)
+
+        await asyncio.wait_for(with_disposer(train_async_driver.train, _startup_info(args)), timeout=10)
+
+        assert events.index("generate_start:1") < events.index("actor_train:0")
+        assert events.index("actor_train:1") < events.index("update_weights:1") < events.index("generate_start:2")
+
+    @pytest.mark.parametrize("save_interval", [None, 1])
+    async def test_shared_engine_eval_starts_after_the_rollout_that_follows_a_due_weight_update(
+        self, monkeypatch: pytest.MonkeyPatch, save_interval: int | None
+    ):
+        """On a step with a due update the next rollout starts after the update, also after a scheduled save,
+        and an eval on the rollout engines starts only when that rollout is settled."""
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=3,
+            keep_old_actor=True,
+            update_weights_interval=2,
+            save_interval=save_interval,
+            eval_interval=1,
+            eval_uses_snapshots=False,
+            skip_eval_before_train=True,
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        weights = install_old_actor_weights(monkeypatch, train_async_driver, components, args)
+
+        await asyncio.wait_for(with_disposer(train_async_driver.train, _startup_info(args)), timeout=10)
+
+        assert weights.denominators == weights.generators
+        assert (
+            events.index("update_weights:1")
+            < events.index("generate_start:2")
+            < events.index("generate_done:2")
+            < events.index("eval:1")
+        )
+
+    async def test_a_backend_without_an_old_actor_keeps_the_prefetch_on_a_due_weight_update(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Only the Megatron actor reads --keep-old-actor, so a run on another backend loses no lookahead."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3, keep_old_actor=True, update_weights_interval=2)
+        args.train_backend = "fsdp"
+        _install_driver_fakes(monkeypatch, args, events)
+
+        await asyncio.wait_for(with_disposer(train_async_driver.train, _startup_info(args)), timeout=10)
+
+        assert events.index("generate_start:2") < events.index("actor_train:1") < events.index("update_weights:1")
+
+    @pytest.mark.parametrize("get_mismatch_metrics", [False, True])
+    async def test_rollout_logprobs_defer_the_next_rollout_only_when_the_old_actor_still_scores(
+        self, monkeypatch: pytest.MonkeyPatch, get_mismatch_metrics: bool
+    ):
+        """With --use-rollout-logprobs the Megatron actor runs its old actor only for --get-mismatch-metrics."""
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=3,
+            keep_old_actor=True,
+            update_weights_interval=2,
+            use_rollout_logprobs=True,
+            get_mismatch_metrics=get_mismatch_metrics,
+        )
+        _install_driver_fakes(monkeypatch, args, events)
+
+        await asyncio.wait_for(with_disposer(train_async_driver.train, _startup_info(args)), timeout=10)
+
+        deferred = events.index("update_weights:1") < events.index("generate_start:2")
+        assert deferred == get_mismatch_metrics
+        assert events.index("generate_start:1") < events.index("actor_train:0")
 
 
 class TestCheckpointPublication:
