@@ -47,6 +47,7 @@ def _generate_input(*, evaluation=False, sampling_params=None, **args_kwargs) ->
             "custom_agent_function_mode": "inline",
             "max_seq_len": None,
             "session_fit_max_seq_len": False,
+            "session_request_timeout": 300.0,
             "partial_rollout": False,
             "use_session_server": "v2",
             **args_kwargs,

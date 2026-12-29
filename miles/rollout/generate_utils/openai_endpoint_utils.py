@@ -4,7 +4,7 @@ Utilities for the OpenAI endpoint
 
 import asyncio
 import logging
-import os
+import math
 import random
 from argparse import Namespace
 
@@ -27,17 +27,17 @@ logger = logging.getLogger(__name__)
 
 # The samples op of a long image session (320 turns, 40 screenshots per leaf) took 160 to 190 s on
 # 2026-10-13; at 120 s the client gave up and the episode was dropped with its group.
-_SESSION_REQUEST_TIMEOUT = 300
+_SESSION_REQUEST_TIMEOUT = 300.0
 
 
-def _session_request_timeout() -> float:
-    raw = os.environ.get("MILES_SESSION_REQUEST_TIMEOUT")
-    if raw is None or not raw.strip():
-        return _SESSION_REQUEST_TIMEOUT
-    timeout_s = float(raw)
-    if timeout_s <= 0:
-        raise ValueError(f"MILES_SESSION_REQUEST_TIMEOUT must be positive, got {raw!r}")
-    return timeout_s
+def _validate_request_timeout(timeout_s: float) -> float:
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, int | float)
+        or not (math.isfinite(timeout_s) and timeout_s > 0)
+    ):
+        raise ValueError(f"session_request_timeout must be a finite positive number of seconds, got {timeout_s!r}")
+    return float(timeout_s)
 
 
 class OpenAIEndpointTracer:
@@ -50,7 +50,9 @@ class OpenAIEndpointTracer:
         agent_router_url: str | None = None,
         api_key: str | None = None,
         control_token: str | None = None,
+        request_timeout: float = _SESSION_REQUEST_TIMEOUT,
     ):
+        self.request_timeout = _validate_request_timeout(request_timeout)
         self.router_url = router_url
         self.session_id = session_id
         self.base_url = f"{router_url}/sessions/{session_id}"
@@ -84,6 +86,7 @@ class OpenAIEndpointTracer:
             raise RuntimeError(
                 "session_server_instances is not set. Pass --use-session-server to start the session server."
             )
+        request_timeout = _validate_request_timeout(args.session_request_timeout)
         # The only routing decision in the system: pick the owning instance once
         # per session; every later touch of the session reuses this URL.
         instance = random.choice(instances)
@@ -126,13 +129,14 @@ class OpenAIEndpointTracer:
             agent_router_url=instance.external_url,
             api_key=api_key,
             control_token=control_token,
+            request_timeout=request_timeout,
         )
 
     async def collect_samples(
         self, input_sample: Sample, *, max_seq_len: int | None, agent_metadata: dict | None = None
     ) -> SamplesReply:
         """Fetch server-assembled training samples for this session."""
-        timeout_s = _session_request_timeout()
+        timeout_s = self.request_timeout
         body: dict = {"max_seq_len": max_seq_len}
         if agent_metadata is not None:
             body["metadata"] = agent_metadata

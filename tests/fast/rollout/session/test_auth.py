@@ -369,6 +369,7 @@ def test_agentic_tool_call_wires_control_token_and_per_session_api_key_end_to_en
         custom_agent_function_mode="inline",
         max_seq_len=None,
         session_fit_max_seq_len=False,
+        session_request_timeout=300.0,
         partial_rollout=False,
         use_session_server="v2",
         use_sampling_support_replay=False,

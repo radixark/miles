@@ -162,3 +162,12 @@ class SessionConfig(BaseConfig):
             )
         ),
     ] = "miles.rollout.session.v2.postprocessor_hub.default_postprocess"
+    session_request_timeout: A[
+        float,
+        Arg(
+            help=(
+                "Seconds allowed for each session-server /samples and DELETE request when collecting "
+                "a finished session."
+            )
+        ),
+    ] = 300.0

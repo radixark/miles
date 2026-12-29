@@ -62,6 +62,7 @@ def capture_args(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Namespace:
         session_server_external_host=None,
         session_server_auth=False,
         session_server_auth_token_file=None,
+        session_request_timeout=300.0,
         session_server_instances=None,
     )
     ConfigSnapshotDumper.configure(args=args, source=SimpleProcessIdentity(component="main"))
