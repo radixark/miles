@@ -195,6 +195,27 @@ def test_v41_fp32_trainer_gain_follows_hf_checkpoint_dtype(tmp_path, dtype):
     assert torch.equal(canonical.view(torch.uint8), exported.to(dtype).view(torch.uint8))
 
 
+def test_v41_release_scales_and_fp4_bytes_travel_as_their_own_u8_bytes(tmp_path):
+    from safetensors.torch import save_file
+
+    scale, packed = "layers.0.ffn.experts.0.w1.scale", "layers.0.ffn.experts.0.w1.weight"
+    codes = torch.tensor([[120, 127]], dtype=torch.uint8)
+    nibbles = torch.tensor([[-3, 17]], dtype=torch.int8)
+    save_file({scale: codes.view(torch.float8_e8m0fnu), packed: nibbles}, tmp_path / "model.safetensors")
+    quantization = {"quant_method": "fp8", "weight_block_size": [32, 32], "scale_fmt": "ue8m0"}
+    config = {"architectures": ["DeepseekV41ForCausalLM"], "num_hidden_layers": 1, "quantization_config": quantization}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    protocol = gpu_delta.UpdateWeightFromGpuDelta(
+        Namespace(hf_checkpoint=tmp_path, custom_update_weight_post_write_path=None)
+    )
+    protocol.get_export_plan()
+    assert torch.equal(protocol._match_layout(scale, codes.view(torch.float8_e8m0fnu)), codes)
+    assert torch.equal(protocol._match_layout(packed, nibbles), nibbles.view(torch.uint8))
+    # a relabel never admits a numeric cast
+    with pytest.raises(ValueError, match="packed dtype differs"):
+        protocol._match_layout(scale, codes.float())
+
+
 def test_kimi_k3_narrowed_a_log_preserves_hf_tail(tmp_path, single_rank, monkeypatch):
     from safetensors.torch import save_file
 

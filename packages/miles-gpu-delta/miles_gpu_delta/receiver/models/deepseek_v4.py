@@ -7,14 +7,14 @@ concatenations (``wq_a``/``wkv`` rows into ``wqkv_a``, a ratio-2 compressor's ``
 attention-sink TP cache and BF16 norm caches. The V4.1 compressor and indexer mirror
 ``layers/attention/dsv4/dsv41_sparse.py`` and the Engram projections ``layers/engram.py``.
 
-A best-effort placeholder until end-to-end tests cover it. The admitted checkpoint quantizes only its routed
-experts (the receiver README's contract), as an RL run's checkpoint does: BF16 attention, shared-expert,
-indexer and Engram projections bind like any unquantized linear (``wo_a`` too, which SGLang keeps as the
-checkpoint's BF16 weight), and ModelOpt NVFP4 routed experts bind through the layout ``kernel_backends``
+A best-effort placeholder until end-to-end tests cover it. Two checkpoint encodings are admitted. An RL
+checkpoint that quantizes only its routed experts binds BF16 attention, shared-expert, indexer and Engram
+projections like any unquantized linear, and ModelOpt NVFP4 routed experts through the layout ``kernel_backends``
 identifies for their runner: FlashInfer's TRTLLM (W4A4), CuTe DSL (W4A4/W4A16, including Blackwell swap-AB
-16-row groups), or MegaMoE (W4A16). DeepSeek-V4.1's released checkpoint is not admitted: SGLang renames
-its block-FP8 dense and MXFP4 expert ``.scale`` tensors to ``weight_scale_inv``, which ``route`` leaves
-unclassified, and generic binding rejects any quantized dense module. At attention TP above one, a copy
+16-row groups), or MegaMoE (W4A16). DeepSeek-V4.1's release encoding (block-32 FP8 dense, MXFP4 experts, UE8M0
+``.scale`` tensors SGLang renames to ``weight_scale_inv``) binds FP8 bytes directly and dense scales as their
+FP32 values; a block-32 linear SGLang serves as MXFP8 refreshes its swizzled scale image, and the BF16 ``wo_a``
+the loader dequantizes is recomputed from canonical shadows of this rank's FP8 rows. At attention TP above one, a copy
 image refreshes the attention-sink TP cache. MegaAttention (``flashmla_mega``'s MXFP8 ``mega_wo_a`` image)
 is rejected. Live classes match by exact type; SGLang is imported lazily. The admitted architecture is
 listed only in ``models/__init__.py``.
@@ -30,6 +30,8 @@ from typing import NamedTuple
 import torch
 
 from miles_gpu_delta.receiver.bindings import (
+    BLOCK32_FP8,
+    ComputedImage,
     ConsumerSnapshot,
     DerivedImage,
     ParameterBindings,
@@ -39,9 +41,13 @@ from miles_gpu_delta.receiver.bindings import (
 )
 
 _LAYER = re.compile(r"model\.layers\.(\d+)\.(.+)")
-# Routed-expert leaves under the routed-only contract: BF16 or packed NVFP4 weights, NVFP4 block and global
-# scales, and the NVFP4 input scales generic binding records as static calibration.
-_ROUTED = re.compile(r"mlp\.experts\.\d+\.(?:gate|up|down)_proj\.(?:weight|weight_scale|weight_scale_2|input_scale)")
+# Routed-expert leaves: BF16 or packed NVFP4/MXFP4 weights, NVFP4 block and global scales, MXFP4 UE8M0 scales
+# (served as weight_scale_inv), and the NVFP4 input scales generic binding records as static calibration.
+_ROUTED = re.compile(
+    r"mlp\.experts\.\d+\.(?:gate|up|down)_proj\.(?:weight|weight_scale|weight_scale_inv|weight_scale_2|input_scale)"
+)
+# A block-32 FP8 projection's served weight and the FP32 values of its UE8M0 ``.scale``.
+_FP8_LEAVES = ("weight", "weight_scale_inv")
 # Routes of the served names remap_weight_name_to_dpsk_hf_format gives every mutable canonical tensor.
 # Outside the decoder layers:
 _MODEL_ROUTES = MappingProxyType(
@@ -56,24 +62,26 @@ _LAYER_ROUTES = MappingProxyType(
         "self_attn.attn_sink": "attn_sink",
         "self_attn.q_norm.weight": "plain",
         "self_attn.kv_norm.weight": "plain",
-        "self_attn.wq_a.weight": "q_kv_a",
-        "self_attn.wkv.weight": "q_kv_a",
-        "self_attn.wq_b.weight": "plain",
-        "self_attn.wo_a.weight": "plain",
-        "self_attn.wo_b.weight": "plain",
+        **{f"self_attn.{proj}.{leaf}": "q_kv_a" for proj in ("wq_a", "wkv") for leaf in _FP8_LEAVES},
+        **{f"self_attn.{proj}.{leaf}": "plain" for proj in ("wq_b", "wo_b") for leaf in _FP8_LEAVES},
+        **{f"self_attn.wo_a.{leaf}": "wo_a" for leaf in _FP8_LEAVES},
         "self_attn.compressor.wkv.weight": "compressor",
         "self_attn.compressor.wgate.weight": "compressor",
         "self_attn.compressor.norm.weight": "plain",
-        "self_attn.indexer.wq_b.weight": "plain",
+        **{f"self_attn.indexer.wq_b.{leaf}": "plain" for leaf in _FP8_LEAVES},
         "self_attn.indexer.weights_proj.weight": "plain",
         "self_attn.indexer.wk.weight": "plain",
         "self_attn.indexer.k_norm.weight": "plain",
         "mlp.gate.weight": "plain",
         "mlp.gate.e_score_correction_bias": "plain",
-        "engram.wkv.weight": "plain",
+        **{f"engram.wkv.{leaf}": "plain" for leaf in _FP8_LEAVES},
         "engram.q_weight": "plain",
         "engram.k_weight": "plain",
-        **{f"mlp.shared_experts.{proj}_proj.weight": "shared" for proj in ("gate", "up", "down")},
+        **{
+            f"mlp.shared_experts.{proj}_proj.{leaf}": "shared"
+            for proj in ("gate", "up", "down")
+            for leaf in _FP8_LEAVES
+        },
     }
 )
 
@@ -237,6 +245,16 @@ def _layer_snapshot(layer):
     return ConsumerSnapshot(read)
 
 
+def _wo_a_image(prefix, attn, weight, scale):
+    """The loader's BF16 ``wo_a``, recomputed from this rank's FP8 rows and UE8M0 scales."""
+    from sglang.srt.models.deepseek_v4 import _dequant_fp8
+
+    def compute(weight, scale):
+        return (_dequant_fp8(weight, scale.view(torch.float8_e8m0fnu)),)
+
+    return ComputedImage(f"{prefix}.self_attn.wo_a.weight", (weight, scale), (attn.wo_a.weight,), compute)
+
+
 def _attn_sink_copy(prefix, attn):
     """``refresh_attn_sink_cache``: this rank's heads of the sink, copied into the zero-padded TP cache."""
     local = attn._attn_sink_local[: attn.n_local_heads]
@@ -250,13 +268,18 @@ class DeepseekV4Mapping:
         from sglang.srt.models.deepseek_v4 import DEEPSEEK_V4_STACKED_PARAMS_MAPPING
 
         _require_deepseek_v41(model)
-        self._remap = type(model).remap_weight_name_to_dpsk_hf_format
+        try:  # sglang-miles on v1.0.1 moved the name map out of the model class
+            from sglang.srt.model_loader.deepseek_v4_names import remap_weight_name_to_dpsk_hf_format
+        except ImportError:
+            remap_weight_name_to_dpsk_hf_format = type(model).remap_weight_name_to_dpsk_hf_format
+        self._remap = remap_weight_name_to_dpsk_hf_format
         # The loader's own gate/up table: shared-expert w1/w3 load as shards of gate_up_proj.
         self.parameters = ParameterBindings(model, DEEPSEEK_V4_STACKED_PARAMS_MAPPING, shadows)
         self.consumers = []
         self.derived = []
         self._layers = {}  # layer index -> _Layer
         self._sinks = {}  # layer prefix -> attention whose sink feeds an attention-TP cache
+        self._wo_a_shadows = {}  # layer prefix -> (attention, {served leaf: canonical shadow})
 
     def bind(self, name, meta):
         live = self._remap(name)
@@ -274,12 +297,19 @@ class DeepseekV4Mapping:
             return self._bind_compressor(name, meta, live, layer)
         elif kind == "shared":
             return self._bind_shared(name, meta, live, layer)
+        elif kind == "wo_a":
+            return self._bind_wo_a(name, meta, live, layer)
         else:
             raise ValueError(f"unsupported DeepSeek-V4.1 route {kind}: {name}")
 
     def finish(self):
         for prefix, attn in self._sinks.items():
             self.derived.append(_attn_sink_copy(prefix, attn))
+        self.derived.extend(self.parameters.computed.values())
+        for prefix, (attn, shadows) in self._wo_a_shadows.items():
+            if shadows.keys() != set(_FP8_LEAVES):
+                raise ValueError(f"DeepSeek-V4.1 block-32 wo_a needs both its weight and scale: {prefix}")
+            self.derived.append(_wo_a_image(prefix, attn, shadows["weight"], shadows["weight_scale_inv"]))
 
     def _layer(self, index):
         """Admit one decoder layer at its first canonical tensor and pin its layer-wide consumers."""
@@ -380,6 +410,35 @@ class DeepseekV4Mapping:
             return self.parameters.bind(name, meta, live)
         else:
             raise ValueError(f"unsupported DeepSeek-V4.1 compressor use_fused_gate: {compressor.use_fused_gate!r}")
+
+    def _bind_wo_a(self, name, meta, live, layer):
+        """``wo_a``: BF16 as served, or block-32 FP8 that ``_dequant_fp8_wo_a_streaming`` dequantizes at load.
+
+        The FP8 rows and scales of this rank live in canonical shadows; a computed image re-dequantizes them.
+        """
+        leaf = live.rsplit(".", 1)[-1]
+        if meta.get("format") != BLOCK32_FP8:
+            if leaf != "weight":
+                raise ValueError(f"unclassified DeepSeek-V4.1 wo_a tensor: {name}")
+            return self.parameters.bind(name, meta, live)
+        from sglang.srt.distributed.utils import get_group_rank_size
+
+        wo_a = layer.attn.wo_a
+        weight = wo_a.weight
+        rank, _ = get_group_rank_size(wo_a.tp_group)
+        local_rows = weight.shape[0]
+        # a scale row covers 32 weight rows
+        rows_per_canonical_row = 1 if leaf == "weight" else 32
+        if (
+            weight.dtype != torch.bfloat16
+            or local_rows % 32
+            or weight.shape[1] != meta["shape"][1] * rows_per_canonical_row
+        ):
+            raise ValueError(f"unsupported DeepSeek-V4.1 dequantized wo_a geometry: {name}")
+        rows = [rank * local_rows // rows_per_canonical_row, (rank + 1) * local_rows // rows_per_canonical_row]
+        shadow = self.parameters.shadow(name, meta, rows, weight.device)
+        self._wo_a_shadows.setdefault(layer.prefix, (layer.attn, {}))[1][leaf] = shadow
+        return self.parameters.bind_view(name, meta, None, shadow, [rows, [0, meta["shape"][1]]])
 
     def _bind_shared(self, name, meta, live, layer):
         """The BF16 shared expert: w1/w3 load as the two halves of ``gate_up_proj``, w2 as ``down_proj``."""

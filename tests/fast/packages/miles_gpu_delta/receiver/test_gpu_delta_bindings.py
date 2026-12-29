@@ -120,9 +120,9 @@ def test_block_scale_prior_is_identical_on_local_and_foreign_ranks(
         )
 
 
-@pytest.mark.parametrize("kind", ["ue8m0", "bf16-scalar", "bf16-vector", "scalar", "vector"])
+@pytest.mark.parametrize("kind", ["ue8m0", "ue8m0-block32", "bf16-scalar", "bf16-vector", "scalar", "vector"])
 def test_small_xor_is_reversible_without_live_preparation_writes(kind):
-    if kind == "ue8m0":
+    if kind.startswith("ue8m0"):
         before = torch.arange(255, dtype=torch.uint8)
         after = before.flip(0)
         target = before.view(torch.float8_e8m0fnu).float().reshape(17, 15)
@@ -133,7 +133,7 @@ def test_small_xor_is_reversible_without_live_preparation_writes(kind):
             [[0, 17], [0, 15]],
             (target,),
             encoding="xor_raw_bytes",
-            format="fp8-block128-ue8m0",
+            format="fp8-block32-ue8m0" if kind == "ue8m0-block32" else "fp8-block128-ue8m0",
         )
         expected = after.view(torch.float8_e8m0fnu).float().reshape(target.shape)
     else:
@@ -168,8 +168,22 @@ def test_small_xor_is_reversible_without_live_preparation_writes(kind):
             assert torch.equal(predicted, wanted)
         target.reshape(-1).view(torch.uint8).bitwise_xor_(physical_mask)
         assert torch.equal(target, wanted)
-    if kind == "ue8m0":
+    if kind.startswith("ue8m0"):
         assert target.reshape(-1).view(torch.int32)[0].item() == 0x00400000
+
+
+def test_ue8m0_mask_xors_a_canonical_u8_shadow_as_its_own_bytes():
+    # A receiver-owned shadow keeps the checkpoint's UE8M0 codes, so the mask needs no FP32 expansion.
+    before = torch.arange(255, dtype=torch.uint8)
+    after = before.flip(0)
+    target = before.clone().reshape(17, 15)
+    binding = TensorBinding(
+        "scale", "U8", (17, 15), [[0, 17], [0, 15]], (target,), encoding="xor_raw_bytes", format="fp8-block32-ue8m0"
+    )
+    ((actual, physical_mask, predicted),) = prepare_raw_xor([(binding, before ^ after)])
+    assert actual is target and predicted is None
+    target.reshape(-1).bitwise_xor_(physical_mask)
+    assert torch.equal(target.reshape(-1), after)
 
 
 def test_cutedsl_bindings_preserve_scale_images_padding_and_aliases():

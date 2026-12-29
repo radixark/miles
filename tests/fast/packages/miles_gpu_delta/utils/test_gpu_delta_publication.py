@@ -634,6 +634,54 @@ def test_block128_plan_publishes_ue8m0_scales_that_writers_keep(tmp_path):
     assert {key: entry[key] for key in scale} == scale
 
 
+def test_block32_plan_relabels_release_scales_and_fp4_bytes_without_changing_them(tmp_path):
+    # DeepSeek-V4.1's release: block-32 FP8 dense, MXFP4 routed experts, UE8M0 scales named .scale.
+    dense, expert = "layers.0.attn.wq_a", "layers.0.ffn.experts.0.w1"
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "num_hidden_layers": 1,
+                "quantization_config": {"quant_method": "fp8", "weight_block_size": [32, 32], "scale_fmt": "ue8m0"},
+            }
+        )
+    )
+    codes = torch.arange(120, 124, dtype=torch.uint8)
+    tensors = {
+        dense + ".weight": torch.zeros((64, 64), dtype=torch.float8_e4m3fn),
+        dense + ".scale": codes.clone().view(2, 2).view(torch.float8_e8m0fnu),
+        expert + ".weight": torch.arange(-64, 64, dtype=torch.int8).view(4, 32),
+        expert + ".scale": codes.view(4, 1).view(torch.float8_e8m0fnu),
+        "layers.0.attn_norm.weight": torch.ones(64, dtype=torch.bfloat16),
+    }
+    save_file(tensors, tmp_path / "model.safetensors")
+    by_name = {spec["name"]: spec for spec in publication.read_checkpoint_plan(tmp_path)}
+    assert by_name["layers.0.attn_norm.weight"] == {
+        "name": "layers.0.attn_norm.weight",
+        "dtype": "BF16",
+        "shape": [64],
+        "encoding": "xor_raw_bytes",
+    }
+    assert by_name[dense + ".weight"]["format"] == "fp8-block32-ue8m0"
+    # SGLang serves dense scales as their FP32 values, so they travel as raw UE8M0 masks.
+    assert by_name[dense + ".scale"] == {
+        "name": dense + ".scale",
+        "dtype": "U8",
+        "shape": [2, 2],
+        "encoding": "xor_raw_bytes",
+        "format": "fp8-block32-ue8m0",
+        "checkpoint_dtype": "F8_E8M0",
+    }
+    for name in (expert + ".weight", expert + ".scale"):
+        assert by_name[name]["dtype"] == "U8"
+        assert by_name[name]["encoding"] == "xor_bytes"
+        assert by_name[name]["format"] == "mxfp4"
+    reader = publication.make_checkpoint_reader(str(tmp_path))
+    for name, spec in by_name.items():
+        expected = tensors[name].contiguous().view(torch.uint8).reshape(-1).numpy()
+        np.testing.assert_array_equal(publication.read_canonical_tensor(reader, name, spec), expected)
+
+
 def test_ue8m0_canonical_baseline_losslessly_reads_every_finite_exponent(tmp_path):
     exponents = np.arange(255, dtype=np.uint8)
     scales = np.exp2(exponents.astype(np.float64) - 127).astype(np.float32)

@@ -94,6 +94,8 @@ ADMITTED_LOAD_FORMATS = frozenset({"auto", "safetensors", "fastsafetensors"})
 
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _BLOCK_FP8_PROJ_RE = re.compile(r"\.(?:experts\.\d+|shared_experts)\.(?:gate|up|down)_proj\.weight$")
+# Format tags of DeepSeek-V4.1's block-32 UE8M0 release encoding, by the stored weight dtype.
+BLOCK32_FORMATS = MappingProxyType({"F8_E4M3": "fp8-block32-ue8m0", "I8": "mxfp4"})
 _ZERO_PAD = tuple(bytes(i) for i in range(16))
 
 
@@ -216,8 +218,9 @@ def _kimi_k3_policy(config):
 
 
 def _deepseek_v41_policy(config):
+    # the release nests the decoder under text_config; text-only slices keep it at the top
     return StaticPolicy(
-        num_hidden_layers=config["text_config"]["num_hidden_layers"],
+        num_hidden_layers=config.get("text_config", config)["num_hidden_layers"],
         draft=_MTP_DRAFT,
         frozen=_DEEPSEEK_V41_FROZEN,
     )
@@ -304,6 +307,7 @@ def read_checkpoint_plan(checkpoint):
     policy = static_policy(config)
     quantization = config.get("quantization_config") or {}
     block_fp8 = quantization.get("quant_method") == "fp8" and quantization.get("weight_block_size") == [128, 128]
+    block32_ue8m0 = is_block32_ue8m0(config)
     locations = read_safetensors_headers(_checkpoint_files(checkpoint))
     plan = []
     for name, (_, _, _, dtype, shape) in sorted(locations.items()):
@@ -323,10 +327,41 @@ def read_checkpoint_plan(checkpoint):
                     spec.update(dtype="U8", encoding="xor_raw_bytes")
                 elif not name.endswith(".weight") or dtype != "F8_E4M3":
                     raise ValueError(f"Unsupported block128 canonical tensor: {name}")
+        elif block32_ue8m0:
+            relabel_block32_ue8m0(spec, name, dtype, locations)
         plan.append(spec)
     if not plan:
         raise ValueError("GPU-delta checkpoint has no canonical tensors")
     return plan
+
+
+def is_block32_ue8m0(config):
+    quantization = config.get("quantization_config") or {}
+    return (
+        quantization.get("quant_method") == "fp8"
+        and quantization.get("weight_block_size") == [32, 32]
+        and quantization.get("scale_fmt") == "ue8m0"
+    )
+
+
+def relabel_block32_ue8m0(spec, name, dtype, locations):
+    """DeepSeek-V4.1's release encoding: block-32 FP8 dense and MXFP4 experts, UE8M0 scales named ``.scale``.
+
+    Scales and packed FP4 bytes travel as U8, byte-identical to the checkpoint; dense scales are raw masks
+    because SGLang serves them as their exact FP32 values.
+    """
+    if dtype == "F8_E8M0":
+        weight = locations.get(name.removesuffix(".scale") + ".weight")
+        if not name.endswith(".scale") or weight is None:
+            raise ValueError(f"Unsupported block32 UE8M0 scale: {name}")
+        _, _, _, weight_dtype, _ = weight
+        spec.update(checkpoint_dtype=dtype, dtype="U8", format=BLOCK32_FORMATS[weight_dtype])
+        if weight_dtype == "F8_E4M3":
+            spec["encoding"] = "xor_raw_bytes"
+    elif dtype == "I8":
+        spec.update(checkpoint_dtype=dtype, dtype="U8", format=BLOCK32_FORMATS[dtype])
+    elif dtype == "F8_E4M3":
+        spec["format"] = BLOCK32_FORMATS[dtype]
 
 
 def checkpoint_plan_digest(checkpoint, plan):
@@ -345,11 +380,18 @@ def plan_digest(plan, base_digest):
 def read_canonical_tensor(reader, name, spec):
     """Read exact checkpoint bytes, with explicit lossless UE8M0 normalization."""
     dtype = spec.get("checkpoint_dtype", spec["dtype"])
-    if dtype != spec["dtype"] and not (
-        spec.get("format") == "fp8-block128-ue8m0" and dtype == "F32" and spec["dtype"] == "U8"
+    relabeled = spec["dtype"] == "U8" and dtype in ("F8_E8M0", "I8") and spec.get("format") in BLOCK32_FORMATS.values()
+    if (
+        dtype != spec["dtype"]
+        and not relabeled
+        and not (spec.get("format") == "fp8-block128-ue8m0" and dtype == "F32" and spec["dtype"] == "U8")
     ):
         raise ValueError(f"Unsupported GPU-delta checkpoint representation for {name!r}")
     raw = reader(name, expected_dtype=dtype, expected_shape=list(spec["shape"]))
+    if relabeled:
+        if dtype == "F8_E8M0" and raw.max(initial=0) == 255:
+            raise ValueError(f"Checkpoint scale {name!r} contains UE8M0 NaN")
+        return raw
     if dtype == spec["dtype"]:
         if spec.get("format") == "fp8-block128-ue8m0" and dtype == "U8" and raw.max(initial=0) == 255:
             raise ValueError(f"Checkpoint scale {name!r} contains UE8M0 NaN")

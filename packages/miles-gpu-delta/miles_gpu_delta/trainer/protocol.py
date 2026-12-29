@@ -64,6 +64,7 @@ _SAFETENSORS_DTYPE_BY_TORCH_DTYPE = {
         ): safetensors_dtype  # config-access-exempt: attribute selected at runtime from torch_dtype_name
         for torch_dtype_name, safetensors_dtype in (
             ("float8_e4m3fn", "F8_E4M3"),
+            ("float8_e8m0fnu", "F8_E8M0"),
             ("float8_e4m3fnuz", "F8_E4M3FNUZ"),
             ("float8_e5m2", "F8_E5M2"),
             ("float8_e5m2fnuz", "F8_E5M2FNUZ"),
@@ -557,6 +558,9 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         emitted = _safetensors_dtype(tensor.dtype)
         if emitted == target_dtype:
             return tensor
+        if target_dtype == "U8" and emitted == spec.get("checkpoint_dtype") and tensor.element_size() == 1:
+            # the plan relabels these 1-byte checkpoint dtypes to U8 without changing a byte
+            return tensor.view(torch.uint8)
         if (
             emitted in _PLAIN_FLOAT_DTYPE_BY_SAFETENSORS_DTYPE
             and target_dtype in _PLAIN_FLOAT_DTYPE_BY_SAFETENSORS_DTYPE
