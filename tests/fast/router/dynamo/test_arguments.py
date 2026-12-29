@@ -156,6 +156,12 @@ def test_frontend_rejects_incomplete_or_mixed_pd_topologies(frontend_args, roles
         validate_frontend_args(frontend_args, sglang=config)
 
 
+def test_pd_requires_explicit_rust_server(frontend_args):
+    config = _with_roles(frontend_args.sglang, WorkerType.PREFILL, WorkerType.DECODE)
+    with pytest.raises(ValueError, match="SGLANG_RUST_SERVER=1"):
+        validate_frontend_args(frontend_args, sglang=config)
+
+
 @pytest.mark.parametrize("mode", ["fully_async", "colocate"])
 def test_pd_requires_sync_and_dedicated_gpus(frontend_args, mode):
     setattr(frontend_args, mode, True)

@@ -358,10 +358,6 @@ class InferenceEngineSpec(BaseCommandSpec):
         dynamo = args.dynamo_config
         if dynamo is not None:
             overrides = dynamo_launch.sidecar_overrides(dynamo, sglang=args.sglang, group=server_group_config, ctx=ctx)
-        bootstrap = ctx.self_addrs.get("disaggregation_bootstrap")
-        if dynamo is not None and server_group_config.worker_type == WorkerType.PREFILL:
-            # SGLang's Rust server hosts the bootstrap registry on the primary API listener.
-            bootstrap = ctx.self_addrs["primary"]
         command = compute_engine_launch_cmd(
             args=args,
             interpreter_prefix=interpreter_prefix,
@@ -378,7 +374,7 @@ class InferenceEngineSpec(BaseCommandSpec):
             host=ctx.self_addrs["primary"].host,
             reachable_host=ctx.reachable_host,
             port=ctx.self_addrs["primary"].port,
-            disaggregation_bootstrap_port=bootstrap.port if bootstrap else None,
+            disaggregation_bootstrap_port=d.port if (d := ctx.self_addrs.get("disaggregation_bootstrap")) else None,
             engine_info_bootstrap_port=ctx.self_addrs["engine_info_bootstrap"].port,
             gated_launch_port=ctx.self_addrs[GATE_PORT_NAME].port,
             random_seed=random_seed,

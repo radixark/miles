@@ -16,7 +16,7 @@ from miles.backends.sglang_utils.sglang_config import ServerGroupConfig
 from miles.backends.sglang_utils.sglang_engine import compute_engine_launch_cmd
 from miles.ray.specs.inference import InferenceEngineSpec, RouterSpec
 from miles.router.backend import make_router_backend
-from miles.router.dynamo.config import DynamoConfig
+from miles.router.dynamo.config import DynamoConfig, SidecarConfig
 from miles.router.dynamo.sidecar import sidecar_command, sidecar_env, sidecar_overrides, sidecar_ports
 from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.workers.launch_gate import GATE_PORT_NAME
@@ -51,8 +51,10 @@ def _engine_context(args, spec):
     )
 
 
-def test_dynamo_pd_launch_uses_prefill_api_listener(config, tmp_path, monkeypatch):
+def test_dynamo_pd_launch_leaves_bootstrap_to_sglang(config, tmp_path):
+    config = config.model_copy(update={"sidecar": SidecarConfig(env={"SGLANG_RUST_SERVER": "1"})})
     path = tmp_path / "dynamo.json"
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3"}')
     path.write_text(config.model_dump_json())
     args = parse_fsdp_test_config(
         "--router",
@@ -63,8 +65,14 @@ def test_dynamo_pd_launch_uses_prefill_api_listener(config, tmp_path, monkeypatc
         "4",
         "--rollout-num-gpus-per-engine",
         "2",
+        "--hf-checkpoint",
+        str(tmp_path),
         "--prefill-num-servers",
         "1",
+        "--pause-generation-mode",
+        "in_place",
+        "--sglang-disaggregation-transfer-backend",
+        "mooncake",
     )
     prefill, decode = InferenceEngineSpec.create(args)
     ctx = _engine_context(args, prefill)
@@ -72,17 +80,13 @@ def test_dynamo_pd_launch_uses_prefill_api_listener(config, tmp_path, monkeypatc
     assert "dynamo.frontend" in argv
     assert "--enforce-disagg" not in argv
 
-    calls = []
-
-    def launch(**kwargs):
-        calls.append((kwargs["worker_type"], kwargs["disaggregation_bootstrap_port"]))
-        return "python -m sglang.launch_server"
-
-    monkeypatch.setattr("miles.ray.specs.inference.compute_engine_launch_cmd", launch)
     assert "disaggregation_bootstrap" not in ctx.self_addrs
-    prefill.launch_command(ctx)
-    decode.launch_command(_engine_context(args, decode))
-    assert calls == [(WorkerType.PREFILL, ctx.self_addrs["primary"].port), (WorkerType.DECODE, None)]
+    for spec, role in [(prefill, "prefill"), (decode, "decode")]:
+        engine_ctx = _engine_context(args, spec)
+        command = shlex.split(spec.launch_command(engine_ctx))
+        assert spec.env_var(engine_ctx)["SGLANG_RUST_SERVER"] == "1"
+        assert command[command.index("--disaggregation-mode") + 1] == role
+        assert "--disaggregation-bootstrap-port" not in command
 
 
 def test_miles_allocates_and_launches_sidecar_with_engine(config, monkeypatch):

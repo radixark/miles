@@ -65,6 +65,8 @@ def validate_frontend_args(args: Namespace, *, sglang: "SglangConfig") -> None:
             raise ValueError("Dynamo requires aggregated engines or one prefill pool and one decode pool")
         if args.fully_async or args.colocate:
             raise ValueError("Dynamo PD requires synchronous training with dedicated rollout GPUs")
+        if args.dynamo_config.sidecar.env.get("SGLANG_RUST_SERVER") != "1":
+            raise ValueError("Dynamo PD requires SGLANG_RUST_SERVER=1 in --dynamo-config sidecar.env")
     if args.fully_async and args.colocate:
         raise ValueError("Dynamo fully-async colocation needs admission deferred until the driver's resume")
     if args.sglang_router_policy is not None:
