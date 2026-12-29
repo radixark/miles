@@ -2337,6 +2337,7 @@ def miles_validate_args(args):
             "--async-submit-within-staleness requires one weight version per step: --update-weights-interval 1 and "
             "one optimizer step per rollout"
         )
+    _validate_max_weight_version_span(args)
 
     # Multi-LoRA adapters carry their own n_samples_per_prompt; the per-group
     # normalization path already skips std for singleton groups.
@@ -2475,6 +2476,18 @@ def miles_validate_args(args):
         raise ValueError("--mini-ft-controller-enable requires --api-server-port to be set (non-zero)")
 
     _validate_deploy_component(args)
+
+
+def _validate_max_weight_version_span(args) -> None:
+    if args.max_weight_version_span is None:
+        return
+    assert args.fully_async and args.max_weight_staleness is not None and args.max_weight_staleness >= 0, (
+        "--max-weight-version-span changes the --max-weight-staleness filter of fully async rollout, so it requires "
+        "--fully-async and --max-weight-staleness >= 0"
+    )
+    assert (
+        args.max_weight_version_span >= 0
+    ), f"--max-weight-version-span must be >= 0, got {args.max_weight_version_span}"
 
 
 def validate_skip_actor_forward_only(args) -> None:

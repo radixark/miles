@@ -106,6 +106,7 @@ def make_args(**overrides) -> Namespace:
         rollout_seed=0,
         n_samples_per_prompt=N_SAMPLES_PER_PROMPT,
         max_weight_staleness=None,
+        max_weight_version_span=None,
         async_submit_within_staleness=False,
         async_max_concurrent_samples=None,
         async_data_buffer_capacity_factor=1000.0,

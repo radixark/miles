@@ -103,6 +103,7 @@ def _make_args() -> Namespace:
             custom_async_data_buffer_path_per_model=None,
             dynamic_sampling_filter_path=None,
             max_weight_staleness=None,
+            max_weight_version_span=None,
             megatron_config=encode_megatron_config("solver", "verifier"),
             reward_key=None,
             rollout_batch_size=1,
@@ -164,6 +165,7 @@ def _make_single_policy_args(**overrides) -> Namespace:
         dynamic_sampling_filter_path=None,
         enable_sample_ownership_checker=False,
         max_weight_staleness=None,
+        max_weight_version_span=None,
         reward_key=None,
         rollout_batch_size=1,
         rollout_seed=0,
@@ -335,6 +337,81 @@ class TestStalenessFiltering:
 
         await _get_one(under_test.buffer, current_version=20)
         assert under_test.buffer.get_metrics()["rollout/fully_async/buffer_max_staleness"] == 12
+
+
+# ============================ version window =============================
+
+
+def _make_multi_turn_group(group_index: int, *turn_versions: int) -> list[Sample]:
+    """A finished group whose every sample made one generation call per version, in that order."""
+    group = _make_finished_group(group_index)
+    for sample in group:
+        sample.weight_versions = [
+            WeightVersionsPerCall(spans=[WeightVersionSpan(version=str(version), abs_start=turn, abs_end=turn + 1)])
+            for turn, version in enumerate(turn_versions)
+        ]
+    return group
+
+
+class TestVersionWindow:
+    async def test_a_long_episode_with_a_fresh_last_turn_is_kept_where_the_oldest_rule_drops_it(self) -> None:
+        """With S = 3, span 4 admits a first turn 7 versions back; the default rule recycles the same group."""
+        for span, kept in ((4, True), (None, False)):
+            under_test = _make_buffer(max_weight_staleness=3, max_weight_version_span=span)
+            long_episode = _make_multi_turn_group(1, 3, 5, 7)
+            fresh = _make_finished_group(2, weight_version=10)
+            await _put(under_test.buffer, long_episode)
+            await _put(under_test.buffer, fresh)
+
+            taken = (await _get_one(under_test.buffer, current_version=10)).group
+
+            assert taken is (long_episode if kept else fresh)
+            assert under_test.unused == ([] if kept else [(long_episode, UnusedReason.STALE)])
+
+    async def test_groups_outside_the_window_are_recycled_and_counted_by_reason(self) -> None:
+        """Each rejection goes to the unused handler like any stale group, and its reason gets its own counter."""
+        under_test = _make_buffer(max_weight_staleness=3, max_weight_version_span=4)
+        too_wide = _make_multi_turn_group(1, 2, 7)
+        too_old = _make_multi_turn_group(2, 5, 6)
+        rolled_back = _make_multi_turn_group(3, 8, 7)
+        long_episode = _make_multi_turn_group(4, 3, 7)
+        for group in (too_wide, too_old, rolled_back, long_episode):
+            await _put(under_test.buffer, group)
+
+        assert (await _get_one(under_test.buffer, current_version=10)).group is long_episode
+
+        assert under_test.unused == [(group, UnusedReason.STALE) for group in (too_wide, too_old, rolled_back)]
+        metrics = under_test.buffer.get_metrics()
+        assert metrics["rollout/fully_async/stale_groups_filtered"] == 3
+        assert metrics["rollout/fully_async/stale_groups_filtered_version_span"] == 1
+        assert metrics["rollout/fully_async/stale_groups_filtered_newest_lag"] == 1
+        assert metrics["rollout/fully_async/stale_groups_filtered_version_regression"] == 1
+        assert metrics["rollout/fully_async/version_window_kept_beyond_staleness"] == 1
+        assert metrics["rollout/fully_async/max_staleness"] == 7
+        assert metrics["rollout/fully_async/max_generation_version_span"] == 4
+
+    async def test_the_window_counters_reset_with_the_metrics_window(self) -> None:
+        under_test = _make_buffer(max_weight_staleness=3, max_weight_version_span=4)
+        await _put(under_test.buffer, _make_multi_turn_group(1, 2, 7))
+        await _put(under_test.buffer, _make_multi_turn_group(2, 3, 7))
+        await _put(under_test.buffer, _make_finished_group(3, weight_version=10))
+        await _get_one(under_test.buffer, current_version=10)
+        under_test.buffer.get_metrics()
+
+        second = under_test.buffer.get_metrics()
+
+        assert second["rollout/fully_async/stale_groups_filtered_version_span"] == 0
+        assert second["rollout/fully_async/version_window_kept_beyond_staleness"] == 0
+
+    async def test_without_a_span_the_metrics_keep_their_old_keys(self) -> None:
+        """Default off means the dashboards of an existing run see the same keys as before."""
+        under_test = _make_buffer(max_weight_staleness=3)
+        await _put(under_test.buffer, _make_multi_turn_group(1, 9, 10))
+        await _get_one(under_test.buffer, current_version=10)
+
+        metrics = under_test.buffer.get_metrics()
+
+        assert not [key for key in metrics if "version_window" in key or key.endswith("_newest_lag")]
 
 
 # ============================== batched get ===============================
