@@ -20,9 +20,9 @@ Several runners may share a namespace and a node; Kubernetes gives each job's po
 
 Models, datasets, and JIT caches stay shared on the team storage.
 
-## Launch and time budget
+On a runner whose infra values set `infra.devShm.subPath`, a tree whose charts predate that field, which `/rerun-test` can check out from a PR head, fails at the driver install: merge `main` into the PR.
 
-A job first checks that the tested tree contains `MILES_K8S_MIN_TREE` in `_run-ci-k8s.yml` and fails, asking the PR to merge `main`, when it does not. That commit is the oldest tree that labels its runs with the runner's name and uses its own GPUs on a node that runners share; an older tree, which `/rerun-test` can check out from a PR head, would leave its runs to no cleanup or run its rollout on another job's GPUs. Bump it to the merge commit of any change that the Kubernetes runners or the jobs sharing their nodes rely on and that older trees lack; the workflow then needs no fallback for those trees. A bump also ends [release hotfixes](/developer/ci/04-release#3-apply-a-release-hotfix-if-needed) on every release branch cut before that commit.
+## Launch and time budget
 
 The job copies the tested Miles tree and the resolved Megatron-LM and SGLang trees to fixed directories on the storage every pod mounts, adds the extensions the CI image built into its own SGLang and Megatron-LM trees (git ignores them), installs `charts/miles-workbench` from the tested checkout running the resolved CI image as its driver, and runs `execute_command` in it with `MILES_SCRIPT_CI_RUNNER` set to the runner's name.
 
@@ -55,7 +55,7 @@ GitHub withholds repository secrets (`WANDB_API_KEY`, `NEON_DATABASE_URL`) on fo
 
 The node's default container runtime is `nvidia` and accepts `NVIDIA_VISIBLE_DEVICES` from unprivileged pods, since the charts set no `runtimeClassName`: the device plugin names a pod's GPUs in that variable, and under `--kubernetes-colocate-mode pairing` `charts/miles-run` sets it to `all` on a colocated inference pod, which holds no GPU and has to see its trainer's.
 
-The runner pod supplies what is specific to the cluster: `git`, `kubectl`, `helm`, and `curl` on `PATH`, HTTPS access to `github.com` for the tree check and to `auth.docker.io` and `registry-1.docker.io` for the image pin, the user pods run as (root, so the next job can replace trees a pod wrote into), and
+The runner pod supplies what is specific to the cluster: `kubectl`, `helm`, and `curl` on `PATH`, HTTPS access to `auth.docker.io` and `registry-1.docker.io` for the image pin, the user pods run as (root, so the next job can replace trees a pod wrote into), and
 
 | Variable | Meaning |
 |---|---|

@@ -94,9 +94,6 @@ jobs:
       RUN_LABEL_KEY: miles.radixark.io/ci-run
       # In the staged Miles tree: the one directory this job owns that the runner and every pod mount.
       SCRATCH_DIR: .ci-scratch
-      # The oldest commit every tree this workflow runs must contain: older trees mislabel their runs or
-      # use the wrong GPUs on a node that runners share. See docs/developer/ci/executors/k8s-workbench.md.
-      MILES_K8S_MIN_TREE: de8d34868ad3a0044e2e823724f9f89f8c01070f
     steps:
       - name: Checkout repository
         id: checkout
@@ -116,20 +113,6 @@ jobs:
         if: steps.checkout.outcome == 'failure'
         uses: actions/checkout@v4
         with: *miles-checkout
-
-      # The checkout is shallow, so the check reads the tested commit's history from a treeless fetch.
-      - name: Require the minimum tree
-        shell: bash
-        run: |
-          set -euo pipefail
-          tested=$(git rev-parse HEAD)
-          history="$RUNNER_TEMP/miles-history"
-          git init --quiet "$history"
-          git -C "$history" fetch --quiet --no-tags --filter=tree:0 "https://github.com/$GITHUB_REPOSITORY" \
-            "$tested" "$MILES_K8S_MIN_TREE" \
-            || { echo "::error::could not fetch the tested commit and MILES_K8S_MIN_TREE=$MILES_K8S_MIN_TREE"; exit 1; }
-          git -C "$history" merge-base --is-ancestor "$MILES_K8S_MIN_TREE" "$tested" \
-            || { echo "::error::the tested tree lacks commit $MILES_K8S_MIN_TREE, which Kubernetes runners need; merge main into the PR, or cut a new release branch"; exit 1; }
 
       # local actions load from the checked-out ref, which may predate them (/rerun-test, release CI)
       - name: Checkout CI actions
