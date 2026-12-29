@@ -2,15 +2,39 @@ import torch
 import torch.nn as nn
 
 
+class _TESiTUGLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, beta: float, linear_beta: float) -> torch.Tensor:
+        ctx.beta = beta
+        ctx.linear_beta = linear_beta
+        if x.numel() == 0:
+            ctx.save_for_backward(x)
+            return torch.empty((*x.shape[:-1], x.shape[-1] // 2), device=x.device, dtype=x.dtype)
+        import transformer_engine.pytorch  # noqa: F401
+        import transformer_engine_torch as tex
+
+        x = x.contiguous()
+        ctx.save_for_backward(x)
+        return tex.situglu(x, None, beta, linear_beta)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+        (x,) = ctx.saved_tensors
+        if x.numel() == 0:
+            return torch.empty_like(x), None, None
+        import transformer_engine_torch as tex
+
+        if grad_output.dtype != x.dtype:
+            grad_output = grad_output.to(x.dtype)
+        return tex.dsituglu(grad_output, x, None, ctx.beta, ctx.linear_beta), None, None
+
+
 def situ_and_mul(
     x: torch.Tensor,
     beta: float = 4.0,
     linear_beta: float = 25.0,
 ) -> torch.Tensor:
-    gate, linear = torch.chunk(x.float(), 2, dim=-1)
-    gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
-    linear = linear_beta * torch.tanh(linear / linear_beta)
-    return (gate * linear).to(x.dtype)
+    return _TESiTUGLU.apply(x, float(beta), float(linear_beta))
 
 
 class KimiRMSNorm(nn.Module):
