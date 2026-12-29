@@ -329,6 +329,21 @@ def test_a_layer_type_that_would_mix_across_samples_is_refused():
         validate_trie_model(config)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("layers_block_type", ["mamba", "attention"]),
+        ("hybrid_override_pattern", "M-M*"),
+        ("mamba_num_heads", 16),
+        ("ssm_state_size", 128),
+    ],
+)
+def test_hybrid_ssm_models_without_layer_types_are_refused(field, value):
+    config = SimpleNamespace(**{field: value})
+    with pytest.raises(ValueError, match=field):
+        validate_trie_model(config)
+
+
 def test_a_call_without_the_trie_row_is_refused(reference_flash_attn):
     q = k = v = torch.zeros(1, 2, 8, 8)
     with pytest.raises(ValueError, match="miles_trie_attn_args"):
