@@ -56,7 +56,8 @@ _ONE_CHIP = _Layout(trainer_devices=1, engine_devices=1, topology="1,1,1,2")
 # on-policy distillation: trainer on devices 0-1, a TP4 student engine on 2-5, a TP2 teacher on 6-7
 _OPD = _Layout(trainer_devices=2, engine_devices=4, topology="2,2,1,2", teacher_devices=2)
 # TpuPlatform.weight_transfer_modes; the launcher does not import torch_tpu to read it
-WEIGHT_TRANSFER_MODE = "ici"
+WEIGHT_TRANSFER_MODE = "custom"
+WEIGHT_TRANSFER_PROTOCOL_PATH = "tpu_weight_sync.integrations.miles.ici:UpdateWeightIci"
 
 
 @dataclass(frozen=True)
@@ -655,6 +656,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         f"--rollout-num-gpus {_layout(args).engine_devices} "
         f"--rollout-num-gpus-per-engine {_engine_tp(args)} "
         f"--update-weight-transfer-mode {WEIGHT_TRANSFER_MODE} "
+        f"--custom-weight-transfer-protocol-path {WEIGHT_TRANSFER_PROTOCOL_PATH} "
     )
 
     fp8_filter = f"--titan-fp8-filter-fqns {model.titan_fp8_filter_fqns} " if model.titan_fp8_filter_fqns else ""

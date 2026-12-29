@@ -48,6 +48,10 @@ class WeightTransferProtocol(ABC):
     # A sync that failed on one trainer cell can be sent again from another, whose protocol instance is new.
     # False for a protocol whose receivers cannot be brought back to a point a new sender knows.
     supports_sender_failover: ClassVar[bool] = True
+    # Whether the protocol supports returning control before background transfer completion.
+    supports_background_sync: ClassVar[bool] = False
+    # Whether the HF weight iterator yields each trainer rank's local routed experts instead of gathering them.
+    yields_rank_local_experts: ClassVar[bool] = False
     # --save-engine-weights-format values this protocol writes itself; "hf" (the update's own buckets) needs none.
     engine_weights_formats: ClassVar[tuple[str, ...]] = ()
     needs_base_resync_for_lora: bool = False
@@ -65,6 +69,46 @@ class WeightTransferProtocol(ABC):
         """Hook in argument validation: reject the argument combinations this protocol does not support.
         ``args`` is the parsed namespace; for a ``--custom-weight-transfer-protocol-path`` class it carries
         the flags of the class's ``config_class``."""
+
+    @classmethod  # noqa: B027 — optional hook
+    def before_distributed_init(cls, args: Namespace, *, job_rank: int, job_size: int) -> None:
+        """Optional hook run in TrainRayActor.__init__ before init_process_group or first device touch."""
+
+    @classmethod  # noqa: B027 — optional hook
+    def validate_model_config(cls, args: Namespace, model_config: object) -> None:
+        """Optional backend-specific model compatibility check run before training starts."""
+
+    @property
+    def has_pending_sync(self) -> bool:
+        return False
+
+    def wait_pending_sync(self) -> None:  # noqa: B027 — optional hook
+        """Wait for any background weight transfer started by this protocol."""
+
+    def iteration_options(self, iterator: object, *, exporting: bool) -> dict[str, bool]:
+        """Extra HF iterator options for this round. By default every base tensor participates."""
+        return {}
+
+    def prepare_attempt(
+        self,
+        *,
+        published_receipt: object | None,
+        snapshot_cell_id_to_hashes: dict[str, str],
+    ) -> None:  # noqa: B027 — optional hook
+        """Inspect the framework's last published opaque receipt before the next sync attempt."""
+
+    def make_receipt(
+        self,
+        *,
+        attempt_id: str | None,
+        weight_version: int,
+        snapshot_cell_id_to_hashes: dict[str, str],
+    ) -> object | None:
+        """Return an opaque publication receipt to persist once the framework publishes ``weight_version``."""
+        return None
+
+    def record_candidate_receipt(self, receipt: object | None) -> None:  # noqa: B027 — optional hook
+        """Record the receipt whose local transfer completed (before publication is confirmed)."""
 
     @abstractmethod
     def connect(

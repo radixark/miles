@@ -106,15 +106,6 @@ def test_the_backend_needs_torch_214(monkeypatch):
     validate_torchtitan_args(_args())
 
 
-def test_ici_weight_sync_needs_the_shared_slice_env(monkeypatch):
-    monkeypatch.setattr(torch, "__version__", "2.14.0")
-    monkeypatch.delenv("MILES_TPU_SHARED_SLICE", raising=False)
-    with pytest.raises(ValueError, match="MILES_TPU_SHARED_SLICE"):
-        validate_torchtitan_args(_args(update_weight_transfer_mode="ici"))
-    monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:29600")
-    validate_torchtitan_args(_args(update_weight_transfer_mode="ici"))
-
-
 def test_the_sequence_must_cover_the_rotary_tables(monkeypatch):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     with pytest.raises(ValueError, match="seq-length"):
@@ -157,12 +148,10 @@ def on_tpu(monkeypatch):
         monkeypatch.setattr(platforms.current_platform, fact, getattr(module.TpuPlatform, fact))
     # the inner-attention swap still picks the TPU kernels by IS_TPU
     monkeypatch.setattr(platforms, "IS_TPU", True)
-    # TPU trainers sync weights over ICI, which needs the slice they share with the engine
-    monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:29600")
 
 
 def _tpu_args(**overrides) -> Namespace:
-    return _args(update_weight_transfer_mode="ici", **overrides)
+    return _args(update_weight_transfer_mode="disk-delta", **overrides)
 
 
 def test_a_tpu_microbatch_cannot_outgrow_the_largest_length_bucket(monkeypatch, on_tpu):
@@ -273,13 +262,10 @@ def test_the_triton_log_prob_kernel_is_refused_on_tpu(monkeypatch, on_tpu):
 def test_tpu_weights_reach_disaggregated_engines_over_supported_modes(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     for unsupported in (dict(update_weight_transfer_mode="broadcast"), dict(colocate=True)):
-        with pytest.raises(ValueError, match="update-weight-transfer-mode disk-delta or ici or tpu-sync"):
-            validate_torchtitan_args(_args(**{"update_weight_transfer_mode": "ici", **unsupported}))
+        with pytest.raises(ValueError, match="update-weight-transfer-mode custom or disk-delta"):
+            validate_torchtitan_args(_args(**{"update_weight_transfer_mode": "disk-delta", **unsupported}))
     validate_torchtitan_args(_tpu_args())
-    # tpu-sync and disk-delta operate across independent slices and do not require MILES_TPU_SHARED_SLICE.
-    monkeypatch.delenv("MILES_TPU_SHARED_SLICE", raising=False)
-    validate_torchtitan_args(_args(update_weight_transfer_mode="tpu-sync"))
-    validate_torchtitan_args(_args(update_weight_transfer_mode="disk-delta"))
+    validate_torchtitan_args(_args(update_weight_transfer_mode="custom"))
 
 
 @pytest.fixture
@@ -302,7 +288,6 @@ def test_the_triton_log_prob_kernel_is_refused_on_xpu(monkeypatch, on_xpu):
     [
         dict(update_weight_transfer_mode="p2p"),
         dict(update_weight_transfer_mode="disk-delta"),
-        dict(update_weight_transfer_mode="ici"),
         dict(colocate=True),
     ],
 )
@@ -523,113 +508,6 @@ def test_lora_defaults_are_the_values_torchtitan_honors(tmp_path, monkeypatch):
     assert (args.lora_type, args.lora_A_init_method) == ("lora", "kaiming")
 
 
-@pytest.mark.parametrize(
-    "trainer_ranks, engine_devices, dp_replicate, accepted",
-    [(4, 4, 1, True), (2, 4, 1, False), (4, 2, 1, False), (8, 4, 2, True), (8, 8, 2, False), (8, 2, 2, False)],
-)
-def test_ici_sends_moe_experts_only_to_engines_of_one_expert_shard_group(
-    tmp_path, monkeypatch, trainer_ranks, engine_devices, dp_replicate, accepted
-):
-    """Each trainer rank sends only its own experts, so an engine must be one expert shard group: all trainer ranks,
-    or one replica's dp_shard ranks under HSDP. Another engine size would leave experts stale."""
-    from transformers import Qwen3MoeConfig
-
-    Qwen3MoeConfig(num_hidden_layers=1, num_experts=8).save_pretrained(tmp_path)
-    monkeypatch.setattr(torch, "__version__", "2.14.0")
-    monkeypatch.setenv("MILES_TPU_SHARED_SLICE", f"0,{trainer_ranks + engine_devices},localhost:29600")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "test",
-            "--train-backend",
-            "torchtitan",
-            "--hf-checkpoint",
-            str(tmp_path),
-            "--update-weight-transfer-mode",
-            "ici",
-            "--actor-num-gpus-per-node",
-            str(trainer_ranks),
-            "--rollout-num-gpus",
-            str(engine_devices),
-            "--rollout-num-gpus-per-engine",
-            str(engine_devices),
-            "--sglang-ep-size",
-            str(engine_devices),
-            "--dp-replicate-size",
-            str(dp_replicate),
-            "--rollout-batch-size",
-            "2",
-            "--num-rollout",
-            "1",
-            "--micro-batch-size",
-            "1",
-            "--rollout-max-response-len",
-            "1024",
-        ],
-    )
-    if accepted:
-        parse_args_and_get_parser()
-        return
-    with pytest.raises(AssertionError, match="trainer's expert shard group"):
-        parse_args_and_get_parser()
-
-
-@pytest.mark.parametrize(
-    ("flags", "skip"),
-    [
-        ([], True),
-        (["--fully-async", "--use-tis", "--max-weight-staleness", "4"], True),
-        (["--no-skip-actor-forward-only"], False),
-        (["--global-batch-size", "4"], False),
-        (["--use-opd", "--opd-type", "sglang"], False),
-        (["--ci-test", "--no-enable-sample-ownership-checker"], False),
-        (["--use-pytorch-profiler", "--profile-target", "train_log_probs"], False),
-    ],
-)
-def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch, on_tpu, flags, skip):
-    from transformers import Qwen3Config
-
-    Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
-    monkeypatch.setattr(torch, "__version__", "2.14.0")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "test",
-            "--train-backend",
-            "torchtitan",
-            "--hf-checkpoint",
-            str(tmp_path),
-            "--update-weight-transfer-mode",
-            "tpu-sync",
-            "--actor-num-gpus-per-node",
-            "4",
-            "--rollout-num-gpus",
-            "4",
-            "--rollout-num-gpus-per-engine",
-            "4",
-            "--rollout-batch-size",
-            "8",
-            "--num-rollout",
-            "1",
-            "--micro-batch-size",
-            "1",
-            "--rollout-max-response-len",
-            "1024",
-            "--global-batch-size",
-            "8",
-            *flags,
-        ],
-    )
-    args, _ = parse_args_and_get_parser()
-    assert args.skip_actor_forward_only is skip
-    assert args.tpu_sync_parallelism == 8
-    assert args.tpu_sync_group_size == 16
-    assert args.tpu_sync_registration_timeout == 120.0
-    assert args.tpu_sync_release_staging_hbm is True
-
-
 def test_adapter_splits_experts_per_rank():
     split_adapter = SimpleNamespace(
         from_hf_map={
@@ -644,52 +522,6 @@ def test_adapter_splits_experts_per_rank():
     )
     assert titan_weight_iterator.adapter_splits_experts_per_rank(split_adapter) is True
     assert titan_weight_iterator.adapter_splits_experts_per_rank(grouped_adapter) is False
-
-
-@pytest.mark.parametrize(
-    "bad_flag, bad_value",
-    [
-        ("--tpu-sync-parallelism", "0"),
-        ("--tpu-sync-group-size", "-1"),
-        ("--tpu-sync-registration-timeout", "0"),
-    ],
-)
-def test_tpu_sync_launch_args_reject_non_positive_values(tmp_path, monkeypatch, bad_flag, bad_value):
-    from transformers import Qwen3Config
-
-    Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
-    monkeypatch.setattr(torch, "__version__", "2.14.0")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "test",
-            "--train-backend",
-            "torchtitan",
-            "--hf-checkpoint",
-            str(tmp_path),
-            "--update-weight-transfer-mode",
-            "tpu-sync",
-            bad_flag,
-            bad_value,
-            "--actor-num-gpus-per-node",
-            "4",
-            "--rollout-num-gpus",
-            "4",
-            "--rollout-num-gpus-per-engine",
-            "4",
-            "--rollout-batch-size",
-            "2",
-            "--num-rollout",
-            "1",
-            "--micro-batch-size",
-            "1",
-            "--rollout-max-response-len",
-            "1024",
-        ],
-    )
-    with pytest.raises(AssertionError, match=bad_flag):
-        parse_args_and_get_parser()
 
 
 def test_lora_targets_bypass_megatrons_native_spec(monkeypatch):
@@ -1967,42 +1799,56 @@ def test_titan_iterator_skips_checkpoint_towers_owned_by_other_pp_rank(tmp_path)
     assert mock_all_gather.call_count == 1
 
 
-def test_build_trainer_config_rejects_split_expert_adapter_for_tpu_sync(tmp_path, single_gpu_dims):
-    """Startup reads the model's state_dict_adapter instead of branching on model names."""
+def test_build_trainer_config_calls_protocol_validate_model_config(tmp_path, single_gpu_dims):
+    """Startup delegates model compatibility validation to the active weight-transfer protocol."""
     pytest.importorskip("torchtitan")
     from miles.backends.torchtitan_utils.config import build_trainer_config
+    from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
+    from miles.utils.args.custom_function import CustomFunctionConfig
+    from miles.utils.function_registry import function_registry
+
+    seen = []
+
+    class _CheckingProtocol(WeightTransferProtocol):
+        @classmethod
+        def validate_model_config(cls, args, model_config):
+            seen.append(type(model_config).__name__)
+            if args.titan_model_name == "glm4_moe_lite":
+                raise ValueError("protocol rejected model")
+
+        def connect(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def send_bucket(self, bucket):
+            raise NotImplementedError
 
     hf = _checkpoint_dir(tmp_path, tie_word_embeddings=False)
-    # Dense Qwen3 has no routed experts -> allowed.
-    build_trainer_config(
-        _config_args(update_weight_transfer_mode="tpu-sync", titan_model_name="qwen3", titan_model_flavor="0.6B"),
-        hf_assets_path=hf,
-        lr_total_steps=1,
-        dump_subdir="actor",
-    )
-    # Grouped-expert MoE adapter (Qwen3.5) keeps experts grouped -> allowed.
-    build_trainer_config(
-        _config_args(
-            update_weight_transfer_mode="tpu-sync",
-            titan_model_name="qwen3_5",
-            titan_model_flavor="debugmodel",
-        ),
-        hf_assets_path=hf,
-        lr_total_steps=1,
-        dump_subdir="actor",
-    )
-    # DeepSeek-V3-style MoE adapter splits experts per rank -> rejected at startup.
-    with pytest.raises(ValueError, match="splits MoE routed experts per rank"):
+    plugin = CustomFunctionConfig(path="test_plugins.CheckingProtocol")
+    with function_registry.temporary("test_plugins.CheckingProtocol", _CheckingProtocol):
         build_trainer_config(
             _config_args(
-                update_weight_transfer_mode="tpu-sync",
-                titan_model_name="glm4_moe_lite",
-                titan_model_flavor="4layer",
+                update_weight_transfer_mode="custom",
+                custom_weight_transfer_protocol_path=plugin,
+                titan_model_name="qwen3",
+                titan_model_flavor="0.6B",
             ),
             hf_assets_path=hf,
             lr_total_steps=1,
             dump_subdir="actor",
         )
+        assert len(seen) == 1
+        with pytest.raises(ValueError, match="protocol rejected model"):
+            build_trainer_config(
+                _config_args(
+                    update_weight_transfer_mode="custom",
+                    custom_weight_transfer_protocol_path=plugin,
+                    titan_model_name="glm4_moe_lite",
+                    titan_model_flavor="4layer",
+                ),
+                hf_assets_path=hf,
+                lr_total_steps=1,
+                dump_subdir="actor",
+            )
 
 
 def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(tmp_path, rank_1_of_4_mesh):
@@ -2064,7 +1910,7 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
     iterator = titan_weight_iterator.TitanHfWeightIterator.__new__(titan_weight_iterator.TitanHfWeightIterator)
     iterator.args = Namespace(
         hf_checkpoint=str(tmp_path),
-        update_weight_transfer_mode="tpu-sync",
+        update_weight_transfer_mode="disk-delta",
         update_weight_buffer_size=1 << 30,
     )
     iterator.model = fake_trainer

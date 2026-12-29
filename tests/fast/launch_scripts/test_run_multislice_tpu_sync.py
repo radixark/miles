@@ -62,7 +62,8 @@ def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.M
     assert "--rollout-num-gpus-per-engine 2" in submit
     assert "--sglang-ep-size 2" in submit
     assert "--rollout-external-engine-discovery-timeout 1800.0" in submit
-    assert "--update-weight-transfer-mode tpu-sync" in submit
+    assert "--update-weight-transfer-mode custom" in submit
+    assert "--custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden:UpdateWeightTpuSync" in submit
     assert "--update-weight-engine-request-timeout 600.0" in submit
     assert "--update-weights-timeout 1920.0" in submit
     assert "--tpu-sync-parallelism 8" in submit

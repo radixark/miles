@@ -5698,7 +5698,6 @@ class TestNonGpuWholeHostArgValidation:
 
         # On TPU with ICI shared-slice, sub-slice engines remain allowed.
         monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
-        monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:30108")
         monkeypatch.setattr(
             sys,
             "argv",
@@ -5714,11 +5713,14 @@ class TestNonGpuWholeHostArgValidation:
                 "4",
                 "--rollout-num-gpus-per-engine",
                 "2",
-                mode="ici",
+                "--custom-weight-transfer-protocol-path",
+                "test_plugins.CustomProtocol",
+                mode="custom",
             ),
         )
-        ici_config, _ = parse_args_and_get_parser()
-        assert ici_config.update_weight_transfer_mode == "ici"
+        with function_registry.temporary("test_plugins.CustomProtocol", UpdateWeightFromDistributed):
+            custom_config, _ = parse_args_and_get_parser()
+        assert custom_config.update_weight_transfer_mode == "custom"
 
 
 class _UndeclaredProtocol(UpdateWeightFromDistributed):
@@ -5797,7 +5799,7 @@ class TestPdWeightUpdateValidation:
         )
         return argparse.Namespace(**(values | overrides))
 
-    @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "tpu-sync", "ici", "http-lora"])
+    @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "http-lora"])
     def test_a_built_in_mode_that_does_not_declare_pd_is_rejected(self, mode):
         args = self._args(update_weight_transfer_mode=mode, http_lora_ship="tensors")
         with pytest.raises(AssertionError, match="does not support prefill-decode disaggregation"):
@@ -5868,19 +5870,6 @@ class TestPerEngineStartupChecks:
         check(args, sglang=self._sglang(decode={"load_format": "safetensors"}, load_format="auto"))
         with pytest.raises(ValueError, match="dummy"):
             check(args, sglang=self._sglang(**{dummy: {"load_format": "dummy"}}, load_format="auto"))
-
-    def test_tpu_sync_refuses_a_group_that_speculates(self, monkeypatch, tmp_path):
-        groups = [
-            {"worker_type": "regular", "num_gpus": 1},
-            {"worker_type": "regular", "num_gpus": 1, "overrides": {"speculative_algorithm": "EAGLE"}},
-        ]
-        argv = self._two_engine_argv(tmp_path, [{"name": "default", "server_groups": groups}])
-        monkeypatch.setattr(torch, "__version__", "2.14.0")
-        monkeypatch.setattr(
-            sys, "argv", TestNonGpuWholeHostArgValidation._torchtitan_argv(tmp_path, *argv, mode="tpu-sync")
-        )
-        with pytest.raises(ValueError, match="does not support speculative decoding"):
-            parse_args_and_get_parser()
 
     @staticmethod
     def _require_prefill_versions(sglang: SglangConfig, **overrides: object) -> bool:

@@ -17,6 +17,7 @@ from miles.backends.torchtitan_utils import lora_names
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
 from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import (
+    _tower_keys_by_shard,
     has_checkpoint_towers,
     is_tower_key,
     iter_checkpoint_tower_units,
@@ -41,10 +42,17 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             or None  # config-access-exempt: HF models without query LoRA omit q_lora_rank
         )
         self._owned_towers: set[str] | None = None
-        # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
-        self.yields_rank_local_experts = self.args.update_weight_transfer_mode == "ici"
 
-    def _iter_hf_param_units(self, weights, *, materialize):
+    @property
+    def checkpoint_tower_names(self) -> frozenset[str]:
+        if not has_checkpoint_towers(self.args.hf_checkpoint):
+            return frozenset()
+        owned = self._owned_towers or ()
+        return frozenset(
+            name for _, keys in _tower_keys_by_shard(self.args.hf_checkpoint) for name in keys if name not in owned
+        )
+
+    def _iter_hf_param_units(self, weights, *, materialize, include_checkpoint_towers: bool = True):
         owned_towers: set[str] | None = set() if self._owned_towers is None else None
         engine_size = self.args.rollout_num_gpus_per_engine if self.yields_rank_local_experts else None
         for name, tensor in hf_weights(
@@ -67,6 +75,8 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
                 dist.all_gather_object(gathered, owned_towers)
                 owned_towers = set().union(*gathered)
             self._owned_towers = owned_towers
+        if not include_checkpoint_towers:
+            return
         yield from iter_checkpoint_tower_units(
             self.args.hf_checkpoint, materialize=materialize, skip=self._owned_towers
         )

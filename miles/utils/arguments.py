@@ -505,7 +505,6 @@ def parse_args_and_get_parser(
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
     _check_pd_weight_update_args(args, sglang=sglang)
-    _check_tpu_sync_speculation(args, sglang=sglang)
     validate_score_centering_args(args, sglang=sglang)
     args.require_prefill_weight_versions = _resolve_require_prefill_weight_versions(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
@@ -1377,11 +1376,6 @@ def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> No
         )
 
 
-def _check_tpu_sync_speculation(args, *, sglang: SglangConfig) -> None:
-    if args.update_weight_transfer_mode == "tpu-sync" and any(sglang.actor_values("speculative_algorithm")):
-        raise ValueError("tpu-sync weight transfer does not support speculative decoding yet.")
-
-
 def _resolve_require_prefill_weight_versions(args, *, sglang: SglangConfig) -> bool:
     """Whether every sample must say which weights computed its prompt KV. Only the engines that run prompts report it."""
     if not current_platform.prefill_weight_versions or "enable_prefill_weight_versions" not in sglang.base_args:
@@ -2011,11 +2005,6 @@ def miles_validate_args(args):
     assert (
         args.update_weights_timeout > 0
     ), f"--update-weights-timeout must be positive, got {args.update_weights_timeout!r}"
-    assert args.tpu_sync_parallelism > 0, f"--tpu-sync-parallelism must be positive, got {args.tpu_sync_parallelism!r}"
-    assert args.tpu_sync_group_size > 0, f"--tpu-sync-group-size must be positive, got {args.tpu_sync_group_size!r}"
-    assert (
-        args.tpu_sync_registration_timeout > 0
-    ), f"--tpu-sync-registration-timeout must be positive, got {args.tpu_sync_registration_timeout!r}"
     if args.update_weight_transfer_mode == "p2p":
         assert not args.colocate, (
             "P2P weight transfer mode is not compatible with --colocate. "
@@ -2045,44 +2034,6 @@ def miles_validate_args(args):
         assert os.path.isdir(args.hf_checkpoint), (
             "--update-weight-transfer-mode=disk-delta requires --hf-checkpoint to be a local directory: "
             "the baseline snapshot is seeded from its safetensors bytes."
-        )
-
-    if args.update_weight_transfer_mode == "tpu-sync":
-        assert (
-            args.train_backend == "torchtitan"
-        ), "tpu-sync weight transfer is implemented for the torchtitan trainer only."
-        assert not args.colocate, "tpu-sync weight transfer needs disaggregated engines; drop --colocate."
-        assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
-        assert (
-            args.pipeline_model_parallel_size == 1
-        ), "tpu-sync weight transfer does not support pipeline parallelism yet."
-        assert not args.enable_mtp_training, "tpu-sync weight transfer does not support MTP training yet."
-
-    if args.update_weight_transfer_mode == "ici":
-        assert (
-            args.train_backend == "torchtitan"
-        ), "ICI weight transfer is implemented for the torchtitan trainer only."
-        assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
-        assert (
-            not args.use_critic
-        ), "ICI weight transfer joins one trainer job to the slice; a critic would be a second."
-        assert not args.use_fault_tolerance, "ICI weight transfer cannot reconnect a restarted engine to the slice."
-        hf_config = load_hf_config(args.hf_checkpoint).get_text_config()
-        is_moe = any(
-            getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
-            for name in ("n_routed_experts", "num_experts", "num_local_experts")
-        )
-        # trainer rank i sends only its own experts, so engine rank i % k of every engine must own exactly those: an
-        # engine is one expert shard group, all trainer ranks or, under HSDP, one replica's dp_shard ranks
-        trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
-        shard_group = trainer_ranks // args.dp_replicate_size
-        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == shard_group, (
-            f"ICI weight transfer of a MoE model needs engines of {shard_group} devices (one per rank of the "
-            f"trainer's expert shard group: {trainer_ranks} trainer ranks / --dp-replicate-size "
-            f"{args.dp_replicate_size}) with --sglang-ep-size {shard_group}, got {args.rollout_num_gpus_per_engine} "
-            f"devices per engine and --sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale "
-            "experts."
         )
 
     if args.update_weight_transfer_mode == "http-lora":

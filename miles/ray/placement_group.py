@@ -5,6 +5,7 @@ import re
 import shutil
 import socket
 from argparse import Namespace
+from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -15,7 +16,6 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from miles.backends.megatron_utils.megatron_config import TRAINER_CHECKPOINT_DIRNAME, MegatronTrainerConfig
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.platforms import current_platform
-from miles.platforms.tpu_shared_slice import NODE_RANK_ENV_VAR
 from miles.ray.placement_group_layout import get_placement_group_layout as _get_placement_group_layout
 from miles.ray.placement_group_layout import resolve_non_gpu_bundle_size
 from miles.ray.rollout.inference_controller import UpdatableEngines
@@ -65,6 +65,9 @@ from miles.utils.workers.worker_handle import BaseWorkerHandle
 from miles.utils.workers.worker_provider.static import wait_static_addrs_ready
 
 logger = logging.getLogger(__name__)
+
+NODE_RANK_ENV_VAR = "MILES_RAY_NODE_RANK"
+_published_protocol_receipts: dict[tuple[str | None, str | None, str], object] = {}
 
 
 @ray.remote(num_gpus=1)
@@ -532,6 +535,8 @@ async def update_weights(
         )
 
     info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
+    receipt_key = (args.run_uuid, trainer_model_id, info.receiver_pool)
+    info = replace(info, published_protocol_receipt=_published_protocol_receipts.get(receipt_key))
     replay_checkpoint_dir = None
     try:
         output: WeightUpdateOutput = await actor_model.update_weights(
@@ -544,6 +549,7 @@ async def update_weights(
             # the id only names a default export path, which `path` overrides
             await actor_model.export_hf(0 if rollout_id is None else rollout_id, replay_checkpoint_dir)
     except BaseException:
+        _published_protocol_receipts.pop(receipt_key, None)
         if replay_checkpoint_dir is not None:
             # a failed export may have written part of the checkpoint, or nothing
             shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
@@ -565,6 +571,9 @@ async def update_weights(
             replay_checkpoint_dir=replay_checkpoint_dir,
             replay_weight_version=None if replay_checkpoint_dir is None else str(output.weight_version),
         )
+    except BaseException:
+        _published_protocol_receipts.pop(receipt_key, None)
+        raise
     finally:
         if replay_checkpoint_dir is not None:
             shutil.rmtree(replay_checkpoint_dir)
@@ -578,7 +587,15 @@ async def update_weights(
     )
 
     if output.weight_version is not None:
-        await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
+        try:
+            await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
+        except BaseException:
+            _published_protocol_receipts.pop(receipt_key, None)
+            raise
+        if output.published_receipt is not None and not output.failed_cell_ids:
+            _published_protocol_receipts[receipt_key] = output.published_receipt
+        else:
+            _published_protocol_receipts.pop(receipt_key, None)
 
 
 def _log_inference_engine_weight_checksums(

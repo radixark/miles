@@ -188,8 +188,13 @@ class TorchNativeTrainRayActor(TrainRayActor):
         pending.publish()
         return True
 
+    def wait_pending_weight_update(self) -> None:
+        if self.weight_updater is not None:
+            self.weight_updater.wait_pending_sync()
+
     @timer
     def sleep(self) -> None:
+        self.wait_pending_weight_update()
         if self.args.offload_train:
             self._move_train_state(to_host=True)
 
@@ -451,23 +456,40 @@ class TorchNativeTrainRayActor(TrainRayActor):
     ) -> WeightUpdateOutput:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
+        self.wait_pending_weight_update()
         self.weight_updater.reconnect_if_needed(info)
+        self.weight_updater.protocol.prepare_attempt(
+            published_receipt=info.published_protocol_receipt,
+            snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
+        )
         print_memory("before update_weights")
         next_version = self._published_weight_version + 1
+        published_receipt = None
         if self.weight_updater.update_weights(
             weight_version=next_version, export_dir=export_dir, kv_offloaded_cell_ids=info.kv_offloaded_cell_ids
         ):
             self._published_weight_version = next_version
+            published_receipt = self.weight_updater.protocol.make_receipt(
+                attempt_id=debug_weight_update_id,
+                weight_version=next_version,
+                snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
+            )
+            self.weight_updater.protocol.record_candidate_receipt(published_receipt)
         print_memory("after update_weights")
 
         if self.args.ci_test and self._published_weight_version > 0:
+            self.wait_pending_weight_update()
             self.weight_updater.verify_engine_version(
                 info.rollout_engines, weight_version=self._published_weight_version
             )
         # only a colocated engine, which onloads its KV cache next, needs the memory the sync left cached
         if self.args.colocate:
             clear_memory()
-        return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
+        return WeightUpdateOutput(
+            weight_version=self._published_weight_version,
+            failed_cell_ids=(),
+            published_receipt=published_receipt,
+        )
 
 
 def _published_weight_version_path(directory: str, *, rollout_id: int) -> Path:

@@ -70,7 +70,8 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --rollout-external-engine-discovery-timeout 1800.0
   --rollout-num-gpus 8
   --rollout-num-gpus-per-engine 4 
-  --update-weight-transfer-mode tpu-sync
+  --update-weight-transfer-mode custom
+  --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden:UpdateWeightTpuSync
   --update-weight-engine-request-timeout 600.0
   --update-weights-timeout 1920.0
   --tpu-sync-parallelism 8

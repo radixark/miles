@@ -736,24 +736,24 @@ class TestNonGpuPlacementGroups:
         assert pgs["rollout"].pg_reordered_bundle_indices == [1] * 8 + [2] * 8
         assert pgs["rollout"].pg_reordered_gpu_ids == list(range(8)) + list(range(8))
 
-        # Native TPU cluster rejects --update-weight-transfer-mode ici before allocating STRICT_SPREAD bundles.
+        # Native TPU cluster rejects non-disk-delta modes before allocating STRICT_SPREAD bundles.
         non_gpu_calls.clear()
-        ici_args = self._tpu_args(
-            update_weight_transfer_mode="ici",
+        custom_args = self._tpu_args(
+            update_weight_transfer_mode="custom",
             actor_num_nodes=1,
             actor_num_gpus_per_node=8,
             rollout_num_gpus=8,
             rollout_num_gpus_per_engine=8,
             num_gpus_per_node=8,
         )
-        with pytest.raises(ValueError, match=r"requires --update-weight-transfer-mode disk-delta, got 'ici'"):
-            placement_group_module.create_placement_groups(ici_args)
+        with pytest.raises(ValueError, match=r"requires --update-weight-transfer-mode disk-delta, got 'custom'"):
+            placement_group_module.create_placement_groups(custom_args)
         assert non_gpu_calls == []
         assert gpu_calls == []
 
         self._patch_tpu_ray(monkeypatch, nodes=[{"Alive": True, "Resources": {"GPU": 4}}])
         legacy_args = self._tpu_args(
-            update_weight_transfer_mode="ici",
+            update_weight_transfer_mode="custom",
             rollout_external=True,
             actor_num_nodes=1,
             actor_num_gpus_per_node=4,
@@ -785,10 +785,10 @@ class TestNonGpuPlacementGroups:
     @pytest.mark.parametrize(
         ("overrides", "layout_override", "error_match"),
         [
-            # Shared-slice ICI cannot run on STRICT_SPREAD whole-slice bundles.
+            # Custom weight-transfer plugins cannot run on STRICT_SPREAD whole-slice bundles.
             (
                 dict(
-                    update_weight_transfer_mode="ici",
+                    update_weight_transfer_mode="custom",
                     actor_num_nodes=1,
                     actor_num_gpus_per_node=8,
                     rollout_num_gpus=8,
@@ -796,7 +796,7 @@ class TestNonGpuPlacementGroups:
                     num_gpus_per_node=8,
                 ),
                 None,
-                r"requires --update-weight-transfer-mode disk-delta, got 'ici'",
+                r"requires --update-weight-transfer-mode disk-delta, got 'custom'",
             ),
             # Other non-disk-delta weight transfer modes are rejected on whole-slice placement.
             (
