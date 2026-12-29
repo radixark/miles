@@ -378,18 +378,51 @@ async def post_buffer_no_retry(
     Plain HTTP only. Transport failures remain httpx.TransportError for the rollout
     abort handler; non-2xx responses raise PostStatusError carrying the response body.
     """
-    return await asyncio.wait_for(
-        asyncio.to_thread(_post_buffer_sync, url, payload, timeout=timeout, headers=headers),
-        timeout=timeout,
-    )
-
-
-def _post_buffer_sync(url: str, payload: dict, *, timeout: float, headers: dict[str, str] | None = None) -> np.ndarray:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "http":
         raise ValueError(f"post_buffer_no_retry supports http:// only, got {url}")
     if not parsed.hostname:
         raise ValueError(f"post_buffer_no_retry requires a host, got {url}")
+
+    async def _run() -> np.ndarray:
+        try:
+            addrinfos = await asyncio.get_running_loop().getaddrinfo(
+                parsed.hostname, parsed.port or 80, type=socket.SOCK_STREAM
+            )
+        except OSError as exc:
+            raise httpx.ConnectError(str(exc)) from exc
+        if not addrinfos:
+            raise httpx.ConnectError(f"no addresses resolved for {parsed.hostname}")
+        return await asyncio.to_thread(
+            _post_buffer_sync, url, parsed, addrinfos, payload, timeout=timeout, headers=headers
+        )
+
+    return await asyncio.wait_for(_run(), timeout=timeout)
+
+
+def _connect_first_available(addrinfos, timeout: float) -> socket.socket:
+    last_exc: OSError | None = None
+    for family, socktype, proto, _canonname, sockaddr in addrinfos:
+        sock = socket.socket(family, socktype, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            sock.close()
+            last_exc = exc
+    raise httpx.ConnectError(str(last_exc)) from last_exc
+
+
+def _post_buffer_sync(
+    url: str,
+    parsed: urllib.parse.SplitResult,
+    addrinfos,
+    payload: dict,
+    *,
+    timeout: float,
+    headers: dict[str, str] | None = None,
+) -> np.ndarray:
     body_bytes = json.dumps(payload).encode("utf-8")
     request_headers = {
         **(headers or {}),
@@ -402,6 +435,7 @@ def _post_buffer_sync(url: str, payload: dict, *, timeout: float, headers: dict[
         target = f"{target}?{parsed.query}"
     conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=timeout)
     try:
+        conn.sock = _connect_first_available(addrinfos, timeout)
         conn.request("POST", target, body=body_bytes, headers=request_headers)
         response = conn.getresponse()
         if not (200 <= response.status < 300):
@@ -441,6 +475,8 @@ def _post_buffer_sync(url: str, payload: dict, *, timeout: float, headers: dict[
         if filled != length:
             raise httpx.ReadError(f"connection closed after {filled} of {length} body bytes")
         return reply
+    except httpx.ConnectError:
+        raise
     except (ConnectionRefusedError, socket.gaierror) as exc:
         raise httpx.ConnectError(str(exc)) from exc
     except TimeoutError:
