@@ -16,12 +16,13 @@ from miles.utils.external_utils.command_utils.base_backend import BaseCommandBac
 _SCRIPT = REPO_ROOT / "scripts/run_qwen3_4b_dynamo.py"
 
 
+@pytest.mark.parametrize("layout, gpus", [("dedicated", "4"), ("pd", "4"), ("colocate", "8")])
 @pytest.mark.parametrize("enable_mis", [False, True])
-def test_dynamo_example_launches_managed_engines(monkeypatch, tmp_path, enable_mis):
+def test_dynamo_example_launches_managed_engines(monkeypatch, tmp_path, layout, gpus, enable_mis):
     freeze_environment(monkeypatch)
     recording = install_command_recorder(monkeypatch)
     module = import_launch_script(_SCRIPT)
-    call_entrypoint(module, "execute", {"enable_mis": enable_mis}, sandbox=tmp_path)
+    call_entrypoint(module, "execute", {"layout": layout, "enable_mis": enable_mis}, sandbox=tmp_path)
     command = next(command for command in recording.commands if "ray job submit" in command)
     argv = shlex.split(command)
     assert argv[argv.index("--router") + 1] == "dynamo"
@@ -31,9 +32,19 @@ def test_dynamo_example_launches_managed_engines(monkeypatch, tmp_path, enable_m
     assert argv[argv.index("--ref-load") + 1].endswith("/Qwen3-4B_torch_dist")
     assert argv[argv.index("--load") + 1] == argv[argv.index("--save") + 1]
     assert argv[argv.index("--load") + 1] != argv[argv.index("--ref-load") + 1]
+    assert ("--colocate" in argv) == (layout == "colocate")
     for flag, value in {
-        "--actor-num-gpus-per-node": "4",
-        "--rollout-num-gpus": "4",
+        "--prefill-num-servers": "1",
+        "--sglang-disaggregation-transfer-backend": "mooncake",
+        "--pause-generation-mode": "in_place",
+    }.items():
+        if layout == "pd":
+            assert argv[argv.index(flag) + 1] == value
+        else:
+            assert flag not in argv
+    for flag, value in {
+        "--actor-num-gpus-per-node": gpus,
+        "--rollout-num-gpus": gpus,
         "--rollout-num-gpus-per-engine": "2",
         "--global-batch-size": "16",
         "--seed": "42",
