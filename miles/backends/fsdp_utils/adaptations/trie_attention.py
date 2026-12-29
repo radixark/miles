@@ -204,7 +204,13 @@ def _layer_types(text_config: PretrainedConfig) -> tuple[str, ...]:
 
 def validate_trie_model(text_config: PretrainedConfig) -> None:
     """Refuse, from its config, a model trie attention does not run over a trie row: a layer type other than
-    full and sliding attention, or a sliding window no layer type names."""
+    full and sliding attention, hybrid/SSM architectures declared outside layer_types, or a sliding window no layer
+    type names."""
+    for field in ("layers_block_type", "hybrid_override_pattern", "mamba_num_heads", "ssm_state_size"):
+        if getattr(
+            text_config, field, None
+        ):  # config-access-exempt: hybrid/SSM architectures declare non-attention layers via these fields
+            raise ValueError(f"--trie-packing does not support hybrid/SSM models (config sets {field})")
     layer_types = _layer_types(text_config)
     if unsupported := sorted(set(layer_types) - TRIE_LAYER_TYPES):
         raise ValueError(f"--trie-packing does not implement layer types {unsupported}")

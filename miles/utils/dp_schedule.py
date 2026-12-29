@@ -28,6 +28,9 @@ class TrainParallelConfig(FrozenStrictBaseModel):
     microbatch_group_size_per_vp_stage: int | None
     independent_dp: bool
     supports_precomputed_schedule: bool
+    # > 0: the backend computes a prefix of at least this many tokens shared by samples of one micro-batch once,
+    # so the token budget counts shared prefixes once via pack_trie_bins
+    share_prefix_min_tokens: int = 0
 
     @property
     def micro_batch_alignment(self) -> int:
@@ -179,13 +182,14 @@ def build_dp_schedule(
 
     if args.use_dynamic_batch_size:
         assert args.max_tokens_per_gpu is not None
-        if args.trie_packing:
+        use_prefix_trie = train_parallel_config.share_prefix_min_tokens > 0
+        if use_prefix_trie:
             assert tokens is not None and not args.balance_by_flops
         pack_rows = functools.partial(
             _pack_dynamic_batches,
             max_tokens=args.max_tokens_per_gpu * cp_size,
-            tokens=tokens if args.trie_packing else None,
-            pad_multiple=args.data_pad_size_multiplier if args.trie_packing else 1,
+            tokens=tokens if use_prefix_trie else None,
+            pad_multiple=args.data_pad_size_multiplier if use_prefix_trie else 1,
         )
 
     # Rollout can include multiple samples (compaction, subagent, fork, etc.)
