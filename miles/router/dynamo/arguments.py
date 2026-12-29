@@ -56,10 +56,17 @@ def validate_frontend_args(args: Namespace, *, sglang: "SglangConfig") -> None:
     args.dynamo_config = load_dynamo_config(Path(args.dynamo_config))
     if args.rollout_external:
         raise ValueError("Dynamo requires Miles-managed inference engines")
-    if len(sglang.models) != 1 or any(
-        group.worker_type != WorkerType.REGULAR for model in sglang.models for group in model.server_groups
-    ):
-        raise ValueError("Dynamo currently supports one model with aggregated SGLang engines")
+    if len(sglang.models) != 1:
+        raise ValueError("Dynamo requires exactly one model")
+    pools = sglang.models[0].server_groups
+    roles = {pool.worker_type for pool in pools}
+    if roles != {WorkerType.REGULAR}:
+        if len(pools) != 2 or roles != {WorkerType.PREFILL, WorkerType.DECODE}:
+            raise ValueError("Dynamo requires aggregated engines or one prefill pool and one decode pool")
+        if args.fully_async or args.colocate:
+            raise ValueError("Dynamo PD requires synchronous training with dedicated rollout GPUs")
+        if args.dynamo_config.sidecar.env.get("SGLANG_RUST_SERVER") != "1":
+            raise ValueError("Dynamo PD requires SGLANG_RUST_SERVER=1 in --dynamo-config sidecar.env")
     if args.fully_async and args.colocate:
         raise ValueError("Dynamo fully-async colocation needs admission deferred until the driver's resume")
     if args.sglang_router_policy is not None:

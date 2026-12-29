@@ -135,8 +135,9 @@ class DynamoServingRegistry:
         bootstrap_port: int | None,
         weight_version: str | None = None,
     ) -> None:
-        if worker_type != WorkerType.REGULAR:
-            raise ValueError("Dynamo registry currently requires aggregated SGLang engines")
+        # The sidecar discovers its role and bootstrap address via the local gRPC listener.
+        if worker_type not in (WorkerType.REGULAR, WorkerType.PREFILL, WorkerType.DECODE):
+            raise ValueError(f"Unsupported Dynamo worker role: {worker_type}")
         if weight_version is None:
             if self.require_trainer_version:
                 raise ValueError("Dynamo admission requires the trainer's completed weight version")
