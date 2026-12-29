@@ -154,22 +154,141 @@ def test_configured_codec_and_frame_bytes_read_env(monkeypatch):
     monkeypatch.delenv("GPU_DELTA_FRAME_BYTES")
 
 
-def test_overlapped_write_and_hash_matches_direct_sha256(tmp_path):
-    writer = _writer(tmp_path)
+def test_frame_table_and_contiguous_run_merge_match_dict_and_gather_paths(tmp_path):
+    # Verify FrameTable sequence semantics, gap calculation (0/1/multi frames with & without gaps),
+    # and contiguous-run _merge_columns + streaming metadata.safetensors exactness across 3 shards.
+    frame_bytes = publication.FRAME_BYTES
+    n_per_owner = 40
+    writers_ft = [_writer(tmp_path / "ft", i) for i in range(3)]
+    writers_dict = [_writer(tmp_path / "dict", i) for i in range(3)]
+    for owner in range(3):
+        for j in range(n_per_owner):
+            name = f"model.layers.{owner * n_per_owner + j:03d}.weight"
+            shape = [1, 3 * frame_bytes + 17]
+            spec = {"dtype": "U8", "shape": shape}
+            if j % 5 == 0:
+                # Unchanged matrix (0 frames -> single full gap)
+                writers_ft[owner].add_encoded_tensor(name, [], b"", None, 0, spec)
+                writers_dict[owner].add_encoded_tensor(name, [], b"", None, 0, spec)
+            elif j % 5 == 1:
+                # Single middle frame (leading + trailing gap)
+                ft = publication.FrameTable(
+                    np.asarray([0], dtype="<i8"),
+                    np.asarray([12], dtype="<i8"),
+                    np.asarray([frame_bytes], dtype="<i8"),
+                    np.asarray([frame_bytes], dtype="<i8"),
+                )
+                oft = publication.FrameTable(
+                    np.asarray([0], dtype="<i8"),
+                    np.asarray([10], dtype="<i8"),
+                    np.asarray([0], dtype="<i8"),
+                    np.asarray([12], dtype="<i8"),
+                )
+                assert len(ft) == 1 and ft[0] == ft[-1] == list(ft)[0] and ft == list(ft)
+                writers_ft[owner].add_encoded_tensor(
+                    name, ft, b"0123456789", {"decoded_bytes": 12, "encoded_bytes": 10, "frames": oft}, 3, spec
+                )
+                writers_dict[owner].add_encoded_tensor(
+                    name,
+                    list(ft),
+                    b"0123456789",
+                    {"decoded_bytes": 12, "encoded_bytes": 10, "frames": list(oft)},
+                    3,
+                    spec,
+                )
+            elif j % 5 == 2:
+                # Full coverage (4 contiguous frames -> zero gaps fast path)
+                ft = publication.FrameTable(
+                    np.asarray([0, 16, 32, 48], dtype="<i8"),
+                    np.asarray([12, 12, 12, 8], dtype="<i8"),
+                    np.asarray([0, frame_bytes, 2 * frame_bytes, 3 * frame_bytes], dtype="<i8"),
+                    np.asarray([frame_bytes, frame_bytes, frame_bytes, 17], dtype="<i8"),
+                )
+                writers_ft[owner].add_encoded_tensor(
+                    name, ft, b"a" * 56, {"decoded_bytes": 56, "encoded_bytes": 56, "frames": []}, 11, spec
+                )
+                writers_dict[owner].add_encoded_tensor(
+                    name, list(ft), b"a" * 56, {"decoded_bytes": 56, "encoded_bytes": 56, "frames": []}, 11, spec
+                )
+            else:
+                # Sparse multi-frame with internal + trailing gaps
+                ft = publication.FrameTable(
+                    np.asarray([0, 16], dtype="<i8"),
+                    np.asarray([8, 8], dtype="<i8"),
+                    np.asarray([0, 2 * frame_bytes], dtype="<i8"),
+                    np.asarray([frame_bytes, frame_bytes], dtype="<i8"),
+                )
+                writers_ft[owner].add_encoded_tensor(
+                    name, ft, b"b" * 24, {"decoded_bytes": 24, "encoded_bytes": 24, "frames": []}, 4, spec
+                )
+                writers_dict[owner].add_encoded_tensor(
+                    name, list(ft), b"b" * 24, {"decoded_bytes": 24, "encoded_bytes": 24, "frames": []}, 4, spec
+                )
+    shards_ft = [w.finish_shard() for w in writers_ft]
+    shards_dict = [w.finish_shard() for w in writers_dict]
+    # Deliberately pass shards out of order so contiguous-run merge reorders runs across owners.
+    order_shards_ft = [shards_ft[2], shards_ft[0], shards_ft[1]]
+    order_shards_dict = [shards_dict[2], shards_dict[0], shards_dict[1]]
+    cached = publication.build_cached_catalog(shards_ft[0]["metadata"]["plan_digest"], order_shards_ft)
+    assert cached.owner_runs is not None and len(cached.owner_runs) == 3
+    publication.seal_publication(tmp_path / "ft", order_shards_ft, cached_catalog=cached)
+    publication.seal_publication(tmp_path / "dict", order_shards_dict)
+    cols_ft = safetensors.numpy.load_file(tmp_path / "ft" / "metadata.safetensors")
+    cols_dict = safetensors.numpy.load_file(tmp_path / "dict" / "metadata.safetensors")
+    assert set(cols_ft) == set(cols_dict)
+    for key in cols_ft:
+        np.testing.assert_array_equal(cols_ft[key], cols_dict[key])
+    assert publication.read_publication_metadata(tmp_path / "ft" / "manifest.json") == (
+        publication.read_publication_metadata(tmp_path / "dict" / "manifest.json")
+    )
+
+
+def test_overlapped_write_and_hash_matches_direct_sha256(tmp_path, monkeypatch):
+    fsync_calls = []
+    real_fsync = os.fsync
+
+    def count_fsync(fd):
+        fsync_calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(publication.os, "fsync", count_fsync)
     payload = bytes(range(251)) * ((5 << 20) // 251)
     size = publication.FRAME_BYTES
     frame = dict(decoded_offset=0, decoded_bytes=size, encoded_offset=0, encoded_bytes=len(payload))
     outer = dict(decoded_bytes=len(payload), encoded_bytes=len(payload), frames=[])
+    slab_dir = tmp_path / "slab"
+    slab_dir.mkdir()
+    writer = _writer(slab_dir)
     try:
         writer.add_encoded_slab(
             [("big", [frame], 0, outer, 1, {"dtype": "U8", "shape": [1, size]})],
             memoryview(payload),
         )
+        assert len(fsync_calls) == 1
         shard = writer.finish_shard()
+        # Final slab already fsynced at EOF; finish_shard skips a duplicate fsync.
+        assert len(fsync_calls) == 1
     finally:
         writer.close()
     assert shard["files"][0]["sha256"] == publication.sha256(payload)
-    assert (tmp_path / shard["files"][0]["name"]).read_bytes() == payload
+    assert (slab_dir / shard["files"][0]["name"]).read_bytes() == payload
+
+    # Per-tensor add_raw_xor_tensor / add_encoded_tensor >= 4 MiB defer fsync to finish_shard().
+    fsync_calls.clear()
+    tensor_dir = tmp_path / "per_tensor"
+    tensor_dir.mkdir()
+    raw_payload = bytes([1]) * (4 << 20)
+    t_writer = _writer(tensor_dir)
+    try:
+        t_writer.add_raw_xor_tensor("raw_big", raw_payload, {"dtype": "U8", "shape": [len(raw_payload)]})
+        t_writer.add_encoded_tensor("enc_big", [frame], payload, outer, 1, {"dtype": "U8", "shape": [1, size]})
+        assert len(fsync_calls) == 0
+        t_shard = t_writer.finish_shard()
+        assert len(fsync_calls) == 1
+    finally:
+        t_writer.close()
+    blob = (tensor_dir / t_shard["files"][0]["name"]).read_bytes()
+    assert t_shard["files"][0]["sha256"] == publication.sha256(blob)
 
 
 def test_concurrent_shards_merge_interleaved_tensor_and_frame_rows(tmp_path):

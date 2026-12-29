@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import os
 import platform
 import sys
 from functools import cache, lru_cache
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -140,12 +142,9 @@ def batch_memcpy_h2d_async(
 
 
 @cache
-def _device_numa_policy(device_index: int):
-    """Return ``(libc, sysno, nodemask_array, maxnode)`` for ``device_index``'s host NUMA node, or None."""
+def _device_numa_id(device_index: int) -> int | None:
+    """Return the CUDA host NUMA node ID for ``device_index``, or None if unavailable."""
     if sys.platform != "linux" or device_index is None or device_index < 0:
-        return None
-    sysno = _SET_MEMPOLICY_SYSCALL.get(platform.machine())
-    if sysno is None:
         return None
     try:
         from miles_gpu_delta.utils.memory import _check, _driver
@@ -155,8 +154,23 @@ def _device_numa_policy(device_index: int):
             driver.cuDeviceGetAttribute(driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device_index),
             "HOST_NUMA_ID",
         )
-        if numa is None or numa < 0:
-            return None
+        return int(numa) if numa is not None and numa >= 0 else None
+    except (OSError, RuntimeError, ValueError, ImportError, AttributeError):
+        return None
+
+
+@cache
+def _device_numa_policy(device_index: int):
+    """Return ``(libc, sysno, nodemask_array, maxnode)`` for ``device_index``'s host NUMA node, or None."""
+    if sys.platform != "linux" or device_index is None or device_index < 0:
+        return None
+    sysno = _SET_MEMPOLICY_SYSCALL.get(platform.machine())
+    if sysno is None:
+        return None
+    numa = _device_numa_id(device_index)
+    if numa is None:
+        return None
+    try:
         word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
         n_words = numa // word_bits + 1
         mask = (ctypes.c_ulong * n_words)()
@@ -165,6 +179,49 @@ def _device_numa_policy(device_index: int):
         return libc, sysno, mask, n_words * word_bits
     except (OSError, RuntimeError, ValueError, ImportError, AttributeError):
         return None
+
+
+@cache
+def _device_numa_cpus(device_index: int) -> frozenset[int] | None:
+    """Return the online CPU set of ``device_index``'s local host NUMA node, or None."""
+    numa = _device_numa_id(device_index)
+    if numa is None:
+        return None
+    try:
+        raw = Path(f"/sys/devices/system/node/node{numa}/cpulist").read_text().strip()
+        if not raw:
+            return None
+        cpus: set[int] = set()
+        for part in raw.split(","):
+            part = part.strip()
+            if "-" in part:
+                start, end = part.split("-", 1)
+                cpus.update(range(int(start), int(end) + 1))
+            elif part:
+                cpus.add(int(part))
+        return frozenset(cpus) if cpus else None
+    except (OSError, ValueError):
+        return None
+
+
+def bind_thread_to_device_numa(device_index: int | None) -> None:
+    """Pin only the calling thread to ``device_index``'s local host NUMA CPUs (within existing affinity).
+
+    On multi-socket hosts, reading a device-local ``PinnedHostSlab`` (e.g. SHA-256 and file
+    writes) from the remote socket can lose >2x throughput across the inter-socket link.
+    Linux ``sched_setaffinity(0, ...)`` affects only the calling thread and strictly intersects
+    with the process/cgroup affinity mask. Falls back silently if unavailable.
+    """
+    if sys.platform != "linux" or device_index is None:
+        return
+    numa_cpus = _device_numa_cpus(device_index)
+    if not numa_cpus:
+        return
+    with contextlib.suppress(OSError, AttributeError, ValueError):
+        allowed = os.sched_getaffinity(0)
+        local = allowed & numa_cpus
+        if local and local != allowed:
+            os.sched_setaffinity(0, local)
 
 
 @contextlib.contextmanager
