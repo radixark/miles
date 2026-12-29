@@ -154,10 +154,10 @@ def _compute_server_args(
         kwargs["disaggregation_mode"] = WorkerType.PREFILL.value
         if base_args.get("load_balance_method", "auto") == "auto":
             kwargs["load_balance_method"] = "round_robin"
-        assert (
-            disaggregation_bootstrap_port is not None
-        ), "disaggregation_bootstrap_port must be set for prefill worker"
-        kwargs["disaggregation_bootstrap_port"] = disaggregation_bootstrap_port
+        # When no listener was allocated, let SGLang resolve the backend's bootstrap
+        # port. Its Rust server shares the API listener only for built-in registries.
+        if disaggregation_bootstrap_port is not None:
+            kwargs["disaggregation_bootstrap_port"] = disaggregation_bootstrap_port
     elif worker_type == WorkerType.DECODE:
         kwargs["disaggregation_mode"] = WorkerType.DECODE.value
         kwargs["prefill_round_robin_balance"] = True

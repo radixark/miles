@@ -132,7 +132,12 @@ class WeightUpdater:
         return True
 
     def reconnect(self, info: "UpdatableEngines") -> None:
-        paused = self._pause_engines_for_connect(info.rollout_engines)
+        active_engines = [
+            engine
+            for cell_id, engine in zip(info.engine_cell_ids, info.rollout_engines, strict=True)
+            if cell_id not in info.kv_offloaded_cell_ids
+        ]
+        paused = self._pause_engines_for_connect(active_engines)
         try:
             self.connect_rollout_engines(
                 info.rollout_engines,
@@ -181,7 +186,13 @@ class WeightUpdater:
         return self.protocol.pop_metrics()
 
     @torch.no_grad()
-    def update_weights(self, weight_version: int, export_dir: str | None = None) -> bool:
+    def update_weights(
+        self,
+        weight_version: int,
+        export_dir: str | None = None,
+        *,
+        kv_offloaded_cell_ids: frozenset[str] = frozenset(),
+    ) -> bool:
         """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA. With ``export_dir``,
         the weights are also exported there in --save-engine-weights-format (finalize_weights_export)."""
         writer = self._start_export(export_dir)
@@ -190,7 +201,7 @@ class WeightUpdater:
                 if writer is not None:
                     writer.close(failed=RuntimeError("the weight update skipped this round"))
                 return False
-            self._sync(weight_version, writer)
+            self._sync(weight_version, writer, kv_offloaded_cell_ids)
         except BaseException as error:
             if writer is not None:
                 writer.close(failed=error)
@@ -227,7 +238,9 @@ class WeightUpdater:
             self._weights_export = self.protocol.engine_weights_writer(Path(export_dir), export_format)
         return self._weights_export
 
-    def _sync(self, weight_version: int, writer: EngineWeightsWriter | None) -> None:
+    def _sync(
+        self, weight_version: int, writer: EngineWeightsWriter | None, kv_offloaded_cell_ids: frozenset[str]
+    ) -> None:
         protocol = self.protocol
 
         sync_base = not self.is_lora or protocol.needs_base_resync_for_lora
@@ -235,8 +248,11 @@ class WeightUpdater:
 
         driver = dist.get_rank() == 0
         cell_updaters = list(protocol.cell_updaters_of_cell_id.values())
+        # A released KV cache already gates generation. The Rust server waits
+        # for scheduler acks on pause/continue, which cannot arrive until onload.
+        active_updaters = [u for u in cell_updaters if u.cell_id not in kv_offloaded_cell_ids]
         if protocol.use_weight_update_session and driver:
-            maybe_pause_engines(self.args, cell_updaters)
+            maybe_pause_engines(self.args, active_updaters)
             self._register_new_lora_adapters(protocol.rollout_engines, adapters)
             begin_weight_update(
                 cell_updaters,
@@ -280,7 +296,7 @@ class WeightUpdater:
             if protocol.use_weight_update_session and driver:
                 end_weight_update(cell_updaters, expected_lora_checksums=checksums)
                 set_weight_version(cell_updaters, weight_version)
-                maybe_resume_engines(self.args, cell_updaters)
+                maybe_resume_engines(self.args, active_updaters)
             _mark_cells_errored_on_any_rank(cell_updaters)
             dist.barrier(group=get_gloo_group())
         protocol.after_engines_resumed()
