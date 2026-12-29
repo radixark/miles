@@ -2188,6 +2188,23 @@ class TestTrainerFaultToleranceMooncakeReplicas:
 
         miles_validate_args(self._parse([*base, "--mooncake-replica-num", "3"], tp=8, pp=2))
 
+    def test_kubernetes_counts_only_cells_the_controller_waits_for(self) -> None:
+        # The second cell may still be pending when a one-cell startup gate opens.
+        base = [
+            "--cluster-backend",
+            "kubernetes",
+            "--actor-num-nodes",
+            "2",
+            "--actor-num-gpus-per-node",
+            "8",
+            "--mooncake-replica-num",
+            "2",
+            "--trainer-init-expected-num-cells",
+        ]
+        with pytest.raises(AssertionError, match="leaves no store segment outside"):
+            miles_validate_args(self._parse([*base, "1"], tp=8))
+        miles_validate_args(self._parse([*base, "2"], tp=8))
+
     def test_zero_capacity_pods_do_not_count_toward_kubernetes_survival(self) -> None:
         base = [
             "--cluster-backend",

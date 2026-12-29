@@ -242,8 +242,8 @@ only when all clients run on one node.
 
 Not every client contributes a segment: the rollout manager never does, and among
 training actors only `LOCAL_RANK == 0` processes with a positive `global_segment_size`
-contribute (one per Kubernetes pod or qualifying Ray node). Size `global_segment_size` for that per-pod or per-node contribution rather
-than for the total client count.
+contribute (one per Kubernetes pod or qualifying Ray node). Size `global_segment_size`
+for that per-pod or per-node contribution rather than for the total client count.
 
 Mooncake stores one replica by default. Request additional replicas with:
 
@@ -262,9 +262,10 @@ group (counting trainer slots whose `LOCAL_RANK == 0`). In split deployments, ev
 trainer reports `--mooncake-replica-num` (and, under `--ft-components train`, its
 segment bounds) in its deployment identity, and the primary launch verifies that primary
 passes at least as many replicas as every trainer and that the combined segments across
-all trainer deployments leave a segment outside any lost cell. A split Kubernetes trainer
-reports its startup guarantee (`--trainer-init-expected-num-cells` times contributing pods
-per cell), so scaling the pool keeps the controller template stable when that gate is fixed.
+all trainer deployments leave a segment outside any lost cell. Kubernetes counts only the
+cells each trainer waits for at startup (`--trainer-init-expected-num-cells`). A split trainer
+reports this count times the contributing pods per cell. Keeping the startup count fixed
+lets the pool scale without changing the controller template.
 A zero-capacity trainer reports zero segments and can rely on other trainers for storage.
 
 ## Replay data through the output store

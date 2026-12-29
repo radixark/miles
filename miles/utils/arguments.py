@@ -16,6 +16,7 @@ from miles.backends.megatron_utils.megatron_config import (
     ACTOR_ROLE,
     CRITIC_ROLE,
     MegatronTrainerConfig,
+    compute_trainer_args,
     compute_trainer_checkpoint_dir,
     resolve_megatron_config,
     resolve_mtp_num_layers,
@@ -1020,28 +1021,14 @@ def _kubernetes_mooncake_segment_bounds(
     """
     total_segments = max_segments_per_cell = 0
     for trainer in resolve_megatron_config(args, base_args={}).trainers:
+        config = compute_trainer_args(args, trainer)
         if not mooncake_has_segment_capacity(
-            trainer.overrides.get("mooncake_store_init_kwargs", args.mooncake_store_init_kwargs),
-            environ={**trainer_pod_env, **trainer.overrides.get("train_env_vars", args.train_env_vars)},
+            config.mooncake_store_init_kwargs, environ={**trainer_pod_env, **config.train_env_vars}
         ):
             continue
-        scheduling = compute_trainer_scheduling(
-            argparse.Namespace(
-                trainer_role=trainer.role,
-                trainer_actor_index=trainer.actor_index,
-                indep_dp=args.indep_dp,
-                tensor_model_parallel_size=trainer.overrides.get(
-                    "tensor_model_parallel_size", args.tensor_model_parallel_size
-                ),
-                pipeline_model_parallel_size=trainer.overrides.get(
-                    "pipeline_model_parallel_size", args.pipeline_model_parallel_size
-                ),
-                context_parallel_size=trainer.overrides.get("context_parallel_size", args.context_parallel_size),
-            ),
-            args,
-        )
-        segments = scheduling.pods_per_cell()
-        total_segments += scheduling.num_cells * segments
+        segments = compute_trainer_scheduling(config, args).pods_per_cell()
+        # Pending cells beyond the controller's startup gate cannot guarantee a replica.
+        total_segments += config.trainer_init_expected_num_cells * segments
         max_segments_per_cell = max(max_segments_per_cell, segments)
     return total_segments, max_segments_per_cell
 
