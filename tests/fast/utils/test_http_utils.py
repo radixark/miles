@@ -1032,3 +1032,37 @@ class TestDecodeResponseJson:
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             assert await http_utils._post(client, "http://engine/generate", {}) == valid_payload
         assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError])
+async def test_generation_is_not_replayed_after_lost_reply(error, monkeypatch):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        raise error("lost response", request=request)
+
+    async def no_wait(_):
+        pass
+
+    monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(error):
+            await http_utils._post(client, "http://engine/v1/generate/?a=1", {}, max_retries=2)
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_generation_actor_failure_does_not_fall_back_to_local(monkeypatch):
+    class Actor:
+        class do_post:
+            @staticmethod
+            async def remote(*args, **kwargs):
+                raise RuntimeError("lost actor reply")
+
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [Actor()])
+    monkeypatch.setattr(http_utils, "_rollout_client", lambda: pytest.fail("unexpected replay"))
+    with pytest.raises(RuntimeError, match="lost actor reply"):
+        await http_utils.post("http://engine/generate", {})
