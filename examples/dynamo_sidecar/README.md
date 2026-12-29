@@ -3,11 +3,11 @@
 Run five GRPO batches on 8 × H100. Miles starts the Dynamo frontend and SGLang sidecars for KV-aware routing.
 
 ```bash
-python scripts/run_qwen3_4b.py prepare --hardware H100
-python scripts/run_qwen3_4b_dynamo.py --hardware H100 --num-rollout 5
+python scripts/run_qwen3_4b.py prepare
+python scripts/run_qwen3_4b_dynamo.py --num-rollout 5
 ```
 
-Run `prepare` once to download DAPO Math and convert Qwen3-4B to Megatron format.
+Run `prepare` once to download DAPO Math and convert Qwen3-4B to Megatron format. If the driver has no visible GPU, pass `--hardware H100` to `prepare` only.
 Each batch samples four answers per prompt for four prompts. Add `--enable-mis` for token-level importance sampling and rejection sampling.
 
 | Training option | GPU allocation |

@@ -7,7 +7,7 @@ Args:
   --dynamo-config: Path to the Dynamo manifest.
   --enable-mis: Enable token-level importance sampling and rejection sampling.
 
-  python scripts/run_qwen3_4b_dynamo.py --hardware H100 --num-rollout 5
+  python scripts/run_qwen3_4b_dynamo.py --num-rollout 5
 """
 
 import shlex
@@ -24,8 +24,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     run_id: str = field(default_factory=lambda: U.create_run_id())
     dynamo_config: str = f"{U.repo_base_dir}/examples/dynamo_sidecar/dynamo.json"
     layout: Literal["dedicated", "pd", "colocate"] = "dedicated"
-    hardware: Literal["H100", "H200", "B200"] = "H200"
-    num_gpus_per_node: int | None = None
+    num_gpus_per_node: int = 8
     model_dir: str = "/root/models"
     data_dir: str = "/root/datasets"
     megatron_path: str = "/root/Megatron-LM"
@@ -34,8 +33,6 @@ class ScriptArgs(U.ExecuteTrainConfig):
     extra_args: str = ""
 
     def __post_init__(self):
-        self.hardware = U.resolve_hardware(self)
-        self.num_gpus_per_node = self.num_gpus_per_node or U.NUM_GPUS_OF_HARDWARE[self.hardware]
         if self.num_nodes != 1 or self.num_gpus_per_node != 8:
             raise ValueError("This example uses one eight-GPU node")
 

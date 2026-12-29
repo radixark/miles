@@ -58,7 +58,7 @@ def test_launcher_passes_the_recipe_through_either_backend(monkeypatch, backend)
     monkeypatch.setenv("MILES_SCRIPT_CLUSTER_BACKEND", backend)
     submit = Mock()
     monkeypatch.setattr(BaseCommandBackend, "execute_train", submit)
-    args = module.ScriptArgs.from_env(hardware="H200", model_dir="/mounted/models")
+    args = module.ScriptArgs.from_env(model_dir="/mounted/models")
     module.execute(args)
     assert args.cluster_backend.value == backend
     assert submit.call_args.kwargs["num_gpus_per_node"] == 8
