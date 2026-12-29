@@ -183,6 +183,19 @@ class TestExtractLetterFromResponse:
             ("The choices B and D both fit, but the answer is D", "D"),
             ("A. Incorrect because of sterics.\nB. Too slow.\nTherefore, C.", "C"),
             ("A. Incorrect because of sterics.\nB. Too slow.", None),
+            (
+                "Option A is incorrect because the mass is wrong. Option B is also wrong. Therefore, the answer is C.",
+                "C",
+            ),
+            ("Option A is incorrect because the mass is wrong. Therefore, the answer is B.", "B"),
+            (
+                "Let us check choice A first: too small. Choice B: too large. Therefore, choice D is correct.",
+                "D",
+            ),
+            ("Option A is incorrect because of sterics. Therefore, C.", "C"),
+            ("Option A is incorrect because of sterics. Option B is also wrong.", None),
+            ("Option A: wrong. Choice B: too high.", None),
+            ("Initially I thought the answer is A, wait no, the answer is C.", "C"),
             ("\\[\\boxed{B}\\]", "B"),
             ("The answer is \\(\\boxed{B}\\)", "B"),
             ("The answer is *B*", "B"),
@@ -222,6 +235,18 @@ class TestComputeGpqaReward:
             ("The answer is Paris", "Paris", {"choices": ["Paris", "London", "Berlin", "Rome"]}, 1.0),
             ("Let me think step by step...</think>The answer is A", "A", None, 1.0),
             ("The answer is definitely A", "A", None, 1.0),
+            (
+                "Option A is incorrect because the mass is wrong. Option B is also wrong. Therefore, the answer is C.",
+                "C",
+                None,
+                1.0,
+            ),
+            (
+                "Option A is incorrect because the mass is wrong. Therefore, the answer is B.",
+                "A",
+                None,
+                0.0,
+            ),
         ],
     )
     def test_compute_gpqa_reward(self, response, label, metadata, expected):

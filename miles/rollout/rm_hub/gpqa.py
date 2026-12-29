@@ -24,10 +24,18 @@ def _normalize_text(text: str) -> str:
 # lowercase filler word may sit between keyword and letter, and never a negation ("is not A").
 _LETTER = r"\(?([A-Z])\)?(?![A-Za-z0-9])"
 _FILLER = r"(?:(?!(?:not|never|no)\b)[a-z]+\s+)?"
+# A negated predicate right after an option/choice mention, e.g. "Option A is incorrect" or
+# "Choice B: wrong", marks an elimination step rather than a commitment.
+_ELIMINATION_AFTER = (
+    r"(?:\s*[:\-])?\s*(?i:(?:is|are|can(?:\s+be|'t\s+be)?|cannot\s+be|should\s+be|must\s+be|would\s+be)?\s*"
+    r"(?:also\s+|clearly\s+|definitely\s+|obviously\s+|simply\s+)?"
+    r"(?:not\b|incorrect\b|wrong\b|false\b|invalid\b|eliminated\b|ruled\s+out\b|impossible\b|too\s+|fails\b))"
+)
 _LETTER_PATTERNS = [
     r"(?i:final\s*(?:answer|option))\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
-    r"(?i:answer|option|choice)\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
+    r"(?i:answer)\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
     r"\b([A-Z])\)?\s*(?i:is\s*(?:the\s*)?correct)",
+    r"(?i:option|choice)\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER + r"(?!" + _ELIMINATION_AFTER + r")",
 ]
 # An option label at the start of the answer, e.g. "C. 42 eV" or "(C) 42 eV" inside a box.
 # The text after it must not be another option label, so "(A) (B) (C) (D)" is not a commitment.
@@ -58,9 +66,9 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
     text = _unwrap_markup(_strip_chain_of_thought(response)).strip()
     valid_letters = {letter.upper() for letter in valid_letters}
     for pattern in _LETTER_PATTERNS:
-        match = re.search(pattern, text)
-        if match and match.group(1) in valid_letters:
-            return match.group(1)
+        matches = [match for match in re.finditer(pattern, text) if match.group(1) in valid_letters]
+        if matches:
+            return matches[-1].group(1)
 
     last_line = text.splitlines()[-1] if text else ""
     match = re.search(_TRAILING_LETTER, last_line)
