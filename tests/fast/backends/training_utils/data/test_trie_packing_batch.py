@@ -175,6 +175,7 @@ def _shards(tokens, *, dp=2, masks=None, columns=None, **overrides):
         microbatch_group_size_per_vp_stage=None,
         independent_dp=False,
         supports_precomputed_schedule=True,
+        share_prefix_min_tokens=1 if args.trie_packing else 0,
     )
     data = {"tokens": tokens, "rollout_ids": list(range(len(tokens)))}
     data.update(columns or {})

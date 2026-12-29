@@ -113,7 +113,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
         return state.train_parallel_config(
             supports_precomputed_schedule=platforms.current_platform.dynamic_shapes
             and state.pp.size == 1
-            and self.max_samples_per_microbatch is None
+            and self.max_samples_per_microbatch is None,
+            share_prefix_min_tokens=1 if self.args.trie_packing else 0,
         )
 
     def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
