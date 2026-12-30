@@ -578,6 +578,8 @@ class TrainerController:
         """
         log_structured(logger.info, tag="ft", op="stage_weights", phase="start", rollout=rollout_id)
         debug_weight_update_id = uuid4().hex
+        # A separate trainer only learns the actual receiver types at dispatch.
+        check_pd_weight_update(self.args, info.engine_worker_types or ())
         cell = self._first_alive_cell()
         if export_dir is not None:
             self._weights_export = (cell, export_dir)

@@ -1766,6 +1766,17 @@ class TestUpdateWeightsFromEveryAliveCell:
             await controller.update_weights(info=info)
         assert _targets_of(cell) == []
 
+    async def test_tpu_sync_rejects_pd_receivers_before_staging(self):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.update_weight_transfer_mode = "tpu-sync"
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+
+        with pytest.raises(AssertionError, match="UpdateWeightTpuSync"):
+            await controller.stage_weights(info=info, controller_address="10.0.0.1:5000")
+
+        assert cell.received_infos == []
+
     async def test_separate_trainer_rejects_a_pd_pause_mode_other_than_in_place_before_dispatch(self):
         cell = _FakeTrainerCell(cell_index=0)
         controller = _make_partial_target_controller([cell])
