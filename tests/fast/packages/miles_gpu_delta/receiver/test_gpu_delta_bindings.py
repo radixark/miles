@@ -1076,6 +1076,7 @@ def test_dsv41_fused_q_kv_a_binds_block32_scales_and_rejects_unaligned_rows(monk
     import sys
     from types import ModuleType, SimpleNamespace
 
+    from miles_gpu_delta.receiver.bindings import ParameterBindings
     from miles_gpu_delta.receiver.models import deepseek_v4
 
     class Fp8LinearMethod:
