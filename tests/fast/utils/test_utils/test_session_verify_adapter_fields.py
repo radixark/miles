@@ -11,7 +11,7 @@ class TestSessionVerifierAdapterFields:
         """Each session benchmark setting keeps its declared SDK field and local wrapper-only values."""
         values = {
             "reasoning_parser": "qwen3",
-            "tool_call_parser": "qwen25",
+            "tool_call_parser": "qwen",
             "context_length": 4096,
             "kv_cache_dtype": "fp8_e4m3",
             "mamba_full_memory_ratio": 0.3,

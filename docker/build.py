@@ -51,6 +51,12 @@ VARIANTS = {
         "dockerfile": "docker/Dockerfile.tpu",
         "build_args": {},
     },
+    "ppu": {
+        "platforms": ["linux/amd64"],
+        "tag_postfix": "-ppu",
+        "dockerfile": "docker/Dockerfile.ppu",
+        "build_args": {},
+    },
     "rocm724-mi35x": {
         "image": "rocm/sgl-dev",
         "tag_postfix": "-rocm724-mi35x",
@@ -59,7 +65,7 @@ VARIANTS = {
         "build_args": {
             "GPU_ARCH": "gfx950",
             "SGLANG_IMAGE_REPO": "lmsysorg/sglang",
-            "SGLANG_IMAGE_TAG": "v0.5.23-rocm724-mi35x",
+            "SGLANG_IMAGE_TAG": "v1.0.0-rocm724-mi35x",
             "WHEELS_TAG_ROCM": "rocm724-gfx950-v0.5.20",
             "APPLY_ROCR_VMMFIX": "1",
             "TE_USE_WHEEL": "1",
@@ -73,7 +79,7 @@ VARIANTS = {
         "build_args": {
             "GPU_ARCH": "gfx950",
             "SGLANG_IMAGE_REPO": "lmsysorg/sglang",
-            "SGLANG_IMAGE_TAG": "v0.5.23-rocm10-mi35x",
+            "SGLANG_IMAGE_TAG": "v1.0.0-rocm10-mi35x",
             "WHEELS_TAG_ROCM": "rocm10-gfx950-v0.5.18",
             "APEX_USE_PREBUILT": "1",
             "TE_USE_WHEEL": "1",
@@ -87,7 +93,7 @@ VARIANTS = {
         "build_args": {
             "GPU_ARCH": "gfx942",
             "SGLANG_IMAGE_REPO": "lmsysorg/sglang",
-            "SGLANG_IMAGE_TAG": "v0.5.23-rocm10-mi30x",
+            "SGLANG_IMAGE_TAG": "v1.0.0-rocm10-mi30x",
             "WHEELS_TAG_ROCM": "rocm10-gfx942-v0.5.20",
             "APEX_USE_PREBUILT": "1",
             "TE_USE_WHEEL": "1",
@@ -205,6 +211,7 @@ class Variant(str, Enum):
     cu13_aarch64 = "cu13-aarch64"
     rubin = "rubin"
     tpu = "tpu"
+    ppu = "ppu"
     rocm724_mi35x = "rocm724-mi35x"
     rocm10_mi35x = "rocm10-mi35x"
     rocm10_mi35x_pr = "rocm10-mi35x-pr"

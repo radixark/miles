@@ -5,7 +5,8 @@ with session_verify_agent driving each multi-turn session through its spec rollo
 and assistant turns and rolls back. Deterministic inference with fixed per-sample seeds and one running request at a
 time makes both runs hold the same sessions, and --lr 0 keeps the weights, so every rollout does. The rolled-back
 picker leaves one sample per session. --save-debug-train-data keeps rollout_routed_experts as routing replay
-consumed it on each rank; every sample must come back with the same tokens and a byte-identical R3 on each CP rank.
+consumed it on each rank; every trained sample must come back with the same tokens and a byte-identical R3 on each CP
+rank.
 """
 
 import os
@@ -57,7 +58,7 @@ def execute(mode: str) -> None:
         "--session-sample-picker-path miles.rollout.session.v2.picker_hub.drop_rolled_back_leaves "
         "--custom-generate-function-path miles.utils.test_utils.session_verify_agent.generate "
         "--custom-agent-function-path miles.utils.test_utils.session_verify_agent.run_agent "
-        "--tito-model qwen3 --sglang-reasoning-parser qwen3 --sglang-tool-call-parser qwen25 "
+        "--tito-model qwen3 --sglang-reasoning-parser qwen3 --sglang-tool-call-parser qwen "
         "--use-rollout-routing-replay "
         f"{save_debug_train_data_arg(DUMP_DIR, mode)}"
         f"{command_utils.get_mooncake_object_store_args()} "
@@ -87,4 +88,4 @@ if __name__ == "__main__":
         os.environ.pop(proxy_var, None)
     execute("inline")
     execute("store")
-    assert_same_trainer_r3(DUMP_DIR, cp_size=CP_SIZE, num_samples=NUM_ROLLOUT * SESSIONS_PER_ROLLOUT)
+    assert_same_trainer_r3(DUMP_DIR, cp_size=CP_SIZE, num_rollout=NUM_ROLLOUT)

@@ -105,6 +105,18 @@ class TestGenerateExtraKey:
         assert [payload["extra_key"] for payload in payloads] == ["train:-:7"]
         assert [payload["lora_path"] for payload in payloads] == [LORA_ADAPTER_NAME]
 
+    @pytest.mark.parametrize("priority", [None, 0])
+    async def test_request_priority_reaches_the_payload_only_when_set(
+        self, monkeypatch: pytest.MonkeyPatch, priority: int | None
+    ) -> None:
+        payloads = self._patch(monkeypatch)
+        sample = Sample(prompt="p", request_priority=priority)
+
+        await sglang_rollout.generate(_make_generate_args(), sample, {"max_new_tokens": 4})
+
+        assert len(payloads) == 1
+        assert payloads[0].get("priority") == priority and ("priority" in payloads[0]) == (priority is not None)
+
 
 class TestAbort:
     async def test_abort_survives_one_unresponsive_worker_and_finishes_cleanup(

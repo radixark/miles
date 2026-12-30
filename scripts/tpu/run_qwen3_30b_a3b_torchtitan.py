@@ -1,21 +1,24 @@
 """Qwen3-30B-A3B GRPO on one TPU v7x 2x2x1 host: torchtitan trainer + sglang-torchtpu rollout.
 
 sglang serves the policy with TP 4 + EP 4 on devices 4-7 and the trainer runs on devices 0-3
-(scripts/tpu/torchtitan_launch.py). Its fp32 params, grads and Adam states (~16 B a parameter, ~120 GB a device
-over 4) live on the host (`--optimizer-cpu-offload`), so each trainer process holds ~120 GB of host RAM. The trainer
-keeps every expert on each rank (EP 1): torchtitan's all-to-all dispatcher syncs its splits to the host, which a
-compiled TPU program cannot.
+(scripts/tpu/torchtitan_launch.py). Its fp32 params and grads stay on the device (~61 GB; the trainer peaks at
+~90.5 of the device's 103 GB (96 GiB) HBM at --seq-length 8192) and the AdamW update runs on the host
+(`--optimizer-cpu-offload --titan-params-on-device`), so each trainer process holds ~120 GB of host RAM (fp32 masters,
+their grads and the moments). The trainer keeps every expert on each rank (EP 1): torchtitan's all-to-all dispatcher
+syncs its splits to the host, which a compiled TPU program cannot.
 Run `prepare` once, then `sglang` in its own shell (it stays in the foreground), then `train`: sglang reports
 healthy only once `train` joins.
 scripts/tpu/README.md describes the environment both expect.
 
 Args:
-  --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval) or full.
+  --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval), full, or two_step (2 rollouts and
+    2 training steps).
   --model-dir / --data-dir: directories holding Qwen3-30B-A3B / dapo-math-17k and aime-2024.
   --sglang-port: port of the sglang server `train` connects to.
   --kv-cache-dtype: the engine's KV cache dtype; bfloat16 (default) or fp8_e4m3 for capacity.
   --sglang-env-script: sglang-torchtpu's environment script, sourced before the server starts.
   --slice-port-base: first of the 9 local ports the shared slice uses (8 slice builders, 1 store).
+  --rollout-fp8 / --train-fp8 / --titan-fp8-recipe: channelwise W8A8 FP8 on sglang and/or the trainer.
   --extra-args: more train.py flags, appended last.
 
 Examples:
@@ -42,7 +45,7 @@ MODEL = TitanTpuModel(
     titan_model_flavor="30B-A3B",
     sglang_args="--ep-size 4 ",
     # ICI sends each engine rank its own experts, so the trainer must know the engine runs one EP rank per device
-    train_args="--optimizer-cpu-offload --sglang-ep-size 4 ",
+    train_args="--optimizer-cpu-offload --titan-params-on-device --sglang-ep-size 4 ",
 )
 
 app = typer.Typer()

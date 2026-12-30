@@ -210,6 +210,22 @@ def test_no_tool_call_turn_uses_the_guard_and_rejects_parsed_calls(monkeypatch):
     assert no_call_request[2] == {"temperature": 1.0, **NO_TOOL_CALL_REQUEST_ARGS}
 
 
+def test_no_tool_call_turn_omits_tool_choice_none_when_family_forbids_it(monkeypatch):
+    session = _FakeSession("kimi_k3")
+
+    result = _run(monkeypatch, session, SessionVerifyKind.SPEC, "kimi_k3")
+
+    no_call_requests = [
+        req for req in session.requests if req[0] == "chat" and req[1][-1].get("content") == NO_TOOL_CALL_USER_TEXT
+    ]
+    assert len(no_call_requests) == 1
+    assert "tool_choice" not in no_call_requests[0][2]
+    assert "no_tool_call" in result["driver_events"]
+    assert {"step": "tool after no tool call", "expected_status": 400, "actual_status": 400} in result[
+        EXPECTATIONS_KEY
+    ]
+
+
 def test_spec_rollout_resamples_a_turn_that_must_call_a_tool(monkeypatch):
     session = _FakeSession("qwen3")
     original_reply = session._reply
@@ -280,6 +296,94 @@ def test_spec_rollout_is_unfinished_when_the_model_never_calls_the_tool(monkeypa
     assert result[UNFINISHED_KEY].startswith("Initial exhausted 4 resamples")
     assert result[EXPECTATIONS_KEY] == []
     assert result["driver_events"] == []
+
+
+def _cut_after_orphan_tool(session: _FakeSession, labels: set[str]):
+    """The session cuts every reply whose prompt ends in the tool message that answers no call."""
+
+    def cut_if_orphan(reply, messages, label):
+        if label in labels and messages[-1]["role"] == "tool" and messages[-1]["tool_call_id"] == "none":
+            return {"choices": [{"message": {"role": "assistant", "content": "thinking"}, "finish_reason": "length"}]}
+        return reply
+
+    async def chat(client, base_url, messages, request_kwargs, *, label):
+        reply = await _FakeSession.chat(session, client, base_url, messages, request_kwargs, label=label)
+        return cut_if_orphan(reply, messages, label)
+
+    async def chat_status(client, base_url, messages, request_kwargs, *, label, refused_status=400):
+        status, reply = await _FakeSession.chat_status(
+            session, client, base_url, messages, request_kwargs, label=label, refused_status=refused_status
+        )
+        return status, (reply if reply is None else cut_if_orphan(reply, messages, label))
+
+    session.chat, session.chat_status = chat, chat_status
+
+
+def test_spec_rollout_is_unfinished_when_assistant_after_tool_call_probe_is_cut_every_time(monkeypatch):
+    """A synthetic continuation after a tool call still records its probe status when every resample is cut."""
+    session = _FakeSession("qwen36")
+    real_chat_status = session.chat_status
+
+    async def chat_status(client, base_url, messages, request_kwargs, *, label, refused_status=400):
+        status, reply = await real_chat_status(
+            client, base_url, messages, request_kwargs, label=label, refused_status=refused_status
+        )
+        if label == "assistant after tool call" and reply is not None:
+            reply = {"choices": [{"message": {"role": "assistant", "content": "thinking"}, "finish_reason": "length"}]}
+        return status, reply
+
+    session.chat_status = chat_status
+
+    result = _run(monkeypatch, session, SessionVerifyKind.SPEC, "qwen36")
+
+    assert result[UNFINISHED_KEY] == "assistant after tool call exhausted 4 resamples after finish_reason='length'"
+    assert result[EXPECTATIONS_KEY] == [
+        {"step": "user after tool call", "expected_status": 200, "actual_status": 200},
+        {"step": "assistant after tool call", "expected_status": 200, "actual_status": 200},
+    ]
+    assert "no_tool_call" not in result["driver_events"]
+
+
+def test_spec_rollout_is_unfinished_when_the_tool_after_no_tool_call_probe_is_cut_every_time(monkeypatch):
+    """The probe's status is recorded; only the reply to continue from is missing, which is the model's doing."""
+    session = _FakeSession("qwen3")
+    _cut_after_orphan_tool(session, {"tool after no tool call"})
+
+    result = _run(monkeypatch, session, SessionVerifyKind.SPEC, "qwen3")
+
+    assert result[UNFINISHED_KEY] == "tool after no tool call exhausted 4 resamples after finish_reason='length'"
+    assert result[EXPECTATIONS_KEY][-1] == {
+        "step": "tool after no tool call",
+        "expected_status": 200,
+        "actual_status": 200,
+    }
+    assert "rollback" not in result["driver_events"]
+
+
+def test_spec_rollout_is_unfinished_when_a_rollback_after_the_tool_answering_no_call_is_cut_every_time(monkeypatch):
+    session = _FakeSession("qwen3")
+    _cut_after_orphan_tool(session, {"Rollback"})
+
+    result = _run(monkeypatch, session, SessionVerifyKind.SPEC, "qwen3")
+
+    assert result[UNFINISHED_KEY].startswith("Rollback exhausted 4 resamples")
+    assert [e["step"] for e in result[EXPECTATIONS_KEY]] == spec_probe_steps(session.fixed)
+
+
+def test_spec_rollout_fails_when_a_rollback_after_a_user_question_is_cut_every_time(monkeypatch):
+    """Where the family refuses the tool message, the rollback regenerates an ordinary turn: a cut there fails."""
+    session = _FakeSession("deepseekv4")
+    real_chat = session.chat
+
+    async def chat(client, base_url, messages, request_kwargs, *, label):
+        if label == "Rollback":
+            return {"choices": [{"message": {"role": "assistant", "content": "cut"}, "finish_reason": "length"}]}
+        return await real_chat(client, base_url, messages, request_kwargs, label=label)
+
+    session.chat = chat
+
+    with pytest.raises(AssertionError, match="Rollback exhausted 4 resamples"):
+        _run(monkeypatch, session, SessionVerifyKind.SPEC, "deepseekv4")
 
 
 def test_a_finished_spec_rollout_is_not_marked_unfinished(monkeypatch):

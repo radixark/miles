@@ -151,6 +151,7 @@ from dataclasses import dataclass
 
 from miles.rollout.filter_hub.base_types import DynamicFilterOutput
 from miles.rollout.fully_async_data_buffer import DefaultDataBuffer, Group, UnusedReason
+from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.utils.types import WeightVersionSpan, WeightVersionsPerCall
 
 GROUP_SIZE = 2
@@ -562,6 +563,16 @@ class TestPutTimeFilters:
 
         assert under_test.unused == [(group, UnusedReason.ABORTED)]
         assert under_test.buffer.get_metrics()["rollout/fully_async/aborted_groups_filtered"] == 1
+
+    async def test_an_aborted_group_reports_the_turns_routing_replay_forcing_refused(self) -> None:
+        """The group is dropped at put time, so the buffer's metrics are the only place its refusals show."""
+        under_test = _make_buffer()
+        group = _make_finished_group(1, status=Sample.Status.ABORTED)
+        group[0].metadata[FORCING_REFUSED_TURNS_KEY] = 1
+
+        await _put(under_test.buffer, group)
+
+        assert under_test.buffer.get_metrics()["rollout/r3/forcing_refused_turns"] == 1
 
     async def test_a_group_with_one_aborted_sample_among_finished_ones_is_refused_whole(self) -> None:
         """The group is the training unit, so a partial one is not something the trainer can use."""

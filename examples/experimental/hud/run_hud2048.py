@@ -187,7 +187,7 @@ def execute():
         "--sglang-decode-log-interval 1000 "
         "--sglang-enable-metrics "
         "--sglang-attention-backend fa3 "
-        "--sglang-tool-call-parser qwen25 "
+        "--sglang-tool-call-parser qwen "
         "--attn-implementation flash_attention_3 "
     )
 

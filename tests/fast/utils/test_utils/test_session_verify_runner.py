@@ -54,7 +54,7 @@ def _build_args(**overrides) -> str:
         "session_verify_cycles": 3,
         "session_verify_spec_trajectory": True,
         "sglang_reasoning_parser": "qwen3",
-        "sglang_tool_call_parser": "qwen25",
+        "sglang_tool_call_parser": "qwen",
         "sglang_context_length": None,
         "sglang_kv_cache_dtype": None,
         "sglang_mamba_full_memory_ratio": None,
@@ -265,7 +265,7 @@ def test_run_one_aligns_global_batch_size_with_sample_count(
     config = _common.ModelConfig(
         model_name="test-model",
         reasoning_parser="qwen3",
-        tool_call_parser="qwen25",
+        tool_call_parser="qwen",
         tito_model="qwen3",
         n_samples_per_prompt=n_samples_per_prompt,
         rollout_max_response_len=4096,
@@ -313,7 +313,7 @@ def test_run_one_uses_requested_session_server_version(monkeypatch, version):
     config = _common.ModelConfig(
         model_name="test-model",
         reasoning_parser="qwen3",
-        tool_call_parser="qwen25",
+        tool_call_parser="qwen",
         tito_model="qwen3",
     )
 
@@ -327,7 +327,7 @@ def test_run_one_rejects_anthropic_on_v1():
     config = _common.ModelConfig(
         model_name="test-model",
         reasoning_parser="qwen3",
-        tool_call_parser="qwen25",
+        tool_call_parser="qwen",
         tito_model="qwen3",
     )
 
@@ -339,7 +339,7 @@ def test_run_one_requires_explicit_anthropic_intermediate_system_expectation():
     config = _common.ModelConfig(
         model_name="test-model",
         reasoning_parser="qwen3",
-        tool_call_parser="qwen25",
+        tool_call_parser="qwen",
         tito_model="qwen3",
     )
 
@@ -374,7 +374,7 @@ def test_run_both_versions_adds_v2_anthropic_pass(
     config = _common.ModelConfig(
         model_name="test-model",
         reasoning_parser="qwen3",
-        tool_call_parser="qwen25",
+        tool_call_parser="qwen",
         tito_model="qwen3",
         n_samples_per_prompt=n_samples_per_prompt,
         anthropic_intermediate_system_expectation="required",
@@ -741,7 +741,7 @@ def test_run_session_verify_preserves_sidecar_on_failure(monkeypatch, tmp_path, 
     args = argparse.Namespace(
         tito_model="qwen3",
         sglang_reasoning_parser="qwen3",
-        sglang_tool_call_parser="qwen25",
+        sglang_tool_call_parser="qwen",
         hf_checkpoint="/models/test",
         actor_num_gpus_per_node=8,
         rollout_batch_size=16,
@@ -795,7 +795,7 @@ def test_cli_parser_adapts_typed_config_to_mutable_runner_namespace(
             "--sglang-reasoning-parser",
             "qwen3",
             "--sglang-tool-call-parser",
-            "qwen25",
+            "qwen",
         ]
     )
     monkeypatch.setattr(sys, "argv", ["verify_session_tito_tokenizer.py", *argv])

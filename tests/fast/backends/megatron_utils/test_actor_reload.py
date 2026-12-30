@@ -67,7 +67,11 @@ def _reload(actor: Any) -> int:
     values = {name: vars(actor.args.backend)[name] for name in CHECKPOINT_LOAD_FIELDS}
     if resume:
         values["load"] = actor.args.backend.requested_load
-    request = MegatronCkptLoadConfig(resume_from_ckpt=resume, **values)
+    request = MegatronCkptLoadConfig(
+        resume_from_ckpt=resume,
+        adapter_no_load_optim=bool(values["no_load_optim"]),
+        **values,
+    )
     actor.args.backend = type(actor.args.backend)(
         **{
             name: value
@@ -234,6 +238,7 @@ def test_peer_recovery_does_not_inherit_startup_checkpoint_selection(actor_modul
     )
     request = MegatronCkptLoadConfig(
         resume_from_ckpt=True,
+        adapter_no_load_optim=recovering,
         **{name: vars(args.backend)[name] for name in CHECKPOINT_LOAD_FIELDS},
     )
     args.backend = type(args.backend)(

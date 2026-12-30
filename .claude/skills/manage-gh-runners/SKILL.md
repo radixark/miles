@@ -137,10 +137,18 @@ A few invariants the script encodes that are easy to get wrong by hand:
   and forwards its in-container `--work` path verbatim to the daemon; if
   host and container paths differ, the daemon resolves a directory the
   runner never wrote to.
-* **Job-start hook** `tests/ci/github_runner/remove-foreign-checkouts.sh`,
-  installed under `/data/runner-setup/hooks/job-start` on every `add`: a job
-  container mounts the runner's whole `_work`, so the checkouts other
-  repositories' jobs left there are deleted before each job.
+* **Job-start hook** `tests/ci/github_runner/gpu-job-start.sh`, installed with
+  the two scripts it runs under `/data/runner-setup/hooks/job-start` on every
+  `add`. `remove-foreign-checkouts.sh`: a job container mounts the runner's
+  whole `_work`, so the checkouts other repositories' jobs left there are
+  deleted before each job. `gpu-job-lock.sh`: the job waits for a `flock` on
+  every device in the runner's `--cvd` under `/data/miles_ci/gpu-leases`
+  (identity-mounted, `GPU_LEASE_DIR`) and holds them until `Runner.Worker`
+  exits, so two runners pinned to overlapping devices (e.g. one runner set
+  per repository) never run jobs on the same GPU at once. The hook is fixed at
+  `docker create`: a runner created before `gpu-job-start.sh` still runs only
+  `remove-foreign-checkouts.sh` and takes no lock, so `remove` + `add` every
+  runner on the host before adding a second set; `list` shows each runner's hook.
 * **Job-container docker hook** on every runner:
   [`tests/ci/github_runner/job-container-docker/docker`](../../../tests/ci/github_runner/job-container-docker/docker),
   installed under `/data/runner-setup/hooks/job-container-docker` and first in
@@ -150,8 +158,8 @@ A few invariants the script encodes that are easy to get wrong by hand:
   passes every command on to the next `docker` on `PATH`.
 * **Cache mount** `/data/runner-cache/<name>/.cache → /root/.cache` keeps
   pip / HF / torch caches on the big disk instead of the root partition.
-* **No `/data/miles_ci` mount on the runner container itself** — only the
-  per-job containers it spawns need that path, and that bind is declared
+* **Only `/data/miles_ci/gpu-leases` of `/data/miles_ci` on the runner
+  container itself** — the per-job containers it spawns need the rest, and that bind is declared
   in [`_run-ci.yml`](../../../../.github/workflows/_run-ci.yml) (resolved
   against the HOST filesystem by the daemon).
 * **Token only at registration**: `add` creates the runner container, registers

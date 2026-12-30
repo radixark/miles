@@ -9,7 +9,6 @@ from miles.utils import observers
 from miles.utils.async_utils import Disposer
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo, PayloadOrchestratorStartupInfo
-from miles.utils.timer import Timer
 from miles.utils.tracking_utils import tracking
 from miles.utils.tracking_utils.base import TrackingManager
 
@@ -274,7 +273,6 @@ async def _run_driver_with(
         observers, "entry_points", lambda group: [SimpleNamespace(name="observer", load=lambda: observer_class)]
     )
     monkeypatch.setattr(observers, "get_current_node_ip", lambda: "10.0.0.1")
-    monkeypatch.setattr(Timer(), "event_sinks", [])
     monkeypatch.setattr(orchestration_utils.event_logger_checkpoint, "restore", lambda _args: None)
     monkeypatch.setattr(orchestration_utils, "configure_logger", lambda _args, *, source: None)
     monkeypatch.setattr(orchestration_utils, "maybe_start_periodic_pyspy_dump", lambda: None)

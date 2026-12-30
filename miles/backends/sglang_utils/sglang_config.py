@@ -3,6 +3,7 @@
 import argparse
 import logging
 from argparse import Namespace
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -275,6 +276,13 @@ class ModelConfig(FrozenStrictBaseModel):
                 update_weights = False
             else:
                 update_weights = True
+        if not update_weights:
+            # Only the trained model's sessions are forced, and a frozen model need not be MoE.
+            # The group's own overrides still win over this default.
+            server_groups = [
+                group.model_copy(update=dict(overrides={"enable_routed_experts_forcing": False} | group.overrides))
+                for group in server_groups
+            ]
 
         config = cls(
             name=raw.name,
@@ -311,13 +319,7 @@ class SglangConfig(FrozenStrictBaseModel):
         return group.overrides.get(name, self.base_args[name])
 
     def common_value(self, name: str) -> Any:
-        values = [
-            self.base_args | group.overrides
-            for model in self.models
-            for group in model.server_groups
-            if group.worker_type != WorkerType.PLACEHOLDER
-        ]
-        return _list_of_dicts_get(values or [self.base_args], name)
+        return _list_of_dicts_get(self._engine_args(self.models), name)
 
     def actor_value(self, name: str) -> Any:
         """The actor engines' value of ``name``; raises when their groups disagree.
@@ -326,14 +328,32 @@ class SglangConfig(FrozenStrictBaseModel):
         its samples. A frozen reference, reward or eval model may set ``name`` differently. With no actor engine
         (``--debug-train-only``) the base args stand in.
         """
-        values = [
+        return _list_of_dicts_get(self._actor_engine_args(), name)
+
+    def actor_values(self, name: str, *, worker_types: Collection[WorkerType] | None = None) -> list[Any]:
+        """The value of ``name`` in each actor group, of ``worker_types`` if given, for a check that every group must pass."""
+        return [engine_args[name] for engine_args in self._actor_engine_args(worker_types)]
+
+    def generating_engine_args(self) -> list[dict[str, Any]]:
+        """The settings of each group that may generate training samples: those of the updated models and of the
+        first model, which the default generator routes to even if its weights are frozen."""
+        models = [model for index, model in enumerate(self.models) if index == 0 or model.update_weights]
+        return self._engine_args(models, worker_types=(WorkerType.REGULAR, WorkerType.DECODE))
+
+    def _actor_engine_args(self, worker_types: Collection[WorkerType] | None = None) -> list[dict[str, Any]]:
+        return self._engine_args([model for model in self.models if model.update_weights], worker_types=worker_types)
+
+    def _engine_args(
+        self, models: list[ModelConfig], *, worker_types: Collection[WorkerType] | None = None
+    ) -> list[dict[str, Any]]:
+        groups = [
             self.base_args | group.overrides
-            for model in self.models
-            if model.update_weights
+            for model in models
             for group in model.server_groups
             if group.worker_type != WorkerType.PLACEHOLDER
+            and (worker_types is None or group.worker_type in worker_types)
         ]
-        return _list_of_dicts_get(values or [self.base_args], name)
+        return groups or [self.base_args]
 
     @classmethod
     def add_arguments(cls, parser: argparse.ArgumentParser) -> None:
@@ -383,6 +403,10 @@ class SglangConfig(FrozenStrictBaseModel):
     @property
     def has_pd_disaggregation(self) -> bool:
         return any(m.has_pd_disaggregation for m in self.models)
+
+    @property
+    def weight_receiver_types(self) -> set[WorkerType]:
+        return {group.worker_type for model in self.models if model.update_weights for group in model.server_groups}
 
 
 def _validate_pp_layer_partition(partition: str, models: list[ModelConfig]) -> None:
@@ -501,10 +525,11 @@ def _eval_sglang_overrides(args) -> dict:
         # Eval samples never feed training, so the replay side-channels are pure overhead.
         "enable_return_routed_experts": False,
         "enable_return_indexer_topk": False,
+        "enable_routed_experts_forcing": False,
     }
     if args.eval_num_gpus_per_engine != args.rollout_num_gpus_per_engine:
         # Inheriting these across a different engine size gives an engine SGLang refuses to boot.
-        size_coupled = ("dp_size", "pp_size", "ep_size", "attn_cp_size")
+        size_coupled = ("dp_size", "attn_dp_size", "pp_size", "ep_size", "attn_cp_size")
         overrides |= dict.fromkeys(size_coupled, 1)
         logger.info(
             f"Eval engines span {args.eval_num_gpus_per_engine} GPUs and rollout engines "

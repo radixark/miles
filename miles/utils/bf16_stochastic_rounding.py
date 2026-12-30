@@ -8,8 +8,9 @@ instead, which rounds every BF16 shard stochastically on the GPU
 the next step:
 
 - ``DistributedOptimizer._copy_main_params_to_model_params`` (FP32 main shards held by the
-  distributed optimizer, with the optimizer on the GPU or on the host) calls
-  :func:`stochastic_round_main_param`;
+  distributed optimizer, with the optimizer on the GPU or on the host) and a LayerWise child's
+  ``Float16OptimizerWithFloat16Params._copy_main_params_to_model_params`` (multi-LoRA slots: whole
+  parameters, all-gathered from their owner after the step) call :func:`stochastic_round_main_param`;
 - ``HybridDeviceOptimizer``'s copy-back hooks (``--optimizer-cpu-offload
   --use-precision-aware-optimizer``, masters held by the offloaded optimizer) call
   :func:`stochastic_round_copy_back`. A master on the host is staged on the GPU one shard at a
@@ -47,6 +48,20 @@ _philox_seeds: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 def is_bf16_stochastic_rounding_enabled() -> bool:
     return os.getenv(BF16_STOCHASTIC_ROUNDING_FLAG, "0") == "1"
+
+
+def matches_master(*, param: torch.Tensor, master: torch.Tensor) -> bool:
+    """Whether ``param`` holds FP32 ``master`` as the cast in force writes it; NaN matches NaN."""
+    param = param.to(master.device)
+    if param.dtype != torch.bfloat16 or not is_bf16_stochastic_rounding_enabled():
+        return torch.allclose(master.to(dtype=param.dtype), param, rtol=0, atol=0, equal_nan=True)
+    assert master.dtype == torch.float32, f"expected FP32 master, got {master.dtype}"
+    # stochastic_round_to_bf16 adds random bits to the 16 it drops and truncates: carry is 1 only when dropped bits != 0
+    master_bits = master.contiguous().view(torch.int32)
+    carry = param.contiguous().view(torch.int16).int() - (master_bits >> 16)
+    has_dropped = (master_bits & 0xFFFF) != 0
+    nan = master.isnan()
+    return bool(torch.equal(param.isnan(), nan) and ((carry == 0) | ((carry == 1) & has_dropped) | nan).all())
 
 
 def philox_offset(*, step: int, shard_index: int) -> int:
@@ -91,10 +106,17 @@ def _philox_seed(optimizer: torch.optim.Optimizer) -> int:
 
 
 def _optimizer_step(optimizer: torch.optim.Optimizer, param: torch.Tensor, group_index: int) -> int:
-    """Steps taken for ``param``: per-parameter state (torch, HDO) or the param group (TE FusedAdam)."""
-    if (step := optimizer.state.get(param, {}).get("step")) is None:
-        step = optimizer.param_groups[group_index].get("step", 0)
-    return int(step)
+    """Steps taken for ``param``: per-parameter state (torch Adam/AdamW) or the param group (TE FusedAdam)."""
+    if isinstance(optimizer, torch.optim.Adam | torch.optim.AdamW):
+        return int(optimizer.state.get(param, {}).get("step", 0))
+    # Non-precision-aware CPU offload passes HDO itself: GPU params step in gpu_optimizer, host params in HDO state.
+    if hasattr(optimizer, "gpu_optimizer"):  # config-access-exempt: avoid importing megatron at module level
+        gpu_opt = optimizer.gpu_optimizer
+        inner = optimizer.param_to_inner_param[param]
+        if gpu_opt is not None and (entry := _shard_index(gpu_opt).get(inner)) is not None:
+            return _optimizer_step(gpu_opt, inner, entry[1])
+        return int(optimizer.state.get(param, {}).get("step", 0))
+    return int(optimizer.param_groups[group_index].get("step", 0))
 
 
 def _write_master(param: torch.Tensor, master: torch.Tensor, philox_key: Callable[[], tuple[int, int]]) -> None:
@@ -150,9 +172,11 @@ def replay_stochastic_round_copy_back(hdo) -> None:
 
 
 @torch.no_grad()
-def stochastic_round_main_param(dist_opt, main_param: torch.Tensor, model_shard: torch.Tensor) -> None:
-    """``DistributedOptimizer``'s main-to-model copy of one shard, rounding BF16 shards stochastically."""
-    optimizer = dist_opt.optimizer
+def stochastic_round_main_param(
+    mixed_precision_optimizer, main_param: torch.Tensor, model_shard: torch.Tensor
+) -> None:
+    """A mixed-precision optimizer's main-to-model copy of one shard, rounding BF16 shards stochastically."""
+    optimizer = mixed_precision_optimizer.optimizer
 
     def philox_key() -> tuple[int, int]:
         shard_index, group_index = _shard_index(optimizer)[main_param]
@@ -193,6 +217,7 @@ def validate_bf16_stochastic_rounding_optimizer(optimizer) -> None:
 __all__ = [
     "BF16_STOCHASTIC_ROUNDING_FLAG",
     "is_bf16_stochastic_rounding_enabled",
+    "matches_master",
     "philox_offset",
     "philox_seed",
     "replay_stochastic_round_copy_back",

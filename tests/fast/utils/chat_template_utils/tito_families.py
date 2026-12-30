@@ -24,6 +24,7 @@ FAMILY_CHECKPOINTS = {
     TITOTokenizerType.NEMOTRON3: "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
     TITOTokenizerType.KIMI25: "moonshotai/Kimi-K2.5",
     TITOTokenizerType.KIMI26: "moonshotai/Kimi-K2.6",
+    TITOTokenizerType.KIMI_K3: "moonshotai/Kimi-K3",
     TITOTokenizerType.MINIMAX_M25: "MiniMaxAI/MiniMax-M2.5",
     TITOTokenizerType.MINIMAX_M27: "MiniMaxAI/MiniMax-M2.7",
     TITOTokenizerType.DEEPSEEKV32: "deepseek-ai/DeepSeek-V3.2",

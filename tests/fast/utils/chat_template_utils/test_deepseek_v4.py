@@ -165,6 +165,10 @@ def _tokenizer(spec: str):
     return AutoTokenizer.from_pretrained(path)
 
 
+def _unconsulted_hook(*args):
+    raise AssertionError("deepseek-recipe prompt encoding consults this chat hook; mirror the chat endpoint's")
+
+
 @functools.cache
 def _endpoint(spec: str) -> DeepSeekRecipeChatEncodingAdapter:
     hooks = ChatOutputHooks(
@@ -172,6 +176,11 @@ def _endpoint(spec: str) -> DeepSeekRecipeChatEncodingAdapter:
         tool_call_parsing_active=lambda request: False,
         history_tool_calls_count=lambda request: 0,
         tool_call_id=lambda item, count: "",
+        # The endpoint binds these to its handler; deepseek-recipe encoding reads
+        # tools and the trailing assistant turn from encode_messages' arguments instead.
+        effective_tools=_unconsulted_hook,
+        split_assistant_prefix=_unconsulted_hook,
+        append_assistant_prefix=_unconsulted_hook,
     )
     return DeepSeekRecipeChatEncodingAdapter(
         chat_encoding_spec=spec,

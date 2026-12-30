@@ -13,7 +13,6 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 from megatron.core.tensor_parallel import ColumnParallelLinear
-from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import get_attr_wrapped_model
 
 from miles.backends.megatron_utils.lora.slots import create_multi_lora_instance
@@ -191,6 +190,8 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
     provider.variable_seq_lengths = True
     provider.moe_token_dispatcher_type = "alltoall"
     provider.moe_router_load_balancing_type = "none"
+    if args.no_moe_permute_fusion:
+        provider.moe_permute_fusion = False
     # The HF config can carry MTP layers; LoRA trains none and SGLang serves no MTP draft with LoRA, so build none.
     assert not args.enable_mtp_training, "LoRA does not support MTP training"
     provider.mtp_num_layers = None
@@ -241,11 +242,6 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
         lora = create_adapter(args, target_modules=adapter_targets)
         transformed = lora(model_chunks, training=True)
         enable_expert_parallel_grad_sync_in_finalize(transformed)
-        if is_multi_lora_enabled(args):
-            for chunk in transformed:
-                for module in chunk.modules():
-                    if isinstance(module, TopKRouter):
-                        module.frozen_expert_bias = True
         lora.set_params_to_save(transformed)
         return transformed
 

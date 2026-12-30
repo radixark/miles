@@ -64,6 +64,8 @@ def runtime_args() -> argparse.Namespace:
         context_parallel_size=1,
         calculate_per_token_loss=True,
         variable_seq_lengths=True,
+        cross_entropy_loss_fusion=False,
+        cross_entropy_fusion_impl="native",
         attention_softmax_in_fp32=False,
         gradient_accumulation_fusion=False,
         fp32_residual_connection=False,
@@ -78,15 +80,24 @@ def runtime_args() -> argparse.Namespace:
         attention_backend="auto",
         mtp_num_layers=1,
         mtp_detach_heads=True,
+        mtp_use_repeated_layer=False,
         moe_token_dispatcher_type="alltoall",
         decoder_first_pipeline_num_layers=None,
         decoder_last_pipeline_num_layers=None,
         pipeline_model_parallel_layout=None,
         moe_router_bias_update_rate=None,
         moe_aux_loss_coeff=None,
+        moe_router_load_balancing_type=None,
+        moe_z_loss_coeff=None,
     )
     return argparse.Namespace(
-        backend=backend, dsa_attention_backend=None, routed_expert_qat=None, enable_mtp_training=False
+        backend=backend,
+        dsa_attention_backend=None,
+        routed_expert_qat=None,
+        enable_mtp_training=False,
+        no_moe_permute_fusion=False,
+        use_indexer_replay=False,
+        use_rollout_indexer_replay=False,
     )
 
 

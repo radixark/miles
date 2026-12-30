@@ -19,6 +19,12 @@ class TestExampleHookRegistration:
         "path,options,field,expected",
         [
             (
+                "examples.experimental.bpo.bpo_loss.bpo_loss_function",
+                ["--bpo-smoothing", "0.25", "--bpo-weight-cap", "2.5"],
+                "bpo_weight_cap",
+                2.5,
+            ),
+            (
                 "examples.experimental.hud.rollout.generate",
                 ["--hud-env-dir", "/hud", "--hud-snapshot-name", "snapshot", "--hud-max-steps", "13"],
                 "hud_max_steps",
@@ -32,6 +38,18 @@ class TestExampleHookRegistration:
             ),
             (
                 "examples.geo3k_vlm.multi_turn.rollout.generate",
+                ["--max-turns", "7", "--rollout-interaction-env-path", "custom.env"],
+                "rollout_interaction_env_path",
+                "custom.env",
+            ),
+            (
+                "examples.geo3k_vlm.multi_turn.session_rollout.generate",
+                ["--custom-agent-function-mode", "inline"],
+                "custom_agent_function_mode",
+                "inline",
+            ),
+            (
+                "examples.geo3k_vlm.multi_turn.session_rollout.run_agent",
                 ["--max-turns", "7", "--rollout-interaction-env-path", "custom.env"],
                 "rollout_interaction_env_path",
                 "custom.env",
