@@ -193,6 +193,32 @@ async def _logprobs(client):
     return {"input": meta["input_token_logprobs"], "output": meta["output_token_logprobs"], "text": reply["text"]}
 
 
+
+async def _apply_measure_and_reverse(client, identities, publication, report):
+    """Activate forward, measure logprobs, and always attempt reverse if forward activation succeeded."""
+    started = time.monotonic()
+    receipt = await activate_publication([client], identities, publication, reverse=False)
+    report["update_1"] = {"reverse": False, "s": round(time.monotonic() - started, 2), "receipt": receipt}
+    reversed_applied = False
+    try:
+        report["logprobs_1"] = await _logprobs(client)
+        started = time.monotonic()
+        receipt = await activate_publication([client], identities, publication, reverse=True)
+        reversed_applied = True
+        report["update_2"] = {"reverse": True, "s": round(time.monotonic() - started, 2), "receipt": receipt}
+        report["logprobs_2"] = await _logprobs(client)
+    finally:
+        if not reversed_applied:
+            try:
+                await activate_publication([client], identities, publication, reverse=True)
+            except Exception as reverse_error:
+                report["reverse_cleanup_error"] = repr(reverse_error)
+        try:
+            report["cleared"] = await clear_gpu_delta_state(client)
+        except Exception as clear_error:
+            report["clear_cleanup_error"] = repr(clear_error)
+
+
 async def _main(args):
     os.environ["GPU_DELTA_SKIP_PAYLOAD_HASH"] = "0"
     args.output.mkdir(parents=True, exist_ok=False)
@@ -217,12 +243,7 @@ async def _main(args):
     identities = engine_identities([description])
     base = await _logprobs(client)
     report = {"participants": len(identities.participants[0]), "published": published, "changed_bytes": changed}
-    for step, reverse in ((1, False), (2, True)):
-        started = time.monotonic()
-        receipt = await activate_publication([client], identities, publication, reverse=reverse)
-        report[f"update_{step}"] = {"reverse": reverse, "s": round(time.monotonic() - started, 2), "receipt": receipt}
-        report[f"logprobs_{step}"] = await _logprobs(client)
-    report["cleared"] = await clear_gpu_delta_state(client)
+    await _apply_measure_and_reverse(client, identities, publication, report)
     report["base"] = base
     moved = report["logprobs_1"]["input"] != base["input"]
     restored = report["logprobs_2"]["input"] == base["input"] and report["logprobs_2"]["output"] == base["output"]

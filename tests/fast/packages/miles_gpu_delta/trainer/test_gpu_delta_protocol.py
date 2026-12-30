@@ -1434,3 +1434,36 @@ def test_inplace_snapshot_overwrites_matrices_without_next_snapshot_and_recovers
     assert protocol._recovery_payload.raw["w"] == bytes(int(b) ^ int(t) for b, t in zip(raw_hf, step2_w, strict=True))
     assert set(protocol._next_snapshot) == {"w"}
     np.testing.assert_array_equal(protocol._snapshot["w"].numpy(), step2_w)
+def test_dsv41_release_delta_still_attempts_reverse_on_measurement_failure(monkeypatch):
+    """If logprobs measurement fails after forward activation, reverse activation must still run."""
+    import asyncio
+    import importlib.util
+    from pathlib import Path
+
+    harness_path = Path(__file__).resolve().parents[4] / "manual" / "gpu_delta" / "dsv41_release_delta.py"
+    spec = importlib.util.spec_from_file_location("dsv41_release_delta_test", harness_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    calls = []
+
+    async def fake_activate(_clients, _identities, _pub, *, reverse=False):
+        calls.append(("activate", reverse))
+        return {"ok": True}
+
+    async def fake_logprobs(_client):
+        calls.append(("logprobs",))
+        raise RuntimeError("measurement failed")
+
+    async def fake_clear(_client):
+        calls.append(("clear",))
+        return {"cleared": True}
+
+    monkeypatch.setattr(mod, "activate_publication", fake_activate)
+    monkeypatch.setattr(mod, "_logprobs", fake_logprobs)
+    monkeypatch.setattr(mod, "clear_gpu_delta_state", fake_clear)
+
+    report = {}
+    with pytest.raises(RuntimeError, match="measurement failed"):
+        asyncio.run(mod._apply_measure_and_reverse(object(), object(), object(), report))
+    assert calls == [("activate", False), ("logprobs",), ("activate", True), ("clear",)]

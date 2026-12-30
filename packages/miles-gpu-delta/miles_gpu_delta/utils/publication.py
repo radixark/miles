@@ -393,7 +393,11 @@ def read_canonical_tensor(reader, name, spec):
             raise ValueError(f"Checkpoint scale {name!r} contains UE8M0 NaN")
         return raw
     if dtype == spec["dtype"]:
-        if spec.get("format") == "fp8-block128-ue8m0" and dtype == "U8" and raw.max(initial=0) == 255:
+        if (
+            spec.get("format") in ("fp8-block128-ue8m0", "fp8-block32-ue8m0")
+            and dtype == "U8"
+            and raw.max(initial=0) == 255
+        ):
             raise ValueError(f"Checkpoint scale {name!r} contains UE8M0 NaN")
         return raw
     bits = np.frombuffer(raw, dtype="<u4")
