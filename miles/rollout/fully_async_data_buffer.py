@@ -118,9 +118,9 @@ class DataBuffer(ABC):
         """Return ``num_groups`` groups immediately if available without mutating state on a miss.
 
         Buffers that do not support non-blocking checks return ``None`` so callers fall back to
-        settling and calling ``get()``. Subclasses of ``DefaultDataBuffer`` or
-        ``DefaultMultiDataBuffer`` must override ``try_get()`` explicitly to opt into this fast
-        path (and may call ``await super().try_get(...)`` when the base selection still applies).
+        settling and calling ``get()``. Each concrete subclass of ``DefaultDataBuffer`` or
+        ``DefaultMultiDataBuffer`` must define its own ``try_get()`` to use the default fast
+        path. It may call ``await super().try_get(...)`` when the base selection still applies.
         """
         return None
 
@@ -255,9 +255,8 @@ class DefaultDataBuffer(DataBuffer):
     async def try_get(
         self, *, num_groups: int, current_version: int | None = None, **_
     ) -> list[DataBufferInput] | None:
-        # Subclasses that customize selection or filtering (e.g. overriding get()) must opt in by
-        # overriding try_get() so the default fast path cannot bypass their behavior.
-        if type(self) is not DefaultDataBuffer and type(self).try_get is DefaultDataBuffer.try_get:
+        # An inherited opt-in could bypass this subclass's selection or filtering in get().
+        if "try_get" not in vars(type(self)):
             return None
         async with self._cond:
             eligible = sum(1 for entry in self._buffer if self._is_eligible(entry, current_version))
@@ -449,7 +448,7 @@ class DefaultMultiDataBuffer(DataBuffer):
         return await self._inner_of(trainer_model_id).get(trainer_model_id=trainer_model_id, **context)
 
     async def try_get(self, *, trainer_model_id: str | None = None, **context) -> list[DataBufferInput] | None:
-        if type(self) is not DefaultMultiDataBuffer and type(self).try_get is DefaultMultiDataBuffer.try_get:
+        if "try_get" not in vars(type(self)):
             return None
         return await self._inner_of(trainer_model_id).try_get(trainer_model_id=trainer_model_id, **context)
 

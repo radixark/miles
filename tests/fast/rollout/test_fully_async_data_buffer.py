@@ -870,7 +870,12 @@ class TestTryGet:
         def _ctor(args: Namespace) -> DataBufferConstructorInput:
             return DataBufferConstructorInput(args=args, unused_handler_fn=_ignore_group)
 
-        class _ExactVersionBuffer(DefaultDataBuffer):
+        class _OptInBuffer(DefaultDataBuffer):
+            async def try_get(self, **context):
+                return await super().try_get(**context)
+
+        # An intermediate class's opt-in must not bypass the concrete class's selection.
+        class _ExactVersionBuffer(_OptInBuffer):
             async def get(self, *, num_groups: int, current_version: int | None = None, **_):
                 async with self._cond:
                     for idx, entry in enumerate(self._buffer):
@@ -900,16 +905,16 @@ class TestTryGet:
         assert await custom_drop.try_get(num_groups=1, current_version=4) is None
         assert [entry.group for entry in custom_drop.state_dict()] == [v4]
 
-        class _OptInBuffer(DefaultDataBuffer):
-            async def try_get(self, *, num_groups: int, current_version: int | None = None, **context):
-                return await super().try_get(num_groups=num_groups, current_version=current_version, **context)
-
         opt_in = _OptInBuffer(_ctor(_make_single_policy_args(rollout_batch_size=1)))
         await _put(opt_in, v4)
         entries = await opt_in.try_get(num_groups=1, current_version=4)
         assert entries is not None and [entry.group for entry in entries] == [v4]
 
-        class _CustomMultiBuffer(DefaultMultiDataBuffer):
+        class _OptInMultiBuffer(DefaultMultiDataBuffer):
+            async def try_get(self, **context):
+                return await super().try_get(**context)
+
+        class _CustomMultiBuffer(_OptInMultiBuffer):
             async def get(self, *, trainer_model_id: str | None = None, **context):
                 return await super().get(trainer_model_id=trainer_model_id, **context)
 
@@ -941,3 +946,5 @@ class TestTryGet:
         custom_multi = _CustomMultiBuffer(_ctor(multi_args))
         await _put(custom_multi._inners["solver"], v4)
         assert await custom_multi.try_get(num_groups=1, trainer_model_id="solver", current_version=4) is None
+        [picked] = await custom_multi.get(num_groups=1, trainer_model_id="solver", current_version=4)
+        assert picked.group == v4
