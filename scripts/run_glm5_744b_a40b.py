@@ -327,9 +327,8 @@ def _execute_train(args: ScriptArgs):
     sglang_args = (
         f"--rollout-num-gpus-per-engine {sglang_world_size} "
         "--sglang-mem-fraction-static 0.70 "
-        "--sglang-enable-dp-attention "
         f"--sglang-ep-size {sglang_world_size} "
-        f"--sglang-dp-size {sglang_world_size} "
+        f"--sglang-attn-dp-size {sglang_world_size} "
         "--sglang-moe-dense-tp-size 1 "
         "--sglang-enable-dp-lm-head "
     )
@@ -343,13 +342,13 @@ def _execute_train(args: ScriptArgs):
             "--sglang-speculative-num-draft-tokens 4 "
         )
     if args.enable_pd:
-        sglang_args += "--prefill-num-servers 1 "
+        sglang_args += "--prefill-num-servers 1 --pause-generation-mode in_place "
     sglang_args += (
         # use flashmla backend for better precision
         "--sglang-dsa-decode-backend flashmla_sparse "
         "--sglang-dsa-prefill-backend flashmla_sparse "
         "--sglang-kv-cache-dtype bf16 "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-page-size 64 "
         f"--sglang-cuda-graph-max-bs-decode {sglang_decode_max_bs} "
         # concurrency

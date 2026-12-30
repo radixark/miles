@@ -5,7 +5,7 @@ Fixtures to test rollout-function
 import json
 from argparse import Namespace
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
@@ -21,8 +21,9 @@ from miles.router.config import compute_miles_router_config
 from miles.router.router import MilesRouter
 from miles.utils.args.component_rollout import InferenceRuntimeMutState
 from miles.utils.arguments import parse_args
+from miles.utils.async_utils import run
 from miles.utils.function_registry import load_function
-from miles.utils.http_utils import find_available_port, init_http_client
+from miles.utils.http_utils import close_rollout_clients, find_available_port, init_http_client
 from miles.utils.misc import SingletonMeta
 from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, with_mock_server
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
@@ -33,6 +34,8 @@ class RolloutEnvConfig:
     extra_argv: list[str] | None = None
     data_rows: list[dict] | None = None
     latency: float = 0.0
+    # name -> (rows, extra dataset fields); when set, rollout reads --rollout-data-yaml-config instead of --prompt-data
+    mixed_datasets: dict[str, tuple[list[dict], dict]] | None = None
 
 
 @dataclass(frozen=True)
@@ -42,7 +45,9 @@ class RolloutEnv:
     mock_server: MockSGLangServer
 
 
-def _build_args(*, data_path: str, router_port: int, extra_argv: list[str] | None = None) -> Namespace:
+def _build_args(
+    *, data_path: str, router_port: int, extra_argv: list[str] | None = None, data_argv: list[str] | None = None
+) -> Namespace:
     argv = [
         "pytest",
         "--train-backend",
@@ -61,8 +66,7 @@ def _build_args(*, data_path: str, router_port: int, extra_argv: list[str] | Non
         "1",
         "--hf-checkpoint",
         "Qwen/Qwen3-0.6B",
-        "--prompt-data",
-        data_path,
+        *(data_argv or ["--prompt-data", data_path]),
         "--input-key",
         "input",
         "--label-key",
@@ -103,6 +107,17 @@ def _write_jsonl(path: str, rows: list[dict]) -> None:
     Path(path).write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
 
 
+def _write_mixed_datasets(tmp_path: Path, mixed_datasets: dict[str, tuple[list[dict], dict]]) -> list[str]:
+    datasets = {}
+    for name, (rows, fields) in mixed_datasets.items():
+        path = str(tmp_path / f"{name}.jsonl")
+        _write_jsonl(path, rows)
+        datasets[name] = {"path": path, **fields}
+    config_path = tmp_path / "mix.json"
+    config_path.write_text(json.dumps({"datasets": datasets}))
+    return ["--rollout-data-yaml-config", str(config_path)]
+
+
 DEFAULT_DATA_ROWS = [{"input": "What is 1+7?", "label": "8"}]
 
 
@@ -140,12 +155,15 @@ def rollout_env(tmp_path, request) -> RolloutEnv:
 
     data_path = str(tmp_path / "data.jsonl")
     _write_jsonl(data_path, data_rows)
+    data_argv = _write_mixed_datasets(tmp_path, config.mixed_datasets) if config.mixed_datasets else None
 
     SingletonMeta.clear_all_instances()
 
     with with_mock_server(latency=config.latency) as mock_server:
         router_port = find_available_port(20000)
-        args = _build_args(data_path=data_path, router_port=router_port, extra_argv=config.extra_argv)
+        args = _build_args(
+            data_path=data_path, router_port=router_port, extra_argv=config.extra_argv, data_argv=data_argv
+        )
         with _with_miles_router(args) as router_server:
             r = requests.post(
                 f"{router_server.url}/add_worker",
@@ -154,12 +172,16 @@ def rollout_env(tmp_path, request) -> RolloutEnv:
             )
             r.raise_for_status()
 
-            if _needs_session_server(config.extra_argv):
-                with _with_session_server(args, router_server.url):
-                    data_source = load_function(args.data_source_path)(args)
-                    yield RolloutEnv(args=args, data_source=data_source, mock_server=mock_server)
-            else:
+            session = (
+                _with_session_server(args, router_server.url)
+                if _needs_session_server(config.extra_argv)
+                else nullcontext()
+            )
+            with session:
                 data_source = load_function(args.data_source_path)(args)
-                yield RolloutEnv(args=args, data_source=data_source, mock_server=mock_server)
+                try:
+                    yield RolloutEnv(args=args, data_source=data_source, mock_server=mock_server)
+                finally:
+                    run(close_rollout_clients())
 
     SingletonMeta.clear_all_instances()

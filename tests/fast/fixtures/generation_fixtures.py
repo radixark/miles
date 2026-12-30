@@ -20,7 +20,7 @@ from miles.rollout.session.types import SessionServerInstance
 from miles.utils.args.component_rollout import InferenceRuntimeMutState
 from miles.utils.args.custom_view import ImmutableNamespace
 from miles.utils.async_utils import run
-from miles.utils.http_utils import find_available_port, init_http_client
+from miles.utils.http_utils import close_rollout_clients, find_available_port, init_http_client
 from miles.utils.misc import SingletonMeta
 from miles.utils.test_utils.mock_sglang_server import ProcessResult, ProcessResultMetaInfo, with_mock_server
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
@@ -46,7 +46,7 @@ def extra_argv_for_variant(
     custom_generate_function_path: str | None = None,
     generate_max_turns: int = 16,
     generate_tool_specs_path: str = "miles.utils.test_utils.mock_tools.SAMPLE_TOOLS",
-    generate_tool_call_parser: str = "qwen25",
+    generate_tool_call_parser: str = "qwen",
     generate_execute_tool_function_path: str = "miles.utils.test_utils.mock_tools.execute_tool_call",
     custom_agent_function_path: str = "miles.utils.test_utils.mock_tools.run_agentic_tool_call",
 ) -> list[str]:
@@ -147,15 +147,14 @@ def make_args(
     variant: str,
     router_port: int,
     use_rollout_routing_replay: bool = False,
-    sglang_speculative_algorithm: str | None = None,
     model_name: str = MODEL_NAME,
     extra_argv: list[str] | None = None,
     custom_generate_function_path: str | None = None,
     generate_max_turns: int = 16,
     generate_tool_specs_path: str = "miles.utils.test_utils.mock_tools.SAMPLE_TOOLS",
-    generate_tool_call_parser: str = "qwen25",
+    generate_tool_call_parser: str = "qwen",
     generate_execute_tool_function_path: str = "miles.utils.test_utils.mock_tools.execute_tool_call",
-    rollout_max_context_len: int | None = None,
+    max_seq_len: int | None = None,
     chat_template_path: str | None = None,
     num_layers: int | None = None,
 ) -> Namespace:
@@ -190,10 +189,8 @@ def make_args(
         argv.extend(["--chat-template-path", chat_template_path])
     if use_rollout_routing_replay:
         argv.append("--use-rollout-routing-replay")
-    if sglang_speculative_algorithm:
-        argv.extend(["--sglang-speculative-algorithm", sglang_speculative_algorithm])
-    if rollout_max_context_len is not None:
-        argv.extend(["--rollout-max-context-len", str(rollout_max_context_len)])
+    if max_seq_len is not None:
+        argv.extend(["--max-seq-len", str(max_seq_len)])
 
     argv.extend(
         extra_argv_for_variant(
@@ -317,7 +314,10 @@ def generation_env(request, variant):
             if is_agentic:
                 mock_tools.AGENTIC_MAX_TURNS = args_kwargs.get("generate_max_turns")
                 mock_tools.AGENTIC_RETURN_METADATA = args_kwargs.get("agentic_return_metadata")
-            yield GenerateEnv(args=compute_generate_args(args), mock_server=mock_server)
+            try:
+                yield GenerateEnv(args=compute_generate_args(args), mock_server=mock_server)
+            finally:
+                run(close_rollout_clients())
 
     mock_tools.AGENTIC_MAX_TURNS = None
     mock_tools.AGENTIC_RETURN_METADATA = None

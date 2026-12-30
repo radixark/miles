@@ -88,12 +88,14 @@ class TestCoreCheckpointMutationScope:
                         checkpointing_context=None,
                         overrider_for_loading={"ckpt_format": "torch_dist"},
                         resume_from_ckpt=True,
+                        adapter_no_load_optim=request.adapter_no_load_optim,
                     )
             else:
                 result = worker._load_state_core(
                     checkpointing_context=None,
                     overrider_for_loading={"ckpt_format": "torch_dist"},
                     resume_from_ckpt=True,
+                    adapter_no_load_optim=request.adapter_no_load_optim,
                 )
                 assert (result.loaded_rollout_id, result.start_rollout_id) == (7, 8)
                 assert seen["args_during_load"]["ckpt_format"] == "torch_dist"

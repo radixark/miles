@@ -31,6 +31,8 @@ class UpdateWeightFromColocatedP2P(UpdateWeightP2P):
 
     # one trainer rank serves every layer of the engine rank on its GPU
     required_placement = WeightUpdatePlacement(gather_pp=True)
+    # every engine's pull runs through one shared check_weight_sync_results call on the driver
+    supports_partial_target = False
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)

@@ -75,6 +75,8 @@ definition, and when substantially modifying an existing one.
   (passed as `before_ray_job_submit`) cover the rest. Do not hand-roll `ray start` /
   `ray job submit`; the self-executing launchers under `examples/` are legacy
   pinned by `tests/manual/launch_scripts/test_self_executing_launchers.py`.
+  What a launcher may hand those calls, so that it runs on Ray and on
+  Kubernetes alike, is `cluster-backend-parity.md`.
 - **Build the argv as grouped blocks** — checkpoint, rollout, perf, algorithm,
   optimizer, sglang, misc — then concatenate them. It keeps a recipe diffable
   against its shell ancestor and against its siblings.

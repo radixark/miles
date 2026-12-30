@@ -232,7 +232,7 @@ def _execute_train(args: ScriptArgs):
         "--sglang-kv-cache-dtype fp8_e4m3 "
         "--sglang-dsa-decode-backend flashmla_kv "
         "--sglang-dsa-prefill-backend flashmla_sparse "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-page-size 64 "
         "--sglang-cuda-graph-max-bs-decode 32 "
         f"--sglang-max-running-requests {256 if balanced else 512} "
@@ -245,7 +245,7 @@ def _execute_train(args: ScriptArgs):
         # dp-attention implies dp-aware routing (set in sglang_utils.arguments):
         # min_load must see the dp ranks, or requests pile onto whichever rank
         # sglang picks internally while the others sit idle.
-        sglang_args += "--sglang-enable-dp-attention " "--sglang-dp-size 4 " "--sglang-moe-a2a-backend deepep "
+        sglang_args += "--sglang-attn-dp-size 4 " "--sglang-moe-a2a-backend deepep "
     if args.enable_mtp:
         steps, draft_tokens = (1, 2) if balanced else (5, 6)
         sglang_args += (
@@ -253,16 +253,12 @@ def _execute_train(args: ScriptArgs):
             f"--sglang-speculative-num-steps {steps} "
             "--sglang-speculative-eagle-topk 1 "
             f"--sglang-speculative-num-draft-tokens {draft_tokens} "
-            "--sglang-speculative-draft-attention-backend nsa "
+            "--sglang-speculative-draft-attention-backend dsa "
         )
     if args.fp8_rollout and not balanced:
         sglang_args += "--sglang-moe-runner-backend flashinfer_trtllm_routed "
 
-    dashboard_args = (
-        f"--dump-details {args.output_dir}/{args.run_id}/dump_details "
-        "--use-miles-dashboard "
-        "--dashboard-sglang-scrape-mode direct "
-    )
+    dashboard_args = f"--dump-details {args.output_dir}/{args.run_id}/dump_details "
 
     misc_args = (
         "--attention-dropout 0.0 "
@@ -304,6 +300,7 @@ def _execute_train(args: ScriptArgs):
     )
 
     extra_env_vars = {
+        "MILES_DASHBOARD": "1",
         # FullyAsyncRolloutFn is the class-based rollout API
         # On a watchdog timeout every rank dumps its recent collectives, which
         # identifies the rank that never arrived. Must reach the train actors,
