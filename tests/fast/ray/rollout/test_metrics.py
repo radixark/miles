@@ -822,6 +822,52 @@ class TestEvalMetrics:
         assert not any(key.startswith("alpha/") for key in payload)
 
 
+class TestEvalMetricsWithSiblingSamples:
+    """One eval rollout may fan out into several rows; it still counts once."""
+
+    @staticmethod
+    def _log(monkeypatch, rows, **arg_overrides) -> dict:
+        monkeypatch.setattr("miles.ray.rollout.metrics.tracking.log", lambda *a, **kw: None)
+        monkeypatch.setattr("miles.ray.rollout.metrics._compute_metrics_from_samples", lambda *a, **kw: {})
+        samples = [make_sample(index=index, rollout_id=index) for index, _ in rows]
+        data = {"gsm8k": {"rewards": [reward for _, reward in rows], "samples": samples}}
+        return log_eval_rollout_data(0, make_args(**arg_overrides), data)
+
+    def test_mean_reward_weights_each_rollout_once(self, monkeypatch):
+        out = self._log(monkeypatch, [(0, 1.0), (0, 1.0), (0, 1.0), (1, 0.0)], log_passrate=False)
+
+        assert out["eval/gsm8k"] == 0.5
+
+    def test_passrate_groups_rollouts_when_row_count_breaks_the_grouping(self, monkeypatch):
+        out = self._log(
+            monkeypatch,
+            [(0, 1.0), (0, 1.0), (1, 0.0)],
+            log_passrate=True,
+            n_samples_per_eval_prompt=2,
+        )
+
+        assert out["eval/gsm8k-pass@1"] == 0.5
+        assert out["eval/gsm8k-pass@2"] == 1.0
+
+    def test_passrate_does_not_shift_rows_across_prompts(self, monkeypatch):
+        # Prompt A: rollouts 0 and 1 both fail. Prompt B: rollouts 2 and 3 both pass.
+        out = self._log(
+            monkeypatch,
+            [(0, 0.0), (0, 0.0), (0, 0.0), (1, 0.0), (2, 1.0), (3, 1.0)],
+            log_passrate=True,
+            n_samples_per_eval_prompt=2,
+        )
+
+        assert out["eval/gsm8k-pass@1"] == 0.5
+        assert out["eval/gsm8k-pass@2"] == 0.5
+
+    def test_none_reward_ratio_counts_rollouts(self, monkeypatch):
+        out = self._log(monkeypatch, [(0, None), (0, None), (0, None), (1, 1.0)], log_passrate=False)
+
+        assert out["eval/gsm8k-none_reward_ratio"] == 0.5
+        assert out["eval/gsm8k"] == 0.5
+
+
 class TestObservedGpuThroughput:
     @pytest.mark.parametrize("gpu_count", [0, 4])
     def test_throughput_uses_observed_gpus_and_omits_gpu_rates_for_an_empty_fleet(self, gpu_count: int) -> None:

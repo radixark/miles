@@ -33,6 +33,9 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
     log_dict = extra_metrics or {}
     for key in data.keys():
         rewards = data[key]["rewards"]
+        samples = data[key].get("samples")
+        if samples is not None:
+            rewards = _merge_sibling_rewards(rewards, samples)
         num_none = sum(1 for r in rewards if r is None)
         log_dict[f"eval/{key}-none_reward_ratio"] = num_none / len(rewards) if len(rewards) > 0 else 0.0
         if num_none:
@@ -41,7 +44,7 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
             )
             rewards = [0.0 if r is None else r for r in rewards]
         log_dict[f"eval/{key}"] = sum(rewards) / len(rewards) if len(rewards) > 0 else 0.0
-        if (samples := data[key].get("samples")) is not None:
+        if samples is not None:
             log_dict |= dict_add_prefix(_compute_metrics_from_samples(args, samples), f"eval/{key}/")
         if "truncated" in data[key]:
             truncated = data[key]["truncated"]
@@ -169,6 +172,23 @@ def _get_rollout_key(sample: Sample, position: int) -> tuple[str, int | None, in
     if sample.index is not None:
         return ("sample", sample.group_index, sample.index)
     return ("position", sample.group_index, position)
+
+
+def _merge_sibling_rewards(rewards: list[Any], samples: list[Sample]) -> list[Any]:
+    """Reduce per-row rewards to one per rollout, keeping first-seen order.
+
+    Session compaction can turn one rollout into several rows. Numeric sibling
+    rewards are averaged, as in `_compute_training_sample_metrics`; otherwise
+    the first sibling's value is kept.
+    """
+    rewards_by_rollout: dict[tuple[str, int | None, int], list[Any]] = {}
+    for position, (reward, sample) in enumerate(zip(rewards, samples, strict=True)):
+        rewards_by_rollout.setdefault(_get_rollout_key(sample, position), []).append(reward)
+
+    return [
+        sum(siblings) / len(siblings) if all(isinstance(r, Number) for r in siblings) else siblings[0]
+        for siblings in rewards_by_rollout.values()
+    ]
 
 
 def _compute_episode_response_length_metrics(samples: list[Sample]) -> dict[str, float]:
