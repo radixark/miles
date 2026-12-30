@@ -1706,13 +1706,16 @@ def miles_validate_args(args):
                 "--opd-log-prob-top-k with a student-side strategy needs opd_student_top_logprobs, "
                 "which only the v1 rollout produces; set MILES_USE_LEGACY_ROLLOUT_V1=1"
             )
-        if args.opd_teacher_urls:
+        if args.opd_teacher_urls or args.opd_teacher_adapters:
             if args.opd_type != "sglang":
-                raise ValueError("--opd-teacher-urls is only supported with --opd-type=sglang.")
+                flag = "--opd-teacher-urls" if args.opd_teacher_urls else "--opd-teacher-adapters"
+                raise ValueError(f"{flag} is only supported with --opd-type=sglang.")
             # Local import to keep miles.utils free of rollout imports at module load.
-            from miles.rollout.on_policy_distillation import parse_teacher_urls
+            from miles.rollout.on_policy_distillation import parse_teacher_adapters, parse_teacher_urls
 
-            parse_teacher_urls(args.opd_teacher_urls)  # fail fast on malformed/duplicate entries
+            # Fail fast on malformed/duplicate entries.
+            parse_teacher_urls(args.opd_teacher_urls)
+            parse_teacher_adapters(args.opd_teacher_adapters)
 
         if args.opd_type == "megatron":
             if args.opd_teacher_load is None:
@@ -1741,6 +1744,8 @@ def miles_validate_args(args):
             raise ValueError("--opd-teacher-load is set but --use-opd is not enabled. Please add --use-opd flag.")
         if args.opd_teacher_urls:
             raise ValueError("--opd-teacher-urls is set but --use-opd is not enabled. Please add --use-opd flag.")
+        if args.opd_teacher_adapters:
+            raise ValueError("--opd-teacher-adapters is set but --use-opd is not enabled. Please add --use-opd flag.")
 
     validate_engine_weights_export_args(args)
     prepare_checkpointer_args(args)

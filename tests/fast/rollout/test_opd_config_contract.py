@@ -39,6 +39,7 @@ class TestOpdConfigurationContract:
         args = Namespace(
             opd_log_prob_top_k=0,
             opd_teacher_urls=["math=http://math/generate"],
+            opd_teacher_adapters=None,
             opd_teacher_key="task",
             rm_url="http://fallback/generate",
             sglang_router_request_timeout_secs=timeout,

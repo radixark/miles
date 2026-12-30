@@ -91,11 +91,23 @@ class OnPolicyDistillationRolloutOnlyConfig(BaseConfig):
             ),
         ),
     ] = None
+    opd_teacher_adapters: A[
+        list[str] | None,
+        Arg(
+            type_parser=str,
+            nargs="+",
+            metavar="NAME=ADAPTER",
+            help=(
+                "Map teacher names to LoRA adapters served by SGLang. A name without a URL uses "
+                "--rm-url. A name without an adapter uses the server's base weights."
+            ),
+        ),
+    ] = None
     opd_teacher_key: A[
         str,
         Arg(
             help=(
-                "Sample metadata key holding the teacher name used for --opd-teacher-urls "
+                "Sample metadata key holding the teacher name used for --opd-teacher-urls and --opd-teacher-adapters "
                 "routing. Populated from the dataset's metadata column (see --metadata-key)."
             )
         ),
