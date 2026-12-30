@@ -471,7 +471,8 @@ class SessionCore:
         del session
         await self._delete_store_refs(refs_to_delete)
         del refs_to_delete
-        _trim_libc_heap()
+        # Off the loop: malloc_trim walks the whole free heap, not just this session.
+        await asyncio.to_thread(_trim_libc_heap)
         return Response(status_code=204)
 
     async def chat_completions(

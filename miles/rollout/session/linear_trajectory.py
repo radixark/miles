@@ -190,16 +190,6 @@ class LinearTrajectory:
             finish_reasons=list(self.finish_reasons),
         )
 
-    def clear(self) -> None:
-        """Drop retained trajectory payloads when the session is removed."""
-        self.messages.clear()
-        self.records.clear()
-        self.trajectory_token_ids.clear()
-        self.generated_checkpoint_message_ends.clear()
-        self.turn_args_history.clear()
-        self.completion_starts.clear()
-        self.finish_reasons.clear()
-
     @property
     def turn_args(self) -> dict[str, Any]:
         """The full resolved request at the current tip; empty before the first checkpoint."""
@@ -552,10 +542,8 @@ class SessionRegistry:
         return session
 
     def remove_session(self, session_id: str) -> None:
-        session = self.sessions.pop(session_id, None)
-        if session is None:
+        if self.sessions.pop(session_id, None) is None:
             raise SessionNotFoundError(f"session not found: session_id={session_id}")
-        session.clear()
 
     def compute_session_mismatch(self, session: LinearTrajectory) -> list[dict] | None:
         """Compare accumulated token IDs against canonical chat template output.

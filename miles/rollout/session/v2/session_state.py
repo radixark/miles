@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from miles.rollout.session.config import SessionServerConfig
-from miles.rollout.session.errors import MessageValidationError, SessionNotFoundError, TokenizationError
+from miles.rollout.session.errors import MessageValidationError, TokenizationError
 from miles.rollout.session.linear_trajectory import (
     SessionRegistry,
     assert_continuation_roles,
@@ -75,10 +75,6 @@ class SessionStateV2:
     def snapshot(self) -> "SessionStateV2":
         """Capture the committed tree for collection. Caller holds the lock."""
         return replace(self, tree=self.tree.snapshot())
-
-    def clear(self) -> None:
-        """Break trajectory tree cycles so nodes drop at refcount zero."""
-        self.tree.clear()
 
     def latest(self) -> TrajectoryNode | None:
         """The most recently committed generation (always a leaf), or ``None``
@@ -255,9 +251,9 @@ class SessionRegistryV2(SessionRegistry):
     """Session ID -> session state mapping with shared tokenizer resources.
 
     The v1 registry shell (CRUD + tokenizer resources) with the session type
-    swapped to ``SessionStateV2``; all session mutations go through the
-    module-level serving functions, called by the route handler under
-    ``SessionStateV2.lock``.
+    swapped to ``SessionStateV2``; all session mutations except the clear in
+    ``remove_session`` go through the module-level serving functions. The route
+    handler calls both under ``SessionStateV2.lock``.
     """
 
     sessions: dict[str, SessionStateV2]
@@ -286,10 +282,9 @@ class SessionRegistryV2(SessionRegistry):
         return session_id
 
     def remove_session(self, session_id: str) -> None:
-        session = self.sessions.pop(session_id, None)
-        if session is None:
-            raise SessionNotFoundError(f"session not found: session_id={session_id}")
-        session.clear()
+        session = self.get_session(session_id)
+        super().remove_session(session_id)
+        session.tree.clear()
 
     def compute_mismatch(self, leaf: TrajectoryNode) -> list[dict] | None:
         """Compare *leaf*'s accumulated token IDs against canonical chat template

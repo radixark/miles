@@ -134,8 +134,8 @@ async def test_v2_collect_and_delete_reclaim_nodes_without_cyclic_gc_and_trim_he
         reclaimed_at_trim: list[tuple[bool, bool]] = []
         monkeypatch.setattr(
             session_core_module,
-            "_trim_libc_heap",
-            lambda: reclaimed_at_trim.append((session_ref() is None, all(ref() is None for ref in node_refs))),
+            "_libc_malloc_trim",
+            lambda _pad: reclaimed_at_trim.append((session_ref() is None, all(ref() is None for ref in node_refs))),
         )
 
         was_enabled = gc.isenabled()
@@ -165,15 +165,16 @@ async def test_v1_delete_releases_session_before_trim_heap(monkeypatch):
         session_ref = weakref.ref(session)
         del session
 
-        reclaimed_at_trim: list[bool] = []
+        loop_thread = threading.get_ident()
+        released_off_loop: list[tuple[bool, bool]] = []
         monkeypatch.setattr(
             session_core_module,
-            "_trim_libc_heap",
-            lambda: reclaimed_at_trim.append(session_ref() is None),
+            "_libc_malloc_trim",
+            lambda _pad: released_off_loop.append((session_ref() is None, threading.get_ident() != loop_thread)),
         )
 
         delete_response = await core.delete_session(sid)
         assert delete_response.status_code == 204
-        assert reclaimed_at_trim == [True]
+        assert released_off_loop == [(True, True)]
     finally:
         await core.close()
