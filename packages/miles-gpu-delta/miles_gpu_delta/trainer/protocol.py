@@ -586,6 +586,27 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
     def record_export_error(self, error):
         self._error = self._error or error
 
+    def _flush_host_copies(self, host_copies):
+        if not host_copies:
+            return
+        # All casts in this bucket were enqueued on the caller stream.
+        # One dependency covers the whole batch of copies; no per-tensor event.
+        self._staging_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self._staging_stream):
+            for name, flat, destination in host_copies:
+                if self._kimi_k3_linear_num_heads is not None and flat.numel() < destination.numel():
+                    # _match_layout permits a shorter export only for Kimi K3 A_log.
+                    # This raw vector's unused HF tail can stay entirely on the host.
+                    end = flat.numel()
+                    baseline = (self._hf_snapshot or {}).get(name, self._snapshot[name])
+                    destination[end:].copy_(baseline[end:])
+                    self._host_tail_bytes += destination.numel() - end
+                    destination = destination[:end]
+                destination.copy_(flat, non_blocking=True)
+                # Keep each source allocation alive through its D2H read.
+                flat.record_stream(self._staging_stream)
+        host_copies.clear()
+
     def send_bucket(self, bucket):
         staged = {}
         host_copies = []
@@ -628,6 +649,13 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                         self._ephemeral_staging[name] = dst
                         self._ephemeral_staging_bytes += dst.nbytes
                         host_copies.append((name, flat, dst))
+                    staged[name] = flat
+                    if all(n in self._direct_gpu or n in self._ephemeral_staging for n in batch_names):
+                        # Enqueue completed batches immediately so their staging bytes are released
+                        # before subsequent tensors in the same bucket are charged against the limit.
+                        self._flush_host_copies(host_copies)
+                        self._enqueue_ready_batches(staged)
+                        staged.clear()
                 else:
                     if name not in self._next_snapshot:
                         if self._inplace_snapshot:
@@ -638,30 +666,15 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                             dev_idx = flat.device.index if flat.device.type == "cuda" else None
                             self._ensure_next_snapshot(device_index=dev_idx)
                     host_copies.append((name, flat, self._next_snapshot[name]))
-                staged[name] = flat
+                    staged[name] = flat
             except Exception as error:
                 self._error = error
                 return
-        if staged:
+        if staged or host_copies:
             try:
-                if host_copies:
-                    # All casts in this bucket were enqueued on the caller stream.
-                    # One dependency covers the whole bucket; no per-tensor event.
-                    self._staging_stream.wait_stream(torch.cuda.current_stream())
-                    with torch.cuda.stream(self._staging_stream):
-                        for name, flat, destination in host_copies:
-                            if self._kimi_k3_linear_num_heads is not None and flat.numel() < destination.numel():
-                                # _match_layout permits a shorter export only for Kimi K3 A_log.
-                                # This raw vector's unused HF tail can stay entirely on the host.
-                                end = flat.numel()
-                                baseline = (self._hf_snapshot or {}).get(name, self._snapshot[name])
-                                destination[end:].copy_(baseline[end:])
-                                self._host_tail_bytes += destination.numel() - end
-                                destination = destination[:end]
-                            destination.copy_(flat, non_blocking=True)
-                            # Keep each source allocation alive through its D2H read.
-                            flat.record_stream(self._staging_stream)
-                self._enqueue_ready_batches(staged)
+                self._flush_host_copies(host_copies)
+                if staged:
+                    self._enqueue_ready_batches(staged)
             except Exception as error:
                 self._error = error
 
