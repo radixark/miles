@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 
+from miles.backends.training_utils.weight_update.protocol import create_weight_update_coordinator
 from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
 from miles.ray.placement_group import (
     PendingWeightUpdate,
@@ -99,11 +100,15 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         )
     )
     disposer.add(rollout_executor)
+    weight_update_coordinator = create_weight_update_coordinator(args)
+    if weight_update_coordinator is not None:
+        disposer.add(weight_update_coordinator.close)
+    coordinator_kwargs = {"coordinator": weight_update_coordinator} if weight_update_coordinator is not None else {}
     maybe_start_mini_ft_controller(args)
 
     # always update weight first so that sglang has the loaded weights from training.
     pending_weight_update: PendingWeightUpdate | None = await start_update_weights(
-        args, actor_model, rollout_executor, inference_controller
+        args, actor_model, rollout_executor, inference_controller, **coordinator_kwargs
     )
     if pending_weight_update is not None:
         await pending_weight_update.settle()
@@ -343,6 +348,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_data_next_future = None
             await settle_weight_update()
             export_dir = await checkpointer.engine_weights_export_dir(rollout_id)
+            allow_overlap = not args.colocate and export_dir is None and args.custom_checkpointer_path is None
             t_start0 = time.perf_counter()
             pending_weight_update = await start_update_weights(
                 args,
@@ -351,6 +357,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 inference_controller,
                 rollout_id=rollout_id,
                 export_dir=export_dir,
+                **(coordinator_kwargs | {"allow_overlap": allow_overlap} if coordinator_kwargs else {}),
             )
             if pending_weight_update is not None:
                 pending_start_s = time.perf_counter() - t_start0

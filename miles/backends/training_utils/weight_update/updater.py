@@ -6,6 +6,7 @@ buckets (senders transmit, other ranks join the gathers), and orchestrates
 LoRA adapter pushes.
 """
 
+import asyncio
 import logging
 import random
 from argparse import Namespace
@@ -21,7 +22,10 @@ from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.conn_status import ConnStatusManager
-from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
+from miles.backends.training_utils.weight_update.protocol import (
+    WeightUpdatePublishResult,
+    get_weight_transfer_protocol,
+)
 from miles.backends.training_utils.weight_update.receiver_pool import ReceiverPools
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
 from miles.backends.training_utils.weight_update.session import (
@@ -178,7 +182,9 @@ class WeightUpdater:
         if not rollout_engines:
             return
         engine = random.choice(list(rollout_engines))
-        engine_version = async_utils.run(engine.get_weight_version())
+        engine_version = async_utils.run(
+            asyncio.wait_for(engine.get_weight_version(), timeout=self.args.update_weight_engine_request_timeout)
+        )
         if str(engine_version) != str(weight_version):
             raise RuntimeError(f"Weight version mismatch! Engine: {engine_version}, Updater: {weight_version}")
 
@@ -192,6 +198,9 @@ class WeightUpdater:
 
     def wait_pending_sync(self) -> None:
         self.protocol.wait_pending_sync()
+
+    def complete_coordinated_sync(self, publish_result: WeightUpdatePublishResult) -> None:
+        self.protocol.complete_coordinated_sync(publish_result)
 
     @torch.no_grad()
     def update_weights(

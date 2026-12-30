@@ -4554,6 +4554,29 @@ class TestWeightTransferModeSelection:
                     miles_validate_args(self._parse_custom(["--train-backend", backend]))
             miles_validate_args(self._parse_custom(["--train-backend", "torchtitan"]))
 
+        class CoordinatorProtocol(WeightTransferProtocol):
+            @classmethod
+            def create_coordinator(cls, args):
+                return object()
+
+        class CoordinatorPartialProtocol(CoordinatorProtocol):
+            supports_partial_target = True
+
+        class CoordinatorPoolProtocol(CoordinatorProtocol):
+            supports_receiver_pools = True
+
+        with function_registry.temporary("test:protocol", CoordinatorProtocol):
+            with pytest.raises(AssertionError, match="overrides create_coordinator"):
+                miles_validate_args(self._parse_custom(["--train-backend", "megatron"]))
+            for backend in ("fsdp", "torchtitan"):
+                miles_validate_args(self._parse_custom(["--train-backend", backend]))
+        with function_registry.temporary("test:protocol", CoordinatorPartialProtocol):
+            with pytest.raises(AssertionError, match="cannot combine create_coordinator with supports_partial_target"):
+                miles_validate_args(self._parse_custom(["--train-backend", "torchtitan"]))
+        with function_registry.temporary("test:protocol", CoordinatorPoolProtocol):
+            with pytest.raises(AssertionError, match="cannot combine create_coordinator with supports_receiver_pools"):
+                miles_validate_args(self._parse_custom(["--train-backend", "torchtitan"]))
+
     @pytest.mark.parametrize(
         "extra",
         [

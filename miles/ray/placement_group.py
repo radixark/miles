@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import socket
+import time
 from argparse import Namespace
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +16,11 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from miles.backends.megatron_utils.megatron_config import TRAINER_CHECKPOINT_DIRNAME, MegatronTrainerConfig
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
+from miles.backends.training_utils.weight_update.protocol import (
+    WeightUpdateCoordinator,
+    WeightUpdatePublishResult,
+    WeightUpdatePublishStatus,
+)
 from miles.platforms import current_platform
 from miles.ray.placement_group_layout import get_placement_group_layout as _get_placement_group_layout
 from miles.ray.placement_group_layout import resolve_non_gpu_bundle_size
@@ -57,6 +63,7 @@ from miles.utils.hot_restart import (
     wait_trainers_idle,
     wait_until_worker_not_initialized,
 )
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook_async
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.workers.backend_capability.base import BackendCapability
@@ -531,6 +538,8 @@ class PendingWeightUpdate:
         output: WeightUpdateOutput,
         rollout_id: int | None,
         trainer_model_id: str | None,
+        coordinator: WeightUpdateCoordinator | None = None,
+        publish_task: asyncio.Task[WeightUpdatePublishResult] | None = None,
     ) -> None:
         self._args = args
         self._actor_model = actor_model
@@ -540,6 +549,8 @@ class PendingWeightUpdate:
         self._output = output
         self._rollout_id = rollout_id
         self._trainer_model_id = trainer_model_id
+        self._coordinator = coordinator
+        self._publish_task = publish_task
         self._settle_task: asyncio.Task[None] | None = None
 
     @property
@@ -557,18 +568,79 @@ class PendingWeightUpdate:
     async def abort(self) -> None:
         await self._inference_controller.abort_update_weights()
 
-    async def _run_settle(self) -> None:
+    def _coordinator_in_flight(self) -> bool:
+        return self._coordinator is not None and self._coordinator.in_flight
+
+    async def _notify_and_abort_failed_publish(
+        self, publish_result: WeightUpdatePublishResult, *, keep_update_lock: bool
+    ) -> None:
         try:
-            await self._actor_model.wait_pending_weight_update()
+            await self._actor_model.wait_pending_weight_update(publish_result=publish_result)
+        except Exception:
+            logger.exception("Failed to notify trainer of %s coordinated publish outcome", publish_result.status.value)
+        if keep_update_lock:
+            logger.warning("Keeping rollout weight-update lock while in-flight coordinated publish is unresolved")
+            return
+        try:
+            await self.abort()
+        except Exception:
+            logger.exception("Failed to abort weight update after coordinated publish failure")
+
+    async def _complete_transfer(self) -> WeightUpdateOutput:
+        if self._publish_task is None:
+            try:
+                await self._actor_model.wait_pending_weight_update()
+            except BaseException:
+                await self.abort()
+                raise
+            return self._output
+        try:
+            publish_result = await self._publish_task
+        except BaseException as error:
+            if not self._publish_task.done():
+                self._publish_task.cancel()
+                try:
+                    await self._publish_task
+                except BaseException:
+                    pass
+            unknown = isinstance(error, (TimeoutError, asyncio.CancelledError)) or (
+                self._coordinator is not None and (self._coordinator.poisoned or self._coordinator.in_flight)
+            )
+            status = WeightUpdatePublishStatus.UNKNOWN if unknown else WeightUpdatePublishStatus.FAILED
+            await self._notify_and_abort_failed_publish(
+                WeightUpdatePublishResult(status=status),
+                keep_update_lock=unknown and self._coordinator_in_flight(),
+            )
+            raise
+        if publish_result.status is not WeightUpdatePublishStatus.SUCCEEDED:
+            await self._notify_and_abort_failed_publish(
+                publish_result,
+                keep_update_lock=(
+                    publish_result.status is WeightUpdatePublishStatus.UNKNOWN and self._coordinator_in_flight()
+                ),
+            )
+            raise RuntimeError(f"Coordinated weight update publish ended with status={publish_result.status.value}")
+        if self._info.engine_cell_ids and set(publish_result.failed_cell_ids) == set(self._info.engine_cell_ids):
+            await self._notify_and_abort_failed_publish(
+                replace(publish_result, status=WeightUpdatePublishStatus.FAILED),
+                keep_update_lock=False,
+            )
+            raise NonRetryableError("No inference cell received the weights")
+        try:
+            await self._actor_model.wait_pending_weight_update(publish_result=publish_result)
         except BaseException:
             await self.abort()
             raise
+        return replace(self._output, failed_cell_ids=publish_result.failed_cell_ids)
+
+    async def _run_settle(self) -> None:
+        output = await self._complete_transfer()
         await _finalize_update_weights(
             self._args,
             self._rollout_executor,
             self._inference_controller,
             info=self._info,
-            output=self._output,
+            output=output,
             rollout_id=self._rollout_id,
             trainer_model_id=self._trainer_model_id,
             replay_checkpoint_dir=None,
@@ -637,6 +709,8 @@ async def start_update_weights(
     rollout_id: int | None = None,
     trainer_model_id: str | None = None,
     export_dir: str | None = None,
+    coordinator: WeightUpdateCoordinator | None = None,
+    allow_overlap: bool = False,
 ) -> PendingWeightUpdate | None:
     if rollout_id is not None:
         await reach_fault_hook_async(
@@ -645,11 +719,45 @@ async def start_update_weights(
 
     info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
     replay_checkpoint_dir = None
+    deadline = time.monotonic() + args.update_weights_timeout if coordinator is not None else None
+    publish_task: asyncio.Task[WeightUpdatePublishResult] | None = None
+    run_in_background = False
+    staged_for_coordinator = False
     try:
+        if coordinator is not None:
+            attempt_context = coordinator.prepare_attempt_context(
+                info, allow_overlap=allow_overlap and args.check_weight_update_replay_dir is None
+            )
+            info = replace(info, attempt_context=attempt_context)
         output: WeightUpdateOutput = await actor_model.update_weights(
             info=info, rollout_id=rollout_id, export_dir=export_dir
         )
-        if args.check_weight_update_replay_dir is not None and output.weight_version is not None:
+        if output.pending_publish_payload is not None:
+            staged_for_coordinator = True
+            if coordinator is None:
+                raise RuntimeError(
+                    "Weight transfer protocol returned pending_publish_payload without an orchestrator coordinator"
+                )
+            assert output.pending_weight_update and output.weight_version is not None and deadline is not None
+            run_in_background = (
+                allow_overlap
+                and args.check_weight_update_replay_dir is None
+                and coordinator.can_publish_in_background(output.pending_publish_payload)
+            )
+            publish_task = asyncio.create_task(
+                coordinator.publish(
+                    info,
+                    output.pending_publish_payload,
+                    weight_version=output.weight_version,
+                    timeout_s=max(0.0, deadline - time.monotonic()),
+                )
+            )
+        elif coordinator is not None and output.pending_weight_update:
+            raise RuntimeError(
+                "Coordinated weight transfer protocol returned pending_weight_update=True without "
+                "pending_publish_payload"
+            )
+        elif args.check_weight_update_replay_dir is not None and output.weight_version is not None:
             if output.pending_weight_update:
                 await actor_model.wait_pending_weight_update()
                 output = replace(output, pending_weight_update=False)
@@ -659,11 +767,67 @@ async def start_update_weights(
             # the id only names a default export path, which `path` overrides
             await actor_model.export_hf(0 if rollout_id is None else rollout_id, replay_checkpoint_dir)
     except BaseException:
+        if staged_for_coordinator and publish_task is None:
+            try:
+                await actor_model.wait_pending_weight_update(
+                    publish_result=WeightUpdatePublishResult(status=WeightUpdatePublishStatus.FAILED)
+                )
+            except Exception:
+                logger.exception("Failed to release staged weights after coordinated update start error")
         if replay_checkpoint_dir is not None:
             # a failed export may have written part of the checkpoint, or nothing
             shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
         await inference_controller.abort_update_weights()
         raise
+    if publish_task is not None:
+        assert coordinator is not None
+        pending = PendingWeightUpdate(
+            args=args,
+            actor_model=actor_model,
+            rollout_executor=rollout_executor,
+            inference_controller=inference_controller,
+            info=info,
+            output=output,
+            rollout_id=rollout_id,
+            trainer_model_id=trainer_model_id,
+            coordinator=coordinator,
+            publish_task=publish_task,
+        )
+        if args.check_weight_update_replay_dir is not None and output.weight_version is not None:
+            settled_output = await pending._complete_transfer()
+            replay_checkpoint_dir = os.path.join(
+                args.check_weight_update_replay_dir, f"weight_v{settled_output.weight_version}"
+            )
+            try:
+                await actor_model.export_hf(0 if rollout_id is None else rollout_id, replay_checkpoint_dir)
+            except BaseException:
+                shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
+                await inference_controller.abort_update_weights()
+                raise
+            await _finalize_update_weights(
+                args,
+                rollout_executor,
+                inference_controller,
+                info=info,
+                output=settled_output,
+                rollout_id=rollout_id,
+                trainer_model_id=trainer_model_id,
+                replay_checkpoint_dir=replay_checkpoint_dir,
+            )
+            return None
+        if run_in_background:
+            try:
+                await asyncio.sleep(0)
+            except BaseException:
+                publish_task.cancel()
+                try:
+                    await pending.settle()
+                except BaseException:
+                    pass
+                raise
+            return pending
+        await pending.settle()
+        return None
     if output.pending_weight_update:
         return PendingWeightUpdate(
             args=args,
@@ -697,7 +861,9 @@ async def update_weights(
     rollout_id: int | None = None,
     trainer_model_id: str | None = None,
     export_dir: str | None = None,
+    coordinator: WeightUpdateCoordinator | None = None,
 ) -> None:
+    extra = {"coordinator": coordinator} if coordinator is not None else {}
     pending = await start_update_weights(
         args,
         actor_model,
@@ -706,6 +872,7 @@ async def update_weights(
         rollout_id=rollout_id,
         trainer_model_id=trainer_model_id,
         export_dir=export_dir,
+        **extra,
     )
     if pending is not None:
         try:

@@ -437,12 +437,15 @@ class TestPublishedWeightVersion:
         actor._published_weight_version = previous_version
         actor.weight_updater = MagicMock()
         actor.weight_updater.has_pending_sync = False
+        actor.weight_updater.protocol.pop_pending_publish_payload.return_value = None
         actor.weight_updater.update_weights.return_value = completed
         info = SimpleNamespace(
             rollout_engines=[object()],
+            engine_cell_ids=["cell-0"],
             kv_offloaded_cell_ids=frozenset(),
             published_protocol_receipt=None,
             snapshot_cell_id_to_hashes={},
+            attempt_context=None,
         )
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
         monkeypatch.setattr(base_module, "clear_memory", lambda: None)
@@ -476,6 +479,7 @@ class TestPublishedWeightVersion:
         actor._published_weight_version = 0
         actor.weight_updater = MagicMock()
         actor.weight_updater.has_pending_sync = False
+        actor.weight_updater.protocol.pop_pending_publish_payload.return_value = None
         clears = []
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
         monkeypatch.setattr(base_module, "clear_memory", lambda: clears.append(True))
@@ -484,9 +488,11 @@ class TestPublishedWeightVersion:
             actor,
             SimpleNamespace(
                 rollout_engines=[],
+                engine_cell_ids=[],
                 kv_offloaded_cell_ids=frozenset(),
                 published_protocol_receipt=None,
                 snapshot_cell_id_to_hashes={},
+                attempt_context=None,
             ),
             debug_weight_update_id="update-1",
             rollout_id=1,
@@ -501,6 +507,7 @@ class TestPublishedWeightVersion:
         actor._published_weight_version = 3
         actor.weight_updater = MagicMock()
         actor.weight_updater.has_pending_sync = False
+        actor.weight_updater.protocol.pop_pending_publish_payload.return_value = None
         actor.weight_updater.update_weights.side_effect = RuntimeError("transfer failed")
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
 
@@ -509,9 +516,11 @@ class TestPublishedWeightVersion:
                 actor,
                 SimpleNamespace(
                     rollout_engines=[],
+                    engine_cell_ids=[],
                     kv_offloaded_cell_ids=frozenset(),
                     published_protocol_receipt=None,
                     snapshot_cell_id_to_hashes={},
+                    attempt_context=None,
                 ),
                 debug_weight_update_id="update-1",
                 rollout_id=1,
@@ -532,14 +541,17 @@ class TestPublishedWeightVersion:
         actor.weight_updater = MagicMock()
         actor.weight_updater.has_pending_sync = True
         actor.weight_updater.protocol.supports_background_sync = True
+        actor.weight_updater.protocol.pop_pending_publish_payload.return_value = None
         actor.weight_updater.update_weights.return_value = True
         receipt = {"attempt": "u3"}
         actor.weight_updater.protocol.make_receipt.return_value = receipt
         info = SimpleNamespace(
             rollout_engines=[object()],
+            engine_cell_ids=["cell-0"],
             kv_offloaded_cell_ids=frozenset(),
             published_protocol_receipt=None,
             snapshot_cell_id_to_hashes={"cell-0": "h0"},
+            attempt_context=None,
         )
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
         monkeypatch.setattr(base_module, "clear_memory", lambda: None)
@@ -579,12 +591,15 @@ class TestPublishedWeightVersion:
         actor.weight_updater = MagicMock()
         actor.weight_updater.has_pending_sync = True
         actor.weight_updater.protocol.supports_background_sync = False
+        actor.weight_updater.protocol.pop_pending_publish_payload.return_value = None
         actor.weight_updater.update_weights.return_value = True
         info = SimpleNamespace(
             rollout_engines=[object()],
+            engine_cell_ids=["cell-0"],
             kv_offloaded_cell_ids=frozenset(),
             published_protocol_receipt=None,
             snapshot_cell_id_to_hashes={"cell-0": "h0"},
+            attempt_context=None,
         )
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
         monkeypatch.setattr(base_module, "clear_memory", lambda: None)
@@ -604,14 +619,17 @@ class TestPublishedWeightVersion:
         actor._pending_update_error = None
         actor.weight_updater = MagicMock()
         actor.weight_updater.has_pending_sync = False
+        actor.weight_updater.protocol.pop_pending_publish_payload.return_value = None
         actor.weight_updater.update_weights.return_value = True
         actor.weight_updater.protocol.make_receipt.return_value = {"attempt": "u3"}
         actor.weight_updater.verify_engine_version.side_effect = RuntimeError("version mismatch")
         info = SimpleNamespace(
             rollout_engines=[object()],
+            engine_cell_ids=["cell-0"],
             kv_offloaded_cell_ids=frozenset(),
             published_protocol_receipt=None,
             snapshot_cell_id_to_hashes={"cell-0": "h0"},
+            attempt_context=None,
         )
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
         monkeypatch.setattr(base_module, "clear_memory", lambda: None)
@@ -622,7 +640,7 @@ class TestPublishedWeightVersion:
         actor.weight_updater.protocol.record_candidate_receipt.assert_not_called()
 
         actor._pending_update = (3, {"attempt": "u3"})
-        actor._pending_verify_version = (info.rollout_engines, 3)
+        actor._pending_verify_version = (info.rollout_engines, info.engine_cell_ids, 3)
         with pytest.raises(RuntimeError, match="version mismatch"):
             actor.wait_pending_weight_update()
         assert actor._published_weight_version == 2
@@ -653,6 +671,7 @@ class TestFailedTargetStopsTraining:
         actor._published_weight_version = 3
         actor.weight_updater = MagicMock()
         actor.weight_updater.has_pending_sync = False
+        actor.weight_updater.protocol.pop_pending_publish_payload.return_value = None
         error = ConnectionError(f"Failed update targets: {failed_cell_ids}")
         cell_updater = _RolloutCellUpdater(
             args=SimpleNamespace(ft_components=[]), cell_id=failed_cell_ids[0], api_client=None
@@ -665,9 +684,11 @@ class TestFailedTargetStopsTraining:
                 actor,
                 SimpleNamespace(
                     rollout_engines=[object(), object()],
+                    engine_cell_ids=["cell-a", "cell-b"],
                     kv_offloaded_cell_ids=frozenset(),
                     published_protocol_receipt=None,
                     snapshot_cell_id_to_hashes={},
+                    attempt_context=None,
                 ),
                 debug_weight_update_id="update-4",
                 rollout_id=1,

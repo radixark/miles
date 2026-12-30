@@ -3,6 +3,7 @@ import logging
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
+from miles.backends.training_utils.weight_update.protocol import create_weight_update_coordinator
 from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
 from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
@@ -50,10 +51,14 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         )
     )
     disposer.add(rollout_executor)
+    weight_update_coordinator = create_weight_update_coordinator(args)
+    if weight_update_coordinator is not None:
+        disposer.add(weight_update_coordinator.close)
+    coordinator_kwargs = {"coordinator": weight_update_coordinator} if weight_update_coordinator is not None else {}
     maybe_start_mini_ft_controller(args)
 
     # always update weight first so that sglang has the loaded weights from training.
-    await update_weights(args, actor_model, rollout_executor, inference_controller)
+    await update_weights(args, actor_model, rollout_executor, inference_controller, **coordinator_kwargs)
 
     if args.check_weight_update_equal:
         await inference_controller.check_weights(
@@ -171,6 +176,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 inference_controller,
                 rollout_id=rollout_id,
                 export_dir=await checkpointer.engine_weights_export_dir(rollout_id),
+                **coordinator_kwargs,
             )
             if args.offload_rollout:
                 await inference_controller.onload_kv()

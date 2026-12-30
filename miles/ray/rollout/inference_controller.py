@@ -599,6 +599,7 @@ class UpdatableEngines:
     engine_worker_types: list[WorkerType] | None = None
     kv_offloaded_cell_ids: frozenset[str] = frozenset()
     published_protocol_receipt: object | None = None
+    attempt_context: object | None = None
 
     def __post_init__(self) -> None:
         num_engines = len(self.rollout_engines)
@@ -629,6 +630,7 @@ class UpdatableEngines:
             kv_offloaded_cell_ids=self.kv_offloaded_cell_ids.intersection(cell_ids),
             engine_worker_types=None if self.engine_worker_types is None else self.engine_worker_types[s],
             published_protocol_receipt=self.published_protocol_receipt,
+            attempt_context=self.attempt_context,
         )
 
 

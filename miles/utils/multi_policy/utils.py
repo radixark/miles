@@ -3,6 +3,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from miles.backends.megatron_utils.megatron_config import MegatronConfig
+from miles.backends.training_utils.weight_update.protocol import (
+    WeightTransferProtocol,
+    get_weight_transfer_protocol_class,
+)
 from miles.ray.placement_group import create_training_model, take_over_trainers
 from miles.ray.rollout.rollout_executor import compute_rollout_checkpoint_dir
 from miles.ray.specs.train import compute_trainer_configs
@@ -148,6 +152,11 @@ def validate_multi_policy_args(args, *, megatron_config: MegatronConfig) -> None
     assert not missing, (
         f"--megatron-config models {missing} have no matching --sglang-config model with "
         f"update_weights: true (found {trainable}); the names are the same model id on both sides"
+    )
+    protocol_class = get_weight_transfer_protocol_class(args)
+    assert protocol_class.create_coordinator.__func__ is WeightTransferProtocol.create_coordinator.__func__, (
+        f"multi policy training does not support orchestrator-coordinated weight transfer protocol "
+        f"{protocol_class.__name__}"
     )
     validate_async_off_policy_correction(args)
 

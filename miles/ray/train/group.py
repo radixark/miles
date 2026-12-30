@@ -11,7 +11,11 @@ from uuid import uuid4
 from miles.backends.megatron_utils.megatron_config import CRITIC_ROLE
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
-from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+from miles.backends.training_utils.weight_update.protocol import (
+    WeightUpdatePublishResult,
+    WeightUpdatePublishStatus,
+    get_weight_transfer_protocol_class,
+)
 from miles.backends.training_utils.weight_update.weights_export import HF_FORMAT, WeightsExport
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.specs.train import compute_trainer_pool_id
@@ -576,7 +580,7 @@ class TrainerController:
 
         return output
 
-    async def wait_pending_weight_update(self) -> None:
+    async def wait_pending_weight_update(self, publish_result: WeightUpdatePublishResult | None = None) -> None:
         """Wait until any background weight transfer launched by update_weights settles."""
         with self._exclusive_collective_op("wait_pending_weight_update"):
             cell, self._pending_weight_update_cell = self._pending_weight_update_cell, None
@@ -588,8 +592,24 @@ class TrainerController:
                     f"trainer {self._trainer_id}: cell {cell.cell_id} died before its pending background weight "
                     "update settled"
                 )
-            await self._execute_on(cell, "wait_pending_weight_update", timeout=self.args.update_weights_timeout)
+            kwargs = {"publish_result": publish_result} if publish_result is not None else {}
+            await self._execute_on(
+                cell, "wait_pending_weight_update", timeout=self.args.update_weights_timeout, **kwargs
+            )
+            if publish_result is not None and publish_result.status is not WeightUpdatePublishStatus.SUCCEEDED:
+                return
             if event_payload is not None and is_event_logger_initialized():
+                if publish_result is not None:
+                    failed_cell_ids = list(publish_result.failed_cell_ids)
+                    failed_set = set(failed_cell_ids)
+                    all_cell_ids = [*event_payload["updated_cell_ids"], *event_payload["failed_cell_ids"]]
+                    updated_cell_ids = [cell_id for cell_id in all_cell_ids if cell_id not in failed_set]
+                    event_payload = {
+                        **event_payload,
+                        "published_version": event_payload["candidate_version"] if updated_cell_ids else None,
+                        "updated_cell_ids": updated_cell_ids,
+                        "failed_cell_ids": failed_cell_ids,
+                    }
                 get_event_logger().log(WeightUpdateResultEvent, event_payload)
 
     async def _update_weights_on_first_alive_cell(
