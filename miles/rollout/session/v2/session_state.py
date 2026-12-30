@@ -23,11 +23,17 @@ derived, never stored.
 import asyncio
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from miles.rollout.session.config import SessionServerConfig
-from miles.rollout.session.errors import MessageValidationError, RoutingReplayForcingRefusedError, TokenizationError
+from miles.rollout.session.errors import (
+    MessageValidationError,
+    RoutingReplayForcingRefusedError,
+    SessionNotFoundError,
+    TokenizationError,
+)
 from miles.rollout.session.linear_trajectory import (
     SessionRegistry,
     assert_continuation_roles,
@@ -80,8 +86,14 @@ class SessionStateV2:
     # Why a turn showed routing replay forcing is not wired; /samples fails with it too.
     forcing_contract_error: str | None = None
 
-    def reserve_forcing_key(self, session_id: str, parent: TrajectoryNode | None, start_len: int) -> str:
-        """Reserve the parent's held routes until the engine response and tree commit both succeed."""
+    def reserve_forcing_key(
+        self, session_id: str, parent: TrajectoryNode | None, start_len: int
+    ) -> tuple[str, Callable[[], None]]:
+        """Reserve the parent's held routes until the engine response and tree commit both succeed.
+
+        Returns the key and the callback that restores the prior reservation when a turn is rejected
+        before the engine runs it.
+        """
         if start_len == 0:
             # A root retry can generate the same tokens with different routes, even on a different worker.
             key = session_id if not self.forcing_tips else uuid.uuid4().hex
@@ -94,12 +106,20 @@ class SessionStateV2:
                 raise RoutingReplayForcingRefusedError(
                     f"session {session_id} cannot confirm held routes for generation {parent.seq}"
                 )
+        had_tip, tip_before = key in self.forcing_tips, self.forcing_tips.get(key)
         self.forcing_tips[key] = None
-        return key
+
+        def restore_forcing_tip() -> None:
+            if had_tip:
+                self.forcing_tips[key] = tip_before
+            else:
+                self.forcing_tips.pop(key, None)
+
+        return key, restore_forcing_tip
 
     def snapshot(self) -> "SessionStateV2":
         """Capture the committed tree for collection. Caller holds the lock."""
-        return replace(self, tree=self.tree.snapshot())
+        return replace(self, tree=self.tree.snapshot(), forcing_tips={})
 
     def latest(self) -> TrajectoryNode | None:
         """The most recently committed generation (always a leaf), or ``None``
@@ -305,6 +325,12 @@ class SessionRegistryV2(SessionRegistry):
             max_seq_len=max_seq_len,
         )
         return session_id
+
+    def remove_session(self, session_id: str) -> None:
+        session = self.sessions.pop(session_id, None)
+        if session is None:
+            raise SessionNotFoundError(f"session not found: session_id={session_id}")
+        session.forcing_tips.clear()
 
     def compute_mismatch(self, leaf: TrajectoryNode) -> list[dict] | None:
         """Compare *leaf*'s accumulated token IDs against canonical chat template

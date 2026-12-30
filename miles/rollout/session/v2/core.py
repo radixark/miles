@@ -268,8 +268,9 @@ class SessionCoreV2(SessionCore):
             self._maybe_request_addition_r3(request_body, checkpoint_token_ids, request_body["input_ids"])
             _add_session_extra_key(request_body, session)
             _add_session_priority(request_body, session)
+            restore_forcing_tip = None
             if self.config.use_rollout_routing_replay_forcing and "routed_experts_start_len" in request_body:
-                request_body["routed_experts_session_key"] = session.reserve_forcing_key(
+                request_body["routed_experts_session_key"], restore_forcing_tip = session.reserve_forcing_key(
                     session_id, attach_parent, request_body["routed_experts_start_len"]
                 )
 
@@ -292,6 +293,10 @@ class SessionCoreV2(SessionCore):
         # Non-200 (e.g. 400 context too long) passes through unrecorded so the
         # agent can retry or handle the error.
         if result["status_code"] != 200:
+            if restore_forcing_tip is not None and _never_generated(result):
+                async with session.lock:
+                    if not session.closing:
+                        restore_forcing_tip()
             return proxy_result_to_response(result)
 
         try:
@@ -349,6 +354,12 @@ class SessionCoreV2(SessionCore):
         # --- lock released ---
 
         return _chat_client_response(result, response, response_intent)
+
+
+def _never_generated(result: dict) -> bool:
+    """A non-timeout 4xx is rejected before scheduling, so held routes in the engine are untouched."""
+    status = result["status_code"]
+    return "transport_error" not in result and 400 <= status < 500 and status not in (408, 499)
 
 
 def _add_session_extra_key(request_body: dict, session: SessionStateV2) -> None:
