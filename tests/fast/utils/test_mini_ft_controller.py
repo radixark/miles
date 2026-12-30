@@ -17,6 +17,8 @@ from miles.utils.arguments import (
 )
 from miles.utils.ft_utils import mini_ft_controller
 from miles.utils.ft_utils.api_server.models import Cell, CellCondition, CellMetadata, CellSpec, CellStatus, TriState
+from miles.utils.ft_utils.api_server.registry import _CellRegistry
+from miles.utils.ft_utils.api_server.server import _start_api_server_raw
 from miles.utils.ft_utils.mini_ft_controller import (
     CellHealthStatus,
     _CellSnapshot,
@@ -24,6 +26,7 @@ from miles.utils.ft_utils.mini_ft_controller import (
     _MiniFTController,
     _MiniFTControllerRunner,
 )
+from miles.utils.http_utils import find_available_port
 
 # ------------------------ helpers ------------------------
 
@@ -644,6 +647,29 @@ class TestRunnerGetCells:
         with pytest.raises(httpx.HTTPStatusError):
             await runner._get_cells()
 
+    @pytest.mark.asyncio
+    async def test_the_poll_reaches_the_api_server_past_a_configured_proxy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The api server lives in the controller's own process, which a cluster's http proxy could never dial."""
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+        monkeypatch.setenv("no_proxy", "")
+        monkeypatch.setenv("NO_PROXY", "")
+        port = find_available_port(21500)
+        running = _start_api_server_raw(registry=_CellRegistry([]), port=port, host="127.0.0.1")
+
+        try:
+            runner = _MiniFTControllerRunner(
+                api_server_url=f"http://127.0.0.1:{port}",
+                poll_interval=10.0,
+                resume_delay=5.0,
+                cells_auto_resume=False,
+            )
+            assert await runner._get_cells() == []
+            await runner._client.aclose()
+        finally:
+            await running.dispose()
+
 
 class TestRunnerPatchCell:
     @pytest.mark.asyncio
@@ -749,6 +775,7 @@ class TestMaybeStartMiniFtController:
         mini_ft_controller.maybe_start_mini_ft_controller(
             argparse.Namespace(
                 mini_ft_controller_enable=True,
+                api_server_host="127.0.0.1",
                 api_server_port=18231,
                 mini_ft_controller_poll_interval=1.5,
                 mini_ft_controller_resume_delay=2.5,
@@ -765,3 +792,41 @@ class TestMaybeStartMiniFtController:
         assert runner.ran.wait(timeout=5.0)
         assert runner.thread_was_daemon is True
         assert runner.thread_was_main_thread is False
+
+    @pytest.mark.parametrize(
+        ("api_server_host", "expected_url"),
+        [
+            ("127.0.0.1", "http://127.0.0.1:18231"),
+            ("0.0.0.0", "http://127.0.0.1:18231"),
+            ("", "http://127.0.0.1:18231"),
+            ("10.0.0.5", "http://10.0.0.5:18231"),
+            ("trainer.example.com", "http://trainer.example.com:18231"),
+            ("::", "http://[::1]:18231"),
+            ("::1", "http://[::1]:18231"),
+        ],
+    )
+    def test_the_controller_dials_an_address_the_api_server_listens_on(
+        self, monkeypatch: pytest.MonkeyPatch, api_server_host: str, expected_url: str
+    ) -> None:
+        """A server bound to one address answers only there, and a wildcard bind answers on its family's loopback."""
+        created_runners: list[_FakeRunner] = []
+
+        def _create_runner_spy(**kwargs: Any) -> _FakeRunner:
+            runner = _FakeRunner(**kwargs)
+            created_runners.append(runner)
+            return runner
+
+        monkeypatch.setattr(mini_ft_controller, "_MiniFTControllerRunner", _create_runner_spy)
+
+        mini_ft_controller.maybe_start_mini_ft_controller(
+            argparse.Namespace(
+                mini_ft_controller_enable=True,
+                api_server_host=api_server_host,
+                api_server_port=18231,
+                mini_ft_controller_poll_interval=1.5,
+                mini_ft_controller_resume_delay=2.5,
+                cluster_backend="ray",
+            )
+        )
+
+        assert [runner.api_server_url for runner in created_runners] == [expected_url]

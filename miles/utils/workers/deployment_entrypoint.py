@@ -50,6 +50,7 @@ def _maybe_serve_fault_tolerance(args, *, component: DeployComponent) -> None:
             for trainer_id in compute_trainer_ids(args)
         },
         inference_controller=None,
+        host=args.api_server_host,
         port=args.api_server_port,
         ft_components=args.ft_components,
         cell_operations=capability.cell_operations(),
