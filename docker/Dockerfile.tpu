@@ -12,8 +12,8 @@ FROM lmsysorg/sglang:${SGLANG_TPU_IMAGE_TAG}
 # ======================================== Arguments =============================================
 
 ARG SGLANG_TPU_REPO=sgl-project/sglang-torchtpu
-# sgl-project/sglang-torchtpu#3214 (entry-point discovery for tpu-weight-sync); swap for the merge commit once merged.
-ARG SGLANG_TPU_COMMIT=ea49b8e50f41de70a6d46162f09762c3d52a5b6a
+# sglang-torchtpu main (2026-12-30, with sgl-project/sglang-torchtpu#3214 entry-point discovery for tpu-weight-sync)
+ARG SGLANG_TPU_COMMIT=9f14796ee8525e0593cc9ff14c92929b5613e026
 ARG TPU_WEIGHT_SYNC_REPO=radixark/tpu-weight-sync
 # tpu-weight-sync main (2026-12-30, after radixark/tpu-weight-sync#4)
 ARG TPU_WEIGHT_SYNC_COMMIT=e5ca55c7167edc9ef918643a16aae1b221f8e435
