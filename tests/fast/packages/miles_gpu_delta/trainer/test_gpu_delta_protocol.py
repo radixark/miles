@@ -1491,7 +1491,9 @@ def test_inplace_snapshot_bounds_incomplete_staging_on_reordered_partial_batches
         for name in protocol._snapshot
     }
     protocol._seen = set()
+    protocol._capturing = False
     protocol._encoder_pool = None
+    protocol._raw_pool = None
 
     class _NoopStream:
         def wait_stream(self, _other):
