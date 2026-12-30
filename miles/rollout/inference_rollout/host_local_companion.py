@@ -8,8 +8,9 @@ installation as the job and with the run's own arguments after ``--``::
 It listens on ``<host>:<--rollout-host-local-port>`` and runs one batch at a time for the rollout executor
 (``miles.rollout.inference_rollout.host_local``). A batch goes through the run's own generate path, with each
 ``/generate`` sent straight to the least busy engine of this host, and through the run's own reward function; the
-reply carries the computed fields. Requests must carry the token of ``--rollout-host-local-auth-token-file``. The
-wire has no TLS, so keep the port on a network private to the job.
+reply carries the computed fields. ``--workers N`` runs the generate calls in N worker processes that share the
+host's engines (``miles.rollout.inference_rollout.host_local_workers``). Requests must carry the token of
+``--rollout-host-local-auth-token-file``. The wire has no TLS, so keep the port on a network private to the job.
 """
 
 import argparse
@@ -39,6 +40,7 @@ from miles.rollout.inference_rollout.host_local import (
     find_engine_host,
     read_auth_token,
 )
+from miles.rollout.inference_rollout.host_local_workers import HostLocalWorkers
 from miles.rollout.inference_rollout.inference_rollout_common import GenerateState, generate_and_rm_group
 from miles.rollout.session.auth import extract_request_token, tokens_match
 from miles.rollout.session.samples.codec import encode_samples
@@ -81,20 +83,38 @@ class LocalEngines:
 class HostLocalCompanion:
     """Runs the batches of one engine host with the run's generate path and reward function."""
 
-    def __init__(self, args, engine_host: EngineHost, *, token: str) -> None:
+    def __init__(
+        self, args, engine_host: EngineHost, *, token: str, num_workers: int = 0, train_argv: list[str] = ()
+    ) -> None:
         self._engine_host = engine_host
         self._token = token
+        self._num_workers = num_workers
+        self._train_argv = list(train_argv)
+        self._workers: HostLocalWorkers | None = None
         self._state = GenerateState(args)
         engines = LocalEngines(engine_host.engine_urls)
 
         async def generate_on_local_engine(input: GenerateFnInput) -> GenerateFnOutput:
             with engines.acquire() as url:
+                if self._workers is not None:
+                    sample = await self._workers.generate(url, input.sample, input.sampling_params)
+                    return GenerateFnOutput(samples=sample)
                 return await generate(input, url=f"{url}/generate")
 
         # The run's generate path, sent to this host's engines instead of the router.
         self._state.generate_function = generate_on_local_engine
         self._contract = compute_contract_digest(args, sampling_params=self._state.sampling_params)
         self._running = False
+
+    async def start(self) -> None:
+        if self._num_workers:
+            self._workers = await HostLocalWorkers.start(
+                self._train_argv, self._engine_host.engine_urls, self._num_workers
+            )
+
+    async def close(self) -> None:
+        if self._workers is not None:
+            await self._workers.close()
 
     def authorized(self, headers: Mapping[str, str]) -> bool:
         return tokens_match(extract_request_token(headers), self._token)
@@ -145,9 +165,11 @@ class HostLocalCompanion:
 def create_app(companion: HostLocalCompanion) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        await companion.start()
         try:
             yield
         finally:
+            await companion.close()
             await close_rollout_clients()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -195,18 +217,30 @@ def main(argv: list[str] | None = None) -> None:
         required=True,
         help="This host as --rollout-external-engine-addrs spells it; the companion listens on that address.",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="Worker processes that run the generate calls, each owning a share of this host's engines; "
+        "0 runs them in the companion process.",
+    )
     parser.add_argument("train_args", nargs=argparse.REMAINDER, help="--, then the run's train.py arguments")
     cli = parser.parse_args(argv)
     if cli.train_args[:1] != ["--"]:
         parser.error("put the run's train.py arguments after --")
-    run_args = parse_run_args(cli.train_args[1:])
+    train_argv = cli.train_args[1:]
+    run_args = parse_run_args(train_argv)
     if run_args.rollout_host_local_port is None:
         parser.error("the run's arguments do not set --rollout-host-local-port")
     engine_host = find_engine_host(compute_engine_hosts(run_args), cli.host)
+    if not 0 <= cli.workers <= len(engine_host.engine_urls):
+        parser.error(f"--workers must be in [0, {len(engine_host.engine_urls)}], the engines of this host")
     companion = HostLocalCompanion(
         prepare_rollout_args(run_args, engine_count=len(engine_host.engine_urls)),
         engine_host,
         token=read_auth_token(run_args.rollout_host_local_auth_token_file),
+        num_workers=cli.workers,
+        train_argv=train_argv,
     )
     logger.info(f"Host-local companion for {engine_host.host} serves engines {list(engine_host.engine_urls)}")
     uvicorn.run(create_app(companion), host=engine_host.host, port=run_args.rollout_host_local_port, access_log=False)

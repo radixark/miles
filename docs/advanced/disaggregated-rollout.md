@@ -133,6 +133,14 @@ The token file must be readable on the rollout executor and on every engine
 host. A companion listens on its host at that port without TLS, so keep the
 port on a network private to the job.
 
+A companion runs the generate calls of its samples on one event loop. Pass
+`--workers N` before `--` to run them in N worker processes instead: each
+worker owns a share of the host's engines and does prompt tokenization, the
+`/generate` exchange and response parsing for the samples sent to its engines,
+while engine choice and grading stay in the companion. Each worker is a full
+Python process with the run's imports and its own tokenizer, and a worker
+that exits fails the requests of its engines.
+
 The executor still owns the data cursor, the weight version and checkpoints.
 It fails the rollout, and neither retries nor falls back to the central path,
 when a companion cannot be reached, when a sample comes back missing, twice,

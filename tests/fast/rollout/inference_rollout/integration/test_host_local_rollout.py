@@ -5,7 +5,10 @@ each with its own companion on the same port. No router runs: every generate req
 from the companion of its host.
 """
 
+import asyncio
 import json
+import socket
+import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -17,7 +20,7 @@ from tests.ci.ci_register import register_cpu_ci
 
 from miles.ray.rollout.rollout_executor import _compute_rollout_function_config
 from miles.rollout.base_types import RolloutFnConstructorInput, RolloutFnTrainInput, RolloutFnTrainOutput
-from miles.rollout.inference_rollout import host_local
+from miles.rollout.inference_rollout import host_local, host_local_companion
 from miles.rollout.inference_rollout.compatibility import call_rollout_function, load_rollout_function
 from miles.rollout.inference_rollout.host_local import (
     ROLLOUT_ROUTE,
@@ -27,6 +30,7 @@ from miles.rollout.inference_rollout.host_local import (
     read_auth_token,
 )
 from miles.rollout.inference_rollout.host_local_companion import HostLocalCompanion, create_app, prepare_rollout_args
+from miles.rollout.inference_rollout.host_local_workers import HostLocalWorkerError, HostLocalWorkers
 from miles.utils.arguments import HOST_LOCAL_ROLLOUT_PATH, parse_args
 from miles.utils.async_utils import run
 from miles.utils.function_registry import load_function
@@ -42,7 +46,7 @@ from miles.utils.test_utils.mock_sglang_server import (
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
 from miles.utils.types import Sample
 
-register_cpu_ci(est_time=60, suite="stage-b-cpu", labels=["rollout"])
+register_cpu_ci(est_time=90, suite="stage-b-cpu", labels=["rollout"])
 
 ENGINE_HOSTS = ("127.0.0.1", "127.0.0.1", "127.0.0.2")
 DATA_ROWS = [{"input": f"What is 1+{n}?", "label": str(1 + n)} for n in range(4)]
@@ -60,6 +64,7 @@ def no_proxy(monkeypatch):
 @dataclass(frozen=True)
 class HostLocalEnv:
     args: object
+    argv: list[str]
     data_source: object
     engines: list[MockSGLangServer]
     port: int
@@ -78,7 +83,20 @@ def _parse(argv: list[str]):
         return parse_args()
 
 
-def _start_companion(argv: list[str], host: str, *, port: int) -> UvicornThreadServer:
+class _CompanionServer(UvicornThreadServer):
+    """A companion binds its port once its workers are up, which takes longer than the default wait."""
+
+    def _wait_for_port_open(self) -> None:
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            with socket.socket() as sock:
+                if sock.connect_ex((self.host, self.port)) == 0:
+                    return
+            time.sleep(0.2)
+        raise RuntimeError(f"the companion on {self.url} did not start")
+
+
+def _start_companion(argv: list[str], host: str, *, port: int, num_workers: int = 0) -> UvicornThreadServer:
     """What ``host_local_companion.main`` does, on a thread of this process."""
     run_args = _parse(argv)
     engine_host = find_engine_host(compute_engine_hosts(run_args), host)
@@ -86,15 +104,21 @@ def _start_companion(argv: list[str], host: str, *, port: int) -> UvicornThreadS
         prepare_rollout_args(run_args, engine_count=len(engine_host.engine_urls)),
         engine_host,
         token=read_auth_token(run_args.rollout_host_local_auth_token_file),
+        num_workers=min(num_workers, len(engine_host.engine_urls)),
+        train_argv=argv[1:],
     )
-    server = UvicornThreadServer(create_app(companion), host=host, port=port)
+    server = _CompanionServer(create_app(companion), host=host, port=port)
     server.start()
     return server
 
 
 @contextmanager
 def host_local_env(
-    tmp_path: Path, *, engine_versions: tuple[str, ...] = ("3", "3", "3"), companion_argv: tuple[str, ...] = ()
+    tmp_path: Path,
+    *,
+    engine_versions: tuple[str, ...] = ("3", "3", "3"),
+    companion_argv: tuple[str, ...] = (),
+    num_workers: int = 0,
 ) -> Iterator[HostLocalEnv]:
     SingletonMeta.clear_all_instances()
     data_path = tmp_path / "data.jsonl"
@@ -118,11 +142,11 @@ def host_local_env(
         ]
         args = _parse(argv)
         for host in sorted(set(ENGINE_HOSTS)):
-            stack.callback(_start_companion([*argv, *companion_argv], host, port=port).stop)
+            companion = _start_companion([*argv, *companion_argv], host, port=port, num_workers=num_workers)
+            stack.callback(companion.stop)
         try:
-            yield HostLocalEnv(
-                args=args, data_source=load_function(args.data_source_path)(args), engines=engines, port=port
-            )
+            data_source = load_function(args.data_source_path)(args)
+            yield HostLocalEnv(args=args, argv=argv, data_source=data_source, engines=engines, port=port)
         finally:
             run(close_rollout_clients())
     SingletonMeta.clear_all_instances()
@@ -185,3 +209,41 @@ def test_a_companion_with_another_token_refuses_the_batch(tmp_path):
 
     assert raised.value.status == 401
     assert not any(engine.request_log for engine in env.engines)
+
+
+def test_worker_processes_run_the_generate_calls_of_the_engines_they_own(tmp_path, monkeypatch):
+    async def generate_in_the_companion(input, url=None):
+        raise AssertionError("with --workers the companion process runs no generate call itself")
+
+    monkeypatch.setattr(host_local_companion, "generate", generate_in_the_companion)
+    with host_local_env(tmp_path, num_workers=2) as env:
+        output = _call_train(env)
+
+    samples = [sample for group in output.samples for sample in group]
+    assert all(sample.reward == 1 and sample.response == f"\\boxed{{{sample.label}}}" for sample in samples)
+    assert {span.version for sample in samples for span in sample.all_weight_version_spans} == {str(WEIGHT_VERSION)}
+    first, second, other = (len(engine.request_log) for engine in env.engines)
+    assert (first + second, other) == (6, 2) and first and second
+
+
+def test_a_worker_that_dies_fails_the_requests_of_its_engines_only(tmp_path):
+    with host_local_env(tmp_path) as env:
+        engine_urls = tuple(f"http://{engine.host}:{engine.port}" for engine in env.engines[:2])
+
+        async def scenario():
+            workers = await HostLocalWorkers.start(env.argv[1:], engine_urls, 2)
+            try:
+                params = {"max_new_tokens": 16, "temperature": 1.0}
+                sample = await workers.generate(engine_urls[0], Sample(index=0, prompt="What is 1+7?"), params)
+                assert sample.response == "\\boxed{8}" and sample.status == Sample.Status.COMPLETED
+                workers._owner[engine_urls[0]].process.kill()
+                with pytest.raises(HostLocalWorkerError, match="exited or broke its connection"):
+                    await workers.generate(engine_urls[0], Sample(index=1, prompt="What is 1+7?"), params)
+                sample = await workers.generate(engine_urls[1], Sample(index=2, prompt="What is 1+8?"), params)
+                assert sample.response == "\\boxed{9}"
+            finally:
+                await workers.close()
+
+        asyncio.run(scenario())
+
+    assert (len(env.engines[0].request_log), len(env.engines[1].request_log)) == (1, 1)

@@ -1,6 +1,7 @@
 """Host-local rollout: what the executor sends, what it accepts back, and what the companion refuses."""
 
 import asyncio
+import socket
 from argparse import Namespace
 from types import SimpleNamespace
 
@@ -12,7 +13,7 @@ from tests.fast.rollout.inference_rollout.conftest import make_state
 
 from miles.rollout.base_types import GenerateFnOutput, RolloutFnTrainInput
 from miles.rollout.filter_hub.base_types import MetricGatherer
-from miles.rollout.inference_rollout import host_local, host_local_companion
+from miles.rollout.inference_rollout import host_local, host_local_companion, host_local_workers
 from miles.rollout.inference_rollout.host_local import (
     PROTOCOL_VERSION,
     REPLY_FIELDS,
@@ -32,6 +33,13 @@ from miles.rollout.inference_rollout.host_local import (
     overlay_computed_fields,
 )
 from miles.rollout.inference_rollout.host_local_companion import HostLocalCompanion, create_app
+from miles.rollout.inference_rollout.host_local_workers import (
+    HostLocalWorkerError,
+    HostLocalWorkers,
+    _frame,
+    _serve,
+    _Worker,
+)
 from miles.rollout.session.samples.codec import decode_samples_and_merge_input_sample, encode_samples
 from miles.utils.arguments import (
     HOST_LOCAL_ROLLOUT_PATH,
@@ -39,6 +47,7 @@ from miles.utils.arguments import (
     _check_rollout_host_local_args,
     resolve_rollout_function_paths,
 )
+from miles.utils.http_utils import _build_httpx_status_error
 from miles.utils.types import RewardSpec, Sample, SampleLineage, WeightVersionSpan, WeightVersionsPerCall
 
 TOKEN = "host-local-test-token"
@@ -390,6 +399,70 @@ class TestExecutorDispatch:
 
         with pytest.raises(HostLocalRolloutError, match="published weight version"):
             asyncio.run(rollout.generate(RolloutFnTrainInput(rollout_id=0), make_groups, kv_cache_namespace=None))
+
+
+class _ExitedProcess:
+    pid = -1
+
+    def join(self, timeout=None):
+        return None
+
+    def is_alive(self):
+        return False
+
+
+class TestWorkers:
+    @pytest.mark.parametrize("count", [0, 3])
+    def test_each_worker_must_own_an_engine(self, count):
+        with pytest.raises(ValueError, match=r"--workers must be in \[1, 2\]"):
+            asyncio.run(HostLocalWorkers.start([], ("http://a:1", "http://a:2"), count))
+
+    def test_an_error_that_pickles_but_cannot_be_rebuilt_comes_back_and_keeps_the_worker(self, monkeypatch):
+        # The generate path re-raises an httpx.HTTPStatusError once its 5xx retries run out; it pickles but does not
+        # unpickle. The worker must send something the companion can rebuild, and stay usable afterwards.
+        url = "http://engine:1"
+
+        async def failing_generate(input, url=None):
+            raise _build_httpx_status_error("POST", f"{url}/generate", 503, [], b"overloaded")
+
+        monkeypatch.setattr(host_local_workers, "generate", failing_generate)
+
+        async def scenario():
+            parent, child = socket.socketpair()
+            serve = asyncio.create_task(_serve(child, state=None))
+            worker = _Worker(index=0, engine_urls=(url,), process=_ExitedProcess(), sock=parent)
+            await worker.connect()
+            errors = []
+            for index in range(2):
+                with pytest.raises(Exception) as caught:
+                    await worker.generate(url, Sample(index=index, prompt="What is 1+1?"), {"max_new_tokens": 4})
+                errors.append(caught.value)
+            alive, failure = not serve.done(), worker._failure
+            await worker.close()
+            await asyncio.wait_for(serve, 10)
+            return errors, alive, failure
+
+        errors, alive, failure = asyncio.run(scenario())
+        assert not any(isinstance(error, HostLocalWorkerError) for error in errors), errors
+        assert alive and failure is None
+
+    def test_a_request_sent_after_the_worker_died_fails_with_host_local_worker_error(self):
+        # The worker's end of the socket is closed, but the companion's reader has not seen EOF yet.
+        url = "http://engine:1"
+
+        async def scenario():
+            parent, child = socket.socketpair()
+            child.sendall(_frame(("ready", None, None)))
+            worker = _Worker(index=0, engine_urls=(url,), process=_ExitedProcess(), sock=parent)
+            await worker.connect()
+            child.close()
+            try:
+                with pytest.raises(HostLocalWorkerError):
+                    await worker.generate(url, Sample(index=0, prompt="x"), {})
+            finally:
+                await worker.close()
+
+        asyncio.run(scenario())
 
 
 class TestCompanion:
