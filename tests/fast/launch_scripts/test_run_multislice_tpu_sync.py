@@ -419,6 +419,34 @@ def test_agent_run_train_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert '"MY_AGENT_ENDPOINT": "http://10.0.2.1:8000"' in submit
 
 
+_MATH_DATASET_STEPS = ("dapo-math-17k", "aime-2024", "tools/add_dapo_answer_instruction.py")
+
+
+def test_agent_run_prepares_the_checkpoint_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+
+    # `prepare` and `train` (which prepares first) fetch the checkpoint; the prompts come from --agent-prompt-data.
+    for role in (launcher.prepare, launcher.train):
+        rec.commands.clear()
+        role(**_AGENT_KWARGS)
+        assert "hf download Qwen/Qwen3.5-0.8B --local-dir /root/models/Qwen3.5-0.8B" in rec.commands
+        setup = [c for c in rec.commands if "ray " not in c]
+        for step in _MATH_DATASET_STEPS:
+            assert not [c for c in setup if step in c], (step, setup)
+
+    # The math run of the same model still downloads both sets and derives the DAPO eval set.
+    rec.commands.clear()
+    launcher.prepare(model_name="Qwen3.5-0.8B")
+    assert rec.commands == [
+        "mkdir -p /root/models /root/datasets",
+        "hf download Qwen/Qwen3.5-0.8B --local-dir /root/models/Qwen3.5-0.8B",
+        "hf download --repo-type dataset zhuzilin/dapo-math-17k --local-dir /root/datasets/dapo-math-17k",
+        "hf download --repo-type dataset zhuzilin/aime-2024 --local-dir /root/datasets/aime-2024",
+        "[ -f /root/datasets/aime-2024-dapo/aime-2024-dapo.jsonl ] || python3 tools/add_dapo_answer_instruction.py "
+        "--src /root/datasets/aime-2024/aime-2024.jsonl --dst /root/datasets/aime-2024-dapo/aime-2024-dapo.jsonl",
+    ]
+
+
 def test_math_run_has_no_agent_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     launcher, rec = _load_launcher(monkeypatch)
 

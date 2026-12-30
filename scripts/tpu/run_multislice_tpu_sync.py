@@ -8,7 +8,8 @@ default) or `tpu_weight_sync.integrations.miles.delta.UpdateWeightTpuDelta` (`tp
 `radixark/tpu-weight-sync`, with zero full-model All-Gather on the trainer.
 
 Roles (run one command per host role; export the same `SGLANG_ADMIN_API_KEY` on every host):
-  * `prepare`: download the HF checkpoint and DAPO / AIME datasets once onto shared storage.
+  * `prepare`: download the HF checkpoint, and for a math run the DAPO / AIME datasets, once onto shared
+    storage; an agent run (`--agent-prompt-data`) fetches the checkpoint only.
   * `sglang`: run on each `2x2x1` rollout host; serves `8 // tp_size` SGLang engines in the foreground.
   * `worker`: run on trainer worker hosts; pass `--trainer-hosts` (recommended: derives rank from local
     IP and rejects rank 0 or order mismatches) or an explicit `--node-rank 1 .. num_nodes-1`, joins Ray
@@ -638,6 +639,7 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
 
 
 def _prepare(args: ScriptArgs) -> None:
+    """Fetch the checkpoint; the math sets too unless the run brings its own prompts (`--agent-prompt-data`)."""
     model = args.model
     dataset_cmds: list[str] = []
     if model.needs_dapo_eval:
@@ -650,6 +652,7 @@ def _prepare(args: ScriptArgs) -> None:
         args,
         [f"hf download Qwen/{model.name} --local-dir {args.model_dir}/{model.name}"],
         dataset_cmds,
+        math_datasets=not args.custom_agent_function_path,
     )
 
 
@@ -755,7 +758,7 @@ app = typer.Typer()
 @app.command()
 @command_utils.dataclass_cli
 def prepare(args: ScriptArgs) -> None:
-    """Download the model checkpoint and DAPO / AIME datasets."""
+    """Download the model checkpoint, and for a math run the DAPO / AIME datasets."""
     _prepare(args)
 
 

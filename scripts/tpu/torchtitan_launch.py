@@ -595,16 +595,23 @@ def _sglang_server_command(args: ScriptArgs, model: TitanTpuModel, index: int) -
 
 
 def prepare_model_and_data(
-    args: ScriptArgs, model_commands: Sequence[str], dataset_commands: Sequence[str] = ()
+    args: ScriptArgs,
+    model_commands: Sequence[str],
+    dataset_commands: Sequence[str] = (),
+    *,
+    math_datasets: bool = True,
 ) -> None:
     """Make the checkpoint with `model_commands`, fetch the datasets, then derive any with `dataset_commands`.
 
-    Each command skips what is already there.
+    `math_datasets=False` stops after the checkpoint: a run that brings its own prompts needs neither
+    DAPO-Math-17k nor AIME. Each command skips what is already there.
     """
     U = args.create_backend()
     U.exec_command_cpu(f"mkdir -p {args.model_dir} {args.data_dir}")
     for command in model_commands:
         U.exec_command_cpu(command)
+    if not math_datasets:
+        return
     U.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
     U.hf_download_dataset("zhuzilin/aime-2024", data_dir=args.data_dir)
     for command in dataset_commands:
