@@ -8,12 +8,13 @@ from typing import Any
 
 import pytest
 
+from miles.utils.http_utils import GeneralHttpClientProvider
 from miles.utils.test_utils.fault_injector.actions.process import StopProcessAction
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand, FaultHookOperation, _FaultHookController
 from miles.utils.test_utils.fault_injector.models import FaultHookRequest, FaultHookStatus
 from miles.utils.workers.serving import serve_actor as serve_actor_module
 from miles.utils.workers.serving.serve_actor import ServeActor, serve_until_stopped
-from miles.utils.workers.serving.utils import IPV6_WILDCARD_HOST
+from miles.utils.workers.serving.utils import IPV6_WILDCARD_HOST, RPC_SERVER_TIMEOUT_KEEP_ALIVE_SECONDS
 
 
 class DemoWorker:
@@ -51,7 +52,11 @@ def _patch_serving(monkeypatch, *, run: Callable[..., None]) -> dict[str, Any]:
         return _FakeServerSocket((IPV6_WILDCARD_HOST, port))
 
     monkeypatch.setattr(serve_actor_module, "create_server_socket", create_server_socket)
-    monkeypatch.setattr(serve_actor_module.uvicorn, "Config", lambda app: served.update(app=app) or "config")
+    monkeypatch.setattr(
+        serve_actor_module.uvicorn,
+        "Config",
+        lambda app, **kwargs: served.update(app=app, config_kwargs=kwargs) or "config",
+    )
     monkeypatch.setattr(serve_actor_module.uvicorn, "Server", lambda config: SimpleNamespace(run=run))
     return served
 
@@ -161,6 +166,17 @@ class TestTheActorDiesWithItsServer:
         assert served["app"] is app
         assert handed[0].address == (IPV6_WILDCARD_HOST, 12345)
         assert handed[0].closed is True
+
+    def test_the_server_keep_alive_exceeds_the_shared_http_client_expiry(self, monkeypatch):
+        """A server closing idle sockets at the client's 5s expiry races pooled RPC submits into ReadError."""
+        served = _patch_serving(monkeypatch, run=lambda *, sockets: None)
+        monkeypatch.setattr(serve_actor_module.os, "_exit", lambda code: None)
+
+        serve_until_stopped(app=object(), port=12345)
+
+        timeout_keep_alive = served["config_kwargs"]["timeout_keep_alive"]
+        assert timeout_keep_alive == RPC_SERVER_TIMEOUT_KEEP_ALIVE_SECONDS
+        assert timeout_keep_alive > GeneralHttpClientProvider._LIMITS.keepalive_expiry
 
 
 class TestFaultInjection:

@@ -6,9 +6,9 @@ import pytest
 import serve_tinker
 from tests.fast.fixtures.serve_tinker_fakes import tinker_startup
 
-from miles.tinker.runtime import MilesBackend
+from miles.tinker.runtime import MilesBackend, take_checkpoint_root
 from miles.utils import http_utils
-from miles.utils.async_utils import with_disposer
+from miles.utils.async_utils import Disposer, with_disposer
 from tinker import types as tinker_types
 
 _ = tinker_startup
@@ -16,29 +16,39 @@ _ = tinker_startup
 
 class TestServe:
     async def test_observed_engines_initialize_a_client_that_can_sample(self, tinker_startup: SimpleNamespace) -> None:
-        """A gateway starting with unknown topology can sample after its engines initialize."""
+        """A gateway can sample after its engines initialize and closes the client on shutdown."""
         args = tinker_startup.args
         assert args.inference_runtime_mut_state.engine_count == 0
 
-        await with_disposer(serve_tinker.serve, args)
+        async with Disposer() as disposer:
+            await serve_tinker.serve(args, disposer=disposer)
 
-        assert tinker_startup.trainer.request.ckpt_load_config.load == "base-model"
-        assert not tinker_startup.trainer.request.ckpt_load_config.resume_from_ckpt
-        assert args.inference_runtime_mut_state.engine_count == 2
+            assert tinker_startup.trainer.request.ckpt_load_config.load == "base-model"
+            assert not tinker_startup.trainer.request.ckpt_load_config.resume_from_ckpt
+            assert args.inference_runtime_mut_state.engine_count == 2
+            assert not http_utils._http_clients
+            assert http_utils._client_concurrency == 24
+            result = await MilesBackend(
+                trainer=tinker_startup.trainer,
+                router_url="http://router:30000",
+                lora_layout=None,
+                inference_controller=None,
+                model_name=None,
+            ).sample(
+                payload={
+                    "prompt_tokens": [1, 2],
+                    "num_samples": 1,
+                    "sampling_params": tinker_types.SamplingParams(max_tokens=1).model_dump(),
+                    "prompt_logprobs": False,
+                    "topk_prompt_logprobs": 0,
+                },
+                lora_name=None,
+            )
+            client = http_utils._http_clients[asyncio.get_running_loop()]
+            assert not client.is_closed
+
+        assert client.is_closed
         assert not http_utils._http_clients
-        assert http_utils._client_concurrency == 24
-        result = await MilesBackend(trainer=tinker_startup.trainer, router_url="http://router:30000").sample(
-            payload={
-                "prompt_tokens": [1, 2],
-                "num_samples": 1,
-                "sampling_params": tinker_types.SamplingParams(max_tokens=1).model_dump(),
-                "prompt_logprobs": False,
-                "topk_prompt_logprobs": 0,
-            },
-            lora_name=None,
-        )
-
-        assert not http_utils._http_clients[asyncio.get_running_loop()].is_closed
         assert result == {"sequences": [{"tokens": [42], "logprobs": [-0.25], "stop_reason": "length"}]}
         [request] = tinker_startup.requests
         assert request.method == "POST"
@@ -89,6 +99,21 @@ class TestServe:
 
         with pytest.raises(AssertionError, match="same frozen HF base"):
             await with_disposer(serve_tinker.serve, tinker_startup.args)
+
+        assert not tinker_startup.orchestration_calls
+        assert not tinker_startup.controller.initialized
+        assert tinker_startup.trainer.request is None
+
+    async def test_a_second_gateway_on_the_root_fails_before_startup(
+        self, tinker_startup: SimpleNamespace, tmp_path
+    ) -> None:
+        tinker_startup.args.tinker_checkpoint_root = str(tmp_path)
+        held = take_checkpoint_root(str(tmp_path))
+        try:
+            with pytest.raises(RuntimeError, match="another process already commits"):
+                await with_disposer(serve_tinker.serve, tinker_startup.args)
+        finally:
+            held.close()
 
         assert not tinker_startup.orchestration_calls
         assert not tinker_startup.controller.initialized

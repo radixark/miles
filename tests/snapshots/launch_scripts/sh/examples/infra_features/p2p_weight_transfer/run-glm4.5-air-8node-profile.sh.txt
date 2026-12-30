@@ -238,7 +238,6 @@
 "4"
 "8"
 "16"
-"--sglang-enable-dp-attention"
 "--sglang-enable-dp-lm-head"
 "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine"
 "--sglang-model-loader-extra-config"

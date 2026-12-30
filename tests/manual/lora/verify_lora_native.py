@@ -36,6 +36,7 @@ Exits nonzero if any check fails. Checks, per configuration:
 import argparse
 import os
 import sys
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -149,10 +150,12 @@ def _build_mla(tp, seq_parallel):
 
 
 class Args:
+    backend = SimpleNamespace(seed=1234)
     lora_rank = 8
     lora_alpha = 16
     lora_dropout = 0.0
     lora_A_init_method = "xavier"
+    multi_lora = False
     hf_lora_targets = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
     mla_hf_lora_targets = [
         "q_a_proj",

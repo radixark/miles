@@ -7,10 +7,33 @@ class ClusterBackend(Enum):
     RAY = "ray"
     KUBERNETES = "kubernetes"
 
+    def provides_ray_cluster(self) -> bool:
+        """Whether a Ray cluster backs the run, which the Ray-only features (dashboard, prometheus collector,
+        distributed post, the ray object store) need."""
+        return self is ClusterBackend.RAY
+
+    def launches_workers_from_driver(self) -> bool:
+        """Whether the driver launches its workers through a worker manager it owns, rather than the platform
+        creating them before the driver starts."""
+        return self is ClusterBackend.RAY
+
+    def auto_resumes_cells(self) -> bool:
+        """Whether the platform recreates a suspended cell by itself, so nobody has to resume it."""
+        return self is ClusterBackend.KUBERNETES
+
 
 class WorkerCommBackend(Enum):
     RAY = "ray"
     RPC = "rpc"
+
+
+class KubernetesColocateMode(Enum):
+    """How a colocated engine reaches the trainer's gpus, which Kubernetes gives to one pod."""
+
+    # the engine runs as a process of the trainer pod that holds the gpus
+    SAME_POD = "same-pod"
+    # the engine gets a zero-gpu pod of its own on the trainer's node and picks the trainer's cards by index
+    PAIRING = "pairing"
 
 
 class DeployComponent(Enum):
@@ -71,6 +94,19 @@ _SUPPORTED_WORKER_COMM_BACKENDS = {
     ClusterBackend.RAY: (WorkerCommBackend.RAY, WorkerCommBackend.RPC),
     ClusterBackend.KUBERNETES: (WorkerCommBackend.RPC,),
 }
+
+
+def resolve_kubernetes_colocate_mode(
+    *, cluster_backend: ClusterBackend, colocate: bool, requested: str | None
+) -> KubernetesColocateMode | None:
+    if not colocate or cluster_backend is not ClusterBackend.KUBERNETES:
+        assert requested is None, (
+            f"--kubernetes-colocate-mode {requested} places the engines of a colocated Kubernetes run, so it needs "
+            f"--colocate and --cluster-backend {ClusterBackend.KUBERNETES.value}; got {colocate=} and "
+            f"--cluster-backend {cluster_backend.value}"
+        )
+        return None
+    return KubernetesColocateMode.SAME_POD if requested is None else KubernetesColocateMode(requested)
 
 
 def resolve_worker_comm_backend(*, cluster_backend: ClusterBackend, requested: str | None) -> WorkerCommBackend:

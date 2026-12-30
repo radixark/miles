@@ -1,6 +1,9 @@
 """JSON decoding validates datum inputs and renders SDK result shapes."""
 
+import pyrage
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from miles.tinker.core.types import UserInputError
 from miles.tinker.server.encoding import (
@@ -126,6 +129,31 @@ def test_lax_wire_values_are_read_as_the_sdk_parses_them():
     assert (params["temperature"], params["top_k"], "bogus" in params) == (0.5, 5, False)
 
 
+@pytest.mark.parametrize("path", [None, "sampler-1"])
+def test_save_weights_for_sampler_accepts_snapshot_kind(path):
+    """The 0.39 SDK sends kind="snapshot" on every sampler save, named or not."""
+    payload = {"model_id": "m", "seq_id": 1, "kind": "snapshot"} | ({"path": path} if path else {})
+    _, decoded = decode_command("save_weights_for_sampler", payload)
+    assert "validation_error" not in decoded and (decoded["sampler_path"], decoded["kind"]) == (path, "snapshot")
+
+
+def test_save_weights_for_sampler_accepts_inflight_kind():
+    _, decoded = decode_command("save_weights_for_sampler", {"model_id": "m", "seq_id": 1, "kind": "inflight"})
+    assert "validation_error" not in decoded and decoded["kind"] == "inflight"
+
+
+@pytest.mark.parametrize("option", [{"path": "sampler-1"}, {"ttl_seconds": 3600}])
+def test_an_inflight_save_takes_neither_a_name_nor_a_ttl(option):
+    payload = {"model_id": "m", "seq_id": 1, "kind": "inflight"} | option
+    _, decoded = decode_command("save_weights_for_sampler", payload)
+    assert "neither path nor ttl_seconds" in decoded["validation_error"]
+
+
+def test_save_weights_for_sampler_rejects_an_unknown_kind():
+    _, decoded = decode_command("save_weights_for_sampler", {"model_id": "m", "seq_id": 1, "kind": "bogus"})
+    assert "kind" in decoded["validation_error"]
+
+
 def test_an_off_model_key_is_rejected():
     _, decoded = decode_command("save_state", {"model_id": "m", "seq_id": 1, "bogus": 1})
     assert "bogus" in decoded["validation_error"]
@@ -187,3 +215,26 @@ class TestRenderResult:
         assert rendered["loss_fn_output_type"] == "ArrayRecord"
         assert rendered["metrics"] == {"loss:sum": 2.0}
         assert rendered["loss_fn_outputs"][0]["logprobs"] == {"dtype": "float32", "shape": [2], "data": [0.1, 0.2]}
+
+
+_RECIPIENT = str(pyrage.x25519.Identity.generate().to_public())
+_SSH_RECIPIENT = (
+    ed25519.Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode()
+)
+
+
+@pytest.mark.parametrize(
+    "recipients,error",
+    [
+        (["ssh-ed25519 AAA"], "not an age recipient"),
+        (["age1notbech32"], "not an age recipient"),
+        ([_RECIPIENT] * 11, "at most 10"),
+    ],
+)
+def test_bad_age_recipients_are_refused_at_decode(recipients, error):
+    payload = {"model_id": "m", "seq_id": 1, "path": "export", "age_encryption_recipients": recipients}
+    _, decoded = decode_command("save_weights_external", payload)
+    assert error in decoded["validation_error"]
+    accepted = [_RECIPIENT] * 9 + [_SSH_RECIPIENT]
+    _, decoded = decode_command("save_weights_external", payload | {"age_encryption_recipients": accepted})
+    assert "validation_error" not in decoded and decoded["age_encryption_recipients"] == accepted

@@ -115,7 +115,6 @@ def _execute_train(args: ScriptArgs):
         f"--load {load_save_path} "
         f"--save {load_save_path} "
         "--save-interval 20 "
-        "--save-retain-interval 20 "
     )
 
     rollout_args = (
@@ -245,8 +244,7 @@ def _execute_train(args: ScriptArgs):
         f"--sglang-tp-size {sglang_world_size} "
         f"--sglang-ep-size {sglang_world_size} "
         # dp attention
-        "--sglang-enable-dp-attention "
-        f"--sglang-dp-size {sglang_attn_dp_size} "
+        f"--sglang-attn-dp-size {sglang_attn_dp_size} "
         "--sglang-moe-dense-tp-size 1 "
         "--sglang-enable-dp-lm-head "
         # enable deepep for sglang

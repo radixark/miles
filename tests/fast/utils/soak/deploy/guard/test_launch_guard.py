@@ -153,7 +153,9 @@ class TestHotRestartLaunchGuardUpgrade:
         calls: list[dict] = []
         monkeypatch.setattr(launch_guard.Helm, "upgrade", lambda **kwargs: calls.append(kwargs))
 
-        _guard().upgrade(release=RELEASE, namespace=NAMESPACE, chart="chart", values_files=["v.yaml"], ci_run=True)
+        _guard().upgrade(
+            release=RELEASE, namespace=NAMESPACE, chart="chart", values_files=["v.yaml"], ci_runner="runner-a"
+        )
 
         assert calls == [
             {
@@ -161,7 +163,7 @@ class TestHotRestartLaunchGuardUpgrade:
                 "namespace": NAMESPACE,
                 "chart": "chart",
                 "values_files": ["v.yaml"],
-                "ci_run": True,
+                "ci_runner": "runner-a",
                 "timeout": GUARDED_UPGRADE_TIMEOUT_SECONDS,
             }
         ]
@@ -175,6 +177,6 @@ class TestHotRestartLaunchGuardUpgrade:
         monkeypatch.setattr(launch_guard.Helm, "upgrade", lambda **kwargs: calls.append(kwargs))
 
         with pytest.raises(StaleFaultTargetError, match="another release"):
-            _guard().upgrade(release=release, namespace=namespace, chart="chart", values_files=[], ci_run=False)
+            _guard().upgrade(release=release, namespace=namespace, chart="chart", values_files=[], ci_runner="")
 
         assert calls == []
