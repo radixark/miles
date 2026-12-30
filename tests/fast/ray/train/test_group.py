@@ -2212,13 +2212,6 @@ class TestWeightUpdateResultEvent:
 
         assert output.weight_version == 5
 
-    def test_unique_supports_unhashable_values_and_rejects_empty_or_mismatched(self):
-        assert group_module._unique([{"a": [1, 2]}, {"a": [1, 2]}]) == {"a": [1, 2]}
-        with pytest.raises(ValueError, match="empty"):
-            group_module._unique([])
-        with pytest.raises(ValueError, match="differing"):
-            group_module._unique([{"a": 1}, {"a": 2}])
-
     async def test_pending_weight_update_targets_owning_cell_and_defers_result_event(self, _event_log_dir: Path):
         class _BgProtocol(WeightTransferProtocol):
             supports_background_sync = True
@@ -2398,3 +2391,11 @@ class TestIndependentDpInitialization:
             assert all(cell.is_alive for cell in group._cells)
         finally:
             await group.dispose()
+
+
+async def test_unique_supports_unhashable_values_and_rejects_empty_or_mismatched():
+    assert group_module._unique([{"a": [1, 2]}, {"a": [1, 2]}]) == {"a": [1, 2]}
+    with pytest.raises(ValueError, match="empty"):
+        group_module._unique([])
+    with pytest.raises(ValueError, match="differing"):
+        group_module._unique([{"a": 1}, {"a": 2}])
