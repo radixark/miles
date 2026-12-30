@@ -222,7 +222,8 @@ async def _put(buffer: DataBuffer, group: Group) -> None:
 
 
 async def _get_one(buffer: DataBuffer, **context) -> DataBufferInput:
-    [entry] = await buffer.get(num_groups=1, **context)
+    # a rule that over-rejects leaves nothing to get: fail instead of hanging the test
+    [entry] = await asyncio.wait_for(buffer.get(num_groups=1, **context), timeout=30)
     return entry
 
 

@@ -334,6 +334,7 @@ class TestVersionWindowRejection:
             pytest.param([_turns("3", "7"), _turns("7")], None, id="oldest_lag_7_newest_fresh"),
             pytest.param([_turns("6", "10"), _turns("10")], None, id="span_exactly_at_the_limit"),
             pytest.param([_turns("7"), _turns("7")], None, id="newest_lag_exactly_s"),
+            pytest.param([_turns("7", "7"), _turns("7")], None, id="same_version_in_consecutive_turns"),
             pytest.param([_turns(("8", "9")), _turns("9")], None, id="weights_changed_inside_one_turn"),
             pytest.param([_turns("2", "7"), _turns("7")], VersionWindowRejection.VERSION_SPAN, id="span_5"),
             pytest.param([_turns("7"), [_turns("2")]], VersionWindowRejection.VERSION_SPAN, id="span_across_nested"),
