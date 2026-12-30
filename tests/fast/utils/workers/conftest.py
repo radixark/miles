@@ -26,6 +26,7 @@ class WorkerManagerArgs(ScalingConfig):
     env_report_interval_seconds: float | None = None
     ci_test: bool = False
     ci_disable_config_snapshot: bool = True
+    pin_rollout_manager_to_head: bool = False
 
 
 def worker_manager_args(**overrides) -> WorkerManagerArgs:

@@ -218,8 +218,8 @@ class RolloutRelatedConfig(BaseConfig):
         bool,
         Arg(
             help=(
-                "Pin the RolloutExecutor, the co-located router process, and the session servers to the "
-                "Ray head node. "
+                "Pin the RolloutExecutor, the co-located router process, the session servers, the trainer "
+                "controllers, and the Ray worker manager to the Ray head node. "
                 "Useful in K8s where the head pod has a stable Service address so that "
                 "external agent environments can reliably reach the router."
             )

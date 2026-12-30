@@ -40,7 +40,8 @@ class RayWorkerManager(WorkerManager):
         worker_env: dict[str, str] | None = None,
         report_process_ends: bool = False,
     ):
-        obj = ray.remote(RayWorkerManager).options(name=_ACTOR_NAME).remote()
+        pin = compute_ray_pin_head_options() if args.pin_rollout_manager_to_head else {}
+        obj = ray.remote(RayWorkerManager).options(name=_ACTOR_NAME, **pin).remote()
         ray.get(
             obj.init.remote(
                 args,

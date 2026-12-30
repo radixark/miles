@@ -84,11 +84,16 @@ class TestRuntimeConstructorConfig:
         """Every static control worker respects both settings of the rollout head placement flag."""
         inference = make_inference_controller_config(make_args(pin_rollout_manager_to_head=pin_to_head))
         rollout = make_rollout_config(pin_rollout_manager_to_head=pin_to_head)
+        config = parse_megatron_test_config()
+        trainer = compute_trainer_config(config, config.raw_megatron.trainers[0]).model_copy(
+            update={"pin_rollout_manager_to_head": pin_to_head}
+        )
         specs = [
             InferenceControllerSpec.create(inference),
             InferenceRegistrationReporterSpec.create(inference),
             RolloutExecutorSpec.create(rollout),
+            TrainerControllerSpec.create(trainer),
         ]
         scaling = ScalingConfig.model_construct()
 
-        assert [spec.scheduling(scaling).pin_to_head for spec in specs] == [pin_to_head] * 3
+        assert [spec.scheduling(scaling).pin_to_head for spec in specs] == [pin_to_head] * 4
