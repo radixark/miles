@@ -237,3 +237,13 @@ def _hybrid_worker(rank: int, world_size: int, port: int) -> None:
 @pytest.mark.parametrize("world_size", [2, 4])
 def test_a_hybrid_model_under_context_parallelism_matches_one_rank_in_loss_and_gradients(world_size):
     run_multiprocess(_hybrid_worker, world_size=world_size)
+
+
+def test_a_cp_forward_without_set_cp_rank_names_the_missing_call(monkeypatch):
+    from types import SimpleNamespace
+
+    from miles.backends.torchtitan_utils import config
+
+    monkeypatch.setattr(config, "_cp_rank_I", None)
+    with pytest.raises(RuntimeError, match="set_cp_rank"):
+        config._cp_local_share(torch.zeros(4, 3), SimpleNamespace(size=lambda: 2))

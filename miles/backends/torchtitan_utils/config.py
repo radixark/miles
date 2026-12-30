@@ -294,11 +294,20 @@ def set_cp_rank(rank: int, device: torch.device) -> None:
     _cp_rank_I = torch.tensor([rank], dtype=torch.int64, device=device)
 
 
+def _cp_rank() -> torch.Tensor:
+    if _cp_rank_I is None:
+        raise RuntimeError(
+            "a context-parallel forward ran before set_cp_rank() was called in this process (TitanTrainer does it "
+            "at construction; a probe or test has to call it itself)"
+        )
+    return _cp_rank_I
+
+
 def _cp_local_share(x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
     """This CP rank's slice of a per-head parameter every rank holds whole; its gradient reaches only this slice, and
     the data-parallel gradient reduction sums the ranks' slices."""
     chunks = x.reshape(group.size(), x.shape[0] // group.size(), *x.shape[1:])
-    return chunks.index_select(0, _cp_rank_I).squeeze(0)
+    return chunks.index_select(0, _cp_rank()).squeeze(0)
 
 
 def _cp_all_to_all(x: torch.Tensor, group: dist.ProcessGroup, *, split_dim: int, concat_dim: int) -> torch.Tensor:
