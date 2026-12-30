@@ -1,7 +1,7 @@
-"""NemotronH (Mamba2 hybrid): a config-time repair of sglang's stale pattern-parsing monkeypatch and a
-packed-doc reset patch."""
+"""NemotronH (Mamba2 hybrid): repair SGLang's pattern parser and pass packed document boundaries to HF."""
 
 from miles.backends.fsdp_utils.adaptations.arch_adapter import ArchAdapter
+from miles.backends.fsdp_utils.adaptations.packing import hf_packing_kwargs
 
 
 def _repair_pattern_to_list() -> None:
@@ -33,8 +33,17 @@ class NemotronHAdapter(ArchAdapter):
     def patch_classes(self, args):
         _repair_pattern_to_list()
 
-    def patch_model(self, model, args):
-        # HF's NemotronH mixer hardcodes seq_idx=None, so per-document resets need a patch, not kwargs.
-        from miles.backends.fsdp_utils.models.nemotron_h import apply_nemotron_h_sglang_match_patch
+    def packing_kwargs(self, *, cu_seqlens, cu_seqlens_host, max_seqlen, num_documents):
+        # Transformers 5.19 forwards seq_idx to the fused training kernel and the separate conv and
+        # scan kernels used for reference log-probs. Resetting position_ids alone does not reset Mamba2.
+        return hf_packing_kwargs(cu_seqlens=cu_seqlens, cu_seqlens_host=cu_seqlens_host, max_seqlen=max_seqlen)
 
-        apply_nemotron_h_sglang_match_patch(model)
+    def patch_model(self, model, args):
+        # Only legacy mixers with cuda_kernels_forward need the position_ids-based patch.
+        from miles.backends.fsdp_utils.models.nemotron_h import (
+            apply_nemotron_h_sglang_match_patch,
+            isolate_torch_mamba_documents,
+        )
+
+        if not apply_nemotron_h_sglang_match_patch(model):
+            isolate_torch_mamba_documents(model)

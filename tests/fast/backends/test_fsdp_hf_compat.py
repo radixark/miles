@@ -372,16 +372,152 @@ def test_attention_boundaries_are_the_ones_hf_derives_from_position_ids(pad):
 
 def test_each_arch_passes_the_packing_kwargs_its_modeling_reads():
     boundaries = _packed_boundaries(2, 3)
-    for model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_next"):
+    for model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_next", "nemotron_h"):
         assert "seq_idx" in _adapter(model_type).packing_kwargs(**boundaries), model_type
     # stock HF attention: varlen boundaries, max_length an int
     for model_type in ("glm4_moe_lite", "qwen3", "qwen3_moe", "qwen3_vl"):
         kwargs = _adapter(model_type).packing_kwargs(**boundaries)
         assert set(kwargs) == {"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"}, model_type
         assert type(kwargs["max_length_q"]) is int and kwargs["max_length_q"] == 3, model_type
-    # NemotronH resets through its own patch; other archs (including remote code) keep their stock inputs.
-    for model_type in ("nemotron_h", "some_remote_lm"):
-        assert _adapter(model_type).packing_kwargs(**boundaries) == {}, model_type
+    assert _adapter("some_remote_lm").packing_kwargs(**boundaries) == {}
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_nemotron_h_kernels_receive_packed_boundaries(monkeypatch, training):
+    """HF 5.19's torch kernels ignore seq_idx. Check the actual arguments at each kernel call."""
+    from transformers import AttentionInterface
+    from transformers.models.nemotron_h import modeling_nemotron_h as hf
+
+    from miles.backends.fsdp_utils.models import nemotron_h
+
+    config = hf.NemotronHConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        layers_block_type=["linear_attention", "full_attention"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        mamba_num_heads=8,
+        mamba_head_dim=8,
+        n_groups=2,
+        ssm_state_size=8,
+    )
+    seen = {}
+
+    def fused(projected, *args, **kwargs):
+        seen["fused"] = kwargs.get("seq_idx")
+        return projected.new_zeros(*projected.shape[:2], config.hidden_size)
+
+    def conv(x, *args, **kwargs):
+        seen["conv"] = kwargs.get("seq_idx")
+        return x
+
+    def scan(x, *args, **kwargs):
+        seen["scan"] = kwargs.get("seq_idx")
+        return x
+
+    def attention(module, query, key, value, attention_mask, **kwargs):
+        seen["attention"] = kwargs
+        return query.transpose(1, 2), None
+
+    monkeypatch.setitem(AttentionInterface._global_mapping, "test_nemotron_attention", attention)
+    monkeypatch.setattr(nemotron_h, "_has_packed_mamba_kernels", lambda: True)
+    monkeypatch.setattr(hf, "mamba2_split_conv1d_scan_combined", fused)
+    monkeypatch.setattr(hf, "causal_conv1d_fn", conv)
+    monkeypatch.setattr(hf, "mamba2_chunk_scan", scan)
+    config._attn_implementation = "test_nemotron_attention"
+    model = hf.NemotronHForCausalLM(config).train(training)
+    adapter = resolve_arch_adapter(config)
+    adapter.patch_model(model, None)
+    with torch.no_grad():
+        model(
+            input_ids=torch.arange(7).view(1, 7),
+            position_ids=torch.tensor([[0, 1, 2, 0, 1, 0, 0]]),
+            use_cache=False,
+            **adapter.packing_kwargs(**_packed_boundaries(3, 2, pad=2)),
+        )
+
+    attn = seen.pop("attention")
+    assert set(seen) == ({"fused"} if training else {"conv", "scan"})
+    for seq_idx in seen.values():
+        torch.testing.assert_close(seq_idx, torch.tensor([[0, 0, 0, 1, 1, 2, 2]], dtype=torch.int32))
+    for side in ("q", "k"):
+        assert attn[f"cu_seq_lens_{side}"].tolist() == [0, 3, 5, 7]
+        assert type(attn[f"max_length_{side}"]) is int and attn[f"max_length_{side}"] == 3
+
+
+def test_nemotron_h_requires_document_ids_in_all_native_signatures(monkeypatch):
+    from miles.backends.fsdp_utils.models import nemotron_h
+
+    def packed(x, seq_idx=None):
+        return x
+
+    conv = SimpleNamespace(causal_conv1d_fn=packed)
+    scans = SimpleNamespace(mamba_chunk_scan_combined=packed, mamba_split_conv1d_scan_combined=packed)
+    monkeypatch.setitem(sys.modules, "causal_conv1d", conv)
+    monkeypatch.setitem(sys.modules, "mamba_ssm.ops.triton.ssd_combined", scans)
+    assert nemotron_h._has_packed_mamba_kernels()
+    for module in (conv, scans):
+        for name in vars(module):
+            with monkeypatch.context() as context:
+                context.setattr(module, name, lambda x, **kwargs: x)
+                assert not nemotron_h._has_packed_mamba_kernels()
+
+
+def test_nemotron_h_unavailable_kernels_fail_before_reading_accelerator_boundaries():
+    from miles.backends.fsdp_utils.models.nemotron_h import _split_mamba_documents
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the reference mixer would silently mix packed documents")
+
+    with torch.device("meta"), pytest.raises(RuntimeError, match="seq_idx"):
+        _split_mamba_documents(unexpected)(
+            torch.empty(1, 5, 32), cu_seq_lens_q=torch.empty(3, dtype=torch.int32), seq_idx=torch.empty(1, 5)
+        )
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_nemotron_h_torch_fallback_isolates_documents(monkeypatch, training):
+    from transformers.models.nemotron_h import modeling_nemotron_h as hf
+
+    from miles.backends.fsdp_utils.models import nemotron_h
+
+    monkeypatch.setitem(sys.modules, "causal_conv1d", None)
+    assert not nemotron_h._has_packed_mamba_kernels()
+    config = hf.NemotronHConfig(
+        vocab_size=64,
+        hidden_size=32,
+        layers_block_type=["linear_attention"],
+        mamba_num_heads=8,
+        mamba_head_dim=8,
+        n_groups=2,
+        ssm_state_size=8,
+        chunk_size=8,
+    )
+    model = hf.NemotronHForCausalLM(config).train(training)
+    adapter = resolve_arch_adapter(config)
+    adapter.patch_model(model, None)
+    mixer = model.model.layers[0].mixer
+    wrapped = mixer.forward
+    adapter.patch_model(model, None)
+    assert mixer.forward is wrapped
+    if training:
+        model.gradient_checkpointing_enable()
+
+    tokens = torch.arange(10).view(1, 10)
+    embeddings = model.get_input_embeddings()(tokens).detach().requires_grad_()
+    packed = model(
+        inputs_embeds=embeddings,
+        position_ids=torch.tensor([[0, 1, 2, 0, 1, 2, 3, 4, 0, 0]]),
+        use_cache=False,
+        **adapter.packing_kwargs(**_packed_boundaries(3, 5, pad=2)),
+    ).logits[:, 3:8]
+    solo = model(input_ids=tokens[:, 3:8], use_cache=False).logits
+    torch.testing.assert_close(packed, solo, atol=1e-6, rtol=0)
+    (gradient,) = torch.autograd.grad(packed.square().mean(), embeddings)
+    assert torch.count_nonzero(gradient[:, :3]) == 0
+    assert torch.count_nonzero(gradient[:, 3:8]) > 0
 
 
 def test_qwen3_attention_receives_the_packed_boundaries(monkeypatch):
