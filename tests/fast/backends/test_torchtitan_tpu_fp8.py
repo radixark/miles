@@ -7,7 +7,7 @@ import pytest
 import torch
 from scripts.tpu.run_glm4_7_flash_4layer_torchtitan import MODEL as GLM47_MODEL
 from scripts.tpu.run_qwen3_4b_torchtitan import app as qwen3_app
-from scripts.tpu.run_qwen3_5_torchtitan import Qwen35ScriptArgs
+from scripts.tpu.run_qwen3_5_torchtitan import QWEN35_MODELS, Qwen35ScriptArgs
 from scripts.tpu.run_qwen3_30b_a3b_torchtitan import MODEL as QWEN3_30B_MODEL
 from scripts.tpu.torchtitan_launch import (
     ScriptArgs,
@@ -191,15 +191,17 @@ def test_tpu_launcher_external_and_standalone_opd_teacher_wiring(monkeypatch):
 
     # Exercise the real CLI so the Qwen3 student cannot silently supply the hybrid teacher's settings.
     runner = CliRunner()
-    result = runner.invoke(
-        qwen3_app, ["opd-teacher", "--opd-teacher", "Qwen3.5-27B", "--opd-teacher-standalone", "--rollout-fp8"]
-    )
-    assert result.exit_code == 0, result.exception
-    cmd = captured_cpu_cmds[-1]
-    assert "SGLANG_TPU_VIT_PRECOMPILE_SIZES=''" in cmd
-    assert "SGLANG_FP8_IGNORED_LAYERS=in_proj_ba,in_proj_b,in_proj_a" in cmd
-    assert "--model-path /root/models/Qwen3.5-27B " in cmd
-    assert "--tpu-compile-tokens 128 256 512 1024 2048 " in cmd
+    for teacher in QWEN35_MODELS:
+        result = runner.invoke(
+            qwen3_app, ["opd-teacher", "--opd-teacher", teacher, "--opd-teacher-standalone", "--rollout-fp8"]
+        )
+        assert result.exit_code == 0, result.exception
+        cmd = captured_cpu_cmds[-1]
+        assert "--tp-size 8 " in cmd
+        assert "SGLANG_TPU_VIT_PRECOMPILE_SIZES=''" in cmd
+        assert "SGLANG_FP8_IGNORED_LAYERS=in_proj_ba,in_proj_b,in_proj_a" in cmd
+        assert f"--model-path /root/models/{teacher} " in cmd
+        assert "--tpu-compile-tokens 128 256 512 1024 2048 " in cmd
 
     result = runner.invoke(qwen3_app, ["opd-teacher", "--opd-teacher", "Qwen3.5-unknown"])
     assert isinstance(result.exception, ValueError) and "Unknown --opd-teacher" in str(result.exception)

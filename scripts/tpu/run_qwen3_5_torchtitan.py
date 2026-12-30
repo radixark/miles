@@ -46,8 +46,6 @@ from miles.utils.external_utils import command_utils
 
 _ENGINE_ARGS = QWEN35_ENGINE_ARGS
 _ENGINE_ENV = QWEN35_ENGINE_ENV
-_27B_FP8_ENGINE_ENV = QWEN35_FP8_ENGINE_ENV
-_27B_TITAN_FP8_FILTER = QWEN35_TITAN_FP8_FILTER
 # true on-policy serves the language model alone: the vision tower's linears have a bias, which the engine's
 # batch-invariant matmul does not take. The engine then compiles token-id extend programs only, and its warmup
 # request, which carries an image, is skipped.
@@ -69,6 +67,8 @@ QWEN35_MODELS: dict[str, TitanTpuModel] = {
         titan_model_flavor="2B",
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
+        sglang_fp8_env=QWEN35_FP8_ENGINE_ENV,
+        titan_fp8_filter_fqns=QWEN35_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
         opd_eval_rm_type="dapo",
@@ -83,6 +83,8 @@ QWEN35_MODELS: dict[str, TitanTpuModel] = {
         titan_model_flavor="4B",
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
+        sglang_fp8_env=QWEN35_FP8_ENGINE_ENV,
+        titan_fp8_filter_fqns=QWEN35_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
         opd_eval_rm_type="dapo",
@@ -96,8 +98,8 @@ QWEN35_MODELS: dict[str, TitanTpuModel] = {
         titan_model_flavor="27B",
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
-        sglang_fp8_env=_27B_FP8_ENGINE_ENV,
-        titan_fp8_filter_fqns=_27B_TITAN_FP8_FILTER,
+        sglang_fp8_env=QWEN35_FP8_ENGINE_ENV,
+        titan_fp8_filter_fqns=QWEN35_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
         opd_eval_rm_type="dapo",
@@ -114,6 +116,8 @@ QWEN35_MODELS: dict[str, TitanTpuModel] = {
         sglang_args=_ENGINE_ARGS,
         sglang_ep_matches_tp=True,
         sglang_env=_ENGINE_ENV,
+        sglang_fp8_env=QWEN35_FP8_ENGINE_ENV,
+        titan_fp8_filter_fqns=QWEN35_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
         opd_eval_rm_type="dapo",
@@ -128,8 +132,8 @@ QWEN35_MODELS: dict[str, TitanTpuModel] = {
         titan_model_flavor="27B",
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
-        sglang_fp8_env=_27B_FP8_ENGINE_ENV,
-        titan_fp8_filter_fqns=_27B_TITAN_FP8_FILTER,
+        sglang_fp8_env=QWEN35_FP8_ENGINE_ENV,
+        titan_fp8_filter_fqns=QWEN35_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
         opd_eval_rm_type="dapo",
