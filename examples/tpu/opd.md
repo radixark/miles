@@ -76,10 +76,11 @@ numerics and throughput rather than an AIME accuracy lift.
 The commands above select a 4B student. To repeat the smaller run, change the launcher’s `MODEL.name` to
 `"Qwen3-1.7B"` and `MODEL.titan_model_flavor` to `"1.7B"` in the model definition before running `prepare`,
 `sglang` and `train`. Keep the 8B teacher and append `--async-train --extra-args "--eval-max-response-len 16384"`
-to the trainer command.
+to the trainer command. The student server defaults to an 8,192-token context shared by the prompt and
+response. To allow all 16,384 new tokens, raise the student server’s `--context-length` to cover both.
 
 Distilling a smaller student (`Qwen3-1.7B`, torchtitan flavor `1.7B`) from `Qwen3-8B` with the same one-host layout,
-`--async-train`, and a 16,384-token eval response cap (zero eval truncation) shows a ~2.5x larger KL signal and
+`--async-train`, and a requested 16,384-token eval limit (no observed truncation) shows a ~2.5x larger KL signal and
 monotonic AIME improvement over 100 rollouts:
 
 | Metric | Qwen3-1.7B ← Qwen3-8B (`--async-train`) |
