@@ -1,3 +1,4 @@
+# doc-dev: docs/developer/ci/executors/spur.md
 name: CI Job (ROCm)
 
 on:

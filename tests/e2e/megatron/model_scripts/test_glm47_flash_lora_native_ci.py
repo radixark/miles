@@ -10,13 +10,13 @@ from tests.ci.ci_register import register_cuda_ci, register_rocm_ci
 # logprob agreement at abs_tol 0.03, step-0 ppo_kl).
 
 register_cuda_ci(
-    est_time=700, suite="stage-c-8-gpu-h200", labels=["megatron", "model-scripts", "lora"], hardware=["hopper"]
+    est_time=600, suite="stage-c-8-gpu-h200", labels=["megatron", "model-scripts", "lora"], hardware=["hopper"]
 )
 register_rocm_ci(est_time=1000, suite="stage-c-8-gpu-mi350", labels=["megatron", "model-scripts", "lora"])
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         model_name="GLM-4.7-Flash",
         model_dir="/root/models",
         num_nodes=1,

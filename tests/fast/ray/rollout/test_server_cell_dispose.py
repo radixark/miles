@@ -4,12 +4,21 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
-from tests.fast.ray.rollout.conftest import make_args
+from tests.fast.ray.rollout.conftest import make_args, make_serving_registry, track_server_cell
 
 from miles.ray.rollout import server_cell as server_cell_module
-from miles.ray.rollout.cell_state import CellAddrInfo, StateDisposed, StateServing
+from miles.ray.rollout.cell_state import (
+    CellAddrInfo,
+    StateDisposed,
+    StateInitializing,
+    StatePendingWeights,
+    StateServing,
+    StateUninitialized,
+)
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
+from miles.router.dynamo.serving_registry import DynamoServingRegistry
 from miles.utils import retry_utils
 
 
@@ -40,6 +49,7 @@ def _make_meta(*, needs_offload: bool = False) -> ServerCellMetadata:
         worker_name="inference-engine-0-0-0-0",
         needs_offload=needs_offload,
         update_weights=True,
+        health_check_timeout_seconds=20,
         workers_hash="pseudo-hash-0",
     )
 
@@ -53,7 +63,7 @@ def _make_cell(*, router_api_client: MagicMock, needs_offload: bool = False, **a
     return ServerCell(
         args=make_args(num_gpus_per_node=8, **args_overrides),
         meta=_make_meta(needs_offload=needs_offload),
-        router_api_client=router_api_client,
+        serving_registry=make_serving_registry(router_api_client),
         provider=_StubProvider(),
     )
 
@@ -169,4 +179,88 @@ class TestServerCellRegisterRobustness:
 
         await asyncio.wait_for(cell.dispose(), timeout=5.0)
 
+        assert isinstance(cell._state, StateDisposed)
+
+
+def _make_dynamo_cell(*, debug_rollout_only=False, update_weights=True):
+    cell = track_server_cell(
+        _make_cell(
+            router_api_client=_make_router_api_client(),
+            debug_rollout_only=debug_rollout_only,
+            check_weight_update_equal=False,
+            ft_components=[],
+        )
+    )
+    cell.meta = cell.meta.model_copy(update={"update_weights": update_weights})
+    registry = DynamoServingRegistry(
+        provider=AsyncMock(),
+        worker_name=cell.meta.worker_name,
+        api_key=None,
+        timeout_seconds=1,
+        require_trainer_version=False,
+    )
+    cell.serving_registry = registry
+    cell._state = StateInitializing(
+        addr_info=CellAddrInfo(server_url="http://engine:8000", bootstrap_port=None, gate_url=None),
+        start_time=0,
+    )
+    return cell, registry
+
+
+@pytest.mark.usefixtures("dispose_tracked_server_cells")
+class TestDynamoInitializingDisposal:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["frozen", "debug-rollout-only"])
+    @pytest.mark.parametrize("disposal_failures", [0, 1])
+    async def test_dispose_retries_uncertain_initial_admission(self, monkeypatch, mode, disposal_failures):
+        cell, registry = _make_dynamo_cell(
+            debug_rollout_only=mode == "debug-rollout-only",
+            update_weights=mode != "frozen",
+        )
+        cell._probe_startup_health = AsyncMock(return_value=True)
+        monkeypatch.setattr(
+            "miles.router.dynamo.serving_registry.SGLangApiClient.get_weight_version",
+            AsyncMock(return_value="5"),
+        )
+        published = False
+        withdrawals = 0
+
+        async def change_admission(*, admit, expected_version=None):
+            nonlocal published, withdrawals
+            if admit:
+                published = True
+                raise httpx.ReadError("admit response lost after publication")
+            withdrawals += 1
+            if withdrawals <= 1 + disposal_failures:
+                raise httpx.ConnectError("withdrawal temporarily unavailable")
+            published = False
+
+        registry._change_admission = AsyncMock(side_effect=change_admission)
+        with pytest.raises(httpx.ReadError, match="admit response lost"):
+            await cell._tick_when_initializing()
+        assert isinstance(cell._state, StateInitializing)
+        assert published
+
+        await cell.dispose()
+
+        assert not published
+        assert isinstance(cell._state, StateDisposed)
+        assert [call.kwargs["admit"] for call in registry._change_admission.await_args_list] == (
+            [True] + [False] * (2 + disposal_failures)
+        )
+        assert not registry.needs_cleanup
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", [StateUninitialized, StateInitializing, StatePendingWeights])
+    async def test_never_attempted_admission_needs_no_disposal_rpc(self, state):
+        cell, registry = _make_dynamo_cell()
+        if state is StateUninitialized:
+            cell._state = StateUninitialized()
+        elif state is StatePendingWeights:
+            cell._state = StatePendingWeights(addr_info=cell._state.addr_info)
+        registry._change_admission = AsyncMock(side_effect=AssertionError("no admission was attempted"))
+
+        await cell.dispose()
+
+        registry._change_admission.assert_not_awaited()
         assert isinstance(cell._state, StateDisposed)

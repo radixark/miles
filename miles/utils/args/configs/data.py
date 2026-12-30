@@ -142,6 +142,15 @@ class DataConfig(BaseConfig):
             "is not a file path yet is written here."
         ),
     ] = None
+    inline_media: A[
+        bool,
+        Arg(
+            help="Token space only: carry media as base64 data URLs in engine requests and samples instead of "
+            "shared file paths, for setups where Miles, the SGLang engines and the trainer ranks share no "
+            "filesystem. Data URLs pass through as sent, with line breaks removed; other sources, file paths "
+            "included, are read and inlined. Excludes --shared-media-dir."
+        ),
+    ] = False
     metadata_key: A[str, Arg(help="JSON dataset key")] = "metadata"
     tool_key: A[
         str,
@@ -207,8 +216,8 @@ class DataConfig(BaseConfig):
         Arg(
             help=(
                 "Train the trailing rollouts that don't fill a whole global_batch_size step as one "
-                "smaller final step instead of dropping them (rollout-side schedule + dynamic batch "
-                "size only). Loss normalization and the LR scheduler use the true per-step count."
+                "smaller final step instead of dropping them (Megatron with rollout-side scheduling and "
+                "dynamic batch size only). Loss normalization and the LR scheduler use the true per-step count."
             )
         ),
     ] = False

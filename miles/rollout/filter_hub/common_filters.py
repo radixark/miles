@@ -71,6 +71,9 @@ def group_weight_version_stats(group: Group) -> GroupWeightVersionStats:
 def apply_preput_filters(
     args: Namespace, dynamic_filter, samples: Group, *, metric_gatherer: MetricGatherer | None = None, **kwargs
 ) -> FilterOutput:
+    if metric_gatherer is not None:
+        # Before the aborted filter, which drops a refused session's group.
+        metric_gatherer.on_forcing_refusals(samples)
     output = apply_aborted_filter(args, samples, **kwargs)
     if not output.keep:
         return output

@@ -60,8 +60,10 @@ class FakeProvider:
         start_delay: float = 0.0,
         handle_effect: str | Exception = "return",
         unserved_workers: tuple[str, ...] = (),
+        hosted_cell_ids: tuple[str, ...] = (),
     ) -> None:
         self._infos = infos
+        self._hosted_cell_ids = hosted_cell_ids
         self._start_delay = start_delay
         self._handle_effect = handle_effect
         self._unserved_workers = unserved_workers
@@ -95,6 +97,9 @@ class FakeProvider:
 
     def cell_info(self, cell_id: str) -> CellInfo | None:
         return self._infos.get(cell_id)
+
+    def is_hosted_cell(self, cell_id: str) -> bool:
+        return cell_id in self._hosted_cell_ids
 
     def pod_names_of_cell(self, cell_id: str) -> list[str]:
         info = self._infos.get(cell_id)
@@ -281,6 +286,18 @@ class TestSuspend:
         """There is nothing to delete, and silently succeeding would report a heal that never happened."""
         with pytest.raises(AssertionError, match="no pods"):
             asyncio.run(_operations({}).suspend(cell_id="trainer-engine-actor-0"))
+
+    def test_refuses_an_engine_cell_hosted_in_trainer_pods(self, deleted):
+        """Its pods are the trainer's, so deleting them to heal one engine would take the trainer down too."""
+        provider = FakeProvider(
+            {"engine-0": _info(cell_id="engine-0", workers=("trainer-pod",))}, hosted_cell_ids=("engine-0",)
+        )
+        operations = KubernetesCellOperations(provider=provider, namespace="rl")
+
+        with pytest.raises(AssertionError, match="colocated trainer cell"):
+            asyncio.run(operations.suspend(cell_id="engine-0"))
+
+        assert deleted == []
 
 
 class TestDeletePods:
