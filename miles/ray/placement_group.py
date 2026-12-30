@@ -531,7 +531,6 @@ class PendingWeightUpdate:
         output: WeightUpdateOutput,
         rollout_id: int | None,
         trainer_model_id: str | None,
-        replay_checkpoint_dir: str | None,
     ) -> None:
         self._args = args
         self._actor_model = actor_model
@@ -541,7 +540,6 @@ class PendingWeightUpdate:
         self._output = output
         self._rollout_id = rollout_id
         self._trainer_model_id = trainer_model_id
-        self._replay_checkpoint_dir = replay_checkpoint_dir
         self._settle_task: asyncio.Task[None] | None = None
 
     @property
@@ -549,8 +547,6 @@ class PendingWeightUpdate:
         return self._settle_task is not None and self._settle_task.done()
 
     async def abort(self) -> None:
-        if self._replay_checkpoint_dir is not None:
-            shutil.rmtree(self._replay_checkpoint_dir, ignore_errors=True)
         await self._inference_controller.abort_update_weights()
 
     async def _run_settle(self) -> None:
@@ -567,7 +563,7 @@ class PendingWeightUpdate:
             output=self._output,
             rollout_id=self._rollout_id,
             trainer_model_id=self._trainer_model_id,
-            replay_checkpoint_dir=self._replay_checkpoint_dir,
+            replay_checkpoint_dir=None,
         )
 
     async def settle(self) -> None:
@@ -670,7 +666,6 @@ async def start_update_weights(
             output=output,
             rollout_id=rollout_id,
             trainer_model_id=trainer_model_id,
-            replay_checkpoint_dir=replay_checkpoint_dir,
         )
     await _finalize_update_weights(
         args,
@@ -709,7 +704,8 @@ async def update_weights(
             await actor_model.wait_pending_weight_update()
         except Exception:
             logger.exception("Failed to drain pending background weight update before aborting")
-        await pending.abort()
+        finally:
+            await pending.abort()
         raise RuntimeError(
             "Background weight updates are only supported by train_async.py; "
             "disable background sync or use train_async.py"

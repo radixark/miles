@@ -1447,6 +1447,13 @@ class TestUpdateWeights:
         assert order == ["wait_pending_weight_update", "abort_update_weights"]
         controller.end_update_weights.assert_not_awaited()
 
+        # Cancellation (BaseException) during drain must still abort the update window.
+        controller.abort_update_weights.reset_mock()
+        actor_model.wait_pending_weight_update = AsyncMock(side_effect=asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
+            await update_weights(self._args(), actor_model, rollout_executor, controller, rollout_id=1)
+        controller.abort_update_weights.assert_awaited_once_with()
+
     async def test_receipt_is_forwarded_to_end_update_weights_even_when_cell_fails(self):
         from miles.ray.placement_group import start_update_weights
 
