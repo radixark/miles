@@ -2,10 +2,13 @@
 
 from collections.abc import Mapping, Sequence
 
+import torch
+
 from miles.backends.training_utils.data.token_space_media_process import resolved_media_items
 from miles.backends.training_utils.data.trie.layout import TriePackedLayout, pack_trie_row, trie_logits_to_keep
 from miles.backends.training_utils.data.trie.media import trie_media_inputs, trie_packing_keys
 from miles.platforms import current_platform
+from miles.utils.media_refs import has_media
 from miles.utils.output_store.plan import is_segments_column
 from miles.utils.types import RolloutBatch
 
@@ -69,3 +72,21 @@ def trie_sample_fields(rollout_data: RolloutBatch) -> dict[str, list]:
         tokens = rollout_data["tokens"]
         fields["trie_packing_keys"] = trie_packing_keys(tokens, media=media, routed_experts=routed_experts)
     return fields
+
+
+def trie_schedule_keys(data: Mapping[str, Sequence]) -> Sequence[Sequence[int]]:
+    """Rollout-side packing keys for ``build_dp_schedule``: incorporate inline rollout routing when present, and give
+    each sample with unprocessed media a unique root key so budgeting does not assume sharing before the trainer
+    hashes processed media."""
+    schedule_tokens: Sequence[Sequence[int]] = data["tokens"]
+    if "rollout_routed_experts" in data:
+        schedule_tokens = trie_packing_keys(
+            [torch.as_tensor(row) for row in schedule_tokens],
+            routed_experts=[torch.as_tensor(row) for row in data["rollout_routed_experts"]],
+        )
+    if "multimodal_inputs" in data:
+        schedule_tokens = [
+            [-1 - i, *row[1:]] if has_media(media) else row
+            for i, (row, media) in enumerate(zip(schedule_tokens, data["multimodal_inputs"], strict=True))
+        ]
+    return schedule_tokens
