@@ -267,7 +267,7 @@ class _FakeRolloutApi:
         speculative_args: dict | None = None,
         draft_shares_target_weights: bool = True,
         unreachable: bool = False,
-        transport: str = "mooncake",
+        transport: str | None = "mooncake",
     ) -> None:
         self.unreachable = unreachable
         self.request_failures: dict[str, Exception] = {}
@@ -301,10 +301,11 @@ class _FakeRolloutApi:
 
     async def get_rank_info(self, rank: int, role: str) -> dict:
         await self._before_request(f"get_rank_info {role}")
-        if self.transport == "nixl":
+        if self.transport is None:
+            transfer_engine_info = None
+        elif self.transport == "nixl":
             transfer_engine_info = {
                 "transport": "nixl",
-                "agent_name": self.session_id(rank, role),
                 "agent_metadata": base64.b64encode(self.session_id(rank, role).encode()).decode("ascii"),
                 "gpu_id": rank,
             }

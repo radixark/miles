@@ -33,7 +33,7 @@ class NativeTransport(Protocol):
     transfer_buffer_device: ClassVar[torch.device]
 
     def connect_peer(self, transfer_engine_info: dict | None) -> str:
-        """Returns the transport peer of the runner that published `transfer_engine_info`, None if it published none."""
+        """Returns the transport peer of the runner that published `transfer_engine_info` (`None` when it published no transfer engine)."""
 
     def remove_peers(self) -> None:
         """Forgets every peer `connect_peer` returned."""

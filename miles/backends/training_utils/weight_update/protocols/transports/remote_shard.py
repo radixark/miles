@@ -83,7 +83,11 @@ def assert_tensors_fit(remote_shard: RemoteShard, tensors_by_name: dict[str, tor
 
 
 def assert_published_for(transport_name: str, transfer_engine_info: dict | None) -> None:
-    published_transport = None if transfer_engine_info is None else transfer_engine_info["transport"]
+    if transfer_engine_info is None:
+        raise AssertionError(
+            f"a rollout engine rank publishes no transfer engine, but --p2p-transport is {transport_name}"
+        )
+    published_transport = transfer_engine_info["transport"]
     assert published_transport == transport_name, (
         f"a rollout engine rank publishes its weights for {published_transport}, but --p2p-transport is "
         f"{transport_name}"
@@ -100,6 +104,11 @@ def _query_remote_shard(
     rank_info = cell_updater.submit_client_call("get_rank_info", rank=rollout_engine_rank, role=runner_role).result()
     if rank_info is None:
         return None
+    weight_locations = rank_info["weight_locations"]
+    assert weight_locations is not None, (
+        f"the {runner_role} of rollout engine {rollout_engine_ind} rank {rollout_engine_rank} "
+        "published no weight_locations in /rank_info"
+    )
     return RemoteShard(
         cell_id=cell_updater.cell_id,
         rollout_engine_ind=rollout_engine_ind,
@@ -107,6 +116,6 @@ def _query_remote_shard(
         runner_role=runner_role,
         transport_peer=connect_peer(rank_info["transfer_engine_info"]),
         weight_locations_by_name={
-            name: RemoteWeightLocation(*location) for name, location in rank_info["weight_locations"].items()
+            name: RemoteWeightLocation(*location) for name, location in weight_locations.items()
         },
     )

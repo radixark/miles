@@ -141,9 +141,14 @@ def _query_config(
     rank_info = cell_updater.submit_client_call("get_rank_info", rank=rollout_engine_rank, role=runner_role).result()
     if rank_info is None or (server_args := _query_server_args(cell_updater)) is None:
         return None
+    parallelism_config = rank_info["parallelism_config"]
+    assert parallelism_config is not None, (
+        f"the {runner_role} of cell {cell_updater.cell_id} rank {rollout_engine_rank} "
+        "published no parallelism_config in /rank_info"
+    )
     return RolloutEngineRankConfig(
         runner_role=runner_role,
-        parallelism=RankParallelismConfig.from_dict(rank_info["parallelism_config"]),
+        parallelism=RankParallelismConfig.from_dict(parallelism_config),
         server_args=server_args,
     )
 
