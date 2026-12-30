@@ -1626,6 +1626,40 @@ class TestAiohttpRolloutClient:
             bg._thread.join(timeout=5.0)
             bg.loop.close()
 
+    @pytest.mark.parametrize("foreign_first", [False, True], ids=["local-failure", "foreign-failure"])
+    async def test_close_rollout_clients_continues_after_failure(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, foreign_first: bool
+    ) -> None:
+        from miles.utils.async_utils import AsyncLoopThread
+
+        attempts = []
+
+        async def fail_close() -> None:
+            attempts.append(asyncio.get_running_loop())
+            raise OSError("simulated close failure")
+
+        async def close_next() -> None:
+            attempts.append(asyncio.get_running_loop())
+
+        local = asyncio.get_running_loop()
+        bg = AsyncLoopThread()
+        try:
+            await asyncio.wrap_future(bg.submit(asyncio.sleep(0)))
+            first, second = (bg.loop, local) if foreign_first else (local, bg.loop)
+            clients = {first: SimpleNamespace(aclose=fail_close), second: SimpleNamespace(aclose=close_next)}
+            monkeypatch.setattr(http_utils, "_http_clients", clients)
+
+            await http_utils.close_rollout_clients()
+
+            assert attempts == [first, second]
+            assert not clients
+            assert "Failed to close rollout HTTP client" in caplog.text
+            assert "simulated close failure" in caplog.text
+        finally:
+            bg.loop.call_soon_threadsafe(bg.loop.stop)
+            bg._thread.join(timeout=5.0)
+            bg.loop.close()
+
     async def test_post_large_json_uses_orjson_and_preserves_fallbacks(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """_AiohttpResponse integrates with _decode_response_json across orjson, BOM, text, and invalid-UTF-8 paths."""
         threshold = http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES

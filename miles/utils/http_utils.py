@@ -822,25 +822,30 @@ async def close_rollout_clients() -> None:
     actor's own RPC loop, so each entry is closed on its owning loop: awaited directly when it
     belongs to the current loop, scheduled via ``run_coroutine_threadsafe`` when its loop is still
     running on another thread, and dropped if the loop is already closed or no longer running.
+    Log individual close failures so the remaining clients still get a chance to close.
     """
     current_loop = asyncio.get_running_loop()
     entries = list(_http_clients.items())
     _http_clients.clear()
     for loop, client in entries:
-        if loop is current_loop:
-            await client.aclose()
-        elif loop.is_running():
-            coro = client.aclose()
-            try:
-                future = asyncio.run_coroutine_threadsafe(coro, loop)
-            except RuntimeError:
-                coro.close()
-                continue
-            try:
+        try:
+            if loop is current_loop:
+                await client.aclose()
+            elif loop.is_running():
+                coro = client.aclose()
+                try:
+                    future = asyncio.run_coroutine_threadsafe(coro, loop)
+                except Exception:
+                    # The loop may have closed before accepting the coroutine.
+                    coro.close()
+                    raise
                 await asyncio.wait_for(asyncio.wrap_future(future), timeout=5.0)
-            except (RuntimeError, TimeoutError):
-                logger.warning("Failed to close rollout HTTP client on foreign event loop", exc_info=True)
-        # Loops that are closed or no longer running cannot schedule aclose(); drop the reference.
+        except Exception:
+            logger.warning(
+                "Failed to close rollout HTTP client on %s event loop",
+                "current" if loop is current_loop else "foreign",
+                exc_info=True,
+            )
 
 
 # TODO may generalize the name since it now contains http DELETE/GET etc (with retries and remote-execution)
