@@ -5,9 +5,14 @@ from collections.abc import Callable, Mapping
 
 import torch
 import zmq
+from sglang.srt.utils import MultiprocessingSerializer
 from sglang.srt.weight_sync.colocated_param_bytes import Ack, Closed, End, Hello, Shared, Write
 
-from miles.backends.megatron_utils.sglang import MultiprocessingSerializer, monkey_patch_torch_reductions
+try:
+    from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+except ImportError:
+    from sglang.srt.patch_torch import monkey_patch_torch_reductions
+
 from miles.backends.training_utils.weight_update.protocols.transports.remote_shard import RemoteShard
 
 

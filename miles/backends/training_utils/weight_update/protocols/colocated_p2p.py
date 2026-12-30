@@ -94,15 +94,20 @@ class UpdateWeightFromColocatedP2P(UpdateWeightP2P):
                 for cell_updater in self.cell_updaters_of_cell_id.values()
             ]
         if self.is_sender:
-            self._local_pull_transport.begin_session(
-                expected_names_by_role={
-                    runner_sender.runner_role: frozenset(
-                        runner_sender.model_replicas.hf_name_mapping.hf_names_by_param_name
-                    )
-                    for runner_sender in self._runner_senders
-                },
-                stop_waiting=lambda: any(pull_op.done() for pull_op in self._pull_ops),
-            )
+            try:
+                self._local_pull_transport.begin_session(
+                    expected_names_by_role={
+                        runner_sender.runner_role: frozenset(
+                            runner_sender.model_replicas.hf_name_mapping.hf_names_by_param_name
+                        )
+                        for runner_sender in self._runner_senders
+                    },
+                    stop_waiting=lambda: any(pull_op.done() for pull_op in self._pull_ops),
+                )
+            except BaseException:
+                if done_ops := [pull_op for pull_op in self._pull_ops if pull_op.done()]:
+                    check_weight_sync_results(async_utils.wait_futures(done_ops), is_lora=False)
+                raise
 
     def after_base_weights(self) -> None:
         """Wait for every write, tell the engine rank the stream ended, and on the driver surface every engine's
@@ -118,6 +123,7 @@ class UpdateWeightFromColocatedP2P(UpdateWeightP2P):
         if self._transfer_buffers is not None:
             self._transfer_buffers.release()
             self._transfer_buffers = None
+        torch.cuda.ipc_collect()
         torch.cuda.empty_cache()
 
     def _gather_hf_name_route(self) -> HfNameRoute:
@@ -134,9 +140,12 @@ class UpdateWeightFromColocatedP2P(UpdateWeightP2P):
         self,
         parallel_state: ParallelState,
         placement: WeightUpdatePlacement,
-        engine_gpu_counts: Sequence[int],
-        engine_gpu_offsets: Sequence[int],
+        engine_gpu_counts: Sequence[int] | None,
+        engine_gpu_offsets: Sequence[int] | None,
     ) -> list[RolloutEngineRankAssignment]:
+        assert (
+            engine_gpu_counts is not None and engine_gpu_offsets is not None
+        ), "colocated p2p weight update requires engine_gpu_counts and engine_gpu_offsets"
         trainer_world_size = dist.get_world_size()
         assert all(
             gpu_offset + gpu_count <= trainer_world_size

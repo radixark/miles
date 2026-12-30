@@ -1975,7 +1975,9 @@ def miles_validate_args(args):
     ):
         args.check_weight_update_equal = True
     if args.check_weight_transfer_checksum is None:
-        args.check_weight_transfer_checksum = args.ci_test
+        args.check_weight_transfer_checksum = args.ci_test and not (
+            args.colocate and args.update_weight_transfer_mode == "p2p"
+        )
 
     if args.check_weight_update_selector is None:
         # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites
@@ -2024,7 +2026,15 @@ def miles_validate_args(args):
                 "colocated p2p pulls from the trainer rank on the engine's own GPU; "
                 "eval engines on extra GPUs have none"
             )
-        assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p (RDMA) weight transfer."
+            assert not args.check_weight_transfer_checksum, (
+                "--check-weight-transfer-checksum is not supported with colocated p2p (its buffers live on GPU "
+                "and the engine stays in the pull loop for the whole stream); use --check-weight-update-equal instead"
+            )
+            assert args.kubernetes_colocate_mode != KubernetesColocateMode.PAIRING.value, (
+                "colocated p2p communicates over a node-local Unix socket and requires trainer and engine "
+                f"in the same pod (not --kubernetes-colocate-mode {KubernetesColocateMode.PAIRING.value})"
+            )
+        assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p weight transfer."
 
     if args.update_weight_transfer_mode == "disk-delta":
         assert not args.colocate, (
