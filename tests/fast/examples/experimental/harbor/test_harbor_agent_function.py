@@ -136,6 +136,8 @@ def tasks_dir(tmp_path, monkeypatch):
     monkeypatch.delenv("HARBOR_ENV_KWARGS", raising=False)
     monkeypatch.delenv("HARBOR_CPU_ENFORCEMENT_POLICY", raising=False)
     monkeypatch.delenv("HARBOR_MEMORY_ENFORCEMENT_POLICY", raising=False)
+    monkeypatch.delenv("HARBOR_MAX_SEQ_LEN", raising=False)
+    monkeypatch.delenv("AGENT_MAX_INPUT_TOKENS", raising=False)
     return tmp_path
 
 
@@ -270,8 +272,31 @@ def test_mini_swe_agent_binding_hands_the_session_url_through_openai_env(tasks_d
     assert cfg.agent.env["OPENAI_API_BASE"] == "http://s/v1"
     assert cfg.agent.env["MSWEA_COST_TRACKING"] == "ignore_errors"
     assert cfg.agent.kwargs["max_seq_len"] == 4096
+    assert cfg.agent.kwargs["config"] == {"model": {"context_window": 4096}}
     assert cfg.agent.kwargs["model_info"]["max_output_tokens"] == 8192
     assert cfg.task.path.name == "task-1"
+
+
+@pytest.mark.parametrize(
+    ("metadata_extra", "env", "expected_context_window"),
+    [
+        ({}, {}, 32768),
+        ({}, {"AGENT_MAX_INPUT_TOKENS": "16384"}, 16384),
+        ({}, {"HARBOR_MAX_SEQ_LEN": "49152", "AGENT_MAX_INPUT_TOKENS": "16384"}, 49152),
+        ({"max_seq_len": 65536}, {"AGENT_MAX_INPUT_TOKENS": "16384"}, 65536),
+    ],
+    ids=["default", "agent-max-input-tokens", "harbor-max-seq-len", "metadata-max-seq-len"],
+)
+def test_mini_swe_agent_sets_context_window(tasks_dir, monkeypatch, metadata_extra, env, expected_context_window):
+    """mini-swe-agent v3 fails every turn without model.context_window for unregistered models."""
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    cfg = haf.build_trial_config(
+        {"instance_id": "task-1", "agent_name": "mini-swe-agent", **metadata_extra},
+        "http://s/v1",
+        {},
+    )
+    assert cfg.agent.kwargs["config"] == {"model": {"context_window": expected_context_window}}
 
 
 def test_terminus_2_binding_aborts_on_truncation_and_carries_sampling_params(tasks_dir, monkeypatch):
@@ -514,6 +539,7 @@ def test_preflight_sends_no_e2b_request_for_other_backends(tasks_dir, fake_e2b, 
         ({"HARBOR_ENV_KWARGS": "{not json"}, "Expecting property name"),
         # read only by the harnesses with a turn cap, so only a check under each harness catches it
         ({"HARBOR_AGENT_MAX_ITERATIONS": "ten"}, "invalid literal"),
+        ({"AGENT_MAX_INPUT_TOKENS": "0"}, "AGENT_MAX_INPUT_TOKENS must be a positive integer"),
     ],
 )
 def test_preflight_fails_a_setup_every_trial_would_fail_on(tasks_dir, monkeypatch, env, error):
