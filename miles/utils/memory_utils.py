@@ -1,3 +1,4 @@
+import ctypes
 import gc
 import logging
 
@@ -13,6 +14,14 @@ def clear_memory(clear_host_memory: bool = False):
     torch.accelerator.empty_cache()
     if clear_host_memory:
         torch._C._host_emptyCache()
+        _return_freed_heap_pages()
+
+
+def _return_freed_heap_pages() -> None:
+    """glibc keeps the pages of small freed allocations, so host RSS stays high until they are trimmed."""
+    malloc_trim = getattr(ctypes.CDLL(None), "malloc_trim", None)  # config-access-exempt: only glibc has it
+    if malloc_trim is not None:
+        malloc_trim(0)
 
 
 def available_memory():
