@@ -103,7 +103,6 @@ class _Recorder:
 
 def _args(replay_dir):
     return SimpleNamespace(
-        run_uuid=None,
         check_weight_update_replay_dir=None if replay_dir is None else str(replay_dir),
         log_inference_engine_weight_checksums=False,
     )

@@ -21,6 +21,7 @@ from miles.utils.args.runtime_base import BaseLeafConfig
 from miles.utils.function_registry import load_function
 
 if TYPE_CHECKING:
+    from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
     from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
     from miles.backends.training_utils.weight_update.weights_export import EngineWeightsWriter
 
@@ -87,7 +88,7 @@ class WeightTransferProtocol(ABC):
     def wait_pending_sync(self) -> None:  # noqa: B027 — optional hook
         """Wait for any background weight transfer started by this protocol."""
 
-    def iteration_options(self, iterator: object, *, exporting: bool) -> dict[str, bool]:
+    def iteration_options(self, iterator: "HfWeightIteratorBase", *, exporting: bool) -> dict[str, bool]:
         """Extra HF iterator options for this round. By default every base tensor participates."""
         return {}
 

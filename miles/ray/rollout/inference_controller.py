@@ -68,6 +68,8 @@ class InferenceController:
         self._watcher_disposers: list[StopWatchFn] = []
         self._ticker: SimpleTicker | None = None
         self._engine_topology_reporter = EngineTopologyReporter()
+        self._published_protocol_receipts: dict[tuple[str | None, str], object] = {}
+        self._active_weight_update_key: tuple[str | None, str] | None = None
 
     @lock_exempt
     @init_once
@@ -247,8 +249,10 @@ class InferenceController:
         await self._health_monitoring_pause(model_id)
         await self._ensure_cells_ready(model_id=model_id)
 
+        update_key = (model_id, receiver_pool)
         srv = self._get_updatable_server(model_id=model_id, receiver_pool=receiver_pool)
         if not srv:
+            self._active_weight_update_key = update_key
             return UpdatableEngines(
                 rollout_engines=[],
                 engine_gpu_counts=[],
@@ -256,9 +260,11 @@ class InferenceController:
                 engine_cell_ids=[],
                 snapshot_cell_id_to_hashes={},
                 receiver_pool=receiver_pool,
+                published_protocol_receipt=self._published_protocol_receipts.get(update_key),
             )
 
         await srv.prepare_weight_update()
+        self._active_weight_update_key = update_key
         return UpdatableEngines(
             rollout_engines=srv.api_clients,
             engine_gpu_counts=srv.engine_gpu_counts,
@@ -269,6 +275,7 @@ class InferenceController:
             },
             receiver_pool=receiver_pool,
             engine_worker_types=srv.engine_worker_types,
+            published_protocol_receipt=self._published_protocol_receipts.get(update_key),
             kv_offloaded_cell_ids=frozenset(
                 cell_id for cell_id, cell in srv.normal_server_cells.items() if self.args.colocate and cell.kv_released
             ),
@@ -276,6 +283,9 @@ class InferenceController:
 
     @lock_exempt
     async def abort_update_weights(self) -> None:
+        update_key, self._active_weight_update_key = self._active_weight_update_key, None
+        if update_key is not None:
+            self._published_protocol_receipts.pop(update_key, None)
         self.context_lock.release_if_detached()
 
     @releases_lock
@@ -288,55 +298,69 @@ class InferenceController:
         weight_version: str | None = None,
         replay_checkpoint_dir: str | None = None,
         replay_weight_version: str | None = None,
+        published_protocol_receipt: object | None = None,
     ) -> list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure:
-        updated_cell_ids = sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids))
-        if replay_checkpoint_dir is not None:
-            assert replay_weight_version is not None
-            async with asyncio.timeout(self.args.check_weight_update_replay_timeout):
-                await self._check_weight_update_replay(
-                    model_id=checksum_model_id,
-                    cell_ids=updated_cell_ids,
-                    checkpoint_dir=replay_checkpoint_dir,
-                    weight_version=replay_weight_version,
-                )
-
-        checksum_results: list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure = []
-        if collect_checksums:
-            try:
-                async with asyncio.timeout(self.args.update_weight_engine_request_timeout):
-                    checksum_results = await self._collect_update_checksums(
-                        model_id=checksum_model_id, cell_ids=updated_cell_ids
+        update_key, self._active_weight_update_key = self._active_weight_update_key, None
+        try:
+            updated_cell_ids = sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids))
+            if replay_checkpoint_dir is not None:
+                assert replay_weight_version is not None
+                async with asyncio.timeout(self.args.check_weight_update_replay_timeout):
+                    await self._check_weight_update_replay(
+                        model_id=checksum_model_id,
+                        cell_ids=updated_cell_ids,
+                        checkpoint_dir=replay_checkpoint_dir,
+                        weight_version=replay_weight_version,
                     )
-            except Exception as error:
-                logger.exception("Could not collect inference engine checksum observation")
-                checksum_results = ChecksumCollectionFailure(reason=repr(error))
 
-        cells = [
-            (cell_id, cell)
-            for srv in self.servers.values()
-            for cell_id, cell in srv.all_server_cells.items()
-            if cell_id in snapshot_cell_id_to_hashes and snapshot_cell_id_to_hashes[cell_id] == cell.meta.workers_hash
-        ]
-
-        async def finish_cell(cell_id: str, cell: ServerCell) -> None:
-            if cell_id in failed_cell_ids:
-                await cell.mark_errored()
-            elif cell.is_pending_weights:
+            checksum_results: list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure = []
+            if collect_checksums:
                 try:
-                    await cell.mark_weights_ready(weight_version=weight_version)
-                except BaseException as error:
-                    try:
-                        await cell.mark_errored()
-                    except Exception as cleanup_error:
-                        error.add_note(
-                            f"Cleaning up cell {cell_id} after admission failure also failed: {cleanup_error!r}"
+                    async with asyncio.timeout(self.args.update_weight_engine_request_timeout):
+                        checksum_results = await self._collect_update_checksums(
+                            model_id=checksum_model_id, cell_ids=updated_cell_ids
                         )
-                    raise
+                except Exception as error:
+                    logger.exception("Could not collect inference engine checksum observation")
+                    checksum_results = ChecksumCollectionFailure(reason=repr(error))
 
-        await async_utils.gather_and_raise_first(
-            [finish_cell(cell_id, cell) for cell_id, cell in cells],
-            describe_failure=lambda index: f"Completing weight update for cell {cells[index][0]} failed",
-        )
+            cells = [
+                (cell_id, cell)
+                for srv in self.servers.values()
+                for cell_id, cell in srv.all_server_cells.items()
+                if cell_id in snapshot_cell_id_to_hashes
+                and snapshot_cell_id_to_hashes[cell_id] == cell.meta.workers_hash
+            ]
+
+            async def finish_cell(cell_id: str, cell: ServerCell) -> None:
+                if cell_id in failed_cell_ids:
+                    await cell.mark_errored()
+                elif cell.is_pending_weights:
+                    try:
+                        await cell.mark_weights_ready(weight_version=weight_version)
+                    except BaseException as error:
+                        try:
+                            await cell.mark_errored()
+                        except Exception as cleanup_error:
+                            error.add_note(
+                                f"Cleaning up cell {cell_id} after admission failure also failed: {cleanup_error!r}"
+                            )
+                        raise
+
+            await async_utils.gather_and_raise_first(
+                [finish_cell(cell_id, cell) for cell_id, cell in cells],
+                describe_failure=lambda index: f"Completing weight update for cell {cells[index][0]} failed",
+            )
+        except BaseException:
+            if update_key is not None:
+                self._published_protocol_receipts.pop(update_key, None)
+            raise
+
+        if update_key is not None:
+            if published_protocol_receipt is not None and weight_version is not None and not failed_cell_ids:
+                self._published_protocol_receipts[update_key] = published_protocol_receipt
+            else:
+                self._published_protocol_receipts.pop(update_key, None)
 
         return checksum_results
 

@@ -2089,3 +2089,94 @@ class TestAdmissionUpdateCompletion:
             await controller.start_update_weights()
         assert server.engine_cells_calls == 0
         assert not controller.context_lock.locked
+
+    @pytest.mark.asyncio
+    async def test_published_protocol_receipt_is_scoped_and_cleared_on_abort_or_failure(self):
+        actor_cell = _FakeUpdatableCell("hash-a")
+        other_cell = _FakeUpdatableCell("hash-b")
+        controller = _make_controller(
+            {
+                "actor": _RecordingServer({"a": actor_cell}, update_weights=True),
+                "other": _RecordingServer({"b": other_cell}, update_weights=True),
+            }
+        )
+        receipt_a = {"attempt": "a1", "version": 1}
+
+        info = await controller.start_update_weights(model_id="actor")
+        assert info.published_protocol_receipt is None
+        await controller.end_update_weights(
+            info.snapshot_cell_id_to_hashes,
+            failed_cell_ids=[],
+            weight_version="1",
+            published_protocol_receipt=receipt_a,
+        )
+
+        # Persisted for the same (model_id, receiver_pool), isolated from other models.
+        info_a2 = await controller.start_update_weights(model_id="actor")
+        assert info_a2.published_protocol_receipt == receipt_a
+        await controller.end_update_weights(
+            info_a2.snapshot_cell_id_to_hashes,
+            failed_cell_ids=["a"],
+            weight_version="2",
+            published_protocol_receipt={"attempt": "a2"},
+        )
+        # Failed cell clears the receipt.
+        info_a3 = await controller.start_update_weights(model_id="actor")
+        assert info_a3.published_protocol_receipt is None
+        await controller.end_update_weights(
+            info_a3.snapshot_cell_id_to_hashes,
+            failed_cell_ids=[],
+            weight_version="3",
+            published_protocol_receipt=receipt_a,
+        )
+
+        # weight_version=None clears the receipt.
+        info_a4 = await controller.start_update_weights(model_id="actor")
+        assert info_a4.published_protocol_receipt == receipt_a
+        await controller.end_update_weights(
+            info_a4.snapshot_cell_id_to_hashes,
+            failed_cell_ids=[],
+            weight_version=None,
+            published_protocol_receipt=receipt_a,
+        )
+        info_a5 = await controller.start_update_weights(model_id="actor")
+        assert info_a5.published_protocol_receipt is None
+        await controller.end_update_weights(
+            info_a5.snapshot_cell_id_to_hashes,
+            failed_cell_ids=[],
+            weight_version="4",
+            published_protocol_receipt=receipt_a,
+        )
+
+        # abort_update_weights clears the receipt for the active key.
+        info_a6 = await controller.start_update_weights(model_id="actor")
+        assert info_a6.published_protocol_receipt == receipt_a
+        await controller.abort_update_weights()
+        info_a7 = await controller.start_update_weights(model_id="actor")
+        assert info_a7.published_protocol_receipt is None
+        await controller.end_update_weights(
+            info_a7.snapshot_cell_id_to_hashes,
+            failed_cell_ids=[],
+            weight_version="5",
+            published_protocol_receipt=receipt_a,
+        )
+
+        # Admission failure in end_update_weights clears the receipt.
+        info_a8 = await controller.start_update_weights(model_id="actor")
+        assert info_a8.published_protocol_receipt == receipt_a
+        actor_cell.mark_weights_ready = AsyncMock(side_effect=RuntimeError("admission boom"))
+        with pytest.raises(RuntimeError, match="admission boom"):
+            await controller.end_update_weights(
+                info_a8.snapshot_cell_id_to_hashes,
+                failed_cell_ids=[],
+                weight_version="6",
+                published_protocol_receipt={"attempt": "a8"},
+            )
+        info_a9 = await controller.start_update_weights(model_id="actor")
+        assert info_a9.published_protocol_receipt is None
+        await controller.abort_update_weights()
+
+        # Other model never saw actor's receipt.
+        info_other = await controller.start_update_weights(model_id="other")
+        assert info_other.published_protocol_receipt is None
+        await controller.abort_update_weights()
