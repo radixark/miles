@@ -5,11 +5,11 @@ import os
 import random
 import re
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from miles.ray.rollout.train_data_conversion import split_train_data_by_dp
+from miles.ray.rollout.train_data_conversion import package_dp_shard, plan_dp_split
 from miles.utils import object_store
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.dp_schedule import TrainParallelConfig
@@ -331,14 +331,15 @@ def process_rollout_data(
         if (x := witness_info) is not None:
             raw = {**raw, "seq_witness_ids": x.witness_ids}
         with SampleOwnershipRecorder.suppress_drop_logging():
-            raw = split_train_data_by_dp(args, raw, train_parallel_config=train_parallel_config)
+            split = plan_dp_split(args, raw, train_parallel_config=train_parallel_config)
         if args.enable_sample_ownership_checker:
-            assert sum(len(shard["tokens"]) for shard in raw) == len(
+            assert split.num_rows == len(
                 get_result.value["tokens"]
             ), "Dropping samples during delayed DP splitting is not supported with the sample ownership checker."
         if witness_info is not None:
-            _assert_witness_rows(total_rows=len(get_result.value["tokens"]), shards=raw)
-        rollout_data = raw[dp_rank]
+            _assert_witness_rows(total_rows=len(get_result.value["tokens"]), kept_rows=split.num_rows)
+        # Every rank plans the whole split to find its rows, but packages only its own shard.
+        rollout_data = package_dp_shard(args, raw, split, dp_rank=dp_rank)
     else:
         assert len(rollout_data_ref) == train_parallel_config.dp_size
         assert witness_info is None
@@ -355,8 +356,7 @@ def process_rollout_data(
         raise
 
 
-def _assert_witness_rows(*, total_rows: int, shards: list[dict[str, Any]]) -> None:
-    kept_rows = sum(len(shard["tokens"]) for shard in shards)
+def _assert_witness_rows(*, total_rows: int, kept_rows: int) -> None:
     assert kept_rows == total_rows, (
         f"Witness ids were allocated for every row ({total_rows} rows), but the schedule dropped "
         f"{total_rows - kept_rows} rows; pass --allow-partial-train-step or make the number of distinct "
