@@ -13,8 +13,8 @@ from miles.utils.workers.reconcile.k8s_reflector import KubernetesReflector
 from miles.utils.workers.reconcile.loop import ReconcileLoop
 
 
-def pod_cell(pod: Pod) -> str:
-    return pod.metadata.labels[CELL_LABEL]
+def pod_cell(pod: Pod) -> frozenset[str]:
+    return frozenset({pod.metadata.labels[CELL_LABEL]})
 
 
 class CountingPodApi:

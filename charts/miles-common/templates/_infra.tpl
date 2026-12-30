@@ -63,6 +63,7 @@ env:
 {{- define "miles-common.assertInfraPathsResolve" -}}
 {{- $_ := include "miles-common.volumes" . -}}
 {{- $_ = include "miles-common.volumeMounts" . -}}
+{{- $_ = include "miles-common.shmVolumeMount" . -}}
 {{- $_ = include "miles-common.runsRoot" . -}}
 {{- end }}
 
@@ -100,6 +101,23 @@ persistentVolumeClaim:
 {{- if hasKey . "emptyDir" }}
 emptyDir:
   {{- toYaml (.emptyDir | default dict) | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{- define "miles-common.shmVolume" -}}
+{{- with .Values.infra.devShm -}}
+- name: dev-shm
+  {{- include "miles-common.volumeSource" . | trim | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{- define "miles-common.shmVolumeMount" -}}
+{{- with .Values.infra.devShm -}}
+- name: dev-shm
+  mountPath: {{ .mountPath | quote }}
+  {{- with .subPath }}
+  subPath: {{ include "miles-common.interpolatePath" (dict "root" $ "field" "infra.devShm.subPath" "value" .) | quote }}
+  {{- end }}
 {{- end }}
 {{- end }}
 
@@ -154,4 +172,10 @@ emptyDir:
 {{- fail (printf "infra.paths.runsRoot is %s, which the read-only mount %s provides: every run writes its state, values and exit file there, and this mount shadows any writable one it nests under" $runsRoot $effectiveMountPath) }}
 {{- end }}
 {{- end }}
+{{- end }}
+
+{{- /* Puts one infra.rdmaResource, the node's RDMA devices, in the limits of .resources, in place. Each
+       chart decides which of its pods get it. */ -}}
+{{- define "miles-common.addRdmaLimit" -}}
+{{- $_ := set .resources "limits" (merge (dict .rdmaResource 1) (deepCopy (.resources.limits | default dict))) }}
 {{- end }}
