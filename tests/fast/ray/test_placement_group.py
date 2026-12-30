@@ -2233,3 +2233,67 @@ class TestCoordinatedWeightUpdate:
         assert all(isinstance(e.source, TrainerControllerProcessIdentity) for e in result_events)
         assert len(settled_published_updates(logged)) == 1
         assert run_analysis(tmp_path) == []
+
+    @pytest.mark.parametrize("in_flight", [True, False])
+    async def test_cancelled_publish_skips_release_and_abort_only_while_in_flight(self, in_flight: bool) -> None:
+        from miles.ray.placement_group import update_weights
+
+        info = self._info()
+        actor = MagicMock(
+            stage_weights=AsyncMock(return_value=self._staged_output()),
+            release_staged_weights=AsyncMock(),
+        )
+        coordinator = MagicMock(
+            controller_address="10.0.0.1:5000",
+            in_flight=in_flight,
+            publish=AsyncMock(side_effect=asyncio.CancelledError()),
+        )
+        inference = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            abort_update_weights=AsyncMock(),
+        )
+
+        with pytest.raises(asyncio.CancelledError):
+            await update_weights(self._args(), actor, MagicMock(), inference, tpu_sync_coordinator=coordinator)
+
+        if in_flight:
+            actor.release_staged_weights.assert_not_awaited()
+            inference.abort_update_weights.assert_not_awaited()
+        else:
+            actor.release_staged_weights.assert_awaited_once_with(metrics=None)
+            inference.abort_update_weights.assert_awaited_once()
+
+    async def test_ci_test_verify_engine_version_timeout_aborts_update(self) -> None:
+        from miles.ray.placement_group import update_weights
+
+        info = self._info(cell_ids=("cell-0",))
+
+        async def _hang() -> str:
+            await asyncio.Event().wait()
+            return "4"
+
+        info.rollout_engines[0].get_weight_version = _hang
+        actor = MagicMock(
+            stage_weights=AsyncMock(return_value=self._staged_output(version=4)),
+            release_staged_weights=AsyncMock(),
+            log_weight_update_result=AsyncMock(),
+        )
+        coordinator = MagicMock(
+            controller_address="10.0.0.1:5000",
+            in_flight=False,
+            publish=AsyncMock(return_value=WeightUpdateOutput(weight_version=4, failed_cell_ids=())),
+        )
+        inference = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(),
+            abort_update_weights=AsyncMock(),
+        )
+
+        args = self._args(ci_test=True, update_weight_engine_request_timeout=0.05)
+        with pytest.raises(TimeoutError, match="timed out after 0.05s verifying weight version 4"):
+            await update_weights(args, actor, MagicMock(), inference, rollout_id=0, tpu_sync_coordinator=coordinator)
+
+        actor.release_staged_weights.assert_awaited_once()
+        actor.log_weight_update_result.assert_not_awaited()
+        inference.abort_update_weights.assert_awaited_once()
+        inference.end_update_weights.assert_not_awaited()

@@ -660,6 +660,7 @@ async def finish_coordinated_weight_update(
     info = pending.info
     candidate_version = pending.staged_output.weight_version
     assert candidate_version is not None
+    abandon_cleanup = False
     try:
         primary_error: BaseException | None = None
         publish_metrics: dict[str, float] | None = None
@@ -674,9 +675,13 @@ async def finish_coordinated_weight_update(
             publish_metrics = dict(published.metrics) if published.metrics else None
         except BaseException as error:
             primary_error = error
+            abandon_cleanup = isinstance(error, asyncio.CancelledError) and coordinator.in_flight
             raise
         finally:
-            await _release_staged_weights_safe(actor_model, primary_error=primary_error, metrics=publish_metrics)
+            if abandon_cleanup:
+                logger.warning("Skipping staged-weight release because cancelled tpu-sync publish is still running")
+            else:
+                await _release_staged_weights_safe(actor_model, primary_error=primary_error, metrics=publish_metrics)
 
         if info.engine_cell_ids and set(published.failed_cell_ids) == set(info.engine_cell_ids):
             raise NonRetryableError("No inference cell received the weights")
@@ -688,14 +693,24 @@ async def finish_coordinated_weight_update(
             staged_weights=None,
         )
         if args.ci_test and output.weight_version is not None and output.weight_version > 0:
+            verify_timeout_s = min(
+                max(0.0, pending.deadline - time.monotonic()),
+                args.update_weight_engine_request_timeout,
+            )
             await verify_engine_version(
-                info, failed_cell_ids=output.failed_cell_ids, weight_version=output.weight_version
+                info,
+                failed_cell_ids=output.failed_cell_ids,
+                weight_version=output.weight_version,
+                timeout_s=verify_timeout_s,
             )
         await actor_model.log_weight_update_result(info=info, output=output, rollout_id=pending.rollout_id)
     except BaseException:
         if pending.replay_checkpoint_dir is not None:
             shutil.rmtree(pending.replay_checkpoint_dir, ignore_errors=True)
-        await inference_controller.abort_update_weights()
+        if abandon_cleanup:
+            logger.warning("Skipping abort_update_weights because cancelled tpu-sync publish is still running")
+        else:
+            await inference_controller.abort_update_weights()
         raise
 
     return await _commit_weight_update(

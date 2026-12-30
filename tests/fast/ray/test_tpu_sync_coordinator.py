@@ -185,7 +185,7 @@ def _patch_coordinator_runtime(ctrl: _FakeController):
 
 def test_public_api_is_minimal() -> None:
     public_attrs = {name for name in vars(TpuSyncCoordinator) if not name.startswith("_")}
-    assert public_attrs == {"controller_address", "publish", "close"}
+    assert public_attrs == {"controller_address", "in_flight", "publish", "close"}
 
 
 @pytest.mark.parametrize(
@@ -498,3 +498,64 @@ async def test_verify_engine_version_skips_failed_cells() -> None:
     await verify_engine_version(info, failed_cell_ids=("cell-0",), weight_version=5)
     with pytest.raises(RuntimeError, match="Weight version mismatch"):
         await verify_engine_version(info, failed_cell_ids=("cell-0",), weight_version=6)
+
+
+async def test_publish_cancellation_while_running_poisons_and_stops_before_install() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    async def _wait() -> None:
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+
+    ctrl = _FakeController(transfer_factory=lambda _kw: _FakeTransfer(on_wait=_wait))
+    eng = _FakeEngine(ctrl, cell_id="cell-0")
+    coord = TpuSyncCoordinator(_args())
+    try:
+        with _patch_coordinator_runtime(ctrl):
+            task = asyncio.create_task(coord.publish(_info([eng]), _staged(), weight_version=1))
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert coord.in_flight is True
+            with pytest.raises(RuntimeError, match="poisoned"):
+                _ = coord.controller_address
+            with pytest.raises(RuntimeError, match="poisoned"):
+                await coord.publish(_info([eng]), _staged(), weight_version=2)
+
+            release.set()
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while coord.in_flight and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert coord.in_flight is False
+            assert [h for h, _ in eng.calls] == ["tpu_sync.init_receiver"]
+            assert "resume:cell-0" not in eng.events
+    finally:
+        release.set()
+        coord.close()
+
+
+async def test_verify_engine_version_times_out_on_hung_engine() -> None:
+    ctrl = _FakeController()
+    hung = _FakeEngine(ctrl, cell_id="cell-0")
+    called = False
+
+    async def _hang() -> str:
+        nonlocal called
+        called = True
+        await asyncio.Event().wait()
+        return "0"
+
+    hung.get_weight_version = _hang  # type: ignore[method-assign]
+    info = _info([hung])
+
+    with pytest.raises(TimeoutError, match="timed out verifying weight version 5"):
+        await verify_engine_version(info, failed_cell_ids=(), weight_version=5, timeout_s=0.0)
+    assert called is False
+
+    with pytest.raises(TimeoutError, match="timed out after 0.05s verifying weight version 5"):
+        await verify_engine_version(info, failed_cell_ids=(), weight_version=5, timeout_s=0.05)
+    assert called is True

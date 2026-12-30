@@ -4,7 +4,7 @@
 engine session lifecycle. Its blocking session calls and transfer-plan waits run on a
 dedicated single-worker thread so the orchestrator's event loop stays responsive.
 
-Public surface is intentionally narrow (``controller_address``, ``publish``, ``close``)
+Public surface is intentionally narrow (``controller_address``, ``in_flight``, ``publish``, ``close``)
 so V1 Raiden details stay contained inside this module.
 """
 
@@ -73,6 +73,12 @@ class TpuSyncCoordinator:
         """Return ``host:port`` for the controller RPC server, starting it on first access."""
         return self._ensure_started()
 
+    @property
+    def in_flight(self) -> bool:
+        """Return whether a publish worker call is currently queued or running."""
+        with self._lock:
+            return self._in_flight
+
     async def publish(
         self,
         info: UpdatableEngines,
@@ -87,17 +93,34 @@ class TpuSyncCoordinator:
             if self._in_flight:
                 raise RuntimeError("[tpu-sync] a publish is already in flight")
             self._in_flight = True
+        cf_future = None
         try:
             self._ensure_started()
             budget_s = self._update_weights_timeout_s if timeout_s is None else timeout_s
             deadline = time.monotonic() + budget_s
             loop = asyncio.get_running_loop()
-            future = loop.run_in_executor(self._executor, self._publish_sync, info, staged, weight_version, deadline)
+            cf_future = self._executor.submit(self._publish_sync, info, staged, weight_version, deadline)
+            future = asyncio.wrap_future(cf_future, loop=loop)
         except BaseException:
+            not_started = cf_future is None or cf_future.cancel() or cf_future.cancelled()
             with self._lock:
-                self._in_flight = False
+                if not_started:
+                    self._in_flight = False
+                elif self._in_flight:
+                    self._poisoned = True
             raise
-        return await future
+        try:
+            return await future
+        except asyncio.CancelledError:
+            # A running worker thread cannot be interrupted; poison immediately so no later stage
+            # proceeds and callers can keep staged weights and the engine update lock intact until exit.
+            not_started = cf_future.cancel() or cf_future.cancelled()
+            with self._lock:
+                if not_started:
+                    self._in_flight = False
+                elif self._in_flight:
+                    self._poisoned = True
+            raise
 
     def close(self) -> None:
         """Stop the controller RPC server and worker thread (idempotent)."""
@@ -118,7 +141,8 @@ class TpuSyncCoordinator:
             raise RuntimeError("[tpu-sync] coordinator is closed")
         if self._poisoned:
             raise RuntimeError(
-                "[tpu-sync] coordinator is poisoned after a transfer timeout; further syncs are disallowed"
+                "[tpu-sync] coordinator is poisoned after a transfer timeout or cancellation; "
+                "further syncs are disallowed"
             )
 
     def _ensure_started(self) -> str:
@@ -155,6 +179,8 @@ class TpuSyncCoordinator:
             self._poisoned = True
 
     def _remaining_timeout(self, deadline: float, *, sync_uuid: int, stage: str) -> float:
+        with self._lock:
+            self._check_usable_locked()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(
@@ -399,6 +425,7 @@ async def verify_engine_version(
     *,
     failed_cell_ids: Sequence[str],
     weight_version: int,
+    timeout_s: float | None = None,
 ) -> None:
     """Verify one healthy updated engine reports ``weight_version`` (used under ``--ci-test``)."""
     failed = set(failed_cell_ids)
@@ -409,8 +436,16 @@ async def verify_engine_version(
     ]
     if not healthy:
         return
+    if timeout_s is not None and timeout_s <= 0:
+        raise TimeoutError(f"[tpu-sync] timed out verifying weight version {weight_version} on engine")
     engine = random.choice(healthy)
-    engine_version = await engine.get_weight_version()
+    try:
+        engine_version = await asyncio.wait_for(engine.get_weight_version(), timeout=timeout_s)
+    except TimeoutError as exc:
+        assert timeout_s is not None
+        raise TimeoutError(
+            f"[tpu-sync] timed out after {timeout_s:.3g}s verifying weight version {weight_version} on engine"
+        ) from exc
     if str(engine_version) != str(weight_version):
         raise RuntimeError(f"Weight version mismatch! Engine: {engine_version}, Coordinator: {weight_version}")
 
