@@ -238,9 +238,10 @@ class UpdateWeightP2P(WeightTransferProtocol):
         self,
         parallel_state: ParallelState,
         placement: WeightUpdatePlacement,
-        engine_gpu_counts: Sequence[int],
-        engine_gpu_offsets: Sequence[int],
+        engine_gpu_counts: Sequence[int] | None,
+        engine_gpu_offsets: Sequence[int] | None,
     ) -> list[RolloutEngineRankAssignment]:
+        assert engine_gpu_counts is not None, "P2P weight update requires engine_gpu_counts"
         return assign_rollout_engine_ranks(parallel_state, placement, engine_gpu_counts)
 
     def _create_native_transport(self) -> NativeTransport:
