@@ -30,9 +30,7 @@ class TestAbort:
             controller.abort_model.side_effect = ConnectionError("controller unavailable")
         provider = SimpleNamespace(get_handle=Mock(return_value=controller))
         state = SimpleNamespace(args=args, aborted=False, inference_controller_provider=provider)
-        discover = AsyncMock(side_effect=AssertionError("Managed abort must not discover workers through the router"))
         hook = AsyncMock()
-        monkeypatch.setattr(inference_rollout_train, "get_worker_urls", discover)
         monkeypatch.setattr(inference_rollout_train, "call_agent_abort_hook", hook)
         sample = SimpleNamespace(response="partial", metadata={})
 
@@ -44,21 +42,17 @@ class TestAbort:
 
         controller.abort_model.assert_awaited_once_with(model_id="policy-a")
         provider.get_handle.assert_called_once_with(inference_rollout_train.inference_controller_worker_name())
-        discover.assert_not_awaited()
         hook.assert_awaited_once_with(args)
         assert result == [[sample]]
         assert sample.metadata["start_rollout_id"] == 17
 
-    async def test_dynamo_requires_the_controller_provider_before_router_discovery(self, monkeypatch):
+    async def test_dynamo_requires_the_controller_provider_before_using_engine_urls(self, monkeypatch):
         state = SimpleNamespace(
             args=Namespace(dynamo_config=object()), aborted=False, inference_controller_provider=None
         )
-        discover = AsyncMock()
-        monkeypatch.setattr(inference_rollout_train, "get_worker_urls", discover)
 
         with pytest.raises(ValueError, match="inference-controller provider"):
             await inference_rollout_train.abort(state, set(), rollout_id=0)
-        discover.assert_not_awaited()
 
     @pytest.mark.parametrize("dynamo_config", [None, object()], ids=["sglang", "dynamo"])
     @pytest.mark.parametrize("routers", [None, {}, {"a": ("router", 8000), "b": ("router", 8000)}])
@@ -85,6 +79,7 @@ class TestAbort:
         """One failed worker abort still runs the agent hook and returns pending partial groups."""
         args = Namespace(
             partial_rollout=True,
+            inference_runtime_mut_state=SimpleNamespace(engine_urls=["http://healthy", "http://unresponsive"]),
             dynamo_config=None,
             sglang_router_ip="router",
             sglang_router_port=30000,
@@ -94,9 +89,6 @@ class TestAbort:
         hook_calls: list[Namespace] = []
         posted_urls: list[str] = []
         hook_finished = asyncio.Event()
-
-        async def fake_get(url: str) -> dict[str, list[dict[str, str]]]:
-            return {"workers": [{"url": "http://healthy"}, {"url": "http://unresponsive"}]}
 
         async def fake_post(url: str, payload: dict[str, bool]) -> None:
             posted_urls.append(url)
@@ -113,7 +105,6 @@ class TestAbort:
 
         pending = asyncio.create_task(finish_group())
         await asyncio.sleep(0)
-        monkeypatch.setattr(inference_rollout_train, "get", fake_get)
         monkeypatch.setattr(inference_rollout_train, "post", fake_post)
         monkeypatch.setattr(inference_rollout_train, "call_agent_abort_hook", fake_agent_abort_hook)
 

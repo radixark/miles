@@ -121,6 +121,11 @@ class RolloutServer:
 
     @property
     @requires_lock
+    def engine_urls(self) -> list[str]:
+        return [cell.server_url for cell in self._addressable_cells()]
+
+    @property
+    @requires_lock
     def engine_worker_types(self) -> list[WorkerType]:
         return [cell.meta.worker_type for cell in self._cells_by_gpu_offset()]
 
