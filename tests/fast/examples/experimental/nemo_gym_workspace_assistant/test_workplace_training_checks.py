@@ -26,7 +26,13 @@ class TestWorkplaceTrainingChecks:
         backend = MegatronArgsNamespace()
         args = TrainerOnlyConfig(backend=backend, trainer_role="actor", trainer_actor_index=0)
         request = MegatronCkptLoadConfig(
-            load="hf", resume_from_ckpt=False, finetune=True, no_load_optim=True, no_load_rng=True, ckpt_step=None
+            load="hf",
+            resume_from_ckpt=False,
+            finetune=True,
+            no_load_optim=True,
+            no_load_rng=True,
+            ckpt_step=None,
+            adapter_no_load_optim=True,
         ).model_copy(update={field: "other" if field == "load" else False})
         hook = CustomFunctionConfig(path="workplace_training_checks.initialize_training_state")
         view = compute_custom_function_config(

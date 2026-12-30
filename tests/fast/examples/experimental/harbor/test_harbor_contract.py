@@ -28,7 +28,7 @@ def tasks_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
-@pytest.mark.parametrize("env_type", ["docker", "daytona", "e2b", "modal"])
+@pytest.mark.parametrize("env_type", ["docker", "daytona", "e2b", "agentenv", "modal"])
 def test_the_pass_through_environment_types_exist(env_type):
     assert EnvironmentType(env_type).value == env_type
 
@@ -47,6 +47,7 @@ def test_the_built_config_is_a_valid_trial_config(tasks_dir, agent_name):
         {"temperature": 0.8, "max_tokens": 512},
     )
     assert isinstance(cfg, TrialConfig)
+    assert isinstance(cfg.trial_name, str) and cfg.trial_name
     assert cfg.environment.type == EnvironmentType.E2B
 
 
@@ -65,13 +66,16 @@ def test_resource_enforcement_policy_uses_harbor_model(tasks_dir, monkeypatch):
 
 
 def test_the_trial_entrypoints_exist():
+    from harbor.environments.base import BaseEnvironment
+
     assert callable(Trial.create) and callable(Trial.run)
+    assert callable(BaseEnvironment.start) and callable(BaseEnvironment.exec)
 
 
 def test_the_result_fields_the_mapping_reads_still_exist():
-    """trial_result_to_metadata reads these via getattr(default None): a rename
-    would silently drop metrics/timings, so lock the names here."""
-    from harbor.models.trial.result import TrialResult
+    """trial_result_to_metadata and sandbox telemetry read these via getattr(default None): a rename
+    would silently drop metrics/timings/errors, so lock the names here."""
+    from harbor.models.trial.result import ExceptionInfo, TrialResult
 
     fields = set(TrialResult.model_fields)
     assert {
@@ -85,3 +89,4 @@ def test_the_result_fields_the_mapping_reads_still_exist():
         "verifier_result",
         "agent_result",
     } <= fields
+    assert "exception_type" in ExceptionInfo.model_fields

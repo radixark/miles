@@ -20,7 +20,9 @@ from megatron.core.tensor_parallel.mappings import (
 from megatron.core.transformer import transformer_block as _transformer_block
 from megatron.core.transformer.hyper_connection import BroadcastTensorFused, HyperConnectionModule
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
-from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.moe.moe_layer import MoESubmodules
+from megatron.core.transformer.moe.router import TopKRouter
+from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
 from megatron.core.transformer.transformer_block import TransformerBlock, get_num_layers_to_build
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer, get_transformer_layer_offset
@@ -39,9 +41,10 @@ from miles_plugins.models.deepseek_v4.ops.cp_utils import (
 )
 from miles_plugins.models.deepseek_v4.ops.grouped_matmul import GroupedMatmul
 from miles_plugins.models.deepseek_v4.ops.rope import wrapped_precompute_freqs_cis
+from miles_plugins.models.deepseek_v4.ops.thd_utils import ThdLayout, get_q_positions_thd, get_window_topk_idxs_thd
 from miles_plugins.models.deepseek_v4_1.engram import DeepSeekV41Engram
-from miles_plugins.models.deepseek_v4_1.ops.compressor import DeepSeekV41Compressor
-from miles_plugins.models.deepseek_v4_1.ops.indexer import DeepSeekV41Indexer
+from miles_plugins.models.deepseek_v4_1.ops.compressor import DeepSeekV41Compressor, compressor_rows_thd
+from miles_plugins.models.deepseek_v4_1.ops.indexer import DeepSeekV41Indexer, segment_spans
 from miles_plugins.models.deepseek_v4_1.ops.kvnorm import compressed_kv_stored, kv_norm_rope_fp8
 
 HC_FUSED = os.environ.get("MILES_DSV41_HC_FUSED", "0") == "1"
@@ -80,10 +83,17 @@ def get_runtime(config) -> V41Runtime:
     return config.v41_runtime
 
 
-def apply_v41_config(config, hf_config):
+def apply_v41_config(config, hf_config, *, multimodal: bool = False):
     for field in V41_CONFIG_FIELDS:
         value = getattr(hf_config, field)  # config-access-exempt: HF field name is selected from V41_CONFIG_FIELDS
         setattr(config, f"v41_{field}", tuple(value) if isinstance(value, list) else value)
+    # The provider selects text-only vs multimodal; the default provider always runs text-only even on a VL checkpoint.
+    if multimodal:
+        if hf_config.vision_n_layers <= 0 or hf_config.image_token_id is None:
+            raise ValueError("multimodal DeepSeek-V4.1 requires a checkpoint with vision_config and image_token_id")
+        config.v41_image_token_id = hf_config.image_token_id
+    else:
+        config.v41_image_token_id = None
 
 
 def v41_aggregate(x: torch.Tensor, pre: torch.Tensor | None, n: int) -> torch.Tensor:
@@ -174,7 +184,10 @@ class V41CarryPlan:
         cand = config.v41_candidate_source_layer_id
         self.candidates = 0 <= cand <= layer_id and any(cand < layer and ratios[layer] for layer in later)
         self.candidate_block_size = config.v41_candidate_block_size
-        self.input_ids = bool(config.v41_engram_layer_ids) and layer_id < max(config.v41_engram_layer_ids)
+        # Image routing reads the ids in every MoE layer; Engram only up to its last layer.
+        self.input_ids = config.v41_image_token_id is not None or (
+            bool(config.v41_engram_layer_ids) and layer_id < max(config.v41_engram_layer_ids)
+        )
 
 
 def v41_pack_carry(hidden: torch.Tensor, rt, plan: V41CarryPlan) -> torch.Tensor:
@@ -288,6 +301,32 @@ class V41HyperConnection(HyperConnectionModule):
         return out.view(s, b, self.n * self.hidden_size).to(original_residual.dtype)
 
 
+class DeepSeekV41Router(TopKRouter):
+    """TopKRouter whose image tokens pick experts with their own correction bias, as DeepSeek-V4.1 trains."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        assert self.expert_bias is not None, "DeepSeekV41Router requires --moe-router-enable-expert-bias"
+        # Frozen like the vision tower: persistent=False keeps it out of torch_dist and mbridge state_dicts,
+        # and the name avoids "expert_bias" so weight sync does not duplicate what checkpoint_towers already sends.
+        self.register_buffer(
+            "_vl_routing_bias",
+            mark_keep_in_fp32(torch.zeros_like(self.expert_bias, dtype=torch.float32)),
+            persistent=False,
+        )
+
+    def routing(self, logits, padding_mask=None, input_ids=None, packed_seq_params=None):
+        assert input_ids is not None, "DeepSeek-V4.1 image routing needs the layer's input_ids"
+        # The unfused top-k adds the bias to [tokens, experts] scores, so a per-token bias broadcasts.
+        text_bias = self.expert_bias
+        is_image = (input_ids == self.config.v41_image_token_id).T.reshape(-1, 1)
+        self.expert_bias = torch.where(is_image, self._vl_routing_bias, text_bias)
+        try:
+            return super().routing(logits, padding_mask, input_ids, packed_seq_params)
+        finally:
+            self.expert_bias = text_bias
+
+
 class V41TransformerLayer(HyperConnectionTransformerLayer):
     def __init__(self, config: TransformerConfig, submodules, layer_number: int = 1, **kwargs):
         super().__init__(config, submodules, layer_number=layer_number, **kwargs)
@@ -314,13 +353,28 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
         if self.v41_carry:
             hidden_states = v41_unpack_carry(hidden_states, rt, self.v41_base_cols)
         if self.v41_engram is not None:
-            hidden_states = self.v41_engram(hidden_states, rt.input_ids)
+            hidden_states = self.v41_engram(
+                hidden_states, rt.input_ids, packed_seq_params=kwargs.get("packed_seq_params")
+            )
+        if self.config.v41_image_token_id is not None:
+            # Megatron hands input_ids to the router through the MLP call, recompute included.
+            kwargs["input_ids"] = rt.input_ids
         output, context = super().forward(hidden_states, *args, **kwargs)
         if self.v41_is_last:
             output = v41_aggregate(output, rt.pre, self.config.num_residual_streams)
         elif self.v41_carry:
             output = v41_pack_carry(output, rt, self.v41_plan)
         return output, context
+
+
+def gather_compressed_cp(t: torch.Tensor, cp_group, seq_rows: torch.Tensor | None) -> torch.Tensor:
+    """All-gather a compressed block ``[b, n_local, d]`` over CP.
+
+    ``seq_rows`` reorders the rank-major gather of THD's fixed-capacity per-rank blocks into
+    sequence-major rows; None when the gather is already in that order.
+    """
+    t = all_gather_cp(t, dim=1, cp_group=cp_group)
+    return t if seq_rows is None else t.index_select(1, seq_rows)
 
 
 class DeepSeekV41Attention(MegatronModule):
@@ -345,6 +399,7 @@ class DeepSeekV41Attention(MegatronModule):
             pg_collection.cp if hasattr(pg_collection, "cp") else None
         )  # config-access-exempt: Megatron process-group collections may omit context parallelism
         self.cp_size = self.cp_group.size() if self.cp_group is not None else 1
+        self.cp_rank = self.cp_group.rank() if self.cp_group is not None else 0
 
         layer_id = layer_number - 1
         self.layer_id = layer_id
@@ -498,7 +553,11 @@ class DeepSeekV41Attention(MegatronModule):
         rt = get_runtime(self.config)
         cp = self.cp_size
         seqlen_global = seqlen * cp
-        if cp > 1 and ratio:
+        # THD: one packed stream, split contiguously over CP; None for BSHD.
+        thd = ThdLayout.from_packed_seq_params(packed_seq_params, cp_rank=self.cp_rank, seqlen_local=seqlen)
+        if thd is not None:
+            assert bsz == 1, f"a THD-packed stream has batch 1, got {bsz}"
+        elif cp > 1 and ratio:
             assert (
                 seqlen % ratio == 0
             ), f"context-parallel chunk {seqlen} must be a multiple of the compress ratio {ratio}"
@@ -507,7 +566,13 @@ class DeepSeekV41Attention(MegatronModule):
         freqs_full = wrapped_precompute_freqs_cis(self.config, rd, rope_base, not ratio, seqlen_global, x.device)[
             :seqlen_global
         ]
-        freqs_cis = get_freqs_cis_for_cp(freqs_full, seqlen, cp, self.cp_group)
+        if thd is None:
+            q_positions = get_q_positions_for_cp(seqlen, cp_size=cp, cp_group=self.cp_group, device=x.device)
+            freqs_cis = get_freqs_cis_for_cp(freqs_full, seqlen, cp, self.cp_group)
+        else:
+            # Positions restart at every segment, so each sample is rotated as it would be alone.
+            q_positions = get_q_positions_thd(thd.cu_seqlens, seqlen, thd.global_start)
+            freqs_cis = freqs_full.index_select(0, q_positions)
 
         qr = self.q_layernorm(self.linear_q_down_proj(x)[0])
         q = self.linear_q_up_proj(qr)[0].unflatten(-1, (self.n_local_heads, self.head_dim)).clone()
@@ -515,35 +580,53 @@ class DeepSeekV41Attention(MegatronModule):
 
         kv = kv_norm_rope_fp8(self.linear_kv_proj(x)[0], self.kv_layernorm.weight, self.eps, freqs_cis, rd)
 
-        q_positions = get_q_positions_for_cp(seqlen, cp_size=cp, cp_group=self.cp_group, device=x.device)
-        topk_idxs = get_window_topk_idxs_cp(q_positions, window_size=self.window_size, cp_size=cp, bsz=bsz)
+        if thd is None:
+            topk_idxs = get_window_topk_idxs_cp(q_positions, window_size=self.window_size, cp_size=cp, bsz=bsz)
+        else:
+            # The window stops at the segment start instead of reaching into the previous sample.
+            topk_idxs = get_window_topk_idxs_thd(
+                thd.cu_seqlens, window_size=self.window_size, total_tokens=seqlen, global_start=thd.global_start
+            ).int()
         if cp > 1:
             kv = all_gather_cp(kv, dim=1, cp_group=self.cp_group)
 
         if ratio:
             offset = seqlen_global
+            # q_positions count from the segment start under THD, so this counts the segment's keys.
             compress_lens = (q_positions + 1) // ratio
             if self.is_kv_source:
-                latent = self.core_attention.compressor(hidden_states)
+                # Under THD the gathered latent and index keys are sequence-major, so every layer that
+                # reuses them addresses a segment's keys from its first one on.
+                seq_rows = None
+                if thd is None:
+                    latent = self.core_attention.compressor(hidden_states)
+                    n_groups = latent.size(0)
+                    freqs_compress = get_freqs_cis_for_cp(freqs_full, seqlen, cp, self.cp_group, stride=ratio)[
+                        :n_groups
+                    ]
+                else:
+                    rows = compressor_rows_thd(hidden_states, thd, ratio=ratio, cp_group=self.cp_group)
+                    latent = self.core_attention.compressor(rows.hidden)
+                    freqs_compress = freqs_full.index_select(0, rows.positions)
+                    seq_rows = rows.seq_rows
                 latent = einops.rearrange(latent, "n b d -> b n d")
-                n_groups = latent.size(1)
-                freqs_compress = get_freqs_cis_for_cp(freqs_full, seqlen, cp, self.cp_group, stride=ratio)[:n_groups]
                 if self.is_index_source:
                     index_k = self.core_attention.indexer.index_keys(latent, freqs_compress)
                     if cp > 1:
-                        index_k = all_gather_cp(index_k, dim=1, cp_group=self.cp_group)
+                        index_k = gather_compressed_cp(index_k, self.cp_group, seq_rows)
                     rt.index_k[self.layer_id] = index_k
                 latent = latent.clone(memory_format=torch.contiguous_format)
                 apply_rotary_emb(latent[..., -rd:], freqs_compress)
                 latent = fake_quant_compressed_kv(latent)
                 latent = compressed_kv_stored(latent, rd)
                 if cp > 1:
-                    latent = all_gather_cp(latent, dim=1, cp_group=self.cp_group)
+                    latent = gather_compressed_cp(latent, self.cp_group, seq_rows)
                 rt.latent[self.layer_id] = latent
             latent = rt.latent[self.kv_source_layer]
             if self.is_index_source:
+                spans = None if thd is None else segment_spans(thd, ratio=ratio, seqlen_local=seqlen)
                 topk_rel, candidates = self.core_attention.indexer(
-                    x, qr, rt.index_k[self.kv_source_layer], freqs_cis, compress_lens, rt.candidates
+                    x, qr, rt.index_k[self.kv_source_layer], freqs_cis, compress_lens, rt.candidates, spans=spans
                 )
                 rt.topk = topk_rel
                 if candidates is not None:
@@ -627,10 +710,10 @@ def _install_patches(config):
     TransformerBlock.__init__ = block_init
 
 
-def get_dsv41_spec(args, config, vp_stage):
+def get_dsv41_spec(args, config, vp_stage, *, multimodal: bool = False):
     assert args.dsv4_impl == "miles", "DeepSeek-V4.1 is only supported with --dsv4-impl miles"
     hf_config = load_hf_config(args.hf_checkpoint)
-    apply_v41_config(config, hf_config)
+    apply_v41_config(config, hf_config, multimodal=multimodal)
     config.v41_stage_bounds = v41_pipeline_bounds(config, vp_stage)
     config.v41_carry_state = config.pipeline_model_parallel_size > 1 or config.recompute_granularity == "full"
     config.v41_hf_checkpoint = args.hf_checkpoint
@@ -655,4 +738,10 @@ def get_dsv41_spec(args, config, vp_stage):
         layer_spec.module = V41TransformerLayer
         layer_spec.submodules.self_attention_hyper_connection = V41HyperConnection
         layer_spec.submodules.mlp_hyper_connection = V41HyperConnection
+        if config.v41_image_token_id is not None:
+            submodules = get_submodules(layer_spec.submodules.mlp)
+            assert isinstance(
+                submodules, MoESubmodules
+            ), "DeepSeek-V4.1 carries an image routing bias on every layer, so none of them may be dense"
+            submodules.router = DeepSeekV41Router
     return block_spec

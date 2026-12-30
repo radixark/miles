@@ -19,7 +19,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     num_rollout: int = 4
     model_dir: str = "/root/models"
     megatron_path: str = "/root/Megatron-LM"
-    pause_generation_mode: Literal["in_place", "retract"] = "in_place"
+    pause_generation_mode: Literal["in_place"] = "in_place"
     update_weight_transfer_mode: Literal["broadcast", "broadcast_packed", "p2p"] = "broadcast"
     skip_prepare: bool = False
     extra_args: str = ""
@@ -49,12 +49,6 @@ def prepare(args: ScriptArgs):
 
 def execute(args: ScriptArgs):
     U = args.create_backend()
-    if args.pause_generation_mode == "in_place" and args.update_weight_transfer_mode == "p2p":
-        raise ValueError(
-            "in_place + p2p is not supported: P2P transfer engine conflicts with "
-            "active NCCL inference. Use broadcast with in_place, or retract with p2p."
-        )
-
     example_dir = os.path.dirname(os.path.abspath(__file__))
     sglang_config_path = os.path.join(example_dir, "sglang_config_qwen3_5_35b_1p1d.yaml")
     ref_load_path = f"{args.model_dir}/{args.model_name}_torch_dist"
@@ -135,8 +129,7 @@ def execute(args: ScriptArgs):
         f"--sglang-config {sglang_config_path} "
         f"--sglang-mem-fraction-static 0.85 {sglang_extra}"
         "--sglang-attention-backend fa3 "
-        "--sglang-enable-dp-attention "
-        "--sglang-data-parallel-size 4 "
+        "--sglang-attn-dp-size 4 "
         "--sglang-expert-parallel-size 4 "
         "--sglang-enable-dp-lm-head "
         "--sglang-moe-a2a-backend deepep "

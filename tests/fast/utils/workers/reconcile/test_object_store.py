@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 from tests.fast.utils.workers.reconcile.utils import make_pod, pod_cell
 
+from miles.utils.workers.k8s_types import Pod
 from miles.utils.workers.reconcile.object_store import ObjectStore
 from miles.utils.workers.reconcile.source_event import DeleteEvent, ReplaceEvent, UpsertEvent
 
@@ -131,6 +132,52 @@ class TestReplace:
         assert affected == {"cell-a"}
         assert "pod-0" not in store
         assert "pod-1" in store
+
+
+def pod_cells(pod: Pod) -> frozenset[str]:
+    return frozenset(pod.metadata.labels.get("cell", "").split())
+
+
+class TestSeveralParents:
+    def test_an_object_serves_every_parent_and_a_change_wakes_old_and_new(self):
+        """A pod hosting several cells is a member of each, and leaving one must wake the one it left."""
+        store = ObjectStore(key_map=pod_cells)
+
+        assert store.handle_event(UpsertEvent(key="pod-0", obj=make_pod("pod-0", cell="cell-a cell-b"))) == {
+            "cell-a",
+            "cell-b",
+        }
+        assert [pod.metadata.name for pod in store.get_by_parent("cell-a")] == ["pod-0"]
+        assert [pod.metadata.name for pod in store.get_by_parent("cell-b")] == ["pod-0"]
+
+        assert store.handle_event(UpsertEvent(key="pod-0", obj=make_pod("pod-0", cell="cell-b cell-c"))) == {
+            "cell-a",
+            "cell-b",
+            "cell-c",
+        }
+        assert store.get_by_parent("cell-a") == []
+
+        assert store.handle_event(UpsertEvent(key="pod-0", obj=make_pod("pod-0", cell=None))) == {"cell-b", "cell-c"}
+        assert store.parent_keys() == set()
+
+    def test_a_relist_wakes_every_parent_a_member_left(self):
+        """A survivor that dropped a parent and a vanished member both leave cells behind that must re-derive."""
+        store = ObjectStore(key_map=pod_cells)
+        store.handle_event(UpsertEvent(key="pod-0", obj=make_pod("pod-0", cell="cell-a cell-b")))
+        store.handle_event(UpsertEvent(key="pod-1", obj=make_pod("pod-1", cell="cell-c")))
+
+        affected = store.handle_event(ReplaceEvent(objects={"pod-0": make_pod("pod-0", cell="cell-b")}))
+
+        assert affected == {"cell-a", "cell-b", "cell-c"}
+        assert store.parent_keys() == {"cell-b"}
+
+    def test_a_delete_of_an_unknown_object_wakes_every_parent_of_its_tombstone(self):
+        """The tombstone fallback maps through key_map like any object, so it reaches all of its parents."""
+        store = ObjectStore(key_map=pod_cells)
+
+        affected = store.handle_event(DeleteEvent(key="pod-0", last_obj=make_pod("pod-0", cell="cell-a cell-b")))
+
+        assert affected == {"cell-a", "cell-b"}
 
 
 class TestQueries:
