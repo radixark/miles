@@ -1107,7 +1107,7 @@ def test_dsv41_fused_q_kv_a_binds_block32_scales_and_rejects_unaligned_rows(monk
         model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
         model.model.layers[0].self_attn = torch.nn.Module()
         model.model.layers[0].self_attn.wqkv_a = fused
-        mapper = object.__new__(deepseek_v4.DeepSeekV41Mapper)
+        mapper = object.__new__(deepseek_v4.DeepseekV4Mapping)
         mapper.parameters = ParameterBindings(model, (), shadows=None)
         meta_q = {"dtype": "U8", "shape": [q_rows // 32, 2], "encoding": "xor_raw_bytes", "format": "fp8-block32-ue8m0"}
         meta_kv = {"dtype": "U8", "shape": [kv_rows // 32, 2], "encoding": "xor_raw_bytes", "format": "fp8-block32-ue8m0"}
