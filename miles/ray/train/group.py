@@ -953,8 +953,12 @@ class TrainerController:
 
 
 def _unique(xs: Sequence[_T]) -> _T:
-    [x] = set(xs)
-    return x
+    if not xs:
+        raise ValueError("expected one unique value, got empty sequence")
+    first = xs[0]
+    if any(x != first for x in xs[1:]):
+        raise ValueError(f"expected one unique value, got differing values: {xs!r}")
+    return first
 
 
 def _first_exception(results) -> BaseException | None:
