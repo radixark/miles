@@ -42,9 +42,10 @@ python3 "$script" prepare --model-name "$MODEL_NAME" --model-dir /data/models --
   || { echo "FAIL: ${script} prepare"; exit 1; }
 
 if [ "$ROLE" = rollout ]; then
-  python3 "$script" sglang "${common_args[@]}" --recipe "$RECIPE" &
+  # Put sglang in its own process group so SIGTERM reaches bash/sglang.launch_server under run_shell_command.
+  setsid python3 "$script" sglang "${common_args[@]}" --recipe "$RECIPE" &
   sglang_pid=$!
-  trap 'kill -TERM "$sglang_pid" 2>/dev/null || true' TERM INT
+  trap 'kill -TERM -- "-$sglang_pid" 2>/dev/null || kill -TERM "$sglang_pid" 2>/dev/null || true' TERM INT
   while true; do
     wait "$sglang_pid"
     rc=$?

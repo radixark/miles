@@ -130,6 +130,10 @@ kubectl -n "$ns" get workloads 2>/dev/null || true
 admit_deadline=$(($(date +%s) + admit_s))
 auth_fails=0
 while true; do
+  primary_conditions="$(kubectl -n "$ns" get "$name" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+  if [[ " $primary_conditions " == *" Failed "* ]]; then
+    dump_and_fail_jobset "$name" "$sel" "$label"
+  fi
   if [ -n "$companion_name" ]; then
     companion_conditions="$(kubectl -n "$ns" get "$companion_name" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
     if [[ " $companion_conditions " == *" Failed "* ]]; then
@@ -186,6 +190,7 @@ next_refresh=$(($(date +%s) + 2400))
 log="${RUNNER_TEMP:-/tmp}/tpu-pod-logs.txt"
 rm -f "$log"
 since=""
+last_log_rc=0
 while kubectl -n "$ns" get "$name" >/dev/null 2>&1 && [ "$(date +%s)" -lt "$deadline" ]; do
   conditions="$(kubectl -n "$ns" get "$name" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
   [[ " $conditions " == *" Completed "* || " $conditions " == *" Failed "* ]] && break
@@ -196,23 +201,29 @@ while kubectl -n "$ns" get "$name" >/dev/null 2>&1 && [ "$(date +%s)" -lt "$dead
     fi
   fi
   if [ -n "$since" ]; then
-    echo "--- [$(date +%T)] log stream ended while ${label} is still running; re-attaching ---"
-    refresh_cluster_token || echo "credential refresh failed; continuing with the current token"
-    next_refresh=$(($(date +%s) + 2400))
+    if [ "$last_log_rc" -eq 124 ]; then
+      # Periodic timeout expired to poll companion status; only refresh token on normal 40-minute cadence.
+      maybe_refresh
+    else
+      echo "--- [$(date +%T)] log stream ended while ${label} is still running; re-attaching ---"
+      refresh_cluster_token || echo "credential refresh failed; continuing with the current token"
+      next_refresh=$(($(date +%s) + 2400))
+    fi
     range=(--since-time="$since")
   else
     range=(--tail=-1)
   fi
+  last_log_rc=0
   if [ -n "$companion_name" ]; then
     # Bound kubectl logs -f so companion rollout failures are detected within ~2 minutes instead of blocking for an hour.
     timeout 120 kubectl -n "$ns" logs -f -l "$sel" --all-containers=true --prefix=true --pod-running-timeout=15m "${range[@]}" 2>&1 \
-      | tee -a "$log" || true
+      | tee -a "$log" || last_log_rc=${PIPESTATUS[0]}
   else
     kubectl -n "$ns" logs -f -l "$sel" --all-containers=true --pod-running-timeout=15m "${range[@]}" 2>&1 \
-      | tee -a "$log" || true
+      | tee -a "$log" || last_log_rc=${PIPESTATUS[0]}
   fi
   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  sleep 10
+  [ "$last_log_rc" -eq 124 ] || sleep 10
 done
 
 # verdict: the JobSet's Completed or Failed condition
