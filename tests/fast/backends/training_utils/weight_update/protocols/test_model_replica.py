@@ -501,3 +501,32 @@ def test_server_args_leave_out_the_watermark_fields_server_info_redacts(
 
     assert server_args.watermark_config is None
     assert server_args.watermark_key is None
+
+
+def test_build_model_replica_postprocesses_on_the_platform_device(
+    model_replica_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built = {}
+
+    def no_cuda() -> int:
+        raise AssertionError("build_model_replica looked up the CUDA device")
+
+    monkeypatch.setattr(model_replica_module, "_publish_server_args", lambda server_args: None)
+    monkeypatch.setattr(model_replica_module, "ParallelismContext", lambda parallelism: nullcontext())
+    monkeypatch.setattr(model_replica_module.ModelConfig, "from_server_args", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        model_replica_module,
+        "DefaultModelLoader",
+        lambda load_config: SimpleNamespace(initialize_model_without_storage=lambda **kwargs: (None, {})),
+    )
+    monkeypatch.setattr(
+        model_replica_module, "current_platform", SimpleNamespace(current_device=lambda: torch.device("xpu", 1))
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", no_cuda)
+    monkeypatch.setattr(model_replica_module, "ModelReplica", lambda *args, **kwargs: built.update(kwargs))
+
+    model_replica_module.build_model_replica(
+        _config(model_replica_module, tp_rank=0, global_rank=0), "/model", transfer_buffer_device=torch.device("cpu")
+    )
+
+    assert built == {"postprocess_device": torch.device("xpu", 1), "transfer_buffer_device": torch.device("cpu")}
