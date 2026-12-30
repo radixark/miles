@@ -101,7 +101,20 @@ def _parse_extra_env_vars(text: str):
     try:
         return json.loads(text)
     except ValueError:
-        return {kv[0]: kv[1] for item in text.split(" ") if item.strip() != "" if (kv := item.split("=")) or True}
+        pass
+
+    env_vars = {}
+    items = [item for item in text.split(" ") if item.strip() != ""]
+    for position, item in enumerate(items, start=1):
+        key, separator, value = item.partition("=")
+        if not separator:
+            # Never echo the item or chain the JSON error: either can hold part of a token.
+            raise ValueError(
+                f"--extra-env-vars is not valid JSON, and as space-separated KEY=VALUE pairs its item {position} "
+                "has no '='. A value containing a space needs the JSON form, for example '{\"KEY\": \"a b\"}'."
+            )
+        env_vars[key] = value
+    return env_vars
 
 
 def get_default_wandb_args(test_file: str, run_name_prefix: str | None = None, run_id: str | None = None):

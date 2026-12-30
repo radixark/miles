@@ -116,7 +116,7 @@ convention:
 | `--num-nodes` | `$SLURM_JOB_NUM_NODES` or 1 | Number of training nodes |
 | `--num-gpus-per-node` | 8 | GPUs used on each node |
 | `--extra-args` | empty | Extra flags appended to the `train.py` command line |
-| `--extra-env-vars` | empty | Extra env vars added to the Ray runtime env |
+| `--extra-env-vars` | empty | Extra env vars added to the Ray runtime env, as a JSON object or space-separated `KEY=VALUE`; use JSON when a value contains a space |
 | `--extra-python-paths` | empty | Absolute source trees, `:`-separated, put ahead of the launcher's own, the repo and Megatron-LM on the job's `PYTHONPATH`; one missing where the job runs is skipped |
 
 ### execute() — assembling the train.py flags from grouped blocks
