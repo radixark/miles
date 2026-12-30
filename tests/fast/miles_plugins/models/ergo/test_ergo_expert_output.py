@@ -323,11 +323,13 @@ def _run_norm(split, norm_fn):
     experts = list(range(EXPERTS))[::-1]
     saved = []
     with torch.autograd.graph.saved_tensors_hooks(
-        lambda t: saved.append((t.dtype, t.dim(), t.shape[-1])) or t, lambda t: t
+        lambda t: saved.append((t.dtype, t.dim(), t.numel())) or t, lambda t: t
     ):
         out = norm_fn(norm, rows, split, experts)
     out.backward(grad)
-    return (out.detach(), rows.grad, norm.weight.grad), (torch.float32, 2, HIDDEN) in saved
+    # the norm weights are fp32 [local experts, hidden]; only a copy of the rows is larger
+    kept_fp32_rows = any(dtype == torch.float32 and dim == 2 and n > EXPERTS * HIDDEN for dtype, dim, n in saved)
+    return (out.detach(), rows.grad, norm.weight.grad), kept_fp32_rows
 
 
 NORM_SPLITS = pytest.mark.parametrize(
@@ -450,3 +452,34 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("split", [[256] * EXPERTS, [0, 1200, 1, 128, 0, 135, 47, 537]])
+def test_the_expert_norm_upcasts_one_chunk_at_a_time(monkeypatch, split):
+    """The busiest expert must not decide how many rows are fp32 at once, in the forward or the backward."""
+    chunk = 128
+    monkeypatch.setattr(ops, "EXPERT_NORM_CHUNK_ROWS", chunk, raising=False)
+    generator = torch.Generator().manual_seed(0)
+    norm = ErgoExpertOutputNorm(CONFIG)
+    with torch.no_grad():
+        norm.weight.add_(0.1 * torch.randn(norm.weight.shape, generator=generator))
+    rows = (3 * torch.randn(sum(split), HIDDEN, generator=generator)).to(torch.bfloat16).requires_grad_()
+    grad = torch.randn(sum(split), HIDDEN, generator=generator).to(torch.bfloat16)
+    experts = list(range(EXPERTS))[::-1]
+    weights = norm.weight.view(EXPERTS, -1)[experts]
+    expected = torch.cat(
+        [
+            F.rms_norm(part.float(), weight.shape, weight, EPS).to(part.dtype)
+            for part, weight in zip(rows.split(split), weights, strict=True)
+        ]
+    )
+    expected_grads = torch.autograd.grad(expected, (rows, norm.weight), grad)
+
+    with _Upcasts() as upcasts:
+        out = norm(rows, split, experts)
+        grads = torch.autograd.grad(out, (rows, norm.weight), grad)
+
+    _assert_bitwise(("output", "rows grad"), (out, grads[0]), (expected, expected_grads[0]))
+    # summed chunk by chunk, so it rounds differently from one sum over all of an expert's rows
+    torch.testing.assert_close(grads[1], expected_grads[1], rtol=1e-5, atol=1e-6)
+    assert upcasts.rows and max(upcasts.rows) <= chunk + chunk // 4
