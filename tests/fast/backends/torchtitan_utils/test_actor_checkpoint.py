@@ -1,11 +1,20 @@
+import json
+import os
 from concurrent.futures import Future
+from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import torch.distributed as dist
+from tests.fast.backends.torchtitan_utils.conftest import load_titan_actor_module
+from tests.fast.dist_utils import run_multiprocess
 
 from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
+from miles.backends.training_utils.checkpoint.adapter.adapter_dir import TRAINING_STATE_FILENAME
 from miles.backends.training_utils.torch_native import actor as torch_native_actor
+from miles.utils import distributed_utils
 
 
 class _Checkpointer:
@@ -142,3 +151,94 @@ def test_latest_torchtitan_step_dir_picks_highest_completed_numeric_step(tmp_pat
     monkeypatch.chdir(tmp_path)
     assert latest_torchtitan_step_dir("") is None
     assert latest_torchtitan_step_dir(tmp_path, dump_subdir="ref") is None
+
+
+def _restore_lora_version_worker(rank: int, world_size: int, port: int, cases: list[dict]) -> None:
+    os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"] = "localhost", str(port)
+    # a short timeout turns a rank left in a collective into a failure instead of a hung test
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size, timeout=timedelta(seconds=10))
+    distributed_utils.GLOO_GROUP = None
+    distributed_utils.init_gloo_group()
+    try:
+        actor_type = load_titan_actor_module().TorchtitanTrainRayActor
+        for case in cases:
+            actor = actor_type.__new__(actor_type)
+            actor.args = SimpleNamespace(
+                lora_adapter_path=case["adapter_paths"][rank],
+                backend=SimpleNamespace(load=case["load"]),
+            )
+            if case["expect_json_error"]:
+                with pytest.raises(json.JSONDecodeError):
+                    actor._restore_published_weight_version(case["start_rollout_id"])
+            else:
+                actor._restore_published_weight_version(case["start_rollout_id"])
+                assert actor._published_weight_version == case["expected"]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_lora_published_weight_version_restore_is_collective_under_asymmetric_metadata(tmp_path: Path) -> None:
+    """Only rank 0 decides the restored version, so asymmetric adapter metadata visibility cannot split collectives."""
+    # Case 1: rank 0 has matching adapter metadata, rank 1 lacks it, and --load is set.
+    c1_load = tmp_path / "c1_load"
+    (c1_load / "published_weight_version").mkdir(parents=True)
+    (c1_load / "published_weight_version" / "9").write_text("4")
+    c1_r0, c1_r1 = tmp_path / "c1_r0", tmp_path / "c1_r1"
+    c1_r0.mkdir()
+    c1_r1.mkdir()
+    (c1_r0 / TRAINING_STATE_FILENAME).write_text(json.dumps({"iteration": 9, "weight_version": 10}))
+
+    # Case 2: rank 0 lacks adapter metadata (falls back to --load), while rank 1 has stale matching metadata.
+    c2_load = tmp_path / "c2_load"
+    (c2_load / "published_weight_version").mkdir(parents=True)
+    (c2_load / "published_weight_version" / "9").write_text("7")
+    c2_r0, c2_r1 = tmp_path / "c2_r0", tmp_path / "c2_r1"
+    c2_r0.mkdir()
+    c2_r1.mkdir()
+    (c2_r1 / TRAINING_STATE_FILENAME).write_text(json.dumps({"iteration": 9, "weight_version": 99}))
+
+    # Case 3: rank 0 has matching adapter metadata, rank 1 lacks it, and --load is unset.
+    c3_r0, c3_r1 = tmp_path / "c3_r0", tmp_path / "c3_r1"
+    c3_r0.mkdir()
+    c3_r1.mkdir()
+    (c3_r0 / TRAINING_STATE_FILENAME).write_text(json.dumps({"iteration": 9, "weight_version": 12}))
+
+    # Case 4: rank 0 fails parsing adapter metadata while rank 1 lacks it and --load is set.
+    c4_load = tmp_path / "c4_load"
+    c4_load.mkdir()
+    c4_r0, c4_r1 = tmp_path / "c4_r0", tmp_path / "c4_r1"
+    c4_r0.mkdir()
+    c4_r1.mkdir()
+    (c4_r0 / TRAINING_STATE_FILENAME).write_text("{corrupt")
+
+    cases = [
+        {
+            "adapter_paths": [str(c1_r0), str(c1_r1)],
+            "load": str(c1_load),
+            "start_rollout_id": 10,
+            "expected": 10,
+            "expect_json_error": False,
+        },
+        {
+            "adapter_paths": [str(c2_r0), str(c2_r1)],
+            "load": str(c2_load),
+            "start_rollout_id": 10,
+            "expected": 7,
+            "expect_json_error": False,
+        },
+        {
+            "adapter_paths": [str(c3_r0), str(c3_r1)],
+            "load": None,
+            "start_rollout_id": 10,
+            "expected": 12,
+            "expect_json_error": False,
+        },
+        {
+            "adapter_paths": [str(c4_r0), str(c4_r1)],
+            "load": str(c4_load),
+            "start_rollout_id": 10,
+            "expected": None,
+            "expect_json_error": True,
+        },
+    ]
+    run_multiprocess(partial(_restore_lora_version_worker, cases=cases), world_size=2)

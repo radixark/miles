@@ -154,34 +154,40 @@ class TorchNativeTrainRayActor(TrainRayActor):
     def _restore_published_weight_version(self, start_rollout_id: int) -> None:
         """Continue the version counter of the checkpoint the resumed rollout state was saved with."""
         self._published_weight_version = 0
-        if self.args.backend.load is None or start_rollout_id == 0:
+        if start_rollout_id == 0:
             return
         distributed = dist.is_available() and dist.is_initialized()
         version = 0
         error: Exception | None = None
         if not distributed or dist.get_rank() == 0:
-            path = _published_weight_version_path(self.args.backend.load, rollout_id=start_rollout_id - 1)
             try:
-                if not path.exists():
-                    # only checkpoints saved before the version was persisted lack the whole directory
-                    assert not path.parent.exists(), (
-                        f"{path} is missing although {path.parent} exists: the checkpoint was saved with a published "
-                        "weight version, and resuming without it would tag new weights below the restored samples"
-                    )
-                    logger.warning(f"{path.parent} not found: the published weight version restarts at 0")
-                else:
-                    version = int(path.read_text())
-                    logger.info(f"Restored the published weight version {version} from {path}")
+                version = self._read_published_weight_version(start_rollout_id)
             except Exception as exc:
                 error = exc
         if distributed:
-            # only rank 0 writes published_weight_version; node-local storage lacks it on other nodes
+            # only rank 0 writes version metadata; node-local storage lacks it on other nodes
             payload = [(version, error)]
             dist.broadcast_object_list(payload, src=0, group=get_gloo_group())
             version, error = payload[0]
         if error is not None:
             raise error
         self._published_weight_version = version
+
+    def _read_published_weight_version(self, start_rollout_id: int) -> int:
+        if self.args.backend.load is None:
+            return 0
+        path = _published_weight_version_path(self.args.backend.load, rollout_id=start_rollout_id - 1)
+        if not path.exists():
+            # only checkpoints saved before the version was persisted lack the whole directory
+            assert not path.parent.exists(), (
+                f"{path} is missing although {path.parent} exists: the checkpoint was saved with a published "
+                "weight version, and resuming without it would tag new weights below the restored samples"
+            )
+            logger.warning(f"{path.parent} not found: the published weight version restarts at 0")
+            return 0
+        version = int(path.read_text())
+        logger.info(f"Restored the published weight version {version} from {path}")
+        return version
 
     def _save_checkpoint(self, rollout_id: int, *, save_root: str) -> PendingSave | None:
         """Save, or with --async-save start saving; returns the save still being written, if any."""
