@@ -93,9 +93,11 @@ then push up until you OOM.
 |---|---|---|
 | `--optimizer` | `adam` | `adam`, `sgd`. |
 | `--lr` | `1e-6` | Learning rate. Post-training is sensitive to large updates; recipes typically stay near `1e-6`. |
-| `--lr-decay-style` | `constant` | `constant`, `linear`, `cosine`. |
-| `--weight-decay` | `0.1` | L2 weight decay. |
-| `--adam-beta1`, `--adam-beta2` | `0.9, 0.98` | Adam moments. |
+| `--lr-decay-style` | per backend | `constant`, `linear`, `cosine`. |
+| `--weight-decay` | per backend | L2 weight decay. |
+| `--adam-beta1`, `--adam-beta2` | `0.9`, per backend | Adam moments. |
+
+The complete reference below gives the per-backend defaults. Recipes typically pass `--lr-decay-style constant --weight-decay 0.1 --adam-beta2 0.98`.
 
 ### Logging
 
@@ -103,7 +105,6 @@ then push up until you OOM.
 |---|---|---|
 | `--use-wandb` | off | Log to Weights and Biases. |
 | `--wandb-project` | – | wandb project name. |
-| `--log-interval` | `1` | Stdout log cadence (rollouts). |
 | `--save-interval` | – | Checkpoint cadence (rollouts). Recipes typically set 20 to 100. |
 
 ### SGLang passthrough
@@ -277,12 +278,12 @@ Sections mirror the launch-script argument groups.
 |---|---|---|---|
 | `--optimizer` | enum | `adam` | `adam`, `sgd`. |
 | `--lr` | float | `1e-6` | Learning rate. |
-| `--lr-decay-style` | enum | `constant` | `constant`, `linear`, `cosine`. |
+| `--lr-decay-style` | enum | `linear` (Megatron), `constant` (FSDP, torchtitan) | `constant`, `linear`, `cosine`. |
 | `--lr-warmup-iters` | int | `0` | Warmup steps (Megatron flag). |
 | `--min-lr` | float | `0` | Lower LR bound for decay schedules (Megatron flag). |
-| `--weight-decay` | float | `0.1` | L2 weight decay. |
+| `--weight-decay` | float | `0.01` (Megatron), `0.0` (FSDP, torchtitan) | L2 weight decay. |
 | `--adam-beta1` | float | `0.9` | |
-| `--adam-beta2` | float | `0.98` | |
+| `--adam-beta2` | float | `0.999` (Megatron), `0.95` (FSDP, torchtitan) | |
 | `--clip-grad` | float | `1.0` | Grad clipping (Megatron flag). |
 | `--optimizer-cpu-offload` | flag | off | Megatron CPU Adam (Megatron flag). |
 | `--overlap-cpu-optimizer-d2h-h2d` | flag | off | Overlap D2H/H2D with compute (Megatron flag). |
@@ -381,7 +382,6 @@ contract, session behavior, and model-family selection.
 | `--use-wandb` | flag | off | Enable wandb. |
 | `--wandb-project` | str | – | Project name. |
 | `--wandb-group` | str | – | Group name. |
-| `--log-interval` | int | `1` | Stdout log cadence (rollouts). |
 | `--custom-rollout-log-function-path` | str | – | Custom train logger. |
 | `--custom-eval-rollout-log-function-path` | str | – | Custom eval logger. |
 | `--custom-megatron-train-step-log-function-path` | str | – | Custom Megatron train-step logger, called on every rank. |
