@@ -1090,7 +1090,9 @@ def test_dsv41_fused_q_kv_a_binds_block32_scales_and_rejects_unaligned_rows(monk
         def __init__(self, total_rows, cols):
             super().__init__()
             self.quant_method = Fp8LinearMethod()
-            self.weight = torch.nn.Parameter(torch.zeros((total_rows, cols), dtype=torch.float8_e4m3fn), requires_grad=False)
+            self.weight = torch.nn.Parameter(
+                torch.zeros((total_rows, cols), dtype=torch.float8_e4m3fn), requires_grad=False
+            )
             self.weight_scale_inv = torch.nn.Parameter(
                 torch.ones((total_rows // 32, cols // 32), dtype=torch.float32), requires_grad=False
             )
@@ -1111,10 +1113,24 @@ def test_dsv41_fused_q_kv_a_binds_block32_scales_and_rejects_unaligned_rows(monk
         model.model.layers[0].self_attn.wqkv_a = fused
         mapper = object.__new__(deepseek_v4.DeepseekV4Mapping)
         mapper.parameters = ParameterBindings(model, (), shadows=None)
-        meta_q = {"dtype": "U8", "shape": [q_rows // 32, 2], "encoding": "xor_raw_bytes", "format": "fp8-block32-ue8m0"}
-        meta_kv = {"dtype": "U8", "shape": [kv_rows // 32, 2], "encoding": "xor_raw_bytes", "format": "fp8-block32-ue8m0"}
-        bq = mapper._bind_q_kv_a("layers.0.attn.wq_a.scale", meta_q, "model.layers.0.self_attn.wq_a.weight_scale_inv", layer)
-        bkv = mapper._bind_q_kv_a("layers.0.attn.wkv.scale", meta_kv, "model.layers.0.self_attn.wkv.weight_scale_inv", layer)
+        meta_q = {
+            "dtype": "U8",
+            "shape": [q_rows // 32, 2],
+            "encoding": "xor_raw_bytes",
+            "format": "fp8-block32-ue8m0",
+        }
+        meta_kv = {
+            "dtype": "U8",
+            "shape": [kv_rows // 32, 2],
+            "encoding": "xor_raw_bytes",
+            "format": "fp8-block32-ue8m0",
+        }
+        bq = mapper._bind_q_kv_a(
+            "layers.0.attn.wq_a.scale", meta_q, "model.layers.0.self_attn.wq_a.weight_scale_inv", layer
+        )
+        bkv = mapper._bind_q_kv_a(
+            "layers.0.attn.wkv.scale", meta_kv, "model.layers.0.self_attn.wkv.weight_scale_inv", layer
+        )
         return fused, bq, bkv
 
     fused, bq, bkv = _run_bind(64, 32)
