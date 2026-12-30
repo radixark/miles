@@ -432,7 +432,10 @@ class RolloutRelatedConfig(BaseConfig):
             action=argparse.BooleanOptionalAction,
             help=(
                 "Unbind tpu-sync staging HBM buffers on rollout engines right after H2D so zero staging HBM stays "
-                "resident during generation."
+                "resident during generation. Every later weight update then starts with a tpu_sync.prepare_receive "
+                "round in which each engine allocates its staging buffers again, synchronizes and binds them before "
+                "the transfer. --no-tpu-sync-release-staging-hbm keeps the buffers bound after the first update and "
+                "skips that round, at the cost of holding the staging HBM on every engine during generation."
             ),
         ),
     ] = True
