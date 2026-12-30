@@ -1490,7 +1490,8 @@ def test_inplace_snapshot_bounds_incomplete_staging_on_reordered_partial_batches
         name: {"name": name, "dtype": "U8", "shape": [4], "encoding": "xor_bytes"}
         for name in protocol._snapshot
     }
-    protocol._sent = set()
+    protocol._seen = set()
+    protocol._encoder_pool = None
 
     class _NoopStream:
         def wait_stream(self, _other):
