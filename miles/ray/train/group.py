@@ -70,6 +70,10 @@ def compute_trainer_health_checker_config(args: TrainerConfig) -> SimpleHealthCh
 
 
 class TrainerController:
+    _pending_weight_update_cell: TrainerCell | None = None
+    _pending_weight_update_event_payload: dict[str, Any] | None = None
+    _active_collective_op: str | None = None
+
     def __init__(
         self,
         *,
