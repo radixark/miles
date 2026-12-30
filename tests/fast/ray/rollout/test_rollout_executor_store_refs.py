@@ -193,3 +193,18 @@ async def test_a_failed_sweep_fails_only_a_ci_run_that_trained_every_rollout(
     else:
         executor._sweep_output_store()
         assert "Failed to sweep the output store" in caplog.text
+
+
+async def test_release_drops_the_trained_snapshot_and_keeps_the_prefetched_one(tmp_path):
+    """A long-context batch is large, so its snapshot must not wait for the next save to be freed."""
+    executor, _ = make_executor({5: [Sample(index=5)], 6: [Sample(index=6)]})
+    await executor.get(rollout_id=5)
+    await executor.get(rollout_id=6)
+
+    await executor.release(5)
+    executor._output_snapshotter.save(tmp_path)
+
+    restored = _RolloutExecutorOutputSnapshotter(args=executor.args)
+    restored.load(tmp_path)
+    assert restored.get(trainer_model_id=None, rollout_id=5) is None
+    assert [sample.index for sample in restored.get(trainer_model_id=None, rollout_id=6).data] == [6]

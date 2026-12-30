@@ -306,7 +306,9 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             return RolloutDataPack(sample_indices=sample_indices, data_ref=data_ref)
 
     async def release(self, rollout_id: int) -> None:
-        """Delete the output store objects of rollout ``rollout_id``, which has trained."""
+        """Free what is kept of rollout ``rollout_id``, which has trained: its snapshot and its output store objects."""
+        # The next save would drop these snapshots before writing any.
+        self._output_snapshotter.discard_completed(completed_rollout_ids={None: rollout_id})
         if not (refs := self._unreleased_store_refs.pop(rollout_id, None)):
             return
         if self._delete_store_refs is None:
