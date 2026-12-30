@@ -11,11 +11,7 @@ import torch.nn as nn
 
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.modules import expert_slots
-from miles.backends.megatron_utils.lora.native.modules.moe import (
-    LoRAGroupedFC1,
-    LoRAGroupedFC2,
-    LoRAPerExpertLinear,
-)
+from miles.backends.megatron_utils.lora.native.modules.moe import LoRAGroupedFC1, LoRAGroupedFC2, LoRAPerExpertLinear
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
 from miles.backends.megatron_utils.lora.native.spec.moe import _build_expert_adapter
 

@@ -215,9 +215,9 @@ def _case(*, ep_size: int, gated: bool) -> None:
     for wrapper_idx, wrapper in enumerate(wrappers):
         for slot, rank in enumerate(_SLOT_RANKS):
             for name, parameter in wrapper.adapters[slot].named_parameters():
-                assert not torch.equal(parameter, pre_step[(wrapper_idx, slot, name)]), (
-                    f"ep={ep_size} gated={gated} slot={slot} {name} did not move after SlotOptimizer step"
-                )
+                assert not torch.equal(
+                    parameter, pre_step[(wrapper_idx, slot, name)]
+                ), f"ep={ep_size} gated={gated} slot={slot} {name} did not move after SlotOptimizer step"
                 padded = parameter[..., rank:, :] if name.endswith("_A") else parameter[..., rank:]
                 assert torch.count_nonzero(padded) == 0
                 if ep_size == 1 or (gated and name in _SHARED_OUTER_NAMES):
