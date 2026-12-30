@@ -30,13 +30,25 @@ def _as_param_dtensor(local: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
 
 
 def _return_freed_heap() -> None:
-    """Collect garbage, then hand glibc's freed heap back to the OS (skipped without glibc's malloc_trim)."""
+    """Collect garbage, then hand glibc's freed heap back to the OS (a no-op off glibc or under another allocator)."""
     gc.collect()
     try:
         malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
     except (OSError, AttributeError):
         return
     malloc_trim(0)
+
+
+# once per process: with pipeline parallelism every model part has its own HostAdamW, and gc.collect() is process-wide
+_heap_returned = False
+
+
+def _return_freed_heap_once() -> None:
+    global _heap_returned
+    if _heap_returned:
+        return
+    _heap_returned = True
+    _return_freed_heap()
 
 
 class HostAdamW:
@@ -55,7 +67,6 @@ class HostAdamW:
         self.host: torch.optim.AdamW | None = None
         optimizer.step = self.step
         optimizer.load_state_dict = self.load_state_dict
-        self._returned_first_step_heap = False
 
     def _host_state(self, param: torch.Tensor) -> dict[str, torch.Tensor]:
         local = _local(param)
@@ -109,10 +120,8 @@ class HostAdamW:
             master.grad = grad
         for p in live:
             _local(p).copy_(self.masters[p], non_blocking=True)
-        if not self._returned_first_step_heap:
-            # the first step's freed heap stays resident and later steps reuse it without growing it
-            self._returned_first_step_heap = True
-            _return_freed_heap()
+        # the first step's freed heap stays resident and later steps reuse it without growing it
+        _return_freed_heap_once()
         return None
 
     @torch.no_grad()
@@ -129,6 +138,7 @@ class HostAdamW:
         for group, loaded in zip(self.optimizer.param_groups, state_dict["param_groups"], strict=True):
             group.update({k: v for k, v in loaded.items() if k not in ("params", "param_names")})
         # the masters are re-read from the device params at the next step, which then hold the loaded weights
+        # (the heap trim stays once per process by design: a reload after the first step is not trimmed again)
         self.masters.clear()
         self.host = None
 
