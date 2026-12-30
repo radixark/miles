@@ -99,10 +99,25 @@ def validate_download_range_concurrency(
     return value
 
 
-def open_object_store(uri: str, *, retrier: Retrier, download_range_concurrency: int | None = None) -> ObjectStore:
+def validate_s3_use_accelerate(value: bool, *, uri: str | None = None) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"s3_use_accelerate must be a bool, got {value!r}.")
+    if value and uri is not None and split_uri(uri)[0] != "s3":
+        raise ValueError(f"s3_use_accelerate is only supported for s3:// URIs, got {uri!r}.")
+    return value
+
+
+def open_object_store(
+    uri: str,
+    *,
+    retrier: Retrier,
+    download_range_concurrency: int | None = None,
+    s3_use_accelerate: bool = False,
+) -> ObjectStore:
     scheme, bucket, prefix = split_uri(uri)
     if download_range_concurrency is not None:
         validate_download_range_concurrency(download_range_concurrency, uri=uri)
+    validate_s3_use_accelerate(s3_use_accelerate, uri=uri)
     # imported here: the cloud SDKs are an optional extra
     try:
         if scheme == "s3":
@@ -121,5 +136,6 @@ def open_object_store(uri: str, *, retrier: Retrier, download_range_concurrency:
                 if download_range_concurrency is None
                 else download_range_concurrency
             ),
+            s3_use_accelerate=s3_use_accelerate,
         )
     return store_class(bucket=bucket, prefix=prefix, retrier=retrier)
