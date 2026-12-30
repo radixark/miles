@@ -79,7 +79,9 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             return
         if args.offload_train:
             await actor_model.offload()
-        else:
+        elif args.colocate:
+            # Only a colocated engine onloads into the memory a clear frees. A disaggregated update needs no full
+            # gc.collect() first, as in train_async.py: each transfer orders its own reads of the trained weights.
             await actor_model.clear_memory()
 
     async def save(rollout_id, force_sync, save_subdir):
