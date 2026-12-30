@@ -2298,6 +2298,7 @@ class TestCoordinatedWeightUpdate:
         actor.log_weight_update_result.assert_not_awaited()
         inference.abort_update_weights.assert_awaited_once()
         inference.end_update_weights.assert_not_awaited()
+
     async def test_overlapped_update_skips_release_and_duplicate_version_notify(self) -> None:
         from miles.ray.placement_group import finish_coordinated_weight_update, start_coordinated_weight_update
 
@@ -2352,3 +2353,138 @@ class TestCoordinatedWeightUpdate:
         )
         assert actor.stage_weights.await_args.kwargs["d2h_and_unbind"] is False
         assert pending.staged_weights.skip_d2h is False
+
+    @pytest.mark.parametrize("tracking_raises", [False, True])
+    async def test_overlapped_update_logs_publish_metrics_after_commit(
+        self, monkeypatch, tracking_raises: bool
+    ) -> None:
+        from miles.ray import placement_group as pg_mod
+
+        info = self._info()
+        events: list[str] = []
+
+        async def _end_update(*_a, **_kw):
+            events.append("commit")
+            return []
+
+        logged: list[tuple[dict, str]] = []
+
+        def _fake_log(_args, metrics, *, step_key: str) -> None:
+            events.append("log")
+            logged.append((dict(metrics), step_key))
+            if tracking_raises:
+                raise RuntimeError("wandb unavailable")
+
+        monkeypatch.setattr(pg_mod.tracking, "log", _fake_log)
+        publish_metrics = (
+            ("tpu_sync/pause_s", 0.2),
+            ("tpu_sync/d2h_net_s", 1.5),
+            ("tpu_sync/engine_install_s", 3.1),
+            ("tpu_sync/rollout_paused_wall_s", 3.4),
+        )
+        actor = MagicMock(
+            stage_weights=AsyncMock(return_value=self._staged_output(version=2, skip_d2h=True)),
+            release_staged_weights=AsyncMock(),
+            log_weight_update_result=AsyncMock(),
+        )
+        coordinator = MagicMock(
+            controller_address="10.0.0.1:5000",
+            in_flight=False,
+            publish=AsyncMock(
+                return_value=WeightUpdateOutput(weight_version=2, failed_cell_ids=(), metrics=publish_metrics)
+            ),
+        )
+        coordinator.can_overlap.return_value = True
+        inference = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(side_effect=_end_update),
+            abort_update_weights=AsyncMock(),
+        )
+
+        pending = await pg_mod.start_coordinated_weight_update(
+            self._args(), actor, inference, coordinator=coordinator, rollout_id=5, allow_overlap=True
+        )
+        version = await pg_mod.finish_coordinated_weight_update(
+            self._args(),
+            actor,
+            MagicMock(set_weight_version=AsyncMock()),
+            inference,
+            coordinator=coordinator,
+            pending=pending,
+            notify_rollout_version=False,
+        )
+        assert version == 2
+        assert events == ["commit", "log"]
+        assert logged == [(dict(publish_metrics) | {"rollout/step": 5}, "rollout/step")]
+        inference.abort_update_weights.assert_not_awaited()
+
+    async def test_overlapped_update_does_not_log_metrics_on_commit_failure_or_blocking(self, monkeypatch) -> None:
+        from miles.ray import placement_group as pg_mod
+
+        log_mock = MagicMock()
+        monkeypatch.setattr(pg_mod.tracking, "log", log_mock)
+        info = self._info()
+        publish_metrics = (("tpu_sync/pause_s", 0.2), ("tpu_sync/rollout_paused_wall_s", 3.4))
+
+        # 1. Blocking (skip_d2h=False) forwards metrics via release_staged_weights, not driver tracking.log.
+        actor_blk = MagicMock(
+            stage_weights=AsyncMock(return_value=self._staged_output(version=1, skip_d2h=False)),
+            release_staged_weights=AsyncMock(),
+            log_weight_update_result=AsyncMock(),
+        )
+        coord_blk = MagicMock(
+            controller_address="10.0.0.1:5000",
+            in_flight=False,
+            publish=AsyncMock(
+                return_value=WeightUpdateOutput(weight_version=1, failed_cell_ids=(), metrics=publish_metrics)
+            ),
+        )
+        coord_blk.can_overlap.return_value = False
+        inf_blk = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(return_value=[]),
+            abort_update_weights=AsyncMock(),
+        )
+        await pg_mod.update_weights(
+            self._args(),
+            actor_blk,
+            MagicMock(set_weight_version=AsyncMock()),
+            inf_blk,
+            rollout_id=0,
+            tpu_sync_coordinator=coord_blk,
+        )
+        log_mock.assert_not_called()
+
+        # 2. Overlapped commit failure must not emit driver metrics.
+        actor_ov = MagicMock(
+            stage_weights=AsyncMock(return_value=self._staged_output(version=2, skip_d2h=True)),
+            release_staged_weights=AsyncMock(),
+            log_weight_update_result=AsyncMock(),
+        )
+        coord_ov = MagicMock(
+            controller_address="10.0.0.1:5000",
+            in_flight=False,
+            publish=AsyncMock(
+                return_value=WeightUpdateOutput(weight_version=2, failed_cell_ids=(), metrics=publish_metrics)
+            ),
+        )
+        coord_ov.can_overlap.return_value = True
+        inf_ov = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(side_effect=RuntimeError("commit failed")),
+            abort_update_weights=AsyncMock(),
+        )
+        pending = await pg_mod.start_coordinated_weight_update(
+            self._args(), actor_ov, inf_ov, coordinator=coord_ov, rollout_id=1, allow_overlap=True
+        )
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await pg_mod.finish_coordinated_weight_update(
+                self._args(),
+                actor_ov,
+                MagicMock(set_weight_version=AsyncMock()),
+                inf_ov,
+                coordinator=coord_ov,
+                pending=pending,
+                notify_rollout_version=False,
+            )
+        log_mock.assert_not_called()

@@ -78,3 +78,38 @@ def test_tpu_sync_return_after_d2h_validation(monkeypatch: pytest.MonkeyPatch, e
     )
     with pytest.raises(AssertionError, match=match):
         parse_args_and_get_parser()
+
+
+def test_tpu_sync_return_after_d2h_accepts_fully_async_rollout_function_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "snapshot-test",
+            "--train-backend",
+            "torchtitan",
+            "--rollout-batch-size",
+            "2",
+            "--global-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--actor-num-gpus-per-node",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+            "--update-weight-transfer-mode",
+            "tpu-sync",
+            "--tpu-sync-return-after-d2h",
+            "--rollout-function-path",
+            "miles.rollout.fully_async_rollout.FullyAsyncRolloutFn",
+        ],
+    )
+    args, _ = parse_args_and_get_parser()
+    assert args.fully_async is True
+    assert args.tpu_sync_return_after_d2h is True

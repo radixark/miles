@@ -2062,10 +2062,6 @@ def miles_validate_args(args):
         assert (
             args.update_weight_transfer_mode == "tpu-sync"
         ), "--tpu-sync-return-after-d2h requires --update-weight-transfer-mode=tpu-sync."
-        assert args.fully_async, (
-            "--tpu-sync-return-after-d2h requires --fully-async; sync training cannot overlap weight transfer "
-            "with the next step."
-        )
 
     if args.update_weight_transfer_mode == "ici":
         assert (
@@ -2288,6 +2284,12 @@ def miles_validate_args(args):
         )
 
     _resolve_rollout_functions(args)
+
+    if args.tpu_sync_return_after_d2h:
+        assert args.fully_async, (
+            "--tpu-sync-return-after-d2h requires --fully-async; sync training cannot overlap weight transfer "
+            "with the next step."
+        )
 
     if args.namespaced_radix_cache is None:
         args.namespaced_radix_cache = args.fully_async and args.pause_generation_mode == "in_place"

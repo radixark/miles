@@ -60,9 +60,11 @@ from miles.utils.hot_restart import (
     wait_trainers_idle,
     wait_until_worker_not_initialized,
 )
+from miles.utils.metric_utils import compute_rollout_step, namespace_metrics
 from miles.utils.retry_utils import NonRetryableError
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook_async
 from miles.utils.test_utils.fault_injector.models import FaultHookName
+from miles.utils.tracking_utils import tracking
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.types import DeployComponent, DeploymentIdentity
 from miles.utils.workers.worker_handle import BaseWorkerHandle
@@ -654,6 +656,26 @@ async def start_coordinated_weight_update(
     )
 
 
+def _log_overlapped_publish_metrics(
+    args,
+    metrics: dict[str, float],
+    *,
+    rollout_id: int,
+    trainer_model_id: str | None,
+) -> None:
+    """Emit coordinator publish stage timings when overlapped sync skips release_staged_weights."""
+    try:
+        log_dict, step_key = namespace_metrics(
+            metrics,
+            trainer_model_id=trainer_model_id,
+            step_name="rollout/step",
+            step=compute_rollout_step(args, rollout_id),
+        )
+        tracking.log(args, log_dict, step_key=step_key)
+    except Exception:
+        logger.warning("Failed to log overlapped tpu-sync publish metrics", exc_info=True)
+
+
 async def finish_coordinated_weight_update(
     args,
     actor_model,
@@ -688,7 +710,9 @@ async def finish_coordinated_weight_update(
         finally:
             if not pending.staged_weights.skip_d2h:
                 if abandon_cleanup:
-                    logger.warning("Skipping staged-weight release because cancelled tpu-sync publish is still running")
+                    logger.warning(
+                        "Skipping staged-weight release because cancelled tpu-sync publish is still running"
+                    )
                 else:
                     await _release_staged_weights_safe(
                         actor_model, primary_error=primary_error, metrics=publish_metrics
@@ -724,7 +748,7 @@ async def finish_coordinated_weight_update(
             await inference_controller.abort_update_weights()
         raise
 
-    return await _commit_weight_update(
+    committed_version = await _commit_weight_update(
         args,
         rollout_executor,
         inference_controller,
@@ -735,6 +759,14 @@ async def finish_coordinated_weight_update(
         replay_checkpoint_dir=pending.replay_checkpoint_dir,
         notify_rollout_version=notify_rollout_version,
     )
+    if pending.staged_weights.skip_d2h and publish_metrics and pending.rollout_id is not None:
+        _log_overlapped_publish_metrics(
+            args,
+            publish_metrics,
+            rollout_id=pending.rollout_id,
+            trainer_model_id=pending.trainer_model_id,
+        )
+    return committed_version
 
 
 # TODO: move (when reorganizing files)
