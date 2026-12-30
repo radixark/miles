@@ -157,11 +157,13 @@ class FakeHostMapping:
 
     def __init__(self, mapping):
         self.registered = False
+        self.pin_attempted = False
         self.mapping = mapping
         self.capacity = len(mapping)
         self.view = memoryview(mapping)
 
     def pin(self):
+        self.pin_attempted = True
         self.registered = True
 
     def close(self):
