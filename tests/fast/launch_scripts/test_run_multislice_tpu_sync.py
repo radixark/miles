@@ -294,3 +294,121 @@ def test_sglang_exits_nonzero_with_zero_launches_when_env_script_missing(
     proc_ok = subprocess.run(["bash", "-c", rec.commands[0]], env=env, capture_output=True, text=True, check=False)
     assert proc_ok.returncode == 0
     assert len(launch_log.read_text().splitlines()) >= 1
+
+
+def _train_argv(commands: list[str]) -> list[str]:
+    """train.py's argv in the one `ray job submit` the train role issues."""
+    (submit,) = [command for command in commands if "ray job submit" in command]
+    argv = shlex.split(submit)
+    script = next(index for index, token in enumerate(argv) if token.endswith("/train.py"))
+    return argv[script + 1 :]
+
+
+def _flag(argv: list[str], flag: str) -> list[str]:
+    """The values `flag` takes in `argv`, where it must appear exactly once."""
+    assert argv.count(flag) == 1, f"{flag} appears {argv.count(flag)} times"
+    start = argv.index(flag) + 1
+    end = next((index for index in range(start, len(argv)) if argv[index].startswith("--")), len(argv))
+    return argv[start:end]
+
+
+def test_qwen3_06b_gsm8k_smoke_resolves_its_workload(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+
+    launcher.prepare(model_name="Qwen3-0.6B")
+    assert "hf download Qwen/Qwen3-0.6B --local-dir /root/models/Qwen3-0.6B" in rec.commands
+    assert "hf download --repo-type dataset zhuzilin/gsm8k --local-dir /root/datasets/gsm8k" in rec.commands
+
+    # Each 2x2x1 rollout host serves 8 TP1 BF16 engines with a 4096-token context.
+    rec.commands.clear()
+    launcher.sglang(model_name="Qwen3-0.6B")
+    (sglang_cmd,) = rec.commands
+    for engine_flag in (
+        "python3 -m sglang.launch_server --model-path /root/models/Qwen3-0.6B ",
+        "--dtype bfloat16 ",
+        "--context-length 4096 ",
+        "--tp-size 1 ",
+        "--max-running-requests 128 ",
+    ):
+        assert sglang_cmd.count(engine_flag) == 8, engine_flag
+    for slot in range(8):
+        assert f"SGLANG_TPU_SHARED_SLICE={slot},8,127.0.0.1:30108" in sglang_cmd
+        assert f"--base-gpu-id {slot} " in sglang_cmd
+        assert f"--port {30000 + 10 * slot} " in sglang_cmd
+    for absent in ("--quantization", "--ep-size", "--disable-radix-cache"):
+        assert absent not in sglang_cmd
+
+    # The smoke trains twice on 8 prompts x 4 samples read in file order; train.py syncs the first update to
+    # every engine before the second rollout.
+    rec.commands.clear()
+    launcher.train(model_name="Qwen3-0.6B", recipe="two_step", head_ip="10.0.0.1", rollout_hosts="10.0.1.1,10.0.1.2")
+    argv = _train_argv(rec.commands)
+    expected = {
+        "--hf-checkpoint": ["/root/models/Qwen3-0.6B"],
+        "--prompt-data": ["/root/datasets/gsm8k/train.parquet"],
+        "--input-key": ["messages"],
+        "--label-key": ["label"],
+        "--apply-chat-template": [],
+        "--apply-chat-template-kwargs": ['{"enable_thinking":false}'],
+        "--no-rollout-shuffle": [],
+        "--rm-type": ["math"],
+        "--num-rollout": ["2"],
+        "--rollout-batch-size": ["8"],
+        "--n-samples-per-prompt": ["4"],
+        "--global-batch-size": ["32"],
+        "--rollout-max-prompt-len": ["512"],
+        "--rollout-max-response-len": ["2048"],
+        "--rollout-temperature": ["1"],
+        "--rollout-external-engine-addrs": [
+            f"http://{host}:{30000 + 10 * slot}" for host in ("10.0.1.1", "10.0.1.2") for slot in range(8)
+        ],
+        "--rollout-num-gpus": ["16"],
+        "--rollout-num-gpus-per-engine": ["1"],
+        "--update-weight-transfer-mode": ["tpu-sync"],
+        "--train-backend": ["torchtitan"],
+        "--titan-model-name": ["qwen3"],
+        "--titan-model-flavor": ["0.6B"],
+        "--seq-length": ["4096"],
+        "--max-tokens-per-gpu": ["4096"],
+        "--actor-num-nodes": ["1"],
+        "--actor-num-gpus-per-node": ["8"],
+    }
+    assert {flag: _flag(argv, flag) for flag in expected} == expected
+    for absent in ("--rollout-shuffle", "--eval-interval", "--sglang-ep-size", "--fully-async", "--titan-fp8-recipe"):
+        assert absent not in argv
+
+    # bench runs the preset's full shapes; the eval recipes evaluate on the GSM8K test split.
+    rec.commands.clear()
+    launcher.train(model_name="Qwen3-0.6B", recipe="bench", head_ip="10.0.0.1", rollout_hosts="10.0.1.1")
+    argv = _train_argv(rec.commands)
+    shape_flags = ("--num-rollout", "--rollout-batch-size", "--n-samples-per-prompt", "--global-batch-size")
+    assert [_flag(argv, flag) for flag in shape_flags] == [["4"], ["128"], ["16"], ["2048"]]
+
+    rec.commands.clear()
+    launcher.train(model_name="Qwen3-0.6B", recipe="full", head_ip="10.0.0.1", rollout_hosts="10.0.1.1")
+    argv = _train_argv(rec.commands)
+    assert _flag(argv, "--eval-prompt-data") == ["gsm8k", "/root/datasets/gsm8k/test.parquet"]
+    assert _flag(argv, "--eval-max-response-len") == ["2048"]
+
+
+@pytest.mark.parametrize(
+    "model_name,max_prompt_len,eval_data",
+    [
+        ("Qwen3-4B", "1024", "aime-2024"),
+        ("Qwen3.5-0.8B", "4096", "aime-2024-dapo"),
+        ("Qwen3.5-35B-A3B", "12288", "aime-2024-dapo"),
+    ],
+)
+def test_dapo_presets_keep_their_prompt_set(
+    monkeypatch: pytest.MonkeyPatch, model_name: str, max_prompt_len: str, eval_data: str
+) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+    launcher.train(model_name=model_name, recipe="epoch", head_ip="10.0.0.1", rollout_hosts="10.0.1.1")
+    argv = _train_argv(rec.commands)
+    assert _flag(argv, "--prompt-data") == ["/root/datasets/dapo-math-17k/dapo-math-17k.jsonl"]
+    assert _flag(argv, "--input-key") == ["prompt"]
+    assert _flag(argv, "--rollout-shuffle") == []
+    assert _flag(argv, "--rollout-max-prompt-len") == [max_prompt_len]
+    assert _flag(argv, "--eval-prompt-data") == ["aime", f"/root/datasets/{eval_data}/{eval_data}.jsonl"]
+    assert "--no-rollout-shuffle" not in argv
+    assert not any("gsm8k" in command for command in rec.commands)
