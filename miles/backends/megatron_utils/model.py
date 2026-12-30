@@ -793,6 +793,47 @@ def finalize_model_grads_with_empty_cache(
     return finalize(*args, **kwargs)
 
 
+_MOE_AUX_LOSS_OF_BALANCING_TYPE = {
+    "aux_loss": "load_balancing_loss",
+    "seq_aux_loss": "seq_load_balancing_loss",
+    "global_aux_loss": "global_load_balancing_loss",
+}
+
+
+def _reduce_moe_aux_losses(config, num_microbatches: int) -> dict[str, torch.Tensor]:
+    """The step's router auxiliary losses, averaged over the MoE layers, which Megatron records but only its own
+    training loop reports. Collective when the config enables any, so every rank must call it."""
+    if config.num_moe_experts is None:
+        return {}
+    balancing, coeffs = config.moe_router_load_balancing_type, config.moe_aux_loss_coeff
+    if not isinstance(balancing, list):
+        balancing, coeffs = [balancing], [coeffs]
+    names = [
+        _MOE_AUX_LOSS_OF_BALANCING_TYPE[kind]
+        for kind, coeff in zip(balancing, coeffs, strict=True)
+        if coeff and kind in _MOE_AUX_LOSS_OF_BALANCING_TYPE
+    ]
+    if config.moe_z_loss_coeff is not None:
+        names.append("z_loss")
+    if not names:
+        return {}
+
+    from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+
+    losses: dict[str, torch.Tensor] = {}
+    get_moe_metrics_tracker().report(
+        loss_scale=1 / num_microbatches,
+        iteration=0,
+        force_initialize=True,
+        track_names=names,
+        num_layers=config.num_layers,
+        moe_layer_freq=config.moe_layer_freq,
+        mtp_num_layers=config.mtp_num_layers,
+        total_loss_dict=losses,
+    )
+    return losses
+
+
 def setup_train_iteration_config(args, model, optimizer, disable_optimizer):
     """Set the DDP gradient and parameter sync hooks for this training iteration."""
     config = get_model_config(model[0])
@@ -934,6 +975,8 @@ def train(
                 config.param_sync_func = param_sync_func
                 pre_hook_enabled = True
 
+        moe_aux_losses = _reduce_moe_aux_losses(get_model_config(model[0]), num_microbatches[step_id])
+
         mtp_losses = None
         mtp_depth_losses: list[float] = []
         if args.enable_mtp_training:
@@ -979,7 +1022,7 @@ def train(
             )  # config-access-exempt: upstream model wrappers do not carry Miles actor/critic roles
             role_tag = "" if role == "actor" else f"{role}-"
 
-            extra_metrics = {}
+            extra_metrics = {name: loss.item() for name, loss in moe_aux_losses.items()}
             if args.enable_mtp_training and mtp_losses is not None:
                 extra_metrics["mtp_loss"] = mtp_losses
                 if len(mtp_depth_losses) > 1:

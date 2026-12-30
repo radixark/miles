@@ -600,3 +600,42 @@ def test_ft_discard_stays_invalid_with_finite_gradient_norm(
     )
 
     assert outcome is model_module.TrainStepOutcome.DISCARDED_SHOULD_RETRY
+
+
+@pytest.mark.parametrize(
+    "balancing,coeff,z_coeff,expected",
+    [
+        ("aux_loss", 0.01, None, {"load_balancing_loss": 3.0}),
+        ("seq_aux_loss", 0.01, 0.001, {"seq_load_balancing_loss": 3.0, "z_loss": 3.0}),
+        (["aux_loss", "global_aux_loss"], [0.0, 0.01], None, {"global_load_balancing_loss": 3.0}),
+        ("aux_loss", 0.0, None, {}),
+        ("none", 0.01, None, {}),
+    ],
+)
+def test_the_enabled_router_losses_are_averaged_over_moe_layers_and_microbatches(
+    monkeypatch: pytest.MonkeyPatch, balancing: Any, coeff: Any, z_coeff: float | None, expected: dict[str, float]
+) -> None:
+    """A loss the config leaves off is never recorded, so reporting it would log a constant zero."""
+    from megatron.core.transformer.moe import moe_logging
+
+    from miles.backends.megatron_utils import model as model_module
+
+    tracker = moe_logging.MoEMetricsTracker()
+    monkeypatch.setattr(moe_logging, "_MOE_METRICS_TRACKER", tracker)
+    monkeypatch.setattr(tracker, "_sync_metrics", lambda names, pg_collection: None)
+    for name in ("load_balancing_loss", "seq_load_balancing_loss", "global_load_balancing_loss", "z_loss"):
+        for layer_number, value in ((2, 4.0), (3, 8.0)):
+            tracker.record(name, torch.tensor(value), layer_number=layer_number, num_layers=3)
+    config = SimpleNamespace(
+        num_moe_experts=8,
+        num_layers=3,
+        moe_layer_freq=[0, 1, 1],
+        mtp_num_layers=None,
+        moe_router_load_balancing_type=balancing,
+        moe_aux_loss_coeff=coeff,
+        moe_z_loss_coeff=z_coeff,
+    )
+
+    losses = model_module._reduce_moe_aux_losses(config, num_microbatches=2)
+
+    assert {name: loss.item() for name, loss in losses.items()} == expected
