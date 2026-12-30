@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import json
 from argparse import Namespace
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 from tests.fast.fixtures.driver_fakes import FakeObjectStore
@@ -27,6 +27,7 @@ from miles.utils.object_store import (
     ValueSpec,
     _MooncakeStoreObjectRef,
 )
+from miles.utils.output_store.plan import StorePlanError
 
 
 class _RecordingProcessor:
@@ -201,6 +202,24 @@ def store(monkeypatch: pytest.MonkeyPatch) -> _RecordingStore:
 @pytest.fixture
 def fake_store(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(object_store, "_INSTANCE", FakeObjectStore())
+
+
+class _ReleaseRecordingStore(FakeObjectStore):
+    """A FakeObjectStore whose reads record every release, as a Mooncake read frees its buffer."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.released: list[Any] = []
+
+    def get(self, ref: StoreObjectRef) -> ObjectStoreGetResult:
+        return ObjectStoreGetResult(value=super().get(ref).value, release_fn=self.released.append)
+
+
+@pytest.fixture
+def release_store(monkeypatch: pytest.MonkeyPatch) -> _ReleaseRecordingStore:
+    instance = _ReleaseRecordingStore()
+    monkeypatch.setattr(object_store, "_INSTANCE", instance)
+    return instance
 
 
 class TestRemoveTrainOutputRefs:
@@ -473,3 +492,89 @@ class TestDelayedSplitOwnership:
         )
 
         assert sorted(index for shard in shards for index in shard["sample_indices"]) == list(range(256))
+
+
+class TestProcessRolloutDataReleasesItsRead:
+    """The caller can release only a read it got back, so a failure after the read must release it here."""
+
+    def test_a_witness_row_the_schedule_drops_releases_the_read(self, release_store: _ReleaseRecordingStore) -> None:
+        """A witness id allocated for a row the schedule drops fails the delayed split after the read."""
+        raw = _raw_batch(num_samples=257)
+        witness_info = WitnessInfo(witness_ids=[1000 + i for i in range(257)], stale_ids=[])
+
+        with pytest.raises(AssertionError, match="the schedule dropped 1 rows"):
+            _shards_of_every_rank(raw=raw, witness_info=witness_info)
+
+        assert release_store.released == [raw]
+
+    def test_a_drop_rejected_by_the_ownership_checker_releases_the_read(
+        self, release_store: _ReleaseRecordingStore
+    ) -> None:
+        """The ownership check also runs between the read and the hand-off to the caller."""
+        raw = _raw_batch(num_samples=257, lineage_source_sample_indices=list(range(257)))
+
+        with pytest.raises(AssertionError, match="Dropping samples during delayed DP splitting"):
+            _shards_of_every_rank(args=_delay_split_args(enable_sample_ownership_checker=True), raw=raw)
+
+        assert release_store.released == [raw]
+
+    def test_an_interrupted_split_releases_the_read(
+        self, release_store: _ReleaseRecordingStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An interrupt is not an Exception, and it can land anywhere between the read and the hand-off."""
+
+        def interrupted_split(*_args: Any, **_kwargs: Any) -> NoReturn:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr("miles.utils.data.split_train_data_by_dp", interrupted_split)
+        raw = _raw_batch()
+
+        with pytest.raises(KeyboardInterrupt):
+            _shards_of_every_rank(raw=raw)
+
+        assert release_store.released == [raw]
+
+    def test_a_failed_materialization_still_releases_the_read_once(
+        self, release_store: _ReleaseRecordingStore
+    ) -> None:
+        """Materialization was already guarded, and one guard over the whole function must not release twice."""
+        raw = _raw_batch(rollout_store_plan=[{}] * _NUM_SAMPLES)
+
+        with pytest.raises(StorePlanError, match="no output store client"):
+            _shards_of_every_rank(raw=raw)
+
+        assert release_store.released == [raw]
+
+    def test_a_returned_read_stays_live_until_the_caller_releases_it(
+        self, release_store: _ReleaseRecordingStore
+    ) -> None:
+        """Training reads the stored value through the returned read, so only the caller releases it."""
+        raw = _raw_batch()
+        ref = release_store.put(value=raw)
+
+        _, result = process_rollout_data(
+            _delay_split_args(), ref, dp_rank=0, train_parallel_config=_TRAIN_PARALLEL_CONFIG, witness_info=None
+        )
+
+        assert release_store.released == []
+        with result as value:
+            assert value is raw
+        assert release_store.released == [raw]
+
+    @pytest.mark.parametrize("delay_split", [True, False])
+    def test_a_failed_read_releases_nothing_and_surfaces_its_error(
+        self, release_store: _ReleaseRecordingStore, delay_split: bool
+    ) -> None:
+        """A read that raises hands out nothing to release, so its own error must reach the caller."""
+        missing = _ref("never-stored")
+
+        with pytest.raises(KeyError):
+            process_rollout_data(
+                _delay_split_args(delay_split_train_data_by_dp=delay_split),
+                missing if delay_split else [missing] * _DP_SIZE,
+                dp_rank=0,
+                train_parallel_config=_TRAIN_PARALLEL_CONFIG,
+                witness_info=None,
+            )
+
+        assert release_store.released == []
