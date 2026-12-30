@@ -807,6 +807,20 @@ def test_run_reports_full_healthy_sandbox_lifecycle_and_retains_sandbox_id_on_te
     ]
 
 
+def test_run_under_an_environment_import_path_reports_the_environment_type_as_the_provider(
+    tasks_dir, fake_harbor, sandbox_reports, monkeypatch
+):
+    """An import path leaves the trial config without a type, so the report takes it from HARBOR_ENV_TYPE."""
+    monkeypatch.setenv("HARBOR_ENV_TYPE", "agentenv")
+    monkeypatch.setenv("HARBOR_ENV_IMPORT_PATH", "my_envs.e2b:PatchedE2B")
+    fake_harbor.result = _verdict(reward=1.0)
+
+    out = run_async(haf.run("http://s/sessions/s1", [], {}, {"instance_id": "task-1"}))
+
+    assert out["reward"] == 1.0 and out["exit_status"] == "Submitted"
+    assert {report["provider"] for report in sandbox_reports} == {"agentenv"}
+
+
 @pytest.mark.parametrize(
     ("env", "expected"),
     [
