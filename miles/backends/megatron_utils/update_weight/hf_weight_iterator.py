@@ -1,6 +1,7 @@
 """Megatron implementations' shared base and factory for the backend-neutral
 HF weight iterator API."""
 
+import dataclasses
 import json
 import logging
 import math
@@ -39,7 +40,11 @@ class MegatronHfWeightIteratorBase(HfWeightIteratorBase):
         )
 
     def _hf_atomic_update_groups(self):
-        return get_hf_atomic_update_groups(self.model_name, q_lora_rank=self.args.backend.q_lora_rank)
+        groups = get_hf_atomic_update_groups(self.model_name, q_lora_rank=self.args.backend.q_lora_rank)
+        if self.placement.gather_pp:
+            return groups
+        # A pipeline stage without decoder layers streams none of them.
+        return [dataclasses.replace(group, optional=True) for group in groups]
 
     def _iter_hf_adapter_units(self, adapter, *, materialize):
         """Stream adapter weights; run the PP gather only when placement asks for it and the backend has not gathered PP."""
