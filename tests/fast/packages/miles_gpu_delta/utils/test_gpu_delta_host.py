@@ -1723,7 +1723,7 @@ def test_failed_pin_releases_lease_for_peers_and_does_not_retry_on_reattach(tmp_
     monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
 
     def make_cache():
-        cache = host.HostPreparationCache.__new__(host.HostPreparationCache)
+        cache = host.CpuWorker.__new__(host.CpuWorker)
         cache.directory = tmp_path
         cache.device = 0
         cache.shared_allocation = None
