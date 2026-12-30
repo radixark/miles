@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import os
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -15,6 +16,7 @@ from miles.utils.checkpoint_service.upload.object_store import (
     ObjectStore,
     is_remote_uri,
     open_object_store,
+    split_uri,
     validate_download_range_concurrency,
 )
 from miles.utils.checkpoint_service.upload.remote_layout import (
@@ -31,6 +33,21 @@ logger = logging.getLogger(__name__)
 _REMOTE_MANIFEST_FILENAME = "remote_manifest.json"
 _DOWNLOAD_CONCURRENCY = 8
 _DOWNLOAD_ATTEMPTS = 2  # the remote object was verified before the download, so a mismatch is usually in transit
+_S3_ACCELERATE_ENV = "MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV_VALUES = frozenset({"", "0", "false", "no", "off"})
+
+
+def _s3_download_accelerate_enabled() -> bool:
+    raw = os.environ.get(_S3_ACCELERATE_ENV)
+    if raw is None:
+        return False
+    normalized = raw.strip().lower()
+    if normalized in _TRUTHY_ENV_VALUES:
+        return True
+    if normalized in _FALSY_ENV_VALUES:
+        return False
+    raise ValueError(f"Invalid {_S3_ACCELERATE_ENV}={raw!r}; expected one of 1/true/yes/on or 0/false/no/off.")
 
 
 class StepVerificationError(Exception):
@@ -62,8 +79,12 @@ def resolve_remote_load(args) -> None:
                 f"--load-download-dir {args.load_download_dir} is inside {flag} {save_root}: the first commit "
                 f"removes its step directories, which have no manifest there. Download outside {flag}."
             )
+    s3_use_accelerate = split_uri(args.load)[0] == "s3" and _s3_download_accelerate_enabled()
     store = open_object_store(
-        args.load, retrier=Retrier(), download_range_concurrency=args.load_download_range_concurrency
+        args.load,
+        retrier=Retrier(),
+        download_range_concurrency=args.load_download_range_concurrency,
+        s3_use_accelerate=s3_use_accelerate,
     )
     # only Megatron registers --ckpt-step
     requested_step = vars(args).get("ckpt_step")

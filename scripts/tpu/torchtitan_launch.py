@@ -3,7 +3,7 @@
 The host's 8 TensorCores form one slice that the two jobs share. sglang serves the policy on devices 4-7 (chips 2-3),
 as one TP4 server or, with `--engine-tp 1|2`, as 4 or 2 smaller servers side by side; the torchtitan trainer runs
 as 4 ranks on devices 0-3 (chips 0-1) and drives those servers as external rollout engines. Weights reach every
-server device to device over ICI (`--update-weight-transfer-mode ici`). With `--true-on-policy` the two jobs share
+server device to device over ICI (`--update-weight-transfer-mode custom --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.ici.UpdateWeightIci`). With `--true-on-policy` the two jobs share
 one chip instead: the trainer on core 0, a TP1 engine on core 1. With `--opd` a third job joins the slice: the
 trainer on devices 0-1, a TP4 engine on 2-5 and a TP2 teacher on 6-7.
 scripts/tpu/README.md describes the environment both expect.
@@ -56,7 +56,8 @@ _ONE_CHIP = _Layout(trainer_devices=1, engine_devices=1, topology="1,1,1,2")
 # on-policy distillation: trainer on devices 0-1, a TP4 student engine on 2-5, a TP2 teacher on 6-7
 _OPD = _Layout(trainer_devices=2, engine_devices=4, topology="2,2,1,2", teacher_devices=2)
 # TpuPlatform.weight_transfer_modes; the launcher does not import torch_tpu to read it
-WEIGHT_TRANSFER_MODE = "ici"
+WEIGHT_TRANSFER_MODE = "custom"
+WEIGHT_TRANSFER_PROTOCOL_PATH = "tpu_weight_sync.integrations.miles.ici.UpdateWeightIci"
 
 
 @dataclass(frozen=True)
@@ -655,6 +656,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         f"--rollout-num-gpus {_layout(args).engine_devices} "
         f"--rollout-num-gpus-per-engine {_engine_tp(args)} "
         f"--update-weight-transfer-mode {WEIGHT_TRANSFER_MODE} "
+        f"--custom-weight-transfer-protocol-path {WEIGHT_TRANSFER_PROTOCOL_PATH} "
     )
 
     fp8_filter = f"--titan-fp8-filter-fqns {model.titan_fp8_filter_fqns} " if model.titan_fp8_filter_fqns else ""

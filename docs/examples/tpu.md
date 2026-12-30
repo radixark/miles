@@ -16,7 +16,7 @@ in how rollouts and training overlap and in the loss:
 
 One v7x 2x2x1 host has 4 chips with 2 TensorCores each, so 8 devices. The torchtitan trainer runs as 4 FSDP ranks on
 devices 0-3, and sglang-torchtpu serves rollouts with TP 4 on devices 4-7. After each training step the trainer sends its
-weights to the engine over ICI (`--update-weight-transfer-mode ici`). The launcher and environment are those of
+weights to the engine over ICI (`--update-weight-transfer-mode custom --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.ici.UpdateWeightIci`). The launcher and environment are those of
 [`scripts/tpu`](https://github.com/radixark/miles/blob/main/scripts/tpu/README.md); the image is `radixark/miles:dev-tpu`.
 
 ## Run

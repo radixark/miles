@@ -93,6 +93,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
     # the most samples one microbatch may pack; a backend whose step holds a fixed number of sequences sets it
     max_samples_per_microbatch: int | None = None
     _pending_save: PendingSave | None = None
+    _pending_verify_version: tuple[Sequence, int] | None = None
+    _pending_update: tuple[int, object | None] | None = None
+    _pending_update_error: BaseException | None = None
 
     def _step_runner(self) -> StepRunner:
         raise NotImplementedError
@@ -188,8 +191,30 @@ class TorchNativeTrainRayActor(TrainRayActor):
         pending.publish()
         return True
 
+    def wait_pending_weight_update(self) -> None:
+        if self.weight_updater is None:
+            return
+        if self._pending_update_error is not None:
+            error, self._pending_update_error = self._pending_update_error, None
+            raise error
+        pending_verify, self._pending_verify_version = self._pending_verify_version, None
+        pending_update, self._pending_update = self._pending_update, None
+        self.weight_updater.wait_pending_sync()
+        if pending_verify is not None and self.args.ci_test:
+            rollout_engines, weight_version = pending_verify
+            self.weight_updater.verify_engine_version(rollout_engines, weight_version=weight_version)
+        if pending_update is not None:
+            pending_version, pending_receipt = pending_update
+            self._published_weight_version = pending_version
+            self.weight_updater.protocol.record_candidate_receipt(pending_receipt)
+
     @timer
     def sleep(self) -> None:
+        try:
+            self.wait_pending_weight_update()
+        except BaseException as error:
+            self._pending_update_error = error
+            raise
         if self.args.offload_train:
             self._move_train_state(to_host=True)
 
@@ -451,23 +476,54 @@ class TorchNativeTrainRayActor(TrainRayActor):
     ) -> WeightUpdateOutput:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
+        self.wait_pending_weight_update()
         self.weight_updater.reconnect_if_needed(info)
+        self.weight_updater.protocol.prepare_attempt(
+            published_receipt=info.published_protocol_receipt,
+            snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
+        )
         print_memory("before update_weights")
-        next_version = self._published_weight_version + 1
-        if self.weight_updater.update_weights(
-            weight_version=next_version, export_dir=export_dir, kv_offloaded_cell_ids=info.kv_offloaded_cell_ids
-        ):
-            self._published_weight_version = next_version
+        version = self._published_weight_version
+        published_receipt = None
+        updated = self.weight_updater.update_weights(
+            weight_version=version + 1, export_dir=export_dir, kv_offloaded_cell_ids=info.kv_offloaded_cell_ids
+        )
+        has_pending_sync = self.weight_updater.has_pending_sync
+        if has_pending_sync:
+            protocol = self.weight_updater.protocol
+            assert protocol.supports_background_sync, (
+                f"{type(protocol).__name__} returned has_pending_sync=True without declaring "
+                "supports_background_sync=True."
+            )
+        if updated:
+            version += 1
+            published_receipt = self.weight_updater.protocol.make_receipt(
+                attempt_id=debug_weight_update_id,
+                weight_version=version,
+                snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
+            )
+            if has_pending_sync:
+                # Commit the version and candidate receipt only once wait_pending_weight_update() succeeds.
+                self._pending_update = (version, published_receipt)
         print_memory("after update_weights")
 
-        if self.args.ci_test and self._published_weight_version > 0:
-            self.weight_updater.verify_engine_version(
-                info.rollout_engines, weight_version=self._published_weight_version
-            )
+        if self.args.ci_test and version > 0:
+            if has_pending_sync:
+                self._pending_verify_version = (info.rollout_engines, version)
+            else:
+                self.weight_updater.verify_engine_version(info.rollout_engines, weight_version=version)
+        if updated and not has_pending_sync:
+            self._published_weight_version = version
+            self.weight_updater.protocol.record_candidate_receipt(published_receipt)
         # only a colocated engine, which onloads its KV cache next, needs the memory the sync left cached
         if self.args.colocate:
             clear_memory()
-        return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
+        return WeightUpdateOutput(
+            weight_version=version,
+            failed_cell_ids=(),
+            published_receipt=published_receipt,
+            pending_weight_update=has_pending_sync,
+        )
 
 
 def _published_weight_version_path(directory: str, *, rollout_id: int) -> Path:
