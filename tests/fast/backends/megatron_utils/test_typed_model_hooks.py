@@ -1,22 +1,31 @@
 from __future__ import annotations
 
+import inspect
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 import torch
 from tests.fast.backends.megatron_utils.test_model import train_one_step_env
-from tests.fast.backends.megatron_utils.test_shared_ppo_lifecycle import actor_module
+from tests.fast.backends.megatron_utils.test_shared_ppo_lifecycle import (
+    _actor_reuse_worker,
+    _patch_actor_reuse_dependencies,
+    actor_module,
+)
 from tests.fast.fixtures.args_fixtures import make_trainer_config
 from tests.fast.fixtures.hook_consumer_fixtures import _hook
 
 from miles.backends.megatron_utils import initialize
 from miles.backends.megatron_utils import model as model_module
+from miles.backends.training_utils.data.rollout import get_data_iterator
 from miles.utils.args.custom_view import ImmutableNamespace
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.function_registry import function_registry
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from tests.fast.backends.megatron_utils.test_model import TrainOneStepEnv
 
 __all__ = ["actor_module", "train_one_step_env"]
@@ -24,6 +33,37 @@ __all__ = ["actor_module", "train_one_step_env"]
 
 class _HookReached(Exception):
     pass
+
+
+def _train_with_postprocess_hook(
+    actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, hook: Callable[..., None]
+) -> list[list[int]]:
+    """Run the real `_train_actor` and data iterator; return the loss masks the training step reads."""
+    from tests.fast.backends.training_utils.loss.loss_test_utils import make_parallel_state
+
+    make_parallel_state()
+    worker = _actor_reuse_worker(actor_module, rollout_data_postprocess_path=_hook())
+    worker._compute_log_prob.return_value = {
+        "log_probs": [torch.tensor([-0.1, -5.0]), torch.tensor([-6.0, -0.2, -0.3])]
+    }
+    worker.rollout_data_postprocess = hook
+    _patch_actor_reuse_dependencies(actor_module, monkeypatch, num_microbatches=[1])
+    monkeypatch.setattr(actor_module, "get_data_iterator", get_data_iterator)
+    trained = []
+
+    def train(*args: Any, **kwargs: Any) -> Any:
+        trained.extend(mask.tolist() for mask in args[5][0].get_next(["loss_masks"])["loss_masks"])
+        return actor_module.TrainStepOutcome.DISCARDED_SHOULD_RETRY
+
+    monkeypatch.setattr(actor_module, "train", train)
+    rollout_data = {
+        "loss_masks": [torch.ones(2, dtype=torch.int), torch.ones(3, dtype=torch.int)],
+        "micro_batch_indices": [[0, 1]],
+        "num_microbatches": [1],
+        "num_rollouts": [2],
+    }
+    worker._train_actor(7, rollout_data, witness_info=None, attempt=0)
+    return trained
 
 
 class TestTypedModelHooks:
@@ -190,7 +230,7 @@ class TestTypedModelHooks:
     def test_rollout_postprocess_receives_plugin_fields_before_the_training_step(
         self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The actor's rollout postprocessor gets custom values before downstream training consumes the batch."""
+        """The actor's rollout postprocessor gets custom values and the batch before training consumes it."""
         from tests.fast.backends.training_utils.loss.loss_test_utils import make_parallel_state
 
         make_parallel_state()
@@ -206,10 +246,12 @@ class TestTypedModelHooks:
         worker.model[0].lora_attached = False
         rollout_data = {"micro_batch_indices": [[0]], "num_microbatches": [1]}
 
-        def callback(view: ImmutableNamespace) -> None:
+        def callback(view: ImmutableNamespace, rollout_id: int, received: dict[str, Any]) -> None:
             assert view.hook_marker == 41
             assert view.lr == worker.args.backend.lr
             assert "hook_marker" not in dict(worker.args)
+            assert rollout_id == 7
+            assert received is rollout_data
             raise _HookReached
 
         worker.rollout_data_postprocess = callback
@@ -220,3 +262,42 @@ class TestTypedModelHooks:
         with pytest.raises(_HookReached):
             worker._train_actor(7, rollout_data, witness_info=None, attempt=0)
         clock.end("train_wait")
+
+    @pytest.mark.parametrize("in_place", [True, False])
+    def test_rollout_postprocess_mask_changes_reach_training(
+        self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, in_place: bool
+    ) -> None:
+        """Training reads masks the hook derived from log-probs, whether it edits the tensors or replaces the list."""
+
+        def hook(args: ImmutableNamespace, rollout_id: int, rollout_data: dict[str, Any]) -> None:
+            kept = [(log_prob > -1).int() for log_prob in rollout_data["log_probs"]]
+            if in_place:
+                for mask, keep in zip(rollout_data["loss_masks"], kept, strict=True):
+                    mask.mul_(keep)
+            else:
+                rollout_data["loss_masks"] = kept
+
+        assert _train_with_postprocess_hook(actor_module, monkeypatch, hook) == [[1, 0], [0, 1, 1]]
+
+    def test_rollout_postprocess_still_calls_a_hook_that_takes_only_args(
+        self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A hook with the former one-argument signature runs once and leaves the batch alone."""
+        seen = []
+
+        def hook(args: ImmutableNamespace) -> None:
+            seen.append(args.hook_marker)
+
+        assert _train_with_postprocess_hook(actor_module, monkeypatch, hook) == [[1, 1], [1, 1, 1]]
+        assert seen == [41]
+
+    def test_rollout_postprocess_type_error_propagates_without_a_second_call(
+        self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A TypeError raised by the hook's own code is not mistaken for the one-argument signature."""
+        hook = Mock(side_effect=TypeError("bad mask"))
+        hook.__signature__ = inspect.signature(lambda args, rollout_id, rollout_data: None)
+
+        with pytest.raises(TypeError, match="bad mask"):
+            _train_with_postprocess_hook(actor_module, monkeypatch, hook)
+        assert [len(call.args) for call in hook.call_args_list] == [3]
