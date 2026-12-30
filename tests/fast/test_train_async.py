@@ -109,7 +109,7 @@ def _install_driver_fakes(
         rollout = (components.inference_controller, components.rollout_executor, 4)
         return rollout, components.actor_model, components.critic_model
 
-    async def update_weights(
+    async def start_update_weights(
         _args: Any,
         _model: Any,
         _executor: Any,
@@ -117,14 +117,15 @@ def _install_driver_fakes(
         *,
         rollout_id: int | None = None,
         export_dir: str | None = None,
-    ) -> None:
+    ) -> Any:
         events.append(f"update_weights:{rollout_id}" + ("+export" if export_dir is not None else ""))
+        return None
 
     monkeypatch.setattr(train_async_driver, "init_orchestration_script", lambda _startup_info, *, disposer: capability)
     monkeypatch.setattr(train_async_driver, "create_trainer_handles", create_trainer_handles)
     monkeypatch.setattr(train_async_driver, "create_components", create_components)
     monkeypatch.setattr(train_async_driver, "maybe_start_mini_ft_controller", lambda _args: None)
-    monkeypatch.setattr(train_async_driver, "update_weights", update_weights)
+    monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
     monkeypatch.setattr(train_async_driver, "remove_rollout_data_refs", lambda *_args, **_kwargs: None)
     # the driver reaches the server through maybe_start_api_server, whose gate the tests exercise
     monkeypatch.setattr(
@@ -554,3 +555,217 @@ class TestOutputStoreRelease:
             await asyncio.wait_for(driver, timeout=10)
 
         assert events.index("release_done:0") < events.index("executor_dispose")
+
+
+class TestPendingBackgroundWeightUpdate:
+    @staticmethod
+    def _make_pending(events: list[str], rollout_id: int | None) -> Any:
+        class _FakePending:
+            def __init__(self) -> None:
+                self.done = False
+
+            async def settle(self) -> None:
+                if not self.done:
+                    events.append(f"settle_weight_update:{rollout_id}")
+                    self.done = True
+
+        return _FakePending()
+
+    async def test_pending_update_settles_after_train_and_before_next_prepare(self, monkeypatch: pytest.MonkeyPatch):
+        """In non-fully-async mode, step 1 trains before step 0's pending update settles (no concurrent RPCs)."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3, update_weights_interval=1)
+        _install_driver_fakes(monkeypatch, args, events)
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inference_controller: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: str | None = None,
+        ) -> Any:
+            events.append(f"start_update_weights:{rollout_id}")
+            return self._make_pending(events, rollout_id)
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert (
+            events.index("start_update_weights:None")
+            < events.index("settle_weight_update:None")
+            < events.index("actor_train:0")
+        )
+        assert (
+            events.index("start_update_weights:0")
+            < events.index("actor_train:1")
+            < events.index("settle_weight_update:0")
+            < events.index("prepare_rollout:2")
+            < events.index("start_update_weights:1")
+        )
+        assert events.index("start_update_weights:2") < events.index("settle_weight_update:2")
+
+    async def test_pending_update_settles_before_custom_checkpointer_hooks_and_close(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Custom checkpointer after_update_weights and close must observe settled background updates."""
+        from miles.utils.function_registry import function_registry
+
+        events: list[str] = []
+        args = _make_args(num_rollout=1, update_weights_interval=1, custom_checkpointer_path="test:ckpt")
+        _install_driver_fakes(monkeypatch, args, events)
+
+        class _Checkpointer:
+            def save_due(self, rollout_id: int) -> bool:
+                return False
+
+            def scheduled_save_due(self, rollout_id: int) -> bool:
+                return False
+
+            def exports_engine_weights(self, rollout_id: int) -> bool:
+                return False
+
+            async def after_train(self, rollout_id: int) -> None:
+                events.append(f"ckpt_after_train:{rollout_id}")
+
+            async def engine_weights_export_dir(self, rollout_id: int) -> str | None:
+                return None
+
+            async def after_update_weights(self, rollout_id: int) -> None:
+                events.append(f"ckpt_after_update_weights:{rollout_id}")
+
+            async def close(self, succeeded: bool) -> None:
+                events.append(f"ckpt_close:{succeeded}")
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inference_controller: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: str | None = None,
+        ) -> Any:
+            events.append(f"start_update_weights:{rollout_id}")
+            return self._make_pending(events, rollout_id)
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+
+        with function_registry.temporary("test:ckpt", lambda _args, _ctx: _Checkpointer()):
+            await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert (
+            events.index("start_update_weights:0")
+            < events.index("settle_weight_update:0")
+            < events.index("ckpt_after_update_weights:0")
+            < events.index("ckpt_close:True")
+        )
+
+    async def test_pending_update_settles_before_checkpointer_close_on_error(self, monkeypatch: pytest.MonkeyPatch):
+        """Error teardown must drain any unsettled background weight update before checkpointer.close()."""
+        events: list[str] = []
+        args = _make_args(num_rollout=2, update_weights_interval=1, custom_checkpointer_path=None)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        orig_train = components.actor_model.train
+        orig_create_checkpointer = train_async_driver.create_checkpointer
+
+        def spying_create_checkpointer(ckpt_args: Any, context: Any) -> Any:
+            checkpointer = orig_create_checkpointer(ckpt_args, context)
+            orig_close = checkpointer.close
+
+            async def recording_close(succeeded: bool) -> None:
+                events.append(f"ckpt_close:{succeeded}")
+                await orig_close(succeeded)
+
+            checkpointer.close = recording_close
+            return checkpointer
+
+        monkeypatch.setattr(train_async_driver, "create_checkpointer", spying_create_checkpointer)
+
+        async def fail_step_1(rollout_id: int, *a: Any, **kw: Any) -> Any:
+            if rollout_id == 1:
+                events.append("fail_step_1")
+                raise RuntimeError("step 1 boom")
+            return await orig_train(rollout_id, *a, **kw)
+
+        components.actor_model.train = fail_step_1
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inference_controller: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: str | None = None,
+        ) -> Any:
+            events.append(f"start_update_weights:{rollout_id}")
+            return self._make_pending(events, rollout_id)
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+
+        with pytest.raises(RuntimeError, match="step 1 boom"):
+            await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert events.index("fail_step_1") < events.index("settle_weight_update:0") < events.index("ckpt_close:False")
+
+    async def test_colocate_settles_pending_update_before_onload_kv_and_continue_generation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Under --colocate, onload_kv and continue_generation acquire context_lock, so pending updates settle first."""
+        events: list[str] = []
+        args = _make_args(
+            colocate=True,
+            fully_async=True,
+            offload_rollout=True,
+            num_rollout=1,
+            update_weights_interval=1,
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        async def pause_generation(*, mode: Any = None) -> None:
+            events.append("pause_generation")
+
+        async def flush_cache() -> None:
+            events.append("flush_cache")
+
+        async def offload_kv() -> None:
+            events.append("offload_kv")
+
+        async def offload_weights() -> None:
+            events.append("offload_weights")
+
+        async def continue_generation() -> None:
+            events.append("continue_generation")
+
+        components.inference_controller.pause_generation = pause_generation
+        components.inference_controller.flush_cache = flush_cache
+        components.inference_controller.offload_kv = offload_kv
+        components.inference_controller.offload_weights = offload_weights
+        components.inference_controller.continue_generation = continue_generation
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inference_controller: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: str | None = None,
+        ) -> Any:
+            events.append(f"start_update_weights:{rollout_id}")
+            return self._make_pending(events, rollout_id)
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        start_idx = events.index("start_update_weights:0")
+        assert (
+            start_idx
+            < events.index("settle_weight_update:0", start_idx)
+            < events.index("onload_kv", start_idx)
+            < events.index("continue_generation", start_idx)
+        )

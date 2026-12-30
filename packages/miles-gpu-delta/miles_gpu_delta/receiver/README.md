@@ -369,10 +369,16 @@ DE ranks own private CUDA 13 `HOST_NUMA`/`PINNED` allocations with
 `CU_MEM_CREATE_USAGE_HW_DECOMPRESS`; these are never exported/imported. Each DE rank
 maps the shared prepared image without registration and copies only its required
 tensor spans into its private arena, without another file read, hash or
-outer decode. All arenas and caches fit the initial extent, rounded to allocation
-granularity. Growth reserves twice the required extent; fitting
-updates reuse storage and CUDA registrations. Shared prepared capacity is counted
-once per engine-host, while DE rank-private capacity is counted per rank.
+outer decode. Cold allocations (including replacing a zero-capacity allocation)
+reserve 1/8 (12.5%) headroom rounded to allocation granularity; growth adapts
+headroom to the observed step delta clamped to `[1/4, 1/2]` of the new extent
+(clamped to live tmpfs available space so speculative headroom never causes
+`ENOSPC`), extends retained tmpfs inodes in place via `posix_fallocate` to
+avoid an `old + new` transient peak, and shrinks oversized arenas to a fresh
+inode after sustained low utilization (`size <= capacity // 4` for 4
+consecutive updates). Fitting updates reuse storage and CUDA registrations.
+Shared prepared capacity is counted once per engine-host, while DE rank-private
+capacity is counted per rank.
 
 Successful all-rank apply precedes resume. The owner queues the release of that
 publication token after its resume, and ordered release/view cleanup on the same

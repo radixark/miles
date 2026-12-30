@@ -47,7 +47,6 @@ from miles_gpu_delta.utils.publication import (
     seal_publication,
     sha256,
     validate_frame_bytes,
-    write_encoded_batch,
 )
 
 
@@ -702,23 +701,24 @@ def _encode_version(args, owner, index, encoder, metadata, version):
     from miles_gpu_delta.utils.transfer import PinnedByteBuffer
 
     started, changed, input_read_s = time.monotonic(), 0, 0.0
-    pending = []
     batch_wall_s, publication_write_s = 0.0, 0.0
     batch_limit = 512 * 1024**2
     before_buf = PinnedByteBuffer(owner["gpu"], align_bytes=16 << 20, shrink_after=0)
     after_buf = PinnedByteBuffer(owner["gpu"], align_bytes=16 << 20, shrink_after=0)
+    matrix_plan_by_name = {tensor["name"]: tensor for tensor in matrix_plan}
     batches, cur_batch, cur_bytes = [], [], 0
     for tensor in matrix_plan:
         spec = index[tensor["name"]]
-        cur_batch.append(spec)
+        cur_batch.append((tensor["name"], spec))
         cur_bytes += spec["nbytes"]
-        # A batching target, not an overall memory cap: a larger tensor
-        # stays whole; compact inner payloads remain until owner finalization.
+        # A batching target, not an overall memory cap: a larger tensor stays whole;
+        # compact inner payloads stream out in bounded chunks via StreamingPublisher.
         if cur_bytes >= batch_limit:
             batches.append(cur_batch)
             cur_batch, cur_bytes = [], 0
     if cur_batch:
         batches.append(cur_batch)
+    publisher = encoder.open_streaming_publisher(writer, matrix_plan_by_name)
     try:
         for tensor in raw_plan:
             reading = time.monotonic()
@@ -731,10 +731,12 @@ def _encode_version(args, owner, index, encoder, metadata, version):
         for batch_specs in batches:
             reading = time.monotonic()
             offsets, total = [], 0
-            for spec in batch_specs:
+            batch_names = []
+            for name, spec in batch_specs:
                 nbytes = spec["nbytes"]
                 offset = (total + 15) // 16 * 16 if nbytes else total
                 offsets.append((spec, offset, nbytes))
+                batch_names.append(name)
                 total = offset + nbytes
             before_slab = before_buf.view(total)
             after_slab = after_buf.view(total)
@@ -747,21 +749,17 @@ def _encode_version(args, owner, index, encoder, metadata, version):
                     _read_prepared_tensor_into(args, spec, version, after_np[offset : offset + nbytes])
                 batch_pairs.append((before_slab[offset : offset + nbytes], after_slab[offset : offset + nbytes]))
             input_read_s += time.monotonic() - reading
-            pending.extend(encoder.encode_device(batch_pairs))
+            publisher.submit(batch_names, encoder.encode_device(batch_pairs))
             batch_pairs = None
-        finalized = encoder.finish_device(pending, reuse_host_slab=True)
-        for _, _, _, count, metrics in finalized:
-            batch_wall_s += metrics["encode_wall_s"]
-            changed += count
+        summary = publisher.finish()
+        batch_wall_s += summary.encode_wall_s + summary.submit_wait_s
+        changed += summary.changed_bytes
+        publication_write_s += summary.publish_tail_s
         writing = time.monotonic()
-        write_encoded_batch(
-            writer,
-            ((tensor["name"], result, tensor) for tensor, result in zip(matrix_plan, finalized, strict=True)),
-            encoder.take_last_slab(),
-        )
         shard = writer.finish_shard()
         publication_write_s += time.monotonic() - writing
     finally:
+        publisher.abort()
         before_buf.clear()
         after_buf.clear()
         writer.close()
@@ -869,9 +867,11 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
     before_slab = before_owner.tensor if before_owner is not None else None
     after_slab = after_owner.tensor if after_owner is not None else None
     after_np = after_slab.numpy() if after_slab is not None else None
-    pending, prev_touched = [], np.empty(0, dtype=np.int64)
+    prev_touched = np.empty(0, dtype=np.int64)
     zero_4 = np.zeros(4, dtype=np.uint8)
     lsb_4 = np.array([1, 0, 0, 0], dtype=np.uint8)
+    matrix_plan_by_name = {tensor["name"]: tensor for tensor, _ in matrix_plan}
+    publisher = encoder.open_streaming_publisher(writer, matrix_plan_by_name)
     try:
         # Raw tensors: mutate 1D norms/vectors (>= 1 LSB byte) so every derived/computed refresh
         # path fires, and mutate scalar weight_scale_2 entries at Bernoulli(density).
@@ -898,11 +898,11 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
                 changed += entry["changed_bytes"]
 
         # Matrix tensors: synthesize batches directly into reusable pinned slabs, then run the
-        # exact production GpuBatchEncoder.encode_device / finish_device / add_encoded_slab chain.
-        batch_spans, batch_pairs, batch_bytes = [], [], 0
+        # exact production GpuBatchEncoder + StreamingPublisher pipeline.
+        batch_names, batch_spans, batch_pairs, batch_bytes = [], [], [], 0
 
         def flush_batch():
-            nonlocal batch_spans, batch_pairs, batch_bytes, prev_touched, input_read_s
+            nonlocal batch_names, batch_spans, batch_pairs, batch_bytes, prev_touched, input_read_s
             if not batch_spans:
                 return
             reading = time.monotonic()
@@ -910,13 +910,14 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
                 after_np[prev_touched] = 0
             prev_touched = _fill_synthetic_batch(rng, after_np, batch_spans, density)
             input_read_s += time.monotonic() - reading
-            pending.extend(encoder.encode_device(batch_pairs))
-            batch_spans, batch_pairs, batch_bytes = [], [], 0
+            publisher.submit(batch_names, encoder.encode_device(batch_pairs))
+            batch_names, batch_spans, batch_pairs, batch_bytes = [], [], [], 0
 
         for tensor, nbytes in matrix_plan:
             if batch_spans and batch_bytes + nbytes > batch_limit:
                 flush_batch()
             offset = batch_bytes
+            batch_names.append(tensor["name"])
             batch_spans.append((offset, nbytes, tensor["dtype"]))
             batch_pairs.append((before_slab[offset : offset + nbytes], after_slab[offset : offset + nbytes]))
             batch_bytes += nbytes
@@ -924,19 +925,15 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
                 flush_batch()
         flush_batch()
 
-        finalized = encoder.finish_device(pending, reuse_host_slab=True)
-        for _, _, _, count, metrics in finalized:
-            batch_wall_s += metrics["encode_wall_s"]
-            changed += count
+        summary = publisher.finish()
+        batch_wall_s += summary.encode_wall_s + summary.submit_wait_s
+        changed += summary.changed_bytes
+        publication_write_s += summary.publish_tail_s
         writing = time.monotonic()
-        write_encoded_batch(
-            writer,
-            ((tensor["name"], result, tensor) for (tensor, _), result in zip(matrix_plan, finalized, strict=True)),
-            encoder.take_last_slab(),
-        )
         shard = writer.finish_shard()
         publication_write_s += time.monotonic() - writing
     finally:
+        publisher.abort()
         before_slab = after_slab = after_np = None
         if before_owner is not None:
             before_owner.close()

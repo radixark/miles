@@ -51,7 +51,7 @@ from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.function_registry import load_function
 from miles.utils.hf_utils.config import is_complete_hf_export
-from miles.utils.http_utils import init_http_client
+from miles.utils.http_utils import close_rollout_clients, init_http_client
 from miles.utils.init_once import InitOnce, InitState, init_once
 from miles.utils.logging_utils import configure_logger
 from miles.utils.metric_checker import MetricChecker
@@ -212,22 +212,25 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         if self._disposed or self._init_once.state is InitState.NOT_INITED:
             return
         self._disposed = True
-        # This actor is a secondary W&B writer, which uploads its rows in the background and never marks the run
-        # finished. Finish it before the driver kills the actor, or its last rows, the final eval's among them, are lost.
-        finish_tracking()
+        try:
+            # This actor is a secondary W&B writer, which uploads its rows in the background and never marks the run
+            # finished. Finish it before the driver kills the actor, or its last rows, the final eval's among them, are lost.
+            finish_tracking()
 
-        if self.generate_rollout is not None and not self.use_legacy_rollout_v1:
-            await maybe_await(self.generate_rollout.dispose())
-        if (
-            close := getattr(self.data_source, "close", None)
-        ) is not None:  # config-access-exempt: custom data sources may omit this lifecycle method
-            close()
-        event_analyzer.run_sample_ownership_analysis(args=self.args)
-        event_analyzer.run_analysis_from_args(self.args)
-        if self._metric_checker is not None:
-            self._metric_checker.dispose()
-        if isinstance(self.eval_generate_rollout, CheckpointEvalFn):
-            await maybe_await(self.eval_generate_rollout.dispose())
+            if self.generate_rollout is not None and not self.use_legacy_rollout_v1:
+                await maybe_await(self.generate_rollout.dispose())
+            if (
+                close := getattr(self.data_source, "close", None)
+            ) is not None:  # config-access-exempt: custom data sources may omit this lifecycle method
+                close()
+            event_analyzer.run_sample_ownership_analysis(args=self.args)
+            event_analyzer.run_analysis_from_args(self.args)
+            if self._metric_checker is not None:
+                self._metric_checker.dispose()
+            if isinstance(self.eval_generate_rollout, CheckpointEvalFn):
+                await maybe_await(self.eval_generate_rollout.dispose())
+        finally:
+            await close_rollout_clients()
         # Last, so a failed CI check raises after the rest of this dispose; only once init reached the store.
         if self._delete_store_refs is not None:
             await asyncio.to_thread(self._sweep_output_store)

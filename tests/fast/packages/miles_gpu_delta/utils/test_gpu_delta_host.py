@@ -319,6 +319,148 @@ class TestHostSnapshot(unittest.TestCase):
                 "REUSABLE",
             )
 
+    def test_first_nonempty_after_empty_in_place_growth_statvfs_clamp_and_hysteresis_shrink(self):
+        expert = b"snappy-bytes" * 50
+
+        def make_pub(name, version, dense_bytes):
+            if not dense_bytes:
+                owners = [
+                    {
+                        "dense": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=1 << 20),
+                        "expert": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=len(expert)),
+                        "raw": b"",
+                    },
+                    {"foreign": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=len(FOREIGN))},
+                ]
+            else:
+                owners = [
+                    {"dense": matrix(dense_bytes, nbytes=1 << 20), "expert": matrix(expert), "raw": b""},
+                    {"foreign": matrix(FOREIGN)},
+                ]
+            path, digest = write_publication(self.root / name, owners, version, codec="bitcomp-zstd")
+            return path, digest
+
+        empty_path, empty_digest = make_pub("p-empty", 1, b"")
+        # Cold ~64 KiB prepared payload, then +6% drift (reused in place), then overflow (extended in place).
+        cold_dense = b"a" * (64 << 10)
+        drift_dense = b"b" * (68 << 10)
+        grown_dense = b"c" * (160 << 10)
+        small_dense = b"s" * (8 << 10)
+        cold_path, cold_digest = make_pub("p-cold", 2, cold_dense)
+        drift_path, drift_digest = make_pub("p-drift", 3, drift_dense)
+        grown_path, grown_digest = make_pub("p-grow", 4, grown_dense)
+
+        for engine, hardware in (("shared-policy", False), ("private-policy", True)):
+            arena = self.arena(engine)
+            ids = [TENSOR_IDS["dense"], TENSOR_IDS["raw"]]
+
+            # Step 1: empty publication creates 0-capacity allocation (gen 1).
+            t1 = {}
+            pub1 = arena.prepare_publication(
+                metadata(1, engine) | dict(manifest_path=str(empty_path), manifest_sha256=empty_digest), t1
+            )
+            snap1 = arena.prepare_local(pub1, ids, t1, hardware=hardware)
+            self.assertEqual(t1["host_prepared_cache_capacity_bytes"], 0)
+            self.assertEqual(t1["host_prepared_cache_capacity_generation"], 1)
+            snap1.close(True)
+
+            # Step 2: first non-empty after empty uses cold 1/8 headroom (gen 2), not 2x.
+            t2 = {}
+            pub2 = arena.prepare_publication(
+                metadata(2, engine) | dict(manifest_path=str(cold_path), manifest_sha256=cold_digest), t2
+            )
+            snap2 = arena.prepare_local(pub2, ids, t2, hardware=hardware)
+            self.assertEqual(bytes(snap2.get(TENSOR_IDS["dense"])), cold_dense)
+            expected_cold, _ = worker.grown_capacity(None, t2["host_prepared_cache_arena_bytes"])
+            self.assertEqual(t2["host_prepared_cache_capacity_bytes"], expected_cold)
+            self.assertEqual(t2["host_prepared_cache_capacity_generation"], 2)
+            cold_file = pub2.index["prepared"]["file"]
+            cold_ino = pub2.index["prepared"]["identity"][1]
+            snap2.close(True)
+
+            # Step 3: <12.5% drift reuses the cold arena without reallocating.
+            t3 = {}
+            pub3 = arena.prepare_publication(
+                metadata(3, engine) | dict(manifest_path=str(drift_path), manifest_sha256=drift_digest), t3
+            )
+            snap3 = arena.prepare_local(pub3, ids, t3, hardware=hardware)
+            self.assertEqual(bytes(snap3.get(TENSOR_IDS["dense"])), drift_dense)
+            self.assertEqual(t3["host_prepared_cache_capacity_generation"], 2)
+            self.assertEqual(t3["host_prepared_cache_allocation_calls"], 0)
+            self.assertEqual(t3["host_rank_mapping_reused"], 1)
+            snap3.close(True)
+
+            # Step 4: overflow extends the existing tmpfs inode in place (only allocating incremental delta).
+            t4 = {}
+            pub4 = arena.prepare_publication(
+                metadata(4, engine) | dict(manifest_path=str(grown_path), manifest_sha256=grown_digest), t4
+            )
+            snap4 = arena.prepare_local(pub4, ids, t4, hardware=hardware)
+            self.assertEqual(bytes(snap4.get(TENSOR_IDS["dense"])), grown_dense)
+            self.assertEqual(t4["host_prepared_cache_capacity_generation"], 3)
+            self.assertEqual(pub4.index["prepared"]["file"], cold_file)
+            self.assertEqual(pub4.index["prepared"]["identity"][1], cold_ino)
+            expected_grow, _ = worker.grown_capacity(
+                {"capacity": expected_cold, "generation": 2}, t4["host_prepared_cache_arena_bytes"]
+            )
+            self.assertEqual(t4["host_prepared_cache_capacity_bytes"], expected_grow)
+            self.assertEqual(t4["host_prepared_cache_allocation_bytes"], expected_grow - expected_cold)
+            snap4.close(True)
+
+            # Steps 5..8: 4 consecutive small publications (<= capacity // 4) shrink to a fresh inode on the 4th.
+            for idx in range(worker._SHRINK_HYSTERESIS):
+                ver = 5 + idx
+                sp, sd = make_pub(f"p-small-{engine}-{ver}", ver, small_dense)
+                ts = {}
+                pubs = arena.prepare_publication(
+                    metadata(ver, engine) | dict(manifest_path=str(sp), manifest_sha256=sd), ts
+                )
+                snaps = arena.prepare_local(pubs, ids, ts, hardware=hardware)
+                self.assertEqual(bytes(snaps.get(TENSOR_IDS["dense"])), small_dense)
+                if idx < worker._SHRINK_HYSTERESIS - 1:
+                    self.assertEqual(ts["host_prepared_cache_capacity_generation"], 3)
+                    self.assertEqual(ts["host_prepared_cache_capacity_bytes"], expected_grow)
+                else:
+                    self.assertEqual(ts["host_prepared_cache_capacity_generation"], 4)
+                    self.assertLess(ts["host_prepared_cache_capacity_bytes"], expected_grow)
+                    self.assertNotEqual(pubs.index["prepared"]["file"], cold_file)
+                    self.assertFalse((arena.directory / cold_file).exists())
+                    if hardware:
+                        self.assertEqual(ts["host_rank_capacity_generation"], 4)
+                        self.assertLess(ts["host_rank_private_capacity_bytes"], expected_grow)
+                snaps.close(True)
+
+    def test_reserve_cache_clamps_to_available_tmpfs_and_rolls_back_failed_extend(self):
+        cache_dir = self.root / "clamp-cache"
+        cache_dir.mkdir()
+        metrics = worker.new_metrics()
+        # Speculative 12.5% headroom would be 10240, but only 9216 bytes are available: clamp instead of ENOSPC.
+        with patch.object(worker, "_available_cache_bytes", return_value=9216):
+            first, streak = worker._reserve_cache(cache_dir, None, 8192, metrics, "prepared", 0)
+        self.assertEqual((first["capacity"], first["generation"], streak), (9216, 1, 0))
+        self.assertEqual((cache_dir / first["file"]).stat().st_size, 9216)
+
+        # Failed in-place extension must roll back file size to previous capacity.
+        def fail_enospc(fd, offset, length):
+            os.ftruncate(fd, offset + length // 2)
+            raise OSError(errno.ENOSPC, "no space left on device")
+
+        with (
+            patch.object(worker, "_available_cache_bytes", return_value=1 << 20),
+            patch.object(os, "posix_fallocate", side_effect=fail_enospc, create=True),
+            self.assertRaises(OSError),
+        ):
+            worker._reserve_cache(cache_dir, first, 12288, metrics, "prepared", 0)
+        self.assertEqual((cache_dir / first["file"]).stat().st_size, 9216)
+
+        # Optional shrink must be skipped rather than failing when available space cannot fit the target file.
+        with patch.object(worker, "_available_cache_bytes", return_value=512):
+            kept, kept_streak = worker._reserve_cache(
+                cache_dir, first, 1024, metrics, "prepared", worker._SHRINK_HYSTERESIS - 1
+            )
+        self.assertEqual(kept, first)
+        self.assertEqual(kept_streak, worker._SHRINK_HYSTERESIS)
+
     def test_verified_cache_precedes_shared_decode_and_failures_never_release(self):
         path, digest, expected = fixture(self.root / "verified")
         arena, metrics = self.arena("verified"), {}
@@ -1473,6 +1615,60 @@ def test_numa_interleave_saves_and_restores_previous_policy(monkeypatch):
         ("set", worker._MPOL_INTERLEAVE, 0b1111),
         ("set", 2, 0b0001),
     ]
+
+
+def test_grown_and_shrunk_capacity_are_scale_invariant_and_bounded():
+    align = worker._CAPACITY_ALIGNMENT
+
+    def align_up(n):
+        return (n + align - 1) // align * align
+
+    assert worker.grown_capacity(None, 0) == (0, 1)
+    assert worker.grown_capacity({"capacity": 0, "generation": 1}, 0) is None
+
+    # Cold allocation (including from zero capacity) reserves 1/8 (12.5%) headroom without size breakpoints.
+    step0 = 118 << 30
+    expected_cold = align_up(step0 + (step0 >> 3))
+    assert worker.grown_capacity(None, step0) == (expected_cold, 1)
+    assert worker.grown_capacity({"capacity": 0, "generation": 1}, step0) == (expected_cold, 2)
+    # Small cumulative drift (< 12.5%) reuses cold capacity in place.
+    step20 = 127_689_053_872  # 118.92 GiB
+    assert worker.grown_capacity({"capacity": expected_cold, "generation": 1}, step20) is None
+
+    # Slow overflow on a large arena adapts to the 1/4 headroom floor instead of doubling (2x).
+    slow_prev = {"capacity": step0, "generation": 1}
+    assert worker.grown_capacity(slow_prev, step20) == (align_up(step20 + (step20 >> 2)), 2)
+
+    # Moderate step jump adapts to the observed delta inside [1/4, 1/2] of size.
+    jump_prev = {"capacity": 10 << 30, "generation": 1}
+    jump_size = 15 << 30
+    assert worker.grown_capacity(jump_prev, jump_size) == (align_up(jump_size + (jump_size - (10 << 30))), 2)
+
+    # Rapid ramp-up caps growth headroom at 1/2 (1.5x total, never 2x).
+    ramp_prev = {"capacity": align, "generation": 1}
+    ramp_size = 8 * align
+    assert worker.grown_capacity(ramp_prev, ramp_size) == (align_up(ramp_size + (ramp_size >> 1)), 2)
+
+    # Small arenas get generous relative headroom purely from _CAPACITY_ALIGNMENT, with no 256 MiB cliff.
+    assert worker.grown_capacity({"capacity": align, "generation": 1}, align + 1) == (2 * align, 2)
+    assert worker.grown_capacity({"capacity": 2 * align, "generation": 1}, 2 * align + 1) == (3 * align, 2)
+
+    # Live max_capacity clamps speculative headroom down so a fitting publication avoids ENOSPC.
+    tight_max = step20 + (2 << 30)
+    clamped, gen = worker.grown_capacity(slow_prev, step20, max_capacity=tight_max)
+    assert step20 <= clamped <= tight_max and gen == 2
+    exact_clamped, _ = worker.grown_capacity(slow_prev, step20, max_capacity=step20 + 4096)
+    assert step20 <= exact_clamped <= step20 + 4096
+
+    # Hysteresis shrink requires _SHRINK_HYSTERESIS consecutive updates <= capacity // 4.
+    big_prev = {"capacity": 64 * align, "generation": 3}
+    small_size = 4 * align
+    assert worker.shrunk_capacity(big_prev, small_size, worker._SHRINK_HYSTERESIS - 1) is None
+    assert worker.shrunk_capacity(big_prev, small_size, worker._SHRINK_HYSTERESIS) == (
+        align_up(small_size + (small_size >> 3)),
+        4,
+    )
+    assert worker.shrunk_capacity(big_prev, small_size, worker._SHRINK_HYSTERESIS, max_capacity=align) is None
 
 
 if __name__ == "__main__":

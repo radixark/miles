@@ -40,7 +40,7 @@ import triton
 import triton.language as tl
 
 from miles_gpu_delta.utils.nvcomp import CompressionBatch, _Alignments
-from miles_gpu_delta.utils.publication import FRAME_BYTES
+from miles_gpu_delta.utils.publication import FRAME_BYTES, FrameTable
 from miles_gpu_delta.utils.transfer import PinnedInt64Buffer
 
 # Maximum frame length representable in 3-byte gaps; publications currently cap frame_bytes at 4 MiB.
@@ -48,10 +48,14 @@ MAX_FRAME_BYTES = 1 << 24
 # Frames start 16-byte aligned on sender outputs and dense fallback decoded slots.
 ALIGNMENT = 16
 _TILE = 1 << 16
-_BLOCK = 1 << 12
+_COUNT_BLOCK_W = 256  # 256 uint64 words = 2 KiB per iteration (4 warps -> 128-bit v2.b64 loads)
+_ENCODE_BLOCK_W = 64  # 64 uint64 words = 512 B per iteration (1 warp -> zero smem/barrier scan)
 _ZERO_U64_BLOCK = 1 << 10  # 1024 uint64s = 8 KiB per loop iteration
 _DECODE_BLOCK = 1 << 10
 _UINT32_MAX = tl.constexpr(0xFFFFFFFF)
+_MASK_LO7 = tl.constexpr(0x7F7F7F7F7F7F7F7F)
+_MASK_MSB = tl.constexpr(0x8080808080808080)
+_MUL_ONES = tl.constexpr(0x0101010101010101)
 
 # Descriptor modes for _scatter_xor_gap_frames (all keyed solely by contract, no source_offset):
 #   DESC_MODE_AFFINE: general nested strided src (ss, st) and affine dst (ts, tt)
@@ -87,24 +91,82 @@ def _fast_div(num, den, small_u32):
         return num // den
 
 
+@triton.jit
+def _word_nz_info(w):
+    """Return ``(word_count_i32, nz_msb_u64)`` for each ``uint64`` word via branchless SWAR."""
+    lo7 = w & _MASK_LO7
+    nz_msb = ((lo7 + _MASK_LO7) | w) & _MASK_MSB
+    word_cnt = (((nz_msb >> 7) * _MUL_ONES) >> 56).to(tl.int32)
+    return word_cnt, nz_msb
+
+
+@triton.jit
+def _highest_nz_byte_in_u64(nz_msb):
+    """Given ``nz_msb != 0`` (``0x80`` in every nonzero byte), return the highest nonzero byte index in ``0..7``."""
+    b4 = tl.where((nz_msb >> 32) != 0, 4, 0)
+    m32 = (nz_msb >> (b4 * 8)) & 0xFFFFFFFF
+    b2 = tl.where((m32 >> 16) != 0, 2, 0)
+    m16 = (m32 >> (b2 * 8)) & 0xFFFF
+    b1 = tl.where((m16 >> 8) != 0, 1, 0)
+    return b4 + b2 + b1
+
+
 @triton.jit(do_not_specialize=["nframes"])
-def _count_changes(frames, nframes, counts, last_positions, TILE: tl.constexpr, BLOCK: tl.constexpr):
-    """Standalone count pass: each tile's changed bytes and last changed position (-1 if unchanged)."""
+def _count_changes(frames, nframes, counts, last_positions, TILE: tl.constexpr, BLOCK_W: tl.constexpr):
+    """Standalone SWAR uint64 count pass: each tile's changed bytes and last changed position (-1 if unchanged)."""
     frame = tl.program_id(0)
     tile = tl.program_id(1)
-    source = tl.load(frames + frame).to(tl.pointer_type(tl.uint8))
+    src_addr = tl.load(frames + frame)
     length = tl.load(frames + nframes + frame).to(tl.int32)
-    lanes = tl.arange(0, BLOCK)
-    count = tl.zeros((BLOCK,), dtype=tl.int32)
-    last = tl.full((), -1, tl.int32)
-    for start in range(tile * TILE, tl.minimum((tile + 1) * TILE, length), BLOCK):
-        offsets = start + lanes
-        changed = tl.load(source + offsets, offsets < length, other=0) != 0
-        count += changed.to(tl.int32)
-        last = tl.maximum(last, tl.max(tl.where(changed, offsets, -1), axis=0))
+    tile_start = tile * TILE
+    tile_end = tl.minimum(tile_start + TILE, length)
     idx = frame * tl.num_programs(1) + tile
-    tl.store(counts + idx, tl.sum(count, axis=0))
-    tl.store(last_positions + idx, last)
+    if tile_start >= tile_end:
+        tl.store(counts + idx, 0)
+        tl.store(last_positions + idx, -1)
+        return
+    src_u8 = src_addr.to(tl.pointer_type(tl.uint8))
+    if (src_addr & 7) == 0:
+        src_u64 = tl.multiple_of(src_addr, 8).to(tl.pointer_type(tl.uint64))
+        w_start = tile_start // 8
+        w_end = tile_end // 8
+        w_lanes = tl.arange(0, BLOCK_W)
+        acc = tl.zeros((BLOCK_W,), dtype=tl.int32)
+        last_word = tl.full((), -1, tl.int32)
+        for base in range(w_start, w_end, BLOCK_W):
+            w_idx = base + w_lanes
+            valid = w_idx < w_end
+            w = tl.load(src_u64 + w_idx, valid, other=0)
+            w_cnt, _ = _word_nz_info(w)
+            acc += w_cnt
+            last_word = tl.maximum(last_word, tl.max(tl.where(w != 0, w_idx, -1), axis=0))
+        total_cnt = tl.sum(acc, axis=0)
+        last_pos = tl.full((), -1, tl.int32)
+        if last_word >= 0:
+            lw = tl.load(src_u64 + last_word)
+            _, lw_msb = _word_nz_info(lw)
+            last_pos = (last_word << 3) + _highest_nz_byte_in_u64(lw_msb)
+        tail_start = w_end * 8
+        if tail_start < tile_end:
+            t_lanes = tl.arange(0, 8)
+            t_off = tail_start + t_lanes
+            t_valid = t_off < tile_end
+            t_nz = tl.load(src_u8 + t_off, t_valid, other=0) != 0
+            total_cnt += tl.sum(t_nz.to(tl.int32), axis=0)
+            last_pos = tl.maximum(last_pos, tl.max(tl.where(t_nz, t_off, -1), axis=0))
+        tl.store(counts + idx, total_cnt)
+        tl.store(last_positions + idx, last_pos)
+    else:
+        b_lanes = tl.arange(0, BLOCK_W * 4)
+        count = tl.zeros((BLOCK_W * 4,), dtype=tl.int32)
+        last = tl.full((), -1, tl.int32)
+        for start in range(tile_start, tile_end, BLOCK_W * 4):
+            offsets = start + b_lanes
+            changed = tl.load(src_u8 + offsets, offsets < tile_end, other=0) != 0
+            count += changed.to(tl.int32)
+            last = tl.maximum(last, tl.max(tl.where(changed, offsets, -1), axis=0))
+        tl.store(counts + idx, tl.sum(count, axis=0))
+        tl.store(last_positions + idx, last)
 
 
 @triton.jit(do_not_specialize=["nactive", "tiles"])
@@ -117,9 +179,9 @@ def _encode_active_frames(
     GAP_BYTES: tl.constexpr,
     TILES: tl.constexpr,
     TILE: tl.constexpr,
-    BLOCK: tl.constexpr,
+    BLOCK_W: tl.constexpr,
 ):
-    """Encode active (changed) frames directly into the compact output slab.
+    """Single-warp SWAR uint64 active-frame gap encoder with alignment-tail zeroing.
 
     ``active_meta`` is a packed ``(4, nactive)`` int64 table:
       row 0: source frame GPU pointer
@@ -145,32 +207,114 @@ def _encode_active_frames(
         earlier = tl.load(last_positions + orig_frame * tiles + indices, present, other=-1)
         # Position 0 when no earlier change: the first change's gap is its position.
         last = tl.max(tl.where(indices < tile, earlier, 0), axis=0)
+    # Zero the 1..15 byte inter-frame alignment tail once on tile 0 (even when tile 0 has no changes),
+    # removing the need to memset the entire output slab before encoding.
+    if tile == 0:
+        enc_bytes = changes * (GAP_BYTES + 1)
+        pad = (-enc_bytes) & 15
+        if pad > 0:
+            output0 = tl.load(active_meta + 2 * nactive + slot).to(tl.pointer_type(tl.uint8))
+            p_lanes = tl.arange(0, 16)
+            tl.store(output0 + enc_bytes + p_lanes, tl.zeros((16,), dtype=tl.uint8), p_lanes < pad)
     if tile_has_changes:
-        source = tl.load(active_meta + slot).to(tl.pointer_type(tl.uint8))
+        src_addr = tl.load(active_meta + slot)
         length = tl.load(active_meta + nactive + slot).to(tl.int32)
         output = tl.load(active_meta + 2 * nactive + slot).to(tl.pointer_type(tl.uint8))
-        lanes = tl.arange(0, BLOCK)
-        for start in range(tile * TILE, tl.minimum((tile + 1) * TILE, length), BLOCK):
-            offsets = start + lanes
-            valid = offsets < length
-            values = tl.load(source + offsets, valid, other=0)
-            changed = values != 0
-            block_count = tl.sum(changed.to(tl.int32), axis=0)
-            if block_count > 0:
-                changed_before = tl.load(source + offsets - 1, valid & (lanes > 0), other=0) != 0
-                previous = tl.maximum(
-                    tl.associative_scan(tl.where(changed_before, offsets - 1, -1), 0, _maximum), last
-                )
-                gaps = offsets - previous
-                ranks = rank + tl.cumsum(changed.to(tl.int32), 0) - 1
-                tl.store(output + ranks, (gaps & 0xFF).to(tl.uint8), changed)
-                if GAP_BYTES >= 2:
-                    tl.store(output + changes + ranks, ((gaps >> 8) & 0xFF).to(tl.uint8), changed)
-                if GAP_BYTES >= 3:
-                    tl.store(output + 2 * changes + ranks, ((gaps >> 16) & 0xFF).to(tl.uint8), changed)
-                tl.store(output + GAP_BYTES * changes + ranks, values, changed)
-                rank += block_count
-                last = tl.maximum(last, tl.max(tl.where(changed, offsets, -1), axis=0))
+        src_u8 = src_addr.to(tl.pointer_type(tl.uint8))
+        tile_start = tile * TILE
+        tile_end = tl.minimum(tile_start + TILE, length)
+        if (src_addr & 7) == 0:
+            src_u64 = tl.multiple_of(src_addr, 8).to(tl.pointer_type(tl.uint64))
+            w_start = tile_start // 8
+            w_end = tile_end // 8
+            w_lanes = tl.arange(0, BLOCK_W)
+            for base in range(w_start, w_end, BLOCK_W):
+                w_idx = base + w_lanes
+                valid = w_idx < w_end
+                w = tl.load(src_u64 + w_idx, valid, other=0)
+                w_cnt, nz_msb = _word_nz_info(w)
+                max_wc = tl.max(w_cnt, axis=0)
+                if max_wc > 0:
+                    r_end = tl.cumsum(w_cnt, 0)
+                    block_count = tl.max(r_end, axis=0)
+                    r_start = rank + r_end - w_cnt
+                    w_prev = tl.load(src_u64 + w_idx - 1, valid & (w_lanes > 0), other=0)
+                    _, prev_msb = _word_nz_info(w_prev)
+                    prev_last = tl.where(w_prev != 0, ((w_idx - 1) << 3) + _highest_nz_byte_in_u64(prev_msb), -1)
+                    prev_pos = tl.maximum(tl.associative_scan(prev_last, 0, _maximum), last)
+                    hi_b = _highest_nz_byte_in_u64(nz_msb)
+                    if max_wc == 1:
+                        # Sparse fast path (~95%+ of RL tiles): at most one changed byte per uint64 word.
+                        is_nz = w != 0
+                        pos = (w_idx << 3) + hi_b
+                        gap = pos - prev_pos
+                        val = ((w >> (hi_b * 8).to(tl.uint64)) & 0xFF).to(tl.uint8)
+                        tl.store(output + r_start, (gap & 0xFF).to(tl.uint8), is_nz)
+                        if GAP_BYTES >= 2:
+                            tl.store(output + changes + r_start, ((gap >> 8) & 0xFF).to(tl.uint8), is_nz)
+                        if GAP_BYTES >= 3:
+                            tl.store(output + 2 * changes + r_start, ((gap >> 16) & 0xFF).to(tl.uint8), is_nz)
+                        tl.store(output + GAP_BYTES * changes + r_start, val, is_nz)
+                    else:
+                        cur_r = r_start
+                        cur_prev = prev_pos
+                        for b in tl.static_range(8):
+                            val = ((w >> (b * 8)) & 0xFF).to(tl.uint8)
+                            is_nz = val != 0
+                            pos = (w_idx << 3) + b
+                            gap = pos - cur_prev
+                            tl.store(output + cur_r, (gap & 0xFF).to(tl.uint8), is_nz)
+                            if GAP_BYTES >= 2:
+                                tl.store(output + changes + cur_r, ((gap >> 8) & 0xFF).to(tl.uint8), is_nz)
+                            if GAP_BYTES >= 3:
+                                tl.store(output + 2 * changes + cur_r, ((gap >> 16) & 0xFF).to(tl.uint8), is_nz)
+                            tl.store(output + GAP_BYTES * changes + cur_r, val, is_nz)
+                            cur_r += is_nz.to(tl.int32)
+                            cur_prev = tl.where(is_nz, pos, cur_prev)
+                    rank += block_count
+                    w_last = tl.where(w != 0, (w_idx << 3) + hi_b, -1)
+                    last = tl.maximum(last, tl.max(w_last, axis=0))
+            tail_start = w_end * 8
+            if tail_start < tile_end:
+                t_lanes = tl.arange(0, 8)
+                t_off = tail_start + t_lanes
+                t_valid = t_off < tile_end
+                t_vals = tl.load(src_u8 + t_off, t_valid, other=0)
+                t_nz = t_vals != 0
+                if tl.sum(t_nz.to(tl.int32), axis=0) > 0:
+                    t_prev_nz = tl.load(src_u8 + t_off - 1, t_valid & (t_lanes > 0), other=0) != 0
+                    t_prev = tl.maximum(tl.associative_scan(tl.where(t_prev_nz, t_off - 1, -1), 0, _maximum), last)
+                    t_gaps = t_off - t_prev
+                    t_ranks = rank + tl.cumsum(t_nz.to(tl.int32), 0) - 1
+                    tl.store(output + t_ranks, (t_gaps & 0xFF).to(tl.uint8), t_nz)
+                    if GAP_BYTES >= 2:
+                        tl.store(output + changes + t_ranks, ((t_gaps >> 8) & 0xFF).to(tl.uint8), t_nz)
+                    if GAP_BYTES >= 3:
+                        tl.store(output + 2 * changes + t_ranks, ((t_gaps >> 16) & 0xFF).to(tl.uint8), t_nz)
+                    tl.store(output + GAP_BYTES * changes + t_ranks, t_vals, t_nz)
+        else:
+            b_lanes = tl.arange(0, BLOCK_W * 8)
+            for start in range(tile_start, tile_end, BLOCK_W * 8):
+                offsets = start + b_lanes
+                valid = offsets < tile_end
+                values = tl.load(src_u8 + offsets, valid, other=0)
+                changed = values != 0
+                block_count = tl.sum(changed.to(tl.int32), axis=0)
+                if block_count > 0:
+                    changed_before = tl.load(src_u8 + offsets - 1, valid & (b_lanes > 0), other=0) != 0
+                    previous = tl.maximum(
+                        tl.associative_scan(tl.where(changed_before, offsets - 1, -1), 0, _maximum), last
+                    )
+                    gaps = offsets - previous
+                    ranks = rank + tl.cumsum(changed.to(tl.int32), 0) - 1
+                    tl.store(output + ranks, (gaps & 0xFF).to(tl.uint8), changed)
+                    if GAP_BYTES >= 2:
+                        tl.store(output + changes + ranks, ((gaps >> 8) & 0xFF).to(tl.uint8), changed)
+                    if GAP_BYTES >= 3:
+                        tl.store(output + 2 * changes + ranks, ((gaps >> 16) & 0xFF).to(tl.uint8), changed)
+                    tl.store(output + GAP_BYTES * changes + ranks, values, changed)
+                    rank += block_count
+                    last = tl.maximum(last, tl.max(tl.where(changed, offsets, -1), axis=0))
 
 
 @lru_cache(maxsize=None, typed=True)
@@ -183,7 +327,7 @@ def compiled_count_changes(device_index: int):
             torch.int32,
             torch.int32,
             TILE=_TILE,
-            BLOCK=_BLOCK,
+            BLOCK_W=_COUNT_BLOCK_W,
             grid=(1, 1, 1),
             num_warps=4,
         )
@@ -204,9 +348,9 @@ def compiled_encode_active(device_index: int, gap_bytes: int, tiles_pow2: int):
             GAP_BYTES=gap_bytes,
             TILES=tiles_pow2,
             TILE=_TILE,
-            BLOCK=_BLOCK,
+            BLOCK_W=_ENCODE_BLOCK_W,
             grid=(1, 1, 1),
-            num_warps=4,
+            num_warps=1,
         )
         _ = kernel.run
         return kernel
@@ -284,7 +428,8 @@ class GapCompressor:
         encoded = host_sizes.numpy().copy()
         aligned = (encoded + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
         starts = np.cumsum(aligned) - aligned
-        output = torch.zeros(int(aligned.sum()), dtype=torch.uint8, device=self.device)
+        # _encode_active_frames zeroes every active frame's 1..15 byte alignment tail in-kernel.
+        output = torch.empty(int(aligned.sum()), dtype=torch.uint8, device=self.device)
         outputs = [output[start : start + size] for start, size in zip(starts.tolist(), encoded.tolist(), strict=True)]
         active = np.flatnonzero(encoded > 0)
         dev_meta = host_meta = None
@@ -318,13 +463,13 @@ class GapCompressor:
         self,
         src_ptrs_np: np.ndarray,
         lengths_np: np.ndarray,
-        owners: list[tuple[int, int]],
+        owners: tuple[np.ndarray, np.ndarray] | list[tuple[int, int]],
         num_tensors: int,
         host_counts: np.ndarray,
         tile_counts: torch.Tensor,
         last_positions: torch.Tensor,
         stream: torch.cuda.Stream,
-    ) -> tuple[list[list[dict]], list[torch.Tensor | None], list[int], tuple]:
+    ) -> tuple[list[FrameTable | list[dict]], list[torch.Tensor | None], list[int], tuple]:
         """Encode only changed frames directly from pre-computed pointer/length arrays into one compact GPU slab.
 
         Must be called on ``stream`` after ``host_counts`` has been synchronized once from
@@ -335,51 +480,51 @@ class GapCompressor:
             raise ValueError("Compression stream/device mismatch")
         if np.any((host_counts < 0) | (host_counts > lengths_np)):
             raise RuntimeError("Inner codec changed-byte count is outside the frame")
-        descriptions: list[list[dict]] = [[] for _ in range(num_tensors)]
-        changed = [0] * num_tensors
         active_indices = np.flatnonzero(host_counts > 0)
         if not active_indices.size:
-            return descriptions, [None] * num_tensors, changed, ()
+            return [[] for _ in range(num_tensors)], [None] * num_tensors, [0] * num_tensors, ()
 
-        act_lengths = lengths_np[active_indices]
+        act_lengths = np.ascontiguousarray(lengths_np[active_indices], dtype="<i8")
         if int(act_lengths.max()) > self.frame_bytes:
             raise ValueError(
                 f"Gap frames must be 16-byte aligned contiguous CUDA uint8, with 1..{self.frame_bytes} bytes"
             )
-        act_counts = host_counts[active_indices]
-        act_enc = act_counts * self.change_bytes
+        act_counts = np.ascontiguousarray(host_counts[active_indices], dtype="<i8")
+        act_enc = np.ascontiguousarray(act_counts * self.change_bytes, dtype="<i8")
         act_aligned = (act_enc + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
         act_offs = np.cumsum(act_aligned) - act_aligned
-        total = int(act_offs[-1] + act_enc[-1])
+        total_alloc = int(act_aligned.sum())
 
-        # Every active frame starts 16B-aligned, so each tensor span is simply [first_off, last_end).
-        t_start = [-1] * num_tensors
-        t_end = [0] * num_tensors
-        for idx, fl, cnt, enc_bytes, frame_off in zip(
-            active_indices.tolist(),
-            act_lengths.tolist(),
-            act_counts.tolist(),
-            act_enc.tolist(),
-            act_offs.tolist(),
-            strict=True,
-        ):
-            owner, decoded_offset = owners[idx]
-            if t_start[owner] == -1:
-                t_start[owner] = frame_off
-            changed[owner] += cnt
-            descriptions[owner].append(
-                {
-                    "decoded_offset": decoded_offset,
-                    "decoded_bytes": fl,
-                    "encoded_bytes": enc_bytes,
-                    "encoded_offset": frame_off - t_start[owner],
-                }
+        if isinstance(owners, tuple):
+            owner_ids_np, dec_offs_np = owners
+            act_owners = owner_ids_np[active_indices]
+            act_dec_offs = np.ascontiguousarray(dec_offs_np[active_indices], dtype="<i8")
+        else:
+            act_owners = np.fromiter(
+                (owners[i][0] for i in active_indices.tolist()), dtype="<i8", count=len(active_indices)
             )
-            t_end[owner] = frame_off + enc_bytes
+            act_dec_offs = np.fromiter(
+                (owners[i][1] for i in active_indices.tolist()), dtype="<i8", count=len(active_indices)
+            )
+
+        # Every active frame starts 16B-aligned and act_owners is monotonically non-decreasing.
+        frame_counts = np.bincount(act_owners, minlength=num_tensors)
+        frame_ends = np.cumsum(frame_counts)
+        frame_starts = frame_ends - frame_counts
+        changed_np = np.zeros(num_tensors, dtype="<i8")
+        np.add.at(changed_np, act_owners, act_counts)
+        changed = changed_np.tolist()
+
+        active_tensors = np.flatnonzero(frame_counts > 0)
+        act_t_starts = act_offs[frame_starts[active_tensors]]
+        act_t_ends = act_offs[frame_ends[active_tensors] - 1] + act_enc[frame_ends[active_tensors] - 1]
+        act_rel_enc_offs = np.ascontiguousarray(
+            act_offs - np.repeat(act_t_starts, frame_counts[active_tensors]), dtype="<i8"
+        )
 
         nactive = int(active_indices.size)
-        # Zero-initialize so 1-15 byte inter-frame alignment gaps are deterministic zeros for outer Zstd and SHA-256.
-        output = torch.zeros(total, dtype=torch.uint8, device=self.device)
+        # Allocate exact aligned total so _encode_active_frames can zero every frame's 1..15B alignment tail in-kernel.
+        output = torch.empty(total_alloc, dtype=torch.uint8, device=self.device)
         out_base = output.data_ptr()
         slot = self._active_slot
         self._active_slot ^= 1
@@ -397,7 +542,23 @@ class GapCompressor:
         kernel = compiled_encode_active(self.device.index, self.gap_bytes, tiles_pow2)
         kernel[(nactive, active_tiles, 1)](dev_meta, nactive, tile_counts, last_positions, tiles)
 
-        arenas = [output[t_start[i] : t_end[i]] if t_start[i] != -1 else None for i in range(num_tensors)]
+        descriptions: list[FrameTable | list[dict]] = [[] for _ in range(num_tensors)]
+        arenas: list[torch.Tensor | None] = [None] * num_tensors
+        for ti, fs, fe, ts, te in zip(
+            active_tensors.tolist(),
+            frame_starts[active_tensors].tolist(),
+            frame_ends[active_tensors].tolist(),
+            act_t_starts.tolist(),
+            act_t_ends.tolist(),
+            strict=True,
+        ):
+            descriptions[ti] = FrameTable(
+                act_rel_enc_offs[fs:fe],
+                act_enc[fs:fe],
+                act_dec_offs[fs:fe],
+                act_lengths[fs:fe],
+            )
+            arenas[ti] = output[ts:te]
         keepalive = (tile_counts, last_positions, dev_meta, host_meta, output)
         return descriptions, arenas, changed, keepalive
 
