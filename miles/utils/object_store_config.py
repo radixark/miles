@@ -1,8 +1,15 @@
+import logging
 import os
+import random
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar
+
+logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 MOONCAKE_GLOBAL_SEGMENT_SIZE_ENV = "MOONCAKE_GLOBAL_SEGMENT_SIZE"
 MOONCAKE_MASTER_PORT = 50051
@@ -12,6 +19,9 @@ MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV = "MILES_MOONCAKE_TRAINER_MAX_SEGMENT
 
 _GLOBAL_SEGMENT_SIZE_KEY = "global_segment_size"
 _MISSING = object()
+_MOONCAKE_BIND_RETRY_ATTEMPTS = 8
+_MOONCAKE_BIND_RETRY_MIN_DELAY = 0.05
+_MOONCAKE_BIND_RETRY_MAX_DELAY = 0.25
 
 
 class ObjectStoreBackend(Enum):
@@ -89,6 +99,39 @@ def compute_mooncake_store_config(init_kwargs: dict[str, Any], *, contribute_seg
         else:
             config[field.config_key] = field.parse(_resolve_field(field, init_kwargs=init_kwargs))
     return config
+
+
+def _is_mooncake_bind_conflict(error: Exception) -> bool:
+    return isinstance(error, RuntimeError) and "address already in use" in str(error).lower()
+
+
+# FIXME: Remove this retry once all supported builds include https://github.com/kvcache-ai/Mooncake/pull/6209
+# and concurrent Mooncake startup succeeds without it.
+def retry_on_mooncake_bind_conflict(fn: Callable[[], _T], *, max_attempts: int = _MOONCAKE_BIND_RETRY_ATTEMPTS) -> _T:
+    """Retry a Mooncake TCP setup that raced on a random port in Mooncake's 15000-17000 pool.
+
+    Mooncake's TransferEngine draws both its P2P handshake RPC port and its TcpTransport listen port
+    from the same 15000-17000 range without retrying bind failures, so concurrent sibling ranks on one
+    host or a single client's two sockets can collide with ``RuntimeError: bind: Address already in use``.
+    Each attempt must construct a fresh Mooncake client/engine so no half-bound socket is reused.
+    """
+    assert max_attempts >= 1
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except Exception as error:
+            if attempt >= max_attempts or not _is_mooncake_bind_conflict(error):
+                raise
+            delay = random.uniform(_MOONCAKE_BIND_RETRY_MIN_DELAY, _MOONCAKE_BIND_RETRY_MAX_DELAY)
+            logger.warning(
+                "Mooncake bind conflict on attempt %d/%d; retrying in %.2fs: %s",
+                attempt,
+                max_attempts,
+                delay,
+                error,
+            )
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 @dataclass(frozen=True)
