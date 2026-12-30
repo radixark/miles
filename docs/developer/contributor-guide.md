@@ -2,7 +2,7 @@
 title: Contributing
 description: Repository layout, the local loop, what enforces code style, what lives in .claude, and how to drive CI from a PR.
 ---
-Miles is open source under the LICENSE file in the repo. Contributions of every size are
+Miles is source-available under the LICENSE file in the repo (Apache 2.0 terms with an exclusion for Anthropic, PBC). Contributions of every size are
 welcome: bug reports, doc fixes, new model recipes, full features.
 
 ## Repository layout
