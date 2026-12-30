@@ -2094,12 +2094,12 @@ class TestAdmissionUpdateCompletion:
 
     @pytest.mark.asyncio
     async def test_published_protocol_receipt_is_scoped_and_cleared_on_abort_or_failure(self):
-        actor_cell = _FakeUpdatableCell("hash-a")
-        other_cell = _FakeUpdatableCell("hash-b")
+        actor_cell = _FakeUpdatableCell("hash-a", cell_id="a")
+        other_cell = _FakeUpdatableCell("hash-b", cell_id="b")
         controller = _make_controller(
             {
-                "actor": _RecordingServer({"a": actor_cell}, update_weights=True),
-                "other": _RecordingServer({"b": other_cell}, update_weights=True),
+                "actor": _RecordingServer({"a": actor_cell}, model_name="actor", update_weights=True),
+                "other": _RecordingServer({"b": other_cell}, model_name="other", update_weights=True),
             }
         )
         receipt_a = {"attempt": "a1", "version": 1}
@@ -2122,6 +2122,11 @@ class TestAdmissionUpdateCompletion:
             weight_version="2",
             published_protocol_receipt={"attempt": "a2"},
         )
+        # Restore the cell so later rounds still exercise admission against a live cell.
+        actor_cell.is_errored = False
+        actor_cell.is_pending_weights = True
+        actor_cell.is_pending_weights_or_serving = True
+
         # Failed cell clears the receipt.
         info_a3 = await controller.start_update_weights(model_id="actor")
         assert info_a3.published_protocol_receipt is None
