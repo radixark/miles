@@ -3,6 +3,23 @@
 from miles.utils.hf_utils.config import load_hf_config
 
 
+def _require_glimmer_bridge() -> None:
+    message = (
+        "Muse Glimmer 1.5 requires Megatron Bridge with absolute final RMSNorm support. "
+        "Use the Bridge revision and its Megatron-LM submodule listed in docs/advanced/lora.md."
+    )
+    try:
+        from megatron.bridge.models.muse_glimmer import MuseGlimmerTransformerConfig
+    except ImportError as error:
+        if error.name not in {"megatron.bridge", "megatron.bridge.models", "megatron.bridge.models.muse_glimmer"}:
+            raise
+        raise RuntimeError(message) from error
+    if not hasattr(
+        MuseGlimmerTransformerConfig, "final_norm_zero_centered_gamma"
+    ):  # config-access-exempt: older Bridge builds only implement offset gains
+        raise RuntimeError(message)
+
+
 def _validate_geometry(backend, text):
     # The raw weight exporter reads these dimensions from the Megatron arguments.
     for field, expected in (
@@ -21,10 +38,11 @@ def _validate_geometry(backend, text):
 
 def muse_glimmer_model_provider(pre_process=True, post_process=True, vp_stage=None, *, args):
     """Use the Bridge builder for both full weights and frozen-base native LoRA."""
+    _require_glimmer_bridge()
     from megatron.bridge import AutoBridge
     from megatron.core.process_groups_config import ProcessGroupCollection
 
-    from miles.backends.megatron_utils.model_provider import _apply_bridge_runtime_config
+    from miles.backends.megatron_utils.model_provider import _apply_bridge_runtime_config, _wrap_bridge_forward
 
     hf_config = load_hf_config(args.hf_checkpoint)
     if hf_config.model_type != "muse_glimmer":
@@ -47,12 +65,5 @@ def muse_glimmer_model_provider(pre_process=True, post_process=True, vp_stage=No
         vp_stage=vp_stage,
     )
 
-    # Miles supplies its own loss mask. Bridge returns that mask alongside the logits.
-    forward = model.forward
-
-    def logits_only(*inputs, **kwargs):
-        result = forward(*inputs, **kwargs)
-        return result[0] if isinstance(result, tuple) else result
-
-    model.forward = logits_only
+    _wrap_bridge_forward(model)
     return model

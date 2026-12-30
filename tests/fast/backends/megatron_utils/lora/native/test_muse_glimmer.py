@@ -209,3 +209,14 @@ def test_raw_glimmer_base_load_hides_and_restores_adapters(monkeypatch, fail):
     assert dict(layer.named_parameters()) == before
     if not fail:
         assert torch.all(layer.self_attention.linear_qkv.weight == 3)
+
+
+def test_provider_rejects_bridge_without_absolute_final_norm(monkeypatch):
+    import sys
+
+    from miles_plugins.models.muse_glimmer.provider import _require_glimmer_bridge
+
+    legacy = SimpleNamespace(MuseGlimmerTransformerConfig=SimpleNamespace)
+    monkeypatch.setitem(sys.modules, "megatron.bridge.models.muse_glimmer", legacy)
+    with pytest.raises(RuntimeError, match="absolute final RMSNorm.*docs/advanced/lora.md"):
+        _require_glimmer_bridge()
