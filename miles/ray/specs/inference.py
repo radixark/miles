@@ -455,11 +455,12 @@ def _compute_spec_inference_engine(
             PortInfo(name="nccl", static_port=10000, allow_dynamic=True),
             *(
                 [PortInfo(name="disaggregation_bootstrap", static_port=11000, allow_dynamic=True)]
-                if server_group_config.worker_type == WorkerType.PREFILL
+                if server_group_config.worker_type == WorkerType.PREFILL and args.dynamo_config is None
                 else []
             ),
             PortInfo(name="engine_info_bootstrap", static_port=12000, mode="master", allow_dynamic=True),
-            PortInfo(name=GATE_PORT_NAME, static_port=13000, mode="master", allow_dynamic=True),
+            # 18000 stays above Mooncake's auto-selected port pools (12300-14300 RealClient, 15000-17000 TransferEngine).
+            PortInfo(name=GATE_PORT_NAME, static_port=18000, mode="master", allow_dynamic=True),
             *(dynamo_launch.sidecar_ports(dp_size=num_dp_ranks) if args.dynamo_config is not None else []),
         ],
         # TODO: reduce complexity around passing around configs later during arguments refactor

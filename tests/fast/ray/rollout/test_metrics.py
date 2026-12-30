@@ -543,7 +543,7 @@ class TestR3Metrics:
     def test_turn_rates_count_every_turn_of_merged_and_single_turn_samples(self):
         samples = [
             make_sample(index=0, metadata={"lifecycle": [self._turn(0, 0), self._turn(1, 30), self._turn(0, 50)]}),
-            make_sample(index=1, metadata={"lifecycle": self._turn(0, 0)}),
+            make_sample(index=1, metadata={"leaf": True, "lifecycle": self._turn(0, 0)}),  # "leaf" from the dataset
             make_sample(index=2, metadata={"lifecycle": [self._turn(2)]}),  # an unkeyed turn has no forcing counters
         ]
 
@@ -551,6 +551,19 @@ class TestR3Metrics:
 
         assert (out["r3/retracted_turn_frac"], out["r3/forced_turn_frac"]) == (0.4, 0.5)
         assert not any(key.startswith("r3/") for key in _compute_metrics_from_samples(make_args(), samples))
+
+    def test_shared_turns_count_once_per_session_after_truncation(self):
+        root = self._turn(1, 0)
+        child = {**self._turn(0, 9), "turn": 2}
+        samples = [
+            make_sample(index=i, metadata={"session_id": session, "leaf": {"path_node_ids": path}, "lifecycle": turns})
+            for i, (session, path, turns) in enumerate(
+                [("a", [0, 1], [root]), ("a", [0, 2], [root, child]), ("b", [0], [root])]
+            )
+        ]
+        out = _compute_metrics_from_samples(make_args(use_rollout_routing_replay=True), samples)
+        assert out["r3/retracted_turn_frac"] == pytest.approx(2 / 3)
+        assert out["r3/forced_turn_frac"] == pytest.approx(1 / 3)
 
 
 class TestWeightVersionMetrics:

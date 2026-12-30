@@ -208,6 +208,8 @@ async def test_only_successful_matching_sync_admits_once_with_the_trainers_versi
     controller = InferenceController.__new__(InferenceController)
     controller.context_lock = ContextLock("test-admission-update")
     controller.servers = {"default": SimpleNamespace(all_server_cells={"engine-0": cell})}
+    controller._published_protocol_receipts = {}
+    controller._active_weight_update_key = None
     await controller.context_lock.acquire()
     controller.context_lock.detach()
     kwargs = dict(

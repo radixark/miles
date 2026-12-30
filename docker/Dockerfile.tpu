@@ -12,9 +12,11 @@ FROM lmsysorg/sglang:${SGLANG_TPU_IMAGE_TAG}
 # ======================================== Arguments =============================================
 
 ARG SGLANG_TPU_REPO=sgl-project/sglang-torchtpu
-# sglang-torchtpu main (2026-12-17, with sgl-project/sglang-torchtpu#2913); swap the commit for a release image tag
-# once one ships.
-ARG SGLANG_TPU_COMMIT=60c77e1eea9cfff1b4c5667a6dae5b91909ac461
+# sglang-torchtpu main (2026-12-30, with sgl-project/sglang-torchtpu#3214 entry-point discovery for tpu-weight-sync)
+ARG SGLANG_TPU_COMMIT=9f14796ee8525e0593cc9ff14c92929b5613e026
+ARG TPU_WEIGHT_SYNC_REPO=radixark/tpu-weight-sync
+# tpu-weight-sync main (2026-12-30, after radixark/tpu-weight-sync#4)
+ARG TPU_WEIGHT_SYNC_COMMIT=e5ca55c7167edc9ef918643a16aae1b221f8e435
 ARG TORCH_VERSION=2.14.1
 ARG TORCHVISION_VERSION=0.29.1
 # the triton torch 2.14 pairs with; torchtitan imports triton unconditionally
@@ -28,7 +30,7 @@ ARG WHEELS_REPO=radixark/miles-wheels
 ARG WHEELS_TAG=cu130-torch214-x86_64
 # torch_tpu e8468781a (main, 2026-11-03) with, in order:
 # - docker/tpu_patch/torch_tpu_job_local_worlds.patch (google-pytorch/torch_tpu#6110): a trainer and an engine share
-#   one slice (--update-weight-transfer-mode ici)
+#   one slice (--custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.ici.UpdateWeightIci)
 # - docker/tpu_patch/torch_tpu_chunk_cat.patch (google-pytorch/torch_tpu#6728): a _chunk_cat.out kernel, without which
 #   the first backward spends ~100 s compiling FSDP2's gradient copy-in per vocabulary-sized unit
 # - upstream ad9aef807: fused AdamW otherwise fails on its second step on ranks whose FSDP shard is empty
@@ -119,6 +121,12 @@ if a['name'].startswith('sglang_router-') and a['name'].endswith('.whl')))") && 
     curl -fsSL -o "/tmp/$(basename "$url")" "$url" && \
     pip install --no-deps --force-reinstall /tmp/sglang_router-*.whl && rm /tmp/sglang_router-*.whl
 
+# ====================================== Install tpu-weight-sync ============================================
+
+# Public repo; constraints keep the image's torch, torch_tpu, libtpu and triton pins intact.
+RUN pip install -c /opt/torch-constraints.txt \
+    "tpu-weight-sync @ git+https://github.com/${TPU_WEIGHT_SYNC_REPO}.git@${TPU_WEIGHT_SYNC_COMMIT}"
+
 COPY docker/install-kube-tools.sh /tmp/install-kube-tools.sh
 RUN bash /tmp/install-kube-tools.sh "${TARGETARCH}" && rm -f /tmp/install-kube-tools.sh
 
@@ -128,10 +136,15 @@ RUN --mount=type=bind,source=docker/install_checkpoint_upload.py,target=/tmp/ins
 
 # imports only, before MILES_ACCELERATOR=tpu: the build host has no TPU. miles' torchtitan package goes
 # first: it backports the torch 2.15 APIs torchtitan 0.4.0 imports, and training_engine is what miles runs.
-RUN python3 -c 'import sglang.srt.entrypoints.http_server, sglang_tpu, torch, ray, \
+RUN python3 -c 'import importlib.metadata as m, sglang.srt.entrypoints.http_server, sglang_tpu, torch, ray, \
 miles.backends.torchtitan_utils.actor, torchtitan.training_engine, \
-miles.utils.checkpoint_service.upload.s3_store, miles.utils.checkpoint_service.upload.gcs_store; \
-assert torch.__version__.startswith("'"${TORCH_VERSION}"'"), torch.__version__'
+miles.utils.checkpoint_service.upload.s3_store, miles.utils.checkpoint_service.upload.gcs_store, \
+tpu_weight_sync.integrations.miles.ici, tpu_weight_sync.integrations.miles.raiden, \
+tpu_weight_sync.integrations.miles.delta; \
+assert torch.__version__.startswith("'"${TORCH_VERSION}"'"), torch.__version__; \
+assert "tpu_weight_sync" in {ep.name for ep in m.entry_points(group="sglang_tpu.weight_update_handlers")}; \
+assert "tpu_shared_slice" in {ep.name for ep in m.entry_points(group="sglang_tpu.weight_update_receivers")}; \
+assert "tpu_shared_slice" in {ep.name for ep in m.entry_points(group="sglang_tpu.shared_slice_bootstrap")}'
 
 ENV MILES_ACCELERATOR=tpu
 WORKDIR /root/miles

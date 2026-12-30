@@ -16,6 +16,7 @@ Agent function contract:
       request_kwargs: dict,
       metadata: dict,       # sample.metadata — env-specific fields
       api_key: str = ...,   # passed when --session-server-auth is enabled
+      cluster_base_url: str = ...,  # in-cluster session URL (passed when accepted)
       **kwargs,
   ) -> dict | None:
       ...
@@ -31,6 +32,7 @@ Agent function contract:
 
 import argparse
 import functools
+import inspect
 import logging
 import time
 from collections.abc import Callable
@@ -105,6 +107,9 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         }
         if tracer.api_key is not None:
             agent_call_kwargs["api_key"] = tracer.api_key
+        # omit for older agent functions without **kwargs or an explicit parameter
+        if _accepts_kwarg(custom_agent_function, "cluster_base_url"):
+            agent_call_kwargs["cluster_base_url"] = tracer.base_url
         agent_metadata = await call_agent_function(
             custom_agent_function,
             mode=input.args.custom_agent_function_mode,
@@ -201,6 +206,18 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     return GenerateFnOutput(samples=sample)
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        or (p.name == name and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY))
+        for p in sig.parameters.values()
+    )
+
+
 def _validated_session_rollout_metrics(session_metadata: dict[str, Any], session_id: str) -> dict[str, Any]:
     session_rollout_metrics = session_metadata.get(SESSION_ROLLOUT_METRICS_KEY)
     if not isinstance(session_rollout_metrics, dict):
@@ -234,7 +251,8 @@ def _add_arguments(parser: argparse.ArgumentParser):
         choices=AGENT_FUNCTION_MODES,
         default="subproc",
         help="Where each agent call runs: subproc, a child process of its own so one episode's "
-        "blocking step or crash cannot stall the others; or inline, on the rollout's event loop.",
+        "blocking step or crash cannot stall the others; forkserver, the same, forked from a server that "
+        "preloaded the agent's modules; or inline, on the rollout's event loop.",
     )
 
 

@@ -38,11 +38,15 @@ class _RecordingApiClient:
         engine_index: int,
         failing_method: str | None = None,
         gates: dict[str, threading.Event] | None = None,
+        rejected_method: str | None = None,
+        rejected_message: str = "engine rejected",
     ):
         self._calls = calls
         self._engine_index = engine_index
         self._failing_method = failing_method
         self._gates = gates if gates is not None else {}
+        self._rejected_method = rejected_method
+        self._rejected_message = rejected_message
 
     def __getattr__(self, name: str):
         async def method(**kwargs):
@@ -50,6 +54,8 @@ class _RecordingApiClient:
                 raise TimeoutError(f"{name} gate timed out")
             if name == self._failing_method:
                 raise RuntimeError(f"{name} failed")
+            if name == self._rejected_method:
+                return {"success": False, "message": self._rejected_message}
             self._calls.append((self._engine_index, name, kwargs))
             return {"success": True}
 
@@ -62,6 +68,8 @@ def _make_engines(
     failing_method: str | None = None,
     failing_engine_index: int = 0,
     later_engine_gates: dict[str, threading.Event] | None = None,
+    rejected_method: str | None = None,
+    rejected_message: str = "engine rejected",
 ) -> list[_RecordingApiClient]:
     return [
         _RecordingApiClient(
@@ -69,6 +77,8 @@ def _make_engines(
             engine_index,
             failing_method if engine_index == failing_engine_index else None,
             later_engine_gates if engine_index == _ENGINE_COUNT - 1 else None,
+            rejected_method if engine_index == failing_engine_index else None,
+            rejected_message,
         )
         for engine_index in range(_ENGINE_COUNT)
     ]
@@ -105,6 +115,8 @@ def _make_updater(
         ),
         required_placement=MagicMock(),
         supports_lora=False,
+        yields_rank_local_experts=False,
+        iteration_options=lambda *a, **k: {},
         begin_sync=begin_sync,
         begin_sync_versions=begin_sync_versions,
         send_bucket=MagicMock(),
@@ -139,7 +151,13 @@ def _make_updater(
         )
 
 
-def _run(updater: WeightUpdater, *, rank: int = 0, weight_version: int = 1) -> None:
+def _run(
+    updater: WeightUpdater,
+    *,
+    rank: int = 0,
+    weight_version: int = 1,
+    kv_offloaded_cell_ids: frozenset[str] = frozenset(),
+) -> None:
     with (
         patch(f"{_UPDATER_MODULE}.dist") as dist_mock,
         patch(f"{_UPDATER_MODULE}.get_gloo_group", return_value=MagicMock()),
@@ -147,7 +165,7 @@ def _run(updater: WeightUpdater, *, rank: int = 0, weight_version: int = 1) -> N
         dist_mock.get_rank.return_value = rank
         dist_mock.get_world_size.return_value = 1
         dist_mock.all_gather_object.side_effect = lambda results, value, group: results.__setitem__(0, value)
-        return updater.update_weights(weight_version=weight_version)
+        return updater.update_weights(weight_version=weight_version, kv_offloaded_cell_ids=kv_offloaded_cell_ids)
 
 
 def _phases(calls: list[tuple[int, str, dict]]) -> list[str]:
@@ -224,6 +242,22 @@ class TestWeightUpdateSessionFrame:
         assert _kwargs_of(calls, "begin_weight_update") == [{"selector": "target", "sync_base": True}] * _ENGINE_COUNT
         assert _kwargs_of(calls, "update_weight_version") == [{"weight_version": "1"}] * _ENGINE_COUNT
 
+    def test_only_resident_engines_pause_but_both_receive_the_version(self):
+        calls = []
+        updater = _make_updater(_make_engines(calls))
+        _run(updater, kv_offloaded_cell_ids=frozenset({"cell-0"}))
+
+        for method in ("pause_generation", "flush_cache", "continue_generation"):
+            assert _engines_called(calls, method) == [1]
+        for method in ("begin_weight_update", "end_weight_update", "update_weight_version"):
+            assert _engines_called(calls, method) == [0, 1]
+
+        # A later update may reuse the connection with KV resident on both.
+        calls.clear()
+        _run(updater, weight_version=2)
+        assert _engines_called(calls, "pause_generation") == [0, 1]
+        assert _engines_called(calls, "continue_generation") == [0, 1]
+
     def test_in_place_pause_mode_skips_the_flush(self):
         """in_place pause keeps the running requests, so their cache must survive."""
         calls: list[tuple[int, str, dict]] = []
@@ -260,6 +294,39 @@ class TestWeightUpdateSessionFrame:
             else:
                 assert not cell.is_errored
                 assert observed == phases
+
+    @pytest.mark.parametrize("rejected_method", ["begin_weight_update", "end_weight_update", "update_weight_version"])
+    def test_a_rejected_session_rpc_isolates_the_cell_under_ft_and_surfaces_message(
+        self, rejected_method: str
+    ) -> None:
+        calls: list[tuple[int, str, dict]] = []
+        updater = _make_updater(
+            _make_engines(calls, rejected_method=rejected_method, rejected_message="engine rejected"),
+            weight_update_ft=True,
+        )
+        updater.args = updater.args.model_copy(update={"colocate": False, "update_weight_transfer_mode": "p2p"})
+
+        _run(updater)
+
+        phases = _PREPARE_PHASES + _FINALIZE_PHASES
+        cell_0 = updater.protocol.cell_updaters_of_cell_id["cell-0"]
+        cell_1 = updater.protocol.cell_updaters_of_cell_id["cell-1"]
+        assert cell_0.is_errored
+        assert "engine rejected" in str(cell_0._error)
+        assert [name for index, name, _ in calls if index == 0] == phases[: phases.index(rejected_method)]
+        assert not cell_1.is_errored
+        assert [name for index, name, _ in calls if index == 1] == phases
+
+    @pytest.mark.parametrize("rejected_method", ["begin_weight_update", "end_weight_update", "update_weight_version"])
+    def test_a_rejected_session_rpc_raises_with_message_without_ft(self, rejected_method: str) -> None:
+        calls: list[tuple[int, str, dict]] = []
+        updater = _make_updater(
+            _make_engines(calls, rejected_method=rejected_method, rejected_message="engine rejected"),
+            weight_update_ft=False,
+        )
+
+        with pytest.raises(RuntimeError, match="engine rejected"):
+            _run(updater)
 
     def test_a_trainer_protocol_failure_still_aborts_before_engine_publication(self) -> None:
         """A trainer-wide transfer failure must escape without publishing or resuming any engine."""
