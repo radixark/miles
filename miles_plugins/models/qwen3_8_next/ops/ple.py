@@ -124,8 +124,8 @@ def _weight_map(hf_checkpoint: str) -> dict:
     return _WEIGHT_MAP_CACHE[hf_checkpoint]
 
 
-def _safetensors_slice(path: str, name: str, header_cache: dict) -> tuple[int, int, list[int]]:
-    """Byte range and shape of one tensor, from the safetensors header."""
+def _safetensors_slice(path: str, name: str, header_cache: dict) -> tuple[int, int, list[int], str]:
+    """Byte range, shape, and dtype of one tensor, from the safetensors header."""
     if path not in header_cache:
         with open(path, "rb") as f:
             n = struct.unpack("<Q", f.read(8))[0]
@@ -133,7 +133,15 @@ def _safetensors_slice(path: str, name: str, header_cache: dict) -> tuple[int, i
     header, base = header_cache[path]
     meta = header[name]
     start, end = meta["data_offsets"]
-    return base + start, base + end, meta["shape"]
+    return base + start, base + end, meta["shape"], meta["dtype"]
+
+
+_SAFETENSORS_DTYPES = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "F8_E4M3": torch.float8_e4m3fn,
+}
 
 
 class Qwen38NextFrozenNGramEmbedding(MegatronModule):
@@ -179,7 +187,7 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
                 )
             name = f"model.language_model.layers.{layer_number - 1}.ple.ple_embedding.ngram_embedding.shard_0.weight"
             index = _weight_map(hf)
-            _, _, shape = _safetensors_slice(f"{hf}/{index[name]}", name, {})
+            _, _, shape, _ = _safetensors_slice(f"{hf}/{index[name]}", name, {})
             self.rows_per_shard = int(shape[0])
         self.row_start = self.shard_ids[0] * self.rows_per_shard
         self.row_end = (self.shard_ids[-1] + 1) * self.rows_per_shard
@@ -210,7 +218,7 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
         for buf_name in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):
             name = f"{prefix}.{buf_name}"
             path = f"{hf_checkpoint}/{index[name]}"
-            start, end, shape = _safetensors_slice(path, name, cache)
+            start, end, shape, _ = _safetensors_slice(path, name, cache)
             with open(path, "rb") as f:
                 f.seek(start)
                 raw = f.read(end - start)
@@ -220,21 +228,57 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
             )  # config-access-exempt: attribute selected at runtime from buf_name
 
     def load_from_hf(self, hf_checkpoint: str) -> None:
-        """Fill the table from the HF safetensors."""
+        """Fill the table from the HF safetensors (supports BF16 and F8_E4M3 with weight_scale)."""
         index = _weight_map(hf_checkpoint)
         prefix = f"model.language_model.layers.{self.hf_layer_index}.ple.ple_embedding"
         cache: dict = {}
+
+        scale_name = f"{prefix}.ngram_embedding.weight_scale"
+        weight_scale: Tensor | None = None
+        if scale_name in index:
+            s_path = f"{hf_checkpoint}/{index[scale_name]}"
+            s_start, s_end, s_shape, s_dtype = _safetensors_slice(s_path, scale_name, cache)
+            torch_s_dtype = _SAFETENSORS_DTYPES.get(s_dtype)
+            if torch_s_dtype is None:
+                raise ValueError(f"Unsupported PLE weight_scale dtype {s_dtype!r} for {scale_name}")
+            with open(s_path, "rb") as f:
+                f.seek(s_start)
+                raw = f.read(s_end - s_start)
+            weight_scale = (
+                torch.frombuffer(bytearray(raw), dtype=torch_s_dtype).reshape(s_shape).to(torch.bfloat16).clone()
+            )
+
+        fp8_buf: Tensor | None = None
         for i, shard_id in enumerate(self.shard_ids):
             name = f"{prefix}.ngram_embedding.shard_{shard_id}.weight"
             path = f"{hf_checkpoint}/{index[name]}"
-            start, end, shape = _safetensors_slice(path, name, cache)
+            start, end, shape, dtype = _safetensors_slice(path, name, cache)
             rows = i * self.rows_per_shard
             dst = self.table[rows : rows + shape[0]]
             assert tuple(dst.shape) == tuple(shape), f"{name}: {tuple(dst.shape)} vs {shape}"
-            with open(path, "rb") as f:
-                f.seek(start)
-                mv = memoryview(dst.view(torch.uint8).reshape(-1).numpy())  # type: ignore[arg-type]
-                f.readinto(mv)
+            if dtype == "BF16":
+                expected_bytes = dst.numel() * 2
+                assert end - start == expected_bytes, f"{name}: byte size {end - start} != {expected_bytes}"
+                with open(path, "rb") as f:
+                    f.seek(start)
+                    mv = memoryview(dst.view(torch.uint8).reshape(-1).numpy())  # type: ignore[arg-type]
+                    f.readinto(mv)
+            elif dtype == "F8_E4M3":
+                expected_bytes = dst.numel()
+                assert end - start == expected_bytes, f"{name}: byte size {end - start} != {expected_bytes}"
+                if weight_scale is None:
+                    raise RuntimeError(f"PLE shard {name} is F8_E4M3 but {scale_name} is missing from {hf_checkpoint}")
+                if fp8_buf is None or tuple(fp8_buf.shape) != tuple(shape):
+                    fp8_buf = torch.empty(shape, dtype=torch.float8_e4m3fn, device="cpu")
+                with open(path, "rb") as f:
+                    f.seek(start)
+                    mv = memoryview(fp8_buf.view(torch.uint8).reshape(-1).numpy())  # type: ignore[arg-type]
+                    f.readinto(mv)
+                dequant = fp8_buf.to(torch.bfloat16)
+                dequant.mul_(weight_scale)
+                dst.copy_(dequant)
+            else:
+                raise ValueError(f"Unsupported PLE shard dtype {dtype!r} for {name}")
 
         self._loaded = True
 
