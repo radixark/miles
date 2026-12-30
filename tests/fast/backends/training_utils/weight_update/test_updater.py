@@ -1,4 +1,6 @@
+import gc
 from argparse import Namespace
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
@@ -141,3 +143,28 @@ class TestGatherLoraChecksums:
     def test_other_ranks_get_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Only rank 0 passes the manifest to the engines."""
         assert self._gather(monkeypatch, rank=1, manifests=[{"lora": {}}, {"lora": {"x": "h"}}]) is None
+
+
+class TestGarbageCollectionDuringAnUpdate:
+    @pytest.mark.parametrize("fails", [False, True])
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_collection_is_off_only_while_weights_are_sent(self, enabled: bool, fails: bool) -> None:
+        """A collection mid-broadcast can deadlock the update, and one switched off by the trainer must stay off."""
+        updater = object.__new__(updater_module.WeightUpdater)
+        updater.protocol = Namespace(begin_sync=lambda _version, _iter_buckets: True)
+        during = []
+
+        def sync(*_args: Any, **_kwargs: Any) -> None:
+            during.append(gc.isenabled())
+            if fails:
+                raise RuntimeError("engine lost")
+
+        updater._sync = sync
+        was_enabled = gc.isenabled()
+        (gc.enable if enabled else gc.disable)()
+        try:
+            with pytest.raises(RuntimeError, match="engine lost") if fails else nullcontext():
+                updater.update_weights(weight_version=1)
+            assert (during, gc.isenabled()) == ([False], enabled)
+        finally:
+            (gc.enable if was_enabled else gc.disable)()
