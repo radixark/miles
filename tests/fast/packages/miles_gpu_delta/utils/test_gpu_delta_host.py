@@ -1704,10 +1704,7 @@ if __name__ == "__main__":
 def test_failed_pin_releases_lease_for_peers_and_does_not_retry_on_reattach(tmp_path, monkeypatch):
     """A failed cuMemHostRegister must neither hold the shared pin lease nor retry when reattaching."""
     import torch
-
-    from miles_gpu_delta.utils import memory
-
-    from miles_gpu_delta.utils import host_worker
+    from miles_gpu_delta.utils import host_worker, memory
 
     backing = tmp_path / "prepared-1.bin"
     backing.write_bytes(b"\x00" * 4096)
