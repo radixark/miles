@@ -18,7 +18,7 @@ import torch.distributed as dist
 from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 from miles.backends.training_utils.data.context_parallel import get_sum_of_sample_mean
-from miles.backends.training_utils.loss.hub import advantages, response_layout
+from miles.backends.training_utils.loss.hub import advantages, response_layout, row_log_prob
 from miles.backends.training_utils.loss.hub.advantages import normalize_advantages
 from miles.backends.training_utils.loss.hub.losses import policy_loss_function
 from miles.backends.training_utils.loss.hub.response_layout import (
@@ -218,9 +218,13 @@ def test_policy_loss_matches(monkeypatch, overrides, entropy_coef):
     _assert_both_layouts_match(monkeypatch, policy_loss_function, args, _inputs(args), batch_of)
 
 
+# no gather limit, and one that splits the rows into several gathers with a short last one
+@pytest.mark.parametrize("max_gather_elements", [None, 3 * VOCAB])
 @pytest.mark.parametrize("temperature", [1.0, 0.7])
-def test_row_log_prob_matches_log_softmax(temperature):
+def test_row_log_prob_matches_log_softmax(monkeypatch, temperature, max_gather_elements):
     """Log-probs, entropy and the bf16 logits' gradient match the fp32 log-softmax."""
+    assert PADDED_ROWS % 3 and PADDED_ROWS > 3
+    monkeypatch.setattr(row_log_prob.current_platform, "max_gather_elements", max_gather_elements)
     torch.manual_seed(0)
     logits = (torch.randn(PADDED_ROWS, VOCAB) * 3).to(torch.bfloat16).requires_grad_(True)
     targets = torch.randint(0, VOCAB, (PADDED_ROWS,))
@@ -238,6 +242,26 @@ def test_row_log_prob_matches_log_softmax(temperature):
     torch.testing.assert_close(log_probs, want, atol=1e-5, rtol=0)
     torch.testing.assert_close(entropy, -(log_softmax.exp() * log_softmax).sum(-1).detach(), atol=1e-4, rtol=0)
     torch.testing.assert_close(got_grad.float(), logits.grad.float(), atol=1e-6, rtol=0)
+
+
+def test_the_gather_limit_decides_how_many_gathers_the_rows_take(monkeypatch):
+    """The values are the same either way, so count the gathers: rows per gather = limit // vocab, at least one."""
+    seen: list[int] = []
+    gather = torch.Tensor.gather
+
+    def counting_gather(self, *args, **kwargs):
+        seen.append(self.size(0))
+        return gather(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "gather", counting_gather)
+    logits = torch.randn(PADDED_ROWS, VOCAB).to(torch.bfloat16)
+    targets = torch.randint(0, VOCAB, (PADDED_ROWS,))
+    for limit, rows_per_gather in ((None, PADDED_ROWS), (3 * VOCAB, 3), (VOCAB - 1, 1)):
+        monkeypatch.setattr(row_log_prob.current_platform, "max_gather_elements", limit)
+        seen.clear()
+        got = row_log_prob._gather_targets(logits, targets)
+        assert torch.equal(got, logits[torch.arange(PADDED_ROWS), targets])
+        assert seen == [len(chunk) for chunk in torch.arange(PADDED_ROWS).split(rows_per_gather)], limit
 
 
 def test_unbiased_kl_keeps_tokens_outside_the_loss_mask_out_of_the_gradient():
