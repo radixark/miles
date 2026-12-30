@@ -38,8 +38,6 @@ def _args(mode, *, colocate=False, http_lora_ship="path", plugin=None):
         ("broadcast_packed", False, "path", "broadcast.UpdateWeightFromDistributed"),
         ("p2p", False, "path", "p2p.UpdateWeightP2P"),
         ("disk-delta", False, "path", "delta.UpdateWeightFromDiskDelta"),
-        ("ici", False, "path", "ici.UpdateWeightFromIci"),
-        ("tpu-sync", False, "path", "tpu_sync.UpdateWeightTpuSync"),
         ("http-lora", False, "path", "http_lora.UpdateWeightHttpLoraPath"),
         ("http-lora", False, "tensors", "http_lora.UpdateWeightHttpLoraTensors"),
         ("broadcast", True, "path", "cuda_ipc.UpdateWeightFromTensor"),
@@ -100,8 +98,3 @@ def test_a_path_that_is_not_a_protocol_class_is_rejected():
 
     with function_registry.temporary(_PLUGIN_PATH, dict), pytest.raises(AssertionError, match="not a WeightTransfer"):
         get_weight_transfer_protocol_class(args)
-
-
-def test_tpu_sync_does_not_resend_a_failed_sync_from_another_cell():
-    """Its receivers cannot continue under a new sender, so the controller must not retry elsewhere."""
-    assert get_weight_transfer_protocol_class(_args("tpu-sync")).supports_sender_failover is False

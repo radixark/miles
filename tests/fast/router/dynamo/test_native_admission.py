@@ -60,11 +60,12 @@ async def admission(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_update_withdraws_then_admits_trainer_version(admission):
+@pytest.mark.parametrize("role", [WorkerType.REGULAR, WorkerType.PREFILL, WorkerType.DECODE])
+async def test_update_withdraws_then_admits_trainer_version(admission, role):
     registry, status, calls = admission
     await registry.unregister(worker_url="http://engine:8000")
     assert status["admitted"] is False
-    await _register(registry, worker_url="http://engine:8000", weight_version="5")
+    await registry.register(worker_url="http://engine:8000", worker_type=role, bootstrap_port=None, weight_version="5")
     assert [action for action, _ in calls if action != "status"] == ["withdraw", "admit"]
     assert status["expected"]["weight_version"] == "5"
     assert status["published"] is True
