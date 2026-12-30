@@ -99,6 +99,19 @@ def _install_driver_fakes(
     return components
 
 
+class TestWeightUpdateCadence:
+    async def test_an_interval_above_one_is_refused_before_any_weight_update(self, monkeypatch: pytest.MonkeyPatch):
+        """This driver updates weights after every rollout, so another interval would be silently ignored."""
+        events: list[str] = []
+        args = _make_args(num_rollout=2, update_weights_interval=2)
+        _install_driver_fakes(monkeypatch, args, events)
+
+        with pytest.raises(AssertionError, match="--update-weights-interval"):
+            await with_disposer(train_driver.train, _startup_info(args))
+
+        assert not [event for event in events if event.startswith("update_weights")]
+
+
 class TestEvalOnlyRun:
     async def test_eval_only_prepares_inference_and_runs_exactly_one_eval(self, monkeypatch: pytest.MonkeyPatch):
         """A run with no rollouts but an eval interval evaluates once and generates or trains nothing."""

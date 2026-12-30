@@ -189,7 +189,15 @@ class RolloutRelatedConfig(BaseConfig):
     ] = (
         512 * 1024**2
     )
-    update_weights_interval: A[int, Arg(help="Interval for updating the weights")] = 1
+    update_weights_interval: A[
+        int,
+        Arg(
+            help=(
+                "Update the rollout engine weights every N rollouts. "
+                "In single-policy training, values above 1 require train_async.py; train.py accepts only 1."
+            )
+        ),
+    ] = 1
     pause_generation_mode: A[
         str,
         Arg(
