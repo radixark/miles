@@ -3,8 +3,8 @@
 import dataclasses
 from collections.abc import Sequence
 
-from miles.utils.trie.compressed import CompressedTrie, TriePackedSequences
 from miles.utils.trie.builder import TokenTrieBuilder
+from miles.utils.trie.compressed import CompressedTrie, TriePackedSequences
 
 
 def _pack_trie_bins_on_packing_keys(
