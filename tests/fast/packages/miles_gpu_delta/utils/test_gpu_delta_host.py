@@ -1729,6 +1729,7 @@ def test_failed_pin_releases_lease_for_peers_and_does_not_retry_on_reattach(tmp_
         cache.shared_allocation = None
         cache.shared_capacity = None
         cache._pin_lease = None
+        cache.hardware = None
         return cache
 
     rank0 = make_cache()
