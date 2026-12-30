@@ -77,7 +77,7 @@ class _Recorder:
         self._end_error = end_error
 
     async def start_update_weights(self, model_id=None):
-        return SimpleNamespace(snapshot_cell_id_to_hashes={"engine-0": "hash"})
+        return SimpleNamespace(snapshot_cell_id_to_hashes={"engine-0": "hash"}, receiver_pool="rollout")
 
     async def update_weights(self, info, rollout_id, export_dir):
         self.calls.append("update_weights")
@@ -103,6 +103,7 @@ class _Recorder:
 
 def _args(replay_dir):
     return SimpleNamespace(
+        run_uuid=None,
         check_weight_update_replay_dir=None if replay_dir is None else str(replay_dir),
         log_inference_engine_weight_checksums=False,
     )

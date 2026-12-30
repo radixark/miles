@@ -56,7 +56,11 @@ class TestPublishedWeightVersionResume:
         resumed.weight_updater.update_weights.return_value = True
         output = TorchNativeTrainRayActor.update_weights.__wrapped__(
             resumed,
-            SimpleNamespace(rollout_engines=[], kv_offloaded_cell_ids=frozenset({"cell-0"})),
+            SimpleNamespace(
+                rollout_engines=[],
+                kv_offloaded_cell_ids=frozenset({"cell-0"}),
+                published_protocol_receipt=None,
+            ),
             debug_weight_update_id="update-1",
             rollout_id=None,
         )

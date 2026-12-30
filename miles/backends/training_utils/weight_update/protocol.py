@@ -89,12 +89,12 @@ class WeightTransferProtocol(ABC):
         """Extra HF iterator options for this round. By default every base tensor participates."""
         return {}
 
-    def prepare_attempt(
+    def prepare_attempt(  # noqa: B027 — optional hook
         self,
         *,
         published_receipt: object | None,
         snapshot_cell_id_to_hashes: dict[str, str],
-    ) -> None:  # noqa: B027 — optional hook
+    ) -> None:
         """Inspect the framework's last published opaque receipt before the next sync attempt."""
 
     def make_receipt(
