@@ -1,3 +1,5 @@
+from miles.backends.megatron_utils.megatron_to_hf.muse_glimmer import convert_muse_glimmer_to_hf
+
 from . import deepseekv4, glm5_next, inkling
 from .deepseekv3 import convert_deepseekv3_to_hf
 from .deepseekv4 import convert_deepseekv4_to_hf, hyper_connection_alpha_group
@@ -62,7 +64,9 @@ def pending_conversion_pieces() -> list:
 
 def _convert_to_hf_core(args, model_name, name, param):
     model_name = model_name.lower()
-    if model_name in {"musesparkconfig", "muse_spark"}:
+    if model_name in {"museglimmerconfig", "muse_glimmer"}:
+        converted_named_tensors = convert_muse_glimmer_to_hf(args.backend, name, param)
+    elif model_name in {"musesparkconfig", "muse_spark"}:
         converted_named_tensors = convert_muse_spark_1x_to_hf(args, name, param)
     elif "glm5_next" in model_name or "glm5next" in model_name:
         converted_named_tensors = convert_glm5_next_to_hf(args.backend, name, param)

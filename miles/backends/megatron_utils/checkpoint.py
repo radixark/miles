@@ -2,7 +2,7 @@ import logging
 import re
 import shutil
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -17,6 +17,7 @@ from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_
 from megatron.training.checkpointing import save_checkpoint
 from torch.serialization import safe_globals
 
+from miles.backends.megatron_utils.lora.native.modules.linear import adapters_hidden_context
 from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace, has_hf_checkpoint
 from miles.backends.training_utils.checkpoint.tracker import (
     CHECKPOINT_TRACKER_FILENAME,
@@ -34,6 +35,7 @@ from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENA
 from miles.utils.file_utils import fsync_path
 from miles.utils.msc_utils import is_msc_path, storage_is_dir, storage_path, storage_reader
 from miles_plugins.models.deepseek_v4.arguments import assert_checkpoint_is_current, is_dsv4_model
+from miles_plugins.models.muse_glimmer import MODEL_PROVIDER as GLIMMER_PROVIDER
 
 from .model_provider import LinearForLastLayer
 from .msc import assert_megatron_msc_enabled, reject_msc_hf_checkpoint
@@ -291,12 +293,6 @@ def create_mbridge_for_model(model, hf_path: str):
 
 def _load_hf_weights_with_mbridge(ddp_model, args, load_path: str) -> None:
     """Raw-mode HF load through mbridge for models Megatron-Bridge lacks; staging copies bypass the memory saver."""
-    from contextlib import nullcontext
-
-    import torch
-
-    from miles.backends.megatron_utils.lora.native.modules.linear import adapters_hidden_context
-
     if args.offload_train:
         from torch_memory_saver import torch_memory_saver
 
@@ -347,12 +343,19 @@ def _plain_tensor_slots(ddp_model) -> list[tuple[dict[str, torch.Tensor | None],
 
 
 def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):
-    if args.megatron_to_hf_mode != "bridge":
+    # Glimmer uses NVIDIA Bridge for the base checkpoint even when native LoRA exports in raw mode.
+    provider = args.custom_model_provider_path
+    native_glimmer = args.megatron_to_hf_mode == "raw" and provider is not None and provider.path == GLIMMER_PROVIDER
+    if args.megatron_to_hf_mode != "bridge" and not native_glimmer:
         _load_hf_weights_with_mbridge(ddp_model, args, load_path)
     else:
         logger.info(f"Load checkpoint from HuggingFace model into Megatron (path={load_path})")
 
-        with megatron_bridge_utils.patch_megatron_model(ddp_model), _hide_critic_value_head_from_hf_load(ddp_model):
+        with (
+            megatron_bridge_utils.patch_megatron_model(ddp_model),
+            _hide_critic_value_head_from_hf_load(ddp_model),
+            adapters_hidden_context(ddp_model) if native_glimmer else nullcontext(),
+        ):
             bridge = megatron_bridge_utils.load_auto_bridge(load_path)
             bridge.load_hf_weights(ddp_model)
 

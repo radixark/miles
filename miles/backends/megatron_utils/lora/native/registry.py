@@ -19,6 +19,7 @@ from miles.backends.megatron_utils.lora.native.spec.attention import (
     InklingAttentionSpec,
     KimiK3AttentionSpec,
     MLAAttentionSpec,
+    MuseGlimmerAttentionSpec,
 )
 from miles.backends.megatron_utils.lora.native.spec.base import FixedTargets, LoRAArchSpec
 from miles.backends.megatron_utils.lora.native.spec.gdn import Qwen35GDNSpec, ReplicatedGDNSpec
@@ -197,6 +198,7 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
     inkling2 = _inkling2_arch_spec()
     return {
         "llama": gqa,
+        "muse_glimmer": _arch_spec(MuseGlimmerAttentionSpec(), lm_head=None),
         "qwen2": gqa,
         "qwen3": gqa,
         "qwen3_moe": gqa,

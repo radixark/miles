@@ -22,6 +22,7 @@ def test_real_hf_load_refreshes_optimizer_masters_from_backend_precision(
     optimizer = SimpleNamespace(reload_model_params=lambda: calls.append("reload"))
     args = SimpleNamespace(
         megatron_to_hf_mode="raw",
+        custom_model_provider_path=None,
         offload_train=False,
         backend=SimpleNamespace(fp16=fp16, bf16=bf16, load_main_params_from_ckpt=load_main),
     )
