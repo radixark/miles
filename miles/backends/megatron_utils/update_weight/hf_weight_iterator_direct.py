@@ -169,11 +169,13 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
                     yield from self._convert_to_hf_param_units(named_params)
             del named_params
             pbar.update(1)
-        if self._convert_experts_before_gather and route is not None:
+        if route is not None and self._convert_experts_before_gather:
             assert (
                 not self.placement.spread_across_replicas
             ), "route and spread_across_replicas cannot both govern experts"
-            assert self.placement.gather_ep, "route replaces the EP gather; it requires gather_ep=True"
+            assert (
+                self.placement.gather_pp and self.placement.gather_ep
+            ), "route replaces the PP and EP gathers; it requires gather_pp=True and gather_ep=True"
             yield from self._iter_exchanged_expert_units(weights, route, materialize=materialize, pbar=pbar)
         else:
             for batch in self._expert_batches:
