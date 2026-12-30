@@ -795,7 +795,7 @@ async def run(
     reporter = _TrialSandboxReporter(
         sandbox_key=_sandbox_key(config),
         task=str(instance_id) if instance_id else None,
-        provider=config.environment.type.value,
+        provider=_harbor_env_type(),
     )
     reporter.start()
     try:
