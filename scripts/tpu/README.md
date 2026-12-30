@@ -237,7 +237,11 @@ Operational notes for multi-slice runs:
 - **Multi-turn agent runs:** `--custom-agent-function-path`, `--agent-prompt-data`,
   `--use-session-server` and `--tito-model` submit a session-server agent run in place of the math
   task, and `sglang --tito-model` serves with that family's reasoning and tool-call parsers; the
-  launcher's docstring says what each role needs.
+  launcher's docstring says what each role needs. `prepare` fetches the checkpoint only (the prompts
+  are yours); the reward comes from `--extra-args` (`--custom-rm-path` or `--rm-type`, either flag
+  form); `--max-seq-len` defaults to the context less the response length in effect, so an
+  `--extra-args --rollout-max-response-len` override lowers it, and an explicit `--max-seq-len`
+  there stands as given.
 - **Optimizer offload (`--optimizer-cpu-offload`):** `radixark/miles:dev-tpu` (#5332) includes the
   `torch_tpu` fix for fused AdamW on 0-element FSDP shards; `--optimizer-cpu-offload` (optionally
   with `--extra-args "--titan-params-on-device"` for `HostAdamW`) remains available when extra
