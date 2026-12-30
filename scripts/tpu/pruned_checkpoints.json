@@ -1,0 +1,7 @@
+{
+  "DeepSeek-R1-0528": {"layers": [0, 1, 2, 3], "bf16": true, "revision": "af3ab0e214450c9fb18e8d314c6f758f609ccfff"},
+  "DeepSeek-V3.1": {"layers": [0, 1, 2, 3], "bf16": true, "revision": "7f23fc0ea09392bf7900108790b286f1043c3d30"},
+  "Qwen3.5-122B-A10B": {"layers": [0, 1, 2, 3], "revision": "3ad4a98d9ac38332ae193c9bb20ef84459965e50"},
+  "Qwen3.5-35B-A3B": {"layers": [0, 1, 2, 3], "revision": "fea8f836bfe79330b701b5afc643942138d77051", "single_file": true},
+  "Qwen3.5-397B-A17B": {"layers": [0, 1, 2, 3], "experts": 128, "revision": "9b12caf6a7587dfeae46520b940f396724609e5d", "single_file": true}
+}

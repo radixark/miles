@@ -89,12 +89,17 @@ jobs:
           # a +ep suffix trains a MoE with --expert-model-parallel-size 4 (experts split over the trainer's devices);
           # a +opd suffix runs on-policy distillation (--opd, with opd-teacher serving the teacher on devices 6-7)
           declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180 [qwen3_4b+opd]=120)
-          # the map is the full nightly row list; PRs skip redundant variants so the suite fits in fewer waves
+          timeout[pruned:DeepSeek-R1-0528]=180
+          timeout[pruned:DeepSeek-V3.1]=180
+          timeout[pruned:Qwen3.5-122B-A10B]=180
+          timeout[pruned:Qwen3.5-35B-A3B]=180
+          timeout[pruned:Qwen3.5-397B-A17B]=180
+          # the map is the full nightly row list; PRs skip redundant and same-architecture pruned variants
           all="${!timeout[*]}"
           pr_rows=""
           for entry in $all; do
             case "$entry" in
-              qwen3_4b|qwen3_30b_a3b|qwen3_5:Qwen3.8-27B) ;;
+              qwen3_4b|qwen3_30b_a3b|qwen3_5:Qwen3.8-27B|pruned:DeepSeek-R1-0528|pruned:Qwen3.5-35B-A3B|pruned:Qwen3.5-122B-A10B) ;;
               *) pr_rows="${pr_rows} ${entry}" ;;
             esac
           done
@@ -188,6 +193,8 @@ jobs:
     name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }}${{ matrix.true_on_policy && ' true on-policy' || '' }}${{ matrix.fp8 && ' fp8' || '' }}${{ matrix.ep && ' ep' || '' }}${{ matrix.opd && ' opd' || '' }})
     strategy:
       fail-fast: false
+      # Leave later rows in Actions until there is room in the shared eight-host TPU pool.
+      max-parallel: 4
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-latest

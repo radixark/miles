@@ -11,11 +11,15 @@ torchtitan on torch_tpu, applied by docker/Dockerfile.tpu at TORCHTITAN_COMMIT; 
   on an accelerator mesh (torch 2.14's trunc_normal_ never returns: DTensor's RNG tracker restores the CPU RNG after
   every op; Qwen3.8-27B with the host optimizer hung in init_weights, 93 s after). Not TPU-specific. Backport of
   pytorch/torchtitan#6161: drop these two hunks once TORCHTITAN_COMMIT includes it.
+- models/{qwen3_5,deepseek_v3}/flavors.py and models/deepseek_v3/moe.py: optional `hf_config` construction for
+  `qwen3_5` and `deepseek_v3` (plus `vision_config` preservation for multimodal Qwen3.5 snapshots and
+  `DeepSeekV3Router.Config.__post_init__` group checks). Backport of pytorch/torchtitan#6943: drop these hunks once
+  TORCHTITAN_COMMIT includes it.
 
 FSDP's force-SUM reduction (tpu_dist has no PREMUL_SUM) lives in miles (TitanTrainer, Platform.premul_sum_reduce).
 
 diff --git a/torchtitan/distributed/fsdp.py b/torchtitan/distributed/fsdp.py
-index 0f6dd9e..bff9777 100644
+index 0f6dd9ee2..bff97773e 100644
 --- a/torchtitan/distributed/fsdp.py
 +++ b/torchtitan/distributed/fsdp.py
 @@ -331,9 +331,11 @@ def apply_fsdp_to_decoder(
@@ -60,7 +64,7 @@ index 0f6dd9e..bff9777 100644
      # set up explicit prefetching when EP is enabled for backward
      # pyrefly: ignore [no-matching-overload]
 diff --git a/torchtitan/distributed/utils.py b/torchtitan/distributed/utils.py
-index 9de899f..5c85764 100644
+index 9de899fd2..5c8576497 100644
 --- a/torchtitan/distributed/utils.py
 +++ b/torchtitan/distributed/utils.py
 @@ -6,11 +6,12 @@
@@ -124,8 +128,457 @@ index 9de899f..5c85764 100644
  def init_fake_mode(
      world_size: int,
      *,
+diff --git a/torchtitan/models/deepseek_v3/flavors.py b/torchtitan/models/deepseek_v3/flavors.py
+index 4f8a5858f..45fdba91f 100644
+--- a/torchtitan/models/deepseek_v3/flavors.py
++++ b/torchtitan/models/deepseek_v3/flavors.py
+@@ -10,6 +10,7 @@ import copy
+ import dataclasses
+ from collections.abc import Callable
+ from functools import partial
++from typing import Any
+ 
+ import spmd_types as spmd
+ import torch.nn as nn
+@@ -820,6 +821,146 @@ MODEL_FLAVORS = {
+ }
+ 
+ 
++def _build_from_hf_config(
++    hf_config: Any,
++    *,
++    parallelism: ParallelismConfig,
++    seq_len: int | None,
++    attn_backend: str,
++    num_mtp_layers: int,
++) -> DeepSeekV3Model.Config:
++    text = hf_config.get_text_config()
++    n_layers = text.num_hidden_layers
++    if type(n_layers) is not int or n_layers < 1:
++        raise ValueError(f"Invalid num_hidden_layers {n_layers!r}")
++    max_context_len = text.max_position_embeddings
++    context_len = seq_len or max_context_len
++    if context_len > max_context_len:
++        raise ValueError(
++            f"Requested seq_len {context_len} exceeds max_position_embeddings "
++            f"{max_context_len}"
++        )
++
++    num_experts = text.n_routed_experts
++    top_k = text.num_experts_per_tok
++    if type(num_experts) is not int or num_experts <= top_k:
++        raise ValueError(
++            f"Invalid n_routed_experts {num_experts!r} for num_experts_per_tok={top_k}"
++        )
++    if num_experts % parallelism.expert_parallel_degree != 0:
++        raise ValueError(
++            f"n_routed_experts {num_experts} must be divisible by "
++            f"expert_parallel_degree {parallelism.expert_parallel_degree}"
++        )
++    num_expert_groups = getattr(text, "n_group", None)
++    num_limited_groups = getattr(text, "topk_group", None)
++
++    scoring_func = getattr(text, "scoring_func", "softmax")
++    if scoring_func == "sigmoid":
++        router_score_func: UnaryActivationFn.Config = Sigmoid.Config()
++    elif scoring_func == "softmax":
++        router_score_func = Softmax.Config()
++    else:
++        raise ValueError(f"Unsupported scoring_func {scoring_func!r}")
++
++    rope_parameters = getattr(text, "rope_parameters", None)
++    rope_theta = (
++        rope_parameters["rope_theta"]
++        if isinstance(rope_parameters, dict) and "rope_theta" in rope_parameters
++        else text.rope_theta
++    )
++    rope_scaling = (
++        rope_parameters
++        if isinstance(rope_parameters, dict)
++        else getattr(text, "rope_scaling", None)
++    )
++    rope_kwargs: dict[str, Any] = {}
++    mscale = 1.0
++    if isinstance(rope_scaling, dict):
++        rope_type = rope_scaling.get("rope_type") or rope_scaling.get("type")
++        if rope_type == "yarn":
++            rope_kwargs = dict(
++                scaling="yarn",
++                rope_factor=float(rope_scaling["factor"]),
++                beta_fast=float(rope_scaling.get("beta_fast", 32.0)),
++                beta_slow=float(rope_scaling.get("beta_slow", 1.0)),
++                original_seq_len=int(
++                    rope_scaling.get("original_max_position_embeddings", 4096)
++                ),
++            )
++            mscale = float(rope_scaling.get("mscale", 1.0))
++
++    norm_eps = float(getattr(text, "rms_norm_eps", 1e-6))
++    dim = text.hidden_size
++    vocab_size = text.vocab_size
++    rope_dim = text.qk_rope_head_dim
++    enable_sp = parallelism.enable_sequence_parallel
++    layers = _build_dsv3_layers(
++        n_layers=n_layers,
++        n_dense_layers=text.first_k_dense_replace,
++        dim=dim,
++        n_heads=text.num_attention_heads,
++        q_lora_rank=getattr(text, "q_lora_rank", None) or 0,
++        kv_lora_rank=text.kv_lora_rank,
++        qk_nope_head_dim=text.qk_nope_head_dim,
++        qk_rope_head_dim=rope_dim,
++        v_head_dim=text.v_head_dim,
++        mscale=mscale,
++        dense_hidden_dim=text.intermediate_size,
++        moe_hidden_dim=text.moe_intermediate_size,
++        num_experts=num_experts,
++        num_shared_experts=text.n_shared_experts,
++        router_top_k=top_k,
++        router_score_func=router_score_func,
++        router_num_expert_groups=num_expert_groups,
++        router_num_limited_groups=num_limited_groups,
++        router_route_scale=float(getattr(text, "routed_scaling_factor", 1.0)),
++        router_route_norm=bool(getattr(text, "norm_topk_prob", False)),
++        aux_loss_coeff=1e-3,
++        attn_backend=attn_backend,
++        rope=ComplexRoPE.Config(
++            dim=rope_dim,
++            max_context_length=context_len,
++            theta=float(rope_theta),
++            **rope_kwargs,
++        ),
++        norm_eps=norm_eps,
++        enable_sp=enable_sp,
++        enable_ep=parallelism.expert_parallel_degree > 1,
++    )
++    return DeepSeekV3Model.Config(
++        max_context_length=context_len,
++        vocab_size=vocab_size,
++        dim=dim,
++        tok_embeddings=Embedding.Config(
++            num_embeddings=vocab_size,
++            embedding_dim=dim,
++            param_init=_EMBEDDING_INIT,
++            sharding_config=token_embedding_sharding_config(enable_sp=enable_sp),
++        ),
++        norm=RMSNorm.Config(
++            normalized_shape=dim,
++            eps=norm_eps,
++            param_init=_NORM_INIT,
++            sharding_config=pre_lm_head_norm_sharding_config(enable_sp=enable_sp),
++        ),
++        lm_head=Linear.Config(
++            in_features=dim,
++            out_features=vocab_size,
++            param_init=_output_linear_init(dim),
++            sharding_config=lm_head_sharding_config(),
++        ),
++        layers=layers,
++        mtp_layers=_build_mtp_layers(
++            # pyrefly: ignore [bad-argument-type]
++            layers[-1],
++            dim=dim,
++            num_mtp_layers=num_mtp_layers,
++            enable_sp=enable_sp,
++        ),
++    )
++
++
+ def build_model_config(
+     flavor: str,
+     *,
+@@ -828,20 +969,30 @@ def build_model_config(
+     attn_backend: str = "varlen",
+     converters: list[ModelConfigConverter.Config] | None = None,
+     num_mtp_layers: int = 0,
++    hf_config: Any | None = None,
+ ) -> DeepSeekV3Model.Config:
+-    get_config, max_context_len = MODEL_FLAVORS[flavor]
+-    context_len = seq_len or max_context_len
+-    if context_len > max_context_len:
+-        raise ValueError(
+-            f"Requested seq_len {context_len} exceeds max context length "
+-            f"{max_context_len} for flavor {flavor}"
++    if hf_config is not None:
++        config = _build_from_hf_config(
++            hf_config,
++            parallelism=parallelism,
++            seq_len=seq_len,
++            attn_backend=attn_backend,
++            num_mtp_layers=num_mtp_layers,
++        )
++    else:
++        get_config, max_context_len = MODEL_FLAVORS[flavor]
++        context_len = seq_len or max_context_len
++        if context_len > max_context_len:
++            raise ValueError(
++                f"Requested seq_len {context_len} exceeds max context length "
++                f"{max_context_len} for flavor {flavor}"
++            )
++        config = get_config(
++            attn_backend=attn_backend,
++            num_mtp_layers=num_mtp_layers,
++            seq_len=context_len,
++            parallelism=parallelism,
+         )
+-    config = get_config(
+-        attn_backend=attn_backend,
+-        num_mtp_layers=num_mtp_layers,
+-        seq_len=context_len,
+-        parallelism=parallelism,
+-    )
+     if converters is not None:
+         validate_converter_compatibility(converters)
+         for c in converters:
+diff --git a/torchtitan/models/deepseek_v3/moe.py b/torchtitan/models/deepseek_v3/moe.py
+index 3d3334dc5..4d4777a30 100644
+--- a/torchtitan/models/deepseek_v3/moe.py
++++ b/torchtitan/models/deepseek_v3/moe.py
+@@ -23,6 +23,40 @@ class DeepSeekV3Router(TokenChoiceTopKRouter):
+         num_expert_groups: int | None = None
+         num_limited_groups: int | None = None
+ 
++        def __post_init__(self) -> None:
++            if self.num_expert_groups is None:
++                return
++            if self.num_expert_groups < 1:
++                raise ValueError(
++                    f"num_expert_groups must be positive, got {self.num_expert_groups}"
++                )
++            if self.num_limited_groups is None:
++                raise ValueError(
++                    "num_limited_groups must be set when num_expert_groups is set"
++                )
++            if not 1 <= self.num_limited_groups <= self.num_expert_groups:
++                raise ValueError(
++                    f"num_limited_groups ({self.num_limited_groups}) must be in "
++                    f"[1, {self.num_expert_groups}]"
++                )
++            if self.num_experts % self.num_expert_groups != 0:
++                raise ValueError(
++                    f"num_experts ({self.num_experts}) must be divisible by "
++                    f"num_expert_groups ({self.num_expert_groups})"
++                )
++            num_experts_per_group = self.num_experts // self.num_expert_groups
++            # _select_experts scores each group by the sum of its top-2 experts.
++            if num_experts_per_group < 2:
++                raise ValueError(
++                    f"num_experts_per_group ({num_experts_per_group}) must be >= 2"
++                )
++            if self.num_limited_groups * num_experts_per_group < self.top_k:
++                raise ValueError(
++                    f"num_limited_groups ({self.num_limited_groups}) * "
++                    f"num_experts_per_group ({num_experts_per_group}) must be >= "
++                    f"top_k ({self.top_k})"
++                )
++
+     def __init__(self, config: Config):
+         super().__init__(config)
+         self.num_expert_groups = config.num_expert_groups
+@@ -40,22 +74,7 @@ class DeepSeekV3Router(TokenChoiceTopKRouter):
+                 expert_bias_E,
+                 **router_kwargs,
+             )
+-        if self.num_limited_groups is None:
+-            raise ValueError(
+-                "num_limited_groups must be set when num_expert_groups is set"
+-            )
+-        if self.num_experts % self.num_expert_groups != 0:
+-            raise ValueError(
+-                f"num_experts ({self.num_experts}) must be divisible by "
+-                f"num_expert_groups ({self.num_expert_groups})"
+-            )
+-
+         num_experts_per_group = self.num_experts // self.num_expert_groups
+-        if num_experts_per_group < 2:
+-            raise ValueError(
+-                f"num_experts_per_group ({num_experts_per_group}) must be >= 2"
+-            )
+-
+         scores_for_choice_TE = (
+             scores_TE if expert_bias_E is None else scores_TE + expert_bias_E
+         )
+diff --git a/torchtitan/models/qwen3_5/flavors.py b/torchtitan/models/qwen3_5/flavors.py
+index f11f4492c..a6c27e042 100644
+--- a/torchtitan/models/qwen3_5/flavors.py
++++ b/torchtitan/models/qwen3_5/flavors.py
+@@ -9,6 +9,7 @@
+ import dataclasses
+ from collections.abc import Callable
+ from functools import partial
++from typing import Any
+ 
+ import spmd_types as spmd
+ import torch.nn as nn
+@@ -1366,26 +1367,155 @@ MODEL_FLAVORS = {
+ }
+ 
+ 
+-def build_model_config(
+-    flavor: str,
++def _build_from_hf_config(
++    hf_config: Any,
+     *,
+     parallelism: ParallelismConfig,
+-    seq_len: int | None = None,
+-    attn_backend: str = "varlen",
+-    converters: list[ModelConfigConverter.Config] | None = None,
++    seq_len: int | None,
++    attn_backend: str,
+ ) -> Qwen35Model.Config:
+-    get_config, max_context_len = MODEL_FLAVORS[flavor]
++    text = hf_config.get_text_config()
++    n_layers = text.num_hidden_layers
++    if type(n_layers) is not int or n_layers < 1:
++        raise ValueError(f"Invalid num_hidden_layers {n_layers!r}")
++    max_context_len = text.max_position_embeddings
+     context_len = seq_len or max_context_len
+     if context_len > max_context_len:
+         raise ValueError(
+-            f"Requested seq_len {context_len} exceeds max context length "
+-            f"{max_context_len} for flavor {flavor}"
++            f"Requested seq_len {context_len} exceeds max_position_embeddings "
++            f"{max_context_len}"
++        )
++
++    vision_cfg = getattr(hf_config, "vision_config", None)
++    vision_encoder = (
++        _qwen35_vision_encoder_config(
++            dim=vision_cfg.hidden_size,
++            ffn_dim=vision_cfg.intermediate_size,
++            num_layers=vision_cfg.depth,
++            num_heads=vision_cfg.num_heads,
++            patch_size=vision_cfg.patch_size,
++            temporal_patch_size=vision_cfg.temporal_patch_size,
++            spatial_merge_size=vision_cfg.spatial_merge_size,
++            out_hidden_size=vision_cfg.out_hidden_size,
++            num_position_embeddings=vision_cfg.num_position_embeddings,
+         )
+-    config = get_config(
++        if vision_cfg is not None
++        else None
++    )
++
++    dim = text.hidden_size
++    vocab_size = text.vocab_size
++    head_dim = text.head_dim
++    rope_params = text.rope_parameters
++    rotary_dim = round(head_dim * rope_params["partial_rotary_factor"])
++    enable_sp = parallelism.enable_sequence_parallel
++    common = dict(
++        rope=MRoPE.Config(
++            dim=rotary_dim,
++            max_context_length=context_len,
++            theta=float(rope_params["rope_theta"]),
++            mrope_section=list(rope_params["mrope_section"]),
++        ),
+         attn_backend=attn_backend,
+-        seq_len=context_len,
+-        parallelism=parallelism,
++        n_layers=n_layers,
++        dim=dim,
++        n_heads=text.num_attention_heads,
++        n_kv_heads=text.num_key_value_heads,
++        head_dim=head_dim,
++        rotary_dim=rotary_dim,
++        n_key_heads=text.linear_num_key_heads,
++        n_value_heads=text.linear_num_value_heads,
++        key_head_dim=text.linear_key_head_dim,
++        value_head_dim=text.linear_value_head_dim,
++        full_attention_interval=getattr(text, "full_attention_interval", 4),
++        enable_sp=enable_sp,
++        has_vision_encoder=vision_encoder is not None,
++    )
++    num_experts = getattr(text, "num_experts", None)
++    if num_experts is not None:
++        top_k = text.num_experts_per_tok
++        if type(num_experts) is not int or num_experts <= top_k:
++            raise ValueError(
++                f"Invalid num_experts {num_experts!r} for num_experts_per_tok={top_k}"
++            )
++        if num_experts % parallelism.expert_parallel_degree != 0:
++            raise ValueError(
++                f"num_experts {num_experts} must be divisible by "
++                f"expert_parallel_degree {parallelism.expert_parallel_degree}"
++            )
++        layers = _build_qwen35_moe_layers(
++            **common,
++            moe_hidden_dim=text.moe_intermediate_size,
++            num_experts=num_experts,
++            top_k=top_k,
++            shared_expert_hidden_dim=text.shared_expert_intermediate_size,
++            enable_ep=parallelism.expert_parallel_degree > 1,
++        )
++    else:
++        layers = _build_qwen35_layers(**common, hidden_dim=text.intermediate_size)
++
++    return Qwen35Model.Config(
++        max_context_length=context_len,
++        vocab_size=vocab_size,
++        dim=dim,
++        enable_weight_tying=bool(
++            getattr(
++                text,
++                "tie_word_embeddings",
++                getattr(hf_config, "tie_word_embeddings", False),
++            )
++        ),
++        # pyrefly: ignore [bad-argument-type]
++        norm=_offset_norm(
++            dim,
++            sharding_config=pre_lm_head_norm_sharding_config(enable_sp=enable_sp),
++        ),
++        tok_embeddings=Embedding.Config(
++            num_embeddings=vocab_size,
++            embedding_dim=dim,
++            param_init=_EMBEDDING_INIT,
++            sharding_config=multimodal_token_embedding_sharding_config(),
++        ),
++        lm_head=Linear.Config(
++            in_features=dim,
++            out_features=vocab_size,
++            param_init=_output_linear_init(dim),
++            sharding_config=lm_head_sharding_config(),
++        ),
++        layers=layers,
++        vision_encoder=vision_encoder,
+     )
++
++
++def build_model_config(
++    flavor: str,
++    *,
++    parallelism: ParallelismConfig,
++    seq_len: int | None = None,
++    attn_backend: str = "varlen",
++    converters: list[ModelConfigConverter.Config] | None = None,
++    hf_config: Any | None = None,
++) -> Qwen35Model.Config:
++    if hf_config is not None:
++        config = _build_from_hf_config(
++            hf_config,
++            parallelism=parallelism,
++            seq_len=seq_len,
++            attn_backend=attn_backend,
++        )
++    else:
++        get_config, max_context_len = MODEL_FLAVORS[flavor]
++        context_len = seq_len or max_context_len
++        if context_len > max_context_len:
++            raise ValueError(
++                f"Requested seq_len {context_len} exceeds max context length "
++                f"{max_context_len} for flavor {flavor}"
++            )
++        config = get_config(
++            attn_backend=attn_backend,
++            seq_len=context_len,
++            parallelism=parallelism,
++        )
+     if converters is not None:
+         validate_converter_compatibility(converters)
+         for c in converters:
 diff --git a/torchtitan/tools/utils.py b/torchtitan/tools/utils.py
-index 5e1810e..f15d1eb 100644
+index 5e1810edd..f15d1ebb5 100644
 --- a/torchtitan/tools/utils.py
 +++ b/torchtitan/tools/utils.py
 @@ -60,9 +60,67 @@ def has_rocm_capability(major: int, minor: int) -> bool:
@@ -197,7 +650,7 @@ index 5e1810e..f15d1eb 100644
  
  
 diff --git a/torchtitan/training_engine.py b/torchtitan/training_engine.py
-index 19ad4c4..32dc8b2 100644
+index 19ad4c43b..32dc8b290 100644
 --- a/torchtitan/training_engine.py
 +++ b/torchtitan/training_engine.py
 @@ -410,7 +410,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu

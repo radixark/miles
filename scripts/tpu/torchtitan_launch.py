@@ -439,11 +439,13 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
     layout = _layout(args)
+    compile_cache_env, compile_cache_args = _compile_cache(args, "direct", subdir="opd_teacher")
     U.exec_command_cpu(
         f"source {args.sglang_env_script} && "
         f"SGLANG_TPU_SHARED_SLICE={_shared_slice(args, rank_offset=layout.teacher_base_device)} "
         "SGLANG_TPU_ENABLE_PROMPT_LOGPROB=1 "
         "SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1 "
+        f"{compile_cache_env}"
         "python3 -m sglang.launch_server "
         f"--model-path {args.model_dir}/{args.opd_teacher} "
         f"{_engine_flags(args, compile_tracer='direct')}"
@@ -451,6 +453,7 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
         f"--base-gpu-id {layout.teacher_base_device} "
         "--gpu-id-step 1 "
         "--mem-fraction-static 0.7 "
+        f"{compile_cache_args}"
         f"--host 0.0.0.0 --port {args.opd_teacher_port}"
     )
 
@@ -485,16 +488,16 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     )
 
 
-def _compile_cache(args: ScriptArgs, model: TitanTpuModel) -> tuple[str, str]:
-    """(env assignments, server flags) that load the engine's compiled programs from --compile-cache-dir."""
+def _compile_cache(args: ScriptArgs, compile_tracer: str, subdir: str = "engine") -> tuple[str, str]:
+    """(env assignments, server flags) that load compiled programs from --compile-cache-dir/<subdir>."""
     # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
     # under dynamo the flag loads a bundle saved beforehand, keyed by nothing, so a dynamo engine compiles cold
-    if not (args.compile_cache_dir and model.compile_tracer == "direct"):
+    if not (args.compile_cache_dir and compile_tracer == "direct"):
         return "", ""
     # the store keys the environment; these two are new on every launch, so keyed, no run would find another's
     return (
         "SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV=SGLANG_ADMIN_API_KEY,TORCH_TPU_INTERNAL_TOPMOST_PID ",
-        f"--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine ",
+        f"--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/{subdir} ",
     )
 
 
@@ -502,7 +505,7 @@ def _sglang_server_command(args: ScriptArgs, model: TitanTpuModel, index: int) -
     """Server `index`: devices engine_base + index * tp .., the slice ranks behind the trainer's, port --sglang-port
     + 10 index."""
     layout = _layout(args)
-    compile_cache_env, compile_cache_args = _compile_cache(args, model)
+    compile_cache_env, compile_cache_args = _compile_cache(args, model.compile_tracer)
     first_device = layout.engine_base_device + index * _engine_tp(args)
     rank_offset = layout.trainer_devices + index * _engine_tp(args)
     return (
