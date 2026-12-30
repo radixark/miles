@@ -1,5 +1,5 @@
 """E2E for sglang dp-attention x rollout-side DP schedule: with
---sglang-enable-dp-attention the router runs dp-aware request dispatch
+--sglang-attn-dp-size the router runs dp-aware request dispatch
 (worker urls carry an @<rank> suffix, requests are hashed onto attention
 DP ranks), which reshuffles sample completion order. The rollout-side
 schedule must stay order-insensitive: grouping keys on rollout_id, so the
@@ -35,8 +35,7 @@ CASE = CaseConfig(
     tp_size=1,
     ep_size=2,
     rollout_num_gpus_per_engine=4,
-    sglang_dp_size=4,
-    sglang_enable_dp_attention=True,
+    sglang_attn_dp_size=4,
 )
 
 

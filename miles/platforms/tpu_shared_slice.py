@@ -1,14 +1,20 @@
-"""Share one TPU slice with a rollout engine so weights move to it over ICI.
+"""Share one TPU slice with the rollout engines so weights move to them over ICI.
 
 Enabled by MILES_TPU_SHARED_SLICE="<slice rank offset>,<slice size>,<store host>:<store port>", with the engine
 given the matching SGLANG_TPU_SHARED_SLICE. libtpu builds the slice from the slice-wide RANK / WORLD_SIZE, while
 the trainer's own world keeps its job ranks. Needs a torch_tpu build with job-local worlds
 (TORCH_TPU_JOB_DEVICE_IDS), so neither job waits on the other's programs.
+
+The slice may span hosts: slice ranks are host-contiguous blocks of TORCH_TPU_DEVICES_PER_HOST devices in
+TORCH_TPU_SLICEBUILDER_ADDRESSES order, so the trainer's ranks must follow that host order (see
+MILES_RAY_NODE_RANK in miles.ray.placement_group) and each rank drives device ``slice rank % devices per host``.
+join() checks the device always and the host when MILES_RAY_NODE_RANK is set; without it a rank on the wrong host
+cannot be told apart from one on the right host.
 """
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 import torch
@@ -16,6 +22,11 @@ import torch.distributed as dist
 from torch._C._distributed_c10d import PrefixStore
 
 ENV_VAR = "MILES_TPU_SHARED_SLICE"
+# slice ranks are host-contiguous blocks of this many devices, in TORCH_TPU_SLICEBUILDER_ADDRESSES order
+DEVICES_PER_HOST_ENV_VAR = "TORCH_TPU_DEVICES_PER_HOST"
+DEFAULT_DEVICES_PER_HOST = 8
+# launcher contract: exported on each Ray node before `ray start` as its position in the slice's host order
+NODE_RANK_ENV_VAR = "MILES_RAY_NODE_RANK"
 # joining waits for the other job to start
 _JOIN_TIMEOUT = timedelta(minutes=30)
 # a send waits until the engine posts its receive, which never comes once the engine has refused the bucket
@@ -35,7 +46,8 @@ class _Membership:
     backend: dist.ProcessGroup
     store: dist.Store
     slice_rank: int
-    next_tag: int = 0
+    # the engine numbers each of its ranks' receives on its own, so tags count per destination
+    next_tags: dict[int, int] = field(default_factory=dict)
 
 
 # a process joins the slice once, before its first TPU op, and sends through it for its whole life
@@ -68,7 +80,18 @@ def join(shared: SharedSlice, *, job_rank: int, job_size: int) -> None:
     from torch_tpu._internal.distributed import tpu_distributed
 
     slice_rank = shared.rank_offset + job_rank
-    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(slice_rank)
+    # a rank on the wrong host or device would wait forever on another host's slice builder
+    host, device = divmod(slice_rank, int(os.environ.get(DEVICES_PER_HOST_ENV_VAR) or DEFAULT_DEVICES_PER_HOST))
+    node_rank = os.environ.get(NODE_RANK_ENV_VAR)
+    if node_rank is not None and int(node_rank) != host:
+        raise RuntimeError(f"slice rank {slice_rank} belongs on host {host}, not on {NODE_RANK_ENV_VAR}={node_rank}")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    if local_rank != device:
+        raise RuntimeError(
+            f"slice rank {slice_rank} belongs on device {device} of host {host}, not on device {local_rank}: "
+            f"order the Ray nodes by slice host with {NODE_RANK_ENV_VAR}"
+        )
+    os.environ["RANK"] = str(slice_rank)
     os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(shared.size)
     # libtpu only checks these exist; the trainer sets its world's real ones before init_process_group
     os.environ.setdefault("MASTER_ADDR", shared.store_host)
@@ -84,24 +107,31 @@ def join(shared: SharedSlice, *, job_rank: int, job_size: int) -> None:
         PrefixStore(receiver_contract().BACKEND_NAME, store), slice_rank, shared.size, _SEND_TIMEOUT
     )
     _membership = _Membership(backend=backend, store=store, slice_rank=slice_rank)
-    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(job_rank)
+    os.environ["RANK"] = str(job_rank)
     os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(job_size)
 
 
 def reset_tags() -> None:
     """The engine numbers its receives from 1 again for every weight-update group it opens."""
     assert _membership is not None, f"{ENV_VAR} is unset or the slice was not joined"
-    _membership.next_tag = 0
+    _membership.next_tags.clear()
+
+
+def post_sources(source_of: dict[int, int]) -> None:
+    """Tell each engine rank (by slice rank) which slice rank sends to it, before the engine opens its group."""
+    assert _membership is not None, f"{ENV_VAR} is unset or the slice was not joined"
+    for dst_slice_rank, src_slice_rank in source_of.items():
+        _membership.store.set(receiver_contract().source_rank_key(dst_slice_rank), str(src_slice_rank))
 
 
 def send(packed: torch.Tensor, dst_slice_rank: int, *, names: list[str]) -> None:
     """Send one packed bucket to one engine rank, with the HF names of what this rank sends."""
     assert _membership is not None, f"{ENV_VAR} is unset or the slice was not joined"
     # the tag also keys this send's names in the store, which the engine deletes once read
-    _membership.next_tag += 1
-    key = receiver_contract().bucket_names_key(_membership.slice_rank, dst_slice_rank, _membership.next_tag)
+    tag = _membership.next_tags[dst_slice_rank] = _membership.next_tags.get(dst_slice_rank, 0) + 1
+    key = receiver_contract().bucket_names_key(_membership.slice_rank, dst_slice_rank, tag)
     _membership.store.set(key, json.dumps(names))
-    _membership.backend.send([packed], dst_slice_rank, _membership.next_tag).wait()
+    _membership.backend.send([packed], dst_slice_rank, tag).wait()
 
 
 def pack(tensors: list[torch.Tensor]) -> torch.Tensor:

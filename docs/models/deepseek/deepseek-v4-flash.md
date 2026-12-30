@@ -140,7 +140,10 @@ training and rollout.
 
 The training option selects the GEMM recipe, not the optimizer master-weight dtype.
 Model parameters remain BF16, except parameters explicitly kept in FP32, and the
-FP8 recipes leave the DSA indexer's weights projection in BF16.
+FP8 recipes leave the DSA indexer's weights projection in BF16. `blockwise-fp8`
+training uses power-of-two block scales on every GPU
+(`NVTE_FP8_BLOCK_SCALING_FP32_SCALES=0` in the trainer env), the scale format of
+the checkpoint and of SGLang's V4 activation quantization.
 
 `mxfp8-mxfp4-routed-expert` follows the routed-expert setting of the official
 release and the [DeepSeek-V4 technical report](https://arxiv.org/abs/2606.19348):
@@ -263,10 +266,9 @@ The launcher's `--enable-mis` adds importance sampling to correct the train/roll
 SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 8
    --sglang-tp-size 8
-   --sglang-dp-size 8
+   --sglang-attn-dp-size 8
    --sglang-ep-size 8
-   --sglang-enable-dp-attention
-   --sglang-attention-backend compressed  # V4 sparse-MLA backend
+   --sglang-attention-backend dsv4  # V4 sparse-MLA backend
    --sglang-page-size 256
    --sglang-max-running-requests 64
    --sglang-chunked-prefill-size 8192
@@ -275,7 +277,7 @@ SGLANG_ARGS=(
 )
 ```
 
-The launcher sets the required env vars for you: `SGLANG_SKIP_CHECKPOINT_LOAD_CHECK=1`, `SGLANG_DSV4_FP4_EXPERTS` (`1` for packed MXFP4 rollout experts, otherwise `0`), `SGLANG_HEALTH_CHECK_TIMEOUT=120`, `SGLANG_DG_CACHE_DIR_PER_PROCESS=1`, and `SGLANG_OPT_FP8_WO_A_GEMM=0`, plus `MILES_SGLANG_DUMMY_LOAD=1` for trainer-owned rollout. Because `--train-deterministic` defaults to on, a stock run also gets `--deterministic-mode` plus `NCCL_ALGO=Ring`, `NVTE_ALLOW_NONDETERMINISTIC_ALGO=0` and `CUBLAS_WORKSPACE_CONFIG=:4096:8`; pass `--no-train-deterministic` to drop those four.
+The launcher sets the required env vars for you: `SGLANG_SKIP_CHECKPOINT_LOAD_CHECK=1`, `SGLANG_DSV4_FP4_EXPERTS` (`1` for packed MXFP4 rollout experts, otherwise `0`), `SGLANG_HEALTH_CHECK_TIMEOUT=120`, `SGLANG_DG_CACHE_DIR_PER_PROCESS=1`, and `SGLANG_OPT_FP8_WO_A_GEMM=0`, plus `MILES_SGLANG_DUMMY_LOAD=1` for trainer-owned rollout and `SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE=1` when `--dsv4-impl miles` trains in FP8: the engine then quantizes its KV cache from the BF16 values the trainer's KV simulation starts from. Because `--train-deterministic` defaults to on, a stock run also gets `--deterministic-mode` plus `NCCL_ALGO=Ring`, `NVTE_ALLOW_NONDETERMINISTIC_ALGO=0` and `CUBLAS_WORKSPACE_CONFIG=:4096:8`; pass `--no-train-deterministic` to drop those four.
 
 On the Megatron side, V4 needs `--qkv-format bshd` with CP-aware data slicing. The DSA indexer additionally supports replay via `--use-rollout-indexer-replay` (off by default).
 

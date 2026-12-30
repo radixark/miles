@@ -79,6 +79,8 @@ env:
 
 jobs:
   check:
+    # Publishes into the public miles-wheels releases; a fork or mirror must never sync them.
+    if: github.repository == 'radixark/miles'
     runs-on: ubuntu-latest
     outputs:
       router_matrix: ${{ steps.check.outputs.router_matrix }}
@@ -426,6 +428,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.check.outputs.sglang_matrix) }}
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'publish' }}
     env:
       CUDA: ${{ needs.check.outputs.cuda }}
       SGLANG_RELEASE: ${{ needs.check.outputs.sglang_release }}
@@ -480,6 +483,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.check.outputs.publish_matrix) }}
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'publish' }}
     env:
       CUDA: ${{ needs.check.outputs.cuda }}
       TORCH: ${{ needs.check.outputs.torch }}

@@ -37,6 +37,8 @@ import numpy as np
 import torch
 
 from miles.utils.retry_utils import NonRetryableError
+from miles.utils.rollout_topk_logprobs import rollout_topk_from_support
+from miles.utils.sampling_mask import validate_sampling_support
 
 if TYPE_CHECKING:
     from radix_transfer_plugins import StoreRef
@@ -59,7 +61,7 @@ class StorePlanError(NonRetryableError, ValueError):
     """A plan edit, a response's ref or inline sampled log-probs, or an object breaks the output store contract.
 
     Retrying cannot fix it. The session server answers it with ``OutputStoreContractError`` (424), which
-    the session client raises as this error again.
+    the session client raises again as a ``NonRetryableError``.
     """
 
 
@@ -200,6 +202,10 @@ class ForwardSegments(Segments):
     - 0: the object holds every row, and ``append`` replaces all earlier rows;
     - ``start`` > 0: the object holds rows from ``start`` on, preceded by a ref-less segment of
       ``start`` rows, which ``append`` fills with the earlier plan's first ``start`` rows.
+
+    ``insert`` appends a ref-less segment for tokens no forward ran yet, such as a final tool
+    observation; ``range_reads`` pads its rows with -1, the inline path's padding, until a later response
+    replaces them.
     """
 
     column: ClassVar[str]
@@ -234,11 +240,15 @@ class ForwardSegments(Segments):
             raise StorePlanError(
                 f"{self.name} continues from row {covered}, but only {self.num_rows()} rows precede it"
             )
-        return type(self)(self.prefix(covered).segs + new.segs[1 if covered else 0 :])
+        kept = self.prefix(covered).segs
+        if any(seg.ref is None for seg in kept):
+            # Inserted rows the next forward does not cover would never be replaced.
+            raise StorePlanError(f"{self.name} continues from row {covered}, past rows no forward ran")
+        return type(self)(kept + new.segs[1 if covered else 0 :])
 
     def insert(self, n: int) -> Segments:
-        # The next forward covers the inserted tokens.
-        return self
+        # Ref-less rows until the next forward replaces them; range_reads pads them with -1, as inline.
+        return type(self)(self.segs + (Seg(None, 0, n),)) if n else self
 
     @classmethod
     def _row_specs(cls, specs: Mapping[str, Any]) -> list[Any]:
@@ -314,7 +324,11 @@ class ForwardSegments(Segments):
 
         ``ranges`` are the rank's positions of this sample in local order (``CPLayout.local_ranges``).
         Local row k lands at ``dst_offset + k * row_bytes``, a row of the part. Position p has row p for
-        p < ``num_rows()``; the local rows of later positions come back as ``[start, end)`` spans the caller pads.
+        p < ``num_rows()``; the local rows of later positions, and of inserted rows no forward ran, come back as
+        ``[start, end)`` spans the caller pads.
+
+        Raises:
+            StorePlanError: The first segment is ref-less, so no object holds the rows a later response was to fill.
         """
         dtype, row_shape = self.row_format(block)
         row_bytes = dtype.itemsize * int(np.prod(row_shape, dtype=np.int64))
@@ -329,9 +343,13 @@ class ForwardSegments(Segments):
             while row < min(b, num_rows):
                 i = bisect.bisect_right(starts, row) - 1
                 seg = self.segs[i]
-                if seg.ref is None:
-                    raise StorePlanError(f"{self.name} rows {starts[i]}-{starts[i + 1]} have no object to read")
                 count = min(b, num_rows, starts[i + 1]) - row
+                if seg.ref is None:
+                    if i == 0:
+                        raise StorePlanError(f"{self.name} rows {starts[i]}-{starts[i + 1]} have no object to read")
+                    pads.append((local + row - a, local + row + count - a))
+                    row += count
+                    continue
                 src = (seg.start + row - starts[i]) * row_bytes
                 dst = dst_offset + (local + row - a) * row_bytes
                 last = reads[-1] if reads else None
@@ -472,17 +490,20 @@ class SamplingMaskSegments(Segments):
         offsets = np.concatenate(([0], np.cumsum(row_lengths)))
         ids = np.concatenate(ids).astype(np.int32, copy=False)
         forced = np.concatenate(forced)
-        _check_support(ids=ids, offsets=offsets, sampled_tokens=response_tokens, exactly_once=support_mode)
         columns = {
             "rollout_sampling_mask_ids": torch.from_numpy(ids),
             "rollout_sampling_mask_offsets": torch.from_numpy(offsets),
         }
-        if support_mode:
-            topk_ids, topk_logprobs = _support_topk(
-                ids=ids, offsets=offsets, logprobs=np.concatenate(logprobs), forced=forced, k=support_topk
+        try:
+            validate_sampling_support(
+                ids=ids, offsets=offsets, sampled_tokens=response_tokens, exactly_once=support_mode
             )
-            columns["rollout_topk_token_ids"] = topk_ids
-            columns["rollout_topk_log_probs"] = topk_logprobs
+            if support_mode:
+                columns["rollout_topk_token_ids"], columns["rollout_topk_log_probs"] = rollout_topk_from_support(
+                    ids=ids, offsets=offsets, logprobs=np.concatenate(logprobs), forced=forced, k=support_topk
+                )
+        except ValueError as exc:
+            raise StorePlanError(str(exc)) from exc
         return columns
 
 
@@ -498,42 +519,6 @@ def _part_block(name: str, stored_name: str) -> tuple[int, int] | None:
 def _part_ranges(name: str, ref: StoreRef) -> list[tuple[int, int]]:
     """The stream ranges of forward field ``name``'s parts in ``ref``."""
     return [block for spec in ref.fields if (block := _part_block(name, spec.name)) is not None]
-
-
-def _check_support(ids: np.ndarray, offsets: np.ndarray, sampled_tokens: np.ndarray, *, exactly_once: bool) -> None:
-    """Every support is non-empty and holds its sampled token (exactly once in support mode)."""
-    row_lengths = np.diff(offsets)
-    if (empty := row_lengths == 0).any():
-        raise StorePlanError(f"sampling support must contain at least one token (row {int(np.argmax(empty))})")
-    entry_row = np.repeat(np.arange(len(row_lengths)), row_lengths)
-    hits = np.bincount(entry_row[ids == sampled_tokens[entry_row]], minlength=len(row_lengths))
-    bad = hits != 1 if exactly_once else hits == 0
-    if bad.any():
-        row = int(np.argmax(bad))
-        what = "must occur exactly once in" if exactly_once else "is absent from"
-        raise StorePlanError(f"sampled token {int(sampled_tokens[row])} {what} its sampling support (row {row})")
-
-
-def _support_topk(
-    ids: np.ndarray, offsets: np.ndarray, logprobs: np.ndarray, forced: np.ndarray, k: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """Support-mode top-k candidates ``[rows, k]``: each row's support and its log-probs.
-
-    Unused slots and forced rows hold -1 / -inf, as the inline path pads them.
-    """
-    row_lengths = np.diff(offsets)
-    if (too_long := (row_lengths > k) & ~forced).any():
-        raise StorePlanError(
-            f"Rollout top-k logprobs sampling support exceeds --rollout-top-logprobs-num (row {int(np.argmax(too_long))})"
-        )
-    out_ids = np.full((len(row_lengths), k), -1, dtype=np.int32)
-    out_logprobs = np.full((len(row_lengths), k), -np.inf, dtype=np.float32)
-    entry_row = np.repeat(np.arange(len(row_lengths)), row_lengths)
-    entry_col = np.arange(len(entry_row)) - offsets[entry_row]
-    keep = ~forced[entry_row]
-    out_ids[entry_row[keep], entry_col[keep]] = ids[keep]
-    out_logprobs[entry_row[keep], entry_col[keep]] = logprobs[keep]
-    return out_ids, out_logprobs
 
 
 # ============================== one sample's plan ==============================

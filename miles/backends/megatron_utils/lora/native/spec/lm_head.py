@@ -30,10 +30,10 @@ class LMHeadSpec:
         if not context.lora.selects(hf_module):
             return 0
         adapter = build_adapter(
-            lambda: LoRAOutputHead(
+            lambda slot_context: LoRAOutputHead(
                 hf_prefix=f"{hf_module}.",
                 reference=weight,
-                context=context,
+                context=slot_context,
                 vocab_local=weight.shape[0],
                 unpadded_vocab_size=args.backend.vocab_size,
                 tied=tied,
@@ -57,13 +57,38 @@ class InklingLMHeadSpec:
         mup = model.config.inkling.logits_mup_width_multiplier
         unpadded_vocab_size = _read_unpadded_vocab_size(args.hf_checkpoint)
         adapter = build_adapter(
-            lambda: LoRAOutputHead(
+            lambda slot_context: LoRAOutputHead(
                 hf_prefix="language_model.lm_head.",
                 reference=output_layer.weight,
-                context=context,
+                context=slot_context,
                 vocab_local=output_layer.weight.shape[0],
                 mup_width_multiplier=float(mup) if mup else None,
                 unpadded_vocab_size=unpadded_vocab_size,
+            ),
+            context,
+        )
+        model.lora_lm_head_adapter = adapter
+        attach_adapter_forward(output_layer, adapter)
+        return 1
+
+
+class Inkling2LMHeadSpec:
+    """Inkling2's unembed: fp32 logits, soft-capped and pad-masked after the head, so the delta
+    lands on the pre-softcap logits. Exported under the checkpoint's ``model.llm.unembed`` with
+    every padded-vocab row, the rows of the checkpoint tensor and of SGLang's head."""
+
+    hf_leaf = "unembed"
+
+    def attach(self, model: nn.Module, args, context: AttachContext) -> int:
+        if not model.post_process:
+            return 0
+        output_layer = model.output_layer
+        adapter = build_adapter(
+            lambda slot_context: LoRAOutputHead(
+                hf_prefix="model.llm.unembed.",
+                reference=output_layer.weight,
+                context=slot_context,
+                vocab_local=output_layer.weight.shape[0],
             ),
             context,
         )

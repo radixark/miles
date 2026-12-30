@@ -173,7 +173,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --sglang-kv-cache-dtype fp8_e4m3
   --sglang-dsa-decode-backend tilelang
   --sglang-dsa-prefill-backend tilelang
-  --sglang-attention-backend nsa
+  --sglang-attention-backend dsa
   --no-sglang-enable-dsa-fused-indexer
   --sglang-page-size 64
   --sglang-cuda-graph-max-bs-decode 32

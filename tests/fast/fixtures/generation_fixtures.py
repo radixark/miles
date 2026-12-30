@@ -46,7 +46,7 @@ def extra_argv_for_variant(
     custom_generate_function_path: str | None = None,
     generate_max_turns: int = 16,
     generate_tool_specs_path: str = "miles.utils.test_utils.mock_tools.SAMPLE_TOOLS",
-    generate_tool_call_parser: str = "qwen25",
+    generate_tool_call_parser: str = "qwen",
     generate_execute_tool_function_path: str = "miles.utils.test_utils.mock_tools.execute_tool_call",
     custom_agent_function_path: str = "miles.utils.test_utils.mock_tools.run_agentic_tool_call",
 ) -> list[str]:
@@ -147,13 +147,12 @@ def make_args(
     variant: str,
     router_port: int,
     use_rollout_routing_replay: bool = False,
-    sglang_speculative_algorithm: str | None = None,
     model_name: str = MODEL_NAME,
     extra_argv: list[str] | None = None,
     custom_generate_function_path: str | None = None,
     generate_max_turns: int = 16,
     generate_tool_specs_path: str = "miles.utils.test_utils.mock_tools.SAMPLE_TOOLS",
-    generate_tool_call_parser: str = "qwen25",
+    generate_tool_call_parser: str = "qwen",
     generate_execute_tool_function_path: str = "miles.utils.test_utils.mock_tools.execute_tool_call",
     max_seq_len: int | None = None,
     chat_template_path: str | None = None,
@@ -190,8 +189,6 @@ def make_args(
         argv.extend(["--chat-template-path", chat_template_path])
     if use_rollout_routing_replay:
         argv.append("--use-rollout-routing-replay")
-    if sglang_speculative_algorithm:
-        argv.extend(["--sglang-speculative-algorithm", sglang_speculative_algorithm])
     if max_seq_len is not None:
         argv.extend(["--max-seq-len", str(max_seq_len)])
 

@@ -21,12 +21,12 @@ from sglang.srt.entrypoints.openai.protocol import Tool
 from tokenizers import Tokenizer
 
 from miles.utils.chat_template_utils.templates import encoding_dsv32
+from miles.utils.reasoning import REASONING_DELIMITERS
 
 if TYPE_CHECKING:
     from sglang.srt.parser.deepseek_recipe_renderer import DeepSeekRecipe
 
 _ASSISTANT_SP_TOKEN = "<｜Assistant｜>"
-_THINK_END = "</think>"
 # A stored V4 / V4.1 assistant turn keeps here the whitespace the model sampled before
 # its content, which deepseek-recipe's output parser strips, so a re-render reproduces it.
 CONTENT_LEADING_WHITESPACE_KEY = "content_leading_whitespace"
@@ -188,17 +188,32 @@ def stripped_content_whitespace(completion_text: str, content: str) -> str:
     *completion_text* is the decoded completion.  Its content starts after ``</think>``
     in thinking mode and at its start otherwise, where the prompt already closed it.
     """
-    _, think_end, after = completion_text.partition(_THINK_END)
+    _, think_end, after = completion_text.partition(REASONING_DELIMITERS["think"][1])
     tail = after if think_end else completion_text
     body = tail.lstrip()
     return tail[: len(tail) - len(body)] if content and body.startswith(content) else ""
 
 
-def _wire_message(message: dict[str, Any]) -> dict[str, Any]:
+# Dummy URL for prompt tokenization only (`sgl-deepseek-recipe` validates image URLs);
+# caller's messages keep the real images.
+_DUMMY_IMAGE_URL = "data:image/png;base64,"
+
+
+def _build_prompt_encoding_message(message: dict[str, Any]) -> dict[str, Any]:
     if CONTENT_LEADING_WHITESPACE_KEY in message:
         whitespace = message[CONTENT_LEADING_WHITESPACE_KEY]
         message = {k: v for k, v in message.items() if k != CONTENT_LEADING_WHITESPACE_KEY}
         message["content"] = whitespace + message["content"]
+    if isinstance(message.get("content"), list):
+        content = [
+            (
+                {"type": "image_url", "image_url": {"url": _DUMMY_IMAGE_URL}}
+                if isinstance(part, dict) and part.get("type") in ("image", "image_url", "input_image")
+                else part
+            )
+            for part in message["content"]
+        ]
+        message = {**message, "content": content}
     # sglang's chat endpoint renders a null content as "".
     return message if message.get("content") is not None else {**message, "content": ""}
 
@@ -260,7 +275,10 @@ class DeepSeekRecipeFamily(DeepSeekFamily):
         effort, budget = self._resolve_effort(config.pop("reasoning_effort", None))
         if config:
             raise TypeError(f"{self.spec} renders through deepseek-recipe, which takes no {sorted(config)}")
-        body: dict[str, Any] = {"messages": [_wire_message(m) for m in messages], "thinking": thinking}
+        body: dict[str, Any] = {
+            "messages": [_build_prompt_encoding_message(m) for m in messages],
+            "thinking": thinking,
+        }
         if tools:
             body["tools"] = [_tool_payload(t) for t in tools]
         if effort is not None:

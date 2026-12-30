@@ -39,9 +39,11 @@ class _Linear(nn.Module):
 class _GroupedLinear(nn.Module):
     def __init__(self, num_experts, out_features, in_features):
         super().__init__()
-        self.in_features, self.out_features, self.params_dtype = in_features, out_features, torch.float32
         for index in range(num_experts):
-            self.register_parameter(f"weight{index}", nn.Parameter(torch.randn(out_features, in_features)))
+            weight = nn.Parameter(torch.randn(out_features, in_features))
+            # MCore reduces expert weights over expert DP under EP > 1 or ETP != TP, the cases these tests build
+            weight.allreduce = False
+            self.register_parameter(f"weight{index}", weight)
 
     def forward(self, x, tokens_per_expert):
         weights = torch.stack([getattr(self, f"weight{i}") for i in range(len(tokens_per_expert))])
@@ -117,8 +119,9 @@ def _single_rank_comms(monkeypatch):
     monkeypatch.setattr(parallel_state, "get_expert_model_parallel_world_size", lambda: 2)
 
 
-def _model(*, leaves=("w1", "w3", "w2"), sequence_parallel=False, num_slots=None):
+def _model(*, include_fc2=True, sequence_parallel=False, num_slots=None):
     """Layer 3: MLA attention + dense MLP. Layer 4: KDA attention + routed and shared experts."""
+    leaves = ("w1", "w3", "w2") if include_fc2 else ("w1", "w3")
     targets = [f"{PREFIX}*.block_sparse_moe.experts.*.{leaf}" for leaf in leaves]
     targets += [f"{PREFIX}*.{block}.{leaf}" for block, leaf in _NON_EXPERT_TARGETS]
     context = _context(tuple(targets), sequence_parallel=sequence_parallel, num_slots=num_slots)
@@ -166,9 +169,7 @@ def test_export_names_and_shapes_match_sglang(include_fc2):
     targets = resolve_hf_lora_targets(_k3_hf_config())
     if not include_fc2:
         targets = [target for target in targets if not target.endswith(".experts.*.w2")]
-    exported = dict(
-        export_lora_hf_named(iter_adapters([_model(leaves=("w1", "w3", "w2") if include_fc2 else ("w1", "w3"))]))
-    )
+    exported = dict(export_lora_hf_named(iter_adapters([_model(include_fc2=include_fc2)])))
 
     served = _resolve(targets)
     for module in get_adapter_target_modules(exported):
@@ -354,12 +355,6 @@ def test_the_routed_expert_down_projection_is_optional():
     assert not any(target.endswith(".w2") for target in served)
 
 
-@pytest.mark.parametrize("leaf", ["w1", "w3"])
-def test_routed_expert_gate_and_up_are_adapted_together(leaf):
-    with pytest.raises(AssertionError, match="select the expert gate and up projections together"):
-        _model(leaves=(leaf,))
-
-
 def test_grouped_linear_uses_expert_token_boundaries():
     """Wrong boundaries apply expert i's adapter to expert j's tokens without any error."""
     inputs = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
@@ -385,6 +380,45 @@ def test_expert_grad_flags():
     assert experts.lora_fc1_adapter.w1_A._lora_grad_sum_group == "ep"
     assert experts.lora_fc2_adapter.w2_B._lora_grad_sum_group == "ep"
     assert experts.lora_fc1_adapter.w1_B.allreduce is False
+
+
+def test_mxfp4_uint8_expert_hosts_preserve_allreduce_flag():
+    """Synthetic BF16 refs built for uint8 MXFP4 hosts must inherit .allreduce=False for DDP and checkpointing."""
+    moe = nn.Module()
+    moe.config = SimpleNamespace(moe_latent_size=LATENT, moe_ffn_hidden_size=5, expert_tensor_parallel_size=1)
+    moe.experts = nn.Module()
+    moe.experts.num_local_experts = 3
+    for attr, out_features, in_features, packed_cols in (
+        ("linear_fc1", 10, LATENT, 4),
+        ("linear_fc2", LATENT, 5, 3),
+    ):
+        host = nn.Module()
+        host.in_features = in_features
+        host.params_dtype = torch.bfloat16
+        for idx in range(3):
+            weight = nn.Parameter(torch.zeros(out_features, packed_cols, dtype=torch.uint8), requires_grad=False)
+            weight.allreduce = False
+            host.register_parameter(f"weight{idx}", weight)
+        setattr(moe.experts, attr, host)
+
+    targets = tuple(f"{PREFIX}*.block_sparse_moe.experts.*.{leaf}" for leaf in ("w1", "w3", "w2"))
+    K3.experts.attach(moe, None, named(_context(targets), f"{PREFIX}4.block_sparse_moe.experts."))
+    fc1_params = list(moe.experts.lora_fc1_adapter.parameters())
+    fc2_params = list(moe.experts.lora_fc2_adapter.parameters())
+    assert fc1_params and fc2_params
+    assert all(p.dtype == torch.bfloat16 and p.allreduce is False for p in (*fc1_params, *fc2_params))
+    assert moe.experts.lora_fc1_adapter.w1_A.shape == (RANK, LATENT)
+
+
+def test_expert_adapters_reduce_like_their_expert_weights_without_ep(monkeypatch):
+    """At EP 1 the TP ranks' experts see different sequence-parallel tokens; MCore reduces the expert weights over
+    expert DP, which spans them, and the adapters must follow."""
+    from megatron.core import parallel_state
+
+    monkeypatch.setattr(parallel_state, "get_expert_model_parallel_world_size", lambda: 1)
+    experts = _model(sequence_parallel=True).moe.experts
+    params = [*experts.lora_fc1_adapter.parameters(), *experts.lora_fc2_adapter.parameters()]
+    assert params and all(param.allreduce is False for param in params)
 
 
 def test_kda_o_proj_delta_stays_a_partial_sum(monkeypatch):
@@ -419,11 +453,17 @@ def test_kda_o_proj_delta_stays_a_partial_sum(monkeypatch):
     torch.testing.assert_close(output, inputs @ (weight + scale * lora_b @ lora_a).t())
 
 
-def test_slots_wrap_dense_and_shared_hosts_when_routed_experts_are_omitted():
-    model = _model(leaves=(), num_slots=3)
+def test_slots_wrap_dense_shared_and_routed_expert_hosts(monkeypatch):
+    """The specs' own attach builds slot modules for dense, shared-expert, and grouped routed-expert hosts."""
+    from miles.backends.megatron_utils.lora.native.spec import moe as moe_spec
+
+    routed = []
+    monkeypatch.setattr(moe_spec, "install_expert_slot_routing", lambda mlp, ref: routed.append((mlp, ref)))
+    model = _model(num_slots=3)
 
     multi_adapters = list(iter_multi_lora_adapters([model]))
     assert {len(multi_adapter.adapters) for multi_adapter in multi_adapters} == {3}
     blocks = {name.rsplit(".", 1)[0] for name, module in model.named_modules() if module in multi_adapters}
-    assert {"mla", "dense", "moe.shared_experts"} <= blocks, blocks
+    assert {"mla", "dense", "moe.shared_experts", "moe.experts"} <= blocks, blocks
+    assert routed == [(model.moe, model.moe.experts.lora_fc1_adapter)]
     assert_every_adapter_slotted([model])
