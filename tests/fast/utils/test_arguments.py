@@ -2965,6 +2965,27 @@ class TestSessionFitMaxSeqLenValidation:
             miles_validate_args(args)
 
 
+class TestSessionRequestTimeoutValidation:
+    def _parse(self, extra):
+        parser = get_megatron_arg_parser()
+        return parser.parse_args([*extra, "--num-rollout", "1", *REQUIRED_ARGS])
+
+    def test_default_and_custom_positive_timeout_pass(self):
+        default_args = self._parse([])
+        miles_validate_args(default_args)
+        assert default_args.session_request_timeout == 300.0
+
+        custom_args = self._parse(["--session-request-timeout", "1800"])
+        miles_validate_args(custom_args)
+        assert custom_args.session_request_timeout == 1800.0
+
+    @pytest.mark.parametrize("bad", ["0", "-5", "nan", "inf", "-inf"])
+    def test_non_positive_or_non_finite_timeout_is_rejected_at_startup(self, bad):
+        args = self._parse([f"--session-request-timeout={bad}"])
+        with pytest.raises(ValueError, match="--session-request-timeout must be a finite positive"):
+            miles_validate_args(args)
+
+
 class TestAllowStopTokenReplaceResolution:
     def _parse(self, extra):
         parser = get_megatron_arg_parser()

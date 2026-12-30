@@ -75,6 +75,7 @@ async def test_create_reads_session_server_instance_id_from_args(monkeypatch, cr
         use_session_server=False,
         session_server_auth=False,
         session_server_auth_token_file=None,
+        session_request_timeout=300.0,
         rollout_temperature=expected_payload.get("temperature", 1.0),
         rollout_top_p=expected_payload.get("top_p", 1.0),
         rollout_top_k=expected_payload.get("top_k", -1),
@@ -101,6 +102,7 @@ async def test_create_without_instance_id_on_args(monkeypatch):
         use_session_server=False,
         session_server_auth=False,
         session_server_auth_token_file=None,
+        session_request_timeout=300.0,
         rollout_temperature=1.0,
     )
     tracer = await OpenAIEndpointTracer.create(args)
@@ -135,6 +137,7 @@ async def test_create_distributes_sessions_across_port_range(monkeypatch):
         use_session_server=False,
         session_server_auth=False,
         session_server_auth_token_file=None,
+        session_request_timeout=300.0,
         rollout_temperature=1.0,
     )
 
@@ -183,6 +186,7 @@ class TestOpenAIEndpointTracerCreate:
             use_session_server=False,
             session_server_auth=False,
             session_server_auth_token_file=None,
+            session_request_timeout=300.0,
             rollout_temperature=1.0,
         )
         tracer = await OpenAIEndpointTracer.create(args)
@@ -226,6 +230,7 @@ class TestOpenAIEndpointTracerCreate:
                 use_session_server=False,
                 session_server_auth=False,
                 session_server_auth_token_file=None,
+                session_request_timeout=300.0,
                 rollout_temperature=1.0,
             ),
             extra_key=extra_key,
@@ -257,6 +262,7 @@ class TestOpenAIEndpointTracerCreate:
                 session_server_auth=False,
                 session_server_auth_token_file=None,
                 session_fit_max_seq_len=fit,
+                session_request_timeout=300.0,
                 rollout_temperature=1.0,
             ),
             max_seq_len=max_seq_len,
@@ -288,6 +294,7 @@ class TestOpenAIEndpointTracerCreate:
             use_session_server=False,
             session_server_auth=False,
             session_server_auth_token_file=None,
+            session_request_timeout=300.0,
             rollout_temperature=1.0,
         )
         tracer = await OpenAIEndpointTracer.create(args)
@@ -312,6 +319,7 @@ class TestOpenAIEndpointTracerCreate:
             use_session_server=False,
             session_server_auth=False,
             session_server_auth_token_file=None,
+            session_request_timeout=300.0,
             rollout_temperature=1.0,
         )
         tracer = await OpenAIEndpointTracer.create(args)
@@ -348,6 +356,7 @@ class TestOpenAIEndpointTracerCreate:
         monkeypatch.setattr("miles.rollout.generate_utils.openai_endpoint_utils.post", fake_post)
         args = SimpleNamespace(
             session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345")],
+            session_request_timeout=300.0,
             use_sampling_support_replay=True,
             use_session_server=False,
             rollout_temperature=1.0,
@@ -798,6 +807,7 @@ async def test_create_selects_wire_fields_by_session_server_version(monkeypatch)
             use_session_server=version,
             session_server_auth=False,
             session_server_auth_token_file=None,
+            session_request_timeout=300.0,
             use_sampling_support_replay=top_p < 1.0 or top_k > 0,
             rollout_temperature=1.0,
             rollout_top_p=top_p,
@@ -823,3 +833,77 @@ async def test_create_selects_wire_fields_by_session_server_version(monkeypatch)
             args(True, 0.95, 32), evaluation=True, sampling_params=sampling_params(0.95, 32)
         )
     ).samples_wire_fields == COMPUTED_FIELDS
+
+
+@pytest.mark.asyncio
+async def test_session_request_timeout_forwards_to_samples_and_delete_and_rejects_invalid_before_session_alloc(
+    monkeypatch,
+):
+    """--session-request-timeout sets both /samples and DELETE deadlines; invalid values fail before POST /sessions."""
+    sample = Sample()
+    sample.tokens = [1, 2]
+    sample.response_length = 1
+    sample.loss_mask = [1]
+    sample.rollout_log_probs = [-0.5]
+    sample.status = Sample.Status.COMPLETED
+    payload = encode_samples([sample], {"max_trim_tokens": 0}, None, fields=COMPUTED_FIELDS)
+
+    created_sessions: list[str] = []
+    deleted_sessions: list[str] = []
+    seen_timeouts: list[float] = []
+    delete_timeouts: list[float] = []
+    orig_wait_for = asyncio.wait_for
+
+    async def fake_post_bytes(url, body, *, timeout):
+        seen_timeouts.append(timeout)
+        return payload
+
+    async def fake_post(url, body, action="post"):
+        if action == "post" and url.endswith("/sessions"):
+            created_sessions.append(url)
+            return {"session_id": f"sid-{len(created_sessions)}"}
+        assert action == "delete"
+        deleted_sessions.append(url)
+        return {}
+
+    async def spy_wait_for(coro, timeout):
+        delete_timeouts.append(timeout)
+        return await orig_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr("miles.rollout.generate_utils.openai_endpoint_utils.post_buffer_no_retry", fake_post_bytes)
+    monkeypatch.setattr("miles.rollout.generate_utils.openai_endpoint_utils.post", fake_post)
+    monkeypatch.setattr("miles.rollout.generate_utils.openai_endpoint_utils.asyncio.wait_for", spy_wait_for)
+
+    def make_args(timeout_val):
+        return SimpleNamespace(
+            session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345")],
+            use_sampling_support_replay=False,
+            use_session_server=False,
+            session_server_auth=False,
+            session_server_auth_token_file=None,
+            session_request_timeout=timeout_val,
+            rollout_temperature=1.0,
+        )
+
+    default_tracer = OpenAIEndpointTracer(router_url="http://127.0.0.1:12345", session_id="sid-default")
+    await default_tracer.collect_samples(Sample(), max_seq_len=None)
+    assert seen_timeouts == [300.0]
+    assert delete_timeouts == [300.0]
+    assert deleted_sessions == ["http://127.0.0.1:12345/sessions/sid-default"]
+
+    custom_tracer = await OpenAIEndpointTracer.create(make_args(1800.0))
+    await custom_tracer.collect_samples(Sample(), max_seq_len=None)
+    assert len(created_sessions) == 1
+    assert seen_timeouts[-1] == 1800.0
+    assert delete_timeouts[-1] == 1800.0
+    assert deleted_sessions[-1] == "http://127.0.0.1:12345/sessions/sid-1"
+
+    for bad in (0, -5.0, float("nan"), float("inf"), float("-inf"), False, True):
+        with pytest.raises(ValueError, match="session_request_timeout"):
+            OpenAIEndpointTracer(router_url="http://127.0.0.1:12345", session_id="sid-bad", request_timeout=bad)
+        with pytest.raises(ValueError, match="session_request_timeout"):
+            await OpenAIEndpointTracer.create(make_args(bad))
+
+    # None of the invalid create() attempts allocated or leaked a remote session.
+    assert len(created_sessions) == 1
+    assert len(seen_timeouts) == 2

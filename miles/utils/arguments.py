@@ -1326,6 +1326,14 @@ def _validate_session_fit_max_seq_len(args: argparse.Namespace) -> None:
         raise ValueError("--session-fit-max-seq-len requires --use-session-server v2 and --max-seq-len")
 
 
+def _validate_session_request_timeout(args: argparse.Namespace) -> None:
+    if not (math.isfinite(args.session_request_timeout) and args.session_request_timeout > 0):
+        raise ValueError(
+            f"--session-request-timeout must be a finite positive number of seconds, "
+            f"got {args.session_request_timeout!r}"
+        )
+
+
 def _check_stop_token_replace_streaming_session(args: argparse.Namespace, *, sglang: SglangConfig) -> None:
     if args.allow_stop_token_replace and sglang.common_value("enable_streaming_session"):
         raise ValueError(
@@ -1622,6 +1630,7 @@ def miles_validate_args(args):
     args.allow_stop_token_replace = _resolve_allow_stop_token_replace(args)
     args.allow_truncated_continuation = _resolve_allow_truncated_continuation(args)
     _validate_session_fit_max_seq_len(args)
+    _validate_session_request_timeout(args)
     if args.session_server_auth_token_file:
         args.session_server_auth = True
     if args.session_server_auth and not args.use_session_server:
