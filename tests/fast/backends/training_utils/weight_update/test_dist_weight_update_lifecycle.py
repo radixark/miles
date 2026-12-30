@@ -92,6 +92,7 @@ def _make_updater(
     weight_update_ft: bool = False,
     placement: WeightUpdatePlacement | None = None,
     yields_rank_local_experts: bool = False,
+    accepts_regrouped_experts: bool = False,
     **config_overrides,
 ) -> WeightUpdater:
     begin_sync_versions: list[int] = []
@@ -116,6 +117,7 @@ def _make_updater(
         required_placement=MagicMock(),
         supports_lora=False,
         yields_rank_local_experts=False,
+        accepts_regrouped_experts=accepts_regrouped_experts,
         iteration_options=lambda *a, **k: {},
         begin_sync=begin_sync,
         begin_sync_versions=begin_sync_versions,
@@ -129,6 +131,7 @@ def _make_updater(
         yields_rank_local_experts=yields_rank_local_experts,
     )
     iterator.iter_hf_weights.return_value = iter([])
+    iterator.factory_kwargs = None
     args = TrainerConfig.model_construct(
         pause_generation_mode=pause_generation_mode,
         check_lora_weight_equal=False,
@@ -145,10 +148,19 @@ def _make_updater(
             weights_getter=lambda: {},
             model_name="qwen",
             quantization_config=None,
-            iterator_factory=lambda *a, **k: iterator,
+            iterator_factory=lambda *a, **k: (setattr(iterator, "factory_kwargs", k), iterator)[1],
             parallel_state=MagicMock(),
             is_lora=False,
         )
+
+
+def test_the_iterator_learns_whether_the_protocol_accepts_regrouped_experts():
+    """The torchtitan iterator regroups row-sharded experts only for a protocol that declares it reads the blocks;
+    a protocol that does not gets the iterator's refusal. Other factories never see the keyword."""
+    updater = _make_updater(_make_engines([]), accepts_regrouped_experts=True)
+    assert updater._hf_weight_iterator.factory_kwargs["accepts_regrouped_experts"] is True
+    updater = _make_updater(_make_engines([]))
+    assert "accepts_regrouped_experts" not in updater._hf_weight_iterator.factory_kwargs
 
 
 def _run(

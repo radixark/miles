@@ -13,7 +13,7 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
-from miles.backends.torchtitan_utils import lora_names
+from miles.backends.torchtitan_utils import lora_names, row_regroup
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
 from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import (
@@ -43,6 +43,12 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             or None  # config-access-exempt: HF models without query LoRA omit q_lora_rank
         )
         self._owned_towers: set[str] | None = None
+        # HF name -> (number of experts, this rank's expert or None) for expert weights that FSDP shards by rows and
+        # this iterator regrouped to one whole expert per rank (row_regroup.py). A protocol that declares
+        # accepts_regrouped_experts reads it during the iteration that filled it: the mapping is cleared in place
+        # when the base weights start streaming and filled in place as they go, so the protocol may keep a reference
+        # taken in iteration_options. A protocol that does not declare it gets a refusal instead of these tensors.
+        self.regrouped_expert_blocks: dict[str, tuple[int, int | None]] = {}
 
     @property
     def checkpoint_tower_names(self) -> frozenset[str]:
@@ -56,6 +62,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
     def _iter_hf_param_units(self, weights, *, materialize, include_checkpoint_towers: bool = True):
         owned_towers: set[str] | None = set() if self._owned_towers is None else None
         engine_size = self.args.rollout_num_gpus_per_engine if self.yields_rank_local_experts else None
+        self.regrouped_expert_blocks.clear()
         for name, tensor in hf_weights(
             self.model,
             complete_across_pp=self.placement.gather_pp,
@@ -63,6 +70,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             engine_size=engine_size,
             engine_dtypes=self._engine_dtypes,
             gather_fsdp=self.placement.gather_fsdp,
+            regrouped_expert_blocks=self.regrouped_expert_blocks if self.accepts_regrouped_experts else None,
         ):
             if owned_towers is not None and is_tower_key(name):
                 owned_towers.add(name)
@@ -109,7 +117,11 @@ def hf_weights(
     engine_size: int | None = None,
     engine_dtypes: Mapping[str, torch.dtype] | None = None,
     gather_fsdp: bool = True,
+    regrouped_expert_blocks: dict[str, tuple[int, int | None]] | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
+    """The trainer's weights as HF tensors. With ``gather_fsdp=False`` an expert weight that FSDP shards by rows goes
+    out as one whole expert per rank, recorded in ``regrouped_expert_blocks`` (see row_regroup.py); ``None`` refuses
+    such weights, since a protocol that does not expect the regrouping would send the rows as replicated tensors."""
     # FSDP2 CPU offload keeps the shards on the host; gather_full_param moves one tensor at a time
     offloaded = (
         not trainer.config.training.enable_cpu_offload
@@ -126,6 +138,7 @@ def hf_weights(
             engine_size=engine_size,
             engine_dtypes=engine_dtypes,
             gather_fsdp=gather_fsdp,
+            regrouped_expert_blocks=regrouped_expert_blocks,
         )
     finally:
         if offloaded:
@@ -180,6 +193,7 @@ def _hf_weights_on_device(
     engine_size: int | None = None,
     engine_dtypes: Mapping[str, torch.dtype] | None = None,
     gather_fsdp: bool = True,
+    regrouped_expert_blocks: dict[str, tuple[int, int | None]] | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     sd_adapter = _state_dict_adapter(trainer)
     state = {
@@ -193,7 +207,21 @@ def _hf_weights_on_device(
         yield from sorted(sd_adapter.to_hf(dense).items())
         # per-expert adapters emit disjoint keys per rank without gathering
         split_experts = adapter_splits_experts_per_rank(sd_adapter)
-        for key in sorted(k for k in state if _GROUPED_EXPERTS in k):
+        expert_keys = sorted(k for k in state if _GROUPED_EXPERTS in k)
+        row_sharded = [key for key in expert_keys if row_regroup.is_row_sharded(state[key])]
+        if row_sharded:
+            if regrouped_expert_blocks is None:
+                raise NotImplementedError(
+                    f"{len(row_sharded)} expert weights ({row_sharded[0]} {state[row_sharded[0]].placements} over "
+                    f"mesh {tuple(state[row_sharded[0]].device_mesh.shape)}) are sharded by rows: more FSDP shards "
+                    "than experts. Sending them needs a weight transfer protocol that declares "
+                    "accepts_regrouped_experts and reads the iterator's regrouped_expert_blocks"
+                )
+            yield from _row_sharded_experts(
+                sd_adapter, state, expert_keys, device=device, blocks=regrouped_expert_blocks
+            )
+            return
+        for key in expert_keys:
             weight = gather_full_param(state[key]) if split_experts else _on_device(state[key], device)
             yield from sorted(sd_adapter.to_hf({key: weight}).items())
         return
@@ -213,6 +241,39 @@ def _hf_weights_on_device(
     dist.all_gather_object(everyone, mine)
     for key in sorted(set().union(*everyone)):
         yield from layout.stream(sd_adapter.to_hf({key: gather_full_param(state[key])}) if key in state else {})
+
+
+def _row_sharded_experts(
+    sd_adapter, state, keys: list[str], *, device: torch.device, blocks: dict[str, tuple[int, int | None]]
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Experts that FSDP shards by rows (more ranks than experts), regrouped to whole experts (row_regroup.py).
+
+    Yields plain tensors ``[1, ...]`` (this rank's expert) or ``[0, ...]`` under the grouped HF names and records
+    each name's ``(num_experts, expert or None)`` in ``blocks`` for the protocol, which cannot read it off a plain
+    tensor."""
+    if adapter_splits_experts_per_rank(sd_adapter):
+        raise NotImplementedError(
+            f"{type(sd_adapter).__name__} splits routed experts per rank from the grouped weight it holds, which "
+            "row-sharded experts regrouped to one expert per rank are not"
+        )
+    owned: dict[str, torch.Tensor] = {}
+    found: set[tuple[int, int | None]] = set()
+    for key in keys:
+        if not row_regroup.is_row_sharded(state[key]):
+            raise NotImplementedError(f"{key} is not row-sharded while other expert weights are")
+        # one tensor at a time on the device: the gathered rows of a group's experts live only inside this call
+        experts, count, expert = row_regroup.whole_experts(_on_device(state[key], device))
+        owned[key] = experts
+        found.add((count, expert))
+    assert len(found) == 1, f"expert weights disagree on this rank's expert: {sorted(found, key=str)}"
+    ((count, expert),) = found
+    converted = sd_adapter.to_hf(owned)
+    assert len(converted) == len(owned) and not any(
+        isinstance(v, DTensor) for v in converted.values()
+    ), f"the adapter converted {list(owned)} to {list(converted)}, not one plain HF tensor per expert weight"
+    for name, tensor in sorted(converted.items()):
+        blocks[name] = (count, expert)
+        yield name, tensor
 
 
 def _local_experts(

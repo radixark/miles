@@ -2080,6 +2080,11 @@ def miles_validate_args(args):
             f"{protocol_class.__name__} declares yields_rank_local_experts=True, which is only implemented "
             f"by the torchtitan weight iterator, not {args.train_backend!r}."
         )
+    if protocol_class.accepts_regrouped_experts:
+        assert args.train_backend == "torchtitan", (
+            f"{protocol_class.__name__} declares accepts_regrouped_experts=True, which is only implemented "
+            f"by the torchtitan weight iterator, not {args.train_backend!r}."
+        )
     if protocol_class.validate_model_config.__func__ is not WeightTransferProtocol.validate_model_config.__func__:
         assert args.train_backend == "torchtitan", (
             f"{protocol_class.__name__} overrides validate_model_config, which is only called by "

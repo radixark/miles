@@ -55,6 +55,11 @@ class WeightTransferProtocol(ABC):
     supports_background_sync: ClassVar[bool] = False
     # Whether the HF weight iterator yields each trainer rank's local routed experts instead of gathering them.
     yields_rank_local_experts: ClassVar[bool] = False
+    # Whether send_bucket takes an expert weight that the trainer's FSDP shards by rows (more ranks than experts) as
+    # one whole expert per rank, under the grouped HF name, reading ``(num_experts, expert or None)`` for the name
+    # from the iterator's ``regrouped_expert_blocks`` mapping during the iteration that filled it. Without it the
+    # iterator refuses such weights.
+    accepts_regrouped_experts: ClassVar[bool] = False
     # --save-engine-weights-format values this protocol writes itself; "hf" (the update's own buckets) needs none.
     engine_weights_formats: ClassVar[tuple[str, ...]] = ()
     needs_base_resync_for_lora: bool = False
