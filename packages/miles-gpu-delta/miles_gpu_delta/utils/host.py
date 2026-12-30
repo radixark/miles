@@ -332,7 +332,9 @@ class HostArena(_MetadataMapping):
                     )
                 self.shared_capacity = prepared
             return
-        if not replace and (self.shared_allocation is None or self.shared_allocation.pin_attempted):
+        if not replace and (
+            self.shared_allocation is None or self.shared_allocation.registered or self.shared_allocation.pin_attempted
+        ):
             metrics["host_rank_mapping_reused"] = 1
             return
         if replace:
