@@ -2,7 +2,8 @@ import asyncio
 import logging
 import uuid
 from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from typing import Any
 
@@ -30,6 +31,10 @@ from miles.utils.processing_utils import load_processor, load_tokenizer
 from miles.utils.types import Sample, SampleLineage
 
 logger = logging.getLogger(__name__)
+
+
+class SampleAborted(Exception):
+    """Ends a sample the rollout's abort made pointless: miles returns it with ``Sample.Status.ABORTED``."""
 
 
 class GenerateState:
@@ -70,15 +75,61 @@ class GenerateState:
     def reset(self) -> None:
         self.aborted = False
 
+    @property
+    def aborted(self) -> bool:
+        return self._aborted.is_set()
+
+    @aborted.setter
+    def aborted(self, aborted: bool) -> None:
+        if aborted:
+            self._aborted.set()
+        else:
+            # A new event rather than a cleared one: nothing waits across a reset, and an event stays
+            # bound to the loop its waiters ran on.
+            self._aborted = asyncio.Event()
+
+    async def wait_aborted(self) -> None:
+        """Return once the rollout is aborted, for code that would otherwise poll ``aborted``."""
+        await self._aborted.wait()
+
+    @asynccontextmanager
+    async def cancel_on_abort(self) -> AsyncIterator[None]:
+        """Cancel the code inside once the rollout aborts, and end it with :class:`SampleAborted`.
+
+        As ``asyncio.timeout`` does with its deadline: only the cancellation this scope sent becomes
+        ``SampleAborted``. One the task received from anyone else stays a ``CancelledError``.
+        """
+        task = asyncio.current_task()
+        assert task is not None
+        canceller = asyncio.ensure_future(self._cancel_once_aborted(task))
+        try:
+            yield
+        except asyncio.CancelledError:
+            sent_by_this_scope = canceller.done() and not canceller.cancelled()
+            if sent_by_this_scope and task.uncancel() == 0:
+                raise SampleAborted from None
+            raise
+        finally:
+            canceller.cancel()
+
+    async def _cancel_once_aborted(self, task: asyncio.Task[Any]) -> None:
+        await self.wait_aborted()
+        task.cancel()
+
 
 async def run_sample(
     state: GenerateState, sample: Sample, sampling_params: dict[str, Any], evaluation: bool = False
 ) -> Sample | list[Sample]:
     """Generate and grade one sample, inside ``--custom-sample-context-path``'s context when one is set."""
-    if state.sample_context is None:
-        return await generate_and_rm(state, sample, sampling_params, evaluation=evaluation)
-    async with state.sample_context(state, sample, evaluation):
-        return await generate_and_rm(state, sample, sampling_params, evaluation=evaluation)
+    try:
+        if state.sample_context is None:
+            return await generate_and_rm(state, sample, sampling_params, evaluation=evaluation)
+        async with state.sample_context(state, sample, evaluation):
+            return await generate_and_rm(state, sample, sampling_params, evaluation=evaluation)
+    except SampleAborted:
+        # It ends as any other aborted sample, not as a failure of its group.
+        sample.status = Sample.Status.ABORTED
+        return sample
 
 
 async def generate_and_rm(

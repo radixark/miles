@@ -102,6 +102,22 @@ reward is computed. It exits when the sample is graded, fails or is cancelled. T
 function's `config_class` are in `state.args`. Under `--group-rm` the rewards are computed after every
 sample of the group has left its context.
 
+A training rollout aborts once it has its groups, and then only waits for the samples still pending,
+which it drops. A context whose sample would hold something expensive until then, such as a sandbox
+running a verifier, can end the sample at the abort by yielding inside `state.cancel_on_abort()`:
+
+```python
+@asynccontextmanager
+async def sample_context(state, sample, evaluation):
+    async with state.cancel_on_abort():
+        yield
+```
+
+Once the rollout aborts, the scope cancels the sample's task and ends it with `SampleAborted`, and miles
+returns the sample with `Sample.Status.ABORTED`, like one whose generation the engines aborted. Any other
+cancellation of the task stays a `CancelledError`, as without the scope. `await state.wait_aborted()`
+returns at the abort, for code that needs only the signal.
+
 **Default:** none. The legacy rollout (`MILES_USE_LEGACY_ROLLOUT_V1=1`) does not enter this context, and
 miles refuses the two together.
 
