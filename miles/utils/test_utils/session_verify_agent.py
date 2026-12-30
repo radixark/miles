@@ -363,6 +363,7 @@ class _Driver:
         self, messages, *, label, expected_status, refused_status=_REFUSED, cut_is_model_behavior=False
     ) -> dict | None:
         """Send a continuation the family decides; record its status and return the reply if it was accepted."""
+        exhausted = False
         for retry in range(_MAX_RESAMPLES + 1):
             kwargs = _with_retry_seed(self.request_kwargs, retry)
             status, response = await _chat_status(
@@ -371,12 +372,13 @@ class _Driver:
             if status != _ACCEPTED or response["choices"][0].get("finish_reason") != "length":
                 break
         else:
-            if not cut_is_model_behavior:
-                raise AssertionError(f"{label} exhausted {_MAX_RESAMPLES} resamples after finish_reason='length'")
-            # the server already answered the probe with its status; only the reply to continue from is missing
-            self.expectations.append({"step": label, "expected_status": expected_status, "actual_status": status})
-            raise _ModelBehaviorError(f"{label} exhausted {_MAX_RESAMPLES} resamples after finish_reason='length'")
+            exhausted = True
         self.expectations.append({"step": label, "expected_status": expected_status, "actual_status": status})
+        if exhausted:
+            # When cut_is_model_behavior is True, the server already answered the probe with its status;
+            # only the reply to continue from is missing.
+            error = _ModelBehaviorError if cut_is_model_behavior else AssertionError
+            raise error(f"{label} exhausted {_MAX_RESAMPLES} resamples after finish_reason='length'")
         return None if status != _ACCEPTED else self._accept(response["choices"][0]["message"])
 
     async def cut(self, messages, *, max_tokens: int, label, retry: int) -> dict | None:
@@ -448,7 +450,14 @@ async def _run_spec(driver: _Driver, fixed: FixedTemplate) -> None:
             continue
         probe = _PROBE_MESSAGES[role]
         expected = _ACCEPTED if role in fixed.roles_after_tool_call else _REFUSED
-        reply = await driver.probe([*messages, call, probe], label=next(steps), expected_status=expected)
+        # Synthetic continuations after an unanswered tool call can send reasoning models into a length loop;
+        # the probe's status is already recorded, so exhausting resamples stops the sample as unfinished.
+        reply = await driver.probe(
+            [*messages, call, probe],
+            label=next(steps),
+            expected_status=expected,
+            cut_is_model_behavior=True,
+        )
         driver.events.append(f"probe_{role}_after_tool_call")
         if reply is None:
             continue  # refused: the session still ends at `call`
@@ -471,7 +480,7 @@ async def _run_spec(driver: _Driver, fixed: FixedTemplate) -> None:
     driver.events.append("no_tool_call")
     expected = _ACCEPTED if "tool" in fixed.roles_after_no_tool_call else _REFUSED
     # A tool message that answers no call can send a model reasoning past the response limit on every resample;
-    # that is the model's doing, and every other turn still fails the run on it.
+    # that is the model's doing, while ordinary turns still fail the run on a length cut.
     reply = await driver.probe(
         [*messages, answer, _SENTINEL_TOOL_MESSAGE],
         label=next(steps),

@@ -303,6 +303,31 @@ def _cut_after_orphan_tool(session: _FakeSession, labels: set[str]):
     session.chat, session.chat_status = chat, chat_status
 
 
+def test_spec_rollout_is_unfinished_when_assistant_after_tool_call_probe_is_cut_every_time(monkeypatch):
+    """A synthetic continuation after a tool call still records its probe status when every resample is cut."""
+    session = _FakeSession("qwen36")
+    real_chat_status = session.chat_status
+
+    async def chat_status(client, base_url, messages, request_kwargs, *, label, refused_status=400):
+        status, reply = await real_chat_status(
+            client, base_url, messages, request_kwargs, label=label, refused_status=refused_status
+        )
+        if label == "assistant after tool call" and reply is not None:
+            reply = {"choices": [{"message": {"role": "assistant", "content": "thinking"}, "finish_reason": "length"}]}
+        return status, reply
+
+    session.chat_status = chat_status
+
+    result = _run(monkeypatch, session, SessionVerifyKind.SPEC, "qwen36")
+
+    assert result[UNFINISHED_KEY] == "assistant after tool call exhausted 4 resamples after finish_reason='length'"
+    assert result[EXPECTATIONS_KEY] == [
+        {"step": "user after tool call", "expected_status": 200, "actual_status": 200},
+        {"step": "assistant after tool call", "expected_status": 200, "actual_status": 200},
+    ]
+    assert "no_tool_call" not in result["driver_events"]
+
+
 def test_spec_rollout_is_unfinished_when_the_tool_after_no_tool_call_probe_is_cut_every_time(monkeypatch):
     """The probe's status is recorded; only the reply to continue from is missing, which is the model's doing."""
     session = _FakeSession("qwen3")
