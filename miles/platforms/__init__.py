@@ -34,6 +34,8 @@ class Platform:
     prefill_weight_versions = True
     # torch.compile(dynamic=True) works here; a platform without it runs dynamic-shape helpers eager
     dynamic_shapes = True
+    # the FSDP trainer scores its losses on padded rows of one length here: every new shape builds a device program
+    fsdp_padded_rows = False
     # NVML sees the devices, so each training rank is pinned to its GPU's NUMA node
     nvml_numa_affinity = True
     # gather's backward (scatter_add) is ordered with the collectives around it

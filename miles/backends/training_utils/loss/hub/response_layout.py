@@ -6,9 +6,10 @@ the layout's `sum_of_sample_mean`; only the layout knows which rows exist. The l
 
 - `PackedSlices`, on a platform with dynamic shapes: the rows are the responses, each sliced out of the packed
   logits and concatenated, `[sum(R)]` on this CP rank.
-- `PaddedRows`, on a platform without dynamic shapes with the torchtitan trainer. TorchTPU compiles every eager
-  op per input shape, and RL responses rarely repeat a length, so slicing compiles thousands of programs per
-  step. The rows are the `[T]` rows of the padded microbatch, which the trainer rounds to a few lengths:
+- `PaddedRows`, on a platform without dynamic shapes with the torchtitan trainer, or with FSDP where the platform
+  opts in (`Platform.fsdp_padded_rows`). Such a platform compiles every eager op per input shape, and
+  RL responses rarely repeat a length, so slicing compiles thousands of programs per step. The rows are the `[T]`
+  rows of the padded microbatch, which the trainer rounds to a few lengths:
   prompt and padding rows are masked out, and a per-row divisor reproduces the per-sample mean and its
   gradient. Per-sample tensors stay on the host and reach the device in one copy each; a forward-only pass
   copies its results back without waiting and reads them once, after its last microbatch.
@@ -61,7 +62,9 @@ _PADDED_ROWS_ADVANTAGE_ESTIMATORS = ("grpo", "reinforce_plus_plus", "reinforce_p
 # all-gathers the per-row results of the CP ranks' shares)
 _PADDED_ROWS_REQUIREMENTS: dict[str, Callable[[Namespace], bool]] = {
     "--qkv-format thd": lambda args: args.qkv_format == "thd",
-    "--pipeline-model-parallel-size 1": lambda args: args.pipeline_model_parallel_size == 1,
+    # FSDP has no pipeline parallelism, so no such option
+    "--pipeline-model-parallel-size 1": lambda args: args.train_backend == "fsdp"
+    or args.pipeline_model_parallel_size == 1,
     f"--advantage-estimator in {_PADDED_ROWS_ADVANTAGE_ESTIMATORS}": lambda args: args.advantage_estimator
     in _PADDED_ROWS_ADVANTAGE_ESTIMATORS,
 }
@@ -77,6 +80,9 @@ _UNSUPPORTED_FEATURES: dict[str, Callable[[Namespace], bool]] = {
     "--custom-pg-loss-reducer-function-path": lambda args: args.custom_pg_loss_reducer_function_path is not None,
     "--dump-details": lambda args: args.dump_details is not None,
     "multi-LoRA": is_multi_lora_enabled,
+    # on padded rows, true on-policy scoring is implemented only for the torchtitan trainer
+    "--true-on-policy-mode with --train-backend fsdp": lambda args: args.train_backend == "fsdp"
+    and args.true_on_policy_mode,
 }
 
 # fn(chunk logits [n, V], targets [n], per-row side input [n, ...] or None) -> named per-row results
@@ -151,12 +157,100 @@ class ResponseLayout(Protocol):
         """
 
 
+def fsdp_fixed_shapes(args: Namespace) -> bool:
+    """Whether this run is FSDP on a platform that opted in to its fixed-shape path (`Platform.fsdp_padded_rows`).
+    `dynamic_shapes = False` alone does not select the path."""
+    platform = platforms.current_platform
+    return not platform.dynamic_shapes and platform.fsdp_padded_rows and args.train_backend == "fsdp"
+
+
 def padded_rows_enabled(args: Namespace) -> bool:
-    """Whether losses run on `PaddedRows`: the torchtitan trainer pads every microbatch on such a platform."""
+    """Whether losses run on `PaddedRows`: torchtitan pads every microbatch on a platform without dynamic shapes, and
+    FSDP does where the platform opts in (`fsdp_fixed_shapes`)."""
     return (
         not platforms.current_platform.dynamic_shapes
-        and args.train_backend == "torchtitan"
+        and (args.train_backend == "torchtitan" or fsdp_fixed_shapes(args))
         and args.loss_type in _PADDED_ROWS_LOSS_TYPES
+    )
+
+
+def _fsdp_pads_to_one_length(args: Namespace) -> bool:
+    """Whether every FSDP microbatch within --max-tokens-per-gpu pads to one length, --data-pad-size-multiplier."""
+    return bool(
+        args.use_dynamic_batch_size
+        and args.max_tokens_per_gpu is not None
+        and args.data_pad_size_multiplier >= args.max_tokens_per_gpu
+    )
+
+
+# RowLogProb compiles one program per padded length, and torch._dynamo fails a step past its recompile limit
+_FSDP_ONE_LENGTH = "--use-dynamic-batch-size with --data-pad-size-multiplier >= --max-tokens-per-gpu"
+
+
+def _scores_with_row_log_prob(args: Namespace) -> bool:
+    """Whether `PaddedRows` scores with `RowLogProb`. True on-policy mode scores with its own op; RowLogProb has no
+    entropy gradient and needs the whole vocabulary on this rank."""
+    return not args.true_on_policy_mode and args.entropy_coef == 0 and get_parallel_state().tp.size == 1
+
+
+def checks_one_padded_length(args: Namespace) -> bool:
+    """Whether `check_one_padded_length` runs on this run's microbatches: FSDP on `PaddedRows` (a platform that
+    opts in) scoring with `RowLogProb` (--entropy-coef 0). It reads the platform first, so a run on a platform that
+    has not opted in reads no argument here."""
+    return fsdp_fixed_shapes(args) and padded_rows_enabled(args) and _scores_with_row_log_prob(args)
+
+
+def _one_padded_length_remedy(args: Namespace) -> str:
+    return (
+        f"FSDP's compiled log-prob op runs one padded length, --data-pad-size-multiplier "
+        f"{args.data_pad_size_multiplier}, and a sample longer than --max-tokens-per-gpu {args.max_tokens_per_gpu} "
+        "would compile another; raise both to at least the longest prompt plus --rollout-max-response-len, or drop "
+        "longer prompts with --rollout-max-prompt-len"
+    )
+
+
+def check_one_padded_length(args: Namespace, num_rows: int) -> None:
+    """Refuse an FSDP microbatch whose padded length is not --data-pad-size-multiplier, before RowLogProb compiles it.
+    `refuse_one_padded_length_on_every_rank` refuses it first, on every DP rank; this check is the backstop."""
+    if args.train_backend == "fsdp" and num_rows != args.data_pad_size_multiplier:
+        raise ValueError(
+            f"a padded microbatch of {num_rows} rows on {platforms.current_platform.device_type}: "
+            f"{_one_padded_length_remedy(args)}"
+        )
+
+
+def refuse_one_padded_length_on_every_rank(
+    args: Namespace,
+    microbatches: Sequence[Sequence[Sequence[int]]],
+    all_reduce_max: Callable[[list[int]], list[int]],
+) -> None:
+    """Refuse on every DP rank, before any forward, the microbatches `check_one_padded_length` would refuse.
+    `microbatches[step]` holds the sample lengths of each microbatch this rank scheduled for the step;
+    `all_reduce_max` reduces one flag per step over the DP ranks, so every rank must call this function."""
+    # miles.utils.data imports ray, which the loss hub must import without
+    from miles.utils.data import padded_token_count
+
+    pad = args.data_pad_size_multiplier
+    local = [
+        (step, lengths)
+        for step, step_microbatches in enumerate(microbatches)
+        for lengths in step_microbatches
+        if padded_token_count(sum(lengths), pad) != pad
+    ]
+    flagged = {step for step, _ in local}
+    flags = all_reduce_max([int(step in flagged) for step in range(len(microbatches))])
+    refused = [step for step, flag in enumerate(flags) if flag]
+    if not refused:
+        return
+    seen = "; ".join(
+        f"step {step}: samples of {list(lengths)} tokens, {sum(lengths)} in all, padded to "
+        f"{padded_token_count(sum(lengths), pad)} rows"
+        for step, lengths in local
+    )
+    raise ValueError(
+        f"a padded microbatch longer than {pad} rows in steps {refused} on a DP rank on "
+        f"{platforms.current_platform.device_type}, refused on every rank before the forwards (this rank: "
+        f"{seen or 'none'}): {_one_padded_length_remedy(args)}"
     )
 
 
@@ -165,9 +259,12 @@ def validate_response_layout_args(args: Namespace) -> None:
 
     The per-sample path it would otherwise need compiles a program per response length on such a platform,
     so the run would be impractically slow rather than wrong. A loss not written on the layout takes that
-    path, which is only warned about.
+    path, which is only warned about. FSDP with --entropy-coef 0 needs one padded length (`_FSDP_ONE_LENGTH`);
+    FSDP on a platform that has not opted in (`fsdp_fixed_shapes`) is not checked.
     """
     if platforms.current_platform.dynamic_shapes:
+        return
+    if args.train_backend == "fsdp" and not fsdp_fixed_shapes(args):
         return
     if not padded_rows_enabled(args):
         logger.warning(
@@ -177,7 +274,10 @@ def validate_response_layout_args(args: Namespace) -> None:
         )
         return
     problems = []
-    if missing := [name for name, met in _PADDED_ROWS_REQUIREMENTS.items() if not met(args)]:
+    missing = [name for name, met in _PADDED_ROWS_REQUIREMENTS.items() if not met(args)]
+    if args.train_backend == "fsdp" and args.entropy_coef == 0 and not _fsdp_pads_to_one_length(args):
+        missing.append(f"{_FSDP_ONE_LENGTH} (one padded length for the compiled log-prob op)")
+    if missing:
         problems.append(f"needs {', '.join(missing)}")
     if unsupported := [name for name, enabled in _UNSUPPORTED_FEATURES.items() if enabled(args)]:
         problems.append(f"does not implement {', '.join(unsupported)}")
@@ -438,8 +538,8 @@ class PaddedRows:
         if self.args.true_on_policy_mode:
             return self._true_on_policy_score(logits.squeeze(0), with_entropy=with_entropy)
         targets = self._targets[self._local_rows]
-        # RowLogProb has no entropy gradient and needs the whole vocabulary on this rank.
-        if self.args.entropy_coef == 0 and get_parallel_state().tp.size == 1:
+        if _scores_with_row_log_prob(self.args):
+            check_one_padded_length(self.args, self.num_rows)
             log_probs, entropy = RowLogProb.apply(
                 logits.squeeze(0), targets, self.args.rollout_temperature, with_entropy
             )

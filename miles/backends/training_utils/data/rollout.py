@@ -1,3 +1,4 @@
+import itertools
 import logging
 from argparse import Namespace
 from collections.abc import Sequence
@@ -21,6 +22,11 @@ from miles.backends.training_utils.data.token_space_media_process import (
     compute_multimodal_train_inputs,
     resolved_mrope_position_ids,
     resolved_multimodal_train_inputs,
+)
+from miles.backends.training_utils.loss.hub.response_layout import (
+    checks_one_padded_length,
+    fsdp_fixed_shapes,
+    refuse_one_padded_length_on_every_rank,
 )
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
@@ -661,8 +667,8 @@ def get_data_iterator(
 
         num_microbatches = torch.tensor(num_microbatches, dtype=torch.int, device=current_platform.current_device())
         GeneralPGUtil.create(dp_group).all_reduce(num_microbatches, dp_group, op=dist.ReduceOp.MAX)
-        if max_samples_per_microbatch is not None:
-            num_microbatches = _agree_on_counts_within_sample_cap(
+        if max_samples_per_microbatch is not None or fsdp_fixed_shapes(args):
+            num_microbatches = _agree_on_counts_within_caps(
                 num_microbatches, step_lengths, max_tokens, max_samples_per_microbatch, dp_group
             )
 
@@ -696,6 +702,24 @@ def get_data_iterator(
 
         assert len(set(sum(micro_batch_indices, []))) == num_local_samples
 
+        if checks_one_padded_length(args):
+            # the loss's check raises on one rank after a forward, and its peers stall: refuse here on every rank first
+            def all_reduce_max(flags: list[int]) -> list[int]:
+                t = torch.tensor(flags, dtype=torch.int, device=current_platform.current_device())
+                GeneralPGUtil.create(dp_group).all_reduce(t, dp_group, op=dist.ReduceOp.MAX)
+                return t.tolist()
+
+            bounds = list(itertools.accumulate(num_microbatches, initial=0))
+            lengths = rollout_data["total_lengths"]
+            refuse_one_padded_length_on_every_rank(
+                args,
+                [
+                    [[lengths[k] for k in partition] for partition in micro_batch_indices[first:last]]
+                    for first, last in itertools.pairwise(bounds)
+                ],
+                all_reduce_max,
+            )
+
         data_iterator = _generate_data_iterator(rollout_data, None, micro_batch_indices)
 
     return (
@@ -721,11 +745,12 @@ def _num_microbatches_within_cap(
     return num
 
 
-def _agree_on_counts_within_sample_cap(
-    counts: torch.Tensor, step_lengths: list[list[int]], max_tokens: int, max_samples: int, dp_group
+def _agree_on_counts_within_caps(
+    counts: torch.Tensor, step_lengths: list[list[int]], max_tokens: int, max_samples: int | None, dp_group
 ) -> torch.Tensor:
     """DP ranks run each step's largest count, and the balanced partition at a count above a rank's own can still
-    put more than `max_samples` samples in one microbatch: raise the counts until every rank fits at them."""
+    put more than `max_tokens` tokens, or more than `max_samples` samples, in one microbatch: raise the counts until
+    every rank fits at them. Every rank runs the same rounds: each ends on one all-reduced value."""
     while True:
         fitting = torch.tensor(
             [

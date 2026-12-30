@@ -142,6 +142,22 @@ def test_the_degree_one_axes_get_their_own_single_rank_group():
     assert (state.intra_dp.rank, state.intra_dp.size) == (3, 4)
 
 
+def test_the_fsdp_dp_group_carries_the_gloo_group_padded_rows_whitens_over():
+    """PaddedRows keeps the advantage values on the host and normalizes them over effective_dp's gloo group."""
+    gloo_group = object()
+    with (
+        patch(f"{_FSDP_PARALLEL_MODULE}.dist") as dist,
+        patch(f"{_FSDP_PARALLEL_MODULE}.build_fsdp_meshes", return_value={"dp": MagicMock(), "fsdp": MagicMock()}),
+        patch(f"{_FSDP_PARALLEL_MODULE}.get_gloo_group", return_value=gloo_group),
+        patch.object(GroupInfo, "_verify_group", lambda self, group, name: None),
+    ):
+        dist.get_world_size.return_value = 4
+        dist.get_rank.return_value = 3
+        state = parallel_module.create_fsdp_parallel_state(Namespace(backend=Namespace(dp_replicate_size=1)))
+    assert state.intra_dp.gloo_group is gloo_group
+    assert state.effective_dp.gloo_group is gloo_group
+
+
 class TestTrainParallelConfig:
     def test_live_cell_count_and_pipeline_layout_are_derived_after_reconfiguration(self) -> None:
         """The next config reflects three live cells and the current CP and VPP layout."""
