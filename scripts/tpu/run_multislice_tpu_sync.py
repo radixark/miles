@@ -3,7 +3,7 @@
 Runs independent physical TPU slices for the TorchTitan trainer (`--num-nodes` hosts, 8 TensorCores
 each) and SGLang-TorchTPU external rollout servers (`--rollout-hosts`, each running
 `8 // tp_size` engines). Weights move across slices over DCN via `--update-weight-transfer-mode
-tpu-sync` (`radixark/miles#5282` + `sgl-project/sglang-torchtpu#2731`) with zero full-model
+custom --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync` (`radixark/tpu-weight-sync`) with zero full-model
 All-Gather on the trainer and zero resident staging HBM during generation.
 
 Roles (run one command per host role; export the same `SGLANG_ADMIN_API_KEY` on every host):
@@ -752,7 +752,8 @@ def train(args: ScriptArgs) -> None:
         "--tpu-sync-release-staging-hbm" if args.tpu_sync_release_staging_hbm else "--no-tpu-sync-release-staging-hbm"
     )
     tpu_sync_args = (
-        "--update-weight-transfer-mode tpu-sync "
+        "--update-weight-transfer-mode custom "
+        "--custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync "
         f"--update-weight-engine-request-timeout {args.weight_update_timeout} "
         f"--update-weights-timeout {args.effective_update_weights_timeout} "
         f"--tpu-sync-parallelism {args.tpu_sync_parallelism} "

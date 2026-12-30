@@ -487,6 +487,13 @@ class TestNamespaceInterpolation:
         assert "infra.volumes[cluster-storage].mounts[1].subPath" in error
         assert "${NAMESPCE}" in error
 
+    def test_an_unknown_variable_in_the_shm_sub_path_is_refused(self):
+        """Left in place, two namespaces on one node would share the shm directory that each of them clears."""
+        error = render_run_error("--set", "infra.devShm.subPath=miles-${NAMESPCE}-runner-a")
+
+        assert "infra.devShm.subPath" in error
+        assert "${NAMESPCE}" in error
+
     def test_an_unknown_variable_in_the_runs_root_is_refused(self):
         """Every run writes its state and exit file here, so a directory shared by accident is a run lost."""
         error = render_run_error("--set", "infra.paths.runsRoot=/cluster-storage/${NAMESPCE}/data")
