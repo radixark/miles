@@ -116,6 +116,9 @@ class FakeInferenceController:
     async def prepare_eval(self) -> None:
         self.events.append("prepare_eval")
 
+    async def abort_update_weights(self) -> None:
+        self.events.append("abort_update_weights")
+
     async def check_weights(self, **kwargs: Any) -> None:
         self.check_weights_calls.append(kwargs)
         self.events.append("check_weights")

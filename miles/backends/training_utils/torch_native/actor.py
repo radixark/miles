@@ -207,6 +207,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self.weight_updater.wait_pending_sync()
         else:
             stage_metrics = self.weight_updater.complete_coordinated_sync(publish_result)
+            if publish_result.trainer_wait_s:
+                Timer().add("update_weights", publish_result.trainer_wait_s)
             if publish_result.status is not WeightUpdatePublishStatus.SUCCEEDED:
                 return
         if pending_verify is not None and self.args.ci_test:

@@ -542,7 +542,9 @@ class PendingWeightUpdate:
         trainer_model_id: str | None,
         coordinator: WeightUpdateCoordinator | None = None,
         publish_task: asyncio.Task[WeightUpdatePublishResult] | None = None,
+        foreground_since: float | None = None,
     ) -> None:
+        self._foreground_since = foreground_since
         self._args = args
         self._actor_model = actor_model
         self._rollout_executor = rollout_executor
@@ -628,6 +630,8 @@ class PendingWeightUpdate:
                 keep_update_lock=False,
             )
             raise NonRetryableError("No inference cell received the weights")
+        if self._foreground_since is not None:
+            publish_result = replace(publish_result, trainer_wait_s=time.monotonic() - self._foreground_since)
         try:
             stage_metrics = await self._actor_model.wait_pending_weight_update(publish_result=publish_result)
         except BaseException:
@@ -780,6 +784,7 @@ async def start_update_weights(
                 and args.check_weight_update_replay_dir is None
                 and coordinator.can_publish_in_background(output.pending_publish_payload)
             )
+            publish_started = time.monotonic()
             publish_task = asyncio.create_task(
                 coordinator.publish(
                     info,
@@ -828,6 +833,7 @@ async def start_update_weights(
             trainer_model_id=trainer_model_id,
             coordinator=coordinator,
             publish_task=publish_task,
+            foreground_since=None if run_in_background else publish_started,
         )
         try:
             if run_in_background:

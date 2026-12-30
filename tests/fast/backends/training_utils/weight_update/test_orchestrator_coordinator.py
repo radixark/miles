@@ -37,6 +37,7 @@ from miles.utils.audit_utils.event_logger.models import WeightUpdateResultEvent
 from miles.utils.multi_policy.utils import validate_multi_policy_args
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
 from miles.utils.retry_utils import NonRetryableError
+from miles.utils.timer import Timer
 from miles.utils.workers.rpc.common.metadata import collect_rpc_method_specs
 
 
@@ -324,8 +325,13 @@ def test_torch_native_actor_coordinated_lifecycle(monkeypatch: pytest.MonkeyPatc
     assert events[1] == ("set_ctx", ctx)
     assert events[2][0] == "prepare"
 
-    res = WeightUpdatePublishResult(status=WeightUpdatePublishStatus.SUCCEEDED, failed_cell_ids=("c0",))
+    res = WeightUpdatePublishResult(
+        status=WeightUpdatePublishStatus.SUCCEEDED, failed_cell_ids=("c0",), trainer_wait_s=1.5
+    )
+    staged_s = Timer().timers["update_weights"]
     assert actor.wait_pending_weight_update(publish_result=res) == {"stage_s": 0.25}
+    # perf/update_weights_time keeps covering the whole wait of a foreground update, not only staging.
+    assert Timer().timers["update_weights"] == pytest.approx(staged_s + 1.5)
     assert actor._published_weight_version == 3
     assert ("complete", res) in events
     assert ("verify", ["engine-c1"], 3) in events
@@ -459,6 +465,36 @@ async def test_cancelling_blocking_update_cannot_leave_a_late_commit(cancel_at):
     controller.abort_update_weights.assert_awaited_once()
     controller.end_update_weights.assert_not_awaited()
     executor.set_weight_version.assert_not_awaited()
+
+
+@pytest.mark.parametrize("background", [False, True])
+async def test_only_a_foreground_publish_counts_as_trainer_wait(background: bool):
+    coord = _DummyCoordinator(can_bg=True)
+
+    async def publish(*_args):
+        await asyncio.sleep(0.05)
+        return WeightUpdatePublishResult()
+
+    coord.publish_fn = publish
+    actor = SimpleNamespace(
+        update_weights=AsyncMock(
+            return_value=WeightUpdateOutput(
+                weight_version=1, failed_cell_ids=(), pending_weight_update=True, pending_publish_payload={}
+            )
+        ),
+        wait_pending_weight_update=AsyncMock(return_value=None),
+    )
+    controller = SimpleNamespace(
+        start_update_weights=AsyncMock(return_value=_make_info()), end_update_weights=AsyncMock(return_value=[])
+    )
+    executor = SimpleNamespace(set_weight_version=AsyncMock())
+    pending = await start_update_weights(
+        _base_orchestrator_args(), actor, executor, controller, coordinator=coord, allow_overlap=background
+    )
+    if background:
+        await pending.settle()
+    wait_s = actor.wait_pending_weight_update.await_args.kwargs["publish_result"].trainer_wait_s
+    assert wait_s == 0.0 if background else wait_s >= 0.05
 
 
 async def test_start_update_weights_coordinated_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -691,7 +727,7 @@ async def test_train_and_train_async_close_coordinator_after_settle(monkeypatch:
     monkeypatch.setattr(train_driver, "remove_rollout_data_refs", lambda *_a, **_kw: None)
     await with_disposer(train_driver.train, ArgvOrchestratorStartupInfo(args=args, all_args=args))
     assert calls == [(None, coord, None)]
-    assert "coord_close" in events
+    assert events.index("coord_close") < events.index("abort_update_weights")
 
     events.clear()
     calls.clear()
@@ -724,4 +760,4 @@ async def test_train_and_train_async_close_coordinator_after_settle(monkeypatch:
     monkeypatch.setattr(placement_group_mod, "start_api_server", lambda **_kw: None)
     await with_disposer(train_async_driver.train, ArgvOrchestratorStartupInfo(args=async_args, all_args=async_args))
     assert calls == [(None, coord2, None), (0, coord2, True)]
-    assert events.index("pending_settle") < events.index("coord_close")
+    assert events.index("pending_settle") < events.index("coord_close") < events.index("abort_update_weights")

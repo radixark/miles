@@ -94,7 +94,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     disposer.add(rollout_executor)
     weight_update_coordinator = create_weight_update_coordinator(args)
     if weight_update_coordinator is not None:
-        disposer.add(weight_update_coordinator.close)
+        # A publish cut off by a cancel or its deadline keeps the engine lock, which dispose() below waits for.
+        disposer.add(inference_controller.abort_update_weights, weight_update_coordinator.close)
     coordinator_kwargs = {"coordinator": weight_update_coordinator} if weight_update_coordinator is not None else {}
     maybe_start_mini_ft_controller(args)
 

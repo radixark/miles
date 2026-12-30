@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -46,6 +46,8 @@ class WeightUpdatePublishResult:
     status: WeightUpdatePublishStatus = WeightUpdatePublishStatus.SUCCEEDED
     failed_cell_ids: tuple[str, ...] = ()
     metrics: tuple[tuple[str, float], ...] = ()
+    # Seconds the trainers waited for a foreground publish, which perf/update_weights_time must still include.
+    trainer_wait_s: float = field(default=0.0, compare=False)
 
 
 class WeightUpdateCoordinator(ABC):
