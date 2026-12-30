@@ -374,6 +374,7 @@ _AGENT_KWARGS = dict(
     agent_prompt_data="/root/datasets/agent/messages.jsonl",
     use_session_server="v1",
     tito_model="qwen35",
+    extra_args="--custom-rm-path my_agent.reward",
 )
 _MATH_ONLY_FLAGS = ("--label-key", "--apply-chat-template ", "--rm-type", "--reward-key", "--rollout-max-prompt-len")
 _AGENT_ONLY_FLAGS = ("--custom-agent-function-path", "--use-session-server", "--tito-model", "--max-seq-len")
@@ -392,8 +393,7 @@ def test_agent_run_train_command(monkeypatch: pytest.MonkeyPatch) -> None:
     submit = _train_submit(
         launcher,
         rec,
-        **_AGENT_KWARGS,
-        extra_args="--custom-rm-path my_agent.reward --custom-agent-function-mode inline",
+        **{**_AGENT_KWARGS, "extra_args": "--custom-rm-path my_agent.reward --custom-agent-function-mode inline"},
         extra_env_vars='{"MY_AGENT_ENDPOINT": "http://10.0.2.1:8000"}',
     )
     assert "--prompt-data /root/datasets/agent/messages.jsonl --input-key messages " in submit
@@ -506,6 +506,8 @@ def test_agent_validation_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
         launcher.ScriptArgs(use_session_server="v2")
     with pytest.raises(ValueError, match="^--agent-prompt-data, --use-session-server requires"):
         launcher.ScriptArgs(**without("custom_agent_function_path"))
+    with pytest.raises(ValueError, match="needs a reward: --custom-rm-path or --rm-type in --extra-args"):
+        launcher.ScriptArgs(**{**_AGENT_KWARGS, "extra_args": "--num-rollout 3"})
     with pytest.raises(ValueError, match="--tito-model 'qwen35-typo': expected one of"):
         launcher.ScriptArgs(tito_model="qwen35-typo")
     with pytest.raises(ValueError, match="--use-session-server 'v3': expected v1 or v2"):

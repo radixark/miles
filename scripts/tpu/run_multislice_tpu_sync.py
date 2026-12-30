@@ -447,6 +447,12 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             return
         if missing := [flag for flag, value in partners.items() if not value]:
             raise ValueError(f"--custom-agent-function-path requires {', '.join(missing)}")
+        # the agent argv drops the math recipe's --rm-type: without a reward flag miles fails at the first scored
+        # group, after the model and engines are up
+        if not any(flag in shlex.split(self.extra_args) for flag in ("--custom-rm-path", "--rm-type")):
+            raise ValueError(
+                "--custom-agent-function-path needs a reward: --custom-rm-path or --rm-type in --extra-args"
+            )
         if _RECIPES[self.recipe].enable_eval:
             raise ValueError(
                 f"--recipe {self.recipe} evaluates on a single-turn math set, which an agent run cannot answer; "
@@ -732,12 +738,12 @@ def _math_task_args(args: ScriptArgs) -> str:
 def _agent_task_args(args: ScriptArgs) -> str:
     """The prompts stay `messages` lists (no --apply-chat-template): the session server renders every turn."""
     return (
-        f"--prompt-data {args.agent_prompt_data} "
+        f"--prompt-data {shlex.quote(args.agent_prompt_data)} "
         "--input-key messages "
         """--apply-chat-template-kwargs '{"enable_thinking":false}' """
         "--rollout-shuffle "
         f"--custom-generate-function-path {_AGENT_GENERATE_FUNCTION} "
-        f"--custom-agent-function-path {args.custom_agent_function_path} "
+        f"--custom-agent-function-path {shlex.quote(args.custom_agent_function_path)} "
         f"--use-session-server {args.use_session_server} "
         f"--tito-model {args.tito_model} "
     )
