@@ -1098,6 +1098,7 @@ def test_dsv41_fused_q_kv_a_binds_block32_scales_and_rejects_unaligned_rows(monk
     fp8_mod = ModuleType("sglang.srt.layers.quantization.fp8")
     fp8_mod.Fp8LinearMethod = Fp8LinearMethod
     monkeypatch.setitem(sys.modules, "sglang.srt.layers.quantization.fp8", fp8_mod)
+    monkeypatch.setattr(deepseek_v4, "_classes", lambda: {"ReplicatedLinear": ReplicatedLinear})
 
     def _run_bind(q_rows, kv_rows):
         fused = ReplicatedLinear(q_rows + kv_rows, 64)
