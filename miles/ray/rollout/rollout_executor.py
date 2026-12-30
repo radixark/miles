@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import time
 from collections import defaultdict
@@ -26,8 +27,10 @@ from miles.ray.rollout.train_data_conversion import (
 )
 from miles.ray.specs.inference import inference_controller_worker_name
 from miles.rollout.base_types import (
+    BaseRolloutFn,
     RolloutFnConstructorInput,
     RolloutFnEvalInput,
+    RolloutFnEvalOutput,
     RolloutFnTrainInput,
     call_rollout_fn,
 )
@@ -374,7 +377,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         await self._refresh_inference_runtime_mut_state()
         with timer("eval_rollout"):
             if not self.use_legacy_rollout_v1:
-                result = await maybe_await(self.eval_generate_rollout(RolloutFnEvalInput(rollout_id=rollout_id)))
+                result = await _call_eval_fn(self.eval_generate_rollout, RolloutFnEvalInput(rollout_id=rollout_id))
             else:
                 fn_args = _compute_rollout_function_config(self.args, self.args.eval_function_path)
                 result = await asyncio.to_thread(
@@ -426,7 +429,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                 eval_input = RolloutFnEvalInput(
                     rollout_id=rollout_id, weight_version=version, hf_dir=hf_dir, generate_state=state
                 )
-                result = await maybe_await(self.eval_generate_rollout(eval_input))
+                result = await _call_eval_fn(self.eval_generate_rollout, eval_input)
             except EvalSkip as e:
                 return self.report_eval_skip(rollout_id, e.reason)
 
@@ -624,6 +627,13 @@ def _compute_rollout_function_config(args: BaseLeafConfig, function: CustomFunct
             *args.rollout_dataset_functions.values(),
         ),
     )
+
+
+async def _call_eval_fn(fn: BaseRolloutFn, input: RolloutFnEvalInput) -> RolloutFnEvalOutput:
+    """Run a synchronous eval function off the loop, which has to keep serving get() during a snapshot eval."""
+    if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__):
+        return await fn(input)
+    return await maybe_await(await asyncio.to_thread(fn, input))
 
 
 def _single_or_none(xs: Iterable[_T]) -> _T | None:

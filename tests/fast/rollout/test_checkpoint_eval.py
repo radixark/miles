@@ -4,6 +4,7 @@ from tests.fast.fixtures.args_fixtures import sglang_router_args
 register_cpu_ci(est_time=10, suite="stage-b-cpu", labels=["eval"])
 
 import asyncio
+import threading
 from argparse import Namespace
 from types import SimpleNamespace
 
@@ -258,6 +259,25 @@ def test_report_eval_skip_fails_ci_after_logging(controller_env, reason):
         mgr.report_eval_skip(5, reason)
 
     assert controller_env.logged["skip"] == (5, reason)
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+async def test_a_synchronous_eval_fn_leaves_the_loop_free(controller_env, snapshot):
+    """The executor serves get() on the same loop, so a blocking eval must not hold it."""
+    loop_ran = threading.Event()
+    seen = []
+
+    def eval_fn(_input):
+        seen.append(loop_ran.wait(timeout=10))
+        return RolloutFnEvalOutput(data={})
+
+    mgr = make_manager(make_args(hf_checkpoint="/base", eval_num_gpus=0), eval_fn=eval_fn)
+    mgr.args.eval_uses_snapshots = snapshot
+    asyncio.get_running_loop().call_later(0.05, loop_ran.set)
+
+    await mgr.eval(5, hf_dir="/snapshot", require_marker=False)
+
+    assert seen == [True]
 
 
 async def test_eval_shared_path_shape_unchanged(controller_env, monkeypatch):
