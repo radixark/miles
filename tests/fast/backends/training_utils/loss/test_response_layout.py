@@ -244,6 +244,26 @@ def test_row_log_prob_matches_log_softmax(monkeypatch, temperature, max_gather_e
     torch.testing.assert_close(got_grad.float(), logits.grad.float(), atol=1e-6, rtol=0)
 
 
+def test_the_gather_limit_decides_how_many_gathers_the_rows_take(monkeypatch):
+    """The values are the same either way, so count the gathers: rows per gather = limit // vocab, at least one."""
+    seen: list[int] = []
+    gather = torch.Tensor.gather
+
+    def counting_gather(self, *args, **kwargs):
+        seen.append(self.size(0))
+        return gather(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "gather", counting_gather)
+    logits = torch.randn(PADDED_ROWS, VOCAB).to(torch.bfloat16)
+    targets = torch.randint(0, VOCAB, (PADDED_ROWS,))
+    for limit, rows_per_gather in ((None, PADDED_ROWS), (3 * VOCAB, 3), (VOCAB - 1, 1)):
+        monkeypatch.setattr(row_log_prob.current_platform, "max_gather_elements", limit)
+        seen.clear()
+        got = row_log_prob._gather_targets(logits, targets)
+        assert torch.equal(got, logits[torch.arange(PADDED_ROWS), targets])
+        assert seen == [len(chunk) for chunk in torch.arange(PADDED_ROWS).split(rows_per_gather)], limit
+
+
 def test_unbiased_kl_keeps_tokens_outside_the_loss_mask_out_of_the_gradient():
     """A token outside the loss mask may carry any old log-prob; where exp(log_probs - old_log_probs) overflows
     there, the masked-out KL must not turn the logits' gradient into 0 * inf = NaN."""
