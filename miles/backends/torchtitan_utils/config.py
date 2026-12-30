@@ -20,7 +20,7 @@ from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import ContextParallelTransform, TokenDispatcherTransform
 from torchtitan.config.transform.apply import transform_model_config_
-from torchtitan.distributed.activation_remat import ActivationRematConfig
+from torchtitan.distributed.activation_remat import ActivationRematConfig, FullActivationRematConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base import BaseModel
@@ -52,6 +52,7 @@ from miles.backends.training_utils.weight_update.protocol import (
     get_weight_transfer_protocol_class,
     resolve_weight_transfer_protocol_args,
 )
+from miles.platforms import current_platform
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.hf_utils.config import load_hf_config
 
@@ -343,8 +344,17 @@ class FullRematKeepingUlyssesAttention(ActivationRematConfig):
         kept = [block for block in blocks if any(isinstance(module, ulysses) for module in block.modules())]
         for block in kept:
             block.configure_remat_regions(["*.inner_attention"], self.recompute_regions)
-        if kept:
-            logger.info("remat: %d of %d blocks retain their Ulysses attention region", len(kept), len(blocks))
+        # logged at every CP degree: a CP 1 run (nothing retained) and a CP > 1 run do not share a remat policy
+        logger.info(
+            "remat: %d of %d blocks retain their Ulysses attention region (*.inner_attention)", len(kept), len(blocks)
+        )
+
+
+def _full_remat_config() -> ActivationRematConfig:
+    # the TPU flash kernel's replay is the one region full remat cannot replay; every other platform replays all
+    if current_platform.titan_cp_retains_flash_attention:
+        return FullRematKeepingUlyssesAttention()
+    return FullActivationRematConfig()
 
 
 def _check_heads_divide_across_cp(model: BaseModel.Config, *, cp: int, tp: int) -> bool:
@@ -843,7 +853,7 @@ def build_trainer_config(
         ),
         optim=_optim_config(args),
         checkpointer=_checkpointer_config(args, dump_subdir=dump_subdir, with_lora=with_lora),
-        activation_remat=FullRematKeepingUlyssesAttention() if args.backend.gradient_checkpointing else None,
+        activation_remat=_full_remat_config() if args.backend.gradient_checkpointing else None,
         loss=RLLossAdapter.Config(),
         debug=DebugConfig(seed=args.backend.seed, distinct_seed_mesh_axes=["pp", "dp_shard"]),
     )
