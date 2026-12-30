@@ -6,15 +6,10 @@ import pytest
 import torch
 from tests.fast.backends.training_utils.reference_trie_attention import reference_attention, reference_trie_attention
 
-from miles.backends.training_utils.data.trie_packing import (
-    MediaItem,
-    build_trie_layout,
-    trie_media_inputs,
-    trie_packing_keys,
-    trie_replay_rows,
-)
-from miles.utils.token_trie_builder import TokenTrieBuilder
-from miles.utils.trie_packing import pack_trie_bins
+from miles.backends.training_utils.data.trie.layout import build_trie_layout, trie_replay_rows
+from miles.backends.training_utils.data.trie.media import MediaItem, trie_media_inputs, trie_packing_keys
+from miles.utils.trie.builder import TokenTrieBuilder
+from miles.utils.trie.pack import pack_trie_bins
 
 
 def _samples(seed: int) -> list[list[int]]:

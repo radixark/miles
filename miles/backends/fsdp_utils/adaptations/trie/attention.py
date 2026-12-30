@@ -21,9 +21,9 @@ import torch
 from transformers import AttentionInterface, PretrainedConfig
 from transformers.masking_utils import AttentionMaskInterface, flash_attention_mask
 
-from miles.backends.fsdp_utils.adaptations.trie_gather import TrieChains, gather_rows, trie_chains
-from miles.backends.fsdp_utils.adaptations.trie_linear_attention import TrieLinearSchedule
-from miles.backends.training_utils.data.trie_packing import TriePackedLayout
+from miles.backends.fsdp_utils.adaptations.trie.gather import TrieChains, gather_rows, trie_chains
+from miles.backends.fsdp_utils.adaptations.trie.linear_attention import TrieLinearSchedule
+from miles.backends.training_utils.data.trie.layout import TriePackedLayout
 
 TRIE_ATTENTION = "miles_trie"
 

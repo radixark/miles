@@ -2,7 +2,7 @@
 
 import pytest
 
-from miles.utils.compressed_trie import CompressedTrie, CompressedTrieSegment
+from miles.utils.trie.compressed import CompressedTrie, CompressedTrieSegment
 
 
 @pytest.mark.parametrize(

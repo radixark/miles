@@ -7,8 +7,8 @@ from collections import Counter
 
 import pytest
 
-from miles.utils.compressed_trie import CompressedTrieSegment, TriePackedSequences
-from miles.utils.token_trie_builder import TokenTrieBuilder, _common_prefix_end
+from miles.utils.trie.compressed import CompressedTrieSegment, TriePackedSequences
+from miles.utils.trie.builder import TokenTrieBuilder, _common_prefix_end
 
 
 def _read_back(packed: TriePackedSequences) -> list[tuple[int, ...]]:

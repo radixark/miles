@@ -33,8 +33,8 @@ from dataclasses import dataclass
 
 import torch
 
-from miles.backends.fsdp_utils.adaptations.trie_gather import gather_rows, trie_chains
-from miles.backends.training_utils.data.trie_packing import TriePackedLayout
+from miles.backends.fsdp_utils.adaptations.trie.gather import gather_rows, trie_chains
+from miles.backends.training_utils.data.trie.layout import TriePackedLayout
 
 # The chunk length of fla's chunk_gated_delta_rule, and of FlashQLA's on the SM90 and SM10x GPUs fla runs it on.
 DELTA_RULE_CHUNK = 64

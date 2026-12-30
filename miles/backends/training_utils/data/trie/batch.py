@@ -3,13 +3,8 @@
 from collections.abc import Mapping, Sequence
 
 from miles.backends.training_utils.data.token_space_media_process import resolved_media_items
-from miles.backends.training_utils.data.trie_packing import (
-    TriePackedLayout,
-    pack_trie_row,
-    trie_logits_to_keep,
-    trie_media_inputs,
-    trie_packing_keys,
-)
+from miles.backends.training_utils.data.trie.layout import TriePackedLayout, pack_trie_row, trie_logits_to_keep
+from miles.backends.training_utils.data.trie.media import trie_media_inputs, trie_packing_keys
 from miles.platforms import current_platform
 from miles.utils.output_store.plan import is_segments_column
 from miles.utils.types import RolloutBatch

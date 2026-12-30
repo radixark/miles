@@ -20,15 +20,15 @@ from tests.fast.backends.fsdp_utils.reference_flash_attn import (
 )
 from tests.fast.backends.training_utils.reference_trie_attention import reference_trie_attention, trie_visible
 
-from miles.backends.fsdp_utils.adaptations import trie_attention
-from miles.backends.fsdp_utils.adaptations.trie_attention import (
+from miles.backends.fsdp_utils.adaptations.trie import attention as trie_attention
+from miles.backends.fsdp_utils.adaptations.trie.attention import (
     TrieAttentionArgs,
     trie_attention_forward,
     validate_trie_model,
 )
-from miles.backends.fsdp_utils.adaptations.trie_gather import gather_rows, trie_chains
-from miles.backends.training_utils.data.trie_packing import build_trie_layout
-from miles.utils.trie_packing import pack_trie_bins
+from miles.backends.fsdp_utils.adaptations.trie.gather import gather_rows, trie_chains
+from miles.backends.training_utils.data.trie.layout import build_trie_layout
+from miles.utils.trie.pack import pack_trie_bins
 
 register_cpu_ci(est_time=15, suite="stage-a-cpu", labels=[])
 

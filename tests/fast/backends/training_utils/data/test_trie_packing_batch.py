@@ -10,8 +10,9 @@ import torch
 from miles.backends.training_utils.data import context_parallel
 from miles.backends.training_utils.data import rollout as data_utils
 from miles.backends.training_utils.data import token_space_media_process
-from miles.backends.training_utils.data.trie_batch import trie_sample_fields
-from miles.backends.training_utils.data.trie_packing import MediaItem, pack_trie_row, trie_packing_keys
+from miles.backends.training_utils.data.trie.batch import trie_sample_fields
+from miles.backends.training_utils.data.trie.layout import pack_trie_row
+from miles.backends.training_utils.data.trie.media import MediaItem, trie_packing_keys
 from miles.ray.rollout.train_data_conversion import split_train_data_by_dp
 from miles.utils.arguments import validate_trie_packing_args
 from miles.utils.dp_schedule import TrainParallelConfig

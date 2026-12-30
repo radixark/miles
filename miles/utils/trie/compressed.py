@@ -3,7 +3,7 @@
 Every token sequence starts at position 0, never a suffix or a window. That is
 what makes a token's depth in the trie equal its position in every sequence
 running through it, which in turn is what lets the physical layout carry logical
-positions. ``miles.utils.token_trie_builder`` builds these tries.
+positions. ``miles.utils.trie.builder`` builds these tries.
 """
 
 from __future__ import annotations

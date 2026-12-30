@@ -28,7 +28,7 @@ from typing import Any, NamedTuple
 
 import torch
 
-from miles.backends.training_utils.data.trie_packing import MediaItem
+from miles.backends.training_utils.data.trie.media import MediaItem
 from miles.utils.processing_utils import extract_multimodal_train_inputs
 
 

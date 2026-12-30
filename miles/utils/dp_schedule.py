@@ -16,7 +16,7 @@ from miles.utils.seqlen_balancing import (
     first_fit_decreasing_pack,
     get_seqlen_balanced_partitions,
 )
-from miles.utils.trie_packing import build_trie, pack_trie_bins
+from miles.utils.trie.pack import build_trie, pack_trie_bins
 
 logger = logging.getLogger(__name__)
 

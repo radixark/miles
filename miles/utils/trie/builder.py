@@ -1,10 +1,10 @@
-"""Build compressed tries (``miles.utils.compressed_trie``) from token sequences."""
+"""Build compressed tries (``miles.utils.trie.compressed``) from token sequences."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from miles.utils.compressed_trie import CompressedTrie, CompressedTrieSegment, TriePackedSequences
+from miles.utils.trie.compressed import CompressedTrie, CompressedTrieSegment, TriePackedSequences
 
 
 def _common_prefix_end(

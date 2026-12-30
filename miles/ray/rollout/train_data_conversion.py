@@ -4,7 +4,7 @@ from typing import Any
 import torch
 
 from miles import platforms
-from miles.backends.training_utils.data.trie_packing import trie_packing_keys
+from miles.backends.training_utils.data.trie.media import trie_packing_keys
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
 from miles.rollout.reward_shaping import (
     apply_length_penalty,
