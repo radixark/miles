@@ -840,10 +840,67 @@ class TestPendingBackgroundWeightUpdate:
         assert [row["rollout/step"] for row, _ in logged] == [0, 1, 2]
         assert logged[0][0]["rollout/fully_async/pending_try_get_hit"] == 1.0
         assert logged[0][0]["rollout/fully_async/pending_try_get_hit_rate"] == 1.0
+        assert logged[0][0]["perf/pending_try_get_time"] >= 0.0
         assert logged[1][0]["rollout/fully_async/pending_try_get_hit"] == 1.0
         assert logged[1][0]["rollout/fully_async/pending_try_get_hit_rate"] == 1.0
+        assert logged[1][0]["perf/pending_try_get_time"] >= 0.0
         assert "rollout/fully_async/pending_try_get_hit" not in logged[2][0]
-        assert all(row["perf/background_weight_update_exposed_time"] >= 0.0 for row, _ in logged)
+        assert "perf/pending_try_get_time" not in logged[2][0]
+        for row, _ in logged:
+            assert row["perf/background_weight_update_exposed_time"] == pytest.approx(
+                row["perf/background_weight_update_start_time"]
+                + row.get("perf/pending_try_get_time", 0.0)
+                + row["perf/background_weight_update_settle_wait_time"]
+            )
+
+    async def test_exposed_time_includes_pending_try_get_time(self, monkeypatch: pytest.MonkeyPatch):
+        """perf/background_weight_update_exposed_time includes the try_get RPC wait so overlap savings are not overstated."""
+        events: list[str] = []
+        logged: list[dict[str, Any]] = []
+        args = _make_args(fully_async=True, num_rollout=2, update_weights_interval=1)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        monkeypatch.setattr(train_async_driver.tracking, "log", lambda _args, metrics, **_kw: logged.append(metrics))
+        clock = {"now": 10.0}
+        monkeypatch.setattr(train_async_driver.time, "perf_counter", lambda: clock["now"])
+
+        async def _slow_try_get(_rollout_id: int, **_kw: Any) -> RolloutDataPack:
+            clock["now"] += 0.25
+            return RolloutDataPack(sample_indices=[1])
+
+        components.rollout_executor.try_get = FakeRemoteMethod(_slow_try_get)
+
+        class _TimedPending:
+            def __init__(self, rollout_id: int | None, version: int) -> None:
+                self.rollout_id = rollout_id
+                self.weight_version = version
+                self.done = False
+
+            async def settle(self) -> None:
+                clock["now"] += 0.5
+                self.done = True
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inf: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: Any = None,
+        ) -> Any:
+            if rollout_id == 0:
+                clock["now"] += 1.0
+                return _TimedPending(0, 1)
+            return None
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert len(logged) == 1
+        assert logged[0]["perf/background_weight_update_start_time"] == pytest.approx(1.0)
+        assert logged[0]["perf/pending_try_get_time"] == pytest.approx(0.25)
+        assert logged[0]["perf/background_weight_update_settle_wait_time"] == pytest.approx(0.5)
+        assert logged[0]["perf/background_weight_update_exposed_time"] == pytest.approx(1.75)
 
     async def test_fully_async_try_get_miss_settles_before_get_and_tracks_hit_rate(
         self, monkeypatch: pytest.MonkeyPatch

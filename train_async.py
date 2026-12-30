@@ -33,12 +33,13 @@ def _log_background_weight_update_metrics(
     *,
     pending_rollout_id: int,
     start_s: float,
+    try_get_s: float,
     settle_wait_s: float,
     try_get_hit: bool | None,
     try_get_hits: int,
     try_get_attempts: int,
 ) -> None:
-    exposed_s = start_s + settle_wait_s
+    exposed_s = start_s + try_get_s + settle_wait_s
     metrics: dict[str, float] = {
         "perf/background_weight_update_start_time": start_s,
         "perf/background_weight_update_settle_wait_time": settle_wait_s,
@@ -46,9 +47,13 @@ def _log_background_weight_update_metrics(
     }
     suffix = ""
     if try_get_hit is not None:
+        metrics["perf/pending_try_get_time"] = try_get_s
         metrics["rollout/fully_async/pending_try_get_hit"] = 1.0 if try_get_hit else 0.0
         metrics["rollout/fully_async/pending_try_get_hit_rate"] = try_get_hits / try_get_attempts
-        suffix = f" try_get={'hit' if try_get_hit else 'miss'} hit_rate={try_get_hits}/{try_get_attempts}"
+        suffix = (
+            f" try_get={'hit' if try_get_hit else 'miss'} "
+            f"try_get_time={try_get_s:.3f}s hit_rate={try_get_hits}/{try_get_attempts}"
+        )
     logger.info(
         "Settled background weight update for rollout_id=%d (start=%.3fs settle_wait=%.3fs exposed=%.3fs%s)",
         pending_rollout_id,
@@ -144,13 +149,15 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     disposer.add(settle_release)
 
     pending_start_s = 0.0
+    pending_try_get_s = 0.0
     pending_try_get_hit: bool | None = None
     deferred_prepare_rollout_id: int | None = None
     try_get_attempts = 0
     try_get_hits = 0
 
     async def settle_weight_update(*, resume_rollout: bool = True) -> None:
-        nonlocal pending_weight_update, pending_start_s, pending_try_get_hit, deferred_prepare_rollout_id
+        nonlocal pending_weight_update, pending_start_s, pending_try_get_s
+        nonlocal pending_try_get_hit, deferred_prepare_rollout_id
         if pending_weight_update is None:
             if deferred_prepare_rollout_id is not None:
                 prepare_id, deferred_prepare_rollout_id = deferred_prepare_rollout_id, None
@@ -159,6 +166,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             return
         pending = pending_weight_update
         start_s = pending_start_s
+        try_get_s = pending_try_get_s
         try_get_hit = pending_try_get_hit
         t_settle0 = time.perf_counter()
         try:
@@ -167,6 +175,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             if pending_weight_update is pending and pending.done:
                 pending_weight_update = None
                 pending_start_s = 0.0
+                pending_try_get_s = 0.0
                 pending_try_get_hit = None
                 deferred_prepare_rollout_id = None
             raise
@@ -175,12 +184,14 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         if settled_here:
             pending_weight_update = None
             pending_start_s = 0.0
+            pending_try_get_s = 0.0
             pending_try_get_hit = None
         if settled_here and pending.rollout_id is not None:
             _log_background_weight_update_metrics(
                 args,
                 pending_rollout_id=pending.rollout_id,
                 start_s=start_s,
+                try_get_s=try_get_s,
                 settle_wait_s=settle_wait_s,
                 try_get_hit=try_get_hit,
                 try_get_hits=try_get_hits,
@@ -343,6 +354,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             )
             if pending_weight_update is not None:
                 pending_start_s = time.perf_counter() - t_start0
+                pending_try_get_s = 0.0
                 pending_try_get_hit = None
             if args.colocate or export_dir is not None or args.custom_checkpointer_path is not None:
                 await settle_weight_update()
@@ -351,10 +363,12 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 prefetched_pack = None
                 if pending_weight_update is not None and not eval_due and not debug_exit_due:
                     try_get_attempts += 1
+                    t_try_get0 = time.perf_counter()
                     prefetched_pack = await rollout_executor.try_get(
                         next_rollout_id,
                         weight_version=pending_weight_update.weight_version,
                     )
+                    pending_try_get_s = time.perf_counter() - t_try_get0
                     hit = prefetched_pack is not None
                     pending_try_get_hit = hit
                     if hit:

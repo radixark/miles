@@ -863,3 +863,81 @@ class TestTryGet:
 
         multi = _multi_buffer(monkeypatch, model_ids=["solver"])
         assert await multi.try_get(num_groups=1, trainer_model_id="solver") is None
+
+    async def test_subclass_must_opt_into_try_get(self, monkeypatch) -> None:
+        """A subclass overriding get() or filtering must not be bypassed by DefaultDataBuffer.try_get()."""
+
+        def _ctor(args: Namespace) -> DataBufferConstructorInput:
+            return DataBufferConstructorInput(args=args, unused_handler_fn=_ignore_group)
+
+        class _ExactVersionBuffer(DefaultDataBuffer):
+            async def get(self, *, num_groups: int, current_version: int | None = None, **_):
+                async with self._cond:
+                    for idx, entry in enumerate(self._buffer):
+                        version = entry.group[0].weight_versions[0].spans[0].version
+                        if version == str(current_version):
+                            return [self._buffer.pop(idx)]
+                raise AssertionError("expected exact version match")
+
+        exact = _ExactVersionBuffer(_ctor(_make_single_policy_args(rollout_batch_size=1)))
+        v3 = _make_finished_group(1, weight_version=3)
+        v4 = _make_finished_group(2, weight_version=4)
+        await _put(exact, v3)
+        await _put(exact, v4)
+
+        assert await exact.try_get(num_groups=1, current_version=4) is None
+        assert [entry.group for entry in exact.state_dict()] == [v3, v4]
+        assert exact._current_version is None
+        [picked] = await exact.get(num_groups=1, current_version=4)
+        assert picked.group == v4
+
+        class _CustomDropBuffer(DefaultDataBuffer):
+            def _drop_stale(self, current_version: int | None) -> None:
+                self._buffer.clear()
+
+        custom_drop = _CustomDropBuffer(_ctor(_make_single_policy_args(rollout_batch_size=1)))
+        await _put(custom_drop, v4)
+        assert await custom_drop.try_get(num_groups=1, current_version=4) is None
+        assert [entry.group for entry in custom_drop.state_dict()] == [v4]
+
+        class _OptInBuffer(DefaultDataBuffer):
+            async def try_get(self, *, num_groups: int, current_version: int | None = None, **context):
+                return await super().try_get(num_groups=num_groups, current_version=current_version, **context)
+
+        opt_in = _OptInBuffer(_ctor(_make_single_policy_args(rollout_batch_size=1)))
+        await _put(opt_in, v4)
+        entries = await opt_in.try_get(num_groups=1, current_version=4)
+        assert entries is not None and [entry.group for entry in entries] == [v4]
+
+        class _CustomMultiBuffer(DefaultMultiDataBuffer):
+            async def get(self, *, trainer_model_id: str | None = None, **context):
+                return await super().get(trainer_model_id=trainer_model_id, **context)
+
+        multi_args = _with_megatron_config(
+            Namespace(
+                custom_async_data_buffer_path_per_model=["solver=custom.Exact"],
+                megatron_config=encode_megatron_config("solver"),
+                async_data_buffer_capacity_factor=1000.0,
+                async_data_buffer_selection="fifo",
+                dynamic_sampling_filter_path=None,
+                enable_sample_ownership_checker=False,
+                max_weight_staleness=None,
+                reward_key=None,
+                rollout_batch_size=1,
+                rollout_seed=0,
+                use_output_store=False,
+            )
+        )
+        monkeypatch.setattr(
+            fully_async_data_buffer, "load_function", lambda path: _ExactVersionBuffer if path is not None else None
+        )
+        plain_multi = DefaultMultiDataBuffer(_ctor(multi_args))
+        await _put(plain_multi._inners["solver"], v4)
+        assert await plain_multi.try_get(num_groups=1, trainer_model_id="solver", current_version=4) is None
+
+        monkeypatch.setattr(
+            fully_async_data_buffer, "load_function", lambda path: _OptInBuffer if path is not None else None
+        )
+        custom_multi = _CustomMultiBuffer(_ctor(multi_args))
+        await _put(custom_multi._inners["solver"], v4)
+        assert await custom_multi.try_get(num_groups=1, trainer_model_id="solver", current_version=4) is None
