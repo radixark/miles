@@ -943,6 +943,9 @@ class MegatronTrainRayActor(TrainRayActor):
 
             log_rollout_data(rollout_id, self.args, rollout_data)
 
+            # Freed pinned staging buffers stay cached, so without this host RSS keeps its high-water mark.
+            clear_memory(clear_host_memory=True)
+
             # Train
             num_rollouts = get_num_rollouts(self.args, rollout_data, num_optimizer_steps)
             self._set_replay_stage("replay_backward")

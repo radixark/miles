@@ -552,6 +552,7 @@ def _patch_actor_reuse_dependencies(actor_module, monkeypatch, *, num_microbatch
     monkeypatch.setattr(actor_module, "log_train_advantage_computation_event", Mock())
     monkeypatch.setattr(actor_module, "log_rollout_data", Mock())
     monkeypatch.setattr(actor_module, "log_perf_data", Mock())
+    monkeypatch.setattr(actor_module, "clear_memory", Mock())
     monkeypatch.setattr(actor_module.train_dump, "save_debug_train_data", Mock())
     monkeypatch.setattr(actor_module, "inverse_timer", passthrough_timer)
     monkeypatch.setattr(actor_module, "timer", passthrough_timer)
@@ -595,6 +596,19 @@ def test_actor_logprob_forward_is_explicit_single_step_opt_in(
         "witness_info": None,
         "attempt": 0,
     }
+
+
+def test_the_pinned_host_cache_is_released_before_the_train_step(actor_module, monkeypatch):
+    worker = _actor_reuse_worker(actor_module, skip_actor_forward_only=True)
+    _patch_actor_reuse_dependencies(actor_module, monkeypatch, num_microbatches=[1])
+    order = Mock()
+    order.attach_mock(actor_module.clear_memory, "clear_memory")
+    order.attach_mock(actor_module.train, "train")
+
+    worker._train_actor(7, {"num_rollouts": [1], "total_lengths": [1]}, witness_info=None, attempt=0)
+
+    assert [name for name, _, _ in order.mock_calls] == ["clear_memory", "train"]
+    actor_module.clear_memory.assert_called_once_with(clear_host_memory=True)
 
 
 def test_skip_actor_forward_only_preserves_reference_teacher_and_training_forwards(actor_module, monkeypatch):
@@ -739,6 +753,7 @@ def _patch_shared_train_helpers(actor_module: Any, monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(actor_module, "train", lambda *_args, **_kwargs: TrainStepOutcome.NORMAL)
     monkeypatch.setattr(actor_module, "get_parallel_state", lambda: SimpleNamespace(is_pp_last_stage=True))
     monkeypatch.setattr(actor_module, "timer", _noop_timer)
+    monkeypatch.setattr(actor_module, "clear_memory", Mock())
 
 
 def _critic_worker(actor_module: Any) -> Any:
