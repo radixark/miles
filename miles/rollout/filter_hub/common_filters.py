@@ -1,6 +1,7 @@
 from argparse import Namespace
 from dataclasses import dataclass
 from enum import Enum
+from itertools import pairwise
 
 import torch
 
@@ -162,4 +163,4 @@ def version_window_rejection(
 def _versions_decrease(sample: Sample) -> bool:
     """Whether a version is older than one generated before it, e.g. after weights were rolled back mid-sample."""
     versions = compute_numeric_versions_of_spans(sample.all_weight_version_spans)
-    return any(earlier > later for earlier, later in zip(versions, versions[1:]))
+    return any(earlier > later for earlier, later in pairwise(versions))
