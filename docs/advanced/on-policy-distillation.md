@@ -113,7 +113,7 @@ when the routing map is set):
 
 ### Megatron Mode (`--opd-type megatron`)
 
-The teacher model is loaded directly into Megatron via `--opd-teacher-load`. Teacher log-probs are computed during the training forward pass.
+The teacher model is loaded directly into Megatron via `--opd-teacher-load`. Teacher log-probs are computed during the training forward pass. This mode requires `--train-backend megatron`; SGLang mode does not depend on the training backend.
 
 **When to use**: The teacher has the same architecture as the student/reference model and fits in GPU memory.
 
