@@ -99,11 +99,6 @@ class ExpertExchange:
         self._route = route
         self._plan: ExpertExchangePlan | None = None
 
-    def __call__(
-        self, units: list[list[tuple[str, torch.Tensor]]], *, device: torch.device | str
-    ) -> list[list[tuple[str, torch.Tensor]]]:
-        return self.finish(self.start(units, device=device))
-
     def start(self, units: list[list[tuple[str, torch.Tensor]]], *, device: torch.device | str) -> InFlightExchange:
         if self._plan is None:
             layouts_by_rank = [None] * dist.get_world_size(self._group)
@@ -111,16 +106,17 @@ class ExpertExchange:
             self._plan = plan_expert_exchange(layouts_by_rank, self._route, dist.get_rank(self._group))
         plan = self._plan
         send_payload = torch.empty(sum(plan.send_split_sizes), dtype=torch.uint8, device=device)
+        send_segments = send_payload.split(plan.send_split_sizes)
         for unit_indices, layout, segment in zip(
             plan.unit_indices_by_dst_rank,
             plan.send_layouts_by_dst_rank,
-            send_payload.split(plan.send_split_sizes),
+            send_segments,
             strict=True,
         ):
             pack_units([units[index] for index in unit_indices], layout, segment)
         recv_payload = torch.empty(sum(plan.recv_split_sizes), dtype=torch.uint8, device=device)
         works = self._start_exchange_with_peers(
-            send_segments=send_payload.split(plan.send_split_sizes),
+            send_segments=send_segments,
             recv_segments=recv_payload.split(plan.recv_split_sizes),
         )
         return InFlightExchange(send_payload=send_payload, recv_payload=recv_payload, works=works)
