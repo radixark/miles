@@ -1454,7 +1454,10 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
 
 
 def miles_validate_args(args):
-    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+    from miles.backends.training_utils.weight_update.protocol import (
+        WeightTransferProtocol,
+        get_weight_transfer_protocol_class,
+    )
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
     if args.custom_config_path:
@@ -2051,7 +2054,31 @@ def miles_validate_args(args):
             "which only --http-lora-ship tensors uses; path mode has no checksum to compare against."
         )
 
-    get_weight_transfer_protocol_class(args).validate_args(args)
+    protocol_class = get_weight_transfer_protocol_class(args)
+    protocol_class.validate_args(args)
+    if protocol_class.supports_background_sync:
+        assert not protocol_class.supports_partial_target, (
+            f"{protocol_class.__name__} cannot combine supports_background_sync with supports_partial_target: "
+            "pending background weight updates cannot be merged across trainer cells."
+        )
+        assert args.train_backend in {"fsdp", "torchtitan"}, (
+            f"{protocol_class.__name__} declares supports_background_sync=True, which is only supported by "
+            f"torch_native backends (fsdp, torchtitan), not {args.train_backend!r}."
+        )
+    if (
+        protocol_class.prepare_attempt is not WeightTransferProtocol.prepare_attempt
+        or protocol_class.make_receipt is not WeightTransferProtocol.make_receipt
+        or protocol_class.record_candidate_receipt is not WeightTransferProtocol.record_candidate_receipt
+    ):
+        assert args.train_backend in {"fsdp", "torchtitan"}, (
+            f"{protocol_class.__name__} overrides protocol receipt hooks, which are only wired for "
+            f"torch_native backends (fsdp, torchtitan), not {args.train_backend!r}."
+        )
+    if protocol_class.yields_rank_local_experts:
+        assert args.train_backend == "torchtitan", (
+            f"{protocol_class.__name__} declares yields_rank_local_experts=True, which is only implemented "
+            f"by the torchtitan weight iterator, not {args.train_backend!r}."
+        )
 
     if args.colocate:
         if args.offload_train is None:

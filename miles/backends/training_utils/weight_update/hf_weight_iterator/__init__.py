@@ -66,6 +66,7 @@ class HfWeightIteratorBase(ABC):
     # The least gathered, most spread placement this implementation can produce; None gathers what is required
     # and never spreads.
     forced_placement: ClassVar[WeightUpdatePlacement | None] = None
+    supports_skip_checkpoint_towers: ClassVar[bool] = False
     # True when each rank yields only its own experts for an engine that takes them from it, whatever the
     # placement says: the ranks then stream different buckets.
     yields_rank_local_experts: bool = False
@@ -132,6 +133,8 @@ class HfWeightIteratorBase(ABC):
             for unit in self._iter_hf_adapter_units(adapter, materialize=materialize):
                 yield [(f"{lora_name}:{name}", tensor) for name, tensor in unit]
 
+        if not include_checkpoint_towers and not self.supports_skip_checkpoint_towers:
+            raise NotImplementedError(f"{type(self).__name__} does not support include_checkpoint_towers=False")
         param_kwargs = {} if include_checkpoint_towers else {"include_checkpoint_towers": False}
         hf_param_units = (
             self._iter_hf_param_units(weights, materialize=materialize, **param_kwargs) if include_base else iter(())

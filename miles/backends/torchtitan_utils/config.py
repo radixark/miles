@@ -46,7 +46,10 @@ from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_s
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
-from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+from miles.backends.training_utils.weight_update.protocol import (
+    get_weight_transfer_protocol_class,
+    resolve_weight_transfer_protocol_args,
+)
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.hf_utils.config import load_hf_config
 
@@ -654,7 +657,7 @@ def build_trainer_config(
 
     parallelism = _parallelism_config(args)
     model = build_model_config(args, parallelism=parallelism, hf_assets_path=hf_assets_path)
-    get_weight_transfer_protocol_class(args).validate_model_config(args, model)
+    get_weight_transfer_protocol_class(args).validate_model_config(resolve_weight_transfer_protocol_args(args), model)
     model.enable_weight_tying = ties_embeddings
     if ties_embeddings:
         logger.info("Checkpoint ties lm_head to the embedding; excluding lm_head.weight from the HF export")

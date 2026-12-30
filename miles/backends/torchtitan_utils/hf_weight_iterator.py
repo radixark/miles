@@ -17,7 +17,7 @@ from miles.backends.torchtitan_utils import lora_names
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
 from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import (
-    _tower_keys_by_shard,
+    checkpoint_tower_names,
     has_checkpoint_towers,
     is_tower_key,
     iter_checkpoint_tower_units,
@@ -28,6 +28,7 @@ from miles.utils.hf_utils.config import load_hf_config
 
 class TitanHfWeightIterator(HfWeightIteratorBase):
     forced_placement = None
+    supports_skip_checkpoint_towers = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -47,10 +48,10 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
     def checkpoint_tower_names(self) -> frozenset[str]:
         if not has_checkpoint_towers(self.args.hf_checkpoint):
             return frozenset()
-        owned = self._owned_towers or ()
-        return frozenset(
-            name for _, keys in _tower_keys_by_shard(self.args.hf_checkpoint) for name in keys if name not in owned
-        )
+        assert (
+            self._owned_towers is not None
+        ), "checkpoint_tower_names requires at least one base-weight iteration to identify trainer-owned towers"
+        return checkpoint_tower_names(self.args.hf_checkpoint, skip=self._owned_towers)
 
     def _iter_hf_param_units(self, weights, *, materialize, include_checkpoint_towers: bool = True):
         owned_towers: set[str] | None = set() if self._owned_towers is None else None

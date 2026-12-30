@@ -95,6 +95,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
     _pending_save: PendingSave | None = None
     _pending_verify_version: tuple[Sequence, int] | None = None
     _pending_update: tuple[int, object | None] | None = None
+    _pending_update_error: BaseException | None = None
 
     def _step_runner(self) -> StepRunner:
         raise NotImplementedError
@@ -193,6 +194,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
     def wait_pending_weight_update(self) -> None:
         if self.weight_updater is None:
             return
+        if self._pending_update_error is not None:
+            error, self._pending_update_error = self._pending_update_error, None
+            raise error
         pending_verify, self._pending_verify_version = self._pending_verify_version, None
         pending_update, self._pending_update = self._pending_update, None
         self.weight_updater.wait_pending_sync()
@@ -206,7 +210,11 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
     @timer
     def sleep(self) -> None:
-        self.wait_pending_weight_update()
+        try:
+            self.wait_pending_weight_update()
+        except BaseException as error:
+            self._pending_update_error = error
+            raise
         if self.args.offload_train:
             self._move_train_state(to_host=True)
 

@@ -2206,6 +2206,58 @@ class TestWeightUpdateResultEvent:
 
         assert output.weight_version == 5
 
+    def test_unique_supports_unhashable_values_and_rejects_empty_or_mismatched(self):
+        assert group_module._unique([{"a": [1, 2]}, {"a": [1, 2]}]) == {"a": [1, 2]}
+        with pytest.raises(ValueError, match="empty"):
+            group_module._unique([])
+        with pytest.raises(ValueError, match="differing"):
+            group_module._unique([{"a": 1}, {"a": 2}])
+
+    async def test_pending_weight_update_targets_owning_cell_and_defers_result_event(self, _event_log_dir: Path):
+        class _BgProtocol(WeightTransferProtocol):
+            supports_background_sync = True
+
+            def connect(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def send_bucket(self, bucket):
+                raise NotImplementedError
+
+        args = _make_broadcast_args()
+        args.colocate = False
+        args.update_weight_transfer_mode = "custom"
+        args.custom_weight_transfer_protocol_path = "test:bg_protocol"
+        cell_0 = SimpleNamespace(cell_id="cell-0", cell_index=0, is_alive=True)
+        cell_1 = SimpleNamespace(cell_id="cell-1", cell_index=1, is_alive=True)
+        group = TrainerController.__new__(TrainerController)
+        group.args = args
+        group._trainer_id = "trainer-0"
+        group._debug_trainer_load_state_timestamp = 7.0
+        group._cells_by_id = {"cell-0": cell_0, "cell-1": cell_1}
+        group._pending_weight_update_cell = None
+        group._pending_weight_update_event_payload = None
+        pending_out = WeightUpdateOutput(weight_version=5, failed_cell_ids=(), pending_weight_update=True)
+        group._execute_on = AsyncMock(side_effect=[[pending_out, pending_out], None])
+
+        with function_registry.temporary("test:bg_protocol", _BgProtocol):
+            await group.update_weights(info=_make_engines(1), rollout_id=2)
+            # Result event must not be published before background sync settles.
+            assert self._results(_event_log_dir) == []
+            await group.wait_pending_weight_update()
+
+        assert group._execute_on.await_args_list[1].args[:2] == (cell_0, "wait_pending_weight_update")
+        [event] = self._results(_event_log_dir)
+        assert event.published_version == 5
+
+        # If the owning cell died before settlement, fail loudly even when cell-1 is alive.
+        group._pending_weight_update_cell = cell_0
+        group._pending_weight_update_event_payload = {"dummy": True}
+        cell_0.is_alive = False
+        with function_registry.temporary("test:bg_protocol", _BgProtocol):
+            with pytest.raises(RuntimeError, match="cell-0 died before its pending background weight update"):
+                await group.wait_pending_weight_update()
+        assert len(self._results(_event_log_dir)) == 1
+
     async def test_reloading_the_trainer_state_starts_a_new_lineage(self, _event_log_dir: Path):
         """A load_state rewinds the weights, so later results must not share the earlier lineage."""
         info = _make_engines(1)

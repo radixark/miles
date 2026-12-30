@@ -1813,14 +1813,20 @@ def test_build_trainer_config_calls_protocol_validate_model_config(tmp_path, sin
     from miles.backends.torchtitan_utils.config import build_trainer_config
     from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
     from miles.utils.args.custom_function import CustomFunctionConfig
+    from miles.utils.args.schema import A, Arg, BaseConfig
     from miles.utils.function_registry import function_registry
 
     seen = []
 
+    class _Cfg(BaseConfig):
+        custom_limit: A[int, Arg()] = 10
+
     class _CheckingProtocol(WeightTransferProtocol):
+        config_class = _Cfg
+
         @classmethod
         def validate_model_config(cls, args, model_config):
-            seen.append(type(model_config).__name__)
+            seen.append((type(model_config).__name__, args.custom_limit))
             if args.backend.titan_model_name == "glm4_moe_lite":
                 raise ValueError("protocol rejected model")
 
@@ -1831,7 +1837,7 @@ def test_build_trainer_config_calls_protocol_validate_model_config(tmp_path, sin
             raise NotImplementedError
 
     hf = _checkpoint_dir(tmp_path, tie_word_embeddings=False)
-    plugin = CustomFunctionConfig(path="test_plugins.CheckingProtocol")
+    plugin = CustomFunctionConfig(path="test_plugins.CheckingProtocol", config=_Cfg(custom_limit=7))
     with function_registry.temporary("test_plugins.CheckingProtocol", _CheckingProtocol):
         build_trainer_config(
             _config_args(
@@ -1844,7 +1850,7 @@ def test_build_trainer_config_calls_protocol_validate_model_config(tmp_path, sin
             lr_total_steps=1,
             dump_subdir="actor",
         )
-        assert len(seen) == 1
+        assert len(seen) == 1 and seen[0][1] == 7
         with pytest.raises(ValueError, match="protocol rejected model"):
             build_trainer_config(
                 _config_args(
@@ -1857,6 +1863,31 @@ def test_build_trainer_config_calls_protocol_validate_model_config(tmp_path, sin
                 lr_total_steps=1,
                 dump_subdir="actor",
             )
+
+
+def test_titan_iterator_checkpoint_tower_names_and_skip(tmp_path):
+    safetensors.torch.save_file(
+        {"model.visual.merger.bias": torch.full((1,), 3.0), "audio.encoder.weight": torch.full((2,), 4.0)},
+        tmp_path / "model.safetensors",
+    )
+    iterator = _make_tower_iterator(tmp_path, gather_pp=True)
+    with pytest.raises(AssertionError, match="requires at least one base-weight iteration"):
+        _ = iterator.checkpoint_tower_names
+
+    trained_visual = torch.full((1,), 9.0)
+    with (
+        patch.object(
+            titan_weight_iterator, "hf_weights", return_value=iter([("model.visual.merger.bias", trained_visual)])
+        ),
+        patch.object(checkpoint_towers.current_platform, "current_device", return_value=torch.device("cpu")),
+    ):
+        skipped = [
+            pair
+            for unit in iterator._iter_hf_param_units(None, materialize=True, include_checkpoint_towers=False)
+            for pair in unit
+        ]
+    assert [name for name, _ in skipped] == ["model.visual.merger.bias"]
+    assert iterator.checkpoint_tower_names == frozenset({"audio.encoder.weight"})
 
 
 def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(tmp_path, rank_1_of_4_mesh):

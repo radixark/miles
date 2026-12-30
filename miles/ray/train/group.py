@@ -92,9 +92,11 @@ class TrainerController:
         self._disposed = False
 
         self._indep_dp_quorum_id = 0
-        # the cells whose ranks still write the last save / weights export in the background
+        # the cells whose ranks still write the last save / weights export / background update
         self._pending_save_cell: TrainerCell | None = None
         self._weights_export: tuple[TrainerCell, str] | None = None
+        self._pending_weight_update_cell: TrainerCell | None = None
+        self._pending_weight_update_event_payload: dict[str, Any] | None = None
         self._indep_dp_store: Any | None = None
         self._indep_dp_store_addr: str | None = None
 
@@ -519,8 +521,9 @@ class TrainerController:
             output = await self._update_weights_on_every_alive_cell(
                 info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id, export_dir=export_dir
             )
+            chosen_cell = None
         else:
-            output = await self._update_weights_on_first_alive_cell(
+            output, chosen_cell = await self._update_weights_on_first_alive_cell(
                 info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id, export_dir=export_dir
             )
         if info.engine_cell_ids and set(output.failed_cell_ids) == set(info.engine_cell_ids):
@@ -533,20 +536,24 @@ class TrainerController:
         )
 
         updated_cell_ids = [cell_id for cell_id in info.engine_cell_ids if cell_id not in set(output.failed_cell_ids)]
-        if is_event_logger_initialized():
-            get_event_logger().log(
-                WeightUpdateResultEvent,
-                dict(
-                    debug_weight_update_id=debug_weight_update_id,
-                    debug_trainer_load_state_timestamp=self._debug_trainer_load_state_timestamp,
-                    rollout_id=rollout_id,
-                    candidate_version=output.weight_version,
-                    published_version=output.weight_version if updated_cell_ids else None,
-                    snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
-                    updated_cell_ids=updated_cell_ids,
-                    failed_cell_ids=list(output.failed_cell_ids),
-                ),
-            )
+        event_payload = dict(
+            debug_weight_update_id=debug_weight_update_id,
+            debug_trainer_load_state_timestamp=self._debug_trainer_load_state_timestamp,
+            rollout_id=rollout_id,
+            candidate_version=output.weight_version,
+            published_version=output.weight_version if updated_cell_ids else None,
+            snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
+            updated_cell_ids=updated_cell_ids,
+            failed_cell_ids=list(output.failed_cell_ids),
+        )
+        if output.pending_weight_update:
+            self._pending_weight_update_cell = chosen_cell
+            self._pending_weight_update_event_payload = event_payload
+        else:
+            self._pending_weight_update_cell = None
+            self._pending_weight_update_event_payload = None
+            if is_event_logger_initialized():
+                get_event_logger().log(WeightUpdateResultEvent, event_payload)
 
         return output
 
@@ -554,17 +561,32 @@ class TrainerController:
         """Wait until any background weight transfer launched by update_weights settles."""
         if not get_weight_transfer_protocol_class(self.args).supports_background_sync:
             return
-        await self._execute_first_alive("wait_pending_weight_update", timeout=self.args.update_weights_timeout)
+        cell, self._pending_weight_update_cell = self._pending_weight_update_cell, None
+        event_payload, self._pending_weight_update_event_payload = self._pending_weight_update_event_payload, None
+        if cell is None:
+            await self._execute_first_alive("wait_pending_weight_update", timeout=self.args.update_weights_timeout)
+            return
+        if not (cell.is_alive and self._cells_by_id.get(cell.cell_id) is cell):
+            raise RuntimeError(
+                f"trainer {self._trainer_id}: cell {cell.cell_id} died before its pending background weight update "
+                "settled"
+            )
+        await self._execute_on(cell, "wait_pending_weight_update", timeout=self.args.update_weights_timeout)
+        if event_payload is not None and is_event_logger_initialized():
+            get_event_logger().log(WeightUpdateResultEvent, event_payload)
 
     async def _update_weights_on_first_alive_cell(
         self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None
-    ) -> WeightUpdateOutput:
+    ) -> tuple[WeightUpdateOutput, TrainerCell]:
         exporting_cell = self._first_alive_cell()
         if export_dir is not None:
             self._weights_export = (exporting_cell, export_dir)
+        chosen_cell: TrainerCell = exporting_cell
 
         def update_on_first_alive(_attempt: int):
+            nonlocal chosen_cell
             cell = self._first_alive_cell()
+            chosen_cell = cell
             return self._execute_on(
                 cell,
                 "update_weights",
@@ -580,7 +602,7 @@ class TrainerController:
         # A protocol that cannot change senders gets one attempt, so its failure surfaces as it is.
         sender_failover = get_weight_transfer_protocol_class(self.args).supports_sender_failover
         outputs = await retry(update_on_first_alive, max_attempts=RETRY_MAX_ATTEMPTS if sender_failover else 1)
-        return _unique(outputs)
+        return _unique(outputs), chosen_cell
 
     async def _update_weights_on_every_alive_cell(
         self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None

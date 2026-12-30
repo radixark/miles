@@ -15,7 +15,9 @@ from miles.backends.training_utils.weight_update.protocol_registry import (
     CUSTOM_MODE,
     get_weight_transfer_protocol_path,
 )
-from miles.utils.args.custom_view import compute_custom_function_config
+from miles.utils.args.custom_function import CustomFunctionConfig
+from miles.utils.args.custom_view import ImmutableNamespace, compute_custom_function_config
+from miles.utils.args.runtime_base import BaseLeafConfig
 from miles.utils.function_registry import load_function
 
 if TYPE_CHECKING:
@@ -161,9 +163,20 @@ def get_weight_transfer_protocol_class(args: Namespace) -> type[WeightTransferPr
     return protocol_class
 
 
+def resolve_weight_transfer_protocol_args(args: Namespace) -> Namespace:
+    """Return ``args`` with a custom protocol's resolved ``config_class`` fields merged back in."""
+    if args.update_weight_transfer_mode != CUSTOM_MODE:
+        return args
+    hook = args.custom_weight_transfer_protocol_path
+    if not isinstance(hook, CustomFunctionConfig):
+        return args
+    if isinstance(args, (BaseLeafConfig, ImmutableNamespace)):
+        return compute_custom_function_config(args, hook)
+    if hook.config is None:
+        return args
+    return Namespace(**(vars(args) | dict(hook.config)))
+
+
 def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
     protocol_class = get_weight_transfer_protocol_class(args)
-    if args.update_weight_transfer_mode == CUSTOM_MODE:
-        # Argument resolution moved the class's own flags off args, into the config of its path.
-        args = compute_custom_function_config(args, args.custom_weight_transfer_protocol_path)
-    return protocol_class(args)
+    return protocol_class(resolve_weight_transfer_protocol_args(args))

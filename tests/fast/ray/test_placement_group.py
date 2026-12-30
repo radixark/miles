@@ -1238,6 +1238,187 @@ class TestUpdateWeights:
         inference_controller.end_update_weights.assert_not_awaited()
         rollout_executor.set_weight_version.assert_not_awaited()
 
+    async def test_pending_update_settles_in_order_and_persists_receipt_per_controller(self):
+        from miles.ray.placement_group import PendingWeightUpdate, start_update_weights
+
+        order: list[str] = []
+        receipt = {"attempt": "a1", "version": 7}
+        seen_receipts: list[object | None] = []
+
+        async def _actor_update(info, rollout_id, export_dir):
+            seen_receipts.append(info.published_protocol_receipt)
+            order.append("update_weights")
+            return WeightUpdateOutput(
+                weight_version=7,
+                failed_cell_ids=(),
+                published_receipt=receipt,
+                pending_weight_update=len(seen_receipts) == 1,
+            )
+
+        async def _wait_pending():
+            order.append("wait_pending_weight_update")
+
+        async def _end_update(**kwargs):
+            order.append("end_update_weights")
+            return []
+
+        async def _set_version(weight_version, trainer_model_id=None):
+            order.append(f"set_weight_version:{weight_version}")
+
+        def _make_controller():
+            info = UpdatableEngines(
+                rollout_engines=[],
+                engine_gpu_counts=[],
+                engine_gpu_offsets=[],
+                engine_cell_ids=[],
+                snapshot_cell_id_to_hashes={},
+            )
+            return MagicMock(
+                start_update_weights=AsyncMock(return_value=info),
+                end_update_weights=AsyncMock(side_effect=_end_update),
+                abort_update_weights=AsyncMock(),
+            )
+
+        actor_model = MagicMock(
+            update_weights=AsyncMock(side_effect=_actor_update),
+            wait_pending_weight_update=AsyncMock(side_effect=_wait_pending),
+        )
+        rollout_executor = MagicMock(set_weight_version=AsyncMock(side_effect=_set_version))
+        controller_a = _make_controller()
+        controller_b = _make_controller()
+        args = self._args()
+
+        pending = await start_update_weights(args, actor_model, rollout_executor, controller_a, rollout_id=1)
+        assert isinstance(pending, PendingWeightUpdate)
+        assert order == ["update_weights"]
+
+        await pending.settle()
+        assert order == ["update_weights", "wait_pending_weight_update", "end_update_weights", "set_weight_version:7"]
+
+        # Same controller receives the published receipt; a separate controller with run_uuid=None does not.
+        assert await start_update_weights(args, actor_model, rollout_executor, controller_a, rollout_id=2) is None
+        assert await start_update_weights(args, actor_model, rollout_executor, controller_b, rollout_id=1) is None
+        assert seen_receipts == [None, receipt, None]
+
+    async def test_pending_update_failure_clears_receipt_removes_replay_dir_and_aborts(self, tmp_path):
+        from miles.ray.placement_group import start_update_weights
+
+        replay_root = tmp_path / "replay"
+        replay_dir = replay_root / "weight_v7"
+        receipt = {"attempt": "a1"}
+
+        async def _export_hf(_rollout_id, path):
+            replay_dir.mkdir(parents=True, exist_ok=True)
+            assert path == str(replay_dir)
+
+        info = UpdatableEngines(
+            rollout_engines=[],
+            engine_gpu_counts=[],
+            engine_gpu_offsets=[],
+            engine_cell_ids=[],
+            snapshot_cell_id_to_hashes={},
+        )
+        controller = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(return_value=[]),
+            abort_update_weights=AsyncMock(),
+        )
+        actor_model = MagicMock(
+            update_weights=AsyncMock(
+                return_value=WeightUpdateOutput(
+                    weight_version=7, failed_cell_ids=(), published_receipt=receipt, pending_weight_update=True
+                )
+            ),
+            export_hf=AsyncMock(side_effect=_export_hf),
+            wait_pending_weight_update=AsyncMock(side_effect=RuntimeError("bg failed")),
+        )
+        rollout_executor = MagicMock(set_weight_version=AsyncMock())
+        args = resolve_parse_boundary_configs(
+            Namespace(
+                **{
+                    **parser_defaults(),
+                    "debug_train_only": True,
+                    "debug_rollout_only": False,
+                    "check_weight_update_replay_dir": str(replay_root),
+                }
+            )
+        )
+        placement_group_module._set_published_receipt(controller, (None, "rollout"), {"stale": True})
+
+        pending = await start_update_weights(args, actor_model, rollout_executor, controller, rollout_id=1)
+        assert pending is not None and replay_dir.exists()
+        with pytest.raises(RuntimeError, match="bg failed"):
+            await pending.settle()
+
+        assert not replay_dir.exists()
+        controller.abort_update_weights.assert_awaited_once_with()
+        assert placement_group_module._get_published_receipt(controller, (None, "rollout")) is None
+
+    async def test_synchronous_update_weights_aborts_and_rejects_pending_output(self):
+        from miles.ray.placement_group import update_weights
+
+        info = UpdatableEngines(
+            rollout_engines=[],
+            engine_gpu_counts=[],
+            engine_gpu_offsets=[],
+            engine_cell_ids=[],
+            snapshot_cell_id_to_hashes={},
+        )
+        controller = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(return_value=[]),
+            abort_update_weights=AsyncMock(),
+        )
+        actor_model = MagicMock(
+            update_weights=AsyncMock(
+                return_value=WeightUpdateOutput(
+                    weight_version=7, failed_cell_ids=(), published_receipt={"a": 1}, pending_weight_update=True
+                )
+            )
+        )
+        rollout_executor = MagicMock(set_weight_version=AsyncMock())
+        placement_group_module._set_published_receipt(controller, (None, "rollout"), {"old": True})
+
+        with pytest.raises(RuntimeError, match="only supported by train_async.py"):
+            await update_weights(self._args(), actor_model, rollout_executor, controller, rollout_id=1)
+
+        controller.abort_update_weights.assert_awaited_once_with()
+        controller.end_update_weights.assert_not_awaited()
+        assert placement_group_module._get_published_receipt(controller, (None, "rollout")) is None
+
+    async def test_receipt_is_cleared_when_any_cell_fails(self):
+        from miles.ray.placement_group import start_update_weights
+
+        info = UpdatableEngines(
+            rollout_engines=[],
+            engine_gpu_counts=[],
+            engine_gpu_offsets=[],
+            engine_cell_ids=[],
+            snapshot_cell_id_to_hashes={},
+        )
+        controller = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(return_value=[]),
+            abort_update_weights=AsyncMock(),
+        )
+        actor_model = MagicMock(
+            update_weights=AsyncMock(
+                return_value=WeightUpdateOutput(
+                    weight_version=7,
+                    failed_cell_ids=("cell-1",),
+                    published_receipt={"a": 1},
+                    pending_weight_update=False,
+                )
+            )
+        )
+        rollout_executor = MagicMock(set_weight_version=AsyncMock())
+        placement_group_module._set_published_receipt(controller, (None, "rollout"), {"old": True})
+
+        assert (
+            await start_update_weights(self._args(), actor_model, rollout_executor, controller, rollout_id=1) is None
+        )
+        assert placement_group_module._get_published_receipt(controller, (None, "rollout")) is None
+
 
 def _make_trainer_handle(
     *, initialized: bool = False, deployment_identity: DeploymentIdentity | None = None

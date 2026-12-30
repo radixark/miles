@@ -3,7 +3,7 @@
 The host's 8 TensorCores form one slice that the two jobs share. sglang serves the policy on devices 4-7 (chips 2-3),
 as one TP4 server or, with `--engine-tp 1|2`, as 4 or 2 smaller servers side by side; the torchtitan trainer runs
 as 4 ranks on devices 0-3 (chips 0-1) and drives those servers as external rollout engines. Weights reach every
-server device to device over ICI (`--update-weight-transfer-mode ici`). With `--true-on-policy` the two jobs share
+server device to device over ICI (`--update-weight-transfer-mode custom --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.ici.UpdateWeightIci`). With `--true-on-policy` the two jobs share
 one chip instead: the trainer on core 0, a TP1 engine on core 1. With `--opd` a third job joins the slice: the
 trainer on devices 0-1, a TP4 engine on 2-5 and a TP2 teacher on 6-7.
 scripts/tpu/README.md describes the environment both expect.

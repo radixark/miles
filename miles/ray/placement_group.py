@@ -8,6 +8,7 @@ from argparse import Namespace
 from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
+from weakref import WeakKeyDictionary
 
 import ray
 from ray.util.placement_group import PlacementGroup, placement_group, placement_group_table
@@ -67,7 +68,26 @@ from miles.utils.workers.worker_provider.static import wait_static_addrs_ready
 logger = logging.getLogger(__name__)
 
 NODE_RANK_ENV_VAR = "MILES_RAY_NODE_RANK"
-_published_protocol_receipts: dict[tuple[str | None, str | None, str], object] = {}
+_published_protocol_receipts: WeakKeyDictionary[object, dict[tuple[str | None, str], object]] = WeakKeyDictionary()
+
+
+def _get_published_receipt(inference_controller: object, key: tuple[str | None, str]) -> object | None:
+    receipts = _published_protocol_receipts.get(inference_controller)
+    return None if receipts is None else receipts.get(key)
+
+
+def _set_published_receipt(inference_controller: object, key: tuple[str | None, str], receipt: object) -> None:
+    receipts = _published_protocol_receipts.get(inference_controller)
+    if receipts is None:
+        receipts = {}
+        _published_protocol_receipts[inference_controller] = receipts
+    receipts[key] = receipt
+
+
+def _clear_published_receipt(inference_controller: object, key: tuple[str | None, str]) -> None:
+    receipts = _published_protocol_receipts.get(inference_controller)
+    if receipts is not None:
+        receipts.pop(key, None)
 
 
 @ray.remote(num_gpus=1)
@@ -533,7 +553,7 @@ class PendingWeightUpdate:
         rollout_id: int | None,
         trainer_model_id: str | None,
         replay_checkpoint_dir: str | None,
-        receipt_key: tuple[str | None, str | None, str],
+        receipt_key: tuple[str | None, str],
     ) -> None:
         self._args = args
         self._actor_model = actor_model
@@ -551,14 +571,17 @@ class PendingWeightUpdate:
     def done(self) -> bool:
         return self._settle_task is not None and self._settle_task.done()
 
+    async def abort(self) -> None:
+        _clear_published_receipt(self._inference_controller, self._receipt_key)
+        if self._replay_checkpoint_dir is not None:
+            shutil.rmtree(self._replay_checkpoint_dir, ignore_errors=True)
+        await self._inference_controller.abort_update_weights()
+
     async def _run_settle(self) -> None:
         try:
             await self._actor_model.wait_pending_weight_update()
         except BaseException:
-            _published_protocol_receipts.pop(self._receipt_key, None)
-            if self._replay_checkpoint_dir is not None:
-                shutil.rmtree(self._replay_checkpoint_dir, ignore_errors=True)
-            await self._inference_controller.abort_update_weights()
+            await self.abort()
             raise
         await _finalize_update_weights(
             self._args,
@@ -591,7 +614,7 @@ async def _finalize_update_weights(
     rollout_id: int | None,
     trainer_model_id: str | None,
     replay_checkpoint_dir: str | None,
-    receipt_key: tuple[str | None, str | None, str],
+    receipt_key: tuple[str | None, str],
 ) -> None:
     try:
         checksum_results = await inference_controller.end_update_weights(
@@ -610,7 +633,7 @@ async def _finalize_update_weights(
             replay_weight_version=None if replay_checkpoint_dir is None else str(output.weight_version),
         )
     except BaseException:
-        _published_protocol_receipts.pop(receipt_key, None)
+        _clear_published_receipt(inference_controller, receipt_key)
         raise
     finally:
         if replay_checkpoint_dir is not None:
@@ -628,16 +651,16 @@ async def _finalize_update_weights(
         try:
             await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
         except BaseException:
-            _published_protocol_receipts.pop(receipt_key, None)
+            _clear_published_receipt(inference_controller, receipt_key)
             raise
         if output.published_receipt is not None and not output.failed_cell_ids:
-            _published_protocol_receipts[receipt_key] = output.published_receipt
+            _set_published_receipt(inference_controller, receipt_key, output.published_receipt)
         else:
-            _published_protocol_receipts.pop(receipt_key, None)
+            _clear_published_receipt(inference_controller, receipt_key)
 
 
 # TODO: move (when reorganizing files)
-async def update_weights(
+async def start_update_weights(
     args,
     actor_model,
     rollout_executor,
@@ -653,8 +676,8 @@ async def update_weights(
         )
 
     info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
-    receipt_key = (args.run_uuid, trainer_model_id, info.receiver_pool)
-    receipt = _published_protocol_receipts.get(receipt_key)
+    receipt_key = (trainer_model_id, info.receiver_pool)
+    receipt = _get_published_receipt(inference_controller, receipt_key)
     if receipt is not None:
         info = replace(info, published_protocol_receipt=receipt)
     replay_checkpoint_dir = None
@@ -669,7 +692,7 @@ async def update_weights(
             # the id only names a default export path, which `path` overrides
             await actor_model.export_hf(0 if rollout_id is None else rollout_id, replay_checkpoint_dir)
     except BaseException:
-        _published_protocol_receipts.pop(receipt_key, None)
+        _clear_published_receipt(inference_controller, receipt_key)
         if replay_checkpoint_dir is not None:
             # a failed export may have written part of the checkpoint, or nothing
             shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
@@ -700,6 +723,33 @@ async def update_weights(
         receipt_key=receipt_key,
     )
     return None
+
+
+async def update_weights(
+    args,
+    actor_model,
+    rollout_executor,
+    inference_controller: BaseWorkerHandle,
+    *,
+    rollout_id: int | None = None,
+    trainer_model_id: str | None = None,
+    export_dir: str | None = None,
+) -> None:
+    pending = await start_update_weights(
+        args,
+        actor_model,
+        rollout_executor,
+        inference_controller,
+        rollout_id=rollout_id,
+        trainer_model_id=trainer_model_id,
+        export_dir=export_dir,
+    )
+    if pending is not None:
+        await pending.abort()
+        raise RuntimeError(
+            "Background weight updates are only supported by train_async.py; "
+            "disable background sync or use train_async.py"
+        )
 
 
 def _log_inference_engine_weight_checksums(

@@ -93,6 +93,14 @@ def weight_update_selector(*, enable_mtp_training: bool) -> str:
     return "all" if enable_mtp_training else "target"
 
 
+def _mark_failed_weight_sync_results(cell_updaters: Sequence[_RolloutCellUpdater], results: list, *, op: str) -> None:
+    """Mark each cell that reported ``success=False`` errored (raises immediately when weight-update FT is off)."""
+    for updater, result in zip(cell_updaters, results, strict=True):
+        if isinstance(result, Mapping) and result.get("success") is False:
+            msg = result.get("message") or result.get("error_message") or result.get("error") or "unknown error"
+            updater.mark_errored(RuntimeError(f"{op} failed on a rollout engine: {msg}"))
+
+
 def begin_weight_update(
     cell_updaters: Sequence[_RolloutCellUpdater], selector: str = "all", *, sync_base: bool = True
 ) -> None:
@@ -104,7 +112,7 @@ def begin_weight_update(
             for updater in cell_updaters
         ]
     )
-    check_weight_sync_results(results, is_lora=not sync_base)
+    _mark_failed_weight_sync_results(cell_updaters, results, op="begin_weight_update")
 
 
 def end_weight_update(
@@ -118,11 +126,7 @@ def end_weight_update(
             for updater in cell_updaters
         ]
     )
-    for updater, result in zip(cell_updaters, results, strict=True):
-        if isinstance(result, Mapping) and result.get("success") is False:
-            updater.mark_errored(
-                RuntimeError(f"end_weight_update failed on a rollout engine: {result.get('message')}")
-            )
+    _mark_failed_weight_sync_results(cell_updaters, results, op="end_weight_update")
 
 
 def register_lora_adapter(
@@ -146,7 +150,7 @@ def set_weight_version(cell_updaters: Sequence[_RolloutCellUpdater], weight_vers
             for updater in cell_updaters
         ]
     )
-    check_weight_sync_results(results, is_lora=False)
+    _mark_failed_weight_sync_results(cell_updaters, results, op="update_weight_version")
 
 
 def check_weight_sync_results(results: list, *, is_lora: bool) -> None:

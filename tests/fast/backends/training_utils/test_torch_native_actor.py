@@ -520,6 +520,53 @@ class TestPublishedWeightVersion:
         assert actor._published_weight_version == 3
         actor.weight_updater.verify_engine_version.assert_not_called()
 
+    def test_pending_sync_defers_commit_and_sleep_latches_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        actor = _Provider()
+        actor.args.debug_train_only = False
+        actor.args.ci_test = True
+        actor.args.offload_train = False
+        actor._published_weight_version = 2
+        actor._pending_update = None
+        actor._pending_verify_version = None
+        actor._pending_update_error = None
+        actor.weight_updater = MagicMock()
+        actor.weight_updater.has_pending_sync = True
+        actor.weight_updater.update_weights.return_value = True
+        receipt = {"attempt": "u3"}
+        actor.weight_updater.protocol.make_receipt.return_value = receipt
+        info = SimpleNamespace(
+            rollout_engines=[object()],
+            kv_offloaded_cell_ids=frozenset(),
+            published_protocol_receipt=None,
+            snapshot_cell_id_to_hashes={"cell-0": "h0"},
+        )
+        monkeypatch.setattr(base_module, "print_memory", lambda message: None)
+        monkeypatch.setattr(base_module, "clear_memory", lambda: None)
+
+        out = TorchNativeTrainRayActor.update_weights.__wrapped__(
+            actor, info, debug_weight_update_id="u3", rollout_id=1
+        )
+        assert out.pending_weight_update is True
+        assert out.published_receipt == receipt
+        assert actor._published_weight_version == 2
+        actor.weight_updater.protocol.record_candidate_receipt.assert_not_called()
+        actor.weight_updater.verify_engine_version.assert_not_called()
+
+        actor.wait_pending_weight_update()
+        assert actor._published_weight_version == 3
+        actor.weight_updater.protocol.record_candidate_receipt.assert_called_once_with(receipt)
+        actor.weight_updater.verify_engine_version.assert_called_once_with(info.rollout_engines, weight_version=3)
+
+        # A failure raised during sleep() must stay latched for the subsequent wait_pending_weight_update().
+        actor._pending_update = (4, {"attempt": "u4"})
+        actor.weight_updater.wait_pending_sync.side_effect = RuntimeError("bg boom")
+        with pytest.raises(RuntimeError, match="bg boom"):
+            TorchNativeTrainRayActor.sleep.__wrapped__(actor)
+        actor.weight_updater.wait_pending_sync.side_effect = None
+        with pytest.raises(RuntimeError, match="bg boom"):
+            actor.wait_pending_weight_update()
+        assert actor._published_weight_version == 3
+
     def test_the_saved_version_is_durable_when_written(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Trainer rank 0 may run on another node, whose writes the committing driver cannot fsync."""
         synced = record_fsyncs(monkeypatch, base_module)

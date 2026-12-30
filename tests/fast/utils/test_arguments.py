@@ -4516,6 +4516,34 @@ class TestWeightTransferModeSelection:
             with pytest.raises(AssertionError, match="needs a partial-target weight update"):
                 miles_validate_args(self._parse_custom(["--use-fault-tolerance"]))
 
+    def test_custom_protocol_capabilities_are_validated_against_backend(self):
+        class BgAndPartialProtocol(WeightTransferProtocol):
+            supports_background_sync = True
+            supports_partial_target = True
+
+        class BgProtocol(WeightTransferProtocol):
+            supports_background_sync = True
+
+        class ReceiptProtocol(WeightTransferProtocol):
+            def make_receipt(self, *, attempt_id, weight_version, snapshot_cell_id_to_hashes):
+                return {"attempt_id": attempt_id}
+
+        class LocalExpertProtocol(WeightTransferProtocol):
+            yields_rank_local_experts = True
+
+        with function_registry.temporary("test:protocol", BgAndPartialProtocol):
+            with pytest.raises(AssertionError, match="cannot combine supports_background_sync"):
+                miles_validate_args(self._parse_custom(["--train-backend", "torchtitan"]))
+        with function_registry.temporary("test:protocol", BgProtocol):
+            with pytest.raises(AssertionError, match="only supported by torch_native backends"):
+                miles_validate_args(self._parse_custom(["--train-backend", "megatron"]))
+        with function_registry.temporary("test:protocol", ReceiptProtocol):
+            with pytest.raises(AssertionError, match="receipt hooks"):
+                miles_validate_args(self._parse_custom(["--train-backend", "megatron"]))
+        with function_registry.temporary("test:protocol", LocalExpertProtocol):
+            with pytest.raises(AssertionError, match="torchtitan weight iterator"):
+                miles_validate_args(self._parse_custom(["--train-backend", "fsdp"]))
+
     @pytest.mark.parametrize(
         "extra",
         [

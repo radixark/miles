@@ -19,7 +19,10 @@ from miles.backends.training_utils.data.token_space_media_process import (
     build_trainer_processor,
 )
 from miles.backends.training_utils.types import TrainStepOutput
-from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+from miles.backends.training_utils.weight_update.protocol import (
+    get_weight_transfer_protocol_class,
+    resolve_weight_transfer_protocol_args,
+)
 from miles.backends.training_utils.weight_update.weights_export import WeightsExport
 from miles.platforms import current_platform
 from miles.ray.rollout.inference_controller import UpdatableEngines
@@ -146,7 +149,7 @@ class TrainRayActor(NodeProbeMixin):
         os.environ["LOCAL_RANK"] = str(get_local_gpu_id(gpu_ids))
         # At construction, not in init(): a protocol that shares devices with an engine must join before discovery.
         get_weight_transfer_protocol_class(args).before_distributed_init(
-            args, job_rank=self._rank, job_size=self._world_size
+            resolve_weight_transfer_protocol_args(args), job_rank=self._rank, job_size=self._world_size
         )
 
         configure_logger(
