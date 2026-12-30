@@ -1375,9 +1375,10 @@ class TestAFailedSyncChangesSendersOnlyWhereTheProtocolAllowsIt:
 
     async def _update(self, group: TrainerController) -> WeightUpdateOutput:
         with function_registry.temporary("test:protocol", self._protocol_class):
-            return await group._update_weights_on_first_alive_cell(
+            output, _cell = await group._update_weights_on_first_alive_cell(
                 _make_engines(1), debug_weight_update_id="id", rollout_id=None, export_dir=None
             )
+            return output
 
     async def test_by_default_the_sync_is_retried_on_the_next_cell(self):
         group = self._make_group(WeightTransferProtocol)

@@ -294,6 +294,8 @@ class TestTakeOverInference:
         controller.args = SimpleNamespace(colocate=False)
         controller.servers = {}
         controller.context_lock = ContextLock("InferenceController")
+        controller._published_protocol_receipts = {}
+        controller._active_weight_update_key = None
         await controller.start_update_weights()
 
         handle = fake_components.controller_handle

@@ -348,6 +348,8 @@ def _make_controller(
     controller._engine_provider = engines
     controller._router_providers = [_FakeWorkerProvider([])]
     controller._engine_topology_reporter = EngineTopologyReporter()
+    controller._published_protocol_receipts = {}
+    controller._active_weight_update_key = None
     return controller
 
 
