@@ -146,6 +146,7 @@ def _run(
     rank: int = 0,
     weight_version: int = 1,
     kv_offloaded_cell_ids: frozenset[str] = frozenset(),
+    on_barrier=None,
 ) -> None:
     with (
         patch(f"{_UPDATER_MODULE}.dist") as dist_mock,
@@ -154,6 +155,8 @@ def _run(
         dist_mock.get_rank.return_value = rank
         dist_mock.get_world_size.return_value = 1
         dist_mock.all_gather_object.side_effect = lambda results, value, group: results.__setitem__(0, value)
+        if on_barrier is not None:
+            dist_mock.barrier.side_effect = lambda **kwargs: on_barrier()
         return updater.update_weights(weight_version=weight_version, kv_offloaded_cell_ids=kv_offloaded_cell_ids)
 
 
@@ -262,12 +265,15 @@ class TestWeightUpdateSessionFrame:
         """A protocol whose engine op is legal only inside the session must not start it while begin is in flight."""
         calls: list[tuple[int, str, dict]] = []
         updater = _make_updater(_make_engines(calls))
-        phases_at_open: list[list[str]] = []
-        updater.protocol.after_session_open.side_effect = lambda: phases_at_open.append(_phases(calls))
+        updater._hf_weight_iterator.iter_hf_weights.return_value = iter([[("w", object())]])
+        events: list[str] = []
+        updater.protocol.after_session_open.side_effect = lambda: events.append(f"open:{_phases(calls)}")
+        updater.protocol.send_bucket.side_effect = lambda bucket: events.append("send")
 
-        _run(updater, rank=rank)
+        _run(updater, rank=rank, on_barrier=lambda: events.append("barrier"))
 
-        assert phases_at_open == [_PREPARE_PHASES if rank == 0 else []]
+        expected_open = f"open:{_PREPARE_PHASES if rank == 0 else []}"
+        assert events[:3] == ["barrier", expected_open, "send"]
 
     @pytest.mark.parametrize("failed_method", _PREPARE_PHASES + _FINALIZE_PHASES[:-1])
     @pytest.mark.parametrize("failed_engine_index", [0, 1])
