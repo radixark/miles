@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     args = startup_info.args
     assert not args.colocate or args.fully_async, "Colocation is only supported for async training with --fully-async."
+    # The next rollout overlaps the weight update here, and a host-local batch must come from one weight version.
+    assert args.rollout_host_local_port is None, "--rollout-host-local-port needs the synchronous driver: run train.py"
     validate_async_off_policy_correction(args)
     capability = init_orchestration_script(startup_info, disposer=disposer)
     trainer_handles = create_trainer_handles(

@@ -45,6 +45,7 @@ from miles.utils.args.configs.data import DataConfig
 from miles.utils.args.configs.fault_tolerance import _DEFAULT_FT_API_SERVER_PORT
 from miles.utils.args.configs.router import RouterConfig
 from miles.utils.args.custom_function import (
+    CustomFunctionConfig,
     _compute_config_class,
     add_user_provided_function_arguments,
     resolve_custom_function_configs,
@@ -63,7 +64,7 @@ from miles.utils.hf_utils.config import is_dsa, load_hf_config
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
-from miles.utils.lora.utils import is_lora_enabled, is_multi_lora_enabled, lora_sync_sends_base
+from miles.utils.lora.utils import is_lora_enabled, is_multi_lora_enabled, lora_rollout_enabled, lora_sync_sends_base
 from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp, pp_layer_splits
 from miles.utils.msc_utils import reject_msc_checkpoint_args, storage_path
 from miles.utils.object_store_config import (
@@ -100,6 +101,8 @@ CAKE_BACKEND_ARGS = ("linear_attention_backend", "dsa_attention_backend", "miles
 LINEAR_ATTENTION_INPUT_NORMS = ("te", "hf")
 
 FULLY_ASYNC_ROLLOUT_PATH = "miles.rollout.fully_async_rollout.FullyAsyncRolloutFn"
+INFERENCE_ROLLOUT_PATH = "miles.rollout.inference_rollout.inference_rollout_common.InferenceRolloutFn"
+HOST_LOCAL_ROLLOUT_PATH = "miles.rollout.inference_rollout.host_local.HostLocalRolloutFn"
 
 
 def resolve_rollout_function_paths(args: argparse.Namespace) -> None:
@@ -107,10 +110,12 @@ def resolve_rollout_function_paths(args: argparse.Namespace) -> None:
     if use_legacy_rollout_v1():
         standard_path = "miles.rollout.sglang_rollout.generate_rollout"
     else:
-        standard_path = "miles.rollout.inference_rollout.inference_rollout_common.InferenceRolloutFn"
+        standard_path = INFERENCE_ROLLOUT_PATH
     rollout_path = args.rollout_function_path or standard_path
     if args.fully_async:
         rollout_path = FULLY_ASYNC_ROLLOUT_PATH
+    elif rollout_path == INFERENCE_ROLLOUT_PATH and args.rollout_host_local_port is not None:
+        rollout_path = HOST_LOCAL_ROLLOUT_PATH
     # Resolved after the override: shared-engine eval must reach the producer it pauses.
     eval_path = args.eval_function_path or rollout_path
     args.rollout_function_path = rollout_path
@@ -505,6 +510,7 @@ def parse_args_and_get_parser(
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
     _check_pd_weight_update_args(args, sglang=sglang)
+    _check_rollout_host_local_args(args, sglang=sglang)
     validate_score_centering_args(args, sglang=sglang)
     args.require_prefill_weight_versions = _resolve_require_prefill_weight_versions(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
@@ -1374,6 +1380,63 @@ def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> No
             "--check-weight-update-replay-dir reloads the exported checkpoint with the engines' load format, "
             "which is dummy here (--sglang-load-format dummy or MILES_SGLANG_DUMMY_LOAD=1)"
         )
+
+
+def _check_rollout_host_local_args(args, *, sglang: SglangConfig) -> None:
+    """Refuse what host-local rollout does not carry to the companions, so no setting silently stops applying."""
+    if args.rollout_host_local_port is None:
+        return
+    if not 1 <= args.rollout_host_local_port <= 65535:
+        raise ValueError(f"--rollout-host-local-port must be in [1, 65535], got {args.rollout_host_local_port}")
+    if args.rollout_host_local_auth_token_file is None:
+        raise ValueError("--rollout-host-local-port requires --rollout-host-local-auth-token-file")
+    rollout_path = args.rollout_function_path
+    if isinstance(rollout_path, CustomFunctionConfig):
+        rollout_path = rollout_path.path
+    unsupported = {
+        "engines not listed in --rollout-external-engine-addrs": args.rollout_external_engine_addrs is None,
+        "a rollout function other than the built-in one": rollout_path != HOST_LOCAL_ROLLOUT_PATH,
+        "--fully-async or --partial-rollout": args.fully_async or args.partial_rollout,
+        "--colocate": args.colocate,
+        "--use-distributed-post": args.use_distributed_post,
+        "custom generate or agent functions, or the session server": (
+            args.custom_generate_function_path is not None
+            or args.custom_agent_function_path is not None
+            or bool(args.use_session_server)
+        ),
+        "oversampling or sample filters": (
+            args.over_sampling_batch_size != args.rollout_batch_size
+            or args.dynamic_sampling_filter_path is not None
+            or args.rollout_sample_filter_path is not None
+            or args.rollout_all_samples_process_path is not None
+        ),
+        "rollout side outputs (routing or indexer replay, output store, top logprobs, sampling support)": (
+            args.use_rollout_routing_replay
+            or args.use_rollout_indexer_replay
+            or args.use_output_store
+            or args.rollout_top_logprobs_num > 0
+            or args.use_sampling_support_replay
+        ),
+        "--recompute-logprobs-via-prefill or on-policy distillation": (
+            args.recompute_logprobs_via_prefill or args.use_opd
+        ),
+        "--multimodal-token-space-processing": args.multimodal_token_space_processing,
+        "LoRA rollout": lora_rollout_enabled(args),
+        "rollout fault tolerance": "rollout" in args.ft_components,
+        "PD or Dynamo routing": args.rollout_external_router_pd or args.dynamo_config is not None,
+        "debug modes that skip rollout or weight updates": (
+            args.debug_rollout_only
+            or args.debug_train_only
+            or args.debug_skip_weight_update
+            or args.load_debug_rollout_data is not None
+        ),
+        "--disable-rollout-global-dataset": not args.rollout_global_dataset,
+        "more than one policy model": len(sglang.models) > 1,
+        # The companion sends /generate to the engines directly, without the router's engine credentials.
+        "engines that require --sglang-api-key": bool(sglang.base_args["api_key"]),
+    }
+    if refused := [name for name, active in unsupported.items() if active]:
+        raise ValueError(f"--rollout-host-local-port does not support: {'; '.join(refused)}")
 
 
 def _resolve_require_prefill_weight_versions(args, *, sglang: SglangConfig) -> bool:

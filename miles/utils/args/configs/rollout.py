@@ -258,6 +258,27 @@ class RolloutRelatedConfig(BaseConfig):
             )
         ),
     ] = 600.0
+    rollout_host_local_port: A[
+        int | None,
+        Arg(
+            help=(
+                "Opt in to host-local rollout for the engines of --rollout-external-engine-addrs (train.py only). "
+                "Each training rollout deals whole prompt groups to the hosts that serve those engines and sends "
+                "each host one request on this port, where a companion started with "
+                "`python -m miles.rollout.inference_rollout.host_local_companion` generates the samples on that "
+                "host's engines and grades them with the run's reward function. Eval keeps the central path."
+            )
+        ),
+    ] = None
+    rollout_host_local_auth_token_file: A[
+        str | None,
+        Arg(
+            help=(
+                "File readable on the rollout executor and on every host-local companion host, holding the token "
+                "that authenticates host-local rollout requests. Required with --rollout-host-local-port."
+            )
+        ),
+    ] = None
     custom_inference_engine_provider_path: A[
         CustomFunctionConfig | None,
         Arg(
