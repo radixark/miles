@@ -656,6 +656,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
     args = SimpleNamespace(
         backend=SimpleNamespace(load=None, save=save),
         hf_checkpoint="/hf",
+        hf_checkpoint_revision=None,
         num_rollout=10,
         rollout_batch_size=4,
         n_samples_per_prompt=8,

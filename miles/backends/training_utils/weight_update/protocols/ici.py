@@ -27,7 +27,7 @@ class UpdateWeightFromIci(WeightTransferProtocol):
     """
 
     # every trainer rank sends whole dense tensors, so it must hold every PP stage's
-    required_placement = WeightUpdatePlacement(gather_pp=True)
+    required_placement = WeightUpdatePlacement(gather_pp=True, gather_ep=False)
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)

@@ -3,9 +3,11 @@ import os
 import tempfile
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from huggingface_hub import snapshot_download
 
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.torchtitan_utils import compat
@@ -30,7 +32,7 @@ from miles.platforms import current_platform
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.context_utils import with_defer
 from miles.utils.disk_backed_tensor import optimizer_state_dir_root
-from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.distributed_utils import get_gloo_group, one_rank_per_node_at_a_time, raise_if_any_rank_failed
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.lora.utils import is_lora_enabled
 from miles.utils.memory_utils import clear_memory, print_memory
@@ -71,6 +73,27 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
 
         assert recv_ckpt_src_rank is None, "torchtitan backend does not support checkpoint healing"
         assert not with_opd_teacher, "torchtitan backend does not support on-policy distillation yet"
+
+        if args.hf_checkpoint_revision is not None:
+            # Even on resume the HF iterator reads shard dtypes. Rollout-only debug just builds the config.
+            error = None
+            with one_rank_per_node_at_a_time(per_node=False):
+                try:
+                    snapshot = snapshot_download(
+                        args.hf_checkpoint,
+                        revision=args.hf_checkpoint_revision,
+                        allow_patterns=["*.json", "*.py"] if args.debug_rollout_only else None,
+                    )
+                    if not args.debug_rollout_only and not any(Path(snapshot).glob("*.safetensors")):
+                        raise FileNotFoundError(
+                            f"No TorchTitan weights in {snapshot}. Cache the complete HF snapshot."
+                        )
+                    args = args.model_copy(update={"hf_checkpoint": snapshot, "hf_checkpoint_revision": None})
+                except Exception as exc:
+                    # Finish every turn's barrier before propagating a node-local download failure.
+                    error = exc
+            raise_if_any_rank_failed(error, context="TorchTitan Hub snapshot")
+            self.args = args
 
         config = build_trainer_config(
             args,

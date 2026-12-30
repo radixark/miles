@@ -162,8 +162,8 @@ class FakeTrainerController:
         self.trained.append((rollout_id, rollout_data_pack))
         return []
 
-    async def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
-        return None
+    async def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> bool:
+        return False
 
     async def update_weights(self, rollout_id: int | None = None) -> None:
         return None

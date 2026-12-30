@@ -13,6 +13,7 @@ def _make_actor(*, save: str | None = None, load: str | None = None) -> TorchNat
     actor = object.__new__(TorchNativeTrainRayActor)
     actor.args = SimpleNamespace(
         debug_rollout_only=False,
+        save_hf=None,
         debug_train_only=False,
         ci_test=False,
         colocate=False,

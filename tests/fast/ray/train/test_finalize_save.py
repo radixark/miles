@@ -35,6 +35,16 @@ def _controller(saving_cell: FakeCell | None, *, cells: list[FakeCell]) -> Train
     return controller
 
 
+@pytest.mark.parametrize("subdir", [None, "attempt"])
+@pytest.mark.parametrize("results, exported", [([True, True], True), ([False, True], False), ([], False)])
+async def test_periodic_export_requires_success_on_every_rank(subdir, results, exported):
+    cell = FakeCell("c0", results=results)
+    cell.cell_index = 0
+    controller = _controller(None, cells=[cell])
+    assert await controller.save_model(4, save_subdir=subdir) is exported
+    assert controller._pending_save_cell is cell
+
+
 class TestFinalizeSave:
     async def test_nothing_pending_is_finished(self):
         assert await _controller(None, cells=[]).finalize_save() == "finished"

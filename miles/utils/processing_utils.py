@@ -17,7 +17,9 @@ from miles.utils.hf_utils.config import register_hf_config_aliases
 logger = logging.getLogger(__name__)
 
 
-def _fix_v5_tokenizer_components(tokenizer: PreTrainedTokenizerBase, model_name_or_path: str) -> None:
+def _fix_v5_tokenizer_components(
+    tokenizer: PreTrainedTokenizerBase, model_name_or_path: str, *, revision: str | None = None
+) -> None:
     # transformers v5's LlamaTokenizerFast rebuilds pre_tokenizer/decoder in
     # __init__, discarding the originals from tokenizer.json.  DeepSeek-V3.2
     # declares LlamaTokenizerFast but actually uses ByteLevel, so without this
@@ -35,7 +37,7 @@ def _fix_v5_tokenizer_components(tokenizer: PreTrainedTokenizerBase, model_name_
         if local_path.is_file():
             tok_file = str(local_path)
         else:
-            tok_file = hf_hub_download(model_name_or_path, "tokenizer.json", local_files_only=True)
+            tok_file = hf_hub_download(model_name_or_path, "tokenizer.json", revision=revision, local_files_only=True)
         raw = RawTokenizer.from_file(tok_file)
     except Exception as e:
         logger.warning("Could not load tokenizer.json for %s: %s", model_name_or_path, e)
@@ -90,7 +92,7 @@ def load_tokenizer(name_or_path: str, chat_template_path: str | None = None, **k
         assert chat_template_path is None, "Ergo's chat framing is token-level; it takes no chat template file"
         return ErgoTrainTokenizer.from_pretrained(name_or_path)
     tokenizer = AutoTokenizer.from_pretrained(name_or_path, **kwargs)
-    _fix_v5_tokenizer_components(tokenizer, name_or_path)
+    _fix_v5_tokenizer_components(tokenizer, name_or_path, revision=kwargs.get("revision"))
     if chat_template_path:
         assert os.path.isfile(chat_template_path), (
             f"chat_template_path not found: {chat_template_path}. "

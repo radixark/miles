@@ -1,4 +1,5 @@
 from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -38,6 +39,7 @@ def _actor(titan_actor_module: ModuleType, save: Path, *, async_save: bool):
     actor = actor_type.__new__(actor_type)
     actor.args = SimpleNamespace(
         debug_rollout_only=False,
+        save_hf=None,
         lora_rank=0,
         lora_adapter_path=None,
         backend=SimpleNamespace(save=str(save), async_save=async_save),
@@ -142,3 +144,78 @@ def test_latest_torchtitan_step_dir_picks_highest_completed_numeric_step(tmp_pat
     monkeypatch.chdir(tmp_path)
     assert latest_torchtitan_step_dir("") is None
     assert latest_torchtitan_step_dir(tmp_path, dump_subdir="ref") is None
+
+
+@pytest.mark.parametrize("cache", ["empty", "config_only", "offline", "rollout_only", "download_error"])
+def test_hub_checkpoint_populates_worker_cache_before_titan_init(titan_actor_module, tmp_path, monkeypatch, cache):
+    from miles.utils.distributed_utils import RanksFailedError
+
+    titan = titan_actor_module
+    revision = "a" * 40
+    snapshot = tmp_path / revision
+    if cache != "empty":
+        snapshot.mkdir()
+        (snapshot / "config.json").write_text("{}")
+    events = []
+
+    def init_common(self, args, *a, **kwargs):
+        events.append("initialized")
+        self.args = args
+
+    @contextmanager
+    def take_turn(*, per_node):
+        assert not per_node
+        events.append("entered")
+        yield
+        events.append("released")
+
+    def download(repo, *, revision, allow_patterns=None):
+        assert events == ["initialized", "entered"]
+        assert repo == "example/tiny" and revision == snapshot.name
+        if cache == "download_error":
+            raise OSError("download interrupted")
+        if cache == "rollout_only":
+            assert allow_patterns == ["*.json", "*.py"]
+        elif cache != "offline":
+            assert allow_patterns is None
+            snapshot.mkdir(exist_ok=True)
+            for name in ("config.json", "tokenizer.json", "model.safetensors"):
+                (snapshot / name).touch()
+        return str(snapshot)
+
+    monkeypatch.setattr(titan, "snapshot_download", download)
+    monkeypatch.setattr(titan.compat, "install", lambda: None)
+    monkeypatch.setattr(titan.TorchNativeTrainRayActor, "_init_common", init_common)
+    monkeypatch.setattr(titan, "one_rank_per_node_at_a_time", take_turn)
+    args = SimpleNamespace(
+        backend=titan.TorchtitanArgsNamespace(load=None),
+        hf_checkpoint="example/tiny",
+        hf_checkpoint_revision=revision,
+        debug_rollout_only=cache == "rollout_only",
+        num_rollout=1,
+        rollout_batch_size=1,
+        n_samples_per_prompt=1,
+        global_batch_size=1,
+        lora_rank=0,
+        lora_adapter_path=None,
+    )
+    args.model_copy = lambda *, update: SimpleNamespace(**(vars(args) | update))
+    actor = object.__new__(titan.TorchtitanTrainRayActor)
+
+    class AssetsReady(Exception):
+        pass
+
+    def inspect_assets(resolved, *, hf_assets_path, **kwargs):
+        assert actor.args is resolved
+        assert resolved.hf_checkpoint == hf_assets_path == str(snapshot)
+        assert resolved.hf_checkpoint_revision is None
+        if not resolved.debug_rollout_only:
+            assert (snapshot / "tokenizer.json").is_file()
+            assert (snapshot / "model.safetensors").is_file()
+        raise AssetsReady
+
+    monkeypatch.setattr(titan, "build_trainer_config", inspect_assets)
+    failure = cache in ("offline", "download_error")
+    with pytest.raises(RanksFailedError if failure else AssetsReady):
+        actor.init(args, "actor", indep_dp_info=SimpleNamespace(quorum_id=0), indep_dp_store_addr=None)
+    assert events == ["initialized", "entered", "released"]

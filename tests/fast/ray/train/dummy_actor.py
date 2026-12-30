@@ -85,8 +85,9 @@ class DummyTrainActor:
     def offload_grad_buffer(self) -> None:
         self._record("offload_grad_buffer", (), {})
 
-    def save_model(self, *args: Any, **kwargs: Any) -> None:
+    def save_model(self, *args: Any, **kwargs: Any) -> bool:
         self._record("save_model", args, kwargs)
+        return False
 
     def export_hf(self, *args: Any, **kwargs: Any) -> None:
         self._record("export_hf", args, kwargs)

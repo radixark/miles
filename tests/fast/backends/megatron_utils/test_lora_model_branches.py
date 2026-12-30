@@ -309,16 +309,33 @@ class TestSaveLoRaBranch:
 _HF_EXPORT_MODULE = "miles.backends.megatron_utils.hf_export"
 
 
+@patch(f"{_HF_EXPORT_MODULE}.get_parallel_state")
+def test_periodic_export_protects_eval_staging(parallel_state, tmp_path):
+    from miles.backends.megatron_utils.hf_export import save_hf_model
+    from miles.backends.training_utils.checkpoint.io import CheckpointWriteError
+
+    snapshot = tmp_path / "2/step_1"
+    snapshot.mkdir(parents=True)
+    (snapshot / ".complete").touch()
+    args = make_trainer_args(save_hf=str(tmp_path / "{rollout_id}/step_1"), eval_hf_dir=str(snapshot.parent))
+
+    model = [SimpleNamespace(lora_attached=False)]
+    with pytest.raises(CheckpointWriteError, match="overlaps protected checkpoint"):
+        save_hf_model(args, 2, model, publisher=MagicMock(), adapter_slots=None, raise_on_error=True)
+
+    assert save_hf_model(args, 2, model, publisher=MagicMock(), adapter_slots=None) is False
+    assert (snapshot / ".complete").is_file()
+
+
 class TestSaveHfModelRawLoRA:
     @patch(f"{_HF_EXPORT_MODULE}.write_sampler_export")
     @patch(f"{_HF_EXPORT_MODULE}._get_hf_bridge")
     @patch(f"{_HF_EXPORT_MODULE}.merge_lora_into_weights")
     @patch(f"{_HF_EXPORT_MODULE}.named_params_and_buffers")
     @patch(f"{_HF_EXPORT_MODULE}.is_lora_model", return_value=True)
-    @patch(f"{_HF_EXPORT_MODULE}.write_checkpoint_dir", side_effect=lambda path, write, **_kwargs: write(path))
     @patch(f"{_HF_EXPORT_MODULE}.get_parallel_state")
     def test_raw_lora_writes_merged_weights_and_the_adapter(
-        self, _parallel_state, _write_dir, _is_lora, named_weights, merge, get_bridge, sampler_view, tmp_path
+        self, _parallel_state, _is_lora, named_weights, merge, get_bridge, sampler_view, tmp_path
     ):
         from miles.backends.megatron_utils.hf_export import save_hf_model
 
@@ -329,6 +346,7 @@ class TestSaveHfModelRawLoRA:
         args = Namespace(
             megatron_to_hf_mode="raw",
             hf_checkpoint=_hf_dir(tmp_path),
+            hf_checkpoint_revision=None,
             save_hf=None,
             lora_rank=8,
             lora_alpha=16.0,
@@ -337,14 +355,16 @@ class TestSaveHfModelRawLoRA:
             experts_shared_outer_loras=False,
         )
 
-        save_hf_model(args, 0, model, publisher=publisher, adapter_slots=slots, path=tmp_path, raise_on_error=True)
+        save_hf_model(
+            args, 0, model, publisher=publisher, adapter_slots=slots, path=tmp_path / "export", raise_on_error=True
+        )
 
         merge.assert_called_once_with(model, dict(named_weights.return_value))
         publisher.write_model.assert_called_once_with(
-            tmp_path, weights=merge.return_value, hf_checkpoint=args.hf_checkpoint
+            tmp_path / "export", weights=merge.return_value, hf_checkpoint=args.hf_checkpoint, revision=None
         )
         sampler_view.assert_called_once_with(
-            tmp_path / "adapter", slots, 0, slots.parametrization.return_value, slots.targets, lora_dropout=0.05
+            tmp_path / "export/adapter", slots, 0, slots.parametrization.return_value, slots.targets, lora_dropout=0.05
         )
         get_bridge.assert_not_called()
 
@@ -374,10 +394,9 @@ class _SharedOuterNativeSlots:
 @patch(f"{_HF_EXPORT_MODULE}.merge_lora_into_weights")
 @patch(f"{_HF_EXPORT_MODULE}.named_params_and_buffers", return_value=[])
 @patch(f"{_HF_EXPORT_MODULE}.is_lora_model", return_value=True)
-@patch(f"{_HF_EXPORT_MODULE}.write_checkpoint_dir", side_effect=lambda path, write, **_kwargs: write(path))
 @patch(f"{_HF_EXPORT_MODULE}.get_parallel_state")
 def test_native_shared_outer_save_hf_writes_the_stacked_adapter_sglang_serves(
-    _parallel_state, _write_dir, _is_lora, _named_weights, _merge, tmp_path
+    _parallel_state, _is_lora, _named_weights, _merge, tmp_path
 ):
     """A per-expert 2D PEFT export has no name for the shared ``[1, ...]`` side; sglang loads the stacked one, with
     the run's rank, alpha and dropout as main wrote them."""
@@ -388,6 +407,7 @@ def test_native_shared_outer_save_hf_writes_the_stacked_adapter_sglang_serves(
     args = Namespace(
         megatron_to_hf_mode="raw",
         hf_checkpoint=_hf_dir(tmp_path),
+        hf_checkpoint_revision=None,
         save_hf=None,
         lora_rank=2,
         lora_alpha=4.0,
@@ -402,11 +422,11 @@ def test_native_shared_outer_save_hf_writes_the_stacked_adapter_sglang_serves(
         [MagicMock()],
         publisher=MagicMock(),
         adapter_slots=_SharedOuterNativeSlots(),
-        path=tmp_path,
+        path=tmp_path / "export",
         raise_on_error=True,
     )
 
-    tensors = load_file(tmp_path / "adapter" / "adapter_model.safetensors")
+    tensors = load_file(tmp_path / "export/adapter" / "adapter_model.safetensors")
     experts = _SharedOuterNativeSlots.experts
     assert {name: tuple(t.shape) for name, t in tensors.items()} == {
         f"{experts}.w1.lora_A.weight": (1, 2, 8),
@@ -416,7 +436,7 @@ def test_native_shared_outer_save_hf_writes_the_stacked_adapter_sglang_serves(
         f"{experts}.w2.lora_A.weight": (4, 2, 6),
         f"{experts}.w2.lora_B.weight": (1, 8, 2),
     }
-    config = json.loads((tmp_path / "adapter" / "adapter_config.json").read_text())
+    config = json.loads((tmp_path / "export/adapter" / "adapter_config.json").read_text())
     assert (config["r"], config["lora_alpha"], config["lora_dropout"]) == (2, 4.0, 0.05)
     # HF module names, which sglang normalizes
     assert config["target_modules"] == [f"{experts}.{leaf}" for leaf in ("down_proj", "gate_proj", "up_proj")]
@@ -447,7 +467,6 @@ class TestSaveHfModelBridgeLoRA:
     @patch(f"{_HF_EXPORT_MODULE}.patch_megatron_model")
     @patch(f"{_HF_EXPORT_MODULE}._get_hf_bridge")
     @patch(f"{_HF_EXPORT_MODULE}.is_lora_model", return_value=True)
-    @patch(f"{_HF_EXPORT_MODULE}.write_checkpoint_dir", side_effect=lambda path, write, **_kwargs: write(path))
     @patch(f"{_HF_EXPORT_MODULE}.get_parallel_state")
     @pytest.mark.parametrize(
         "slot_spec,rank,alpha", [(None, 8, 16.0), ("spec", 4, 12.0)], ids=["single_lora", "multi_lora_slot_0"]
@@ -455,7 +474,6 @@ class TestSaveHfModelBridgeLoRA:
     def test_bridge_lora_writes_slot_0_through_the_peft_export(
         self,
         _parallel_state,
-        _write_dir,
         _is_lora,
         _get_bridge,
         _patch_model,
@@ -479,6 +497,7 @@ class TestSaveHfModelBridgeLoRA:
         args = Namespace(
             megatron_to_hf_mode="bridge",
             hf_checkpoint=_hf_dir(tmp_path),
+            hf_checkpoint_revision=None,
             save_hf=None,
             lora_rank=8,
             lora_alpha=16.0,
@@ -488,7 +507,13 @@ class TestSaveHfModelBridgeLoRA:
         )
 
         save_hf_model(
-            args, 0, [MagicMock()], publisher=publisher, adapter_slots=slots, path=tmp_path, raise_on_error=True
+            args,
+            0,
+            [MagicMock()],
+            publisher=publisher,
+            adapter_slots=slots,
+            path=tmp_path / "export",
+            raise_on_error=True,
         )
 
         slots.slot_spec.assert_called_once_with(0)
@@ -501,7 +526,7 @@ class TestSaveHfModelBridgeLoRA:
             base_model_fingerprint=_fingerprint(args.hf_checkpoint),
         )
         peft_export.assert_called_once_with(
-            tmp_path / "adapter", slots, 0, slots.parametrization.return_value, slots.targets, lora_dropout=0.05
+            tmp_path / "export/adapter", slots, 0, slots.parametrization.return_value, slots.targets, lora_dropout=0.05
         )
         sampler_view.assert_not_called()
 
@@ -509,9 +534,70 @@ class TestSaveHfModelBridgeLoRA:
         plain_peft.return_value = False
         peft_export.reset_mock()
         save_hf_model(
-            args, 0, [MagicMock()], publisher=publisher, adapter_slots=slots, path=tmp_path, raise_on_error=True
+            args,
+            0,
+            [MagicMock()],
+            publisher=publisher,
+            adapter_slots=slots,
+            path=tmp_path / "export",
+            raise_on_error=True,
         )
         peft_export.assert_not_called()
         sampler_view.assert_called_once_with(
-            tmp_path / "adapter", slots, 0, slots.parametrization.return_value, slots.targets, lora_dropout=0.05
+            tmp_path / "export/adapter", slots, 0, slots.parametrization.return_value, slots.targets, lora_dropout=0.05
         )
+
+
+def _check_raw_lora_metadata_failure(rank, root):
+    from datetime import timedelta
+
+    from miles.backends.megatron_utils import hf_export
+    from miles.backends.training_utils.checkpoint.io import CheckpointWriteError
+    from miles.backends.training_utils.weight_update import snapshot_publisher
+    from miles.utils import distributed_utils
+
+    dist.init_process_group(
+        "gloo", init_method=(root / "init").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    distributed_utils.GLOO_GROUP = dist.new_group(backend="gloo")
+    try:
+        model = [SimpleNamespace(lora_attached=True)]
+        args = Namespace(
+            hf_checkpoint=str(root / "hf"), hf_checkpoint_revision=None, megatron_to_hf_mode="raw", lora_dropout=0.0
+        )
+        slots = MagicMock(bf16_adapter_key_style="sampler")
+        iterator = MagicMock()
+        iterator.iter_hf_weights.side_effect = lambda weights: [[("layer", torch.ones(1))]]
+        publisher = snapshot_publisher.SnapshotPublisher(iterator)
+        dest = root / "snapshot"
+
+        def save():
+            return hf_export.save_hf_model(
+                args, 0, model, publisher=publisher, adapter_slots=slots, path=dest, raise_on_error=True
+            )
+
+        with (
+            patch.object(hf_export, "get_parallel_state"),
+            patch.object(hf_export, "named_params_and_buffers", return_value=[]),
+            patch.object(hf_export, "merge_lora_into_weights", return_value={}),
+            patch.object(hf_export, "single_lora_parametrization"),
+            patch.object(hf_export, "write_sampler_export") as write_adapter,
+        ):
+            with patch.object(snapshot_publisher, "copy_hf_metadata_files", side_effect=OSError("disk full")):
+                with pytest.raises(CheckpointWriteError, match="disk full"):
+                    save()
+            write_adapter.assert_not_called()
+            dist.barrier()
+            assert not dest.exists()
+            dist.barrier()
+            write_adapter.side_effect = lambda *a, **kw: dist.barrier()
+            assert save()
+            write_adapter.assert_called_once()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_metadata_failure_stops_all_ranks_before_lora_collectives(tmp_path):
+    _hf_dir(tmp_path)
+    torch.multiprocessing.spawn(_check_raw_lora_metadata_failure, args=(tmp_path,), nprocs=2)
+    assert (tmp_path / "snapshot/.complete").is_file()

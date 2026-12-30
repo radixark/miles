@@ -4,22 +4,33 @@
 
 import logging
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import torch.distributed as dist
+from safetensors import SafetensorError
 
 from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.file_utils import resolve_checkpoint_destination
 
 logger = logging.getLogger(__name__)
+
+# safetensors reports filesystem failures from its Rust writer as SafetensorError.
+_WRITE_ERRORS = (OSError, SafetensorError)
+
+
+class CheckpointWriteError(RuntimeError):
+    """The destination failed at a point where all ranks can safely resume training."""
 
 
 def write_checkpoint_dir(
     path: str | Path,
     write_shards: Callable[[Path], None],
     *,
+    write_adapter: Callable[[Path], None] | None = None,
     overwrite: bool = True,
     completion_marker: str | None = None,
+    protected_paths: Sequence[str | Path | None] = (),
 ) -> None:
     """Replace a checkpoint; callers must exclude concurrent readers.
 
@@ -31,9 +42,13 @@ def write_checkpoint_dir(
     prepare_error = [None]
     if is_rank0:
         try:
+            target = resolve_checkpoint_destination(path, protected_paths=protected_paths)
             if checkpoint_dir.exists():
                 if not overwrite:
                     raise FileExistsError(f"checkpoint {checkpoint_dir} already exists")
+                if completion_marker is not None and not (checkpoint_dir / completion_marker).is_file():
+                    if any(checkpoint_dir.iterdir()):
+                        raise ValueError(f"Refusing to overwrite nonempty {target} without {completion_marker}")
                 shutil.rmtree(checkpoint_dir)
             checkpoint_dir.mkdir(parents=True)
         except Exception as exc:
@@ -41,39 +56,56 @@ def write_checkpoint_dir(
     if distributed:
         dist.broadcast_object_list(prepare_error, src=0, group=get_gloo_group())
     if prepare_error[0] is not None:
+        if completion_marker is not None:
+            raise CheckpointWriteError(str(prepare_error[0])) from prepare_error[0]
         raise prepare_error[0]
 
-    write_error = None
+    # A node-local mkdir failure must reach every rank before anyone starts gathering weights.
+    error = _run_checkpoint_phase(lambda: checkpoint_dir.mkdir(parents=True, exist_ok=True))
+    if error is None:
+        error = _run_checkpoint_phase(lambda: write_shards(checkpoint_dir))
+    # An adapter gathers tensors too. Do not enter its collectives while a peer reports a model write failure.
+    if error is None and write_adapter is not None:
+        error = _run_checkpoint_phase(lambda: write_adapter(checkpoint_dir))
+    if error is None and completion_marker is not None:
+        # No rank can report success until rank zero has published the marker.
+        error = _run_checkpoint_phase(lambda: (checkpoint_dir / completion_marker).touch() if is_rank0 else None)
+    if error is None:
+        return
+    if is_rank0:
+        try:
+            shutil.rmtree(checkpoint_dir)
+        except OSError:
+            logger.exception(f"Failed to clean up checkpoint {checkpoint_dir}")
+    if completion_marker is not None and isinstance(error, _WRITE_ERRORS):
+        raise CheckpointWriteError(str(error)) from error
+    raise error
+
+
+def _run_checkpoint_phase(action: Callable[[], None]) -> Exception | None:
+    local_error = None
     try:
-        # ranks may not share rank 0's view of the path (node-local disks); no-op on a shared one
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        write_shards(checkpoint_dir)
+        action()
     except Exception as exc:
-        write_error = exc
-    errors = []
-    if distributed:
-        # This also waits for every writer; a failed collective must not trigger directory cleanup.
-        errors = [None] * dist.get_world_size()
-        dist.all_gather_object(
-            errors,
-            f"{type(write_error).__name__}: {write_error}" if write_error is not None else None,
-            group=get_gloo_group(),
-        )
-    try:
-        if write_error is not None:
-            raise write_error
-        if any(errors):
-            raise RuntimeError(
-                "Checkpoint write failed: "
-                + "; ".join(f"rank {rank}: {error}" for rank, error in enumerate(errors) if error is not None)
-            )
-        if is_rank0:
-            if completion_marker is not None:
-                (checkpoint_dir / completion_marker).touch()
-    except Exception:
-        if is_rank0:
-            try:
-                shutil.rmtree(checkpoint_dir)
-            except OSError:
-                logger.exception(f"Failed to clean up checkpoint {checkpoint_dir}")
-        raise
+        local_error = exc
+    if not dist.is_initialized():
+        return local_error
+
+    # A failed collective must propagate without cleaning up files that peers may still be writing.
+    errors = [None] * dist.get_world_size()
+    dist.all_gather_object(
+        errors,
+        (
+            (isinstance(local_error, _WRITE_ERRORS), f"{type(local_error).__name__}: {local_error}")
+            if local_error is not None
+            else None
+        ),
+        group=get_gloo_group(),
+    )
+    if local_error is not None:
+        return local_error
+    if any(errors):
+        failures = "; ".join(f"rank {rank}: {error[1]}" for rank, error in enumerate(errors) if error is not None)
+        error_type = CheckpointWriteError if all(error[0] for error in errors if error is not None) else RuntimeError
+        return error_type(f"Checkpoint write failed: {failures}")
+    return None

@@ -233,10 +233,12 @@ class ModelConfig(FrozenStrictBaseModel):
 
     @classmethod
     def resolve(
-        cls, raw: _RawModelConfig, args, offset_cursor: "_OffsetCursor"
+        cls, raw: _RawModelConfig, args, offset_cursor: "_OffsetCursor", *, requested_hf_checkpoint: str | None = None
     ) -> tuple["ModelConfig", list["ServerGroupScalingConfig"]]:
         """Resolve per-group defaults from model-level then args-level values."""
-        default_model_path = p if (p := raw.model_path) is not None else args.hf_checkpoint
+        # Infer update targets from the paths the user supplied, before pinning local symlinks.
+        checkpoint = args.hf_checkpoint if requested_hf_checkpoint is None else requested_hf_checkpoint
+        default_model_path = p if (p := raw.model_path) is not None else checkpoint
         default_gpus_per_engine = n if (n := raw.num_gpus_per_engine) is not None else args.rollout_num_gpus_per_engine
         resolved = [
             ServerGroupConfig.resolve(
@@ -260,6 +262,13 @@ class ModelConfig(FrozenStrictBaseModel):
         else:
             effective_model_path = default_model_path
 
+        uses_checkpoint = effective_model_path == checkpoint
+        if uses_checkpoint and checkpoint != args.hf_checkpoint:
+            server_groups = [
+                group.model_copy(update=dict(overrides=group.overrides | {"model_path": args.hf_checkpoint}))
+                for group in server_groups
+            ]
+
         update_weights = raw.update_weights
         if is_multi_lora_enabled(args):
             assert update_weights is not True, "Tinker loads a frozen base; update_weights must be false"
@@ -267,10 +276,10 @@ class ModelConfig(FrozenStrictBaseModel):
             # copy of the trainer's base, such as a quantized one.
             update_weights = False
         elif update_weights is None:
-            if effective_model_path != args.hf_checkpoint:
+            if not uses_checkpoint:
                 logger.warning(
                     f"Model '{raw.name}' uses model_path='{effective_model_path}' which differs "
-                    f"from hf_checkpoint='{args.hf_checkpoint}'. Defaulting update_weights to False. "
+                    f"from hf_checkpoint='{checkpoint}'. Defaulting update_weights to False. "
                     f"Set update_weights explicitly in the config to suppress this warning."
                 )
                 update_weights = False
@@ -286,7 +295,7 @@ class ModelConfig(FrozenStrictBaseModel):
 
         config = cls(
             name=raw.name,
-            model_path=raw.model_path,
+            model_path=args.hf_checkpoint if raw.model_path == checkpoint else raw.model_path,
             server_groups=server_groups,
             update_weights=update_weights,
         )
@@ -309,11 +318,28 @@ class SglangConfig(FrozenStrictBaseModel):
     base_args: dict[str, Any]
 
     @classmethod
-    def parse_args(cls, args: Namespace) -> tuple["SglangConfig", SglangScalingConfig]:
+    def parse_args(
+        cls, args: Namespace, *, requested_hf_checkpoint: str | None = None
+    ) -> tuple["SglangConfig", SglangScalingConfig]:
         base_args = _extract_base_args(args)
         if args.fp16:
             base_args["dtype"] = "float16"
-        return cls.resolve(raw=_compute_raw_sglang_config(args), args=args, base_args=base_args)
+        return cls.resolve(
+            raw=_compute_raw_sglang_config(args),
+            args=args,
+            base_args=base_args,
+            requested_hf_checkpoint=requested_hf_checkpoint,
+        )
+
+    @property
+    def engine_model_paths(self) -> tuple[str, ...]:
+        """Effective model sources, including frozen engines and per-group overrides."""
+        return tuple(
+            group.model_path
+            for model in self.models
+            for group in model.server_groups
+            if group.worker_type != WorkerType.PLACEHOLDER and group.model_path
+        )
 
     def get_value(self, name: str, group: ServerGroupConfig) -> Any:
         return group.overrides.get(name, self.base_args[name])
@@ -386,10 +412,18 @@ class SglangConfig(FrozenStrictBaseModel):
 
     @classmethod
     def resolve(
-        cls, raw: _RawSglangConfig, args: Namespace, *, base_args: dict[str, Any]
+        cls,
+        raw: _RawSglangConfig,
+        args: Namespace,
+        *,
+        base_args: dict[str, Any],
+        requested_hf_checkpoint: str | None = None,
     ) -> tuple["SglangConfig", SglangScalingConfig]:
         offset_cursor = _OffsetCursor(gpu=0, engine=0)
-        resolved = [ModelConfig.resolve(m, args, offset_cursor) for m in raw.models]
+        resolved = [
+            ModelConfig.resolve(m, args, offset_cursor, requested_hf_checkpoint=requested_hf_checkpoint)
+            for m in raw.models
+        ]
 
         assert offset_cursor.gpu == raw.total_num_gpus
         models = [config for config, _ in resolved]
