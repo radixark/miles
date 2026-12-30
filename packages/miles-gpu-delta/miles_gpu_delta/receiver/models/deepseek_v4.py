@@ -362,22 +362,32 @@ class DeepseekV4Mapping:
         """``wq_a`` and ``wkv``: rows of ``wqkv_a`` under ``SGLANG_OPT_FUSE_WQA_WKV``, else their own linears."""
         attn = layer.attn
         if attn.fuse_wqa_wkv is True:
-            stem = live.rsplit(".", 2)[-2]
+            stem, leaf = live.rsplit(".", 2)[-2:]
             fused = attn.wqkv_a
             _require_type(fused, "ReplicatedLinear", "fused Q/KV-A projection")
             q_rows, kv_rows = attn.q_lora_rank, attn.head_dim
+            if leaf == "weight":
+                param, block = fused.weight, 1
+            elif leaf == "weight_scale_inv" and meta.get("format") == BLOCK32_FP8:
+                if q_rows % 32 or kv_rows % 32:
+                    raise ValueError(f"unsupported DeepSeek-V4.1 fused Q/KV-A block-32 scale geometry: {name}")
+                param, block = fused.weight_scale_inv, 32
+            else:
+                raise ValueError(f"unclassified DeepSeek-V4.1 fused Q/KV-A tensor: {name}")
             # The loader concatenates the wq_a rows above the wkv rows.
             if stem == "wq_a":
-                start, rows = 0, q_rows
+                start, rows = 0, q_rows // block
             elif stem == "wkv":
-                start, rows = q_rows, kv_rows
+                start, rows = q_rows // block, kv_rows // block
             else:
                 raise ValueError(f"unclassified DeepSeek-V4.1 fused Q/KV-A projection: {stem}")
-            view = fused.weight.narrow(0, start, rows)
-            if fused.weight.shape[0] != q_rows + kv_rows or list(view.shape) != list(meta["shape"]):
+            view = param.narrow(0, start, rows)
+            if param.shape[0] != (q_rows + kv_rows) // block or list(view.shape) != list(meta["shape"]):
                 raise ValueError(f"unsupported DeepSeek-V4.1 fused Q/KV-A geometry: {name}")
             binding = self.parameters.bind_view(name, meta, fused, view, _full_slices(meta["shape"]))
-            self.parameters.aliases.declare(name, f"{layer.prefix}.self_attn.wqkv_a.weight", binding, fused.weight)
+            prefix = f"{layer.prefix}.self_attn.wqkv_a"
+            self.parameters._add_mxfp8_view(prefix, meta, fused)
+            self.parameters.aliases.declare(name, f"{prefix}.{leaf}", binding, param)
             return binding
         elif attn.fuse_wqa_wkv is False:
             return self.parameters.bind(name, meta, live)

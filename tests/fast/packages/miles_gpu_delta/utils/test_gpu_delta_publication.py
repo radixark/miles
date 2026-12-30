@@ -790,3 +790,36 @@ def test_unsupported_launch_configuration_fails_before_startup(tmp_path, monkeyp
         monkeypatch.setenv("GPU_DELTA_FRAME_BYTES", bad)
         with pytest.raises(ValueError, match="frame_bytes|GPU_DELTA_FRAME_BYTES"):
             validate_gpu_delta_args(_admission_args(tmp_path))
+
+
+def test_block32_rejects_ue8m0_nan_scales_while_preserving_i8_0xff_bytes(tmp_path):
+    """0xff must be rejected on block-32 UE8M0 scales, while packed I8 0xff (-1) bytes stay intact."""
+    dense, expert = "layers.0.attn.wq_a", "layers.0.ffn.experts.0.w1"
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "num_hidden_layers": 1,
+                "quantization_config": {"quant_method": "fp8", "weight_block_size": [32, 32], "scale_fmt": "ue8m0"},
+            }
+        )
+    )
+    nan_scale = torch.tensor([[127, 255]], dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    all_ff_i8 = torch.full((4, 32), -1, dtype=torch.int8)
+    save_file(
+        {
+            dense + ".weight": torch.zeros((32, 64), dtype=torch.float8_e4m3fn),
+            dense + ".scale": nan_scale,
+            expert + ".weight": all_ff_i8,
+            expert + ".scale": torch.full((4, 1), 255, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+        },
+        tmp_path / "model.safetensors",
+    )
+    by_name = {spec["name"]: spec for spec in publication.read_checkpoint_plan(tmp_path)}
+    reader = publication.make_checkpoint_reader(str(tmp_path))
+    with pytest.raises(ValueError, match="UE8M0 NaN"):
+        publication.read_canonical_tensor(reader, dense + ".scale", by_name[dense + ".scale"])
+    with pytest.raises(ValueError, match="UE8M0 NaN"):
+        publication.read_canonical_tensor(reader, expert + ".scale", by_name[expert + ".scale"])
+    raw_i8 = publication.read_canonical_tensor(reader, expert + ".weight", by_name[expert + ".weight"])
+    assert raw_i8.dtype == np.uint8 and np.all(raw_i8 == 0xFF)

@@ -748,7 +748,10 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         for name in self._raw_names:
             current = self._next_snapshot[name].numpy()
             spec = self._plan[name]
-            if spec.get("format") == "fp8-block128-ue8m0" and current.max(initial=0) == 255:
+            if (
+                spec.get("format") in ("fp8-block128-ue8m0", "fp8-block32-ue8m0")
+                or spec.get("checkpoint_dtype") == "F8_E8M0"
+            ) and current.max(initial=0) == 255:
                 raise ValueError(f"Exported scale {name!r} is not exact positive finite UE8M0")
             self._writer.add_raw_xor_tensor(name, np.bitwise_xor(self._snapshot[name].numpy(), current), spec)
         self._raw_cpu_write_s = time.monotonic() - started
