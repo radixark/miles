@@ -443,6 +443,8 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                         async_utils.submit(
                             client.update_weights_from_disk(
                                 model_path=self.args.update_weight_local_checkpoint_dir,
+                                # The engine would default to its launch format, which can be dummy.
+                                load_format="safetensors",
                                 weight_version=str(weight_version),
                             )
                         )

@@ -66,7 +66,8 @@ def test_reload_engines_pulls_with_both_checkpoint_dirs_then_reloads():
         "source_dir": "/shared/delta",
         "stream_id": "stream-of-v7",
     }
-    assert calls[3][1] == {"model_path": "/local/ckpt", "weight_version": "42"}
+    # an engine launched with dummy weights would otherwise refuse to load the checkpoint
+    assert calls[3][1] == {"model_path": "/local/ckpt", "load_format": "safetensors", "weight_version": "42"}
 
 
 def test_in_place_pause_mode_skips_the_flush():
@@ -263,5 +264,5 @@ def test_initial_sync_encodes_loaded_trainer_from_hf_baseline(tmp_path, changed)
     ]
     assert [calls[i][1]["target_version"] for i in (0, 1)] == [0, 1]
     assert calls[0][1]["stream_id"] == calls[1][1]["stream_id"]
-    assert calls[4][1] == {"model_path": "/local/ckpt", "weight_version": "37"}
+    assert calls[4][1] == {"model_path": "/local/ckpt", "load_format": "safetensors", "weight_version": "37"}
     np.testing.assert_array_equal(protocol._snapshot["w"], new)
