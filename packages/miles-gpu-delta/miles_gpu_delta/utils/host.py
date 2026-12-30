@@ -364,11 +364,17 @@ class HostArena(_MetadataMapping):
                 except BlockingIOError:
                     migrated = True
                 else:
-                    self._map_and_pin_shared(prepared, replace)
-                    if self.shared_allocation.registered:
-                        fcntl.flock(lease, fcntl.LOCK_SH)
-                        self._pin_lease = lease
-                        lease = None
+                    try:
+                        self._map_and_pin_shared(prepared, replace)
+                    finally:
+                        if self.shared_allocation is not None and self.shared_allocation.registered:
+                            fcntl.flock(lease, fcntl.LOCK_SH)
+                            self._pin_lease = lease
+                            lease = None
+                        else:
+                            fcntl.flock(lease, fcntl.LOCK_UN)
+                            lease.close()
+                            lease = None
             if migrated:
                 self._map_and_pin_shared(prepared, replace)
                 if self.shared_allocation.registered:
