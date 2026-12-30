@@ -7,6 +7,7 @@ from functools import partial
 import orjson
 from starlette.responses import Response
 
+from miles.rollout.generate_utils.sampling_mask import MissingSGLangOutputError
 from miles.rollout.session.core import (
     JSON_MEDIA_TYPE,
     SessionCore,
@@ -17,7 +18,12 @@ from miles.rollout.session.core import (
     extract_completion,
     proxy_result_to_response,
 )
-from miles.rollout.session.errors import OutputStoreContractError, SessionNotFoundError, TokenizationError
+from miles.rollout.session.errors import (
+    OutputStoreContractError,
+    SessionNotFoundError,
+    SGLangOutputContractError,
+    TokenizationError,
+)
 from miles.rollout.session.request_args import filter_turn_args, parse_chat_request
 from miles.rollout.session.samples.codec import COMPUTED_FIELDS_V2, ROLLOUT_SAMPLING_MASK_FIELDS, encode_samples
 from miles.rollout.session.token_space import adopt_token_space_prompt, prepare_token_space_request
@@ -153,6 +159,9 @@ class SessionCoreV2(SessionCore):
         except StorePlanError as exc:
             # Not a 422: the rollout raises it again and stops, as it does for one from /generate.
             raise OutputStoreContractError(str(exc)) from exc
+        except MissingSGLangOutputError as exc:
+            # Not a 422 either: every later session lacks the same output.
+            raise SGLangOutputContractError(str(exc)) from exc
         except (AssertionError, ValueError) as exc:
             return Response(content=str(exc).encode(), status_code=422, media_type="text/plain")
         if not material:

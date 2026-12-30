@@ -13,6 +13,7 @@ from miles.rollout.generate_utils.sampling_mask import (
     should_return_sampling_mask,
 )
 from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, StorePlanError
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.sampling_mask import RolloutSamplingMask
 from miles.utils.types import Sample
 
@@ -263,6 +264,14 @@ def test_append_sampling_metadata_rejects_nested_rows():
     nested = {"output_token_sampling_mask": [[10, 4]], "output_token_sampling_logprobs": [-0.25]}
 
     with pytest.raises(ValueError, match="missing output_token_sampling_mask_flat_b64"):
+        append_sampling_metadata(Sample(), [10], nested)
+
+
+def test_an_engine_without_flat_sampling_masks_stops_the_rollout():
+    """Every later response lacks the field too, so the rollout loop must not retry the group forever."""
+    nested = {"output_token_sampling_mask": [[10, 4]], "output_token_sampling_logprobs": [-0.25]}
+
+    with pytest.raises(NonRetryableError):
         append_sampling_metadata(Sample(), [10], nested)
 
 
