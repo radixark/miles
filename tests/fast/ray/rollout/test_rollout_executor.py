@@ -4,6 +4,7 @@ from argparse import Namespace
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -945,6 +946,41 @@ class TestRolloutExecutorTryGet:
         executor.custom_convert_samples_to_train_data_func = None
         executor.custom_reward_post_process_func = None
         executor._train_parallel_configs_of_model_id = {None: None}
+
+    @pytest.mark.parametrize("get_batch", [RolloutExecutor.get, RolloutExecutor.try_get])
+    async def test_rollout_time_includes_sample_reporting_and_debug_dump(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, get_batch
+    ) -> None:
+        now = 100.0
+
+        class _ReadyRolloutFn(BaseRolloutFn):
+            async def __call__(self, input: RolloutFnTrainInput) -> RolloutFnTrainOutput:
+                nonlocal now
+                now += 5.0
+                return RolloutFnTrainOutput(samples=[[Sample(index=9)]])
+
+            try_get = __call__
+
+        def spend_one_second(*args, **kwargs) -> None:
+            nonlocal now
+            now += 1.0
+
+        executor = _make_executor(tmp_path, _CountingRolloutFn())
+        args = _make_runtime_args(starts_inference_engines=False, debug_skip_weight_update=True)
+        self._configure(
+            executor, args=args, rollout_fn=_ReadyRolloutFn(RolloutFnConstructorInput(args, executor.data_source))
+        )
+        log = Mock()
+        monkeypatch.setattr(rollout_executor_module, "time", Namespace(time=lambda: now))
+        monkeypatch.setattr(rollout_executor_module, "report_rollout_samples", spend_one_second)
+        monkeypatch.setattr(rollout_executor_module, "save_debug_rollout_data", spend_one_second)
+        monkeypatch.setattr(rollout_executor_module, "log_rollout_data", log)
+        monkeypatch.setattr(executor, "_pack_rollout_data", AsyncMock())
+
+        await get_batch(executor, rollout_id=5)
+
+        log.assert_called_once()
+        assert log.call_args.args[4] == 7.0  # 5s generating, 1s reporting, 1s dumping
 
     async def test_miss_skips_controller_refresh_and_leaves_state_untouched(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

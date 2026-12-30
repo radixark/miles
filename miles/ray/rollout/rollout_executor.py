@@ -385,7 +385,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             data=data,
             metadata=metadata,
             metrics=metrics,
-            elapsed_s=time.time() - start_time,
+            start_time=start_time,
         )
         # No await may sit between the generated batch arriving and its capture: a save in that window
         self._output_snapshotter.capture(
@@ -430,7 +430,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         data: list[Group],
         metadata: dict[str, Any],
         metrics: dict[str, Any] | None,
-        elapsed_s: float,
+        start_time: float,
     ) -> None:
         # before the dump, which moves recorded conversations out of the samples
         report_rollout_samples(data, rollout_id=rollout_id, evaluation=False)
@@ -443,7 +443,10 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             metadata=metadata,
             trainer_model_id=trainer_model_id,
         )
-        log_rollout_data(rollout_id, self.args, data, metrics, elapsed_s, trainer_model_id=trainer_model_id)
+        # Keep sample reporting and debug dumps inside perf/rollout_time on both paths.
+        log_rollout_data(
+            rollout_id, self.args, data, metrics, time.time() - start_time, trainer_model_id=trainer_model_id
+        )
 
     async def _generate_rollout_data(
         self, *, rollout_id: int, trainer_model_id: str | None
@@ -465,7 +468,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             data=data,
             metadata=metadata,
             metrics=metrics,
-            elapsed_s=time.time() - start_time,
+            start_time=start_time,
         )
         return data, metadata
 
