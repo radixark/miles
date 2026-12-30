@@ -728,6 +728,22 @@ class TestTpuSyncOverlap:
         await asyncio.wait_for(driver, timeout=5)
         assert events.index("publish_done:0") < events.index("executor_save:1")
 
+    async def test_failed_publish_stops_training_even_with_a_ready_batch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[str] = []
+        args = _make_args(num_rollout=6, update_weights_interval=3, fully_async=True, tpu_sync_return_after_d2h=True)
+        components = self._patch_overlap(monkeypatch, args, events, finish_errors={2: TimeoutError("transfer boom")})
+
+        # Both tasks finish before the driver checks the next batch. Waiting until the next update would train
+        # three more rollouts despite the failed publish.
+        with pytest.raises(TimeoutError, match="transfer boom"):
+            await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert "generate_done:3" in events
+        assert components.actor_model.trained == [0, 1, 2]
+        assert "stage:5" not in events
+
     async def test_publish_failure_during_blocked_get_surfaces_without_deadlock(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

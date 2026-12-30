@@ -165,8 +165,9 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
     async def await_next_rollout(future: asyncio.Task):
         nonlocal pending_update
-        # Surface a background publish failure immediately so get() cannot hang on paused engines.
-        while not future.done() and pending_update is not None:
+        # A failed publish takes precedence even if the next batch is already buffered.
+        # Race both tasks so a blocked get() cannot hide a failure on paused engines.
+        if pending_update is not None:
             done, _ = await asyncio.wait({future, pending_update}, return_when=asyncio.FIRST_COMPLETED)
             if pending_update in done:
                 task, pending_update = pending_update, None
