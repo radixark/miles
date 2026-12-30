@@ -278,10 +278,35 @@ def test_plan_runs_of_a_scalar_and_of_a_dim0_shard_are_one_run():
     assert hf_checkpoint_load._plan_runs([8, 3, 5], [2, 0, 0], [4, 3, 5], 2, max_runs=1) == (0, [(60, 120)], [4, 3, 5])
 
 
+def test_the_run_cap_is_inclusive_and_falls_back_to_the_previous_dim():
+    # 8 experts, a column slice of each: 8 runs fit a cap of 8; a cap of 7 reads the 8 experts as one run
+    split, runs, buf_shape = hf_checkpoint_load._plan_runs([8, 12, 5], [0, 3, 0], [8, 2, 5], 2, max_runs=8)
+    assert (split, len(runs), buf_shape) == (1, 8, [8, 2, 5]) and runs[0] == (30, 20)
+    split, runs, buf_shape = hf_checkpoint_load._plan_runs([8, 12, 5], [0, 3, 0], [8, 2, 5], 2, max_runs=7)
+    assert (split, runs, buf_shape) == (0, [(0, 8 * 12 * 5 * 2)], [8, 12, 5])
+
+
+def test_runs_shorter_than_the_minimum_merge_into_the_previous_dim():
+    # a TP-style column shard of a dense [4096, 5120] bf16 weight: 4096 runs of 160 bytes, or one 40 MiB read
+    shape, offsets, lengths = [4096, 5120], [0, 80], [4096, 80]
+    split, runs, _ = hf_checkpoint_load._plan_runs(shape, offsets, lengths, 2, max_runs=4096)
+    assert (split, len(runs), runs[0]) == (1, 4096, (160, 160))
+    split, runs, buf_shape = hf_checkpoint_load._plan_runs(
+        shape, offsets, lengths, 2, max_runs=4096, min_run_bytes=256 << 10
+    )
+    assert (split, runs, buf_shape) == (0, [(0, 4096 * 5120 * 2)], [4096, 5120])
+    # the expert row shard (384 KiB a run) keeps one run per expert
+    split, runs, _ = hf_checkpoint_load._plan_runs(
+        [512, 2048, 6144], [0, 0, 0], [32, 96, 6144], 2, max_runs=4096, min_run_bytes=256 << 10
+    )
+    assert (split, len(runs), runs[0][1]) == (1, 32, 96 * 6144 * 2)
+
+
 def test_a_shard_on_a_later_dim_reads_only_its_own_bytes(tmp_path, monkeypatch):
     """Grouped expert weights [E, F, D] sharded on F: one run per expert, not the experts' whole block."""
     experts = torch.randn(8, 12, 5, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
     safetensors.torch.save_file({"experts": experts}, str(tmp_path / "m.safetensors"))
+    monkeypatch.setattr(hf_checkpoint_load, "_MIN_RUN_BYTES", 0)  # toy-sized experts: keep one run per expert
     read = []
     pread_into = PreadHuggingFaceStorageReader._pread_into
     monkeypatch.setattr(

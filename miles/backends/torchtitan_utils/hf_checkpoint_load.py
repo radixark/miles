@@ -6,7 +6,9 @@ metadata and planning and replaces ``read_data``: per read item it reads only th
 requested slice, in 64 MiB pieces on a thread pool, then narrows whatever trailing dims are left in memory.
 
 A slice whose last narrowed dim is k is one run per index of dims 0..k-1: a dim-0 shard is one run, and FSDP's row
-shard of grouped experts ``[E, F, D]`` is one run per expert. Past ``_MAX_RUNS`` the split moves to an earlier dim.
+shard of grouped experts ``[E, F, D]`` is one run per expert. Past ``_MAX_RUNS``, or below ``_MIN_RUN_BYTES`` a run
+(a column shard of a dense weight), the split moves to an earlier dim: on a network filesystem a few long reads beat
+thousands of tiny ones, even when they fetch bytes the slice does not need.
 """
 
 import json
@@ -35,10 +37,18 @@ _MAX_OPEN_FILES = 16
 _THREADS = 16
 # contiguous byte runs per read item (each is at least one pread)
 _MAX_RUNS = 4096
+# a run shorter than this is not worth its own pread: the split moves to an earlier dim instead
+_MIN_RUN_BYTES = 256 << 10
 
 
 def _plan_runs(
-    shape: Sequence[int], offsets: Sequence[int], lengths: Sequence[int], itemsize: int, *, max_runs: int
+    shape: Sequence[int],
+    offsets: Sequence[int],
+    lengths: Sequence[int],
+    itemsize: int,
+    *,
+    max_runs: int,
+    min_run_bytes: int = 0,
 ) -> tuple[int, list[tuple[int, int]], list[int]]:
     """Byte runs holding the slice ``[offsets, offsets + lengths)`` of a C-ordered tensor of ``shape``.
 
@@ -51,6 +61,9 @@ def _plan_runs(
         return 0, [(0, itemsize)], []
     if 0 in lengths:
         return len(shape) - 1, [], lengths
+    strides = [itemsize] * len(shape)
+    for dim in range(len(shape) - 2, -1, -1):
+        strides[dim] = strides[dim + 1] * shape[dim + 1]
     split = 0
     for dim in range(len(shape)):
         if offsets[dim] != 0 or lengths[dim] != shape[dim]:
@@ -59,12 +72,9 @@ def _plan_runs(
         num_runs = 1
         for dim in range(split):
             num_runs *= lengths[dim]
-        if num_runs <= max_runs:
+        if num_runs <= max_runs and lengths[split] * strides[split] >= min_run_bytes:
             break
         split -= 1
-    strides = [itemsize] * len(shape)
-    for dim in range(len(shape) - 2, -1, -1):
-        strides[dim] = strides[dim + 1] * shape[dim + 1]
     run_bytes = lengths[split] * strides[split]
     starts = [offsets[split] * strides[split]]
     for dim in range(split - 1, -1, -1):
@@ -112,7 +122,12 @@ class PreadHuggingFaceStorageReader(HuggingFaceStorageReader):
                 f"{req.storage_index.fqn} in {info.relative_path}: {end - begin} bytes do not match {shape}"
             )
         split, runs, buf_shape = _plan_runs(
-            shape, req.storage_offsets, req.lengths, info.dtype.itemsize, max_runs=_MAX_RUNS
+            shape,
+            req.storage_offsets,
+            req.lengths,
+            info.dtype.itemsize,
+            max_runs=_MAX_RUNS,
+            min_run_bytes=_MIN_RUN_BYTES,
         )
         return _SliceRuns(
             file_name=info.relative_path,
