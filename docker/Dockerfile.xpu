@@ -64,8 +64,9 @@ RUN --mount=type=bind,source=docker/install_checkpoint_upload.py,target=/tmp/ins
     --mount=type=bind,source=setup.py,target=/tmp/setup.py \
     python3 /tmp/install_checkpoint_upload.py /tmp/setup.py
 
-# torch's xccl backend loads the oneCCL libraries the torch-xpu wheels install into the venv
-ENV LD_LIBRARY_PATH="${VIRTUAL_ENV}/lib:${LD_LIBRARY_PATH}"
+# the venv's libraries go after the base image's oneAPI: the oneCCL 2022.1.1 (torch 2.14.0+xpu pin) skips
+# all-reduce inside XPU graphs, so SGLang at TP > 1 with a decode graph produces corrupted output
+ENV LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${VIRTUAL_ENV}/lib"
 ENV MILES_ACCELERATOR=xpu
 WORKDIR /root/miles
 CMD ["/bin/bash"]
