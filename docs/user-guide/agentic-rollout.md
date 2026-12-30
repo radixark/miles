@@ -228,7 +228,7 @@ replay, every pause mode requests only additional R3 rows, so earlier turns keep
 the routes they were decoded with even when a `retract` weight sync makes a later
 turn re-prefill them. A turn retracted while it is decoding still re-prefills with
 recomputed routes, and R3 replays those for the tokens it decoded before the retract,
-unless v1 runs with
+unless the run uses
 [routing replay forcing](/advanced/miles-router#experimental-routing-replay-forcing),
 which makes the engine reuse the first-computed routes.
 
