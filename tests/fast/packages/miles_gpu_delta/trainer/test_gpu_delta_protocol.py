@@ -1467,3 +1467,54 @@ def test_dsv41_release_delta_still_attempts_reverse_on_measurement_failure(monke
     with pytest.raises(RuntimeError, match="measurement failed"):
         asyncio.run(mod._apply_measure_and_reverse(object(), object(), object(), report))
     assert calls == [("activate", False), ("logprobs",), ("activate", True), ("clear",)]
+
+
+def test_inplace_snapshot_bounds_incomplete_staging_on_reordered_partial_batches(monkeypatch):
+    """Interleaved partial batches must not grow ephemeral staging past the batch buffer limit."""
+    protocol = object.__new__(gpu_delta.UpdateWeightFromGpuDelta)
+    protocol.args = Namespace(update_weight_buffer_size=8)
+    protocol._inplace_snapshot = True
+    protocol._error = None
+    protocol._kimi_k3_linear_num_heads = None
+    protocol._direct_gpu = {}
+    protocol._direct_gpu_bytes = 0
+    protocol._ephemeral_staging = {}
+    protocol._ephemeral_staging_bytes = 0
+    protocol._next_snapshot = {}
+    protocol._encoding_jobs = []
+    protocol._gpu_batch_names = [[f"b{i}_a", f"b{i}_b"] for i in range(10)]
+    protocol._batch_by_name = {name: idx for idx, names in enumerate(protocol._gpu_batch_names) for name in names}
+    protocol._batch_remaining = [2] * 10
+    protocol._snapshot = {name: torch.zeros(4, dtype=torch.uint8) for names in protocol._gpu_batch_names for name in names}
+    protocol._plan = {
+        name: {"name": name, "dtype": "U8", "shape": [4], "encoding": "xor_bytes"}
+        for name in protocol._snapshot
+    }
+    protocol._sent = set()
+
+    class _NoopStream:
+        def wait_stream(self, _other):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+    protocol._staging_stream = _NoopStream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _NoopStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: s)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _s: None)
+    orig_empty = torch.empty
+    monkeypatch.setattr(
+        torch, "empty", lambda *a, pin_memory=False, **kw: orig_empty(*a, **kw)
+    )
+
+    for i in range(10):
+        protocol.send_bucket([(f"b{i}_a", torch.full((4,), i, dtype=torch.uint8))])
+        if protocol._error is not None:
+            break
+    assert isinstance(protocol._error, ValueError)
+    assert "incomplete staging exceeded" in str(protocol._error)
+    assert protocol._direct_gpu_bytes + protocol._ephemeral_staging_bytes <= 8

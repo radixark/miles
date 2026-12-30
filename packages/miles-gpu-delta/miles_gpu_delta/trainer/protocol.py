@@ -211,6 +211,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._catalog_cached = False
         self._direct_gpu = {}
         self._ephemeral_staging = {}
+        self._ephemeral_staging_bytes = 0
         self._reset_sync()
         self._post_write_hook = None
         if args.custom_update_weight_post_write_path:
@@ -268,6 +269,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._direct_gpu.clear()
         self._direct_gpu_bytes = 0
         self._ephemeral_staging.clear()
+        self._ephemeral_staging_bytes = 0
         self._batch_remaining = [len(names) for names in self._gpu_batch_names]
 
     def connect(
@@ -603,7 +605,17 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 flat = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
                 if self._inplace_snapshot and name in self._batch_by_name:
                     index = self._batch_by_name[name]
-                    single_ready = len(self._gpu_batch_names[index]) == 1
+                    batch_names = self._gpu_batch_names[index]
+                    single_ready = len(batch_names) == 1
+                    batch_bytes = sum(self._snapshot[n].numel() for n in batch_names)
+                    staging_limit = max(self.args.update_weight_buffer_size, batch_bytes)
+                    if not single_ready and (
+                        self._direct_gpu_bytes + self._ephemeral_staging_bytes + flat.nbytes > staging_limit
+                    ):
+                        raise ValueError(
+                            f"GPU_DELTA_INPLACE_SNAPSHOT=1 incomplete staging exceeded {staging_limit} bytes "
+                            f"at {name!r}; export tensors grouped by encoder batch"
+                        )
                     if flat.device.type == "cuda" and (
                         single_ready or self._direct_gpu_bytes + flat.nbytes <= self.args.update_weight_buffer_size
                     ):
@@ -614,6 +626,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                             self._snapshot[name].numel(), dtype=torch.uint8, device="cpu", pin_memory=True
                         )
                         self._ephemeral_staging[name] = dst
+                        self._ephemeral_staging_bytes += dst.nbytes
                         host_copies.append((name, flat, dst))
                 else:
                     if name not in self._next_snapshot:
@@ -697,6 +710,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                             any_cuda_direct = True
                         else:
                             current = self._ephemeral_staging.pop(name)
+                            self._ephemeral_staging_bytes -= current.nbytes
                             all_cuda_direct = False
                         tensors.append((self._snapshot[name], current))
                     if not all_cuda_direct and any_cuda_direct:
@@ -918,6 +932,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             except Exception as error:
                 self.record_export_error(error)
         self._ephemeral_staging.clear()
+        self._ephemeral_staging_bytes = 0
         if self._inplace_snapshot:
             _release_host_pin_cache()
         try:
