@@ -12,7 +12,15 @@ description: The executor of stage-c-8-gpu-h200 - a GPU-less runner pod that sta
 
 Its runner is a pod in the namespace the tests run in: it holds no GPU and starts no container, so one runner carrying the stage's `runs_on` label (set on the stage job in `pr-test.yml`, matching `tests/ci/hardware.py::CUDA_STAGES`, which `/rerun-test` reads) serves the whole node and takes one job at a time: a Ray job's driver and a Kubernetes job's run pods never hold that node's GPUs at once. `runs-on` matches label subsets, so that runner must not also carry the Hopper GPU-class or GPU-count labels.
 
-A job labels its driver and its runs with the name of its runner and removes only releases that carry that name, so runners that share a namespace leave each other's jobs alone. Until `/rerun-test` and release CI stop running trees that label with `true` instead of the runner's name, a job also removes releases labelled `true`, so a second runner cannot join the namespace before that value is dropped. The staged source directories have fixed paths under `MILES_K8S_CI_SOURCE_ROOT`: two runners need different roots, and each runner's pods must mount its own.
+Several runners may share a namespace and a node; Kubernetes gives each job's pods their GPUs. Each runner owns, and touches only:
+
+- the releases labelled with its name: a job labels its driver and its runs with its runner's name and removes only releases that carry that name;
+- its staged trees under `MILES_K8S_CI_SOURCE_ROOT` and its recipe `shared_data` directory, which its infra values mount into its pods;
+- its directory of the node's `/dev/shm`, which its infra values (`infra.devShm.subPath`) give each pod that would otherwise mount the node's whole `/dev/shm`, and which the runner mounts at `MILES_K8S_CI_DEV_SHM`: a job clears it before installing its driver and again in its cleanup step, each time once the pods of the releases it removes are gone.
+
+Models, datasets, and JIT caches stay shared on the team storage.
+
+On a runner whose infra values set `infra.devShm.subPath`, a tree whose charts predate that field, which `/rerun-test` can check out from a PR head, fails at the driver install: merge `main` into the PR.
 
 ## Launch and time budget
 
@@ -29,9 +37,9 @@ The CI image is a moving tag such as `dev`, and a node that already holds an old
 
 In a Ray job the driver is the whole Ray cluster: the tests' launcher runs `ray start --head` in it ([`RayCommandBackend`](https://github.com/radixark/miles/blob/main/miles/utils/external_utils/command_utils/ray_backend/backend.py)) and submits each test to that one-node cluster, so the namespace needs no Ray operator such as KubeRay. A multi-node Ray cluster, whose workers join the head with `ray start --address` and whose launcher sets `MILES_SCRIPT_EXTERNAL_RAY=1`, has no setup here: the driver is a one-replica StatefulSet, and no CUDA stage is wider than one node. Kubernetes runs that span nodes use the `kubernetes` backend instead.
 
-The chart gives a workbench that holds GPUs what it gives a GPU pool pod of a run: the `infra.devShm` mount, since NCCL needs more than the container's 64 MiB `/dev/shm`, and, when `infra.rdmaResource` is set, one of that resource, without which the pod sees no `/dev/infiniband` and Mooncake quietly falls back to TCP. The Ray driver also gets `RAY_TMPDIR=/tmp`, so Ray keeps its session in `/tmp/ray` as on a host runner, where tests read worker logs.
+The chart gives a workbench that holds GPUs what it gives a GPU pool pod of a run that hosts no engines: the `infra.devShm` mount, since NCCL needs more than the container's 64 MiB `/dev/shm`, and, when `infra.rdmaResource` is set, one of that resource, without which the pod sees no `/dev/infiniband` and Mooncake quietly falls back to TCP. The Ray driver also gets `RAY_TMPDIR=/tmp`, so Ray keeps its session in `/tmp/ray` as on a host runner, where tests read worker logs.
 
-The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver, waits until the driver's pod is gone, and then removes every release that carries the launcher's CI label with this runner's name, so a cancelled job returns its GPUs. The wait matters because the launcher runs under `kubectl exec`: the pod's SIGTERM does not reach it, and it can still install a run while the pod terminates. `_run-ci-k8s.yml`'s `timeout_minutes` covers staging, driver start, GPU admission waiting, execution, and cleanup.
+The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver, waits until the driver's pod is gone, removes every release that carries the launcher's CI label with this runner's name, so a cancelled job returns its GPUs, and once their pods are gone, since a terminating pod still writes there, clears the runner's `/dev/shm` directory; when any of that fails, it leaves the directory for the next job to clear. The wait matters because the launcher runs under `kubectl exec`: the pod's SIGTERM does not reach it, and it can still install a run while the pod terminates. `_run-ci-k8s.yml`'s `timeout_minutes` covers staging, driver start, GPU admission waiting, execution, and cleanup.
 
 Pods use the packages baked into the CI image: the dependency reconciliation and the `radix_transfer_plugins` reinstall of the other CUDA stages do not run here. A `ci-megatron-bridge-pr` pin still takes effect, without a `pip install`: the job moves the pinned Bridge's `megatron/bridge` into the staged Megatron-LM tree. `megatron` is a namespace package, and that tree precedes the image's site-packages on the `PYTHONPATH` of the driver, its Ray workers, and every pod, so each of them imports the pinned Bridge. The package metadata still reports the image's Bridge version, so a version check does not show whether the pin took effect; the `Bridge commit:` line in the staging step's log does.
 
@@ -45,10 +53,13 @@ GitHub withholds repository secrets (`WANDB_API_KEY`, `NEON_DATABASE_URL`) on fo
 
 ## Operations
 
+The node's default container runtime is `nvidia` and accepts `NVIDIA_VISIBLE_DEVICES` from unprivileged pods, since the charts set no `runtimeClassName`: the device plugin names a pod's GPUs in that variable, and under `--kubernetes-colocate-mode pairing` `charts/miles-run` sets it to `all` on a colocated inference pod, which holds no GPU and has to see its trainer's.
+
 The runner pod supplies what is specific to the cluster: `kubectl`, `helm`, and `curl` on `PATH`, HTTPS access to `auth.docker.io` and `registry-1.docker.io` for the image pin, the user pods run as (root, so the next job can replace trees a pod wrote into), and
 
 | Variable | Meaning |
 |---|---|
-| `MILES_K8S_CI_SOURCE_ROOT` | writable directory on the shared storage that receives `miles/`, `Megatron-LM/`, and `sglang/` |
-| `MILES_K8S_CI_INFRA_VALUES` | Helm values file with the `infra` block of the namespace; its volumes mount the three staged trees at `/root/miles`, `/root/Megatron-LM`, and `/sgl-workspace/sglang` in every pod, and the recipe directories `/root/models`, `/root/datasets`, and `/root/shared_data` from the shared storage, so the driver reads what run pods write there |
+| `MILES_K8S_CI_SOURCE_ROOT` | the runner's writable directory on the shared storage that receives `miles/`, `Megatron-LM/`, and `sglang/` |
+| `MILES_K8S_CI_INFRA_VALUES` | Helm values file with the `infra` block of the namespace; its volumes mount the runner's three staged trees at `/root/miles`, `/root/Megatron-LM`, and `/sgl-workspace/sglang` in every pod, and the recipe directories `/root/models`, `/root/datasets`, and the runner's `/root/shared_data` from the shared storage, so the driver reads what run pods write there; its `infra.devShm` mounts the runner's directory of the node's `/dev/shm` |
+| `MILES_K8S_CI_DEV_SHM` | the runner's mount of the directory its `infra.devShm` names |
 | `MILES_K8S_CI_SERVICE_ACCOUNT` | existing ServiceAccount with the workbench role, which the driver runs as |

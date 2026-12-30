@@ -428,6 +428,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.check.outputs.sglang_matrix) }}
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'publish' }}
     env:
       CUDA: ${{ needs.check.outputs.cuda }}
       SGLANG_RELEASE: ${{ needs.check.outputs.sglang_release }}
@@ -482,6 +483,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.check.outputs.publish_matrix) }}
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'publish' }}
     env:
       CUDA: ${{ needs.check.outputs.cuda }}
       TORCH: ${{ needs.check.outputs.torch }}

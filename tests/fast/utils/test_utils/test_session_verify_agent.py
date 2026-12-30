@@ -210,6 +210,22 @@ def test_no_tool_call_turn_uses_the_guard_and_rejects_parsed_calls(monkeypatch):
     assert no_call_request[2] == {"temperature": 1.0, **NO_TOOL_CALL_REQUEST_ARGS}
 
 
+def test_no_tool_call_turn_omits_tool_choice_none_when_family_forbids_it(monkeypatch):
+    session = _FakeSession("kimi_k3")
+
+    result = _run(monkeypatch, session, SessionVerifyKind.SPEC, "kimi_k3")
+
+    no_call_requests = [
+        req for req in session.requests if req[0] == "chat" and req[1][-1].get("content") == NO_TOOL_CALL_USER_TEXT
+    ]
+    assert len(no_call_requests) == 1
+    assert "tool_choice" not in no_call_requests[0][2]
+    assert "no_tool_call" in result["driver_events"]
+    assert {"step": "tool after no tool call", "expected_status": 400, "actual_status": 400} in result[
+        EXPECTATIONS_KEY
+    ]
+
+
 def test_spec_rollout_resamples_a_turn_that_must_call_a_tool(monkeypatch):
     session = _FakeSession("qwen3")
     original_reply = session._reply

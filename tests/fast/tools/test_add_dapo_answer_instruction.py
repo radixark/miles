@@ -1,6 +1,6 @@
 import json
 
-from tools.add_dapo_answer_instruction import ANSWER_INSTRUCTION, add_instruction
+from tools.add_dapo_answer_instruction import ANSWER_INSTRUCTION, BOXED_PREAMBLE, add_instruction
 
 
 def test_the_instruction_ends_the_last_message_and_nothing_else_changes(tmp_path):
@@ -22,3 +22,14 @@ def test_the_instruction_ends_the_last_message_and_nothing_else_changes(tmp_path
     assert out[1]["prompt"][0] == rows[1]["prompt"][0]
     assert [row["label"] for row in out] == ["73", "4"]
     assert not list(dst.parent.glob("*.partial"))
+
+
+def test_the_boxed_preamble_opens_the_last_message(tmp_path):
+    src = tmp_path / "aime.jsonl"
+    src.write_text(json.dumps({"prompt": [{"role": "user", "content": "Find x."}], "label": "7"}) + "\n")
+    dst = tmp_path / "aime-boxed.jsonl"
+
+    add_instruction(src, dst, boxed_preamble=True)
+
+    (row,) = [json.loads(line) for line in dst.read_text().splitlines()]
+    assert row["prompt"][-1]["content"] == BOXED_PREAMBLE + "Find x." + ANSWER_INSTRUCTION

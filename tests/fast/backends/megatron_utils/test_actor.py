@@ -284,7 +284,13 @@ class _FakeWeightUpdater:
         assert pool == "rollout"
         return nullcontext()
 
-    def update_weights(self, *, weight_version: int) -> None:
+    def update_weights(
+        self,
+        *,
+        weight_version: int,
+        export_dir: str | None = None,
+        kv_offloaded_cell_ids: frozenset[str] = frozenset()
+    ) -> None:
         self.weight_versions.append(weight_version)
         reach_fault_hook(FaultHookName.TRAINER_WEIGHT_UPDATE_BEFORE_SEND)
         if self.error is not None:
@@ -320,6 +326,7 @@ def _update(train_actor: object, *, rollout_id: int | None) -> object:
         engine_gpu_counts=[],
         engine_gpu_offsets=[],
         engine_cell_ids=[],
+        kv_offloaded_cell_ids=frozenset(),
     )
     return train_actor.update_weights(info=info, debug_weight_update_id="update-1", rollout_id=rollout_id)
 
@@ -410,13 +417,16 @@ def test_post_save_hook_finalizes_async_save_on_every_rank(
         debug_rollout_only=False,
         save_hf=None,
         custom_megatron_post_save_hook_path="hook.path",
-        backend=SimpleNamespace(async_save=True, save="/ckpt"),
+        backend=SimpleNamespace(async_save=True, save="/ckpt", mutable=nullcontext),
     )
     actor.role = "actor"
     actor._heartbeat = Mock()
     actor.model = actor.optimizer = actor.opt_param_scheduler = actor.adapter_slots = None
     actor._schedule_first_rollout = None
+    actor._async_save_root = actor._unsynced_save = None
     monkeypatch.setattr(actor_module, "save", lambda *args, **kwargs: events.append("save"))
+    monkeypatch.setattr(actor_module, "is_lora_model", lambda model: True)
+    monkeypatch.setattr(actor_module, "is_empty_async_queue", lambda: True)
     monkeypatch.setattr(actor_module, "maybe_finalize_async_save", lambda blocking: events.append("finalize"))
     monkeypatch.setattr(actor_module, "compute_custom_function_config", lambda args, path: None)
     monkeypatch.setattr(actor_module.dist, "get_rank", lambda: rank)

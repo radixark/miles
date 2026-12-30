@@ -10,7 +10,7 @@ def _fetch_requirements(path):
 setup(
     author="miles Team",
     name="miles",
-    version="0.2.0",
+    version="0.2.1",
     packages=find_packages(include=["miles*", "miles_plugins*"]),
     include_package_data=True,
     package_data={
@@ -28,6 +28,12 @@ setup(
         ],
         "mlflow": [
             "mlflow>=2.0",
+        ],
+        # the checkpoint service's S3 and GCS stores, imported only with --save-upload-uri or an s3:// / gs:// --load;
+        # awscrt computes S3's CRC64NVME full-object checksums (boto3 1.36+)
+        "checkpoint-upload": [
+            "boto3[crt]>=1.36",
+            "google-cloud-storage>=2.7",
         ],
         # the openenv e2b sandbox backend, imported only when that backend is
         # selected. 2.12 is the first release that sends the template name in

@@ -184,6 +184,10 @@ class _MooncakeStoreObjectRef(_BaseStoreObjectRef):
 # retry window outlasts because it opens at the first failure.
 _TRANSFER_RETRY_SECONDS = 120.0
 
+# The Mooncake master's pod can still be pulling its image when a process starts, so setup retries for 10 minutes.
+_SETUP_RETRY_SECONDS = 600.0
+_SETUP_FAILED = "Mooncake store setup failed: "
+
 
 class MooncakeObjectStore(BaseObjectStore):
     def __init__(self, args: Namespace, *, contribute_segment: bool) -> None:
@@ -194,12 +198,12 @@ class MooncakeObjectStore(BaseObjectStore):
         if self._replica_num < 1:
             raise ValueError("--mooncake-replica-num must be >= 1")
 
-        store = MooncakeDistributedStore()
-        setup_error = store.setup(
-            compute_mooncake_store_config(self._init_kwargs, contribute_segment=contribute_segment)
+        store_config = compute_mooncake_store_config(self._init_kwargs, contribute_segment=contribute_segment)
+        store = retry_until_deadline_sync(
+            lambda: _setup_mooncake_store(store_config),
+            total_seconds=_SETUP_RETRY_SECONDS,
+            retry_if=lambda error: str(error).startswith(_SETUP_FAILED),
         )
-        if setup_error:
-            raise RuntimeError(f"Mooncake store setup failed: {setup_error}")
         self._transfer = MooncakeBundleTransfer(store, key_prefix="miles-object-store")
 
     def put(self, value: Any, value_spec: dict[str, ValueSpec] | None = None) -> StoreObjectRef:
@@ -238,6 +242,14 @@ class MooncakeObjectStore(BaseObjectStore):
         config = ReplicateConfig()
         config.replica_num = self._replica_num
         return config
+
+
+def _setup_mooncake_store(store_config: dict[str, Any]) -> Any:
+    # Every attempt gets a fresh store, since a store whose setup failed is not known to be reusable.
+    store = MooncakeDistributedStore()
+    if setup_error := store.setup(store_config):
+        raise RuntimeError(f"{_SETUP_FAILED}{setup_error}")
+    return store
 
 
 def _is_mooncake_transfer_error(error: Exception) -> bool:

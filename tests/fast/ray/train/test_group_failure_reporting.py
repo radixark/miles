@@ -200,7 +200,7 @@ class TestSaveModelNeedsAnAliveCellToRetryOnto:
         with pytest.raises(NonRetryableError) as excinfo:
             await group.save_model(3)
 
-        assert "All cells failed during execute_first_alive#save_model" in str(excinfo.value)
+        assert "All cells failed during execute_on#save_model" in str(excinfo.value)
         assert "Injected failure in save_model" in str(excinfo.value.__cause__)
         assert uninitialized_cell.is_uninitialized
 

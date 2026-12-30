@@ -63,6 +63,7 @@ env:
 {{- define "miles-common.assertInfraPathsResolve" -}}
 {{- $_ := include "miles-common.volumes" . -}}
 {{- $_ = include "miles-common.volumeMounts" . -}}
+{{- $_ = include "miles-common.shmVolumeMount" . -}}
 {{- $_ = include "miles-common.runsRoot" . -}}
 {{- end }}
 
@@ -114,6 +115,9 @@ emptyDir:
 {{- with .Values.infra.devShm -}}
 - name: dev-shm
   mountPath: {{ .mountPath | quote }}
+  {{- with .subPath }}
+  subPath: {{ include "miles-common.interpolatePath" (dict "root" $ "field" "infra.devShm.subPath" "value" .) | quote }}
+  {{- end }}
 {{- end }}
 {{- end }}
 

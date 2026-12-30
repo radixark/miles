@@ -11,6 +11,7 @@ from miles.backends.megatron_utils.lora.native.modules.linear import attach_adap
 from miles.backends.megatron_utils.lora.native.modules.moe import (
     LoRAGroupedFC1,
     LoRAGroupedFC2,
+    LoRAPerExpertLinear,
     LoRASharedExpertsAdapter,
 )
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
@@ -28,6 +29,7 @@ class GroupedExpertsSpec:
     down_hf_leaf = "w2"
     # targets name the HF model's packed experts.gate_up_proj and experts.down_proj, not one expert
     packed_targets = False
+    shared_outer = True
     hf_block_pattern: str | None = None
 
     @property
@@ -53,6 +55,22 @@ class GroupedExpertsSpec:
             is_ep=parallel_state.get_expert_model_parallel_world_size() > 1,
         )
         count = 0
+        fc1_ref, fc2_ref = fc1.weight0, fc2.weight0
+        fc1_width = fc1_ref.shape[1]
+        if fc1_ref.dtype == torch.uint8:
+            # The MXFP4 bytes occupy fewer columns than the logical BF16 input; copy .allreduce
+            # so Megatron DDP and checkpoint export treat the expert LoRA params like the host weights.
+            fc1_width = fc1.in_features
+            fc1_ref = fc1_ref.new_empty((), dtype=fc1.params_dtype)
+            fc2_ref = fc2_ref.new_empty((), dtype=fc2.params_dtype)
+            if hasattr(
+                fc1.weight0, "allreduce"
+            ):  # config-access-exempt: Megatron DDP marks expert weights with .allreduce
+                fc1_ref.allreduce = fc1.weight0.allreduce
+            if hasattr(
+                fc2.weight0, "allreduce"
+            ):  # config-access-exempt: Megatron DDP marks expert weights with .allreduce
+                fc2_ref.allreduce = fc2.weight0.allreduce
         fc1_prefix = context.naming.block_prefix(layer, fc1.weight0, list(self.gate_up_hf_leaves))
         # a selector names one expert ("experts.*.w1") or the packed module; shared-outer adapters cover them all
         if self.packed_targets:
@@ -63,8 +81,8 @@ class GroupedExpertsSpec:
             experts.lora_fc1_adapter = LoRAGroupedFC1(
                 hf_prefix=fc1_prefix,
                 hf_leaves=self.gate_up_hf_leaves,
-                reference=fc1.weight0,
-                width=fc1.weight0.shape[1],
+                reference=fc1_ref,
+                width=fc1_width,
                 **common,
             )
             attach_adapter_forward(fc1, experts.lora_fc1_adapter)
@@ -75,7 +93,7 @@ class GroupedExpertsSpec:
             experts.lora_fc2_adapter = LoRAGroupedFC2(
                 hf_prefix=fc2_prefix,
                 hf_leaf=self.down_hf_leaf,
-                reference=fc2.weight0,
+                reference=fc2_ref,
                 width=fc2.weight0.shape[0],
                 **common,
             )
@@ -123,6 +141,51 @@ class PackedGroupedExpertsSpec(GroupedExpertsSpec):
     down_hf_leaf = "down_proj"
     packed_targets = True
     hf_block_pattern = r"mlp\.experts"
+
+
+class ErgoExpertsSpec:
+    """Ergo's ungated routed experts as ``feed_forward.experts.up_proj`` / ``down_proj``: per-expert A and B on each
+    grouped projection. Both deltas land inside ``self.experts``, so before the plugin's per-expert output norm."""
+
+    gate_up_hf_leaves = ("up_proj",)
+    down_hf_leaf = "down_proj"
+    packed_targets = False
+    shared_outer = False
+    hf_block_pattern = r"feed_forward\.experts"
+    supported_targets = frozenset((*gate_up_hf_leaves, down_hf_leaf))
+
+    def attach(self, mlp: nn.Module, layer: nn.Module, context: AttachContext) -> int:
+        from megatron.core import parallel_state
+
+        if not hasattr(
+            mlp, "experts"
+        ):  # config-access-exempt: distinguish routed-expert MLP hosts from dense MLP hosts
+            return 0
+        experts = mlp.experts
+        is_ep = parallel_state.get_expert_model_parallel_world_size() > 1
+        count = 0
+        for host, leaf, adapter_attr in (
+            (experts.linear_fc1, "up_proj", "lora_fc1_adapter"),
+            (experts.linear_fc2, "down_proj", "lora_fc2_adapter"),
+        ):
+            prefix = context.naming.block_prefix(layer, host.weight0, [leaf])
+            if not context.lora.selects(f"{prefix}{leaf}"):
+                continue
+            out_features, in_features = host.weight0.shape
+            adapter = LoRAPerExpertLinear(
+                hf_prefix=prefix,
+                hf_leaf=leaf,
+                reference=host.weight0,
+                context=context,
+                num_local_experts=experts.num_local_experts,
+                in_features=in_features,
+                out_features=out_features,
+                is_ep=is_ep,
+            )
+            setattr(experts, adapter_attr, adapter)
+            attach_adapter_forward(host, adapter)
+            count += 1
+        return count
 
 
 class DeepSeekV4GroupedExpertsSpec(GroupedExpertsSpec):

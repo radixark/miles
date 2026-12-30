@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from argparse import Namespace
 from typing import Any
@@ -79,15 +80,16 @@ def test_mixed_dataset_uses_processor_only_for_structured_prompts(tmp_path) -> N
     assert processor.prompts == [multimodal_prompt]
 
 
-def test_token_space_dataset_keeps_ordered_media_refs_without_a_processor(tmp_path) -> None:
+def test_token_space_dataset_keeps_ordered_media_refs_without_a_processor(tmp_path, monkeypatch) -> None:
     first, second = tmp_path / "first.png", tmp_path / "second.png"
     first.write_bytes(b"first")
     second.write_bytes(b"second")
+    monkeypatch.chdir(tmp_path)
     multimodal_prompt = [
         {
             "role": "user",
             "content": [
-                {"type": "image", "image": str(second)},
+                {"type": "image", "image": "second.png"},
                 {"type": "text", "text": "Compare it with"},
                 {"type": "image", "image": f"file://{first}"},
             ],
@@ -106,8 +108,69 @@ def test_token_space_dataset_keeps_ordered_media_refs_without_a_processor(tmp_pa
         token_space_processing=True,
     )
 
-    assert dataset.samples[0].prompt == multimodal_prompt
+    content = dataset.samples[0].prompt[0]["content"]
+    assert [part.get("image") for part in content] == [str(second), None, str(first)]
     assert dataset.samples[0].multimodal_inputs == {"images": [str(second), str(first)]}
+
+
+def test_token_space_dataset_with_inline_media_carries_data_urls(tmp_path) -> None:
+    image = tmp_path / "a.png"
+    image.write_bytes(b"png bytes")
+    data_url = "data:image/jpeg;base64," + base64.b64encode(b"jpeg bytes").decode()
+    multimodal_prompt = [
+        {"role": "user", "content": [{"type": "image", "image": str(image)}, {"type": "image", "image": data_url}]}
+    ]
+    prompt_path = tmp_path / "prompts.jsonl"
+    prompt_path.write_text(json.dumps({"prompt": multimodal_prompt}) + "\n")
+
+    dataset = Dataset(
+        str(prompt_path),
+        tokenizer=None,
+        processor=None,
+        max_length=None,
+        prompt_key="prompt",
+        apply_chat_template=False,
+        inline_media=True,
+        token_space_processing=True,
+    )
+
+    inlined = "data:image/png;base64," + base64.b64encode(b"png bytes").decode()
+    assert dataset.samples[0].multimodal_inputs == {"images": [inlined, data_url]}
+    content = dataset.samples[0].prompt[0]["content"]
+    assert [part["image"] for part in content] == [inlined, data_url], "an agent forwards the prompt, not the refs"
+
+
+@pytest.mark.parametrize("inline_media", [False, True], ids=["shared", "inline"])
+def test_a_token_space_chat_template_renders_the_media_parts_as_given(tmp_path, inline_media) -> None:
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    image = tmp_path / "a.png"
+    image.write_bytes(b"png bytes")
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")))
+    tokenizer.chat_template = (
+        "{% for m in messages %}{% for item in m.content %}"
+        "{% if item.type == 'image' %}<image {{ item.image.path }}>{% else %}{{ item.text }}{% endif %}"
+        "{% endfor %}{% endfor %}"
+    )
+    content = [{"type": "image", "image": {"bytes": None, "path": str(image)}}, {"type": "text", "text": "what?"}]
+    prompt_path = tmp_path / "prompts.jsonl"
+    prompt_path.write_text(json.dumps({"prompt": [{"role": "user", "content": content}]}) + "\n")
+
+    dataset = Dataset(
+        str(prompt_path),
+        tokenizer=tokenizer,
+        processor=None,
+        max_length=None,
+        prompt_key="prompt",
+        apply_chat_template=True,
+        inline_media=inline_media,
+        token_space_processing=True,
+    )
+
+    assert dataset.samples[0].prompt == f"<image {image}>what?"
+    (ref,) = dataset.samples[0].multimodal_inputs["images"]
+    assert ref.startswith("data:image/png;base64,") if inline_media else ref == str(image)
 
 
 def _ref(payload: Any) -> StoreObjectRef:
