@@ -25,7 +25,7 @@ register_cuda_ci(
 def _args() -> ScriptArgs:
     # --partial selects the partial checkpoint, the one-node layout (TP2/PP2/EP2 on 4 GPUs), a random reward (the
     # partial is not a language model, so a math reward would be all zeros) and --ci-test.
-    return ScriptArgs(
+    return ScriptArgs(  # backend-parity-exempt: the legacy API launches onto Ray only
         partial=True,
         num_gpus_per_node=4,
         num_rollout=3,

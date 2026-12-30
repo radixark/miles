@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from argparse import Namespace
 from collections import defaultdict
 from pathlib import Path
@@ -27,7 +28,9 @@ from miles.rollout.base_types import (
 from miles.rollout.data_source import RolloutDataSource
 from miles.rollout.inference_rollout import inference_rollout_common
 from miles.rollout.inference_rollout.inference_rollout_common import GenerateState
+from miles.utils import http_utils
 from miles.utils.args.component_rollout import InferenceRuntimeImmutState, InferenceRuntimeMutState
+from miles.utils.async_utils import AsyncLoopThread
 from miles.utils.audit_utils.event_analyzer.rules.sample_ownership.models import SampleOwnershipViolation
 from miles.utils.audit_utils.event_logger.logger import EventLogger, read_events, set_event_logger
 from miles.utils.audit_utils.event_logger.models import (
@@ -38,10 +41,12 @@ from miles.utils.audit_utils.event_logger.models import (
 )
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
+from miles.utils.dp_schedule import DPSchedule
 from miles.utils.init_once import InitOnce
 from miles.utils.object_store import _MooncakeStoreObjectRef
 from miles.utils.output_store import dropped
 from miles.utils.output_store.dropped import take_dropped_refs
+from miles.utils.timer import Timer
 from miles.utils.types import Sample
 from miles.utils.workers.worker_spec import HostAndPort
 
@@ -210,6 +215,71 @@ class TestDispose:
         await executor.dispose()
 
         assert disposed == ["train", "eval", "sweep"]
+
+    @pytest.mark.parametrize("analysis_fails", [False, True])
+    async def test_dispose_closes_rollout_http_clients_on_their_owning_loops(
+        self, monkeypatch: pytest.MonkeyPatch, analysis_fails: bool
+    ) -> None:
+        """Rollout clients live on both the actor loop and AsyncLoopThread; dispose closes all of them before exit."""
+        monkeypatch.setattr(http_utils, "_http_clients", {})
+        monkeypatch.setattr(http_utils, "_client_concurrency", 4)
+
+        local_client = http_utils._rollout_client()
+        local_client._ensure_session()
+
+        bg = AsyncLoopThread()
+
+        async def _open_on_bg() -> http_utils._AiohttpRolloutClient:
+            client = http_utils._rollout_client()
+            client._ensure_session()
+            return client
+
+        disposed: list[str] = []
+        executor = _inited_executor()
+        executor._disposed = False
+        executor.use_legacy_rollout_v1 = False
+        executor.generate_rollout = _SynchronousDisposable(disposed, "train")
+        executor.eval_generate_rollout = _SynchronousDisposable(disposed, "eval")
+        executor.data_source = object()
+        executor.args = make_args(ci_test=False, fully_async=False, partial_rollout=False)
+        executor._metric_checker = None
+        executor._delete_store_refs = lambda refs: None
+        executor._unreleased_store_refs = {}
+        monkeypatch.setattr(rollout_executor_module, "CheckpointEvalFn", _SynchronousDisposable)
+        monkeypatch.setattr(rollout_executor_module.event_analyzer, "run_analysis_from_args", lambda _args: None)
+        monkeypatch.setattr(
+            rollout_executor_module.event_analyzer, "run_sample_ownership_analysis", lambda *, args: None
+        )
+
+        def _check_closed_before_sweep(_args) -> int:
+            assert http_utils._http_clients == {}
+            assert local_client.is_closed
+            assert bg_client.is_closed
+            disposed.append("sweep")
+            return 0
+
+        monkeypatch.setattr(rollout_executor_module, "sweep_output_store", _check_closed_before_sweep)
+
+        try:
+            bg_client = await asyncio.wrap_future(bg.submit(_open_on_bg()))
+            if analysis_fails:
+
+                def fail_analysis(_args):
+                    raise RuntimeError("analysis failed")
+
+                monkeypatch.setattr(rollout_executor_module.event_analyzer, "run_analysis_from_args", fail_analysis)
+                with pytest.raises(RuntimeError, match="analysis failed"):
+                    await executor.dispose()
+                assert disposed == ["train"]
+                assert http_utils._http_clients == {}
+                assert local_client.is_closed and bg_client.is_closed
+            else:
+                await executor.dispose()
+                assert disposed == ["train", "eval", "sweep"]
+        finally:
+            bg.loop.call_soon_threadsafe(bg.loop.stop)
+            bg._thread.join(timeout=5.0)
+            bg.loop.close()
 
     async def test_the_final_ownership_check_runs_before_the_run_ends(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Violations that only mature after the last get would otherwise never be checked."""
@@ -406,7 +476,15 @@ class TestOutputSnapshotReplay:
         monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", Store)
         monkeypatch.setattr(
             "miles.ray.rollout.train_data_conversion.build_dp_schedule",
-            lambda *args, **kwargs: ([[0]], [[[0]]], 1, 1),
+            lambda *args, **kwargs: DPSchedule(
+                partitions=[[0]],
+                micro_batch_indices=[[[0]]],
+                num_microbatches=[1],
+                num_rollouts=[1],
+                num_trained_rollouts=[1],
+                num_score_only_microbatches=0,
+                num_scored_rollouts=1,
+            ),
         )
         event_logger = EventLogger(log_dir=event_dir, source=SimpleProcessIdentity(component="rollout_executor"))
         set_event_logger(event_logger)
@@ -537,6 +615,30 @@ class TestOutputSnapshotReplay:
         assert [sample.index for sample in data] == [7]
 
 
+class TestTrainDataPut:
+    async def test_the_batch_is_put_off_the_loop(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The fully-async producer shares this loop, so a slow put must not hold it."""
+        executor = _make_executor(tmp_path, _CountingRolloutFn())
+        loop_thread = threading.current_thread()
+
+        class Store:
+            def put(self, *, value, value_spec):
+                assert threading.current_thread() is not loop_thread
+                return _MooncakeStoreObjectRef(payload=value)
+
+        async def generate_rollout_data(*, rollout_id: int, trainer_model_id: str | None):
+            return [Sample(index=7)], {}
+
+        monkeypatch.setattr(executor, "_generate_rollout_data", generate_rollout_data)
+        monkeypatch.setattr(
+            rollout_executor_module, "convert_samples_to_train_data", lambda *_args, **_kw: {"sample_indices": [7]}
+        )
+        monkeypatch.setattr(rollout_executor_module, "split_train_data_by_dp", lambda *_args: [{}])
+        monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", Store)
+
+        assert (await executor.get(rollout_id=3)).sample_indices == [7]
+
+
 class TestSampleOwnershipRolloutId:
     async def test_samples_issued_during_a_get_are_recorded_against_that_rollout_id(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -579,6 +681,85 @@ class TestSampleOwnershipRolloutId:
 
         [event] = [x for x in read_events(event_dir) if isinstance(x, DataSourceIssuedSamplesEvent)]
         assert event.rollout_id == 7
+
+
+class TestGetPhaseTimers:
+    async def test_conversion_and_store_put_are_timed_after_generation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A step's post-generation host work on the executor shows up as its own phases, not inside "rollout"."""
+        executor = _make_executor(tmp_path, _CountingRolloutFn())
+        executor.args = _make_runtime_args(load=str(tmp_path), save=str(tmp_path))
+        phases: list[tuple[str, float, float]] = []
+
+        async def generate_rollout_data(*, rollout_id: int, trainer_model_id: str | None):
+            return [Sample(index=10)], {}
+
+        monkeypatch.setattr(executor, "_generate_rollout_data", generate_rollout_data)
+        monkeypatch.setattr(
+            rollout_executor_module, "convert_samples_to_train_data", lambda *_args, **_kw: {"sample_indices": [10]}
+        )
+        shards = [_MooncakeStoreObjectRef(payload="shard-0"), _MooncakeStoreObjectRef(payload="shard-1")]
+        monkeypatch.setattr(rollout_executor_module, "split_train_data_by_dp", lambda *_args: shards)
+        monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", _FakeObjectStore)
+        monkeypatch.setattr(
+            rollout_executor_module.event_analyzer, "run_sample_ownership_analysis", lambda *, args: None
+        )
+        timers = Timer()
+        timers.event_sinks.append(lambda name, t0, t1: phases.append((name, t0, t1)))
+        pack = await executor.get(rollout_id=7)
+
+        assert pack.data_ref == shards
+        assert [name for name, _t0, _t1 in phases] == ["convert_train_data", "store_train_data"]
+        assert phases[0][2] <= phases[1][1]
+        assert set(timers.log_dict()) == {"convert_train_data", "store_train_data"}
+
+    async def test_concurrent_gets_of_two_trainer_models_time_their_phases_separately(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Multi-policy runs call get() for each model concurrently; the store put awaits, so both models are inside
+        their store phase at once. Each model's phases carry its own timer name, like its "rollout" timer."""
+        executor = _make_executor(tmp_path, _CountingRolloutFn())
+        executor.args = _make_runtime_args(load=str(tmp_path), save=str(tmp_path))
+        executor._train_parallel_configs_of_model_id = {
+            model_id: make_train_parallel_config() for model_id in ("policy_a", "policy_b")
+        }
+        both_putting = threading.Barrier(2, timeout=10)
+
+        class _OverlappingObjectStore:
+            def put(self, *, value, value_spec):
+                both_putting.wait()
+                return value
+
+        async def generate_rollout_data(*, rollout_id: int, trainer_model_id: str | None):
+            return [Sample(index=10)], {}
+
+        monkeypatch.setattr(executor, "_generate_rollout_data", generate_rollout_data)
+        monkeypatch.setattr(
+            rollout_executor_module, "convert_samples_to_train_data", lambda *_args, **_kw: {"sample_indices": [10]}
+        )
+        monkeypatch.setattr(
+            rollout_executor_module,
+            "split_train_data_by_dp",
+            lambda *_args: [_MooncakeStoreObjectRef(payload="shard-0")],
+        )
+        monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", _OverlappingObjectStore)
+        monkeypatch.setattr(
+            rollout_executor_module.event_analyzer, "run_sample_ownership_analysis", lambda *, args: None
+        )
+        timers = Timer()
+
+        packs = await asyncio.gather(
+            executor.get(rollout_id=7, trainer_model_id="policy_a"),
+            executor.get(rollout_id=7, trainer_model_id="policy_b"),
+        )
+
+        assert [len(pack.data_ref) for pack in packs] == [1, 1]
+        assert set(timers.log_dict()) == {
+            f"{model_id}/{phase}"
+            for model_id in ("policy_a", "policy_b")
+            for phase in ("convert_train_data", "store_train_data")
+        }
 
 
 class _CustomDataSource:

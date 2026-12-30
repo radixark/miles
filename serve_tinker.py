@@ -20,7 +20,7 @@ from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.arguments import parse_args
 from miles.utils.async_utils import Disposer, with_disposer
 from miles.utils.hf_utils.config import load_hf_config
-from miles.utils.http_utils import init_http_client
+from miles.utils.http_utils import close_rollout_clients, init_http_client
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo, init_orchestration_script
 
@@ -70,6 +70,7 @@ async def serve(args, *, disposer: Disposer):
     disposer.add(inference_controller)
     args.inference_runtime_mut_state.set_(await inference_controller.get_inference_runtime_immut_state())
     init_http_client(args)
+    disposer.add(close_rollout_clients)
 
     trainer = create_trainer_handles(args, trainer_configs=trainer_configs, capability=capability)[
         actor_config.trainer_id
@@ -95,6 +96,9 @@ async def serve(args, *, disposer: Disposer):
         trains_attn="attn" in args.tinker_lora_groups,
         trains_mlp="mlp" in args.tinker_lora_groups,
         trains_unembed="unembed" in args.tinker_lora_groups,
+        # sglang rewrites a loaded adapter's slot in place only without pipeline parallelism; other models' engines
+        # never serve the gateway
+        supports_inflight=all(group.pp_size == 1 for group in args.sglang.models[0].server_groups),
     )
     router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
     actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
@@ -103,7 +107,18 @@ async def serve(args, *, disposer: Disposer):
         * args.raw_megatron.base_args["pipeline_model_parallel_size"]
         * args.raw_megatron.base_args["context_parallel_size"]
     )
-    service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
+    service = TinkerService(
+        MilesBackend(
+            trainer,
+            router_url,
+            lora_layout,
+            dp_size=dp_size,
+            inference_controller=inference_controller,
+            # resolve_router_addrs sets sglang_router_ip/port to the first model's router
+            model_name=args.sglang.models[0].name,
+        ),
+        config,
+    )
 
     server = uvicorn.Server(
         uvicorn.Config(

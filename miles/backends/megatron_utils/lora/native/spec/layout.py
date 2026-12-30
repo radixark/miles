@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -178,57 +177,60 @@ def layout_applies_to(block: nn.Module, layout: ModuleLayout) -> bool:
     )  # config-access-exempt: the architecture layout names an optional block marker
 
 
+def _attach_fused(block: nn.Module, group: FusedAttach, layer: nn.Module, context: AttachContext) -> int:
+    host = getattr(
+        block, group.module_attr
+    )  # config-access-exempt: the architecture group names its host module attribute
+    hf_prefix = context.naming.block_prefix(
+        layer, host.weight, [projection.hf_leaf for projection in group.projections]
+    )
+    active = tuple(
+        projection for projection in group.projections if context.lora.selects(f"{hf_prefix}{projection.hf_leaf}")
+    )
+    if not active:
+        return 0
+    adapter = build_adapter(lambda slot_context: group.build(block, hf_prefix, slot_context, active), context)
+    setattr(block, group.adapter_attr, adapter)
+    attach_adapter_forward(host, adapter)
+    return 1
+
+
+def _attach_single(block: nn.Module, binding: ProjectionBinding, layer: nn.Module, context: AttachContext) -> int:
+    host = getattr(
+        block, binding.module_attr
+    )  # config-access-exempt: the architecture binding names its host module attribute
+    hf_prefix = context.naming.block_prefix(layer, host.weight, [binding.projection.hf_leaf])
+    if not context.lora.selects(f"{hf_prefix}{binding.projection.hf_leaf}"):
+        return 0
+    in_features = binding.in_dim(block, context)
+    out_features = binding.out_dim(block, context)
+    if binding.guard is not None:
+        binding.guard(host, context, binding.projection, out_features)
+    adapter = build_adapter(
+        lambda slot_context: binding.adapter_class(
+            hf_prefix=hf_prefix,
+            projection=binding.projection,
+            reference=host.weight,
+            context=slot_context,
+            in_features=in_features,
+            out_features=out_features,
+        ),
+        context,
+    )
+    setattr(block, binding.adapter_attr, adapter)
+    attach_adapter_forward(host, adapter)
+    return 1
+
+
 def attach_layout(block: nn.Module, layout: ModuleLayout, layer: nn.Module, context: AttachContext) -> int:
     """Attach every targeted projection of ``layout`` to ``block`` inside ``layer``; return the adapter count."""
     if not layout_applies_to(block, layout):
         return 0
     if layout.full_sequence:
         context = dataclasses.replace(context, full_sequence=True)
-
-    count = 0
-    for group in layout.fused:
-        host = getattr(
-            block, group.module_attr
-        )  # config-access-exempt: the architecture group names its host module attribute
-        hf_prefix = context.naming.block_prefix(
-            layer, host.weight, [projection.hf_leaf for projection in group.projections]
-        )
-        active = tuple(
-            projection for projection in group.projections if context.lora.selects(f"{hf_prefix}{projection.hf_leaf}")
-        )
-        if not active:
-            continue
-        adapter = build_adapter(functools.partial(group.build, block, hf_prefix, context, active), context)
-        setattr(block, group.adapter_attr, adapter)
-        attach_adapter_forward(host, adapter)
-        count += 1
-
-    for binding in layout.singles:
-        host = getattr(
-            block, binding.module_attr
-        )  # config-access-exempt: the architecture binding names its host module attribute
-        hf_prefix = context.naming.block_prefix(layer, host.weight, [binding.projection.hf_leaf])
-        if not context.lora.selects(f"{hf_prefix}{binding.projection.hf_leaf}"):
-            continue
-        out_features = binding.out_dim(block, context)
-        if binding.guard is not None:
-            binding.guard(host, context, binding.projection, out_features)
-        adapter = build_adapter(
-            functools.partial(
-                binding.adapter_class,
-                hf_prefix=hf_prefix,
-                projection=binding.projection,
-                reference=host.weight,
-                context=context,
-                in_features=binding.in_dim(block, context),
-                out_features=out_features,
-            ),
-            context,
-        )
-        setattr(block, binding.adapter_attr, adapter)
-        attach_adapter_forward(host, adapter)
-        count += 1
-    return count
+    fused = sum(_attach_fused(block, group, layer, context) for group in layout.fused)
+    singles = sum(_attach_single(block, binding, layer, context) for binding in layout.singles)
+    return fused + singles
 
 
 class LayoutSpec:

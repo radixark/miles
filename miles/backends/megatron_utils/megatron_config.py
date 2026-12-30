@@ -6,16 +6,17 @@ import os
 import re
 import sys
 from argparse import Namespace
-from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 import pydantic
 import yaml
 
+from miles.backends.training_utils.checkpoint.tracker import find_tracked_checkpoint
 from miles.utils.args.custom_function import resolve_custom_function_overrides
 from miles.utils.args.enhanced_argparse_namespace import EnhancedArgparseNamespace, SerializableConfigDict
 from miles.utils.file_arg_utils import resolve_file_arg
 from miles.utils.megatron_args_utils import compute_trainer_num_cells
+from miles.utils.msc_utils import is_msc_path, join_storage_path, storage_is_dir
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.workers.argv_utils import coerce_dict_to_args, declared_arg_dests
 from miles.utils.workers.naming import DNS_LABEL_PATTERN, TRAINER_ID_MAX_LENGTH
@@ -126,6 +127,7 @@ MODEL_DEFINITION_ARGS: frozenset[str] = frozenset(
         "mscale_all_dim",
         "mtp_num_layers",
         "multi_latent_attention",
+        "no_moe_permute_fusion",
         "norm_epsilon",
         "normalization",
         "num_attention_heads",
@@ -201,6 +203,8 @@ class MegatronArgsNamespace(EnhancedArgparseNamespace):
             "padded_vocab_size",
             "pretrained_checkpoint",
             "rank",
+            # swapped per save by _megatron_saving_into
+            "save",
             "skipped_train_samples",
             "train_iters",
             "vocab_size",
@@ -420,6 +424,26 @@ def _apply_critical_derived_overrides(ans: Namespace, *, base: Namespace, traine
         ans.tokenizer_model = ans.hf_checkpoint
     if "mtp_num_layers" in trainer.overrides:
         resolve_mtp_num_layers(ans)
+    _resolve_moe_permute_fusion(ans, trainer=trainer)
+
+
+def _resolve_moe_permute_fusion(ans: Namespace, *, trainer: MegatronTrainerConfig) -> None:
+    """A trainer that sets one of --moe-permute-fusion / --no-moe-permute-fusion replaces the run's other.
+
+    A policy's model args (e.g. from ``compute_model_args_overrides``) carry one of the pair, while the base
+    command line may carry the other from another policy's model script. Keeping both would leave raw Megatron
+    on the fused permute and Bridge off it.
+    """
+    overridden = {"moe_permute_fusion", "no_moe_permute_fusion"} & set(trainer.overrides)
+    if overridden == {"no_moe_permute_fusion"} and ans.no_moe_permute_fusion:
+        ans.moe_permute_fusion = False
+    elif overridden == {"moe_permute_fusion"} and ans.moe_permute_fusion:
+        ans.no_moe_permute_fusion = False
+    elif len(overridden) == 2:
+        assert not (ans.moe_permute_fusion and ans.no_moe_permute_fusion), (
+            f"--megatron-config trainer {trainer.trainer_id!r} sets both moe_permute_fusion and "
+            f"no_moe_permute_fusion, which contradict each other"
+        )
 
 
 def resolve_mtp_num_layers(args: Namespace) -> None:
@@ -442,7 +466,7 @@ def resolve_mtp_num_layers(args: Namespace) -> None:
 def compute_trainer_checkpoint_dir(*, base_dir: str | None, trainer_id: str) -> str | None:
     if base_dir is None:
         return None
-    return str(Path(base_dir) / TRAINER_CHECKPOINT_DIRNAME / trainer_id)
+    return join_storage_path(base_dir, TRAINER_CHECKPOINT_DIRNAME, trainer_id)
 
 
 def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
@@ -469,10 +493,9 @@ def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
         return True
 
     # TODO: During loading, we need to set the start_rollout_id here.
-    if args.megatron_to_hf_mode == "bridge":
-        # Fresh runs pass a not-yet-created `--load` dir; fall back to the reference
-        # weights (loaded via the HF bridge) instead of asserting in load_checkpoint.
-        # Mirrors the non-bridge branch below.
+    # MSC references are Megatron weights even in bridge mode. Honor the selected step
+    # without restoring the reference run's optimizer or RNG state.
+    if args.megatron_to_hf_mode == "bridge" and not is_msc_path(args.ref_load):
         args.load = args.ref_load or args.hf_checkpoint
         args.start_rollout_id = 0
     else:
@@ -488,14 +511,13 @@ def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
 
 
 def has_megatron_checkpoint(load_dir: str | None, ckpt_step: int | None = None) -> bool:
-    return (
-        load_dir is not None
-        and os.path.exists(load_dir)
-        and (
-            os.path.exists(os.path.join(load_dir, "latest_checkpointed_iteration.txt"))
-            or (ckpt_step is not None and os.path.isdir(os.path.join(load_dir, f"iter_{ckpt_step:07d}")))
-        )
-    )
+    # An empty --load is no checkpoint; find_tracked_checkpoint("") would resolve to the working directory.
+    if not load_dir:
+        return False
+    if find_tracked_checkpoint(load_dir) is not None:
+        return True
+    selected = find_tracked_checkpoint(load_dir, iteration=ckpt_step) if ckpt_step is not None else None
+    return selected is not None and storage_is_dir(selected.directory)
 
 
 def has_hf_checkpoint(load_dir: str | None) -> bool:

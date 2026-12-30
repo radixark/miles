@@ -72,7 +72,11 @@ def _reload(actor: Any) -> int:
     values = {name: vars(actor.args.backend)[name] for name in CHECKPOINT_LOAD_FIELDS}
     if resume:
         values["load"] = actor.args.backend.requested_load
-    request = MegatronCkptLoadConfig(resume_from_ckpt=resume, **values)
+    request = MegatronCkptLoadConfig(
+        resume_from_ckpt=resume,
+        adapter_no_load_optim=bool(values["no_load_optim"]),
+        **values,
+    )
     actor.args.backend = type(actor.args.backend)(
         **{
             name: value
@@ -239,6 +243,7 @@ def test_peer_recovery_does_not_inherit_startup_checkpoint_selection(actor_modul
     )
     request = MegatronCkptLoadConfig(
         resume_from_ckpt=True,
+        adapter_no_load_optim=recovering,
         **{name: vars(args.backend)[name] for name in CHECKPOINT_LOAD_FIELDS},
     )
     args.backend = type(args.backend)(
@@ -268,7 +273,6 @@ def test_peer_recovery_does_not_inherit_startup_checkpoint_selection(actor_modul
     monkeypatch.setattr(actor_module, "routing_replay_manager", Mock(enabled=False))
     monkeypatch.setattr(actor_module.dist, "barrier", Mock())
     monkeypatch.setattr(actor_module.fault_hook_controller, "configure", Mock())
-    monkeypatch.setattr(actor_module.dashboard_hooks, "register_train_actor", Mock())
     monkeypatch.setattr(actor_module, "is_first_replica_megatron_main_rank", lambda: False)
     monkeypatch.setattr(actor_module, "get_parallel_state", lambda: parallel_state)
     monkeypatch.setattr(actor_module, "recv_ckpt", Mock(return_value=manager))

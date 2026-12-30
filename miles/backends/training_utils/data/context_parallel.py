@@ -546,6 +546,15 @@ def natural_to_local_cp_rows(
     return torch.where(on_rank, local, -1)
 
 
+def allgather_cp_rows(positions: torch.Tensor, *, sample_offset: int, cp_rank: int, local_len: int) -> torch.Tensor:
+    """Map a sample's packed-stream row indices to this allgather-CP rank's local rows.
+
+    allgather CP gives each rank one contiguous chunk of the padded global stream, ``local_len`` rows long. A row
+    another rank holds lands outside ``[0, local_len)``, which :func:`scatter_cp_rows` drops.
+    """
+    return positions + sample_offset - cp_rank * local_len
+
+
 def scatter_cp_rows(decoder_input: torch.Tensor, rows: torch.Tensor, positions: torch.Tensor, *, sp_rank: int):
     """Write ``rows`` at the packed ``positions`` that fall in this rank's ``[s_local, 1, h]`` window.
 

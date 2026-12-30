@@ -55,6 +55,27 @@ class SessionConfig(BaseConfig):
             )
         ),
     ] = None
+    session_server_auth: A[
+        bool,
+        Arg(
+            help=(
+                "Require authentication on session servers. Control routes (session lifecycle, "
+                "samples, health, raw proxy) require a control token read on each node from "
+                "--session-server-auth-token-file, MILES_SESSION_SERVER_AUTH_TOKEN, or "
+                "MILES_SESSION_SERVER_AUTH_TOKEN_FILE; inference routes require the per-session "
+                "API key returned by POST /sessions."
+            )
+        ),
+    ] = False
+    session_server_auth_token_file: A[
+        str | None,
+        Arg(
+            help=(
+                "Path to a file readable on every node containing the session server control token. "
+                "Setting this implies --session-server-auth."
+            )
+        ),
+    ] = None
     tito_model: A[
         str,
         Arg(
@@ -78,6 +99,30 @@ class SessionConfig(BaseConfig):
             ),
         ),
     ] = None
+    allow_truncated_continuation: A[
+        bool | None,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "Whether the session server continues a turn that ended with finish_reason=length. "
+                "When allowed, the next request's prompt first closes that turn's open reasoning and "
+                "tool-call blocks and ends the turn; with --no-allow-truncated-continuation such a "
+                "request is rejected with HTTP 409. Defaults to the --tito-model family's setting "
+                "(allowed for every family that declares a closer; default declares none and cannot "
+                "allow it)."
+            ),
+        ),
+    ] = None
+    session_fit_max_seq_len: A[
+        bool,
+        Arg(
+            help=(
+                "v2 only. Have the session server lower each turn's max_tokens so prompt and reply fit the "
+                "sample's limit (--max-seq-len, or its dataset's lower max_seq_len), and refuse with HTTP 400 "
+                "a turn whose prompt leaves no room for a reply."
+            ),
+        ),
+    ] = False
     session_message_matcher: A[
         str,
         Arg(

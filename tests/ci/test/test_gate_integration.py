@@ -38,6 +38,7 @@ import yaml
 from tests.ci import ci_utils, run_suite
 from tests.ci.ci_register import HWBackend, register_cpu_ci, ut_parse_one_file
 from tests.ci.ci_utils import build_store_from_env, gate_provenance_from_env, run_gate_hook
+from tests.ci.file_run import plan_file_run
 from tests.ci.metric_history import MetricSample, RunIdentity, RunProvenance, SQLiteMetricHistoryStore
 
 register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
@@ -66,12 +67,14 @@ def _clear_github_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each test starts from a clean GitHub environment so leftovers from the
     real CI runner (or a prior test) cannot leak in."""
     for var in _GITHUB_ENV_VARS:
-        monkeypatch.delenv(var, raising=False)
+        # setenv first so teardown also removes a value run_suite.main() writes straight into os.environ
+        monkeypatch.setenv(var, "")
+        monkeypatch.delenv(var)
 
 
 @pytest.fixture
 def store():
-    s = SQLiteMetricHistoryStore(":memory:")
+    s = SQLiteMetricHistoryStore(":memory:", repository="radixark/miles")
     yield s
     s.close()
 
@@ -174,24 +177,26 @@ class TestBuildStoreFromEnv:
         constructed = []
 
         class _FakeNeonStore:
-            def __init__(self, dsn=None):
-                constructed.append(dsn)
+            def __init__(self, dsn=None, repository=None):
+                constructed.append((dsn, repository))
 
         monkeypatch.setattr("tests.ci.ci_utils.NeonMetricHistoryStore", _FakeNeonStore)
         monkeypatch.setenv("NEON_DATABASE_URL", "postgres://example/db")
+        monkeypatch.setenv("GITHUB_REPOSITORY", "radixark/miles")
 
         store = build_store_from_env()
         assert isinstance(store, _FakeNeonStore), "NEON_DATABASE_URL must route to NeonMetricHistoryStore"
-        assert constructed == ["postgres://example/db"]
+        assert constructed == [("postgres://example/db", "radixark/miles")]
 
     def test_store_construction_failure_propagates(self, monkeypatch):
         # A configured store must not silently disable enforcement on failure.
         class _ExplodingStore:
-            def __init__(self, dsn=None):
+            def __init__(self, dsn=None, repository=None):
                 raise RuntimeError("connection refused")
 
         monkeypatch.setattr("tests.ci.ci_utils.NeonMetricHistoryStore", _ExplodingStore)
         monkeypatch.setenv("NEON_DATABASE_URL", "postgres://unreachable/db")
+        monkeypatch.setenv("GITHUB_REPOSITORY", "radixark/miles")
 
         with pytest.raises(RuntimeError, match="connection refused"):
             build_store_from_env()
@@ -595,7 +600,7 @@ class TestShadowNeverBlocks:
             def write_run(self, *a, **k):
                 raise RuntimeError("DB down")
 
-        store = _ExplodingStore(":memory:")
+        store = _ExplodingStore(":memory:", repository="radixark/miles")
         try:
             result = run_gate_hook(
                 test_file,
@@ -969,7 +974,9 @@ def test_comment_file_command_runs_gate_without_writing_history(
     tmp_path, store, monkeypatch, caplog, nightly, baseline_n, current, allowed
 ):
     workflow = yaml.safe_load((Path(__file__).parents[3] / ".github/workflows/run-ci-file.yml").read_text())
-    command = workflow["jobs"]["run-cuda-file"]["with"]["execute_command"]
+    assert workflow["jobs"]["run-cuda-file"]["with"]["execute_command"] == (
+        "${{ needs.resolve-file-run.outputs.execute_command }}"
+    )
     test_file = Path(
         _write_test_file(
             tmp_path,
@@ -982,10 +989,8 @@ def test_comment_file_command_runs_gate_without_writing_history(
     monkeypatch.chdir(tmp_path)
     registry = _registry(test_file.name)
     _seed_history(store, registry, baseline_n)
-    command = command.replace("${{ inputs.test_file }}", test_file.name)
-    command = command.replace("${{ needs.resolve-file-run.outputs.suite }}", registry.suite)
-    command = command.replace("${{ needs.resolve-file-run.outputs.timeout_seconds }}", "2700")
-    argv = shlex.split(command)
+    argv = shlex.split(plan_file_run([registry], test_file.name, "dev")["execute_command"])
+    argv[argv.index("--timeout-per-file") + 1] = "2700"
     monkeypatch.setattr(sys, "argv", argv[argv.index("python3") + 1 :])
     monkeypatch.setattr(run_suite, "discover_ci_files", lambda: [test_file.name, other.name])
     monkeypatch.setattr(run_suite, "build_store_from_env", lambda **kwargs: store)
@@ -1030,12 +1035,13 @@ class TestRocmNeonCredential:
         constructed = []
 
         class Store:
-            def __init__(self, dsn=None):
+            def __init__(self, dsn=None, repository=None):
                 constructed.append(dsn)
 
         monkeypatch.setattr(ci_utils, "NeonMetricHistoryStore", Store)
         monkeypatch.setenv("NEON_DATABASE_URL", "postgres://cuda/fixture")
         monkeypatch.setenv("AMD_NEON_DATABASE_URL", "postgres://amd/fixture")
+        monkeypatch.setenv("GITHUB_REPOSITORY", "radixark/miles")
         assert isinstance(build_store_from_env(backend=backend), Store)
         assert constructed == [expected]
 
@@ -1159,7 +1165,7 @@ class TestRocmNeonWorkflow:
         manual = yaml.safe_load((root / ".github/workflows/run-ci-file.yml").read_text())
         rocm = manual["jobs"]["run-rocm-file"]["secrets"]
         assert rocm["AMD_NEON_DATABASE_URL"] == (
-            "${{ needs.resolve-file-run.outputs.head_is_fork != 'true' && secrets.AMD_NEON_DATABASE_URL || '' }}"
+            "${{ needs.resolve-file-run.outputs.same_repo == 'true' && secrets.AMD_NEON_DATABASE_URL || '' }}"
         )
         assert "NEON_DATABASE_URL" not in rocm
         assert "NEON_DATABASE_URL" in manual["jobs"]["run-cuda-file"]["secrets"]
