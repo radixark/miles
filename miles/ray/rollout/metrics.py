@@ -252,7 +252,9 @@ def _compute_r3_metrics(args, samples: list[Sample]) -> dict[str, float]:
     for sample in samples:
         lifecycle = sample.metadata.get("lifecycle") or []
         session_id = sample.metadata.get("session_id")
-        path = (sample.metadata.get("leaf") or {}).get("path_node_ids")
+        # Session v2 writes a dict here, but dataset metadata can hold any value under "leaf".
+        leaf = sample.metadata.get("leaf")
+        path = leaf.get("path_node_ids") if isinstance(leaf, dict) else None
         for segment in lifecycle if isinstance(lifecycle, list) else [lifecycle]:
             # Retained v2 leaves can share turns. Truncation can leave only part of a path.
             if session_id and path and "turn" in segment:

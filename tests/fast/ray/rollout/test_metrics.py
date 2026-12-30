@@ -543,7 +543,7 @@ class TestR3Metrics:
     def test_turn_rates_count_every_turn_of_merged_and_single_turn_samples(self):
         samples = [
             make_sample(index=0, metadata={"lifecycle": [self._turn(0, 0), self._turn(1, 30), self._turn(0, 50)]}),
-            make_sample(index=1, metadata={"lifecycle": self._turn(0, 0)}),
+            make_sample(index=1, metadata={"leaf": True, "lifecycle": self._turn(0, 0)}),  # "leaf" from the dataset
             make_sample(index=2, metadata={"lifecycle": [self._turn(2)]}),  # an unkeyed turn has no forcing counters
         ]
 
