@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from miles.utils.lora.utils import matches_lora_target
+from miles_plugins.models.muse_glimmer import LAYER_PREFIX as GLIMMER_LAYER_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,10 @@ _KDA = _prefix_paths(
 
 def _dense_targets(config):
     return _QKVO_ATTENTION, _DENSE_MLP
+
+
+def _muse_glimmer_targets(config):
+    return (*_QKVO_ATTENTION, "self_attn.gate_proj"), _DENSE_MLP
 
 
 def _gpt_oss_targets(config):
@@ -325,6 +330,11 @@ def _beam_targets(config):
 
 _HF_LORA_MODELS = {
     "llama": _HfLoraModelSpec(_dense_targets),
+    "muse_glimmer": _HfLoraModelSpec(
+        _muse_glimmer_targets,
+        layer_prefix=GLIMMER_LAYER_PREFIX,
+        unwrap_text_config=True,
+    ),
     "qwen2": _HfLoraModelSpec(_dense_targets),
     # MiMo-7B: a Qwen2 body; its MTP layers sit under model.mtp_layers
     "mimo": _HfLoraModelSpec(_dense_targets),

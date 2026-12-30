@@ -166,6 +166,17 @@ class LinearForLastLayer(torch.nn.Linear):
         return logits, None
 
 
+def _wrap_bridge_forward(model: torch.nn.Module) -> None:
+    """Miles owns the loss mask. Gemma 4 and Glimmer may return it alongside the logits."""
+    forward = model.forward
+
+    def logits_only(*inputs, **kwargs):
+        result = forward(*inputs, **kwargs)
+        return result[0] if isinstance(result, tuple) else result
+
+    model.forward = logits_only
+
+
 def get_model_provider_func(
     args: TrainerConfig,
     role: Literal["actor", "critic"] = "actor",
@@ -233,14 +244,7 @@ def get_model_provider_func(
                 )
             assert not args.enable_witness, "Witness is not supported yet in this mode"
             ModelCompanionInstallationUtils.install(model=model, chunk_index=vp_stage or 0)
-            # Gemma-4 forward returns (logits, loss_mask); keep logits only.
-            _bridge_forward = model.forward
-
-            def _logits_only_forward(*args, **kwargs):
-                out = _bridge_forward(*args, **kwargs)
-                return out[0] if isinstance(out, tuple) else out
-
-            model.forward = _logits_only_forward
+            _wrap_bridge_forward(model)
             return model
 
         return wrapped_bridge_provider

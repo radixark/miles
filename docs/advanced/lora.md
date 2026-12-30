@@ -44,7 +44,7 @@ the torchtitan backend's. All are separate from SGLang's serving-side
 | Implementation | How the adapter is built | Model coverage on current `main` | Status |
 |---|---|---|---|
 | **Megatron-Bridge PEFT** | `AutoBridge` builds the provider, applies Bridge LoRA before DDP, and exports HF-named adapter tensors. Select it with `--megatron-to-hf-mode bridge`. | Qwen2.5, Qwen3, GPT-OSS, Kimi K2.5, GLM-5/5.1/5.2/5.3, and Qwen3.5/3.6, subject to the evidence and module caveats below. | General production path, single LoRA and multi-LoRA. |
-| **Native / raw-mode LoRA** | Under `--megatron-to-hf-mode raw`, miles builds the model with its own Megatron provider and the `miles.backends.megatron_utils.lora.native` plugin attaches adapter modules directly before DDP. | Architectures registered in `miles/backends/megatron_utils/lora/native/registry.py`: fused-QKV GQA (Llama, Qwen2/3, GLM-4), Qwen3.5/3.6 hybrids (GQA and GDN layers; the MoE's routed experts shared-outer), Qwen3-Next (GQA layers), MLA (DeepSeek-V3/V3.2, Kimi K2/K2.5, GLM-4.7-Flash, GLM-5.x), Inkling, and Kimi K3. | Single LoRA, and multi-LoRA on dense projections and lm_head (see [multi-LoRA supported models](/advanced/multi-lora#supported-models)). Unregistered models fail at startup. |
+| **Native / raw-mode LoRA** | Under `--megatron-to-hf-mode raw`, miles builds the model with its own Megatron provider and the `miles.backends.megatron_utils.lora.native` plugin attaches adapter modules directly before DDP. | Architectures registered in `miles/backends/megatron_utils/lora/native/registry.py`: fused-QKV GQA (Llama, Qwen2/3, GLM-4), Qwen3.5/3.6 hybrids (GQA and GDN layers; the MoE's routed experts shared-outer), Qwen3-Next (GQA layers), MLA (DeepSeek-V3/V3.2, Kimi K2/K2.5, GLM-4.7-Flash, GLM-5.x), Inkling, Kimi K3 and Muse Glimmer 1.5. | Single LoRA, and multi-LoRA on dense projections and lm_head (see [multi-LoRA supported models](/advanced/multi-lora#supported-models)). Unregistered models fail at startup. |
 | **torchtitan LoRA** | Under `--train-backend torchtitan`, torchtitan's own `LoRATransform` adapts the Linear projections the HF targets name before the model is built and parallelized; the model's state-dict adapter names the adapters back as HF PEFT tensors. | Single-adapter LoRA on Linear projections of `--titan-model-name qwen3` (other torchtitan models are refused): dense attention and MLP; attention-only on Qwen3 MoE is checked at config level but not yet run end to end. torchtitan fuses q/k/v and gate/up into one projection each, sharing one `lora_A`, so a target set takes all of a fused projection or none of it, and each HF projection exports a copy of the shared `lora_A` with its own rows of `lora_B`. Routed experts are not adapted. Defaults to `--lora-type lora` (one `lora_A` per fused projection) and `--lora-A-init-method kaiming` (torchtitan's init); other values are refused. No dropout. Saves `{save}/iter_N/adapter` adapter dirs like single LoRA on Megatron and resumes only through `--lora-adapter-path`. | New; covered by the Qwen3-4B E2E below. |
 
 <Note>
@@ -65,7 +65,7 @@ The spec is selected from the checkpoint's `model_type`.
 Adapters cover attention projections (GQA Q/K/V/O, MLA Q-A/Q-B/KV-A/KV-B/O), dense
 MLPs, and shared experts. Routed experts carry shared-outer adapters on Inkling, Kimi K3,
 Qwen3.5/3.6 MoE, GLM-5.3-Flash and DeepSeek-V4.1; selecting them requires `--experts-shared-outer-loras`. The output head (`lm_head`, the
-`unembed` group) is adaptable on every family except Kimi K3, GLM-5.3-Flash and DeepSeek-V4.1; on a
+`unembed` group) is adaptable on every family except Kimi K3, GLM-5.3-Flash, DeepSeek-V4.1 and Muse Glimmer 1.5; on a
 tied-embedding model it gets its own adapter and the input embedding is unchanged, as with official
 Tinker's unembed. A selected head needs `--vocab-size`, and is refused with `--enable-mtp-training` and, on a
 tied-embedding model, with `--save-hf` or eval snapshots (a merged tied head would change the input embedding).
@@ -81,6 +81,20 @@ Selecting a projection the spec does not implement
 `--megatron-to-hf-mode bridge` for those. A partial fused selection (for example
 only `q_proj`) trains only the selected projection; SGLang serves its fused-buffer
 siblings as zero adapters. A shared expert's `up_proj` needs `gate_proj` selected too.
+
+#### Muse Glimmer 1.5
+
+The BF16 decoder uses the [Glimmer 1.5 Bridge revision](https://github.com/b8zhong/Megatron-Bridge/tree/7ec93daf3a741398b2b74901e3bfab01bd210b44)
+and its matching Megatron-LM submodule. The Bridge version in the default image
+lacks the absolute final RMSNorm gain used by this checkpoint.
+
+Use `--custom-model-provider-path miles_plugins.models.muse_glimmer.provider.muse_glimmer_model_provider`
+with `--megatron-to-hf-mode raw`. Point `--hf-checkpoint` and `--ref-load` to the same
+BF16 checkpoint. For packed THD batches select `--transformer-impl transformer_engine`.
+Leave witness tracking and the fused LM head disabled for this hybrid model.
+The native adapter keeps the vision tower and output head frozen. The `attn`
+group includes the attention gate. Select `q_proj,k_proj,v_proj,o_proj` for
+a four-projection adapter. The `mlp` group has a separate gate.
 
 ## Validated models and recipes
 

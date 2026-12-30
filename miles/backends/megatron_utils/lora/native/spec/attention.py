@@ -30,6 +30,8 @@ from miles.backends.megatron_utils.lora.native.spec.layout import (
     ProjectionBinding,
     attach_layout,
 )
+from miles_plugins.models.muse_glimmer import LAYER_PREFIX as GLIMMER_LAYER_PREFIX
+from miles_plugins.models.muse_glimmer.weight_mapping import GlimmerQKVG
 
 
 def _build_split_qkv(
@@ -98,6 +100,60 @@ class GQAAttentionSpec(AttentionSpecBase):
             "single query group across ranks and the local qkv rows are not a per-group slice. "
             "Use --megatron-to-hf-mode bridge."
         )
+
+
+class _GlimmerSplitQKVG(LoRASplitAdapter):
+    def __init__(self, attention, hf_prefix, context, active):
+        self.geometry = GlimmerQKVG(
+            attention.num_attention_heads_per_partition,
+            attention.num_query_groups_per_partition,
+            attention.hidden_size_per_attention_head,
+        )
+        super().__init__(
+            hf_prefix=hf_prefix,
+            reference=attention.linear_qkv.weight,
+            context=context,
+            projections=active,
+            rows_by_param_prefix=self.geometry.rows,
+        )
+
+    def _pack(self, delta: torch.Tensor) -> torch.Tensor:
+        return self.geometry.pack_delta(delta)
+
+
+class MuseGlimmerAttentionSpec(GQAAttentionSpec):
+    """Glimmer exports the attention gate as an independent HF projection."""
+
+    name = "muse_glimmer"
+    layout = dataclasses.replace(
+        GQAAttentionSpec.layout,
+        name=name,
+        fused=(
+            FusedAttach(
+                module_attr="linear_qkv",
+                projections=(
+                    ProjectionSpec("q_proj", "q", ShardLayout.COLUMN),
+                    ProjectionSpec("gate_proj", "gate", ShardLayout.COLUMN),
+                    ProjectionSpec("k_proj", "k", ShardLayout.COLUMN),
+                    ProjectionSpec("v_proj", "v", ShardLayout.COLUMN),
+                ),
+                adapter_attr="lora_qkv_adapter",
+                build=_GlimmerSplitQKVG,
+            ),
+        ),
+    )
+
+    @property
+    def canonical_targets_csv(self) -> str:
+        # A bare gate_proj also selects the MLP gate.
+        return ",".join(
+            f"{GLIMMER_LAYER_PREFIX}.self_attn.{leaf}" for leaf in super().canonical_targets_csv.split(",")
+        )
+
+    def validate(self, config, *, tp_size: int) -> None:
+        super().validate(config, tp_size=tp_size)
+        assert config.attention_output_gate, "Glimmer requires an attention output gate"
+        assert config.num_query_groups % tp_size == 0, "Glimmer needs whole KV groups on each TP rank"
 
 
 class MLAAttentionSpec(AttentionSpecBase):
