@@ -139,6 +139,8 @@ _DEFAULT_TRAINER_TOPOLOGIES: dict[int, str] = {
 }
 _DAPO_EVAL_DATA = "aime-2024-dapo"
 _DAPO_ROLLOUT_ARGS = "--rm-type dapo --reward-key score --eval-reward-key acc "
+# The agent argv drops the math recipe's --rm-type; one of these must come from --extra-args.
+_REWARD_FLAGS = ("--custom-rm-path", "--rm-type")
 # Opens a session per sample and calls --custom-agent-function-path (docs/user-guide/agentic-rollout.md).
 _AGENT_GENERATE_FUNCTION = "miles.rollout.generate_hub.agentic_tool_call.generate"
 
@@ -272,6 +274,28 @@ def _tito_tokenizer() -> ModuleType:
     from miles.utils.chat_template_utils import tito_tokenizer
 
     return tito_tokenizer
+
+
+def _reward_flag_values(extra_args: str) -> dict[str, str]:
+    """The reward flags `--extra-args` sets and their values, as argparse reads `--flag V` and `--flag=V`.
+
+    A flag without a value (last on the line, followed by another flag, or `--flag=`) is refused here: argparse
+    would refuse it too, but only in the submitted job.
+    """
+    tokens = shlex.split(extra_args)
+    values: dict[str, str] = {}
+    for index, token in enumerate(tokens):
+        flag, joined, value = token.partition("=")
+        if flag not in _REWARD_FLAGS:
+            continue
+        if not joined:
+            value = tokens[index + 1] if index + 1 < len(tokens) else ""
+            if value.startswith("-"):
+                value = ""
+        if not value:
+            raise ValueError(f"--extra-args {flag} needs a value: `{flag} V` or `{flag}=V`")
+        values[flag] = value
+    return values
 
 
 def _validate_topology_devices(topology: str, expected_devices: int) -> None:
@@ -449,9 +473,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             return
         if missing := [flag for flag, value in partners.items() if not value]:
             raise ValueError(f"--custom-agent-function-path requires {', '.join(missing)}")
-        # the agent argv drops the math recipe's --rm-type: without a reward flag miles fails at the first scored
-        # group, after the model and engines are up
-        if not any(flag in shlex.split(self.extra_args) for flag in ("--custom-rm-path", "--rm-type")):
+        # without a reward flag miles fails at the first scored group, after the model and engines are up
+        if not _reward_flag_values(self.extra_args):
             raise ValueError(
                 "--custom-agent-function-path needs a reward: --custom-rm-path or --rm-type in --extra-args"
             )

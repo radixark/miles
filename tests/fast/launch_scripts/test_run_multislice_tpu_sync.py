@@ -573,6 +573,25 @@ def test_agent_validation_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
         launcher.ScriptArgs(**without("custom_agent_function_path"))
     with pytest.raises(ValueError, match="needs a reward: --custom-rm-path or --rm-type in --extra-args"):
         launcher.ScriptArgs(**{**_AGENT_KWARGS, "extra_args": "--num-rollout 3"})
+    # Either reward flag, in the space or the equals form, as RewardModelConfig reads them.
+    for reward in (
+        "--rm-type dapo",
+        "--rm-type=dapo",
+        "--custom-rm-path my_agent.reward",
+        "--custom-rm-path=my_agent.reward",
+    ):
+        launcher.ScriptArgs(**{**_AGENT_KWARGS, "extra_args": f"--num-rollout 3 {reward} --rollout-shuffle"})
+    # A reward flag without a value is refused at launch, as argparse would refuse it in the job.
+    for bare in (
+        "--custom-rm-path",
+        "--rm-type",
+        "--custom-rm-path=",
+        "--custom-rm-path --num-rollout 3",
+        "--rm-type ''",
+    ):
+        flag = bare.split("=")[0].split()[0]
+        with pytest.raises(ValueError, match=f"^--extra-args {flag} needs a value: `{flag} V` or `{flag}=V`$"):
+            launcher.ScriptArgs(**{**_AGENT_KWARGS, "extra_args": bare})
     with pytest.raises(ValueError, match="--tito-model 'qwen35-typo': expected one of"):
         launcher.ScriptArgs(tito_model="qwen35-typo")
     with pytest.raises(ValueError, match="--use-session-server 'v3': expected v1 or v2"):
