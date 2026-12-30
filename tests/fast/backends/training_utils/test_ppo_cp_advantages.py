@@ -9,6 +9,7 @@ from miles.backends.training_utils.data.context_parallel import all_gather_with_
 from miles.backends.training_utils.loss.hub.advantages import compute_advantages
 from miles.backends.training_utils.loss.objective import compute_advantages_and_returns
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState, set_parallel_state
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 
 register_cpu_ci(est_time=80, suite="stage-b-cpu", labels=["algorithm", "precision"])
 
@@ -149,6 +150,7 @@ def _worker_bshd_layout_metadata(rank: int, world_size: int, port: int) -> None:
             advantage_estimator="ppo",
             use_rollout_logprobs=False,
             skip_actor_forward_only=False,
+            actor_forward_only_mode=ActorForwardOnlyMode.SCORE,
             kl_coef=0.1,
             kl_loss_type="k1",
             gamma=0.0,
@@ -260,6 +262,7 @@ def _worker_reused_zero_kl(rank: int, world_size: int, port: int) -> None:
             advantage_estimator="grpo",
             use_rollout_logprobs=False,
             skip_actor_forward_only=True,
+            actor_forward_only_mode=ActorForwardOnlyMode.REUSE_TRAIN_FORWARD,
             kl_coef=0.0,
             kl_loss_type="k1",
             gamma=1.0,
@@ -289,6 +292,7 @@ def _worker_reused_zero_kl(rank: int, world_size: int, port: int) -> None:
         baseline.pop("advantages")
         baseline.pop("returns")
         args.skip_actor_forward_only = False
+        args.actor_forward_only_mode = ActorForwardOnlyMode.SCORE
         compute_advantages_and_returns(args, baseline)
 
         torch.testing.assert_close(cp_advantages, baseline["advantages"][0])

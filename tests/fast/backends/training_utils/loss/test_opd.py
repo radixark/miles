@@ -13,6 +13,7 @@ import torch
 
 from miles.backends.training_utils.loss import objective as loss_utils
 from miles.backends.training_utils.loss.hub.opd import apply_opd_kl_to_advantages
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 
 from .loss_test_utils import make_parallel_state
 
@@ -84,6 +85,7 @@ def test_fixed_opd_inputs_are_detached_in_persistent_rollout_data(monkeypatch):
     }
     args = Namespace(
         skip_actor_forward_only=False,
+        actor_forward_only_mode=ActorForwardOnlyMode.SCORE,
         use_rollout_logprobs=False,
         kl_coef=0.0,
         use_opd=True,

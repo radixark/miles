@@ -27,6 +27,7 @@ from miles.backends.training_utils.replay.routing_replay import enable as enable
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
 from miles.backends.training_utils.torch_native.step_runner import StepRunner
 from miles.platforms import current_platform
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.context_utils import with_defer
 from miles.utils.disk_backed_tensor import optimizer_state_dir_root
@@ -101,7 +102,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         self._gather_cp_logits = not response_layout_type(args).scores_logit_row_shards
         self.trainer.configure_loss_reduction(gather_cp_logits=self._gather_cp_logits)
         # actor train and actor log-probs differ in grad mode; the frozen ref model differs in requires_grad
-        actor_passes = 1 if args.skip_actor_forward_only else 2
+        actor_passes = 2 if args.actor_forward_only_mode is ActorForwardOnlyMode.SCORE else 1
         self.trainer.configure_fixed_shape_compile(num_passes=actor_passes + int(with_ref))
         set_parallel_state(
             create_titan_parallel_state(self.trainer.parallelism, is_pp_last_stage=self.trainer.has_last_stage())

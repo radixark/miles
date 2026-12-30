@@ -60,6 +60,7 @@ from miles.ray.specs.train import compute_trainer_pool_id
 from miles.ray.train_actor import TrainRayActor, WeightUpdateOutput
 from miles.utils import object_store
 from miles.utils.argparse_utils import inplace_modify_args
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
@@ -845,8 +846,8 @@ class MegatronTrainRayActor(TrainRayActor):
         # Create data iterator for log_probs and train.
         data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
         num_optimizer_steps = len(num_microbatches)
-        skip_actor_forward_only = self.args.skip_actor_forward_only
-        if skip_actor_forward_only:
+        forward_only_mode = self.args.actor_forward_only_mode
+        if forward_only_mode is ActorForwardOnlyMode.REUSE_TRAIN_FORWARD:
             option = "--skip-actor-forward-only"
             assert num_optimizer_steps == 1, f"{option} requires 1 optimizer step, got {num_optimizer_steps}"
             assert rollout_data.get("log_probs") is None, f"{option} requires rollout data without actor log probs"
@@ -894,9 +895,7 @@ class MegatronTrainRayActor(TrainRayActor):
                         )
                     )
                 self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
-                if not skip_actor_forward_only and (
-                    not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics
-                ):
+                if forward_only_mode is ActorForwardOnlyMode.SCORE:
                     for m in all_replay_managers:
                         if m.enabled:
                             if self._use_rollout_replay(m):

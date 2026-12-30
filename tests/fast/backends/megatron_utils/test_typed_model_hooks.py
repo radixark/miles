@@ -12,6 +12,7 @@ from tests.fast.fixtures.hook_consumer_fixtures import _hook
 
 from miles.backends.megatron_utils import initialize
 from miles.backends.megatron_utils import model as model_module
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.args.custom_view import ImmutableNamespace
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.function_registry import function_registry
@@ -200,6 +201,7 @@ class TestTypedModelHooks:
             rollout_data_postprocess_path=hook,
             compute_advantages_and_returns=False,
             skip_actor_forward_only=False,
+            actor_forward_only_mode=ActorForwardOnlyMode.SCORE,
             use_dynamic_global_batch_size=False,
         )
         worker.model = [torch.nn.Linear(1, 1)]

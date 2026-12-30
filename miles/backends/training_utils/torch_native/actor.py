@@ -45,6 +45,7 @@ from miles.backends.training_utils.weight_update.updater import WeightUpdater
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.rollout.train_data_conversion import process_rollout_data_shard
 from miles.ray.train_actor import TrainRayActor, WeightUpdateOutput
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.dp_schedule import TrainParallelConfig
@@ -294,8 +295,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self.args, self.model_parts, rollout_data, max_samples_per_microbatch=self.max_samples_per_microbatch
         )
         assert num_microbatches, f"empty microbatch schedule for micro_batch_size={self.args.micro_batch_size}"
-        skip_actor_forward_only = self.args.skip_actor_forward_only
-        if skip_actor_forward_only:
+        forward_only_mode = self.args.actor_forward_only_mode
+        if forward_only_mode is ActorForwardOnlyMode.REUSE_TRAIN_FORWARD:
             option = "--skip-actor-forward-only"
             assert len(num_microbatches) == 1, f"{option} requires 1 optimizer step, got {len(num_microbatches)}"
             assert rollout_data.get("log_probs") is None, f"{option} requires rollout data without actor log probs"
@@ -314,7 +315,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
         if self.ref_runner is not None:
             with routing_replay.stage(routing_replay.FALLTHROUGH), self._ref_context():
                 rollout_data.update(self._log_probs(self.ref_runner, data_iterator, scored_microbatches, "ref_"))
-        if not skip_actor_forward_only:
+        if forward_only_mode is ActorForwardOnlyMode.SCORE:
             with routing_replay.stage(routing_replay.log_prob_stage(self.args)):
                 rollout_data.update(self._log_probs(runner, data_iterator, scored_microbatches))
                 if self.args.score_untrained_samples and "rollout_log_probs" in rollout_data:

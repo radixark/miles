@@ -1,7 +1,19 @@
 import argparse
+import sys
+
+if sys.version_info >= (3, 11):
+    from enum import StrEnum
+else:
+    from backports.strenum import StrEnum
 
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
+
+
+class ActorForwardOnlyMode(StrEnum):
+    SCORE = "score"
+    SKIP_WITH_ROLLOUT_LOGPROBS = "skip_with_rollout_logprobs"
+    REUSE_TRAIN_FORWARD = "reuse_train_forward"
 
 
 class AlgoConfig(BaseConfig):
@@ -264,11 +276,15 @@ class AlgoConfig(BaseConfig):
         Arg(
             action=argparse.BooleanOptionalAction,
             help=(
-                "Skip separate actor scoring for one optimizer step per rollout. Megatron and TorchTitan "
-                "on TPU skip automatically when safe. Use --no-skip-actor-forward-only to keep scoring."
+                "Skip the actor's separate forward-only log-prob pass. When unset, skips under "
+                "--use-rollout-logprobs whenever nothing reads actor scoring (all backends, any step count), "
+                "or reuses the training forward for one optimizer step per rollout on Megatron and TorchTitan "
+                "on TPU. Use --no-skip-actor-forward-only to always run the pass."
             ),
         ),
     ] = None
+    # Derived in miles_validate_args from --skip-actor-forward-only and --use-rollout-logprobs.
+    actor_forward_only_mode: ActorForwardOnlyMode = ActorForwardOnlyMode.SCORE
     # Off-Policy Correction using Importance Sampling: https://fengyao.notion.site/off-policy-rl
     use_tis: A[
         bool,

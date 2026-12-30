@@ -16,6 +16,7 @@ from miles.backends.training_utils.parallel import GroupInfo, ParallelState
 from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data, split_train_data_by_dp_raw
 from miles.rollout.generate_utils.sample_utils import merge_samples
 from miles.rollout.session.samples.codec import decode_samples_and_merge_input_sample, encode_samples
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.types import Sample
 
 
@@ -100,6 +101,7 @@ def test_shared_advantages_loss_scaling_and_regularization(
     args = _args(
         use_rollout_logprobs=True,
         skip_actor_forward_only=False,
+        actor_forward_only_mode=ActorForwardOnlyMode.SCORE,
         use_opd=False,
         normalize_advantages=False,
         kl_coef=0,

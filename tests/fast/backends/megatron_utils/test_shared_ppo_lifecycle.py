@@ -18,6 +18,7 @@ from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutpu
 from miles.backends.training_utils.weight_update.conn_status import ConnStatusManager
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils import object_store
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.ray_utils import Box
 from miles.utils.replay_base import IndexerReplayManager, RoutingReplayManager
@@ -512,6 +513,7 @@ def _actor_train_args(**overrides):
         keep_old_actor=False,
         get_mismatch_metrics=False,
         skip_actor_forward_only=False,
+        actor_forward_only_mode=ActorForwardOnlyMode.SCORE,
         enable_sample_ownership_checker=False,
     )
     return make_trainer_args(**(defaults | overrides))
@@ -563,20 +565,23 @@ def _patch_actor_reuse_dependencies(actor_module, monkeypatch, *, num_microbatch
 
 
 @pytest.mark.parametrize(
-    ("skip_actor_forward_only", "use_rollout_logprobs", "num_microbatches"),
+    ("forward_only_mode", "use_rollout_logprobs", "num_microbatches"),
     [
-        (False, False, [1]),
-        (True, False, [1]),
-        (True, True, [1]),
-        (True, False, [2]),
+        (ActorForwardOnlyMode.SCORE, False, [1]),
+        (ActorForwardOnlyMode.SCORE, True, [1]),
+        (ActorForwardOnlyMode.REUSE_TRAIN_FORWARD, False, [1]),
+        (ActorForwardOnlyMode.SKIP_WITH_ROLLOUT_LOGPROBS, True, [1, 1]),
+        (ActorForwardOnlyMode.REUSE_TRAIN_FORWARD, True, [1]),
+        (ActorForwardOnlyMode.REUSE_TRAIN_FORWARD, False, [2]),
     ],
 )
-def test_actor_logprob_forward_is_explicit_single_step_opt_in(
-    actor_module, monkeypatch, skip_actor_forward_only, use_rollout_logprobs, num_microbatches
+def test_actor_logprob_forward_follows_actor_forward_only_mode(
+    actor_module, monkeypatch, forward_only_mode, use_rollout_logprobs, num_microbatches
 ):
     worker = _actor_reuse_worker(
         actor_module,
-        skip_actor_forward_only=skip_actor_forward_only,
+        skip_actor_forward_only=forward_only_mode is not ActorForwardOnlyMode.SCORE,
+        actor_forward_only_mode=forward_only_mode,
         use_rollout_logprobs=use_rollout_logprobs,
     )
     _patch_actor_reuse_dependencies(actor_module, monkeypatch, num_microbatches=num_microbatches)
@@ -587,7 +592,7 @@ def test_actor_logprob_forward_is_explicit_single_step_opt_in(
 
     worker._train_actor(7, rollout_data, witness_info=None, attempt=0)
 
-    assert worker._compute_log_prob.call_count == int(not skip_actor_forward_only and not use_rollout_logprobs)
+    assert worker._compute_log_prob.call_count == int(forward_only_mode is ActorForwardOnlyMode.SCORE)
     actor_module.compute_advantages_and_returns.assert_called_once_with(worker.args, rollout_data)
     train_call = actor_module.train.call_args
     assert train_call.args[7] is rollout_data["num_rollouts"]
@@ -598,7 +603,11 @@ def test_actor_logprob_forward_is_explicit_single_step_opt_in(
 
 
 def test_skip_actor_forward_only_preserves_reference_teacher_and_training_forwards(actor_module, monkeypatch):
-    worker = _actor_reuse_worker(actor_module, skip_actor_forward_only=True)
+    worker = _actor_reuse_worker(
+        actor_module,
+        skip_actor_forward_only=True,
+        actor_forward_only_mode=ActorForwardOnlyMode.REUSE_TRAIN_FORWARD,
+    )
     worker.weights_backuper.backup_tags = {"ref", "teacher"}
     worker._compute_log_prob.side_effect = lambda *_args, store_prefix, **_kwargs: {
         f"{store_prefix}log_probs": [object()]
@@ -639,6 +648,7 @@ def test_skip_actor_forward_only_consumes_preloaded_rollout_replay_during_traini
     worker = _actor_reuse_worker(
         actor_module,
         skip_actor_forward_only=True,
+        actor_forward_only_mode=ActorForwardOnlyMode.REUSE_TRAIN_FORWARD,
         **{rollout_flag: True},
     )
     _patch_actor_reuse_dependencies(actor_module, monkeypatch, num_microbatches=[1])
@@ -681,7 +691,11 @@ def test_skip_actor_forward_only_consumes_preloaded_rollout_replay_during_traini
 
 
 def test_skip_actor_forward_only_rejects_multiple_optimizer_steps(actor_module, monkeypatch):
-    worker = _actor_reuse_worker(actor_module, skip_actor_forward_only=True)
+    worker = _actor_reuse_worker(
+        actor_module,
+        skip_actor_forward_only=True,
+        actor_forward_only_mode=ActorForwardOnlyMode.REUSE_TRAIN_FORWARD,
+    )
     _patch_actor_reuse_dependencies(actor_module, monkeypatch, num_microbatches=[1, 1])
     rollout_data = {"num_rollouts": [1, 1], "total_lengths": [1, 1]}
 
@@ -694,7 +708,11 @@ def test_skip_actor_forward_only_rejects_multiple_optimizer_steps(actor_module, 
 
 
 def test_skip_actor_forward_only_rejects_existing_actor_log_probs(actor_module, monkeypatch):
-    worker = _actor_reuse_worker(actor_module, skip_actor_forward_only=True)
+    worker = _actor_reuse_worker(
+        actor_module,
+        skip_actor_forward_only=True,
+        actor_forward_only_mode=ActorForwardOnlyMode.REUSE_TRAIN_FORWARD,
+    )
     _patch_actor_reuse_dependencies(actor_module, monkeypatch, num_microbatches=[1])
     rollout_data = {"num_rollouts": [1], "total_lengths": [1]}
     rollout_data["log_probs"] = [object()]
@@ -763,7 +781,8 @@ def _actor_worker(actor_module: Any) -> Any:
         global_batch_size=1,
         keep_old_actor=False,
         ref_update_interval=None,
-        skip_actor_forward_only=False,
+        skip_actor_forward_only=True,
+        actor_forward_only_mode=ActorForwardOnlyMode.SKIP_WITH_ROLLOUT_LOGPROBS,
         use_critic=True,
         use_rollout_logprobs=True,
     )

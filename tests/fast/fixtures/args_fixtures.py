@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
 from miles.backends.sglang_utils.sglang_config import SglangConfig
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.args.configs.router import RouterConfig
 from miles.utils.args.runtime import AllConfig, TrainerConfig
 from miles.utils.arguments import _compute_init_expected_num_cells, get_miles_extra_args_provider, parse_args
@@ -48,6 +49,7 @@ _RESOLVED_AFTER_PARSING: dict[str, Any] = dict(
     use_sampling_support_replay=False,
     rollout_sampling_logprobs_mode="selected",
     rollout_dataset_agent_functions=[],
+    actor_forward_only_mode=ActorForwardOnlyMode.SCORE,
     run_uuid="0" * RUN_UUID_LENGTH,
 )
 

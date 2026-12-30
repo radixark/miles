@@ -57,6 +57,7 @@ from miles.backends.training_utils.checkpoint.adapter.key_mapping import (
     map_named_tensors_to_hf_keys,
     map_peft_keys_to_hf_keys,
 )
+from miles.utils.args.configs.algo import ActorForwardOnlyMode
 from miles.utils.distributed_utils import init_gloo_group
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
 
@@ -662,7 +663,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         global_batch_size=8,
         use_dynamic_global_batch_size=False,
         debug_rollout_only=False,
-        skip_actor_forward_only=False,
+        actor_forward_only_mode=ActorForwardOnlyMode.SCORE,
         true_on_policy_mode=False,
         lora_rank=8,
         lora_adapter_path=lora_adapter_path,
