@@ -153,7 +153,15 @@ class _AgentProcess:
         # Through the pidfd until the process is reaped, so a process that took its pid cannot get the signal. The
         # loop reaps it and closes the pidfd on this thread, the loop's, so the pidfd cannot close in between.
         if self._pidfd is not None and self._pidfd.fd is not None:
-            signal.pidfd_send_signal(self._pidfd.fd, sig)
+            try:
+                signal.pidfd_send_signal(self._pidfd.fd, sig)
+                return
+            except OSError as error:  # a sandbox can allow pidfd_open and still refuse this
+                if error.errno not in _PIDFD_REFUSED:
+                    raise
+            # By pid instead: with its pidfd open the process is not reaped yet, so the pid is still its own, unless
+            # other code in this process reaps children it did not start.
+            os.kill(self.pid, sig)
             return
         # Popen skips a process it has already reaped. Without a pidfd, while the exit thread is still inside its
         # wait, Popen cannot check and signals anyway: a pid reused in the moment between the exit and the reap would
@@ -236,6 +244,10 @@ async def _open_streams(
     return writer, reader, reading
 
 
+# what a system without pidfds, or a sandbox that refuses them, fails a pidfd call with
+_PIDFD_REFUSED = (errno.ENOSYS, errno.EPERM, errno.EACCES)
+
+
 def _open_pidfd(pid: int) -> int | None:
     """A pidfd for ``pid``, or None where there is none: macOS, Linux before 5.3, a sandbox that refuses it."""
     pidfd_open = getattr(os, "pidfd_open", None)  # config-access-exempt: os.pidfd_open exists only on Linux
@@ -244,7 +256,7 @@ def _open_pidfd(pid: int) -> int | None:
     try:
         return pidfd_open(pid)
     except OSError as error:
-        if error.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES):
+        if error.errno in _PIDFD_REFUSED:
             return None
         raise
 

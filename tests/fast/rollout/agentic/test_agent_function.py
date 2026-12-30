@@ -6,6 +6,7 @@ import errno
 import gc
 import itertools
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -23,7 +24,7 @@ from miles.rollout.agentic.agent_function import call_agent_function
 from miles.rollout.agentic.rollout_limits import current_scope
 from miles.utils.test_utils import agent_function_stubs as stubs
 
-register_cpu_ci(est_time=30, suite="stage-b-cpu", labels=["rollout"])
+register_cpu_ci(est_time=70, suite="stage-b-cpu", labels=["rollout"])
 
 
 def _wait_for(path: Path, timeout_s: float = 60.0) -> bool:
@@ -71,6 +72,19 @@ def without_pidfds(monkeypatch):
         raise OSError(errno.ENOSYS, "Function not implemented")
 
     monkeypatch.setattr(os, "pidfd_open", refuse, raising=False)
+
+
+@pytest.fixture
+def without_pidfd_signals(monkeypatch) -> list[int]:
+    """A sandbox that allows pidfd_open but refuses pidfd_send_signal; the list collects the signals it refused."""
+    refused: list[int] = []
+
+    def refuse(pidfd: int, sig: int, siginfo=None, flags: int = 0) -> None:
+        refused.append(sig)
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", refuse, raising=False)
+    return refused
 
 
 def test_inline_runs_on_the_calling_process(run):
@@ -349,6 +363,28 @@ def test_an_agent_that_ignores_cancellation_is_killed_after_the_grace_period(tmp
         return await _wait_until_gone(int(pid_file.read_text()), timeout_s=30)
 
     assert run(asyncio.wait_for(cancel_and_watch(), timeout=120)), "the agent process outlived the grace"
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="pidfds exist only on Linux")
+def test_where_pidfd_signals_are_refused_a_cancelled_agent_still_gets_sigterm_and_then_sigkill(
+    without_pidfd_signals, tmp_path, monkeypatch, run
+):
+    test_cancelling_the_caller_runs_the_agent_cleanup(tmp_path, run)  # SIGTERM, on which the agent cleans up
+    monkeypatch.setattr(agent_function, "_CANCEL_GRACE_S", 0.5)
+    monkeypatch.setattr(agent_function, "_LEFTOVER_CLEANUP_S", 0.5)
+    pid_file = tmp_path / "deaf_agent_pid"
+
+    async def cancel_and_watch() -> bool:
+        call = asyncio.create_task(call_agent_function(stubs.ignore_sigterm, mode="subproc", pid_file=str(pid_file)))
+        while not pid_file.exists():
+            await asyncio.sleep(0.1)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        return await _wait_until_gone(int(pid_file.read_text()), timeout_s=30)
+
+    assert run(asyncio.wait_for(cancel_and_watch(), timeout=60)), "the agent process outlived the SIGKILL backstop"
+    assert set(without_pidfd_signals) == {signal.SIGTERM, signal.SIGKILL}, "both should have tried the pidfd first"
 
 
 def test_a_cleanup_thread_finishes_after_the_call_returns(tmp_path, run):
