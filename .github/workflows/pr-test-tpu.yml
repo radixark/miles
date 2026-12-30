@@ -87,8 +87,9 @@ jobs:
           # --true-on-policy (one chip) and fails on the first rollout whose trainer log-probs differ from the engine's;
           # a +fp8 suffix runs it with --rollout-fp8 --train-fp8 (channelwise W8A8 FP8 on engine and trainer);
           # a +ep suffix trains a MoE with --expert-model-parallel-size 4 (experts split over the trainer's devices);
-          # a +opd suffix runs on-policy distillation (--opd, with opd-teacher serving the teacher on devices 6-7)
-          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180 [qwen3_4b+opd]=120)
+          # a +opd suffix runs on-policy distillation (--opd, with opd-teacher serving the teacher on devices 6-7);
+          # +ici, +tpu_sync, and +tpu_delta run the shared 3-rollout Qwen3-4B GRPO recipe with the CI metric gate.
+          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180 [qwen3_4b+opd]=120 [qwen3_4b+ici]=90 [qwen3_4b+tpu_sync]=120 [qwen3_4b+tpu_delta]=120)
           # the map is the full nightly row list; PRs skip redundant variants so the suite fits in fewer waves
           all="${!timeout[*]}"
           pr_rows=""
@@ -125,14 +126,32 @@ jobs:
             fp8=false
             ep=false
             opd=false
+            weight_transfer_protocol=ici
+            enable_metric_gate=false
+            row_recipe="$recipe"
             [ "$entry" = "${row}+true_on_policy" ] && true_on_policy=true
             [ "$entry" = "${row}+fp8" ] && fp8=true
             [ "$entry" = "${row}+ep" ] && ep=true
             [ "$entry" = "${row}+opd" ] && opd=true
+            if [ "$entry" = "${row}+ici" ] || [ "$entry" = "${row}+tpu_sync" ] || [ "$entry" = "${row}+tpu_delta" ]; then
+              enable_metric_gate=true
+              # Three rollouts cover base sync -> cold delta -> warm delta and align PR/nightly step coordinates.
+              row_recipe=smoke
+              [ "$entry" = "${row}+ici" ] && weight_transfer_protocol=ici
+              [ "$entry" = "${row}+tpu_sync" ] && weight_transfer_protocol=tpu-sync
+              [ "$entry" = "${row}+tpu_delta" ] && weight_transfer_protocol=tpu-delta
+            fi
             launcher="${row%%:*}"
             model_name=""
             [[ "$row" == *:* ]] && model_name="${row#*:}"
-            entries+=("{\"launcher\":\"${launcher}\",\"model_name\":\"${model_name}\",\"true_on_policy\":${true_on_policy},\"fp8\":${fp8},\"ep\":${ep},\"opd\":${opd},\"timeout_minutes\":${timeout[$entry]}}")
+            if [ "$weight_transfer_protocol" != ici ] && [ -z "$model_name" ]; then
+              model_name=Qwen3-4B
+            fi
+            gate_suite=""
+            if [ "$enable_metric_gate" = true ]; then
+              gate_suite="tpu-v7x-${launcher}-${weight_transfer_protocol//-/_}"
+            fi
+            entries+=("{\"launcher\":\"${launcher}\",\"model_name\":\"${model_name}\",\"true_on_policy\":${true_on_policy},\"fp8\":${fp8},\"ep\":${ep},\"opd\":${opd},\"weight_transfer_protocol\":\"${weight_transfer_protocol}\",\"enable_metric_gate\":${enable_metric_gate},\"recipe\":\"${row_recipe}\",\"gate_suite\":\"${gate_suite}\",\"timeout_minutes\":${timeout[$entry]}}")
           done
           matrix="[$(IFS=,; echo "${entries[*]}")]"
           echo "TPU launchers: ${matrix}"
@@ -185,7 +204,7 @@ jobs:
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' &&
       needs.image-build.result != 'failure'
-    name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }}${{ matrix.true_on_policy && ' true on-policy' || '' }}${{ matrix.fp8 && ' fp8' || '' }}${{ matrix.ep && ' ep' || '' }}${{ matrix.opd && ' opd' || '' }})
+    name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }}${{ matrix.true_on_policy && ' true on-policy' || '' }}${{ matrix.fp8 && ' fp8' || '' }}${{ matrix.ep && ' ep' || '' }}${{ matrix.opd && ' opd' || '' }}${{ matrix.enable_metric_gate && format(' {0}', matrix.weight_transfer_protocol) || '' }})
     strategy:
       fail-fast: false
       matrix:
@@ -240,8 +259,10 @@ jobs:
           FP8: ${{ matrix.fp8 }}
           EP: ${{ matrix.ep }}
           OPD: ${{ matrix.opd }}
+          WEIGHT_TRANSFER_PROTOCOL: ${{ matrix.weight_transfer_protocol }}
+          ENABLE_METRIC_GATE: ${{ matrix.enable_metric_gate }}
           TIMEOUT_MINUTES: ${{ matrix.timeout_minutes }}
-          RECIPE: ${{ needs.plan.outputs.recipe }}
+          RECIPE: ${{ matrix.recipe }}
           COMPILE_CACHE_BUCKET: ${{ needs.plan.outputs.compile_cache_bucket }}
         run: |
           set -euo pipefail
@@ -255,13 +276,34 @@ jobs:
             --fp8 "$FP8" \
             --ep "$EP" \
             --opd "$OPD" \
+            --weight-transfer-protocol "$WEIGHT_TRANSFER_PROTOCOL" \
+            --enable-metric-gate "$ENABLE_METRIC_GATE" \
             --recipe "$RECIPE" \
             --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
             --deadline-s "$deadline_s" \
             --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
+          if [ "$ENABLE_METRIC_GATE" = true ]; then
+            export TPU_GATE_RECORD="$RUNNER_TEMP/tpu-metrics.jsonl"
+          fi
           # outlast the JobSet's deadline, which restarts when a scale-up outlasts Kueue's 5-minute PodsReady wait
-          bash .github/tpu-ci/run_jobset.sh "$RUNNER_TEMP/jobset.json" "${LAUNCHER} ${MODEL_NAME} (${RECIPE})" \
+          bash .github/tpu-ci/run_jobset.sh "$RUNNER_TEMP/jobset.json" "${LAUNCHER} ${MODEL_NAME} ${WEIGHT_TRANSFER_PROTOCOL} (${RECIPE})" \
             $((deadline_s + 1800))
+
+      - name: Install the metric history driver
+        if: matrix.enable_metric_gate
+        env:
+          HAS_HISTORY: ${{ secrets.NEON_DATABASE_URL != '' }}
+        run: |
+          if [ "$HAS_HISTORY" = true ]; then
+            python3 -m pip install --target "$RUNNER_TEMP/history" 'psycopg[binary]>=3.2,<4'
+          fi
+
+      - name: Check TPU metrics against history
+        if: matrix.enable_metric_gate
+        env:
+          GATE_SUITE: ${{ matrix.gate_suite }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: PYTHONPATH="$RUNNER_TEMP/history" python3 -m tests.ci.tpu_gate "$RUNNER_TEMP/tpu-metrics.jsonl" "$GATE_SUITE"
 
       # a cancelled step may die before its trap deletes the JobSet, and the kubeconfig token may be past its hour
       - name: Refresh cluster credentials

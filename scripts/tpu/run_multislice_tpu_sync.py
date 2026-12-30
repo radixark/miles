@@ -1,10 +1,11 @@
-"""Multi-slice TPU v7x GRPO launcher: TorchTitan trainer + SGLang-TorchTPU rollout over tpu-sync.
+"""Multi-slice TPU v7x GRPO launcher: TorchTitan trainer + SGLang-TorchTPU rollout over tpu-sync or tpu-delta.
 
 Runs independent physical TPU slices for the TorchTitan trainer (`--num-nodes` hosts, 8 TensorCores
 each) and SGLang-TorchTPU external rollout servers (`--rollout-hosts`, each running
 `8 // tp_size` engines). Weights move across slices over DCN via `--update-weight-transfer-mode
-custom --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync` (`radixark/tpu-weight-sync`) with zero full-model
-All-Gather on the trainer and zero resident staging HBM during generation.
+custom` using either `tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync` (`tpu-sync`,
+default) or `tpu_weight_sync.integrations.miles.delta.UpdateWeightTpuDelta` (`tpu-delta`) from
+`radixark/tpu-weight-sync`, with zero full-model All-Gather on the trainer.
 
 Roles (run one command per host role; export the same `SGLANG_ADMIN_API_KEY` on every host):
   * `prepare`: download the HF checkpoint and DAPO / AIME datasets once onto shared storage.
@@ -56,8 +57,11 @@ Args:
   --optimizer-cpu-offload: offload optimizer state to host RAM (`--optimizer-cpu-offload`). Combine
     with `--extra-args "--titan-params-on-device"` to keep params/grads on device under `HostAdamW`
     when extra HBM headroom is needed (fused AdamW on 0-element FSDP shards is fixed in `dev-tpu` via #5332).
+  --weight-transfer-protocol: cross-slice weight-sync protocol (`tpu-sync` or `tpu-delta`; defaults
+    to `tpu-sync`). `tpu-delta` supports BF16-to-BF16 sync only and rejects `--train-fp8`.
   --tpu-sync-parallelism / --tpu-sync-group-size / --tpu-sync-registration-timeout /
     --tpu-sync-release-staging-hbm: validated tpu-sync transfer flags forwarded to `train.py`.
+  --tpu-sync-return-after-d2h: overlap encode/send/install after D2H staging for `tpu-delta`.
   --discovery-timeout / --weight-update-timeout: forwarded as
     `--rollout-external-engine-discovery-timeout` and `--update-weight-engine-request-timeout`.
   --model-dir / --data-dir / --compile-cache-dir / --extra-args: checkpoint, dataset, compile
@@ -106,6 +110,8 @@ from scripts.tpu.torchtitan_launch import (
 )
 
 from miles.utils.external_utils import command_utils
+
+WeightTransferProtocol = Literal["tpu-sync", "tpu-delta"]
 
 _V7X_DEVICES_PER_HOST = 8
 _DEFAULT_TRAINER_TOPOLOGIES: dict[int, str] = {
@@ -296,10 +302,12 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     fully_async: bool = False
     routing_replay: bool = False
     optimizer_cpu_offload: bool = False
+    weight_transfer_protocol: WeightTransferProtocol = "tpu-sync"
     tpu_sync_parallelism: int = 8
     tpu_sync_group_size: int = 16
     tpu_sync_registration_timeout: float = 120.0
     tpu_sync_release_staging_hbm: bool = True
+    tpu_sync_return_after_d2h: bool = False
     discovery_timeout: float = 1800.0
     weight_update_timeout: float = 600.0
     update_weights_timeout: float | None = None
@@ -332,6 +340,15 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             )
         if self.train_fp8 and not self.effective_rollout_fp8:
             raise ValueError("--train-fp8 requires --rollout-fp8")
+        if self.weight_transfer_protocol not in get_args(WeightTransferProtocol):
+            raise ValueError(
+                f"--weight-transfer-protocol {self.weight_transfer_protocol!r}: "
+                f"expected one of {get_args(WeightTransferProtocol)}"
+            )
+        if self.weight_transfer_protocol == "tpu-delta" and (self.train_fp8 or self.titan_fp8_recipe is not None):
+            raise ValueError(
+                "tpu-delta supports BF16-to-BF16 weight sync only; disable --train-fp8/--titan-fp8-recipe"
+            )
         if self.tpu_sync_parallelism <= 0:
             raise ValueError(f"--tpu-sync-parallelism must be positive, got {self.tpu_sync_parallelism}")
         if self.tpu_sync_group_size <= 0:
@@ -748,19 +765,34 @@ def train(args: ScriptArgs) -> None:
         f"{f'--sglang-ep-size {args.effective_ep_size} ' if args.effective_ep_size > 1 else ''}"
     )
 
-    release_flag = (
-        "--tpu-sync-release-staging-hbm" if args.tpu_sync_release_staging_hbm else "--no-tpu-sync-release-staging-hbm"
-    )
-    tpu_sync_args = (
-        "--update-weight-transfer-mode custom "
-        "--custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync "
-        f"--update-weight-engine-request-timeout {args.weight_update_timeout} "
-        f"--update-weights-timeout {args.effective_update_weights_timeout} "
-        f"--tpu-sync-parallelism {args.tpu_sync_parallelism} "
-        f"--tpu-sync-group-size {args.tpu_sync_group_size} "
-        f"--tpu-sync-registration-timeout {args.tpu_sync_registration_timeout} "
-        f"{release_flag} "
-    )
+    if args.weight_transfer_protocol == "tpu-delta":
+        return_flag = (
+            "--tpu-sync-return-after-d2h" if args.tpu_sync_return_after_d2h else "--no-tpu-sync-return-after-d2h"
+        )
+        tpu_sync_args = (
+            "--update-weight-transfer-mode custom "
+            "--custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.delta.UpdateWeightTpuDelta "
+            f"--update-weight-engine-request-timeout {args.weight_update_timeout} "
+            f"--update-weights-timeout {args.effective_update_weights_timeout} "
+            f"--tpu-sync-registration-timeout {args.tpu_sync_registration_timeout} "
+            f"{return_flag} "
+        )
+    else:
+        release_flag = (
+            "--tpu-sync-release-staging-hbm"
+            if args.tpu_sync_release_staging_hbm
+            else "--no-tpu-sync-release-staging-hbm"
+        )
+        tpu_sync_args = (
+            "--update-weight-transfer-mode custom "
+            "--custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync "
+            f"--update-weight-engine-request-timeout {args.weight_update_timeout} "
+            f"--update-weights-timeout {args.effective_update_weights_timeout} "
+            f"--tpu-sync-parallelism {args.tpu_sync_parallelism} "
+            f"--tpu-sync-group-size {args.tpu_sync_group_size} "
+            f"--tpu-sync-registration-timeout {args.tpu_sync_registration_timeout} "
+            f"{release_flag} "
+        )
 
     fp8_filter = f"--titan-fp8-filter-fqns {model.titan_fp8_filter_fqns} " if model.titan_fp8_filter_fqns else ""
     fp8_args = f"--titan-fp8-recipe {args.titan_fp8_recipe or 'rowwise_with_gw_hp'} {fp8_filter}"

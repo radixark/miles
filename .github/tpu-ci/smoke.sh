@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # TPU CI pod entrypoint (render_jobset.py): run one scripts/tpu launcher's recipe on the pod's v7x 2x2x1 host.
 # Env: MILES_SHA, LAUNCHER (run_<LAUNCHER>_torchtitan.py), MODEL_NAME (the launcher's --model-name, may be empty),
-# TRUE_ON_POLICY, FP8, EP and OPD (true or false), RECIPE, COMPILE_CACHE_ROOT (set with the cache mounted). Exits with
-# train's code, or 1 if sglang or opd-teacher dies first.
+# TRUE_ON_POLICY, FP8, EP, OPD and ENABLE_METRIC_GATE (true or false), RECIPE, COMPILE_CACHE_ROOT (set with the cache
+# mounted). Exits with train's code, or 1 if sglang or opd-teacher dies first.
 set -uo pipefail
 
 # core files of crashed TPU processes run to tens of GB
@@ -18,7 +18,7 @@ if ! git fetch -q --depth 1 origin "$MILES_SHA" || ! git checkout -q FETCH_HEAD;
 fi
 # the image installed miles' dependencies; only the source changes here
 pip install -q --no-deps -e . || { echo "FAIL: pip install miles"; exit 1; }
-echo "== miles $(git rev-parse HEAD) launcher=${LAUNCHER} model=${MODEL_NAME:-default} true_on_policy=${TRUE_ON_POLICY} fp8=${FP8} ep=${EP} opd=${OPD:-false} recipe=${RECIPE} =="
+echo "== miles $(git rev-parse HEAD) launcher=${LAUNCHER} model=${MODEL_NAME:-default} true_on_policy=${TRUE_ON_POLICY} fp8=${FP8} ep=${EP} opd=${OPD:-false} metric_gate=${ENABLE_METRIC_GATE:-false} recipe=${RECIPE} =="
 
 # the launchers import `scripts.tpu`, which only the repo root on the path provides
 export PYTHONPATH="/root/miles${PYTHONPATH:+:$PYTHONPATH}"
@@ -45,6 +45,13 @@ if [ "$EP" = true ]; then
 fi
 if [ "${OPD:-false}" = true ]; then
   args+=(--opd)
+fi
+if [ "${ENABLE_METRIC_GATE:-false}" = true ]; then
+  rm -rf /tmp/tpu-ci-metrics && mkdir -p /tmp/tpu-ci-metrics
+  export MILES_CI_GATE_RECORD_DIR=/tmp/tpu-ci-metrics
+  if [ "$TRUE_ON_POLICY" != true ]; then
+    extra_args="--ci-test --ci-disable-kl-checker --no-enable-sample-ownership-checker ${extra_args}"
+  fi
 fi
 # ScriptArgs.extra_args is a single string, so pass all extra flags together once
 args+=(--extra-args "$extra_args")
@@ -98,4 +105,7 @@ echo "== train exited rc=${rc} =="
 # the pod's exit ends the servers; SIGTERM first so they can release the slice cleanly
 kill -TERM "$engine" 2>/dev/null || true
 [ -n "$teacher" ] && kill -TERM "$teacher" 2>/dev/null || true
+if [ "$rc" -eq 0 ] && [ "${ENABLE_METRIC_GATE:-false}" = true ]; then
+  python3 -m tests.ci.tpu_metrics "$RECIPE" /dev/termination-log || exit 1
+fi
 exit "$rc"

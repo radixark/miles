@@ -82,6 +82,18 @@ rank r trainer rank r's experts. Any MoE launcher takes the `+ep` suffix.
 trainer on devices 0-1, TP4 student engine on 2-5, and TP2 teacher on 6-7. It covers `SGLANG_TPU_ENABLE_PROMPT_LOGPROB`,
 startup teacher readiness (`wait_teachers_ready`), `PaddedRows` with `--use-opd`, and `train/opd_reverse_kl`.
 
+## Weight-sync protocol rows (`ici`, `tpu-sync`, `tpu-delta`)
+
+| Row | Topology | Protocol | Gate suite |
+|---|---|---|---|
+| `qwen3_4b+ici` | 1× `2x2x1` host (`smoke.sh`) | `tpu_weight_sync.integrations.miles.ici.UpdateWeightIci` | `tpu-v7x-qwen3_4b-ici` |
+| `qwen3_4b+tpu_sync` | 2× `2x2x1` pods (`smoke_multislice.sh`) | `tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync` | `tpu-v7x-qwen3_4b-tpu_sync` |
+| `qwen3_4b+tpu_delta` | 2× `2x2x1` pods (`smoke_multislice.sh`) | `tpu_weight_sync.integrations.miles.delta.UpdateWeightTpuDelta` | `tpu-v7x-qwen3_4b-tpu_delta` |
+
+All three rows run the same 3-rollout (`smoke`) `Qwen3-4B` DAPO-Math GRPO recipe (`batch=8, n=4, gbs=32, max_response_len=1024`) with `--ci-test --ci-disable-kl-checker --no-enable-sample-ownership-checker` so base sync, cold update, and warm update are exercised on matching step coordinates `0, 1, 2`. Multi-slice JobSets enable `network.enableDNSHostnames` and omit `exclusive-topology` (so both 1-host roles share the `2x2x1` pool); `smoke_multislice.sh` clears GKE's injected `MEGASCALE*` env vars before launching each independent slice.
+
+When `ENABLE_METRIC_GATE=true`, the trainer pod sets `MILES_CI_GATE_RECORD_DIR=/tmp/tpu-ci-metrics`, validates all five GPU-standard RL metrics (`train/grad_norm`, `train/ppo_kl`, `train/train_rollout_logprob_abs_diff`, `train/train_rollout_kl`, `rollout/raw_reward`) via `tests/ci/tpu_metrics.py`, and writes only those series to `/dev/termination-log` (4 KiB cap). After the JobSet completes, `run_jobset.sh` reads that termination message from the succeeded `miles-tpu-role=trainer` pod and `tests/ci/tpu_gate.py` checks it against Neon history on the Actions runner (scheduled `main` runs write history; PR runs compare against it; missing `NEON_DATABASE_URL` emits an explicit skip summary).
+
 ## One-time setup (cluster admins)
 
 - **Workload Identity Federation.** The provider

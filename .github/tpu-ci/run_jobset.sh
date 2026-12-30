@@ -152,6 +152,18 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   fi
   auth_fails=0
   if [[ " $conditions " == *" Completed "* ]]; then
+    if [ -n "${TPU_GATE_RECORD:-}" ]; then
+      # An earlier pod may have been evicted during admission; multi-slice jobs also run a rollout pod.
+      for attempt in 1 2 3; do
+        if kubectl -n "$ns" get pods -l "${sel},miles-tpu-role=trainer" --field-selector=status.phase=Succeeded \
+          -o jsonpath='{.items[0].status.containerStatuses[?(@.name=="test")].state.terminated.message}' > "$TPU_GATE_RECORD"; then
+          break
+        fi
+        [ "$attempt" -lt 3 ] || { echo "❌ Cannot retrieve TPU gate record for ${label}"; exit 1; }
+        sleep 5
+      done
+      [ -s "$TPU_GATE_RECORD" ] || { echo "❌ Missing TPU gate record for ${label}"; exit 1; }
+    fi
     echo "✅ ${label} PASSED"
     exit 0
   fi
