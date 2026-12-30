@@ -83,3 +83,10 @@ def quantize_params(args, megatron_name, converted_named_params, quantization_co
             packed_weight_basenames is not None
         ), "compressed-tensors quantization needs the checkpoint's packed weight names"
         return quantize_params_compressed_tensors(converted_named_params, quantization_config, packed_weight_basenames)
+    else:
+        raise ValueError(
+            f"Miles has no quantizer to export weights with quant_method={quantization_config['quant_method']!r}, "
+            f"quant_algo={quantization_config.get('quant_algo')!r}. "
+            "Use an unquantized checkpoint or a format described in docs/advanced/low-precision.md "
+            "or docs/advanced/int4-qat.md."
+        )
