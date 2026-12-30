@@ -259,8 +259,10 @@ def save(
 
     with agree_on_failure_context(context="creating FSDP checkpoint directories"):
         if dist.get_rank() == 0:
+            # Failure cleanup may only remove a step created by this save.
+            checkpoint_dir.mkdir(parents=True)
             for dirname in dcp_states:
-                (checkpoint_dir / dirname).mkdir(parents=True, exist_ok=True)
+                (checkpoint_dir / dirname).mkdir()
 
     # read now: training goes on while an async save is written
     publish = partial(

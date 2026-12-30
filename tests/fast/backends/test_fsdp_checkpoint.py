@@ -78,6 +78,18 @@ def test_failed_save_keeps_previous_tracker_and_removes_partial_checkpoint(
     assert (save_dir / "latest_checkpointed_iteration.txt").read_text() == "2"
 
 
+def test_save_refuses_to_overwrite_a_published_checkpoint(tmp_path, monkeypatch, single_rank_gloo):
+    actor = _actor(tmp_path)
+    _fake_dcp_save(monkeypatch)
+    checkpoint.save(actor, iteration=2, save_root=tmp_path)
+
+    with pytest.raises(distributed_utils.RanksFailedError, match="FileExistsError"):
+        checkpoint.save(actor, iteration=2, save_root=tmp_path)
+
+    assert (tmp_path / "iter_0000003/model/.metadata").read_text() == "shards"
+    assert (tmp_path / checkpoint.CHECKPOINT_TRACKER_FILENAME).read_text() == "3"
+
+
 def test_load_skips_empty_optimizer_dirs_left_by_older_no_save_optim_saves(tmp_path, monkeypatch, single_rank_gloo):
     _without_cuda(monkeypatch)
     torch.manual_seed(0)
