@@ -1,8 +1,10 @@
 from unittest.mock import MagicMock
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
-from miles.rollout.rm_hub import async_rm, batched_async_rm
+from miles.rollout.rm_hub import async_rm, batched_async_rm, remote_rm
 from miles.utils.async_utils import run
 from miles.utils.types import RewardSpec, Sample
 
@@ -111,6 +113,38 @@ class TestAsyncRm:
         sample = Sample(prompt="", response="test", label="test")
         with pytest.raises(NotImplementedError, match=match):
             run(async_rm(mock_args, sample))
+
+
+class TestRemoteRm:
+    @pytest.mark.parametrize(
+        "rm_type,response,posted_response",
+        [
+            ("remote_rm", r"so the answer is \boxed{42}.", r"so the answer is \boxed{42}."),
+            ("boxed_remote_rm", r"so the answer is \boxed{42}.", "42"),
+            ("boxed_remote_rm", "no box here", ""),
+            # None calls remote_rm(args, sample) directly, as --custom-rm-path does.
+            (None, r"so the answer is \boxed{42}.", r"so the answer is \boxed{42}."),
+        ],
+    )
+    def test_posted_payload(self, mock_args, rm_type, response, posted_response):
+        mock_args.rm_type = rm_type
+        sample = Sample(prompt="6*7?", response=response, label="42")
+        posted = []
+
+        async def handler(request):
+            posted.append(await request.json())
+            return web.json_response(0.5)
+
+        async def grade():
+            app = web.Application()
+            app.router.add_post("/rm", handler)
+            async with TestServer(app) as server:
+                mock_args.rm_url = str(server.make_url("/rm"))
+                return await (remote_rm if rm_type is None else async_rm)(mock_args, sample)
+
+        assert run(grade()) == 0.5
+        assert posted == [{"prompt": "6*7?", "response": posted_response, "label": "42"}]
+        assert sample.response == response
 
 
 class TestBatchedAsyncRm:
