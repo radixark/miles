@@ -19,9 +19,12 @@ from miles.rollout.base_types import (
     RolloutFnTrainInput,
 )
 from miles.rollout.inference_rollout.inference_rollout_common import InferenceRolloutFn
+from miles.utils.args.custom_function import CustomFunctionConfig
+from miles.utils.args.custom_view import ImmutableNamespace
+from miles.utils.function_registry import function_registry
 from miles.utils.output_store import dropped
 from miles.utils.output_store.dropped import take_dropped_refs
-from miles.utils.types import Sample
+from miles.utils.types import RewardSpec, Sample
 
 
 def test_inference_rollout_fn_exposes_the_constructor_input(monkeypatch) -> None:
@@ -167,3 +170,29 @@ class TestFailedGenerationHandsOverItsOutputStoreRefs:
             )
 
         assert list(take_dropped_refs()) == ["returned"]
+
+
+async def test_a_generated_sample_list_is_scored_by_its_spec_custom_rm_path_without_group_rm() -> None:
+    """A generate function may return a list, whose samples still name their own reward function."""
+
+    async def generate(input: GenerateFnInput) -> GenerateFnOutput:
+        return GenerateFnOutput(samples=[Sample(reward_spec=input.sample.reward_spec) for _ in range(2)])
+
+    async def dataset_rm(args, sample, **kwargs) -> float:
+        assert isinstance(sample, Sample)
+        return 0.9
+
+    args = ImmutableNamespace(
+        partial_rollout=False,
+        mask_offpolicy_in_partial_rollout=False,
+        group_rm=False,
+        custom_rm_path=CustomFunctionConfig(path="test.run_hook"),
+        rm_type=None,
+    )
+    sample = Sample(index=0, reward_spec=RewardSpec(custom_rm_path="test.dataset_rm"))
+    with function_registry.temporary("test.dataset_rm", dataset_rm):
+        samples = await inference_rollout_common.generate_and_rm(
+            make_state(generate, args=args), sample, sampling_params={}
+        )
+
+    assert [sample.reward for sample in samples] == [0.9, 0.9]

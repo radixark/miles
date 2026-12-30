@@ -150,7 +150,9 @@ async def batched_custom_rm(args, samples: list[Sample]) -> list[float]:
 `reward_spec.custom_rm_path` names a reward function and `reward_spec.rm_type` a built-in one, and each wins
 over the matching flag. A spec cannot carry hook config, so a per-sample function that declares its own config
 (`config_class` or `add_arguments`) must be the `--custom-rm-path` one. Under `--group-rm`, a batched
-`--custom-rm-path` scores the whole group, so samples naming a different function are rejected.
+`--custom-rm-path` scores the whole group, so samples naming a different function are rejected. Without
+`--group-rm`, when a generate function returns a `list[Sample]`, the samples without an override reach
+`--custom-rm-path` as one list, while a per-sample function is called with one sample at a time.
 
 **Built-in `--rm-type` options:** `math`, `dapo`, `deepscaler`, `gemma_math`, `f1`,
 `gpqa`, `ifbench`, `remote_rm` (with `--rm-url`), `random`, `deterministic_random`.
