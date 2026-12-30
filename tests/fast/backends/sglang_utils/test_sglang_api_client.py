@@ -88,6 +88,11 @@ async def test_post_methods_hit_the_server_url_with_expected_payload(client, rec
     assert recorder.calls[1][2]["json"] == {"new_version": "run-0001", "abort_all_requests": False}
 
 
+async def test_modelexpress_requests_cache_flush_for_trainer_refit(client, recorder):
+    await client.update_weights_from_modelexpress("v1")
+    assert recorder.calls[0][2]["json"] == {"weight_version": "v1", "flush_cache": True}
+
+
 async def test_update_weights_from_tensor_omits_weight_version_when_not_given(client, recorder):
     """``weight_version`` stays out of the payload unless the caller passes one."""
     await client.update_weights_from_tensor(serialized_named_tensors=["a"])
