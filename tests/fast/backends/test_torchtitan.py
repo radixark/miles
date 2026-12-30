@@ -1545,10 +1545,10 @@ def test_hsdp_experts_go_to_the_engine_rank_of_their_shard(fake_world):
     [
         # HSDP 2 x 8 sharded along dp_replicate instead of dp_shard
         (9, 16, (2, 8), ("dp_replicate", "dp_shard"), None, [Shard(0), Replicate()], 16, 8),
-        # plain FSDP over 16 ranks behind engines of 8
-        (9, 16, (16,), ("dp_shard",), None, [Shard(0)], 2, 8),
-        # HSDP 2 x 8 behind engines of 4
-        (9, 16, (2, 8), ("dp_replicate", "dp_shard"), None, [Replicate(), Shard(0)], 4, 4),
+        # FSDP over 16 ranks behind engines of 32: the engine is wider than the shard group
+        (9, 16, (16,), ("dp_shard",), None, [Shard(0)], 2, 32),
+        # FSDP over 16 ranks behind engines of 3: the engine does not divide the shard group
+        (9, 16, (16,), ("dp_shard",), None, [Shard(0)], 2, 3),
         # PP 2 x FSDP 4: rank 5 holds stage 1's experts split over its stage's 4 ranks
         (5, 8, (2, 4), ("pp", "dp_shard"), "dp_shard", [Shard(0)], 8, 8),
     ],
@@ -1556,8 +1556,8 @@ def test_hsdp_experts_go_to_the_engine_rank_of_their_shard(fake_world):
 def test_an_expert_split_other_than_one_engine_is_refused(
     fake_world, rank, world, mesh_shape, mesh_names, submesh, placements, num_local, engine_size
 ):
-    """The engine rank drops every expert outside its EP shard, so a split that is not exactly one engine's would keep
-    experts stale every step without an error."""
+    """The engine rank drops every expert outside its EP shard, so a split that is neither one engine's nor an even
+    Shard(0) over a multiple of the engine's ranks would keep experts stale every step without an error."""
     from miles.backends.torchtitan_utils import hf_weight_iterator
 
     fake_world(rank, world)
@@ -1568,6 +1568,23 @@ def test_an_expert_split_other_than_one_engine_is_refused(
         list(
             hf_weight_iterator._local_experts(
                 _GroupedExpertAdapter(), {key: w13}, [key], engine_size=engine_size, engine_dtypes={}
+            )
+        )
+
+
+def test_a_shard_group_wider_than_the_engine_under_pp_is_refused(fake_world):
+    """Gathering an engine rank's experts from several shards is one collective every rank enters in the same order,
+    which PP stages exporting different layers would not."""
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    fake_world(5, 8)
+    key = "layers.1.feed_forward.routed_experts.w13.weight"
+    mesh = init_device_mesh("cpu", (2, 4), mesh_dim_names=("pp", "dp_shard"))
+    w13 = _hsdp_w13(mesh["dp_shard"], [Shard(0)], num_local=8)
+    with pytest.raises(AssertionError, match="does not span"):
+        list(
+            hf_weight_iterator._local_experts(
+                _GroupedExpertAdapter(), {key: w13}, [key], engine_size=2, engine_dtypes={}
             )
         )
 
