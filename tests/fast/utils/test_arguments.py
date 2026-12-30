@@ -456,6 +456,54 @@ class TestExternalRolloutValidation:
         assert args.rollout_external is False
 
 
+# What the test model needs to train MTP layers at all.
+_MTP_TRAINING_ARGS = ["--enable-mtp-training", "--mtp-num-layers", "1", "--position-embedding-type", "rope"]
+
+
+class TestMtpLrValidation:
+    @pytest.mark.parametrize(
+        ("extra", "message"),
+        [
+            (["--mtp-lr", "1e-5"], "--mtp-lr needs --enable-mtp-training"),
+            (["--enable-mtp-training", "--min-lr", "1e-5", "--mtp-lr", "1e-6"], "--mtp-lr 1e-06 must be at least"),
+            (
+                ["--enable-mtp-training", "--lr-warmup-init", "1e-5", "--mtp-lr", "1e-6"],
+                "--mtp-lr 1e-06 must be at least",
+            ),
+        ],
+    )
+    def test_an_mtp_lr_the_mtp_layers_cannot_follow_is_rejected(self, extra, message):
+        """Without MTP training nothing reads --mtp-lr, and below the warmup start or --min-lr its LR would run
+        backwards."""
+        args = get_megatron_arg_parser().parse_args(extra + REQUIRED_ARGS + ["--num-rollout", "1"])
+
+        with pytest.raises(AssertionError, match=message):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--mtp-lr", "1e-5"],
+            ["--mtp-lr", "1e-5", "--optimizer", "muon"],
+        ],
+    )
+    def test_an_mtp_lr_with_any_optimizer_is_accepted(self, extra):
+        """Megatron pairs saved and live param groups by their max_lr too, so every optimizer resumes with --mtp-lr."""
+        parse_megatron_test_config(*_MTP_TRAINING_ARGS, *extra)
+
+    def test_an_mtp_lr_of_its_own_needs_a_megatron_that_pairs_param_groups_by_max_lr(self, monkeypatch):
+        """A Megatron that pairs a checkpoint's param groups without max_lr would resume the MTP layers and the
+        policy at one learning rate. A peak equal to --lr makes no MTP groups, so it needs nothing of Megatron."""
+        monkeypatch.setattr(
+            "megatron.core.optimizer.optimizer.param_group_identifier_keys",
+            ("wd_mult", "lr_mult", "is_expert_parallel", "is_decoupled_lr"),
+        )
+
+        parse_megatron_test_config(*_MTP_TRAINING_ARGS, "--lr", "1e-5", "--mtp-lr", "1e-5")
+        with pytest.raises(AssertionError, match="--mtp-lr 3e-05 differs from --lr 1e-05"):
+            parse_megatron_test_config(*_MTP_TRAINING_ARGS, "--lr", "1e-5", "--mtp-lr", "3e-5")
+
+
 class TestEventDirectoryDefaults:
     @staticmethod
     def _parse(extra: list[str]) -> argparse.Namespace:

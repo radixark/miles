@@ -690,6 +690,96 @@ def test_a_bridge_checkpoint_reports_whether_it_holds_optimizer_state(
     assert loader.parametrization(tmp_path) == (replace(run, lora_alpha=16.0), has_optimizer_state)
 
 
+RUN_LR, SOURCE_LR = 1e-6, 1e-4
+
+
+def _distributed_optimizer_with_adam_state(*, lr: float, peaks: tuple[float, ...] = ()):
+    """A DistributedOptimizer over a stepped torch AdamW: what Megatron's load_state_dict reads before the buffers.
+
+    One param group with weight decay and one without, as Megatron builds them, then one more per extra peak lr.
+    """
+    from megatron.core.optimizer import DistributedOptimizer
+
+    def group(*, max_lr: float = lr, wd_mult: float = 1.0) -> dict:
+        param = torch.nn.Parameter(torch.zeros(2))
+        param.grad = torch.ones(2)
+        schedule = {"lr": max_lr, "max_lr": max_lr, "min_lr": 0.0, "weight_decay": 0.01}
+        return {"params": [param], **schedule, "wd_mult": wd_mult, "lr_mult": 1.0} | dict.fromkeys(
+            ("is_expert_parallel", "is_decoupled_lr"), False
+        )
+
+    sub = DistributedOptimizer.__new__(DistributedOptimizer)
+    sub.optimizer = torch.optim.AdamW([group(), group(wd_mult=0.0), *(group(max_lr=peak) for peak in peaks)])
+    sub.optimizer.step()
+    sub.ddp_config = SimpleNamespace(use_megatron_fsdp=False)
+    sub.config = SimpleNamespace(fp16=False)
+    sub._optimizer_state_offloader, sub.grad_scaler, sub.is_stub_optimizer = None, None, False
+    return sub
+
+
+def _saved_optimizer_state(source, *, step: int) -> dict:
+    """The source's param groups as its checkpoint holds them, in another order: nothing pairs them by position."""
+    groups = [{k: v for k, v in group.items() if k != "params"} | {"step": step} for group in source.param_groups]
+    return {"optimizer": {"param_groups": groups[::-1]}}
+
+
+def _bridge_optimizer_loader(optimizer):
+    return bridge_checkpoint_loader.MegatronBridgeCheckpointLoader([], optimizer, None, None, True)
+
+
+def test_a_source_trained_at_another_peak_lr_gives_its_adam_step_to_a_run_that_keeps_its_own_lr(tmp_path):
+    """Megatron pairs saved and live param groups by keys that may carry the peak lr, and the run owns its schedule:
+    each of the run's groups takes the step of the source's group of the same weight decay, at the run's lr."""
+    optimizer = _distributed_optimizer_with_adam_state(lr=RUN_LR)
+    state = _saved_optimizer_state(_distributed_optimizer_with_adam_state(lr=SOURCE_LR), step=7)
+
+    _bridge_optimizer_loader(optimizer)._load_optimizer_state(tmp_path, state)
+
+    loaded = [(group["step"], group["lr"], group["max_lr"], group["wd_mult"]) for group in optimizer.param_groups]
+    assert loaded == [(7, RUN_LR, RUN_LR, 1.0), (7, RUN_LR, RUN_LR, 0.0)]
+
+
+def test_a_run_with_param_groups_that_differ_only_in_peak_lr_takes_each_ones_step_from_the_same_peak(tmp_path):
+    """Two groups of the run that only the peak lr tells apart cannot be paired with a source of other peaks, so
+    the saved groups keep theirs and Megatron pairs them."""
+    from megatron.core.optimizer.optimizer import param_group_identifier_keys
+
+    if "max_lr" not in param_group_identifier_keys:
+        pytest.skip("this Megatron cannot tell param groups apart by their peak lr")
+    optimizer = _distributed_optimizer_with_adam_state(lr=RUN_LR, peaks=(SOURCE_LR,))
+    state = _saved_optimizer_state(optimizer, step=7)
+
+    _bridge_optimizer_loader(optimizer)._load_optimizer_state(tmp_path, state)
+
+    assert [(group["step"], group["max_lr"]) for group in optimizer.param_groups] == [
+        (7, RUN_LR),
+        (7, RUN_LR),
+        (7, SOURCE_LR),
+    ]
+    other_peaks = _saved_optimizer_state(_distributed_optimizer_with_adam_state(lr=3e-5, peaks=(5e-5,)), step=7)
+    with pytest.raises(ValueError, match="pass --no-load-optim"):
+        _bridge_optimizer_loader(optimizer)._load_optimizer_state(tmp_path, other_peaks)
+
+
+def test_every_optimizer_of_a_chained_state_adopts_the_runs_schedule_bounds():
+    """A ChainedOptimizer of several keys each optimizer's state by its index."""
+    run_groups = [
+        {"max_lr": RUN_LR, "min_lr": 0.0, "wd_mult": 1.0, "is_expert_parallel": expert} for expert in (False, True)
+    ]
+    state = {
+        index: {"optimizer": {"param_groups": [{**group, "max_lr": SOURCE_LR, "step": 7}]}}
+        for index, group in enumerate(run_groups)
+    }
+
+    saved_groups = bridge_checkpoint_loader._saved_param_groups(state)
+    bridge_checkpoint_loader._adopt_run_schedule_bounds(saved_groups, run_groups=run_groups)
+
+    assert [group["max_lr"] for sub_state in state.values() for group in sub_state["optimizer"]["param_groups"]] == [
+        RUN_LR,
+        RUN_LR,
+    ]
+
+
 def test_the_gateways_parametrization_fields_are_the_slots_keyword_arguments():
     """The stdlib gateway builds these fields; the trainer spreads them into the slots across Ray."""
     record = SimpleNamespace(base_model="m", lora_rank=8, lora_alpha=16.0)
