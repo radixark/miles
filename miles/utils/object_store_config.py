@@ -58,6 +58,8 @@ def _is_mooncake_bind_conflict(error: Exception) -> bool:
     return isinstance(error, RuntimeError) and "address already in use" in str(error).lower()
 
 
+# FIXME: Remove this retry once all supported builds include https://github.com/kvcache-ai/Mooncake/pull/6209
+# and concurrent Mooncake startup succeeds without it.
 def retry_on_mooncake_bind_conflict(fn: Callable[[], _T], *, max_attempts: int = _MOONCAKE_BIND_RETRY_ATTEMPTS) -> _T:
     """Retry a Mooncake TCP setup that raced on a random port in Mooncake's 15000-17000 pool.
 
