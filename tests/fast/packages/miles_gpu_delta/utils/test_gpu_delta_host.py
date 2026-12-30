@@ -1707,8 +1707,16 @@ def test_failed_pin_releases_lease_for_peers_and_does_not_retry_on_reattach(tmp_
 
     from miles_gpu_delta.utils import memory
 
-    (tmp_path / "prepared-1.bin").write_bytes(b"\x00" * 4096)
-    prepared = {"generation": 1, "capacity": 4096, "file": "prepared-1.bin"}
+    from miles_gpu_delta.utils import host_worker
+
+    backing = tmp_path / "prepared-1.bin"
+    backing.write_bytes(b"\x00" * 4096)
+    prepared = {
+        "generation": 1,
+        "capacity": 4096,
+        "file": "prepared-1.bin",
+        "identity": host_worker._identity(os.stat(backing)),
+    }
     pin_calls = []
 
     class FakeDriver:
