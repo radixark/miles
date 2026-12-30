@@ -105,6 +105,10 @@ def install_expert_slot_routing(mlp: nn.Module, reference: NativeMultiLoRAExpert
     assert not mlp.config.moe_permute_fusion, "native multi-LoRA experts require moe_permute_fusion=False"
     assert dispatcher.tp_size == 1, "native multi-LoRA experts require expert tensor parallel size 1"
     assert not mlp.config.moe_expert_capacity_factor, "native multi-LoRA experts do not support capacity padding"
+    assert (
+        not mlp.config.moe_router_padding_for_quantization
+    ), "native multi-LoRA experts do not support moe_router_padding_for_quantization"
+    assert not mlp.config.fp8 and not mlp.config.fp4, "native multi-LoRA experts require BF16 (no fp8/fp4)"
 
     expert_forward = mlp.experts.forward
 

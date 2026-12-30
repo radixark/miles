@@ -423,7 +423,6 @@ def parse_args_and_get_parser(
                 "saves with only a rank-0 warning."
             )
         megatron_validate_args(args)
-        validate_lora_args_after_megatron(args)
 
         # always use varlen
         args.variable_seq_lengths = True
@@ -433,6 +432,8 @@ def parse_args_and_get_parser(
                 "please use alltoall dispatcher instead."
             )
             args.moe_token_dispatcher_type = "alltoall"
+
+        validate_lora_args_after_megatron(args)
 
         if args.pipeline_model_parallel_size == 1:
             assert args.decoder_first_pipeline_num_layers is None and args.decoder_last_pipeline_num_layers is None, (
