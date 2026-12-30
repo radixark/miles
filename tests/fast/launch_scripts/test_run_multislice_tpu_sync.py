@@ -399,7 +399,7 @@ def test_agent_run_train_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "--prompt-data /root/datasets/agent/messages.jsonl --input-key messages " in submit
     assert "--custom-generate-function-path miles.rollout.generate_hub.agentic_tool_call.generate " in submit
     assert "--custom-agent-function-path my_agent.run --use-session-server v1 --tito-model qwen35 " in submit
-    # seq_len 8192 less one 4096-token response
+    # seq_len 8192 less the preset's 4096-token response
     assert "--rollout-max-response-len 4096 --max-seq-len 4096 " in submit
     for flag in _MATH_ONLY_FLAGS:
         assert flag not in submit
@@ -417,6 +417,43 @@ def test_agent_run_train_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert submit.index("--tito-model") < submit.index("--num-gpus-per-node 8") < submit.index(extra_args)
     # --extra-env-vars reaches the job the agent runs in
     assert '"MY_AGENT_ENDPOINT": "http://10.0.2.1:8000"' in submit
+
+
+def test_agent_max_seq_len_follows_the_response_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+
+    def agent_submit(extra_args: str) -> str:
+        return _train_submit(launcher, rec, **{**_AGENT_KWARGS, "extra_args": f"--custom-rm-path r {extra_args}"})
+
+    # A longer response in --extra-args lowers the default budget so prompt + response stay in the 8192 context.
+    for override in ("--rollout-max-response-len 6144", "--rollout-max-response-len=6144"):
+        submit = agent_submit(override)
+        assert "--rollout-max-response-len 4096 --max-seq-len 2048 " in submit
+        assert submit.index("--max-seq-len 2048") < submit.index(override)
+    # An explicit budget is kept as given; the launcher writes none of its own.
+    submit = agent_submit("--rollout-max-response-len 6144 --max-seq-len 8192")
+    assert submit.count("--max-seq-len") == 1
+    assert "--max-seq-len 8192" in submit
+    # A response that fills the context leaves no prompt: refused before anything runs.
+    rec.commands.clear()
+    with pytest.raises(
+        ValueError, match="--rollout-max-response-len 8192 leaves no room for a prompt in the 8192-token"
+    ):
+        launcher.ScriptArgs(**{**_AGENT_KWARGS, "extra_args": "--custom-rm-path r --rollout-max-response-len 8192"})
+    assert not rec.commands
+
+    # The math run's prompt budget does not move: the dataset's prompts are bounded on their own.
+    submit = _train_submit(
+        launcher,
+        rec,
+        model_name="Qwen3.5-0.8B",
+        recipe="two_step",
+        head_ip="10.0.0.1",
+        rollout_hosts="10.0.1.1",
+        extra_args="--rollout-max-response-len 6144",
+    )
+    assert "--rollout-max-response-len 4096 --rollout-max-prompt-len 4096 " in submit
+    assert "--max-seq-len" not in submit
 
 
 _MATH_DATASET_STEPS = ("dapo-math-17k", "aime-2024", "tools/add_dapo_answer_instruction.py")

@@ -119,6 +119,7 @@ from scripts.tpu.torchtitan_launch import (
     QWEN35_TITAN_FP8_FILTER,
     TitanFp8Recipe,
     _clear_chip_masks,
+    _extra_args_int,
     _extra_args_value,
     prepare_model_and_data,
     tpu_engine_flags,
@@ -459,6 +460,11 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
                 f"--recipe {self.recipe} evaluates on a single-turn math set, which an agent run cannot answer; "
                 "use two_step, smoke or bench and set the run length in --extra-args"
             )
+        if self.effective_max_response_len >= self.model.seq_len:
+            raise ValueError(
+                f"--extra-args --rollout-max-response-len {self.effective_max_response_len} leaves no room for a "
+                f"prompt in the {self.model.seq_len}-token context of {self.model_name}"
+            )
 
     @property
     def effective_num_nodes(self) -> int:
@@ -470,6 +476,12 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     @property
     def model(self) -> _MultiSliceModel:
         return _MODELS[self.model_name]
+
+    @property
+    def effective_max_response_len(self) -> int:
+        """The preset's response length, or the one `--extra-args --rollout-max-response-len` sets (it comes last)."""
+        override = _extra_args_int(self.extra_args, "--rollout-max-response-len")
+        return self.model.default_max_resp if override is None else override
 
     @property
     def effective_tp_size(self) -> int:
@@ -738,6 +750,23 @@ def _math_task_args(args: ScriptArgs) -> str:
     )
 
 
+def _sequence_budget_args(args: ScriptArgs) -> str:
+    """The prompt budget of a math run, or the sample budget of an agent run.
+
+    A math prompt is bounded by `--rollout-max-prompt-len`: the context less the preset's response. An agent may
+    start a turn anywhere under `--max-seq-len`, and that turn's response must still fit the engine's context (the
+    preset's sequence length, also the longest sample the trainer takes), so its budget is the context less the
+    response length in effect, the one `--extra-args --rollout-max-response-len` sets included. An explicit
+    `--max-seq-len` in `--extra-args` stands as given.
+    """
+    model = args.model
+    if not args.custom_agent_function_path:
+        return f"--rollout-max-prompt-len {model.seq_len - model.default_max_resp} "
+    if _extra_args_value(args.extra_args, "--max-seq-len") is not None:
+        return ""
+    return f"--max-seq-len {model.seq_len - args.effective_max_response_len} "
+
+
 def _agent_task_args(args: ScriptArgs) -> str:
     """The prompts stay `messages` lists (no --apply-chat-template): the session server renders every turn."""
     return (
@@ -831,17 +860,13 @@ def train(args: ScriptArgs) -> None:
 
     ckpt_args = f"--hf-checkpoint {args.model_dir}/{model.name}"
 
-    agentic = bool(args.custom_agent_function_path)
-    # An agent may start a turn anywhere under --max-seq-len, and that turn's response must still fit the engine's
-    # context: the model's sequence length, which is also the longest sample the trainer takes.
-    prompt_budget = model.seq_len - model.default_max_resp
     rollout_args = (
-        f"{_agent_task_args(args) if agentic else _math_task_args(args)}"
+        f"{_agent_task_args(args) if args.custom_agent_function_path else _math_task_args(args)}"
         f"{'--num-epoch 1 ' if recipe.num_rollout is None else f'--num-rollout {recipe.num_rollout} '}"
         f"--rollout-batch-size {rollout_bs} "
         f"--n-samples-per-prompt {n_samples} "
         f"--rollout-max-response-len {model.default_max_resp} "
-        f"{'--max-seq-len' if agentic else '--rollout-max-prompt-len'} {prompt_budget} "
+        f"{_sequence_budget_args(args)}"
         "--rollout-temperature 1 "
         f"--global-batch-size {global_bs} "
     )
