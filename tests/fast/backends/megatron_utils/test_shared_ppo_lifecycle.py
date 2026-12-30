@@ -302,6 +302,7 @@ def test_save_model_does_not_manage_lifecycle(actor_module, monkeypatch):
     reload_groups = Mock()
     destroy_groups = Mock()
     fsync_save_metadata = Mock()
+    monkeypatch.setattr(actor_module, "clear_memory", Mock())
     monkeypatch.setattr(actor_module, "save", save)
     monkeypatch.setattr(actor_module, "fsync_save_metadata", fsync_save_metadata)
     monkeypatch.setattr(actor_module.dist, "get_rank", lambda: 0)
@@ -351,6 +352,7 @@ def test_force_sync_save_overlaps_hf_export_with_async_checkpoint(actor_module, 
     monkeypatch.setattr(actor_module.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(actor_module, "is_empty_async_queue", lambda: True)
 
+    monkeypatch.setattr(actor_module, "clear_memory", lambda **kwargs: events.append(("clear_memory", kwargs)))
     monkeypatch.setattr(actor_module, "save", lambda *_args, **_kwargs: events.append("save"))
 
     monkeypatch.setattr(
@@ -363,7 +365,15 @@ def test_force_sync_save_overlaps_hf_export_with_async_checkpoint(actor_module, 
     worker.save_model(6, force_sync=True)
 
     # the Megatron metadata is written by the finalize, so it is fsynced after it, before the save reports finished
-    assert events == ["finalize", "save", "save_hf", "finalize", "fsync"]
+    # the pinned host cache is released once the pending save has freed its copy, before this save makes its own
+    assert events == [
+        "finalize",
+        ("clear_memory", {"clear_host_memory": True}),
+        "save",
+        "save_hf",
+        "finalize",
+        "fsync",
+    ]
 
 
 @pytest.mark.parametrize("asleep", [False, True])
@@ -1353,6 +1363,7 @@ def test_save_model_writes_and_finalizes_into_its_subdir_and_restores_the_save_r
     monkeypatch.setattr(actor_module.dist, "get_rank", lambda: 0)
     seen_save_roots = []
     finalize_roots = []
+    monkeypatch.setattr(actor_module, "clear_memory", Mock())
     monkeypatch.setattr(actor_module, "save", lambda args, *_a, **_k: seen_save_roots.append(args.backend.save))
     # Megatron's finalize closure reads args.save when it runs, not when the save is scheduled
     monkeypatch.setattr(

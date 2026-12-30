@@ -1024,6 +1024,8 @@ class MegatronTrainRayActor(TrainRayActor):
             return
 
         self._finalize_pending_async_save()
+        # Pinned blocks the step freed stay cached; the save needs that host memory for its copy of the state.
+        clear_memory(clear_host_memory=True)
 
         save_root = self._async_save_root = self._save_root(save_subdir)
         with _megatron_saving_into(self.args.backend, save_root):
