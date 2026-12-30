@@ -1324,6 +1324,7 @@ class TestUpdateWeightsReturnsTheVersion:
         group._trainer_id = "trainer-0"
         group._debug_trainer_load_state_timestamp = 0.0
         group._cells_by_id = _one_alive_cell()
+        group._active_collective_op = None
         group._execute_on = AsyncMock(return_value=per_worker_outputs)
         return group
 
@@ -1402,6 +1403,7 @@ class TestModelOwnedWeightVersions:
         controller._trainer_id = "trainer-0"
         controller._debug_trainer_load_state_timestamp = 0.0
         controller._cells_by_id = _one_alive_cell()
+        controller._active_collective_op = None
         controller._execute_on = AsyncMock(side_effect=[[_output(version), _output(version)] for version in versions])
         info = _make_engines(1)
 
@@ -1417,6 +1419,7 @@ class TestModelOwnedWeightVersions:
         controller._trainer_id = "trainer-0"
         controller._debug_trainer_load_state_timestamp = 0.0
         controller._cells_by_id = _one_alive_cell()
+        controller._active_collective_op = None
         controller._execute_on = AsyncMock(side_effect=[RuntimeError("cell died"), [_output(12), _output(12)]])
 
         assert (await controller.update_weights(info=_make_engines(1))).weight_version == 12
@@ -1669,6 +1672,7 @@ def _make_partial_target_controller(cells: list[_FakeTrainerCell], *, timeout: f
     controller._trainer_id = "trainer-0"
     controller._cells_by_id = {cell.cell_id: cell for cell in cells}
     controller._debug_trainer_load_state_timestamp = None
+    controller._active_collective_op = None
     return controller
 
 
@@ -2190,6 +2194,7 @@ class TestWeightUpdateResultEvent:
         group._trainer_id = "trainer-0"
         group._debug_trainer_load_state_timestamp = 7.0
         group._cells_by_id = _one_alive_cell()
+        group._active_collective_op = None
         group._execute_on = AsyncMock(return_value=[_output(2, "rollout-1"), _output(2, "rollout-1")])
 
         output = await group.update_weights(info=_make_engines(2), rollout_id=1)
@@ -2236,6 +2241,7 @@ class TestWeightUpdateResultEvent:
         group._cells_by_id = {"cell-0": cell_0, "cell-1": cell_1}
         group._pending_weight_update_cell = None
         group._pending_weight_update_event_payload = None
+        group._active_collective_op = None
         pending_out = WeightUpdateOutput(weight_version=5, failed_cell_ids=(), pending_weight_update=True)
         group._execute_on = AsyncMock(side_effect=[[pending_out, pending_out], None])
 
@@ -2257,6 +2263,17 @@ class TestWeightUpdateResultEvent:
             with pytest.raises(RuntimeError, match="cell-0 died before its pending background weight update"):
                 await group.wait_pending_weight_update()
         assert len(self._results(_event_log_dir)) == 1
+
+    async def test_wait_pending_weight_update_rejects_concurrent_train(self):
+        """Running wait_pending_weight_update while train is in flight would race collectives on the cell."""
+        group = TrainerController.__new__(TrainerController)
+        group.args = _make_broadcast_args()
+        group._trainer_id = "trainer-0"
+        group._active_collective_op = "train"
+        group._pending_weight_update_cell = None
+        group._pending_weight_update_event_payload = None
+        with pytest.raises(RuntimeError, match="cannot run wait_pending_weight_update while train is in flight"):
+            await group.wait_pending_weight_update()
 
     async def test_reloading_the_trainer_state_starts_a_new_lineage(self, _event_log_dir: Path):
         """A load_state rewinds the weights, so later results must not share the earlier lineage."""

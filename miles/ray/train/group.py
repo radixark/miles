@@ -97,6 +97,7 @@ class TrainerController:
         self._weights_export: tuple[TrainerCell, str] | None = None
         self._pending_weight_update_cell: TrainerCell | None = None
         self._pending_weight_update_event_payload: dict[str, Any] | None = None
+        self._active_collective_op: str | None = None
         self._indep_dp_store: Any | None = None
         self._indep_dp_store_addr: str | None = None
 
@@ -197,6 +198,18 @@ class TrainerController:
 
     # ------------------------ API :: train ------------------------
 
+    @contextmanager
+    def _exclusive_collective_op(self, op_name: str) -> Iterator[None]:
+        if self._active_collective_op is not None:
+            raise RuntimeError(
+                f"trainer {self._trainer_id}: cannot run {op_name} while {self._active_collective_op} is in flight"
+            )
+        self._active_collective_op = op_name
+        try:
+            yield
+        finally:
+            self._active_collective_op = None
+
     async def train(
         self,
         rollout_id: int,
@@ -209,56 +222,57 @@ class TrainerController:
             external_data is None or len(self._cells) == 1
         ), "external_data is only supported for a single cell, i.e. without independent DP"
 
-        await reach_fault_hook_async(FaultHookName.TRAINER_CONTROLLER_STEP_START, rollout_id=rollout_id)
-        await asyncio.to_thread(event_analyzer.run_analysis_from_args, self.args)
+        with self._exclusive_collective_op("train"):
+            await reach_fault_hook_async(FaultHookName.TRAINER_CONTROLLER_STEP_START, rollout_id=rollout_id)
+            await asyncio.to_thread(event_analyzer.run_analysis_from_args, self.args)
 
-        async def _fn(attempt: int) -> list[TrainStepOutput]:
-            witness_info = self._allocate_witness_info(
-                rollout_id=rollout_id,
-                attempt=attempt,
-                sample_indices=rollout_data_pack.sample_indices,
-            )
-
-            log_structured(logger.info, tag="ft", op="train", phase="start", rollout=rollout_id, attempt=attempt)
-            await self._refresh_cells(rollout_id=rollout_id)
-            snapshot_alive_cells, results = await self._gather_all_alive_and_catch(
-                lambda cell: cell.train(
+            async def _fn(attempt: int) -> list[TrainStepOutput]:
+                witness_info = self._allocate_witness_info(
                     rollout_id=rollout_id,
-                    rollout_data_ref=rollout_data_pack.data_ref,
-                    witness_info=witness_info,
                     attempt=attempt,
-                    external_data=external_data,
-                ),
-                debug_name="execute_all_alive_and_catch#train",
-                check_recoverable=False,
-            )
-            worker_results = [
-                worker_result
-                for cell_results in results
-                if not isinstance(cell_results, BaseException)
-                for worker_result in cell_results
-            ]
+                    sample_indices=rollout_data_pack.sample_indices,
+                )
 
-            try:
-                self._check_train_one_attempt(snapshot_alive_cells, results)
-            except Exception:
-                remove_train_output_refs(worker_results)
-                raise
+                log_structured(logger.info, tag="ft", op="train", phase="start", rollout=rollout_id, attempt=attempt)
+                await self._refresh_cells(rollout_id=rollout_id)
+                snapshot_alive_cells, results = await self._gather_all_alive_and_catch(
+                    lambda cell: cell.train(
+                        rollout_id=rollout_id,
+                        rollout_data_ref=rollout_data_pack.data_ref,
+                        witness_info=witness_info,
+                        attempt=attempt,
+                        external_data=external_data,
+                    ),
+                    debug_name="execute_all_alive_and_catch#train",
+                    check_recoverable=False,
+                )
+                worker_results = [
+                    worker_result
+                    for cell_results in results
+                    if not isinstance(cell_results, BaseException)
+                    for worker_result in cell_results
+                ]
 
-            self._log_step_end_event(
-                rollout_id=rollout_id,
-                attempt=attempt,
-                snapshot_alive_cells=snapshot_alive_cells,
-                results=results,
-            )
+                try:
+                    self._check_train_one_attempt(snapshot_alive_cells, results)
+                except Exception:
+                    remove_train_output_refs(worker_results)
+                    raise
+
+                self._log_step_end_event(
+                    rollout_id=rollout_id,
+                    attempt=attempt,
+                    snapshot_alive_cells=snapshot_alive_cells,
+                    results=results,
+                )
+
+                return worker_results
+
+            worker_results = await retry(_fn, max_attempts=RETRY_MAX_ATTEMPTS)
+
+            await reach_fault_hook_async(FaultHookName.TRAINER_CONTROLLER_STEP_END, rollout_id=rollout_id)
 
             return worker_results
-
-        worker_results = await retry(_fn, max_attempts=RETRY_MAX_ATTEMPTS)
-
-        await reach_fault_hook_async(FaultHookName.TRAINER_CONTROLLER_STEP_END, rollout_id=rollout_id)
-
-        return worker_results
 
     def _allocate_witness_info(self, *, rollout_id: int, attempt: int, sample_indices):
         if self._witness_allocator is None:
@@ -517,15 +531,16 @@ class TrainerController:
         # Before dispatch: raised in a worker, a wrong configuration would mark a healthy trainer cell failed.
         check_pd_weight_update(self.args, info.engine_worker_types or ())
 
-        if supports_partial_target_weight_update(self.args):
-            output = await self._update_weights_on_every_alive_cell(
-                info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id, export_dir=export_dir
-            )
-            chosen_cell = None
-        else:
-            output, chosen_cell = await self._update_weights_on_first_alive_cell(
-                info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id, export_dir=export_dir
-            )
+        with self._exclusive_collective_op("update_weights"):
+            if supports_partial_target_weight_update(self.args):
+                output = await self._update_weights_on_every_alive_cell(
+                    info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id, export_dir=export_dir
+                )
+                chosen_cell = None
+            else:
+                output, chosen_cell = await self._update_weights_on_first_alive_cell(
+                    info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id, export_dir=export_dir
+                )
         if info.engine_cell_ids and set(output.failed_cell_ids) == set(info.engine_cell_ids):
             raise NonRetryableError("No inference cell received the weights")
 
@@ -571,7 +586,8 @@ class TrainerController:
                 f"trainer {self._trainer_id}: cell {cell.cell_id} died before its pending background weight update "
                 "settled"
             )
-        await self._execute_on(cell, "wait_pending_weight_update", timeout=self.args.update_weights_timeout)
+        with self._exclusive_collective_op("wait_pending_weight_update"):
+            await self._execute_on(cell, "wait_pending_weight_update", timeout=self.args.update_weights_timeout)
         if event_payload is not None and is_event_logger_initialized():
             get_event_logger().log(WeightUpdateResultEvent, event_payload)
 
