@@ -25,6 +25,7 @@ from miles.backends.training_utils.loss.hub.response_layout import response_layo
 from miles.backends.training_utils.parallel import get_parallel_state, set_parallel_state
 from miles.backends.training_utils.replay.routing_replay import enable as enable_routing_replay
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
+from miles.backends.training_utils.torch_native.offload import move_train_state
 from miles.backends.training_utils.torch_native.step_runner import StepRunner
 from miles.platforms import current_platform
 from miles.utils.args.runtime import TrainerConfig
@@ -95,6 +96,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
 
         self.trainer = TitanTrainer(config)
         self.model_parts = self.trainer.model_parts
+        self.extra_offload_modules = self.trainer.frozen_vision_towers
         self.optimizers = self.trainer.optimizers.optimizers
         self.align_token_side_channel = self.trainer.align_token_side_channel
         # a layout that scores each CP rank's own logit rows needs no [T, V] gather
@@ -153,9 +155,11 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         if not self.args.backend.optimizer_cpu_offload:
             super()._move_train_state(to_host=to_host)
             return
-        # the training state already lives on the host; moving it would pull it all onto the GPU on wake
+        # FSDP-offloaded training state lives on the host; extra modules (frozen vision tower) stay on device
         where = "host" if to_host else "device"
         print_memory(f"before releasing the GPU cache for {where}")
+        if self.extra_offload_modules:
+            move_train_state(self.extra_offload_modules, (), to_host=to_host)
         clear_memory()
         dist.barrier(group=get_gloo_group())
         print_memory(f"after releasing the GPU cache for {where}")
@@ -187,8 +191,10 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
             part.eval()
             part.requires_grad_(False)
             part.cpu()
+        for tower in ref_trainer.frozen_vision_towers:
+            tower.cpu()
         torch.accelerator.empty_cache()
-        self._ref_parts = ref_trainer.model_parts
+        self._ref_parts = [*ref_trainer.model_parts, *ref_trainer.frozen_vision_towers]
         logger.info(f"Built a torchtitan reference trainer from {args.ref_load}; it lives on the host between passes")
         return ref_trainer.step_runner()
 

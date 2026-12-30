@@ -61,6 +61,7 @@ FORWARD_ONLY_KEYS = [
     "tokens",
     "loss_masks",
     "multimodal_train_inputs",
+    "mrope_position_ids",
     "total_lengths",
     "response_lengths",
     "max_seq_lens",
@@ -87,6 +88,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
     hf_config: PretrainedConfig
     tokenizer: PreTrainedTokenizerBase
     ref_runner: StepRunner | None = None
+    extra_offload_modules: Sequence[torch.nn.Module] = ()
     align_token_side_channel: Callable[[torch.Tensor, int], torch.Tensor] | None = None
     # every rank holds its own slice of the rollout; a backend whose CP peers share one sets this on one of them
     dumps_train_data: bool = True
@@ -201,7 +203,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
     def _move_train_state(self, *, to_host: bool) -> None:
         where = "host" if to_host else "device"
         print_memory(f"before moving the model to {where}")
-        move_train_state(self.model_parts, self.optimizers, to_host=to_host)
+        move_train_state([*self.model_parts, *self.extra_offload_modules], self.optimizers, to_host=to_host)
         clear_memory()
         dist.barrier(group=get_gloo_group())
         print_memory(f"after moving the model to {where}")
@@ -260,6 +262,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self.args,
             process_rollout_data_shard(self.args, shard),
             sample_device=response_layout_type(self.args).sample_device,
+            token_space_processor=self.token_space_processor,
         )
         # rollout 0's perf metrics read every timer: keep the passes' timers out
         timers = dict(Timer().timers)

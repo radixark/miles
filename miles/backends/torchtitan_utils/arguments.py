@@ -99,6 +99,7 @@ def validate_torchtitan_args(args) -> None:
     if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:
         raise ValueError("--titan-fp8-filter-fqns requires --titan-fp8-recipe")
     _validate_platform_args(args)
+    _validate_multimodal_args(args)
     if args.update_weight_transfer_mode == "ici" and tpu_shared_slice.spec() is None:
         raise ValueError(
             f"--update-weight-transfer-mode ici needs {tpu_shared_slice.ENV_VAR} on the trainer, naming the slice "
@@ -206,12 +207,22 @@ def _validate_lora_args(args) -> None:
         )
 
 
+def _validate_multimodal_args(args) -> None:
+    if not args.debug_rollout_only and args.multimodal_keys is not None and not args.multimodal_token_space_processing:
+        raise ValueError(
+            "--multimodal-keys on the torchtitan backend needs --multimodal-token-space-processing: the trainer "
+            "reads media only as the token-space processor's tensors"
+        )
+
+
 def _validate_platform_args(args) -> None:
     platform = current_platform
-    if args.multimodal_keys is not None and not platform.trains_multimodal_encoders:
+    if (args.multimodal_keys is not None or args.multimodal_token_space_processing) and (
+        not platform.trains_multimodal_encoders
+    ):
         raise ValueError(
-            f"--multimodal-keys: multimodal training is not supported on {platform.device_type} yet; the trainer "
-            "builds the language model alone there"
+            f"--multimodal-keys / --multimodal-token-space-processing: multimodal training is not supported on "
+            f"{platform.device_type} yet; the trainer builds the language model alone there"
         )
     if args.tensor_model_parallel_size != 1 and not platform.tensor_parallel:
         raise NotImplementedError(

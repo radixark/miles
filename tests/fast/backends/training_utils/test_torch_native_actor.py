@@ -387,7 +387,9 @@ def test_compile_warmup_preserves_weights_logs_and_timers(step, monkeypatch, ski
     monkeypatch.setattr(base_module, "process_rollout_data_shard", lambda args, shard: {**shard, "processed": True})
     prepared = []
     monkeypatch.setattr(
-        base_module, "prepare_rollout_data", lambda args, shard, *, sample_device: prepared.append(shard) or shard
+        base_module,
+        "prepare_rollout_data",
+        lambda args, shard, *, sample_device, token_space_processor=None: prepared.append(shard) or shard,
     )
     monkeypatch.setattr(Timer(), "timers", {"train_wait": 1.0})
 
