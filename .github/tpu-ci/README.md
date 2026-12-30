@@ -98,6 +98,10 @@ When `ENABLE_METRIC_GATE=true`, the trainer pod sets `MILES_CI_GATE_RECORD_DIR=/
 
 `qwen3_4b+eval` is a nightly-only row (also runnable via `workflow_dispatch -f launchers=qwen3_4b+eval`; excluded from `run-ci-tpu` PR runs) that runs `Qwen3-4B` on 1× `2x2x1` host (`ici`) with `--recipe full` (100 rollouts, `batch=16, n=8, gbs=128`, 7168-token responses) and `--fully-async --max-weight-staleness 4 --use-tis`. It evaluates AIME-2024 every 10 rollouts and gates completion via `MetricChecker` (`--ci-metric-checker-key eval/aime --ci-metric-checker-threshold 0.28`, leaving `--ci-metric-checker-expect-num` unset so the ~0.20–0.23 step-0 baseline is allowed while at least one eval must meet the threshold). `enable_metric_gate` stays `false` because 100 steps × 5 metrics would exceed Kubernetes' 4 KiB `/dev/termination-log` cap.
 
+## Nightly multi-node trainer + multi-rollout row
+
+`qwen3_4b+multinode` is a nightly-only row (also runnable via `workflow_dispatch -f launchers=qwen3_4b+multinode`; excluded from `run-ci-tpu` PR runs) that tests a 2-host `2x2x2` trainer slice (16 TensorCores, `TORCH_TPU_TOPOLOGY=2,2,2,2`, `--num-nodes 2`, external Ray `MILES_RAY_NODE_RANK=0/1`, cross-host FSDP) paired with 2 independent `2x2x1` rollout hosts (4 TP4 SGLang engines total). Because `tpu-cluster` places `2x2x2` and `2x2x1` slices in separate Kueue LocalQueues (`tpu-nightly-2h` and `tpu-nightly-1h`), `render_jobset.py` emits two paired JobSets sharing one `SGLANG_ADMIN_API_KEY` and `run_jobset.sh` manages both lifecycles together (substituting the companion rollout JobSet name into `ROLLOUT_HOSTS_DNS`). It runs the 3-rollout `smoke` `Qwen3-4B` recipe with `tpu-delta`, `--fully-async --max-weight-staleness 4 --use-tis`, and `--ci-test --ci-disable-kl-checker --no-enable-sample-ownership-checker`; `enable_metric_gate` stays `false` because Ray may place `RolloutExecutor` on trainer worker pod 1 without shared storage between pods 0 and 1 (Neon gating for `tpu-delta` remains covered by `qwen3_4b+tpu_delta`).
+
 ## One-time setup (cluster admins)
 
 - **Workload Identity Federation.** The provider

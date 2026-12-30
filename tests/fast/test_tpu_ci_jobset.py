@@ -143,6 +143,101 @@ def test_multislice_renders_two_pods_with_shared_key_and_dns(protocol: str) -> N
     assert "MEGASCALE" in trainer_pod["spec"]["containers"][0]["args"][0]
 
 
+def test_multinode_paired_jobsets_share_key_and_dns() -> None:
+    mod = _load_render_jobset()
+    shared_key = "a" * 32
+    rollout_js = mod.render(
+        **_base_kwargs(
+            model_name="Qwen3-4B",
+            weight_transfer_protocol="tpu-delta",
+            fully_async=True,
+            queue="tpu-nightly-1h",
+            rollout_hosts=2,
+            role_filter="rollout",
+            admin_api_key=shared_key,
+        )
+    )
+    trainer_js = mod.render(
+        **_base_kwargs(
+            model_name="Qwen3-4B",
+            weight_transfer_protocol="tpu-delta",
+            fully_async=True,
+            queue="tpu-nightly-2h",
+            trainer_hosts=2,
+            rollout_hosts=2,
+            role_filter="trainer",
+            rollout_jobset_name="miles-qwen3-4b-rollout-abc",
+            admin_api_key=shared_key,
+        )
+    )
+
+    assert rollout_js["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "tpu-nightly-1h"
+    assert trainer_js["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "tpu-nightly-2h"
+    assert rollout_js["spec"]["network"] == {"enableDNSHostnames": True}
+    assert trainer_js["spec"]["network"] == {"enableDNSHostnames": True}
+    assert "successPolicy" not in rollout_js["spec"]
+    assert "successPolicy" not in trainer_js["spec"]
+
+    assert len(rollout_js["spec"]["replicatedJobs"]) == 1
+    r_job = rollout_js["spec"]["replicatedJobs"][0]
+    assert r_job["name"] == "rollout"
+    assert r_job["replicas"] == 2
+    assert r_job["template"]["spec"]["parallelism"] == 1
+    assert r_job["template"]["spec"]["completions"] == 1
+    r_pod = r_job["template"]["spec"]["template"]
+    assert r_pod["spec"]["nodeSelector"]["cloud.google.com/gke-tpu-topology"] == "2x2x1"
+    r_env = _env_map(r_pod["spec"]["containers"][0])
+    assert r_env["SGLANG_ADMIN_API_KEY"]["value"] == shared_key
+    assert r_env["FULLY_ASYNC"]["value"] == "true"
+
+    assert len(trainer_js["spec"]["replicatedJobs"]) == 1
+    t_job = trainer_js["spec"]["replicatedJobs"][0]
+    assert t_job["name"] == "trainer"
+    assert t_job["replicas"] == 1
+    assert t_job["template"]["spec"]["parallelism"] == 2
+    assert t_job["template"]["spec"]["completions"] == 2
+    t_pod = t_job["template"]["spec"]["template"]
+    assert t_pod["spec"]["nodeSelector"]["cloud.google.com/gke-tpu-topology"] == "2x2x2"
+    t_env = _env_map(t_pod["spec"]["containers"][0])
+    assert t_env["SGLANG_ADMIN_API_KEY"]["value"] == shared_key
+    assert t_env["TRAINER_HOSTS"]["value"] == "2"
+    assert t_env["FULLY_ASYNC"]["value"] == "true"
+    assert t_env["ENABLE_METRIC_GATE"]["value"] == "false"
+    assert t_env["ROLLOUT_HOSTS_DNS"]["value"] == (
+        "miles-qwen3-4b-rollout-abc-rollout-0-0.miles-qwen3-4b-rollout-abc.tpu-ci.svc.cluster.local,"
+        "miles-qwen3-4b-rollout-abc-rollout-1-0.miles-qwen3-4b-rollout-abc.tpu-ci.svc.cluster.local"
+    )
+
+
+def test_multinode_validation_errors() -> None:
+    mod = _load_render_jobset()
+    with pytest.raises(ValueError, match="separate Kueue LocalQueues"):
+        mod.render(
+            **_base_kwargs(
+                weight_transfer_protocol="tpu-delta",
+                trainer_hosts=2,
+                rollout_hosts=2,
+                role_filter="all",
+            )
+        )
+    with pytest.raises(ValueError, match="requires --rollout-jobset-name"):
+        mod.render(
+            **_base_kwargs(
+                weight_transfer_protocol="tpu-delta",
+                trainer_hosts=2,
+                rollout_hosts=2,
+                role_filter="trainer",
+            )
+        )
+    with pytest.raises(ValueError, match="Single-host 'ici'"):
+        mod.render(
+            **_base_kwargs(
+                weight_transfer_protocol="ici",
+                trainer_hosts=2,
+            )
+        )
+
+
 def test_render_rejects_unknown_protocol() -> None:
     mod = _load_render_jobset()
     with pytest.raises(ValueError, match="Unsupported weight_transfer_protocol"):

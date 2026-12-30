@@ -89,14 +89,15 @@ jobs:
           # a +ep suffix trains a MoE with --expert-model-parallel-size 4 (experts split over the trainer's devices);
           # a +opd suffix runs on-policy distillation (--opd, with opd-teacher serving the teacher on devices 6-7);
           # +ici, +tpu_sync, and +tpu_delta run the shared 3-rollout --fully-async Qwen3-4B GRPO recipe with the CI metric gate;
-          # +eval runs the nightly-only --fully-async full (100-rollout) Qwen3-4B training + AIME-2024 eval check.
-          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180 [qwen3_4b+opd]=120 [qwen3_4b+ici]=90 [qwen3_4b+tpu_sync]=120 [qwen3_4b+tpu_delta]=120 [qwen3_4b+eval]=210)
+          # +eval runs the nightly-only --fully-async full (100-rollout) Qwen3-4B training + AIME-2024 eval check;
+          # +multinode runs the nightly-only 2-host (2x2x2) trainer + 2x (2x2x1) rollout tpu-delta --fully-async smoke test.
+          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180 [qwen3_4b+opd]=120 [qwen3_4b+ici]=90 [qwen3_4b+tpu_sync]=120 [qwen3_4b+tpu_delta]=120 [qwen3_4b+eval]=210 [qwen3_4b+multinode]=150)
           # the map is the full nightly row list; PRs skip redundant variants so the suite fits in fewer waves
           all="${!timeout[*]}"
           pr_rows=""
           for entry in $all; do
             case "$entry" in
-              qwen3_4b|qwen3_30b_a3b|qwen3_5:Qwen3.8-27B|qwen3_4b+eval) ;;
+              qwen3_4b|qwen3_30b_a3b|qwen3_5:Qwen3.8-27B|qwen3_4b+eval|qwen3_4b+multinode) ;;
               *) pr_rows="${pr_rows} ${entry}" ;;
             esac
           done
@@ -131,6 +132,8 @@ jobs:
             enable_metric_gate=false
             fully_async=false
             eval_check=false
+            trainer_hosts=1
+            rollout_hosts=1
             row_recipe="$recipe"
             [ "$entry" = "${row}+true_on_policy" ] && true_on_policy=true
             [ "$entry" = "${row}+fp8" ] && fp8=true
@@ -150,6 +153,13 @@ jobs:
               enable_metric_gate=false
               row_recipe=full
               weight_transfer_protocol=ici
+            elif [ "$entry" = "${row}+multinode" ]; then
+              trainer_hosts=2
+              rollout_hosts=2
+              weight_transfer_protocol=tpu-delta
+              fully_async=true
+              enable_metric_gate=false
+              row_recipe=smoke
             fi
             launcher="${row%%:*}"
             model_name=""
@@ -161,7 +171,7 @@ jobs:
             if [ "$enable_metric_gate" = true ]; then
               gate_suite="tpu-v7x-${launcher}-${weight_transfer_protocol//-/_}"
             fi
-            entries+=("{\"launcher\":\"${launcher}\",\"model_name\":\"${model_name}\",\"true_on_policy\":${true_on_policy},\"fp8\":${fp8},\"ep\":${ep},\"opd\":${opd},\"weight_transfer_protocol\":\"${weight_transfer_protocol}\",\"enable_metric_gate\":${enable_metric_gate},\"fully_async\":${fully_async},\"eval_check\":${eval_check},\"recipe\":\"${row_recipe}\",\"gate_suite\":\"${gate_suite}\",\"timeout_minutes\":${timeout[$entry]}}")
+            entries+=("{\"launcher\":\"${launcher}\",\"model_name\":\"${model_name}\",\"true_on_policy\":${true_on_policy},\"fp8\":${fp8},\"ep\":${ep},\"opd\":${opd},\"weight_transfer_protocol\":\"${weight_transfer_protocol}\",\"enable_metric_gate\":${enable_metric_gate},\"fully_async\":${fully_async},\"eval_check\":${eval_check},\"trainer_hosts\":${trainer_hosts},\"rollout_hosts\":${rollout_hosts},\"recipe\":\"${row_recipe}\",\"gate_suite\":\"${gate_suite}\",\"timeout_minutes\":${timeout[$entry]}}")
           done
           matrix="[$(IFS=,; echo "${entries[*]}")]"
           echo "TPU launchers: ${matrix}"
@@ -214,7 +224,7 @@ jobs:
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' &&
       needs.image-build.result != 'failure'
-    name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }}${{ matrix.true_on_policy && ' true on-policy' || '' }}${{ matrix.fp8 && ' fp8' || '' }}${{ matrix.ep && ' ep' || '' }}${{ matrix.opd && ' opd' || '' }}${{ matrix.eval_check && ' eval' || '' }}${{ matrix.fully_async && ' fully-async' || '' }}${{ matrix.enable_metric_gate && format(' {0}', matrix.weight_transfer_protocol) || '' }})
+    name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }}${{ matrix.true_on_policy && ' true on-policy' || '' }}${{ matrix.fp8 && ' fp8' || '' }}${{ matrix.ep && ' ep' || '' }}${{ matrix.opd && ' opd' || '' }}${{ matrix.eval_check && ' eval' || '' }}${{ (matrix.trainer_hosts > 1 || matrix.rollout_hosts > 1) && ' multinode' || '' }}${{ matrix.fully_async && ' fully-async' || '' }}${{ (matrix.enable_metric_gate || matrix.trainer_hosts > 1 || matrix.rollout_hosts > 1) && format(' {0}', matrix.weight_transfer_protocol) || '' }})
     strategy:
       fail-fast: false
       matrix:
@@ -273,29 +283,81 @@ jobs:
           ENABLE_METRIC_GATE: ${{ matrix.enable_metric_gate }}
           FULLY_ASYNC: ${{ matrix.fully_async }}
           EVAL_CHECK: ${{ matrix.eval_check }}
+          TRAINER_HOSTS: ${{ matrix.trainer_hosts }}
+          ROLLOUT_HOSTS: ${{ matrix.rollout_hosts }}
           TIMEOUT_MINUTES: ${{ matrix.timeout_minutes }}
           RECIPE: ${{ matrix.recipe }}
           COMPILE_CACHE_BUCKET: ${{ needs.plan.outputs.compile_cache_bucket }}
         run: |
           set -euo pipefail
           deadline_s=$((TIMEOUT_MINUTES * 60))
-          python3 .github/tpu-ci/render_jobset.py \
-            --image "$IMAGE" \
-            --sha "$(git rev-parse HEAD)" \
-            --launcher "$LAUNCHER" \
-            --model-name "$MODEL_NAME" \
-            --true-on-policy "$TRUE_ON_POLICY" \
-            --fp8 "$FP8" \
-            --ep "$EP" \
-            --opd "$OPD" \
-            --weight-transfer-protocol "$WEIGHT_TRANSFER_PROTOCOL" \
-            --enable-metric-gate "$ENABLE_METRIC_GATE" \
-            --fully-async "$FULLY_ASYNC" \
-            --eval-check "$EVAL_CHECK" \
-            --recipe "$RECIPE" \
-            --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
-            --deadline-s "$deadline_s" \
-            --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
+          sha="$(git rev-parse HEAD)"
+          if [ "$TRAINER_HOSTS" -gt 1 ]; then
+            ADMIN_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+            python3 .github/tpu-ci/render_jobset.py \
+              --image "$IMAGE" \
+              --sha "$sha" \
+              --launcher "$LAUNCHER" \
+              --model-name "$MODEL_NAME" \
+              --true-on-policy "$TRUE_ON_POLICY" \
+              --fp8 "$FP8" \
+              --ep "$EP" \
+              --opd "$OPD" \
+              --weight-transfer-protocol "$WEIGHT_TRANSFER_PROTOCOL" \
+              --enable-metric-gate "$ENABLE_METRIC_GATE" \
+              --fully-async "$FULLY_ASYNC" \
+              --eval-check "$EVAL_CHECK" \
+              --role-filter rollout \
+              --rollout-hosts "$ROLLOUT_HOSTS" \
+              --queue tpu-nightly-1h \
+              --admin-api-key "$ADMIN_KEY" \
+              --recipe "$RECIPE" \
+              --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
+              --deadline-s "$deadline_s" \
+              --run-label "$RUN_LABEL" > "$RUNNER_TEMP/rollout-jobset.json"
+            python3 .github/tpu-ci/render_jobset.py \
+              --image "$IMAGE" \
+              --sha "$sha" \
+              --launcher "$LAUNCHER" \
+              --model-name "$MODEL_NAME" \
+              --true-on-policy "$TRUE_ON_POLICY" \
+              --fp8 "$FP8" \
+              --ep "$EP" \
+              --opd "$OPD" \
+              --weight-transfer-protocol "$WEIGHT_TRANSFER_PROTOCOL" \
+              --enable-metric-gate "$ENABLE_METRIC_GATE" \
+              --fully-async "$FULLY_ASYNC" \
+              --eval-check "$EVAL_CHECK" \
+              --role-filter trainer \
+              --trainer-hosts "$TRAINER_HOSTS" \
+              --rollout-hosts "$ROLLOUT_HOSTS" \
+              --rollout-jobset-name __ROLLOUT_JOBSET_NAME__ \
+              --queue tpu-nightly-2h \
+              --admin-api-key "$ADMIN_KEY" \
+              --recipe "$RECIPE" \
+              --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
+              --deadline-s "$deadline_s" \
+              --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
+            export COMPANION_JOBSET_FILE="$RUNNER_TEMP/rollout-jobset.json"
+          else
+            python3 .github/tpu-ci/render_jobset.py \
+              --image "$IMAGE" \
+              --sha "$sha" \
+              --launcher "$LAUNCHER" \
+              --model-name "$MODEL_NAME" \
+              --true-on-policy "$TRUE_ON_POLICY" \
+              --fp8 "$FP8" \
+              --ep "$EP" \
+              --opd "$OPD" \
+              --weight-transfer-protocol "$WEIGHT_TRANSFER_PROTOCOL" \
+              --enable-metric-gate "$ENABLE_METRIC_GATE" \
+              --fully-async "$FULLY_ASYNC" \
+              --eval-check "$EVAL_CHECK" \
+              --recipe "$RECIPE" \
+              --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
+              --deadline-s "$deadline_s" \
+              --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
+          fi
           if [ "$ENABLE_METRIC_GATE" = true ]; then
             export TPU_GATE_RECORD="$RUNNER_TEMP/tpu-metrics.jsonl"
           fi

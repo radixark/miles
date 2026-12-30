@@ -26,12 +26,13 @@ def _build_pod_template(
     env: list[dict],
     role: str,
     compile_cache_bucket: str,
+    tpu_topology: str = "2x2x1",
 ) -> dict:
     pod_spec = {
         "restartPolicy": "Never",
         "nodeSelector": {
             "cloud.google.com/gke-tpu-accelerator": "tpu7x",
-            "cloud.google.com/gke-tpu-topology": "2x2x1",
+            "cloud.google.com/gke-tpu-topology": tpu_topology,
         },
         # Kueue's ResourceFlavor picks the CI pool on admission; this keeps the pod off the developer pools
         "affinity": {
@@ -118,14 +119,34 @@ def render(
     enable_metric_gate: bool = False,
     fully_async: bool = False,
     eval_check: bool = False,
+    trainer_hosts: int = 1,
+    rollout_hosts: int = 1,
+    role_filter: str = "all",
+    rollout_jobset_name: str = "",
+    admin_api_key: str = "",
 ) -> dict:
     if weight_transfer_protocol not in WEIGHT_TRANSFER_PROTOCOLS:
         raise ValueError(
             f"Unsupported weight_transfer_protocol={weight_transfer_protocol!r}; "
             f"expected one of {WEIGHT_TRANSFER_PROTOCOLS}"
         )
+    if trainer_hosts not in (1, 2):
+        raise ValueError(f"Unsupported trainer_hosts={trainer_hosts!r}; expected 1 or 2")
+    if rollout_hosts < 1:
+        raise ValueError(f"rollout_hosts must be >= 1, got {rollout_hosts}")
+    if role_filter not in ("all", "trainer", "rollout"):
+        raise ValueError(f"Unsupported role_filter={role_filter!r}; expected 'all', 'trainer', or 'rollout'")
     if eval_check and weight_transfer_protocol != "ici":
         raise ValueError("eval_check is only supported with weight_transfer_protocol='ici'")
+    if weight_transfer_protocol == "ici" and (trainer_hosts != 1 or rollout_hosts != 1 or role_filter != "all"):
+        raise ValueError("Single-host 'ici' requires trainer_hosts=1, rollout_hosts=1, and role_filter='all'")
+    if role_filter == "all" and trainer_hosts > 1:
+        raise ValueError(
+            "Multi-host 2x2x2 trainer and 2x2x1 rollout slices use separate Kueue LocalQueues and require "
+            "separate JobSets via --role-filter trainer|rollout"
+        )
+    if role_filter == "trainer" and not rollout_jobset_name:
+        raise ValueError("role_filter='trainer' requires --rollout-jobset-name")
 
     if weight_transfer_protocol == "ici":
         env = [
@@ -166,9 +187,10 @@ def render(
         ]
         extra_spec: dict = {}
     else:
-        admin_api_key = secrets.token_hex(16)
+        effective_admin_key = admin_api_key or secrets.token_hex(16)
         multislice_script = SMOKE_MULTISLICE_SCRIPT.read_text()
         effective_model = model_name or "Qwen3-4B"
+        trainer_topology = "2x2x2" if trainer_hosts == 2 else "2x2x1"
 
         def _role_job(role: str) -> dict:
             role_env = [
@@ -179,7 +201,7 @@ def render(
                 {"name": "RECIPE", "value": recipe},
                 {"name": "ENABLE_METRIC_GATE", "value": str(enable_metric_gate).lower()},
                 {"name": "FULLY_ASYNC", "value": str(fully_async).lower()},
-                {"name": "SGLANG_ADMIN_API_KEY", "value": admin_api_key},
+                {"name": "SGLANG_ADMIN_API_KEY", "value": effective_admin_key},
                 {"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}},
                 {
                     "name": "JOBSET_NAME",
@@ -187,14 +209,31 @@ def render(
                 },
                 _hf_token_env(),
             ]
+            if role == "trainer":
+                replicas = 1
+                parallelism = trainer_hosts
+                completions = trainer_hosts
+                tpu_topology = trainer_topology
+                role_env.append({"name": "TRAINER_HOSTS", "value": str(trainer_hosts)})
+                if rollout_jobset_name:
+                    rollout_dns = ",".join(
+                        f"{rollout_jobset_name}-rollout-{i}-0.{rollout_jobset_name}.{NAMESPACE}.svc.cluster.local"
+                        for i in range(rollout_hosts)
+                    )
+                    role_env.append({"name": "ROLLOUT_HOSTS_DNS", "value": rollout_dns})
+            else:
+                replicas = rollout_hosts
+                parallelism = 1
+                completions = 1
+                tpu_topology = "2x2x1"
             return {
                 "name": role,
-                "replicas": 1,
+                "replicas": replicas,
                 "template": {
                     "spec": {
                         "backoffLimit": 0,
-                        "completions": 1,
-                        "parallelism": 1,
+                        "completions": completions,
+                        "parallelism": parallelism,
                         "activeDeadlineSeconds": deadline_s,
                         "template": _build_pod_template(
                             image=image,
@@ -202,23 +241,30 @@ def render(
                             env=role_env,
                             role=role,
                             compile_cache_bucket=compile_cache_bucket,
+                            tpu_topology=tpu_topology,
                         ),
                     }
                 },
             }
 
-        replicated_jobs = [_role_job("trainer"), _role_job("rollout")]
-        # Enable headless DNS hostnames so trainer resolves rollout; no exclusive-topology annotation because
-        # two single-host 2x2x1 slices share the same node pool.
-        extra_spec = {
-            "network": {"enableDNSHostnames": True},
-            "successPolicy": {"operator": "All", "targetReplicatedJobs": ["trainer"]},
-        }
+        if role_filter == "all":
+            replicated_jobs = [_role_job("trainer"), _role_job("rollout")]
+            # Enable headless DNS hostnames so trainer resolves rollout; no exclusive-topology annotation because
+            # two single-host 2x2x1 slices share the same node pool.
+            extra_spec = {
+                "network": {"enableDNSHostnames": True},
+                "successPolicy": {"operator": "All", "targetReplicatedJobs": ["trainer"]},
+            }
+        else:
+            replicated_jobs = [_role_job(role_filter)]
+            extra_spec = {"network": {"enableDNSHostnames": True}}
 
     base_name = model_name or launcher
     if eval_check:
         base_name = f"{base_name}-eval"
-    if weight_transfer_protocol != "ici":
+    if role_filter != "all":
+        base_name = f"{base_name}-{role_filter}"
+    elif weight_transfer_protocol != "ici":
         base_name = f"{base_name}-{weight_transfer_protocol}"
     return {
         "apiVersion": "jobset.x-k8s.io/v1alpha2",
@@ -284,6 +330,24 @@ def main() -> None:
         default="false",
         help="run full recipe with AIME-2024 MetricChecker verification",
     )
+    parser.add_argument("--trainer-hosts", type=int, default=1, help="number of trainer hosts (1=2x2x1, 2=2x2x2)")
+    parser.add_argument("--rollout-hosts", type=int, default=1, help="number of independent 2x2x1 rollout hosts")
+    parser.add_argument(
+        "--role-filter",
+        choices=["all", "trainer", "rollout"],
+        default="all",
+        help="emit both roles in one JobSet ('all') or one paired JobSet ('trainer' or 'rollout')",
+    )
+    parser.add_argument(
+        "--rollout-jobset-name",
+        default="",
+        help="companion rollout JobSet name (used to build ROLLOUT_HOSTS_DNS when role_filter='trainer')",
+    )
+    parser.add_argument(
+        "--admin-api-key",
+        default="",
+        help="shared SGLANG_ADMIN_API_KEY across paired trainer/rollout JobSets",
+    )
     parser.add_argument("--recipe", default="smoke")
     parser.add_argument("--compile-cache-bucket", default="", help="GCS bucket for the trainer's compile cache")
     parser.add_argument("--queue", default="tpu-prgate-1h", help="Kueue LocalQueue in the tpu-ci namespace")
@@ -313,6 +377,11 @@ def main() -> None:
         enable_metric_gate=args.enable_metric_gate == "true",
         fully_async=args.fully_async == "true",
         eval_check=args.eval_check == "true",
+        trainer_hosts=args.trainer_hosts,
+        rollout_hosts=args.rollout_hosts,
+        role_filter=args.role_filter,
+        rollout_jobset_name=args.rollout_jobset_name,
+        admin_api_key=args.admin_api_key,
     )
     print(json.dumps(jobset, indent=2))
 
