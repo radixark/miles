@@ -8,7 +8,6 @@ from miles.ray.placement_group import (
     create_trainer_handles,
     maybe_start_api_server,
     start_update_weights,
-    update_weights,
 )
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.ray.specs.train import compute_trainer_configs
@@ -54,8 +53,12 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     maybe_start_mini_ft_controller(args)
 
     # always update weight first so that sglang has the loaded weights from training.
-    await update_weights(args, actor_model, rollout_executor, inference_controller)
-    pending_weight_update: PendingWeightUpdate | None = None
+    pending_weight_update: PendingWeightUpdate | None = await start_update_weights(
+        args, actor_model, rollout_executor, inference_controller
+    )
+    if pending_weight_update is not None:
+        await pending_weight_update.settle()
+        pending_weight_update = None
 
     if args.check_weight_update_equal:
         await inference_controller.check_weights(
@@ -248,7 +251,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_id=rollout_id,
                 export_dir=export_dir,
             )
-            if export_dir is not None or args.custom_checkpointer_path is not None:
+            if args.colocate or export_dir is not None or args.custom_checkpointer_path is not None:
                 await settle_weight_update()
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
