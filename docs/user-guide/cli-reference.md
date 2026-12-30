@@ -259,6 +259,7 @@ Sections mirror the launch-script argument groups.
 | `--use-kl-loss` | flag | off | Compute KL vs. reference. |
 | `--kl-loss-coef` | float | `0.0` | KL weight in loss (0 means monitor). |
 | `--kl-loss-type` | enum | `k1` | `k1`, `k2`, `k3`, `low_var_kl`. |
+| `--kl-coef` | float | `0.0` | Reward-level KL penalty, applied only by the `reinforce_plus_plus` estimators. Refused with `grpo`, `gspo` (unless `--loss-type custom_loss`) and `ppo`; use `--use-kl-loss` with `--kl-loss-coef` there. |
 | `--entropy-coef` | float | `0.0` | Entropy bonus weight. |
 | `--observe-training-entropy` | flag | off | Log detached training entropy when entropy bonus weight is zero. |
 | `--eps-clip` | float | `0.2` | PPO/GRPO low clip. |
