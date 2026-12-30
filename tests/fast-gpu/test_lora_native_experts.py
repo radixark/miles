@@ -115,10 +115,8 @@ def _case(*, ep_size: int, gated: bool) -> None:
             assert parameter.allreduce is False
 
     ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=False, grad_reduce_in_fp32=True)
-    ddp_config.finalize()
     model = DistributedDataParallel(config, ddp_config, mlp)
     freeze_router_expert_bias([model])
-    before_bias = mlp.router.expert_bias.clone()
 
     targets = HfLoraTargets(
         attention=(),
@@ -182,6 +180,8 @@ def _case(*, ep_size: int, gated: bool) -> None:
     assert wrappers[0].routing_plan.get() is None
 
     # Populate router token counts and run the real gradient-finalization sequence.
+    # Megatron promotes the router bias to FP32 on the first forward.
+    before_bias = mlp.router.expert_bias.clone()
     mlp.router.local_tokens_per_expert.copy_(torch.arange(4, device="cuda"))
     reduce_marked_lora_grads([model])
     finalize_model_grads([model])
@@ -268,6 +268,8 @@ def _case(*, ep_size: int, gated: bool) -> None:
 
 
 if __name__ == "__main__":
+    if "LOCAL_RANK" not in os.environ:
+        os.execvp("torchrun", ["torchrun", "--standalone", "--nproc_per_node=2", __file__])
     os.environ[BF16_STOCHASTIC_ROUNDING_FLAG] = "1"
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl", timeout=timedelta(minutes=5))
