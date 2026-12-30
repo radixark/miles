@@ -82,6 +82,7 @@ from miles.rollout.agentic.session import openai_session_url
 logger = logging.getLogger(__name__)
 
 _DEFAULT_AGENT_TRIAL_TIMEOUT_S = 7200
+_DEFAULT_AGENT_MAX_INPUT_TOKENS = 32768
 _SAFE_INSTANCE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 # Harbor exception class names -> the exit_status vocabulary the reward path reads.
@@ -101,6 +102,15 @@ def _env_flag(var: str) -> bool:
 def _env_int(var: str) -> int | None:
     raw = os.getenv(var)
     return int(raw) if raw else None
+
+
+def _agent_max_input_tokens() -> int:
+    value = _env_int("AGENT_MAX_INPUT_TOKENS")
+    if value is None:
+        return _DEFAULT_AGENT_MAX_INPUT_TOKENS
+    if value <= 0:
+        raise ValueError("AGENT_MAX_INPUT_TOKENS must be a positive integer")
+    return value
 
 
 def _allowed_hosts(var: str) -> list[str]:
@@ -188,6 +198,15 @@ def _claude_code_env(session_url: str, api_key: str) -> dict[str, str]:
     return env
 
 
+def _mini_swe_agent_kwargs(
+    session_url: str, api_key: str, sampling_params: dict[str, Any], model: str, max_seq_len: int | None
+) -> dict[str, Any]:
+    # mini-swe-agent v3 reads model.context_window every turn and fails on models
+    # absent from LiteLLM's registry; v2 ignores the key
+    context_window = max_seq_len or _agent_max_input_tokens()
+    return {"config": {"model": {"context_window": context_window}}}
+
+
 def _mini_swe_agent_env(session_url: str, api_key: str) -> dict[str, str]:
     return {**_openai_env(session_url, api_key), "MSWEA_COST_TRACKING": "ignore_errors"}
 
@@ -266,7 +285,7 @@ HARNESS_BINDINGS: dict[str, HarnessBinding] = {
         env=_opencode_env,
         model_name=lambda model: "/".join(_opencode_provider_model(model)),
     ),
-    "mini-swe-agent": HarnessBinding(kwargs=_no_kwargs, env=_mini_swe_agent_env),
+    "mini-swe-agent": HarnessBinding(kwargs=_mini_swe_agent_kwargs, env=_mini_swe_agent_env),
 }
 # Any other installed agent that speaks OpenAI chat completions.
 _DEFAULT_BINDING = HarnessBinding(kwargs=_no_kwargs, env=_openai_env)
@@ -393,7 +412,7 @@ def build_trial_config(
     max_seq_len = int(raw_max_seq_len) if raw_max_seq_len is not None else None
     agent_kwargs = binding.kwargs(session_url, resolved_api_key, request_kwargs, model, max_seq_len)
     agent_kwargs["model_info"] = {
-        "max_input_tokens": int(os.getenv("AGENT_MAX_INPUT_TOKENS", "32768")),
+        "max_input_tokens": _agent_max_input_tokens(),
         "max_output_tokens": int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "8192")),
         "input_cost_per_token": 0.0,
         "output_cost_per_token": 0.0,
