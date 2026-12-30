@@ -311,6 +311,23 @@ def test_tpu_delta_protocol_and_validation(monkeypatch: pytest.MonkeyPatch) -> N
             rollout_fp8=True,
             train_fp8=True,
         )
+    with pytest.raises(ValueError, match="tpu-delta supports BF16-to-BF16"):
+        launcher.ScriptArgs(
+            model_name="Qwen3-4B",
+            weight_transfer_protocol="tpu-delta",
+            rollout_fp8=True,
+        )
+    with pytest.raises(ValueError, match="tpu-delta supports BF16-to-BF16"):
+        launcher.ScriptArgs(
+            model_name="Qwen3.5-35B-A3B",
+            weight_transfer_protocol="tpu-delta",
+        )
+    with pytest.raises(ValueError, match="--tpu-sync-return-after-d2h"):
+        launcher.ScriptArgs(
+            model_name="Qwen3-4B",
+            weight_transfer_protocol="tpu-sync",
+            tpu_sync_return_after_d2h=True,
+        )
     with pytest.raises(ValueError, match="--weight-transfer-protocol"):
         launcher.ScriptArgs(model_name="Qwen3-4B", weight_transfer_protocol="invalid")
 

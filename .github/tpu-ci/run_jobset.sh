@@ -113,6 +113,12 @@ dump_and_fail_jobset() {
   kubectl -n "$ns" logs -l "$js_sel" --all-containers --tail=150 2>/dev/null || true
   kubectl -n "$ns" get events --sort-by=.lastTimestamp 2>/dev/null | tail -n 40 || true
   kubectl -n "$ns" describe "$js_name" | tail -n 100 || true
+  if [ "$js_name" = "$name" ] && [ -n "$companion_name" ]; then
+    echo "--- companion rollout diagnostics (${companion_name}) ---"
+    kubectl -n "$ns" get pods -l "$companion_sel" -o wide || true
+    kubectl -n "$ns" logs -l "$companion_sel" --all-containers --prefix=true --tail=100 2>/dev/null || true
+    kubectl -n "$ns" describe "$companion_name" | tail -n 60 || true
+  fi
   exit 1
 }
 
@@ -124,6 +130,12 @@ kubectl -n "$ns" get workloads 2>/dev/null || true
 admit_deadline=$(($(date +%s) + admit_s))
 auth_fails=0
 while true; do
+  if [ -n "$companion_name" ]; then
+    companion_conditions="$(kubectl -n "$ns" get "$companion_name" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+    if [[ " $companion_conditions " == *" Failed "* ]]; then
+      dump_and_fail_jobset "$companion_name" "$companion_sel" "${label} (companion rollout)"
+    fi
+  fi
   # a dead kubectl looks like "no pods yet" with errors suppressed; count failures and re-mint credentials
   if pods="$(kubectl -n "$ns" get pods -l "$sel" -o name 2>&1)"; then
     auth_fails=0
@@ -131,8 +143,10 @@ while true; do
       if [ -z "$companion_sel" ]; then
         break
       fi
-      if companion_pods="$(kubectl -n "$ns" get pods -l "$companion_sel" -o name 2>&1)"; then
-        [ -n "$companion_pods" ] && break
+      if companion_phases="$(kubectl -n "$ns" get pods -l "$companion_sel" -o jsonpath='{.items[*].status.phase}' 2>&1)"; then
+        if [ -n "$companion_phases" ] && [[ " $companion_phases " != *" Failed "* ]]; then
+          break
+        fi
       fi
     fi
   else
@@ -189,8 +203,14 @@ while kubectl -n "$ns" get "$name" >/dev/null 2>&1 && [ "$(date +%s)" -lt "$dead
   else
     range=(--tail=-1)
   fi
-  kubectl -n "$ns" logs -f -l "$sel" --all-containers=true --pod-running-timeout=15m "${range[@]}" 2>&1 \
-    | tee -a "$log" || true
+  if [ -n "$companion_name" ]; then
+    # Bound kubectl logs -f so companion rollout failures are detected within ~2 minutes instead of blocking for an hour.
+    timeout 120 kubectl -n "$ns" logs -f -l "$sel" --all-containers=true --prefix=true --pod-running-timeout=15m "${range[@]}" 2>&1 \
+      | tee -a "$log" || true
+  else
+    kubectl -n "$ns" logs -f -l "$sel" --all-containers=true --pod-running-timeout=15m "${range[@]}" 2>&1 \
+      | tee -a "$log" || true
+  fi
   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   sleep 10
 done
@@ -221,7 +241,8 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
       # An earlier pod may have been evicted during admission; multi-slice jobs also run a rollout pod.
       for attempt in 1 2 3; do
         if kubectl -n "$ns" get pods -l "${sel},miles-tpu-role=trainer" --field-selector=status.phase=Succeeded -o json \
-          | jq -r '[.items[].status.containerStatuses[] | select(.name=="test") | .state.terminated.message // empty | select(length > 0)] | first // empty' > "$TPU_GATE_RECORD"; then
+          | jq -r '[.items[].status.containerStatuses[] | select(.name=="test") | .state.terminated.message // empty | select(length > 0)] | first // empty' > "$TPU_GATE_RECORD" \
+          && [ -s "$TPU_GATE_RECORD" ]; then
           break
         fi
         [ "$attempt" -lt 3 ] || { echo "❌ Cannot retrieve TPU gate record for ${label}"; exit 1; }

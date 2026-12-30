@@ -173,6 +173,10 @@ def test_multinode_paired_jobsets_share_key_and_dns() -> None:
 
     assert rollout_js["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "tpu-nightly-1h"
     assert trainer_js["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "tpu-nightly-2h"
+    assert "annotations" not in rollout_js["metadata"]
+    assert trainer_js["metadata"]["annotations"] == {
+        "alpha.jobset.sigs.k8s.io/exclusive-topology": "cloud.google.com/gke-nodepool"
+    }
     assert rollout_js["spec"]["network"] == {"enableDNSHostnames": True}
     assert trainer_js["spec"]["network"] == {"enableDNSHostnames": True}
     assert "successPolicy" not in rollout_js["spec"]
@@ -234,6 +238,26 @@ def test_multinode_validation_errors() -> None:
             **_base_kwargs(
                 weight_transfer_protocol="ici",
                 trainer_hosts=2,
+            )
+        )
+    with pytest.raises(ValueError, match="enable_metric_gate is not supported"):
+        mod.render(
+            **_base_kwargs(
+                weight_transfer_protocol="tpu-delta",
+                trainer_hosts=2,
+                rollout_hosts=2,
+                role_filter="trainer",
+                rollout_jobset_name="miles-qwen3-4b-rollout-abc",
+                enable_metric_gate=True,
+            )
+        )
+    with pytest.raises(ValueError, match="rollout_hosts > 1 requires paired JobSets"):
+        mod.render(
+            **_base_kwargs(
+                weight_transfer_protocol="tpu-delta",
+                trainer_hosts=1,
+                rollout_hosts=2,
+                role_filter="all",
             )
         )
 

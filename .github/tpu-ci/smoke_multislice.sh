@@ -42,8 +42,14 @@ python3 "$script" prepare --model-name "$MODEL_NAME" --model-dir /data/models --
   || { echo "FAIL: ${script} prepare"; exit 1; }
 
 if [ "$ROLE" = rollout ]; then
-  python3 "$script" sglang "${common_args[@]}" --recipe "$RECIPE"
-  rc=$?
+  python3 "$script" sglang "${common_args[@]}" --recipe "$RECIPE" &
+  sglang_pid=$!
+  trap 'kill -TERM "$sglang_pid" 2>/dev/null || true' TERM INT
+  while true; do
+    wait "$sglang_pid"
+    rc=$?
+    kill -0 "$sglang_pid" 2>/dev/null || break
+  done
   # JobSet successPolicy terminates the rollout pod once the trainer exits cleanly.
   if [ "$rc" -eq 143 ]; then
     echo "== rollout terminated cleanly (SIGTERM) =="
@@ -77,6 +83,75 @@ tcp_port_open() {
     "$1" "$2" 2>/dev/null
 }
 
+if [ "${TRAINER_HOSTS:-1}" -gt 1 ]; then
+  rank="${TPU_WORKER_ID:-${JOB_COMPLETION_INDEX:-}}"
+  if [ -z "$rank" ]; then
+    echo "FAIL: neither TPU_WORKER_ID nor JOB_COMPLETION_INDEX is set for multi-node trainer"
+    exit 1
+  fi
+  IFS=',' read -r -a trainer_hosts_arr <<< "${TPU_WORKER_HOSTNAMES:-}"
+  if [ "${#trainer_hosts_arr[@]}" -ne "$TRAINER_HOSTS" ]; then
+    echo "FAIL: expected ${TRAINER_HOSTS} entries in TPU_WORKER_HOSTNAMES, got '${TPU_WORKER_HOSTNAMES:-}'"
+    exit 1
+  fi
+  resolved_trainer_ips=()
+  for host in "${trainer_hosts_arr[@]}"; do
+    ip=$(resolve_host_ip "$host") || exit 1
+    resolved_trainer_ips+=("$ip")
+  done
+  trainer_ips=$(IFS=,; echo "${resolved_trainer_ips[*]}")
+  head_ip="${resolved_trainer_ips[0]}"
+  echo "== multinode trainer rank=${rank} trainer_ips=${trainer_ips} head_ip=${head_ip} =="
+
+  if [ "$rank" -ne 0 ]; then
+    worker_pid=""
+    trap 'ray stop --grace-period 20 || true; [ -n "$worker_pid" ] && kill -TERM "$worker_pid" 2>/dev/null || true; [ -n "$worker_pid" ] && wait "$worker_pid" 2>/dev/null || true; exit 0' TERM INT
+    head_ready=0
+    for _ in $(seq 1 180); do
+      if tcp_port_open "$head_ip" 6379; then
+        head_ready=1
+        break
+      fi
+      echo "waiting for Ray head ${head_ip}:6379 ..."
+      sleep 5
+    done
+    if [ "$head_ready" -ne 1 ]; then
+      echo "FAIL: timed out waiting for Ray head ${head_ip}:6379"
+      exit 1
+    fi
+    python3 "$script" worker --trainer-hosts "$trainer_ips" --worker-ip "$POD_IP" &
+    worker_pid=$!
+    while true; do
+      if ! kill -0 "$worker_pid" 2>/dev/null; then
+        wait "$worker_pid"
+        wrc=$?
+        echo "== trainer worker rank=${rank} exited rc=${wrc} =="
+        if [ "$wrc" -eq 0 ] || [ "$wrc" -eq 143 ]; then
+          exit 0
+        fi
+        # When head finishes cleanly and stops Ray GCS, raylet exits non-zero; treat closed head GCS as clean teardown.
+        sleep 5
+        if ! tcp_port_open "$head_ip" 6379; then
+          echo "== Ray head ${head_ip}:6379 closed after worker exit; treating as clean teardown =="
+          exit 0
+        fi
+        exit "$wrc"
+      fi
+      if ! tcp_port_open "$head_ip" 6379; then
+        sleep 5
+        if ! tcp_port_open "$head_ip" 6379; then
+          echo "== Ray head ${head_ip}:6379 closed; stopping worker rank=${rank} =="
+          ray stop --grace-period 30 || true
+          kill -TERM "$worker_pid" 2>/dev/null || true
+          wait "$worker_pid" 2>/dev/null || true
+          exit 0
+        fi
+      fi
+      sleep 10
+    done
+  fi
+fi
+
 if [ -n "${ROLLOUT_HOSTS_DNS:-}" ]; then
   IFS=',' read -r -a rollout_hosts_arr <<< "$ROLLOUT_HOSTS_DNS"
 else
@@ -90,8 +165,8 @@ done
 rollout_ips=$(IFS=,; echo "${resolved_rollout_ips[*]}")
 echo "== resolved rollout_ips=${rollout_ips} pod_ip=${POD_IP} =="
 
-# Match the GPU TorchTitan and single-host ICI Qwen3-4B recipe.
-extra_args="--ci-test --ci-disable-kl-checker --no-enable-sample-ownership-checker --rollout-max-response-len 1024 --rollout-max-prompt-len 7168 --apply-chat-template-kwargs '{\"enable_thinking\":false}'"
+# Match the GPU TorchTitan and single-host ICI Qwen3-4B recipe (prompt len 1024 and thinking-off are launcher defaults).
+extra_args="--ci-test --ci-disable-kl-checker --no-enable-sample-ownership-checker --rollout-max-response-len 1024"
 train_args=(
   "${common_args[@]}"
   --recipe "$RECIPE"
@@ -117,64 +192,8 @@ if [ "${TRAINER_HOSTS:-1}" -le 1 ]; then
   exit "$rc"
 fi
 
-rank="${TPU_WORKER_ID:-0}"
-IFS=',' read -r -a trainer_hosts_arr <<< "${TPU_WORKER_HOSTNAMES:-}"
-if [ "${#trainer_hosts_arr[@]}" -ne "$TRAINER_HOSTS" ]; then
-  echo "FAIL: expected ${TRAINER_HOSTS} entries in TPU_WORKER_HOSTNAMES, got '${TPU_WORKER_HOSTNAMES:-}'"
-  exit 1
-fi
-resolved_trainer_ips=()
-for host in "${trainer_hosts_arr[@]}"; do
-  ip=$(resolve_host_ip "$host") || exit 1
-  resolved_trainer_ips+=("$ip")
-done
-trainer_ips=$(IFS=,; echo "${resolved_trainer_ips[*]}")
-head_ip="${resolved_trainer_ips[0]}"
-echo "== multinode trainer rank=${rank} trainer_ips=${trainer_ips} head_ip=${head_ip} =="
-
-if [ "$rank" -ne 0 ]; then
-  head_ready=0
-  for _ in $(seq 1 180); do
-    if tcp_port_open "$head_ip" 6379; then
-      head_ready=1
-      break
-    fi
-    echo "waiting for Ray head ${head_ip}:6379 ..."
-    sleep 5
-  done
-  if [ "$head_ready" -ne 1 ]; then
-    echo "FAIL: timed out waiting for Ray head ${head_ip}:6379"
-    exit 1
-  fi
-  python3 "$script" worker --trainer-hosts "$trainer_ips" --worker-ip "$POD_IP" &
-  worker_pid=$!
-  while true; do
-    if ! kill -0 "$worker_pid" 2>/dev/null; then
-      wait "$worker_pid"
-      wrc=$?
-      echo "== trainer worker rank=${rank} exited rc=${wrc} =="
-      [ "$wrc" -eq 143 ] && exit 0
-      exit "$wrc"
-    fi
-    if ! tcp_port_open "$head_ip" 6379; then
-      sleep 5
-      if ! tcp_port_open "$head_ip" 6379; then
-        echo "== Ray head ${head_ip}:6379 closed; stopping worker rank=${rank} =="
-        ray stop --grace-period 30 || true
-        kill -TERM "$worker_pid" 2>/dev/null || true
-        wait "$worker_pid" 2>/dev/null || true
-        exit 0
-      fi
-    fi
-    sleep 10
-  done
-fi
-
 python3 "$script" train "${train_args[@]}" --trainer-hosts "$trainer_ips" --extra-args "$extra_args"
 rc=$?
 echo "== trainer head exited rc=${rc} =="
 ray stop --grace-period 60 || true
-if [ "$rc" -eq 0 ] && [ "${ENABLE_METRIC_GATE:-false}" = true ]; then
-  python3 -m tests.ci.tpu_metrics "$RECIPE" /dev/termination-log || exit 1
-fi
 exit "$rc"

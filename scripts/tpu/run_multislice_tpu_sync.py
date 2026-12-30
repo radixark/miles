@@ -345,10 +345,14 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
                 f"--weight-transfer-protocol {self.weight_transfer_protocol!r}: "
                 f"expected one of {get_args(WeightTransferProtocol)}"
             )
-        if self.weight_transfer_protocol == "tpu-delta" and (self.train_fp8 or self.titan_fp8_recipe is not None):
+        if self.weight_transfer_protocol == "tpu-delta" and (
+            self.effective_rollout_fp8 or self.train_fp8 or self.titan_fp8_recipe is not None
+        ):
             raise ValueError(
-                "tpu-delta supports BF16-to-BF16 weight sync only; disable --train-fp8/--titan-fp8-recipe"
+                "tpu-delta supports BF16-to-BF16 weight sync only; disable --rollout-fp8/--train-fp8/--titan-fp8-recipe"
             )
+        if self.tpu_sync_return_after_d2h and self.weight_transfer_protocol != "tpu-delta":
+            raise ValueError("--tpu-sync-return-after-d2h is only supported with --weight-transfer-protocol tpu-delta")
         if self.tpu_sync_parallelism <= 0:
             raise ValueError(f"--tpu-sync-parallelism must be positive, got {self.tpu_sync_parallelism}")
         if self.tpu_sync_group_size <= 0:

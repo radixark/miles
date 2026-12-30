@@ -69,7 +69,7 @@ def test_check_metrics_rejects_missing_metric_step_or_nan(tmp_path: Path, monkey
     with pytest.raises(SelectionError, match="missing"):
         check_metrics(record_dir, expected_steps=3)
 
-    # Missing step
+    # Missing step on train/* metric is rejected
     _write_run_records(record_dir, num_steps=2)
     with pytest.raises(ValueError, match="expected steps"):
         check_metrics(record_dir, expected_steps=3)
@@ -77,6 +77,35 @@ def test_check_metrics_rejects_missing_metric_step_or_nan(tmp_path: Path, monkey
     # Non-finite value
     _write_run_records(record_dir, num_steps=3, overrides={"train/ppo_kl": {1: math.nan}})
     with pytest.raises(SelectionError, match="non-finite"):
+        check_metrics(record_dir, expected_steps=3)
+
+
+def test_check_metrics_allows_sparse_rollout_reward_under_fully_async(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_dir = tmp_path / "records"
+    monkeypatch.setenv(RECORD_DIR_ENV, str(record_dir))
+    record_dir.mkdir(parents=True)
+
+    def _write_custom(reward_steps: list[int]) -> None:
+        lines = []
+        for key in METRICS:
+            steps = reward_steps if key == "rollout/raw_reward" else [0, 1, 2]
+            lines.append(json.dumps({"metric": key, "series": [[s, 0.5] for s in steps]}))
+        (record_dir / "custom.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # Step 2 drained pre-buffered groups so rollout/raw_reward has [0, 1] -> accepted.
+    _write_custom([0, 1])
+    payload = check_metrics(record_dir, expected_steps=3)
+    assert "rollout/raw_reward" in payload
+
+    # Missing step 0 or out-of-range step is still rejected.
+    _write_custom([1, 2])
+    with pytest.raises(ValueError, match="including 0"):
+        check_metrics(record_dir, expected_steps=3)
+
+    _write_custom([0, 1, 3])
+    with pytest.raises(ValueError, match="within"):
         check_metrics(record_dir, expected_steps=3)
 
 

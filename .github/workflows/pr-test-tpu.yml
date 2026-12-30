@@ -294,6 +294,8 @@ jobs:
           sha="$(git rev-parse HEAD)"
           if [ "$TRAINER_HOSTS" -gt 1 ]; then
             ADMIN_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+            # Cushion rollout's deadline so queueing for the 2x2x2 trainer does not expire an already-admitted rollout.
+            rollout_deadline_s=$((deadline_s + 3600))
             python3 .github/tpu-ci/render_jobset.py \
               --image "$IMAGE" \
               --sha "$sha" \
@@ -313,7 +315,7 @@ jobs:
               --admin-api-key "$ADMIN_KEY" \
               --recipe "$RECIPE" \
               --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
-              --deadline-s "$deadline_s" \
+              --deadline-s "$rollout_deadline_s" \
               --run-label "$RUN_LABEL" > "$RUNNER_TEMP/rollout-jobset.json"
             python3 .github/tpu-ci/render_jobset.py \
               --image "$IMAGE" \
@@ -340,6 +342,10 @@ jobs:
               --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
             export COMPANION_JOBSET_FILE="$RUNNER_TEMP/rollout-jobset.json"
           else
+            queue=tpu-prgate-1h
+            if [ "$EVAL_CHECK" = true ]; then
+              queue=tpu-nightly-1h
+            fi
             python3 .github/tpu-ci/render_jobset.py \
               --image "$IMAGE" \
               --sha "$sha" \
@@ -353,6 +359,7 @@ jobs:
               --enable-metric-gate "$ENABLE_METRIC_GATE" \
               --fully-async "$FULLY_ASYNC" \
               --eval-check "$EVAL_CHECK" \
+              --queue "$queue" \
               --recipe "$RECIPE" \
               --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
               --deadline-s "$deadline_s" \
@@ -379,6 +386,8 @@ jobs:
         env:
           GATE_SUITE: ${{ matrix.gate_suite }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          GITHUB_SHA: ${{ needs.plan.outputs.ref }}
+          GITHUB_COMMIT_NAME: ${{ format('{0}_{1}', needs.plan.outputs.ref, github.event.pull_request.number || 'non-pr') }}
         run: PYTHONPATH="$RUNNER_TEMP/history" python3 -m tests.ci.tpu_gate "$RUNNER_TEMP/tpu-metrics.jsonl" "$GATE_SUITE"
 
       # a cancelled step may die before its trap deletes the JobSet, and the kubeconfig token may be past its hour

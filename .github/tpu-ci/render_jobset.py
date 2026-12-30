@@ -147,6 +147,16 @@ def render(
         )
     if role_filter == "trainer" and not rollout_jobset_name:
         raise ValueError("role_filter='trainer' requires --rollout-jobset-name")
+    if enable_metric_gate and trainer_hosts > 1:
+        raise ValueError(
+            "enable_metric_gate is not supported with trainer_hosts > 1 "
+            "(RolloutExecutor may land on a worker pod without shared storage)"
+        )
+    if role_filter == "all" and rollout_hosts > 1:
+        raise ValueError(
+            "rollout_hosts > 1 requires paired JobSets via --role-filter trainer|rollout "
+            "so ROLLOUT_HOSTS_DNS lists all rollout hosts"
+        )
 
     if weight_transfer_protocol == "ici":
         env = [
@@ -266,19 +276,23 @@ def render(
         base_name = f"{base_name}-{role_filter}"
     elif weight_transfer_protocol != "ici":
         base_name = f"{base_name}-{weight_transfer_protocol}"
+    metadata: dict = {
+        # pod names add ~20 characters to this and must stay within 63
+        "generateName": f"miles-{re.sub('[^a-z0-9]+', '-', base_name.lower())[:24]}-",
+        "namespace": NAMESPACE,
+        "labels": {
+            "kueue.x-k8s.io/queue-name": queue,
+            # lets a cancelled run's cleanup step find its JobSets
+            "miles-ci-run": run_label,
+        },
+    }
+    if trainer_hosts > 1 and role_filter == "trainer":
+        # Pin all pods of a multi-host 2x2x2 slice into one GKE node pool so they share physical ICI.
+        metadata["annotations"] = {"alpha.jobset.sigs.k8s.io/exclusive-topology": "cloud.google.com/gke-nodepool"}
     return {
         "apiVersion": "jobset.x-k8s.io/v1alpha2",
         "kind": "JobSet",
-        "metadata": {
-            # pod names add ~20 characters to this and must stay within 63
-            "generateName": f"miles-{re.sub('[^a-z0-9]+', '-', base_name.lower())[:24]}-",
-            "namespace": NAMESPACE,
-            "labels": {
-                "kueue.x-k8s.io/queue-name": queue,
-                # lets a cancelled run's cleanup step find its JobSets
-                "miles-ci-run": run_label,
-            },
-        },
+        "metadata": metadata,
         "spec": {
             "ttlSecondsAfterFinished": 7200,
             "failurePolicy": {"maxRestarts": 0},
