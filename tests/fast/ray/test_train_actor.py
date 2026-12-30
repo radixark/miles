@@ -61,7 +61,12 @@ class TestConstructorSignature:
             train_actor.observers, "start_process", lambda *a, gpus, **kw: observed_gpus.append(list(gpus()))
         )
 
-        args = SimpleNamespace(update_weight_transfer_mode="disk-delta", trainer_model_id="actor")
+        args = SimpleNamespace(
+            update_weight_transfer_mode="disk-delta",
+            custom_weight_transfer_protocol_path=None,
+            colocate=False,
+            trainer_model_id="actor",
+        )
 
         # gpu_ids is required (no silent fallback to global rank).
         with pytest.raises(TypeError):
