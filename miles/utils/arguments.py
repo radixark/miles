@@ -2003,15 +2003,15 @@ def miles_validate_args(args):
             f"--sglang-ep-size equal to them, got {engine_size} devices per engine and --sglang-ep-size "
             f"{args.sglang_ep_size}; other expert splits would keep stale experts."
         )
-        # the gather needs an even expert split over the group, and one exchange every rank enters (not PP stages)
-        assert (
-            not num_experts
-            or shard_group == engine_size
-            or (num_experts % shard_group == 0 and args.pipeline_model_parallel_size == 1)
-        ), (
+        # every export splits the experts evenly over the shard group (the engine itself when the two coincide)
+        assert not num_experts or num_experts % shard_group == 0, (
             f"ICI weight transfer from an expert shard group of {shard_group} ranks to {engine_size}-device engines "
-            f"needs {num_experts} experts divisible by {shard_group} and --pipeline-model-parallel-size 1, got "
-            f"{args.pipeline_model_parallel_size}"
+            f"needs {num_experts} experts divisible by {shard_group}"
+        )
+        # the gather over a wider group is one exchange every rank enters, so no pipeline stages
+        assert not num_experts or shard_group == engine_size or args.pipeline_model_parallel_size == 1, (
+            f"ICI weight transfer from an expert shard group of {shard_group} ranks to {engine_size}-device engines "
+            f"needs --pipeline-model-parallel-size 1, got {args.pipeline_model_parallel_size}"
         )
 
     if args.update_weight_transfer_mode == "http-lora":

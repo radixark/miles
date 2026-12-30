@@ -525,6 +525,7 @@ def test_lora_defaults_are_the_values_torchtitan_honors(tmp_path, monkeypatch):
 
 _SHARD_GROUP = "trainer's expert shard group"
 _WIDE_GROUP = "experts divisible by"
+_NO_PP = "pipeline-model-parallel-size 1"
 
 
 @pytest.mark.parametrize(
@@ -539,8 +540,10 @@ _WIDE_GROUP = "experts divisible by"
         (6, 4, 1, 8, 1, _SHARD_GROUP),
         # a group wider than the engine needs the experts split evenly over it, and no PP
         (8, 2, 1, 12, 1, _WIDE_GROUP),
-        (8, 2, 1, 8, 2, _WIDE_GROUP),
-        (8, 8, 1, 12, 1, None),
+        (8, 2, 1, 8, 2, _NO_PP),
+        # the engine is the shard group: the export still needs an even expert split over it
+        (8, 8, 1, 12, 1, _WIDE_GROUP),
+        (8, 8, 1, 16, 1, None),
     ],
 )
 def test_ici_sends_moe_experts_only_to_engines_that_divide_the_expert_shard_group(
