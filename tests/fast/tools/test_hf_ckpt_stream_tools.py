@@ -27,10 +27,10 @@ def _serve_dir(root: Path, *, max_bytes_per_sec: float = 0.0):
         server.server_close()
 
 
-def _write_sharded_checkpoint(ckpt_dir: Path) -> dict[str, bytes]:
+def _write_sharded_checkpoint(ckpt_dir: Path, *, shard_one_tag: bytes = b"shard-one-payload") -> dict[str, bytes]:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     shards = {
-        "model-00001-of-00002.safetensors": b"shard-one-payload" * 1024,
+        "model-00001-of-00002.safetensors": shard_one_tag * 1024,
         "model-00002-of-00002.safetensors": b"shard-two-payload" * 512,
     }
     for name, payload in shards.items():
@@ -79,7 +79,7 @@ def test_pull_checkpoint_verifies_index_and_skips_matching_existing_files(tmp_pa
             assert (dst / name).read_bytes() == payload
         assert json.loads((dst / "config.json").read_text()) == {"architectures": ["TestForCausalLM"]}
 
-        # Remove source shard payload on disk would fail a re-fetch, proving matching size skips re-download.
+        # Re-pulling the same verified checkpoint skips already-downloaded files without rewriting them.
         mtime_before = (dst / "model-00001-of-00002.safetensors").stat().st_mtime_ns
         pull_checkpoint(f"{base_url}/hf_step_10", dst, workers=2)
         assert (dst / "model-00001-of-00002.safetensors").stat().st_mtime_ns == mtime_before
@@ -232,7 +232,14 @@ def test_pull_checkpoint_cancels_queued_shards_on_first_failure(
 
     attempted: list[str] = []
 
-    def failing_download(src_url: str, target: Path, expected_size: int, *, timeout_s: float = 900.0) -> None:
+    def failing_download(
+        src_url: str,
+        target: Path,
+        expected_size: int,
+        *,
+        expected_etag: str | None = None,
+        timeout_s: float = 900.0,
+    ) -> None:
         attempted.append(target.name)
         raise RuntimeError(f"boom on {target.name}")
 
@@ -298,3 +305,110 @@ def test_server_directory_listing_and_streaming_edge_cases(tmp_path: Path, monke
             body = resp.read()
             assert int(resp.headers["Content-Length"]) == 10
         assert body == b"0123456789"
+
+
+def test_pull_checkpoint_rejects_reusing_destination_for_different_or_changed_source(tmp_path: Path) -> None:
+    """Reusing a destination for another step or mutated source with identical shard sizes must fail loudly."""
+    src_root = tmp_path / "src"
+    step1_shards = _write_sharded_checkpoint(src_root / "hf_step_10", shard_one_tag=b"step1-one-payload")
+    step2_shards = _write_sharded_checkpoint(src_root / "hf_step_20", shard_one_tag=b"step2-one-payload")
+    assert len(step1_shards["model-00001-of-00002.safetensors"]) == len(
+        step2_shards["model-00001-of-00002.safetensors"]
+    )
+    assert step1_shards["model-00001-of-00002.safetensors"] != step2_shards["model-00001-of-00002.safetensors"]
+
+    dst = tmp_path / "dst"
+    latest_link = src_root / "latest"
+    latest_link.symlink_to(src_root / "hf_step_10")
+
+    with _serve_dir(src_root) as base_url:
+        # 1. Different source URL with identical shard filenames and byte sizes must be rejected.
+        pull_checkpoint(f"{base_url}/hf_step_10", dst, workers=2)
+        with pytest.raises(RuntimeError, match="already belongs to source"):
+            pull_checkpoint(f"{base_url}/hf_step_20", dst, workers=2)
+        assert (dst / "model-00001-of-00002.safetensors").read_bytes() == step1_shards[
+            "model-00001-of-00002.safetensors"
+        ]
+
+        # 2. Same source URL whose underlying checkpoint files changed (same filenames & sizes) must be rejected.
+        dst_latest = tmp_path / "dst_latest"
+        pull_checkpoint(f"{base_url}/latest", dst_latest, workers=2)
+        latest_link.unlink()
+        latest_link.symlink_to(src_root / "hf_step_20")
+        with pytest.raises(RuntimeError, match="checkpoint identity"):
+            pull_checkpoint(f"{base_url}/latest", dst_latest, workers=2)
+
+        # 3. Pre-existing non-empty destination without a pull manifest must be rejected rather than skipped.
+        dst_unverified = tmp_path / "dst_unverified"
+        dst_unverified.mkdir()
+        (dst_unverified / "model-00001-of-00002.safetensors").write_bytes(
+            step1_shards["model-00001-of-00002.safetensors"]
+        )
+        with pytest.raises(RuntimeError, match="non-empty without"):
+            pull_checkpoint(f"{base_url}/hf_step_20", dst_unverified, workers=2)
+
+
+def test_pull_checkpoint_resumes_verified_partial_pull_and_rejects_mid_pull_etag_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interrupted pull of the same checkpoint skips verified files on resume; mid-pull ETag drift fails cleanly."""
+    import tools.pull_hf_ckpt as pull_mod
+
+    src_root = tmp_path / "src"
+    shards = _write_sharded_checkpoint(src_root / "hf_step_10")
+    dst = tmp_path / "dst"
+    real_download = pull_mod.download_file
+
+    with _serve_dir(src_root) as base_url:
+        # Fail only on shard 2 during the first pull so shard 1 is recorded in the manifest.
+        def fail_shard_two(
+            src_url: str,
+            target: Path,
+            expected_size: int,
+            *,
+            expected_etag: str | None = None,
+            timeout_s: float = 900.0,
+        ) -> None:
+            if target.name == "model-00002-of-00002.safetensors":
+                raise RuntimeError("transient error on shard 2")
+            real_download(src_url, target, expected_size, expected_etag=expected_etag, timeout_s=timeout_s)
+
+        monkeypatch.setattr(pull_mod, "download_file", fail_shard_two)
+        with pytest.raises(RuntimeError, match="transient error on shard 2"):
+            pull_checkpoint(f"{base_url}/hf_step_10", dst, workers=1)
+        assert (dst / "model-00001-of-00002.safetensors").is_file()
+        assert not (dst / "model-00002-of-00002.safetensors").exists()
+
+        # Resuming the same source must skip shard 1 and only fetch remaining files.
+        fetched: list[str] = []
+
+        def spy_download(
+            src_url: str,
+            target: Path,
+            expected_size: int,
+            *,
+            expected_etag: str | None = None,
+            timeout_s: float = 900.0,
+        ) -> None:
+            fetched.append(target.name)
+            real_download(src_url, target, expected_size, expected_etag=expected_etag, timeout_s=timeout_s)
+
+        monkeypatch.setattr(pull_mod, "download_file", spy_download)
+        pull_checkpoint(f"{base_url}/hf_step_10", dst, workers=1)
+        assert "model-00001-of-00002.safetensors" not in fetched
+        assert "model-00002-of-00002.safetensors" in fetched
+        for name, payload in shards.items():
+            assert (dst / name).read_bytes() == payload
+
+        # Mid-pull source swap detected via ETag mismatch must fail and clean up staging file.
+        etag_dst = tmp_path / "etag_dst" / "model-00001-of-00002.safetensors"
+        etag_dst.parent.mkdir()
+        with pytest.raises(RuntimeError, match="Source identity mismatch"):
+            real_download(
+                f"{base_url}/hf_step_10/model-00001-of-00002.safetensors",
+                etag_dst,
+                len(shards["model-00001-of-00002.safetensors"]),
+                expected_etag='"stale-etag"',
+            )
+        assert not etag_dst.exists()
+        assert list(etag_dst.parent.iterdir()) == []

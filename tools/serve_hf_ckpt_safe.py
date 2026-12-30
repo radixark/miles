@@ -44,6 +44,10 @@ def _drop_page_cache(fd: int, offset: int, nbytes: int) -> None:
         os.posix_fadvise(fd, offset, nbytes, os.POSIX_FADV_DONTNEED)
 
 
+def _stat_etag(file_stat: os.stat_result) -> str:
+    return f'"{file_stat.st_dev:x}-{file_stat.st_ino:x}-{file_stat.st_size:x}-{file_stat.st_mtime_ns:x}"'
+
+
 def make_handler(root: Path, max_bytes_per_sec: float) -> type[BaseHTTPRequestHandler]:
     resolved_root = root.resolve()
 
@@ -84,6 +88,10 @@ def make_handler(root: Path, max_bytes_per_sec: float) -> type[BaseHTTPRequestHa
                             "name": entry.name,
                             "is_dir": stat.S_ISDIR(entry_stat.st_mode),
                             "size": entry_stat.st_size,
+                            "mtime_ns": entry_stat.st_mtime_ns,
+                            "ino": entry_stat.st_ino,
+                            "dev": entry_stat.st_dev,
+                            "etag": _stat_etag(entry_stat),
                         }
                     )
                 body = json.dumps({"entries": entries}).encode()
@@ -112,6 +120,7 @@ def make_handler(root: Path, max_bytes_per_sec: float) -> type[BaseHTTPRequestHa
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(size))
+                self.send_header("ETag", _stat_etag(file_stat))
                 self.end_headers()
 
                 if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_SEQUENTIAL"):
