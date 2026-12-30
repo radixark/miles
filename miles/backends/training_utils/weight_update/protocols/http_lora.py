@@ -34,6 +34,7 @@ from miles.backends.training_utils.weight_update.session import (
     set_weight_version,
 )
 from miles.utils import async_utils
+from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.function_registry import load_function
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, build_lora_config, save_adapter_to_disk
 
@@ -115,7 +116,8 @@ class UpdateWeightHttpLoraPath(WeightTransferProtocol):
         start = time.perf_counter()
         adapter_dir = self._write_adapter(adapter, weight_version)
         if self._post_write_hook is not None:
-            self._post_write_hook(self.args, adapter_dir, engines)
+            fn_args = compute_custom_function_config(self.args, self.args.custom_update_weight_post_write_path)
+            self._post_write_hook(fn_args, adapter_dir, engines)
         write_s = time.perf_counter() - start
 
         cell_updaters = list(self.cell_updaters_of_cell_id.values())

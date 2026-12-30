@@ -5,6 +5,7 @@ import json
 import os
 import pickle
 from argparse import Namespace
+from collections.abc import Callable
 from unittest.mock import patch
 
 import httpx
@@ -18,6 +19,10 @@ from miles.backends.training_utils.weight_update.protocols.http_lora import (
     UpdateWeightHttpLoraPath,
     UpdateWeightHttpLoraTensors,
 )
+from miles.utils.args.custom_function import CustomFunctionConfig, resolve_custom_function_configs
+from miles.utils.args.custom_view import ImmutableNamespace
+from miles.utils.args.schema import BaseConfig
+from miles.utils.function_registry import function_registry
 from miles.utils.lora.utils import LORA_ADAPTER_NAME
 
 _MODULE = "miles.backends.training_utils.weight_update.protocols.http_lora"
@@ -210,6 +215,52 @@ def test_path_mode_keeps_the_newest_versions_of_this_run_only(tmp_path):
     own_versions = sorted(name for name in os.listdir(tmp_path) if protocol._run_tag in name)
     assert [name.rsplit("_v", 1)[1] for name in own_versions] == ["3", "4", "5"]
     assert os.path.isdir(tmp_path / f"{LORA_ADAPTER_NAME}_19990101-000000_v30")
+
+
+class _PublishConfig(BaseConfig):
+    publish_bucket: str = "default"
+
+
+class _HookRunConfig(BaseConfig):
+    custom_update_weight_post_write_path: CustomFunctionConfig | None
+
+
+def _connect_with_hook(args: Namespace, hook: Callable, engines: list) -> UpdateWeightHttpLoraPath:
+    args.custom_update_weight_post_write_path = "test_http_lora.hook"
+    with function_registry.temporary("test_http_lora.hook", hook):
+        resolve_custom_function_configs(args, config_class=_HookRunConfig)
+        return _connect(ImmutableNamespace(**vars(args)), engines)
+
+
+def test_the_post_write_hook_reads_its_own_flag_and_sees_the_staged_adapter_before_any_load(tmp_path):
+    engines = [_FakeEngine("http://a:1"), _FakeEngine("http://b:1")]
+    seen = []
+
+    def publish(args, adapter_dir, rollout_engines):
+        assert sorted(os.listdir(adapter_dir)) == ["adapter_config.json", "adapter_model.safetensors"]
+        assert [engine.calls for engine in engines] == [[], []]
+        seen.append((args.publish_bucket, adapter_dir, rollout_engines))
+
+    publish.config_class = _PublishConfig
+    protocol = _connect_with_hook(_make_args(tmp_path, publish_bucket="s3://adapters"), publish, engines)
+    assert "publish_bucket" not in dict(protocol.args)
+
+    _sync(protocol, 1)
+
+    assert seen == [("s3://adapters", engines[0].served[LORA_ADAPTER_NAME], engines)]
+
+
+def test_a_post_write_hook_without_a_config_class_reads_the_run_args(tmp_path):
+    engine = _FakeEngine()
+    seen = []
+
+    def publish(args, adapter_dir, rollout_engines):
+        seen.append((args.update_weight_disk_dir, args.lora_rank))
+
+    _sync(_connect_with_hook(_make_args(tmp_path), publish, [engine]), 1)
+
+    assert seen == [(str(tmp_path), 16)]
+    assert _served_path(engine).endswith("_v1")
 
 
 def _tensors_args(tmp_path) -> Namespace:
