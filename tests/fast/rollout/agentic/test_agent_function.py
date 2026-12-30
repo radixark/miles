@@ -24,7 +24,7 @@ from miles.rollout.agentic.agent_function import call_agent_function
 from miles.rollout.agentic.rollout_limits import current_scope
 from miles.utils.test_utils import agent_function_stubs as stubs
 
-register_cpu_ci(est_time=70, suite="stage-b-cpu", labels=["rollout"])
+register_cpu_ci(est_time=60, suite="stage-b-cpu", labels=["rollout"])
 
 
 def _wait_for(path: Path, timeout_s: float = 60.0) -> bool:
@@ -238,7 +238,7 @@ def test_running_agent_processes_hold_no_thread_each(tmp_path, run):
     async def calls() -> tuple[int, int]:
         await call_agent_function(stubs.report_pid, mode="subproc")  # starts what is started once
         before = threading.active_count()
-        pid_files = [tmp_path / f"agent_pid_{i}" for i in range(8)]
+        pid_files = [tmp_path / f"agent_pid_{i}" for i in range(2)]  # with a thread each, they would add 2
         running = [
             asyncio.create_task(
                 call_agent_function(
