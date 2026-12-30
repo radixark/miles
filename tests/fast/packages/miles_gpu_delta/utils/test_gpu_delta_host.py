@@ -169,7 +169,7 @@ class FakeHostMapping:
         self.mapping = None
 
 
-class InlineHostArena:
+class InlineCpuWorker:
     """Use the real CPU builder for deterministic unit fault injection."""
 
     def __init__(self, directory, pool):
@@ -228,7 +228,7 @@ class TestHostSnapshot(unittest.TestCase):
         for replacement in (
             patch.object(host, "_cache_base", return_value=self.cache),
             patch.object(worker, "_CAPACITY_ALIGNMENT", 1024),
-            patch.object(host, "HostArena", side_effect=lambda directory: InlineHostArena(directory, self.pool)),
+            patch.object(host, "CpuWorker", side_effect=lambda directory: InlineCpuWorker(directory, self.pool)),
             patch.object(host, "HostAllocation", FakeHostAllocation),
             patch.object(host, "HostMapping", FakeHostMapping),
             patch("torch.cuda.set_device"),
@@ -1263,7 +1263,7 @@ runpy.run_path(entry, run_name='__main__')
 
     monkeypatch.setattr(host.subprocess, "Popen", launch)
     namespace = {"participants": shared_participants()}
-    client = host.HostArena(cache)
+    client = host.CpuWorker(cache)
     previous, identities, metrics_by_version = None, [], []
     try:
         for version in (1, 2):
