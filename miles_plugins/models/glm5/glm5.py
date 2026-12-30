@@ -233,7 +233,7 @@ class DSAMultiLatentAttention(Attention):
             inference_context=inference_context,
         )
 
-        def fused_select_topk(index_q, index_k, w, starts, ends, block_size=8192):
+        def fused_select_topk(index_q, index_k, w, starts, ends, block_size=4096):
             seq_len = index_q.shape[0]
             # replay records one topk tensor per layer-forward; don't split it
             if indexer_replay_manager.enabled:
