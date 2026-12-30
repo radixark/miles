@@ -19,6 +19,7 @@ from miles.backends.megatron_utils.lora.native.spec.attention import (
     InklingAttentionSpec,
     KimiK3AttentionSpec,
     MLAAttentionSpec,
+    Step5AttentionSpec,
 )
 from miles.backends.megatron_utils.lora.native.spec.base import FixedTargets, LoRAArchSpec
 from miles.backends.megatron_utils.lora.native.spec.gdn import Qwen35GDNSpec, ReplicatedGDNSpec
@@ -126,6 +127,26 @@ def _kimi_k3_arch_spec() -> LoRAArchSpec:
     )
 
 
+class Step5MLPSpec(SplitGateUpMLPSpec):
+    hf_block_pattern = r"(?:mlp|share_expert)"
+
+
+class Step5ExpertsSpec(GroupedExpertsSpec):
+    gate_up_hf_leaves = ("gate_proj", "up_proj")
+    down_hf_leaf = "down_proj"
+    hf_block_pattern = r"moe\.experts\.(?:\d+|\*)"
+
+
+def _step5_arch_spec() -> LoRAArchSpec:
+    attention = Step5AttentionSpec()
+    return LoRAArchSpec(
+        name=attention.name,
+        attention=attention,
+        mlp=Step5MLPSpec(),
+        experts=Step5ExpertsSpec(),
+    )
+
+
 def _ergo_arch_spec() -> LoRAArchSpec:
     attention = ErgoAttentionSpec()
     return LoRAArchSpec(
@@ -225,6 +246,8 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "kimi_k25": mla,
         "joyai_llm_flash": mla,
         "kimi_k3": _kimi_k3_arch_spec(),
+        # also step5_vl, whose text config is step5
+        "step5": _step5_arch_spec(),
         # K3.1 adds a frozen DSA indexer; the adapted projections are K3's
         "kimi_k31": _kimi_k3_arch_spec(),
         "ergo": _ergo_arch_spec(),
@@ -296,7 +319,10 @@ def resolve_adapter_targets(
         f"--target-modules {attention_target_modules_csv(hf_config)}) or use --megatron-to-hf-mode bridge."
     )
     _assert_shared_expert_up_proj_has_gate_proj(selected or hf_targets)
-    _assert_expert_targets(spec, selected=selected or hf_targets, hf_targets=hf_targets)
+    if isinstance(spec.experts, Step5ExpertsSpec):
+        _assert_step5_expert_selection(spec, hf_targets)
+    else:
+        _assert_expert_targets(spec, selected=selected or hf_targets, hf_targets=hf_targets)
     served = (
         hf_targets
         if spec.linear_attention is None
@@ -405,6 +431,28 @@ def _assert_shared_expert_up_proj_has_gate_proj(hf_targets: list[str]) -> None:
     assert (
         not lone_up_projs
     ), f"native LoRA needs gate_proj selected with {lone_up_projs}: SGLang drops a shared expert's lone up_proj"
+
+
+def _assert_step5_expert_selection(spec: LoRAArchSpec, hf_targets: list[str]) -> None:
+    """Shared-outer adapters cover every expert and both halves of each selected fused gate/up host."""
+    if spec.experts is None:
+        return
+    selected_by_block: dict[str, set[str]] = {}
+    for target in hf_targets:
+        if not spec.adapts_experts(target):
+            continue
+        block, _, leaf = target.rpartition(".")
+        assert block.rpartition(".")[2] == "*", (
+            f"native {spec.name} shared-outer LoRA covers all routed experts; "
+            f"replace the expert index in {target!r} with '*' or exclude routed experts"
+        )
+        selected_by_block.setdefault(block, set()).add(leaf)
+    fc1_leaves = set(spec.experts.gate_up_hf_leaves)
+    for block, selected in selected_by_block.items():
+        assert not (selected & fc1_leaves) or fc1_leaves <= selected, (
+            f"native {spec.name} LoRA adapts {block}'s {sorted(fc1_leaves)} as one fused host; "
+            f"select both or neither (selected {sorted(selected)})"
+        )
 
 
 def attention_target_modules_csv(hf_config: dict) -> str:

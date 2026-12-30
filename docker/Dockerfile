@@ -114,6 +114,7 @@ RUN pip install -v --no-deps --no-build-isolation "git+https://github.com/QwenLM
 # lspci, which a build host does not have, hence pciutils and the explicit target. Its setup.py
 # also stamps the wall clock into the version, so metadata and wheel builds that straddle a
 # second boundary disagree and pip rejects the wheel; pin the stamp for a deterministic version.
+ARG MAX_JOBS
 # Retry the two network reads once without repeating the build or changing either revision.
 RUN retry_once() { "$@" || { sleep 10 && "$@"; }; } && \
     apt-get update && apt-get install -y --no-install-recommends pciutils && rm -rf /var/lib/apt/lists/* && \

@@ -132,6 +132,8 @@ def test_native_model_coverage():
         "inkling_model",
         "inkling_mm_model",
         "inkling_text",
+        "step5",
+        "step5_vl",
         "inkling2",
         "inkling2_mm_model",
         "qwen4_moe",

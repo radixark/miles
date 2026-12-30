@@ -2823,6 +2823,9 @@ def hf_validate_args(args, hf_config):
     model_name = (args.model_name or "").lower().replace("-", "").replace("_", "")
     if (hf_config.model_type == "deepseek_v4" or "deepseekv4" in model_name) and args.context_parallel_size > 1:
         assert args.allgather_cp, "zigzag CP is not supported for DeepSeek V4."
+    # Step5 rollouts serve FP8 experts to a BF16 trainer, whose own routing diverges from the rollout's.
+    if hf_config.model_type == "step5":
+        assert args.use_rollout_routing_replay, "Step5 trains only with --use-rollout-routing-replay."
     if ("deepseek_v41" in hf_config.model_type or "deepseekv41" in model_name) and args.qkv_format == "thd":
         # One indexer replay entry covers a micro-batch's rows, while the attention selects each sample packed into
         # a THD micro-batch on its own.
@@ -2867,6 +2870,9 @@ def hf_validate_args(args, hf_config):
         if hasattr(
             hf_config, hf_config_name
         ):  # config-access-exempt: attribute selected at runtime from hf_config_name
+            if hf_config_name == "rope_theta" and isinstance(hf_config.rope_theta, list):
+                # Step5 validates its per-layer values in the model spec.
+                continue
             if not compare_fn(
                 getattr(hf_config, hf_config_name), getattr(args, megatron_config_name)
             ):  # config-access-exempt: attribute selected at runtime from hf_config_name; attribute selected at runtime from megatron_config_name

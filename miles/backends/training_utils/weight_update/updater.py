@@ -269,7 +269,7 @@ class WeightUpdater:
             pbar = tqdm(desc=f"[{protocol.group_name}] Update weights", total=0) if protocol.is_sender else None
             for index, bucket in enumerate(
                 self._hf_weight_iterator.iter_hf_weights(
-                    self.weights_getter(),
+                    self.weights_getter() if sync_base else None,
                     include_base=sync_base,
                     adapters=adapters,
                     # an hf export needs the converted tensors on every rank, not only on the senders

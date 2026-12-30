@@ -63,9 +63,9 @@ same declaration drives attachment, HF export/import, and SGLang serving targets
 The spec is selected from the checkpoint's `model_type`.
 
 Adapters cover attention projections (GQA Q/K/V/O, MLA Q-A/Q-B/KV-A/KV-B/O), dense
-MLPs, and shared experts. Routed experts carry shared-outer adapters on Inkling, Kimi K3,
+MLPs, and shared experts. Step5 keeps the head gate frozen and adapts Q/K/V/O, dense MLPs and the shared expert. Routed experts carry shared-outer adapters on Inkling, Step5, Kimi K3,
 Qwen3.5/3.6 MoE, GLM-5.3-Flash and DeepSeek-V4.1; selecting them requires `--experts-shared-outer-loras`. The output head (`lm_head`, the
-`unembed` group) is adaptable on every family except Kimi K3, GLM-5.3-Flash and DeepSeek-V4.1; on a
+`unembed` group) is adaptable on every family except Step5, Kimi K3, GLM-5.3-Flash and DeepSeek-V4.1; on a
 tied-embedding model it gets its own adapter and the input embedding is unchanged, as with official
 Tinker's unembed. A selected head needs `--vocab-size`, and is refused with `--enable-mtp-training` and, on a
 tied-embedding model, with `--save-hf` or eval snapshots (a merged tied head would change the input embedding).
@@ -98,6 +98,7 @@ full-scale experiment evidence. It is not an exhaustive model whitelist.
 | Bridge | GLM-5 / 5.1 / 5.2 744B-A40B | MoE + MLA + DSA | [GLM-5.1 launcher](https://github.com/radixark/miles/blob/main/scripts/run_glm5_1_744b_a40b_lora.py), [GLM-5.2 launcher](https://github.com/radixark/miles/blob/main/scripts/run_glm5_2_744b_a40b_lora.py) | CI covers reduced 6-layer / 5-layer checkpoints; historical full-744B results are described below. The default targets leave `kv_b_proj` frozen: SGLang's DSA prefill cannot serve its adapter. |
 | Bridge | Qwen3.5 / Qwen3.6 35B-A3B | Hybrid GDN + MoE | [Launcher](https://github.com/radixark/miles/blob/main/scripts/run_qwen3_5_35b_a3b_lora.py), [Qwen3.5 E2E](https://github.com/radixark/miles/blob/main/tests/e2e/megatron/test_qwen3_5_35b_a3b_lora_ci.py) | Uses explicit wildcard targets to exclude MTP and vision modules. |
 | Native / raw | Inkling / Inkling-Small | Native multimodal MoE | [Launcher](https://github.com/radixark/miles/blob/main/scripts/run_inkling.py), [Inkling-Small 6-layer E2E](https://github.com/radixark/miles/blob/main/tests/e2e/megatron/model_scripts/test_inkling_small_6layer_lora_ci.py) | Larger profiles are launcher/experiment evidence rather than LoRA CI. |
+| Native / raw | Step-5-Preview (5-layer slice) | Gated GQA + DSA MoE | [Recipe](/models/stepfun/step5#55-lora), 8×H200 rollout/train parity | Attention, dense, shared-expert and shared-outer routed-expert adapters; the head-wise gate stays frozen. |
 | Native / raw | Qwen3 0.6B, Qwen3.5-35B-A3B | Dense GQA; gated-GQA + GDN hybrid MoE | [Launcher](https://github.com/radixark/miles/blob/main/examples/lora/run_qwen3_lora_native.py), [Qwen3 0.6B E2E](https://github.com/radixark/miles/blob/main/tests/e2e/megatron/model_scripts/test_qwen3_0_6b_lora_native_ci.py), [Qwen3.5 E2E](https://github.com/radixark/miles/blob/main/tests/e2e/megatron/model_scripts/test_qwen3_5_35b_a3b_lora_native_ci.py) | E2E targets attention, including the Qwen3.5 GDN projections (+ dense/shared MLP). The MoE's routed experts (`experts.gate_up_proj`, `experts.down_proj`) train shared-outer (`--experts-shared-outer-loras`). |
 | Native / raw | GLM-4.7-Flash, GLM-5.2, Kimi K2.5 | MLA MoE | [Launcher](https://github.com/radixark/miles/blob/main/examples/lora/run_lora_native.py), [GLM-5.2 5-layer E2E](https://github.com/radixark/miles/blob/main/tests/e2e/megatron/model_scripts/test_glm5_2_5layer_lora_native_ci.py), [Kimi K2.5 2-layer E2E](https://github.com/radixark/miles/blob/main/tests/e2e/megatron/model_scripts/test_kimi_k25_2layer_lora_native_ci.py) | MLA attention adapters; routed experts require Bridge. |
 | Native / raw | GLM-5.3-Flash | Hybrid KDA + DSA MoE + mHC | [Launcher](https://github.com/radixark/miles/blob/main/scripts/run_glm5_3_flash_lora.py), [model page](/models/glm/glm5-3-flash) | KDA, DSA (except `kv_b_proj`) and dense/shared MLP adapters; the routed experts train shared-outer with `--experts-shared-outer-loras`, and the launcher leaves them out by default. Serving needs SGLang LoRA on the KDA projections. |
@@ -174,6 +175,7 @@ hybrid attention. Vision towers, routers, norms, and GDN convolutions are exclud
 | DeepSeek V3.2, GLM-5/5.1/5.2 | MLA + DSA indexer | Dense + routed + shared experts as configured | Attention + MLP, excluding indexer |
 | GLM-4 MoE | Q/K/V/O | Dense + routed + shared experts as configured | Attention + MLP |
 | Inkling | Q/K/V/R/O | Dense + packed routed + shared expert projections | Attention + MLP + output head |
+| Step5, text and multimodal | Q/K/V/O (head-wise gate excluded) | Dense + routed experts (`moe.experts.*`) + shared expert (`share_expert`) | Attention + MLP |
 
 `--target-modules` accepts comma-separated `attn`, `mlp`, and `unembed` groups,
 explicit HF targets, or a mix of both. Group names expand through the model's HF

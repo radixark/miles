@@ -64,8 +64,12 @@ class _ConversionConfig(
         return add_user_provided_function_arguments(parser, config_class=cls)
 
 
-def get_args() -> _ConversionConfig:
-    args = parse_args(extra_args_provider=_ConversionConfig.add_arguments)
+def get_args(extra_args_provider=None) -> _ConversionConfig:
+    def add_arguments(parser):
+        parser = _ConversionConfig.add_arguments(parser)
+        return extra_args_provider(parser) if extra_args_provider is not None else parser
+
+    args = parse_args(extra_args_provider=add_arguments)
     args.multi_lora_n_adapters = 0
     args = set_default_megatron_args(args)
 

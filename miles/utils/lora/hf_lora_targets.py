@@ -292,6 +292,18 @@ def _inkling_targets(config):
     return attention, tuple(mlp)
 
 
+def _step5_targets(config):
+    # The converter names routed expert E moe.experts.E.*; the shared expert is share_expert.
+    num_moe_layers = len(config["moe_layer_list"])
+    mlp = []
+    if num_moe_layers < config["num_hidden_layers"]:
+        mlp.extend(_DENSE_MLP)
+    if num_moe_layers:
+        mlp.extend(_prefix_paths("moe.experts.*", "gate_proj", "up_proj", "down_proj"))
+        mlp.extend(_prefix_paths("share_expert", "gate_proj", "up_proj", "down_proj"))
+    return _QKVO_ATTENTION, tuple(mlp)
+
+
 def _ergo_targets(config):
     # the leading dense FFN has no adapter; routed experts are named stacked, one tensor per factor
     mlp = (
@@ -404,6 +416,8 @@ _HF_LORA_MODELS = {
         _glm5_next_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True
     ),
     "mimo_v2": _HfLoraModelSpec(_mimo_v2_targets),
+    "step5": _HfLoraModelSpec(_step5_targets),
+    "step5_vl": _HfLoraModelSpec(_step5_targets, unwrap_text_config=True),
     "ergo": _HfLoraModelSpec(_ergo_targets, unembed="output"),
     "beam": _HfLoraModelSpec(
         _beam_targets,

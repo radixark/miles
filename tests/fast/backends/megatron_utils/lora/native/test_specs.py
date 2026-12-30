@@ -358,6 +358,19 @@ def test_native_run_contract_accepts_merged_export_without_a_tied_head(tmp_path)
     )
 
 
+def test_expert_tp_matters_only_when_the_routed_experts_are_targets(tmp_path):
+    """Step5 selects its targets: frozen routed experts may shard by expert TP, adapted ones may not."""
+    frozen = ["model.layers.*.share_expert.gate_proj", "model.layers.*.share_expert.up_proj"]
+    validate_native_lora_args(
+        _native_run_args(tmp_path, "step5", expert_tensor_parallel_size=2, hf_lora_targets=frozen), hf_modules=[]
+    )
+    routed = [*frozen, "model.layers.*.moe.experts.*.down_proj"]
+    with pytest.raises(AssertionError, match="expert-tensor-parallel-size"):
+        validate_native_lora_args(
+            _native_run_args(tmp_path, "step5", expert_tensor_parallel_size=2, hf_lora_targets=routed), hf_modules=[]
+        )
+
+
 def test_inkling_head_export_rows_follow_sglangs_served_vocab(tmp_path):
     """A missing or unreadable config must fail, not export the padded head SGLang cannot load."""
     from miles.backends.megatron_utils.lora.native.spec.lm_head import _read_unpadded_vocab_size
