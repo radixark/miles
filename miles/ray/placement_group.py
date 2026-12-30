@@ -760,10 +760,12 @@ async def finish_coordinated_weight_update(
         notify_rollout_version=notify_rollout_version,
     )
     if pending.staged_weights.skip_d2h and publish_metrics and pending.rollout_id is not None:
+        # The trainer drains this update's staging metrics in train(k + 1). Use the same
+        # rollout index before converting to train steps, leaving step 0 for the startup sync.
         _log_overlapped_publish_metrics(
             args,
             publish_metrics,
-            rollout_id=pending.rollout_id,
+            rollout_id=pending.rollout_id + 1,
             trainer_model_id=pending.trainer_model_id,
         )
     return committed_version

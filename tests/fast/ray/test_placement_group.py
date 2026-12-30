@@ -2355,8 +2355,12 @@ class TestCoordinatedWeightUpdate:
         assert pending.staged_weights.skip_d2h is False
 
     @pytest.mark.parametrize("tracking_raises", [False, True])
+    @pytest.mark.parametrize(
+        ("rollout_id", "use_train_step", "expected_step"),
+        [(0, False, 1), (1, False, 2), (5, True, 12)],
+    )
     async def test_overlapped_update_logs_publish_metrics_after_commit(
-        self, monkeypatch, tracking_raises: bool
+        self, monkeypatch, tracking_raises: bool, rollout_id: int, use_train_step: bool, expected_step: int
     ) -> None:
         from miles.ray import placement_group as pg_mod
 
@@ -2401,11 +2405,17 @@ class TestCoordinatedWeightUpdate:
             abort_update_weights=AsyncMock(),
         )
 
+        args = self._args(
+            wandb_always_use_train_step=use_train_step,
+            rollout_batch_size=4,
+            n_samples_per_prompt=2,
+            global_batch_size=4,
+        )
         pending = await pg_mod.start_coordinated_weight_update(
-            self._args(), actor, inference, coordinator=coordinator, rollout_id=5, allow_overlap=True
+            args, actor, inference, coordinator=coordinator, rollout_id=rollout_id, allow_overlap=True
         )
         version = await pg_mod.finish_coordinated_weight_update(
-            self._args(),
+            args,
             actor,
             MagicMock(set_weight_version=AsyncMock()),
             inference,
@@ -2415,7 +2425,8 @@ class TestCoordinatedWeightUpdate:
         )
         assert version == 2
         assert events == ["commit", "log"]
-        assert logged == [(dict(publish_metrics) | {"rollout/step": 5}, "rollout/step")]
+        # The trainer drains staging metrics on the next rollout. Step 0 belongs to the startup sync.
+        assert logged == [(dict(publish_metrics) | {"rollout/step": expected_step}, "rollout/step")]
         inference.abort_update_weights.assert_not_awaited()
 
     async def test_overlapped_update_does_not_log_metrics_on_commit_failure_or_blocking(self, monkeypatch) -> None:
