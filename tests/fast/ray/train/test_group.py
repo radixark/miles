@@ -2275,6 +2275,22 @@ class TestWeightUpdateResultEvent:
         with pytest.raises(RuntimeError, match="cannot run wait_pending_weight_update while train is in flight"):
             await group.wait_pending_weight_update()
 
+    async def test_wait_pending_weight_update_is_noop_when_nothing_is_pending(self):
+        """With no tracked pending update, wait_pending_weight_update issues no RPC."""
+        group = TrainerController.__new__(TrainerController)
+        group.args = _make_broadcast_args()
+        group._trainer_id = "trainer-0"
+        group._active_collective_op = None
+        group._pending_weight_update_cell = None
+        group._pending_weight_update_event_payload = None
+        group._execute_first_alive = AsyncMock()
+        group._execute_on = AsyncMock()
+
+        await group.wait_pending_weight_update()
+
+        group._execute_first_alive.assert_not_awaited()
+        group._execute_on.assert_not_awaited()
+
     async def test_reloading_the_trainer_state_starts_a_new_lineage(self, _event_log_dir: Path):
         """A load_state rewinds the weights, so later results must not share the earlier lineage."""
         info = _make_engines(1)

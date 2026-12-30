@@ -200,13 +200,13 @@ class TorchNativeTrainRayActor(TrainRayActor):
         pending_verify, self._pending_verify_version = self._pending_verify_version, None
         pending_update, self._pending_update = self._pending_update, None
         self.weight_updater.wait_pending_sync()
+        if pending_verify is not None and self.args.ci_test:
+            rollout_engines, weight_version = pending_verify
+            self.weight_updater.verify_engine_version(rollout_engines, weight_version=weight_version)
         if pending_update is not None:
             pending_version, pending_receipt = pending_update
             self._published_weight_version = pending_version
             self.weight_updater.protocol.record_candidate_receipt(pending_receipt)
-        if pending_verify is not None and self.args.ci_test:
-            rollout_engines, weight_version = pending_verify
-            self.weight_updater.verify_engine_version(rollout_engines, weight_version=weight_version)
 
     @timer
     def sleep(self) -> None:
@@ -485,28 +485,36 @@ class TorchNativeTrainRayActor(TrainRayActor):
         print_memory("before update_weights")
         version = self._published_weight_version
         published_receipt = None
-        if self.weight_updater.update_weights(
+        updated = self.weight_updater.update_weights(
             weight_version=version + 1, export_dir=export_dir, kv_offloaded_cell_ids=info.kv_offloaded_cell_ids
-        ):
+        )
+        has_pending_sync = self.weight_updater.has_pending_sync
+        if has_pending_sync:
+            protocol = self.weight_updater.protocol
+            assert protocol.supports_background_sync, (
+                f"{type(protocol).__name__} returned has_pending_sync=True without declaring "
+                "supports_background_sync=True."
+            )
+        if updated:
             version += 1
             published_receipt = self.weight_updater.protocol.make_receipt(
                 attempt_id=debug_weight_update_id,
                 weight_version=version,
                 snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
             )
-            if self.weight_updater.has_pending_sync:
+            if has_pending_sync:
                 # Commit the version and candidate receipt only once wait_pending_weight_update() succeeds.
                 self._pending_update = (version, published_receipt)
-            else:
-                self._published_weight_version = version
-                self.weight_updater.protocol.record_candidate_receipt(published_receipt)
         print_memory("after update_weights")
 
         if self.args.ci_test and version > 0:
-            if self.weight_updater.has_pending_sync:
+            if has_pending_sync:
                 self._pending_verify_version = (info.rollout_engines, version)
             else:
                 self.weight_updater.verify_engine_version(info.rollout_engines, weight_version=version)
+        if updated and not has_pending_sync:
+            self._published_weight_version = version
+            self.weight_updater.protocol.record_candidate_receipt(published_receipt)
         # only a colocated engine, which onloads its KV cache next, needs the memory the sync left cached
         if self.args.colocate:
             clear_memory()
@@ -514,7 +522,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             weight_version=version,
             failed_cell_ids=(),
             published_receipt=published_receipt,
-            pending_weight_update=self.weight_updater.has_pending_sync,
+            pending_weight_update=has_pending_sync,
         )
 
 

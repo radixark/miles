@@ -574,22 +574,19 @@ class TrainerController:
 
     async def wait_pending_weight_update(self) -> None:
         """Wait until any background weight transfer launched by update_weights settles."""
-        if not get_weight_transfer_protocol_class(self.args).supports_background_sync:
-            return
-        cell, self._pending_weight_update_cell = self._pending_weight_update_cell, None
-        event_payload, self._pending_weight_update_event_payload = self._pending_weight_update_event_payload, None
-        if cell is None:
-            await self._execute_first_alive("wait_pending_weight_update", timeout=self.args.update_weights_timeout)
-            return
-        if not (cell.is_alive and self._cells_by_id.get(cell.cell_id) is cell):
-            raise RuntimeError(
-                f"trainer {self._trainer_id}: cell {cell.cell_id} died before its pending background weight update "
-                "settled"
-            )
         with self._exclusive_collective_op("wait_pending_weight_update"):
+            cell, self._pending_weight_update_cell = self._pending_weight_update_cell, None
+            event_payload, self._pending_weight_update_event_payload = self._pending_weight_update_event_payload, None
+            if cell is None:
+                return
+            if not (cell.is_alive and self._cells_by_id.get(cell.cell_id) is cell):
+                raise RuntimeError(
+                    f"trainer {self._trainer_id}: cell {cell.cell_id} died before its pending background weight "
+                    "update settled"
+                )
             await self._execute_on(cell, "wait_pending_weight_update", timeout=self.args.update_weights_timeout)
-        if event_payload is not None and is_event_logger_initialized():
-            get_event_logger().log(WeightUpdateResultEvent, event_payload)
+            if event_payload is not None and is_event_logger_initialized():
+                get_event_logger().log(WeightUpdateResultEvent, event_payload)
 
     async def _update_weights_on_first_alive_cell(
         self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None

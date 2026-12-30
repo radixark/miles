@@ -4531,6 +4531,11 @@ class TestWeightTransferModeSelection:
         class LocalExpertProtocol(WeightTransferProtocol):
             yields_rank_local_experts = True
 
+        class ModelConfigProtocol(WeightTransferProtocol):
+            @classmethod
+            def validate_model_config(cls, args, model_config):
+                pass
+
         with function_registry.temporary("test:protocol", BgAndPartialProtocol):
             with pytest.raises(AssertionError, match="cannot combine supports_background_sync"):
                 miles_validate_args(self._parse_custom(["--train-backend", "torchtitan"]))
@@ -4543,6 +4548,11 @@ class TestWeightTransferModeSelection:
         with function_registry.temporary("test:protocol", LocalExpertProtocol):
             with pytest.raises(AssertionError, match="torchtitan weight iterator"):
                 miles_validate_args(self._parse_custom(["--train-backend", "fsdp"]))
+        with function_registry.temporary("test:protocol", ModelConfigProtocol):
+            for backend in ("megatron", "fsdp"):
+                with pytest.raises(AssertionError, match="overrides validate_model_config"):
+                    miles_validate_args(self._parse_custom(["--train-backend", backend]))
+            miles_validate_args(self._parse_custom(["--train-backend", "torchtitan"]))
 
     @pytest.mark.parametrize(
         "extra",
