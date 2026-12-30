@@ -441,7 +441,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         with agree_on_failure_context(context="[tpu-delta] check engine dtype"):
             if dist.get_rank() == 0:
                 _assert_engines_serve_bf16(
-                    self.cell_updaters_of_cell_id, require_fp8=self.args.titan_fp8_recipe is not None
+                    self.cell_updaters_of_cell_id, require_fp8=self.args.backend.titan_fp8_recipe is not None
                 )
 
     def shutdown(self) -> None:

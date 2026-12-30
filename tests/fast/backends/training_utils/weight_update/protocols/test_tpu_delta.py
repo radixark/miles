@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.request
 from argparse import Namespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -46,6 +47,8 @@ def _args(**overrides) -> Namespace:
         sglang_speculative_algorithm=None,
         enable_mtp_training=False,
         titan_fp8_recipe=None,
+        # the trainer's config keeps the torchtitan arguments on `backend`
+        backend=SimpleNamespace(titan_fp8_recipe=None),
         update_weight_engine_request_timeout=30.0,
         ft_components=(),
         tpu_sync_registration_timeout=10.0,
@@ -403,6 +406,28 @@ def test_gap_byteplane_fallbacks_and_bounds() -> None:
         gap_byteplane.encode_gap_byteplane_zstd(
             np.zeros((2, 4), dtype=np.uint8), np.zeros((2, 4), dtype=np.uint8), dtype_name="bfloat16"
         )
+
+
+@pytest.mark.parametrize("recipe", [None, "rowwise_with_gw_hp"])
+def test_connect_requires_fp8_engines_exactly_when_the_trainer_has_an_fp8_recipe(recipe) -> None:
+    """The recipe lives on the trainer config's `backend`, not at its top level."""
+    tcp, fake_engine_cls, _, _ = _start_loopback_receiver()
+    seen: dict = {}
+    try:
+        proto = UpdateWeightTpuDelta(_args(backend=SimpleNamespace(titan_fp8_recipe=recipe)))
+        with (
+            _single_rank_dist(),
+            patch.object(
+                proto_mod,
+                "_assert_engines_serve_bf16",
+                side_effect=lambda updaters, require_fp8=False: seen.update(require_fp8=require_fp8),
+            ),
+        ):
+            proto.connect([fake_engine_cls()], [1], [0], ["c0"], None, proto.required_placement, "all")
+    finally:
+        tcp.shutdown()
+        tcp.server_close()
+    assert seen == {"require_fp8": recipe is not None}
 
 
 def test_end_to_end_protocol_and_failure_recovery() -> None:
