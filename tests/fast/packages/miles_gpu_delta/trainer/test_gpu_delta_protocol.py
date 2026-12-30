@@ -1434,6 +1434,8 @@ def test_inplace_snapshot_overwrites_matrices_without_next_snapshot_and_recovers
     assert protocol._recovery_payload.raw["w"] == bytes(int(b) ^ int(t) for b, t in zip(raw_hf, step2_w, strict=True))
     assert set(protocol._next_snapshot) == {"w"}
     np.testing.assert_array_equal(protocol._snapshot["w"].numpy(), step2_w)
+
+
 def test_dsv41_release_delta_still_attempts_reverse_on_measurement_failure(monkeypatch):
     """If logprobs measurement fails after forward activation, reverse activation must still run."""
     import asyncio
@@ -1485,10 +1487,11 @@ def test_inplace_snapshot_bounds_incomplete_staging_on_reordered_partial_batches
     protocol._gpu_batch_names = [[f"b{i}_a", f"b{i}_b"] for i in range(10)]
     protocol._batch_by_name = {name: idx for idx, names in enumerate(protocol._gpu_batch_names) for name in names}
     protocol._batch_remaining = [2] * 10
-    protocol._snapshot = {name: torch.zeros(4, dtype=torch.uint8) for names in protocol._gpu_batch_names for name in names}
+    protocol._snapshot = {
+        name: torch.zeros(4, dtype=torch.uint8) for names in protocol._gpu_batch_names for name in names
+    }
     protocol._plan = {
-        name: {"name": name, "dtype": "U8", "shape": [4], "encoding": "xor_bytes"}
-        for name in protocol._snapshot
+        name: {"name": name, "dtype": "U8", "shape": [4], "encoding": "xor_bytes"} for name in protocol._snapshot
     }
     protocol._seen = set()
     protocol._capturing = False
@@ -1510,9 +1513,7 @@ def test_inplace_snapshot_bounds_incomplete_staging_on_reordered_partial_batches
     monkeypatch.setattr(torch.cuda, "stream", lambda s: s)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _s: None)
     orig_empty = torch.empty
-    monkeypatch.setattr(
-        torch, "empty", lambda *a, pin_memory=False, **kw: orig_empty(*a, **kw)
-    )
+    monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: orig_empty(*a, **kw))
 
     for i in range(10):
         protocol.send_bucket([(f"b{i}_a", torch.full((4,), i, dtype=torch.uint8))])

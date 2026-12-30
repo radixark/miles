@@ -193,7 +193,6 @@ async def _logprobs(client):
     return {"input": meta["input_token_logprobs"], "output": meta["output_token_logprobs"], "text": reply["text"]}
 
 
-
 async def _apply_measure_and_reverse(client, identities, publication, report):
     """Activate forward, measure logprobs, and always attempt reverse if forward activation succeeded."""
     started = time.monotonic()
