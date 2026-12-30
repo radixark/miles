@@ -48,6 +48,18 @@ class TestWhatARolloutHandsToTheDriver:
         with pytest.raises(ValidationError):
             RolloutDataPack(sample_indices=[0], data_reference=None)
 
+    def test_try_get_round_trips_none_and_store_pack(self):
+        """try_get crosses the same RPC boundary as get and must preserve both None and store references."""
+        serializer = collect_rpc_method_specs(RolloutExecutor)["try_get"].serializer
+        query = serializer.decode_query(serializer.encode_query({"rollout_id": 3, "weight_version": 4}))
+        assert query == {"rollout_id": 3, "trainer_model_id": None, "weight_version": 4}
+        assert serializer.decode_result(serializer.encode_result(None)) is None
+
+        pack = RolloutDataPack(sample_indices=[2], data_ref=_MooncakeStoreObjectRef(payload={"key": "store/9"}))
+        restored = serializer.decode_result(serializer.encode_result(pack))
+        assert isinstance(restored.data_ref, _MooncakeStoreObjectRef)
+        assert restored == pack
+
 
 class TestRolloutExecutorLifecycleRpc:
     async def test_load_restores_on_the_isolated_worker_event_loop(self, tmp_path: Path) -> None:

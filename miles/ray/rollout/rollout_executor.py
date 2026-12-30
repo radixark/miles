@@ -259,29 +259,26 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     # -------------------------- data generation -----------------------------
 
-    @event_logger_context(lambda _self, rollout_id, trainer_model_id=None: dict(rollout_id=rollout_id))
-    async def get(self, rollout_id: int, trainer_model_id: str | None = None) -> RolloutDataPack:
+    def _begin_rollout_get(self, *, rollout_id: int, trainer_model_id: str | None) -> None:
         self.last_get_rollout_id_of_model_id[trainer_model_id] = rollout_id
         self._unreleased_store_refs[rollout_id] = {}
         event_analyzer.run_sample_ownership_analysis(args=self.args)
-        replay = self._output_snapshotter.get(trainer_model_id=trainer_model_id, rollout_id=rollout_id)
-        if replay is None:
-            generated = await self._generate_rollout_data(rollout_id=rollout_id, trainer_model_id=trainer_model_id)
-            if generated is None:
-                return RolloutDataPack(empty_batch_timeout=True)
-            data, metadata = generated
-            # No await may sit between the generated batch arriving and its capture: a save in that window
-            self._output_snapshotter.capture(
-                trainer_model_id=trainer_model_id, rollout_id=rollout_id, data=data, metadata=metadata
-            )
-        else:
-            data, metadata = replay.data, replay.metadata
+
+    async def _pack_rollout_data(
+        self,
+        *,
+        rollout_id: int,
+        trainer_model_id: str | None,
+        data: list[Group],
+        metadata: dict[str, Any],
+        is_replay: bool,
+    ) -> RolloutDataPack:
         # The dp schedule and a custom convert may leave rows out of the train data: collect from the samples.
         self._unreleased_store_refs[rollout_id] = store_refs_of(data) | take_dropped_refs()
 
         # Per-model names like "rollout": multi-policy runs call get() concurrently and the put awaits.
         timer_prefix = "" if trainer_model_id is None else f"{trainer_model_id}/"
-        with SampleOwnershipRecorder.suppress_drop_logging() if replay is not None else nullcontext():
+        with SampleOwnershipRecorder.suppress_drop_logging() if is_replay else nullcontext():
             with timer(f"{timer_prefix}convert_train_data"):
                 train_data = convert_samples_to_train_data(
                     self.args,
@@ -305,6 +302,103 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                     )
             return RolloutDataPack(sample_indices=sample_indices, data_ref=data_ref)
 
+    @event_logger_context(lambda _self, rollout_id, trainer_model_id=None: dict(rollout_id=rollout_id))
+    async def get(self, rollout_id: int, trainer_model_id: str | None = None) -> RolloutDataPack:
+        self._begin_rollout_get(rollout_id=rollout_id, trainer_model_id=trainer_model_id)
+        replay = self._output_snapshotter.get(trainer_model_id=trainer_model_id, rollout_id=rollout_id)
+        if replay is None:
+            generated = await self._generate_rollout_data(rollout_id=rollout_id, trainer_model_id=trainer_model_id)
+            if generated is None:
+                return RolloutDataPack(empty_batch_timeout=True)
+            data, metadata = generated
+            # No await may sit between the generated batch arriving and its capture: a save in that window
+            self._output_snapshotter.capture(
+                trainer_model_id=trainer_model_id, rollout_id=rollout_id, data=data, metadata=metadata
+            )
+        else:
+            data, metadata = replay.data, replay.metadata
+        return await self._pack_rollout_data(
+            rollout_id=rollout_id,
+            trainer_model_id=trainer_model_id,
+            data=data,
+            metadata=metadata,
+            is_replay=replay is not None,
+        )
+
+    @event_logger_context(lambda _self, rollout_id, trainer_model_id=None, **_kwargs: dict(rollout_id=rollout_id))
+    async def try_get(
+        self,
+        rollout_id: int,
+        trainer_model_id: str | None = None,
+        *,
+        weight_version: int | None = None,
+    ) -> RolloutDataPack | None:
+        """Return a ready rollout batch without blocking on generation or controller locks.
+
+        Skips ``_refresh_inference_runtime_mut_state()`` because a pending background weight update may
+        hold the inference controller lock, reuses a restored snapshot hit directly without probing it
+        twice, and leaves executor and buffer state untouched on a miss.
+        """
+        replay = self._output_snapshotter.get(trainer_model_id=trainer_model_id, rollout_id=rollout_id)
+        if replay is not None:
+            self._begin_rollout_get(rollout_id=rollout_id, trainer_model_id=trainer_model_id)
+            return await self._pack_rollout_data(
+                rollout_id=rollout_id,
+                trainer_model_id=trainer_model_id,
+                data=replay.data,
+                metadata=replay.metadata,
+                is_replay=True,
+            )
+
+        if (
+            self.args.load_debug_rollout_data is not None
+            or self.use_legacy_rollout_v1
+            or self.generate_rollout is None
+        ):
+            return None
+
+        start_time = time.time()
+        effective_version = (
+            self._weight_versions_of_model_id.get(trainer_model_id) if weight_version is None else weight_version
+        )
+        rollout_input = RolloutFnTrainInput(
+            rollout_id=rollout_id,
+            weight_version=effective_version,
+            trainer_model_id=trainer_model_id,
+        )
+        raw_output = await maybe_await(self.generate_rollout.try_get(rollout_input))
+        if raw_output is None:
+            return None
+
+        self._begin_rollout_get(rollout_id=rollout_id, trainer_model_id=trainer_model_id)
+        self._rollouts_since_publish_of_model_id[trainer_model_id] += 1
+        assert_weight_version_is_published(
+            self.args, rollouts_since_publish=self._rollouts_since_publish_of_model_id[trainer_model_id]
+        )
+        self._report_data_buffer_length()
+        data, metadata, metrics = self._postprocess_rollout_output(
+            raw_output, rollout_id=rollout_id, trainer_model_id=trainer_model_id
+        )
+        self._record_generated_rollout(
+            rollout_id=rollout_id,
+            trainer_model_id=trainer_model_id,
+            data=data,
+            metadata=metadata,
+            metrics=metrics,
+            elapsed_s=time.time() - start_time,
+        )
+        # No await may sit between the generated batch arriving and its capture: a save in that window
+        self._output_snapshotter.capture(
+            trainer_model_id=trainer_model_id, rollout_id=rollout_id, data=data, metadata=metadata
+        )
+        return await self._pack_rollout_data(
+            rollout_id=rollout_id,
+            trainer_model_id=trainer_model_id,
+            data=data,
+            metadata=metadata,
+            is_replay=False,
+        )
+
     async def release(self, rollout_id: int) -> None:
         """Delete the output store objects of rollout ``rollout_id``, which has trained."""
         if not (refs := self._unreleased_store_refs.pop(rollout_id, None)):
@@ -321,24 +415,23 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             # Nothing reads these objects any more, so a failed delete only leaks them.
             logger.exception(f"Failed to delete {len(refs)} output store refs; their objects stay in Mooncake")
 
-    async def _generate_rollout_data(
-        self, *, rollout_id: int, trainer_model_id: str | None
-    ) -> tuple[list[Group], dict[str, Any]] | None:
-        await self._refresh_inference_runtime_mut_state()
-        start_time = time.time()
-        self._rollouts_since_publish_of_model_id[trainer_model_id] += 1
-        assert_weight_version_is_published(
-            self.args, rollouts_since_publish=self._rollouts_since_publish_of_model_id[trainer_model_id]
-        )
+    def _report_data_buffer_length(self) -> None:
         if (
             get_buffer_length := getattr(self.data_source, "get_buffer_length", None)
         ) is not None:  # config-access-exempt: custom data sources may omit this lifecycle method
             if (buffer_length := get_buffer_length()) is not None:
                 observers.Observers().data_buffer(buffer_length)
-        with timer("rollout" if trainer_model_id is None else f"{trainer_model_id}/rollout"):
-            data, metadata, metrics = await self._get_rollout_data(
-                rollout_id=rollout_id, trainer_model_id=trainer_model_id
-            )
+
+    def _record_generated_rollout(
+        self,
+        *,
+        rollout_id: int,
+        trainer_model_id: str | None,
+        data: list[Group],
+        metadata: dict[str, Any],
+        metrics: dict[str, Any] | None,
+        elapsed_s: float,
+    ) -> None:
         # before the dump, which moves recorded conversations out of the samples
         report_rollout_samples(data, rollout_id=rollout_id, evaluation=False)
         drop_conversations_not_dumped(self.args, data, evaluation=False)
@@ -350,8 +443,29 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             metadata=metadata,
             trainer_model_id=trainer_model_id,
         )
-        log_rollout_data(
-            rollout_id, self.args, data, metrics, time.time() - start_time, trainer_model_id=trainer_model_id
+        log_rollout_data(rollout_id, self.args, data, metrics, elapsed_s, trainer_model_id=trainer_model_id)
+
+    async def _generate_rollout_data(
+        self, *, rollout_id: int, trainer_model_id: str | None
+    ) -> tuple[list[Group], dict[str, Any]] | None:
+        await self._refresh_inference_runtime_mut_state()
+        start_time = time.time()
+        self._rollouts_since_publish_of_model_id[trainer_model_id] += 1
+        assert_weight_version_is_published(
+            self.args, rollouts_since_publish=self._rollouts_since_publish_of_model_id[trainer_model_id]
+        )
+        self._report_data_buffer_length()
+        with timer("rollout" if trainer_model_id is None else f"{trainer_model_id}/rollout"):
+            data, metadata, metrics = await self._get_rollout_data(
+                rollout_id=rollout_id, trainer_model_id=trainer_model_id
+            )
+        self._record_generated_rollout(
+            rollout_id=rollout_id,
+            trainer_model_id=trainer_model_id,
+            data=data,
+            metadata=metadata,
+            metrics=metrics,
+            elapsed_s=time.time() - start_time,
         )
         return data, metadata
 
@@ -449,6 +563,23 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         if self.args.ci_test:
             raise RuntimeError(f"CI eval {rollout_id} skipped: {reason}")
 
+    def _postprocess_rollout_output(self, raw_output, *, rollout_id: int, trainer_model_id: str | None):
+        metrics = raw_output.metrics
+        data, metadata = postprocess_rollout_data(
+            self.args,
+            raw_output.samples,
+            train_parallel_config=self._train_parallel_configs_of_model_id[trainer_model_id],
+        )
+        assert_samples_weight_version_sane(self.args, samples=data)
+        if RolloutDataInjectionUtil.should_inject(self.args, rollout_id):
+            generated_data = data
+            data, metadata = RolloutDataInjectionUtil.load(self.args, rollout_id=rollout_id)
+            RolloutDataInjectionUtil.assert_matches_generated(
+                self.args, generated=generated_data, injected=data, rollout_id=rollout_id
+            )
+            metrics = None
+        return data, metadata, metrics
+
     async def _get_rollout_data(self, rollout_id, trainer_model_id: str | None = None):
         if self.args.load_debug_rollout_data is not None:
             data, metadata = load_debug_rollout_data(self.args, rollout_id=rollout_id)
@@ -460,25 +591,15 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                     weight_version=self._weight_versions_of_model_id.get(trainer_model_id),
                     trainer_model_id=trainer_model_id,
                 )
-                data = await maybe_await(self.generate_rollout(input))
+                raw_output = await maybe_await(self.generate_rollout(input))
             else:
                 fn_args = _compute_rollout_function_config(self.args, self.args.rollout_function_path)
-                data = await asyncio.to_thread(
+                raw_output = await asyncio.to_thread(
                     call_rollout_fn, self.generate_rollout, fn_args, rollout_id, self.data_source, evaluation=False
                 )
-            metrics = data.metrics
-            data = data.samples
-            data, metadata = postprocess_rollout_data(
-                self.args, data, train_parallel_config=self._train_parallel_configs_of_model_id[trainer_model_id]
+            data, metadata, metrics = self._postprocess_rollout_output(
+                raw_output, rollout_id=rollout_id, trainer_model_id=trainer_model_id
             )
-            assert_samples_weight_version_sane(self.args, samples=data)
-            if RolloutDataInjectionUtil.should_inject(self.args, rollout_id):
-                generated_data = data
-                data, metadata = RolloutDataInjectionUtil.load(self.args, rollout_id=rollout_id)
-                RolloutDataInjectionUtil.assert_matches_generated(
-                    self.args, generated=generated_data, injected=data, rollout_id=rollout_id
-                )
-                metrics = None
 
         return data, metadata, metrics
 

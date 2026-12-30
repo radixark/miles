@@ -2213,3 +2213,54 @@ class TestLifecycle:
         await fn(train_input(rollout_id=0))
 
         assert type(fn._output) is data_buffer.DefaultDataBuffer
+
+
+class TestFullyAsyncTryGet:
+    async def test_returns_none_before_worker_starts_without_mutating_state(self, monkeypatch) -> None:
+        fn = make_fn(monkeypatch, make_args(rollout_batch_size=1), FakeDataSource())
+
+        assert await fn.try_get(train_input(rollout_id=0)) is None
+        assert fn._worker is None
+        assert fn._curr_kv_cache_namespace is None
+
+    async def test_miss_leaves_namespace_and_admission_event_untouched_and_hit_assembles(self, monkeypatch) -> None:
+        release_second = asyncio.Event()
+        calls = 0
+
+        async def gated_generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                await release_second.wait()
+            for sample in group:
+                sample.status = Sample.Status.COMPLETED
+            return group
+
+        fn = make_fn(monkeypatch, make_args(rollout_batch_size=1), FakeDataSource(), generate=gated_generate)
+        try:
+            await fn(train_input(rollout_id=0, weight_version=1))
+            await _settle()
+            fn._admission_changed.clear()
+            assert fn._curr_kv_cache_namespace == "train:-:0"
+
+            assert await fn.try_get(train_input(rollout_id=1, weight_version=2)) is None
+            assert fn._curr_kv_cache_namespace == "train:-:0"
+            assert not fn._admission_changed.is_set()
+
+            ready_group = make_group(42, weight_versions=["2"])
+            await fn._output.put(data_buffer.DataBufferInput(prompt_group=ready_group, group=ready_group))
+            output = await fn.try_get(train_input(rollout_id=1, weight_version=2))
+            assert output is not None
+            assert [[s.index for s in g] for g in output.samples] == [[420, 421]]
+            assert fn._curr_kv_cache_namespace == "train:-:1"
+            assert fn._admission_changed.is_set()
+        finally:
+            await fn.dispose()
+
+    async def test_raises_when_worker_has_ended(self, monkeypatch) -> None:
+        fn = make_fn(monkeypatch, make_args(rollout_batch_size=1), FakeDataSource())
+        await fn(train_input(rollout_id=0, weight_version=1))
+        await fn.dispose()
+
+        with pytest.raises(AssertionError, match="worker has ended"):
+            await fn.try_get(train_input(rollout_id=1, weight_version=2))

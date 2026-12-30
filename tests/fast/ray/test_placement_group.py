@@ -1289,6 +1289,8 @@ class TestUpdateWeights:
 
         pending = await start_update_weights(args, actor_model, rollout_executor, controller, rollout_id=1)
         assert isinstance(pending, PendingWeightUpdate)
+        assert pending.weight_version == 7
+        assert pending.rollout_id == 1
         assert order == ["update_weights"]
 
         await pending.settle()

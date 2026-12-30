@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import random
 from argparse import Namespace
@@ -146,7 +147,6 @@ class TestPerPolicyMetrics:
 
 # ================================ test setup ================================
 
-import asyncio
 from dataclasses import dataclass
 
 from miles.rollout.filter_hub.base_types import DynamicFilterOutput
@@ -780,3 +780,86 @@ class TestDroppedGroupsHandOverTheirOutputStoreRefs:
 
         assert under_test.unused == ([(inline, UnusedReason.RESTORED)] if use_output_store else [])
         assert [entry.group for entry in under_test.buffer.state_dict()] == ([] if use_output_store else [inline])
+
+
+class TestTryGet:
+    @pytest.fixture(autouse=True)
+    def _empty_dropped(self, monkeypatch):
+        monkeypatch.setattr(dropped, "_dropped", {})
+
+    async def test_miss_with_stale_and_short_buffer_has_no_side_effects(self, monkeypatch) -> None:
+        """A miss must not mutate queue contents, version, metrics, unused handler, dropped refs, RNG, or waiters."""
+        under_test = _recycling_buffer(
+            max_weight_staleness=1,
+            async_data_buffer_capacity_factor=2.0,
+            rollout_batch_size=1,
+        )
+        stale = _with_store_refs(_make_finished_group(1, weight_version=1))
+        fresh = _make_finished_group(2, weight_version=5)
+        await _put(under_test.buffer, stale)
+        await _put(under_test.buffer, fresh)
+
+        notified = 0
+        orig_notify_all = under_test.buffer._cond.notify_all
+
+        def count_notify() -> None:
+            nonlocal notified
+            notified += 1
+            orig_notify_all()
+
+        monkeypatch.setattr(under_test.buffer._cond, "notify_all", count_notify)
+        rng_state = under_test.buffer._rng.getstate()
+
+        blocked_put = asyncio.create_task(_put(under_test.buffer, _make_finished_group(3, weight_version=5)))
+        await asyncio.sleep(0)
+        assert not blocked_put.done()
+
+        assert await under_test.buffer.try_get(num_groups=2, current_version=5) is None
+        await asyncio.sleep(0)
+
+        assert [entry.group for entry in under_test.buffer.state_dict()] == [stale, fresh]
+        assert under_test.buffer._current_version is None
+        assert under_test.buffer._get_pending is False
+        assert under_test.unused == []
+        assert take_dropped_refs() == {}
+        assert notified == 0
+        assert under_test.buffer._rng.getstate() == rng_state
+        assert not blocked_put.done()
+        metrics = under_test.buffer.get_metrics()
+        assert metrics["rollout/fully_async/stale_groups_filtered"] == 0
+        assert metrics["rollout/fully_async/queue_size"] == 2
+
+        # Once enough eligible groups exist, try_get drops stale entries and wakes the blocked producer.
+        entries = await under_test.buffer.try_get(num_groups=1, current_version=5)
+        assert entries is not None and [entry.group for entry in entries] == [fresh]
+        assert len(under_test.unused) == 1 and under_test.unused[0][1] is UnusedReason.STALE
+        assert sorted(take_dropped_refs()) == ["key-10", "key-11"]
+        await asyncio.wait_for(blocked_put, timeout=5)
+
+    async def test_hit_filters_against_target_version_and_updates_metrics(self) -> None:
+        under_test = _make_buffer(max_weight_staleness=2, rollout_batch_size=2)
+        stale = _make_finished_group(1, weight_version=1)
+        g4 = _make_finished_group(2, weight_version=4)
+        g5 = _make_finished_group(3, weight_version=5)
+        for group in (stale, g4, g5):
+            await _put(under_test.buffer, group)
+
+        entries = await under_test.buffer.try_get(num_groups=2, current_version=5)
+        assert entries is not None
+        assert [entry.group for entry in entries] == [g4, g5]
+        assert under_test.buffer._current_version == 5
+        assert under_test.unused == [(stale, UnusedReason.STALE)]
+        metrics = under_test.buffer.get_metrics()
+        assert metrics["rollout/fully_async/stale_groups_filtered"] == 1
+        assert metrics["rollout/fully_async/avg_staleness"] == pytest.approx(0.5)
+        assert metrics["rollout/fully_async/queue_size"] == 0
+
+    async def test_random_selection_and_default_custom_buffer_behavior(self, monkeypatch) -> None:
+        under_test = _make_buffer(async_data_buffer_selection="random", rollout_batch_size=2)
+        for idx in (1, 2, 3):
+            await _put(under_test.buffer, _make_finished_group(idx))
+        entries = await under_test.buffer.try_get(num_groups=2, current_version=0)
+        assert entries is not None and len(entries) == 2
+
+        multi = _multi_buffer(monkeypatch, model_ids=["solver"])
+        assert await multi.try_get(num_groups=1, trainer_model_id="solver") is None

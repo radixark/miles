@@ -559,15 +559,25 @@ class TestOutputStoreRelease:
 
 class TestPendingBackgroundWeightUpdate:
     @staticmethod
-    def _make_pending(events: list[str], rollout_id: int | None) -> Any:
+    def _make_pending(
+        events: list[str],
+        rollout_id: int | None,
+        *,
+        weight_version: int | None = None,
+        error: BaseException | None = None,
+    ) -> Any:
         class _FakePending:
             def __init__(self) -> None:
                 self.done = False
+                self.rollout_id = rollout_id
+                self.weight_version = weight_version
 
             async def settle(self) -> None:
                 if not self.done:
                     events.append(f"settle_weight_update:{rollout_id}")
                     self.done = True
+                if error is not None:
+                    raise error
 
         return _FakePending()
 
@@ -769,3 +779,288 @@ class TestPendingBackgroundWeightUpdate:
             < events.index("onload_kv", start_idx)
             < events.index("continue_generation", start_idx)
         )
+
+    async def test_fully_async_try_get_hit_overlaps_train_and_restores_prepare_rollout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Consecutive try_get hits overlap training with pending updates, avoid double gets, and restore prepare_rollout."""
+        events: list[str] = []
+        logged: list[tuple[dict[str, Any], str]] = []
+        args = _make_args(fully_async=True, num_rollout=3, update_weights_interval=1)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        components.rollout_executor.try_get_results = [
+            RolloutDataPack(sample_indices=[1]),
+            RolloutDataPack(sample_indices=[2]),
+        ]
+        monkeypatch.setattr(
+            train_async_driver.tracking, "log", lambda _args, metrics, *, step_key: logged.append((metrics, step_key))
+        )
+
+        next_version = 0
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inference_controller: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: str | None = None,
+        ) -> Any:
+            nonlocal next_version
+            events.append(f"start_update_weights:{rollout_id}")
+            if rollout_id is not None:
+                next_version += 1
+            return self._make_pending(events, rollout_id, weight_version=next_version)
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert components.rollout_executor.try_get_calls == [(1, 1), (2, 2)]
+        assert "generate_start:1" not in events
+        assert "generate_start:2" not in events
+        assert events.count("prepare_rollout:1") == 1
+        assert events.count("prepare_rollout:2") == 1
+        assert (
+            events.index("start_update_weights:0")
+            < events.index("try_get_hit:1")
+            < events.index("actor_train:1")
+            < events.index("settle_weight_update:0")
+            < events.index("prepare_rollout:1")
+            < events.index("start_update_weights:1")
+            < events.index("try_get_hit:2")
+            < events.index("actor_train:2")
+            < events.index("settle_weight_update:1")
+            < events.index("prepare_rollout:2")
+            < events.index("start_update_weights:2")
+            < events.index("settle_weight_update:2")
+        )
+        assert [step_key for _, step_key in logged] == ["rollout/step"] * 3
+        assert [row["rollout/step"] for row, _ in logged] == [0, 1, 2]
+        assert logged[0][0]["rollout/fully_async/pending_try_get_hit"] == 1.0
+        assert logged[0][0]["rollout/fully_async/pending_try_get_hit_rate"] == 1.0
+        assert logged[1][0]["rollout/fully_async/pending_try_get_hit"] == 1.0
+        assert logged[1][0]["rollout/fully_async/pending_try_get_hit_rate"] == 1.0
+        assert "rollout/fully_async/pending_try_get_hit" not in logged[2][0]
+        assert all(row["perf/background_weight_update_exposed_time"] >= 0.0 for row, _ in logged)
+
+    async def test_fully_async_try_get_miss_settles_before_get_and_tracks_hit_rate(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A try_get miss settles before falling back to prepare_and_generate and keeps rollout/step monotonic."""
+        events: list[str] = []
+        logged: list[dict[str, Any]] = []
+        args = _make_args(fully_async=True, num_rollout=3, update_weights_interval=1)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        components.rollout_executor.try_get_results = [RolloutDataPack(sample_indices=[1]), None]
+        monkeypatch.setattr(train_async_driver.tracking, "log", lambda _args, metrics, **_kw: logged.append(metrics))
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inference_controller: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: str | None = None,
+        ) -> Any:
+            events.append(f"start_update_weights:{rollout_id}")
+            return self._make_pending(
+                events, rollout_id, weight_version=None if rollout_id is None else rollout_id + 1
+            )
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert (
+            events.index("start_update_weights:1")
+            < events.index("try_get_miss:2")
+            < events.index("settle_weight_update:1")
+            < events.index("prepare_rollout:2")
+            < events.index("generate_start:2")
+            < events.index("actor_train:2")
+        )
+        assert [row["rollout/step"] for row in logged] == [0, 1, 2]
+        assert logged[0]["rollout/fully_async/pending_try_get_hit_rate"] == pytest.approx(1.0)
+        assert logged[1]["rollout/fully_async/pending_try_get_hit"] == 0.0
+        assert logged[1]["rollout/fully_async/pending_try_get_hit_rate"] == pytest.approx(0.5)
+
+    async def test_fully_async_try_get_hit_with_interval_gt_1_defers_prefetch_without_double_get(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """When update_weights_interval > 1, a hit overlaps step k+1 without settling early or prefetching twice."""
+        events: list[str] = []
+        args = _make_args(fully_async=True, num_rollout=4, update_weights_interval=2)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        components.rollout_executor.try_get_results = [RolloutDataPack(sample_indices=[2])]
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inference_controller: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: str | None = None,
+        ) -> Any:
+            events.append(f"start_update_weights:{rollout_id}")
+            return self._make_pending(events, rollout_id, weight_version=None if rollout_id is None else 2)
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert "generate_start:2" not in events
+        assert events.count("generate_start:3") == 1
+        assert (
+            events.index("start_update_weights:1")
+            < events.index("try_get_hit:2")
+            < events.index("actor_train:2")
+            < events.index("settle_weight_update:1")
+            < events.index("prepare_rollout:2")
+            < events.index("prepare_rollout:3")
+            < events.index("generate_start:3")
+            < events.index("actor_train:3")
+        )
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected_after"),
+        [
+            (
+                dict(num_rollout=2, eval_interval=1, eval_uses_snapshots=False, skip_eval_before_train=True),
+                "prepare_eval",
+            ),
+            (dict(num_rollout=3, debug_exit_after_rollout=1), "executor_dispose"),
+        ],
+        ids=["eval-due", "debug-exit-due"],
+    )
+    async def test_fully_async_skips_try_get_when_eval_or_debug_exit_is_due(
+        self, monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any], expected_after: str
+    ):
+        """Steps that must settle immediately for eval or debug exit skip try_get instead of prefetching."""
+        events: list[str] = []
+        args = _make_args(fully_async=True, update_weights_interval=1, **overrides)
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inference_controller: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: str | None = None,
+        ) -> Any:
+            events.append(f"start_update_weights:{rollout_id}")
+            return self._make_pending(events, rollout_id, weight_version=1)
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert components.rollout_executor.try_get_calls == []
+        assert events.index("settle_weight_update:0") < events.index(expected_after)
+
+    async def test_fully_async_save_after_train_settles_and_restores_prepare_rollout(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ):
+        """A scheduled save after an overlapped step settles the pending update and restores prepare_rollout first."""
+        events: list[str] = []
+        args = _make_args(
+            fully_async=True,
+            num_rollout=2,
+            update_weights_interval=1,
+            save=str(tmp_path),
+            save_interval=2,
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        components.rollout_executor.try_get_results = [RolloutDataPack(sample_indices=[1])]
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inference_controller: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: str | None = None,
+        ) -> Any:
+            events.append(f"start_update_weights:{rollout_id}")
+            return self._make_pending(events, rollout_id, weight_version=1)
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert (
+            events.index("actor_train:1")
+            < events.index("settle_weight_update:0")
+            < events.index("prepare_rollout:1")
+            < events.index("executor_save:1")
+        )
+
+    async def test_fully_async_settle_failure_skips_deferred_prepare_rollout(self, monkeypatch: pytest.MonkeyPatch):
+        """If settling the pending update fails, deferred prepare_rollout is not invoked."""
+        events: list[str] = []
+        args = _make_args(fully_async=True, num_rollout=2, update_weights_interval=1)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        components.rollout_executor.try_get_results = [RolloutDataPack(sample_indices=[1])]
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inference_controller: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: str | None = None,
+        ) -> Any:
+            events.append(f"start_update_weights:{rollout_id}")
+            err = RuntimeError("bg boom") if rollout_id == 0 else None
+            return self._make_pending(events, rollout_id, weight_version=1, error=err)
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+
+        with pytest.raises(RuntimeError, match="bg boom"):
+            await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert events.index("actor_train:1") < events.index("settle_weight_update:0")
+        assert "prepare_rollout:1" not in events
+
+    async def test_fully_async_try_get_error_drains_pending_on_exit(self, monkeypatch: pytest.MonkeyPatch):
+        """An error from try_get still drains the pending update during disposer teardown without prepare_rollout."""
+        events: list[str] = []
+        args = _make_args(fully_async=True, num_rollout=2, update_weights_interval=1)
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        async def failing_try_get(*_args: Any, **_kwargs: Any) -> Any:
+            events.append("try_get_failed:1")
+            raise RuntimeError("worker dead")
+
+        components.rollout_executor.try_get = FakeRemoteMethod(failing_try_get)
+
+        async def start_update_weights(
+            _args: Any,
+            _model: Any,
+            _executor: Any,
+            _inference_controller: Any,
+            *,
+            rollout_id: int | None = None,
+            export_dir: str | None = None,
+        ) -> Any:
+            events.append(f"start_update_weights:{rollout_id}")
+            return self._make_pending(events, rollout_id, weight_version=1)
+
+        monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
+
+        with pytest.raises(RuntimeError, match="worker dead"):
+            await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert (
+            events.index("try_get_failed:1")
+            < events.index("settle_weight_update:0")
+            < events.index("executor_dispose")
+        )
+        assert "prepare_rollout:1" not in events

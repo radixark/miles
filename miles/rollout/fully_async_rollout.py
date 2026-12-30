@@ -119,6 +119,22 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             logger.info("Started fully-async rollout worker")
         return await self._drain(input)
 
+    async def try_get(self, input: RolloutFnTrainInput) -> RolloutFnTrainOutput | None:
+        if self._worker is None:
+            return None
+        assert self.args.rollout_global_dataset
+        assert not self._worker.done(), "the fully-async rollout worker has ended"
+        entries = await self._output.try_get(
+            current_version=input.weight_version,
+            num_groups=self.args.rollout_batch_size,
+            trainer_model_id=input.trainer_model_id,
+        )
+        if entries is None:
+            return None
+        self._curr_kv_cache_namespace = compute_kv_cache_namespace(self.args, input)
+        self._admission_changed.set()
+        return self._assemble_train_output(entries, input)
+
     async def dispose(self) -> None:
         if (worker := self._worker) is None:
             return
@@ -235,7 +251,12 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             trainer_model_id=input.trainer_model_id,
         )
         self._worker_error_cancel_targets.discard(asyncio.current_task())
+        return self._assemble_train_output(entries, input)
 
+    def _assemble_train_output(
+        self, entries: list[DataBufferInput], input: RolloutFnTrainInput
+    ) -> RolloutFnTrainOutput:
+        args = self.args
         data: list[Group] = []
         do_print = True
 
