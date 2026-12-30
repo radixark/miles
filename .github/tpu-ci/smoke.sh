@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # TPU CI pod entrypoint (render_jobset.py): run one scripts/tpu launcher's recipe on the pod's v7x 2x2x1 host.
 # Env: MILES_SHA, LAUNCHER (run_<LAUNCHER>_torchtitan.py), MODEL_NAME (the launcher's --model-name, may be empty),
-# TRUE_ON_POLICY, FP8, EP, OPD and ENABLE_METRIC_GATE (true or false), RECIPE, COMPILE_CACHE_ROOT (set with the cache
-# mounted). Exits with train's code, or 1 if sglang or opd-teacher dies first.
+# TRUE_ON_POLICY, FP8, EP, OPD, ENABLE_METRIC_GATE, FULLY_ASYNC and EVAL_CHECK (true or false), RECIPE,
+# COMPILE_CACHE_ROOT (set with the cache mounted). Exits with train's code, or 1 if sglang or opd-teacher dies first.
 set -uo pipefail
 
 # core files of crashed TPU processes run to tens of GB
@@ -18,7 +18,7 @@ if ! git fetch -q --depth 1 origin "$MILES_SHA" || ! git checkout -q FETCH_HEAD;
 fi
 # the image installed miles' dependencies; only the source changes here
 pip install -q --no-deps -e . || { echo "FAIL: pip install miles"; exit 1; }
-echo "== miles $(git rev-parse HEAD) launcher=${LAUNCHER} model=${MODEL_NAME:-default} true_on_policy=${TRUE_ON_POLICY} fp8=${FP8} ep=${EP} opd=${OPD:-false} metric_gate=${ENABLE_METRIC_GATE:-false} recipe=${RECIPE} =="
+echo "== miles $(git rev-parse HEAD) launcher=${LAUNCHER} model=${MODEL_NAME:-default} true_on_policy=${TRUE_ON_POLICY} fp8=${FP8} ep=${EP} opd=${OPD:-false} metric_gate=${ENABLE_METRIC_GATE:-false} fully_async=${FULLY_ASYNC:-false} eval_check=${EVAL_CHECK:-false} recipe=${RECIPE} =="
 
 # the launchers import `scripts.tpu`, which only the repo root on the path provides
 export PYTHONPATH="/root/miles${PYTHONPATH:+:$PYTHONPATH}"
@@ -27,7 +27,10 @@ args=(--recipe "$RECIPE" --model-dir /data/models --data-dir /data/datasets)
 if [ -n "${MODEL_NAME:-}" ]; then
   args+=(--model-name "$MODEL_NAME")
 fi
-extra_args="--rollout-max-response-len 1024"
+extra_args=""
+if [ "${EVAL_CHECK:-false}" != true ]; then
+  extra_args="--rollout-max-response-len 1024"
+fi
 if [ "$TRUE_ON_POLICY" = true ]; then
   # --ci-test fails the rollout whose trainer log-probs differ from the engine's (log_utils.py); bitwise equality does
   # not need long responses, and short ones keep the one-core engine's rollouts brief. Equal log-probs after an update
@@ -46,15 +49,33 @@ fi
 if [ "${OPD:-false}" = true ]; then
   args+=(--opd)
 fi
+if [ "${FULLY_ASYNC:-false}" = true ]; then
+  args+=(--fully-async)
+  extra_args="${extra_args} --max-weight-staleness 4 --use-tis"
+fi
+need_ci_flags=false
 if [ "${ENABLE_METRIC_GATE:-false}" = true ]; then
   rm -rf /tmp/tpu-ci-metrics && mkdir -p /tmp/tpu-ci-metrics
   export MILES_CI_GATE_RECORD_DIR=/tmp/tpu-ci-metrics
   if [ "$TRUE_ON_POLICY" != true ]; then
-    extra_args="--ci-test --ci-disable-kl-checker --no-enable-sample-ownership-checker ${extra_args}"
+    need_ci_flags=true
   fi
 fi
+if [ "${EVAL_CHECK:-false}" = true ]; then
+  if [ "$TRUE_ON_POLICY" != true ]; then
+    need_ci_flags=true
+  fi
+  # Leave --ci-metric-checker-expect-num unset: step-0 AIME baseline is ~0.20-0.23, so dispose() asserts any() passes.
+  extra_args="${extra_args} --ci-metric-checker-key eval/aime --ci-metric-checker-threshold 0.28"
+fi
+if [ "$need_ci_flags" = true ]; then
+  extra_args="--ci-test --ci-disable-kl-checker --no-enable-sample-ownership-checker ${extra_args}"
+fi
+extra_args="${extra_args# }"
 # ScriptArgs.extra_args is a single string, so pass all extra flags together once
-args+=(--extra-args "$extra_args")
+if [ -n "$extra_args" ]; then
+  args+=(--extra-args "$extra_args")
+fi
 if [ -n "${COMPILE_CACHE_ROOT:-}" ]; then
   # one directory per torch and torch_tpu build: a patched torch_tpu rebuild keeps the wheel's version, not its RECORD
   build=$(python3 -c 'import hashlib, importlib.metadata as m

@@ -46,7 +46,7 @@ def _env_map(container: dict) -> dict[str, dict]:
 
 def test_ici_renders_single_pod_with_metric_gate_and_role_label() -> None:
     mod = _load_render_jobset()
-    jobset = mod.render(**_base_kwargs(weight_transfer_protocol="ici", enable_metric_gate=True))
+    jobset = mod.render(**_base_kwargs(weight_transfer_protocol="ici", enable_metric_gate=True, fully_async=True))
 
     assert "network" not in jobset["spec"]
     assert "successPolicy" not in jobset["spec"]
@@ -57,9 +57,44 @@ def test_ici_renders_single_pod_with_metric_gate_and_role_label() -> None:
     assert pod["metadata"]["annotations"]["gke-gcsfuse/volumes"] == "true"
     env = _env_map(pod["spec"]["containers"][0])
     assert env["ENABLE_METRIC_GATE"]["value"] == "true"
+    assert env["FULLY_ASYNC"]["value"] == "true"
+    assert env["EVAL_CHECK"]["value"] == "false"
     assert env["COMPILE_CACHE_ROOT"]["value"] == "/compile-cache/miles"
     assert "smoke.sh" not in pod["spec"]["containers"][0]["args"][0]
     assert "ENABLE_METRIC_GATE" in pod["spec"]["containers"][0]["args"][0]
+    assert "FULLY_ASYNC" in pod["spec"]["containers"][0]["args"][0]
+    assert "EVAL_CHECK" in pod["spec"]["containers"][0]["args"][0]
+
+
+def test_eval_row_renders_full_fully_async_without_metric_gate() -> None:
+    mod = _load_render_jobset()
+    jobset = mod.render(
+        **_base_kwargs(
+            weight_transfer_protocol="ici",
+            recipe="full",
+            enable_metric_gate=False,
+            fully_async=True,
+            eval_check=True,
+        )
+    )
+
+    assert "eval" in jobset["metadata"]["generateName"]
+    pod = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+    env = _env_map(pod["spec"]["containers"][0])
+    assert env["EVAL_CHECK"]["value"] == "true"
+    assert env["FULLY_ASYNC"]["value"] == "true"
+    assert env["ENABLE_METRIC_GATE"]["value"] == "false"
+    assert env["RECIPE"]["value"] == "full"
+
+    with pytest.raises(ValueError, match="eval_check is only supported"):
+        mod.render(
+            **_base_kwargs(
+                weight_transfer_protocol="tpu-delta",
+                recipe="full",
+                fully_async=True,
+                eval_check=True,
+            )
+        )
 
 
 @pytest.mark.parametrize("protocol", ["tpu-sync", "tpu-delta"])
@@ -70,6 +105,7 @@ def test_multislice_renders_two_pods_with_shared_key_and_dns(protocol: str) -> N
             model_name="Qwen3-4B",
             weight_transfer_protocol=protocol,
             enable_metric_gate=True,
+            fully_async=True,
         )
     )
 
@@ -95,6 +131,8 @@ def test_multislice_renders_two_pods_with_shared_key_and_dns(protocol: str) -> N
     assert trainer_env["WEIGHT_TRANSFER_PROTOCOL"]["value"] == protocol
     assert rollout_env["WEIGHT_TRANSFER_PROTOCOL"]["value"] == protocol
     assert trainer_env["ENABLE_METRIC_GATE"]["value"] == "true"
+    assert trainer_env["FULLY_ASYNC"]["value"] == "true"
+    assert rollout_env["FULLY_ASYNC"]["value"] == "true"
     assert trainer_env["SGLANG_ADMIN_API_KEY"]["value"] == rollout_env["SGLANG_ADMIN_API_KEY"]["value"]
     assert len(trainer_env["SGLANG_ADMIN_API_KEY"]["value"]) == 32
     assert trainer_env["POD_IP"]["valueFrom"]["fieldRef"]["fieldPath"] == "status.podIP"

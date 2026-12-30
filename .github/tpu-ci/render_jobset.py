@@ -116,12 +116,16 @@ def render(
     run_label: str,
     weight_transfer_protocol: str = "ici",
     enable_metric_gate: bool = False,
+    fully_async: bool = False,
+    eval_check: bool = False,
 ) -> dict:
     if weight_transfer_protocol not in WEIGHT_TRANSFER_PROTOCOLS:
         raise ValueError(
             f"Unsupported weight_transfer_protocol={weight_transfer_protocol!r}; "
             f"expected one of {WEIGHT_TRANSFER_PROTOCOLS}"
         )
+    if eval_check and weight_transfer_protocol != "ici":
+        raise ValueError("eval_check is only supported with weight_transfer_protocol='ici'")
 
     if weight_transfer_protocol == "ici":
         env = [
@@ -133,6 +137,8 @@ def render(
             {"name": "EP", "value": str(ep).lower()},
             {"name": "OPD", "value": str(opd).lower()},
             {"name": "ENABLE_METRIC_GATE", "value": str(enable_metric_gate).lower()},
+            {"name": "FULLY_ASYNC", "value": str(fully_async).lower()},
+            {"name": "EVAL_CHECK", "value": str(eval_check).lower()},
             {"name": "RECIPE", "value": recipe},
             _hf_token_env(),
         ]
@@ -172,6 +178,7 @@ def render(
                 {"name": "WEIGHT_TRANSFER_PROTOCOL", "value": weight_transfer_protocol},
                 {"name": "RECIPE", "value": recipe},
                 {"name": "ENABLE_METRIC_GATE", "value": str(enable_metric_gate).lower()},
+                {"name": "FULLY_ASYNC", "value": str(fully_async).lower()},
                 {"name": "SGLANG_ADMIN_API_KEY", "value": admin_api_key},
                 {"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}},
                 {
@@ -209,6 +216,8 @@ def render(
         }
 
     base_name = model_name or launcher
+    if eval_check:
+        base_name = f"{base_name}-eval"
     if weight_transfer_protocol != "ici":
         base_name = f"{base_name}-{weight_transfer_protocol}"
     return {
@@ -263,6 +272,18 @@ def main() -> None:
         default="false",
         help="capture and validate CI metric-history series on the trainer pod",
     )
+    parser.add_argument(
+        "--fully-async",
+        choices=["true", "false"],
+        default="false",
+        help="run training with train_async.py --fully-async",
+    )
+    parser.add_argument(
+        "--eval-check",
+        choices=["true", "false"],
+        default="false",
+        help="run full recipe with AIME-2024 MetricChecker verification",
+    )
     parser.add_argument("--recipe", default="smoke")
     parser.add_argument("--compile-cache-bucket", default="", help="GCS bucket for the trainer's compile cache")
     parser.add_argument("--queue", default="tpu-prgate-1h", help="Kueue LocalQueue in the tpu-ci namespace")
@@ -290,6 +311,8 @@ def main() -> None:
         run_label=args.run_label,
         weight_transfer_protocol=args.weight_transfer_protocol,
         enable_metric_gate=args.enable_metric_gate == "true",
+        fully_async=args.fully_async == "true",
+        eval_check=args.eval_check == "true",
     )
     print(json.dumps(jobset, indent=2))
 
