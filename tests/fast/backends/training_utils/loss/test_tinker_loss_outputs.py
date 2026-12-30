@@ -53,6 +53,76 @@ def test_loss_passes_return_independent_detached_outputs(monkeypatch, recompute)
         assert not outputs[0]["logprobs"].requires_grad
 
 
+def _normalization_case(monkeypatch, *, multi_lora, loss_fn, calculate_per_token_loss=False):
+    """One datum whose loss sums to 1.75 before normalization, under a global batch of 4.
+
+    Without `loss_fn` a stub stands in for an RL objective computing the same weighted sum
+    as the Tinker cross-entropy, so the cases differ only in how `loss_function` normalizes.
+    """
+    make_parallel_state()
+    monkeypatch.setattr(loss_module, "get_sum_of_sample_mean", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(tinker_losses, "_target_logprobs", lambda _args, _batch, logits: [logits])
+    if loss_fn is None:
+
+        def weighted_sum(_args, _batch, logits, _sum_of_sample_mean):
+            return -(torch.tensor([2.0, 3.0]) * logits).sum(), {}
+
+        monkeypatch.setattr(loss_module, "get_loss_function", lambda _args, _loss_fn: weighted_sum)
+    args = Namespace(
+        log_probs_backend="torch",
+        qkv_format="thd",
+        loss_type="policy_loss",
+        recompute_loss_function=False,
+        use_dynamic_global_batch_size=True,
+        multi_lora=multi_lora,
+        backend=Namespace(calculate_per_token_loss=calculate_per_token_loss, global_batch_size=4),
+    )
+    batch = {
+        "loss_weights": [[2.0, 3.0]],
+        "loss_masks": [torch.ones(2)],
+        "total_lengths": [3],
+        "response_lengths": [2],
+        "sample_indices": [0],
+        "dynamic_global_batch_size": 4,
+    }
+    if loss_fn is not None:
+        batch["loss_fn"] = loss_fn
+    return args, batch, torch.tensor([-0.5, -0.25], requires_grad=True)
+
+
+@pytest.mark.parametrize(
+    "multi_lora, loss_fn, divisor",
+    [(False, None, 4), (True, None, 1), (False, "cross_entropy", 1), (True, "cross_entropy", 1)],
+    ids=["rl-loss", "multi-lora-rl-loss", "tinker-full-parameter", "tinker-multi-lora"],
+)
+def test_only_non_tinker_losses_outside_multi_lora_are_divided_by_the_global_batch(
+    monkeypatch, multi_lora, loss_fn, divisor
+):
+    """Tinker losses arrive normalized by the client, with or without multi-LoRA (#5397)."""
+    args, batch, logprobs = _normalization_case(monkeypatch, multi_lora=multi_lora, loss_fn=loss_fn)
+    loss, _, _ = loss_module.loss_function(args, batch, 1, logprobs)
+    loss.backward()
+    torch.testing.assert_close(loss, torch.tensor(1.75 / divisor))
+    torch.testing.assert_close(logprobs.grad, torch.tensor([-2.0, -3.0]) / divisor)
+
+
+def test_per_token_loss_still_divides_non_tinker_losses_by_the_token_count(monkeypatch):
+    args, batch, logprobs = _normalization_case(
+        monkeypatch, multi_lora=False, loss_fn=None, calculate_per_token_loss=True
+    )
+    loss, _, _ = loss_module.loss_function(args, batch, 1, logprobs, num_step_tokens=torch.tensor(2))
+    torch.testing.assert_close(loss, torch.tensor(1.75 / 2))
+
+
+def test_per_token_loss_is_rejected_for_tinker_losses(monkeypatch):
+    """A per-token divisor would rescale sums the Tinker client already weighted (#5397)."""
+    args, batch, logprobs = _normalization_case(
+        monkeypatch, multi_lora=False, loss_fn="cross_entropy", calculate_per_token_loss=True
+    )
+    with pytest.raises(AssertionError, match="--calculate-per-token-loss"):
+        loss_module.loss_function(args, batch, 1, logprobs, num_step_tokens=torch.tensor(2))
+
+
 @pytest.mark.parametrize("loss_fn", sorted(tinker_losses.TINKER_LOSS_FUNCTIONS))
 def test_a_zero_loss_mask_removes_the_datum_from_every_objective(monkeypatch, loss_fn):
     make_parallel_state()

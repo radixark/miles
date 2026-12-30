@@ -211,6 +211,10 @@ def loss_function(
         )
     )
 
+    # Tinker losses are per-datum sums the client already weighted; a per-token divisor would rescale them
+    assert (
+        batch.get("loss_fn") is None or not args.backend.calculate_per_token_loss
+    ), "Tinker losses carry the client's normalization; drop --calculate-per-token-loss"
     func = get_loss_function(args, batch.get("loss_fn"))
     fn_args = (
         compute_custom_function_config(args, args.custom_loss_function_path)
@@ -242,8 +246,8 @@ def loss_function(
     else:
         assert args.use_dynamic_global_batch_size == ("dynamic_global_batch_size" in batch)
         global_batch_size = batch.get("dynamic_global_batch_size", args.backend.global_batch_size)
-    # Tinker losses already carry the client's normalization
-    loss_normalizer = 1 if is_multi_lora_enabled(args) else global_batch_size
+    # multi-LoRA normalizes each sample by its adapter batch; Tinker losses already carry the client's normalization
+    loss_normalizer = 1 if is_multi_lora_enabled(args) or batch.get("loss_fn") is not None else global_batch_size
     if not args.backend.calculate_per_token_loss:
         if apply_megatron_loss_scaling:
             loss_parallel_size = (
