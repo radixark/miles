@@ -38,9 +38,11 @@ from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextForCausa
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLForConditionalGeneration
 
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
-from miles.backends.fsdp_utils.adaptations import routing_replay, trie_attention, trie_linear_attention
+from miles.backends.fsdp_utils.adaptations import routing_replay
 from miles.backends.fsdp_utils.adaptations.packing import keep_packing_kwargs_out_of_vision
 from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
+from miles.backends.fsdp_utils.adaptations.trie import attention as trie_attention
+from miles.backends.fsdp_utils.adaptations.trie import linear_attention as trie_linear_attention
 from miles.backends.fsdp_utils.adaptations.trie.attention import register_trie_attention, trie_attn_implementation
 from miles.backends.fsdp_utils.adaptations.trie.gather import trie_chains
 from miles.backends.fsdp_utils.adaptations.trie.linear_attention import install_trie_linear_attention
