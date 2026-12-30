@@ -283,7 +283,7 @@ Sections mirror the launch-script argument groups.
 | `--weight-decay` | float | `0.1` | L2 weight decay. |
 | `--adam-beta1` | float | `0.9` | |
 | `--adam-beta2` | float | `0.98` | |
-| `--clip-grad` | float | `1.0` | Grad clipping (Megatron flag). |
+| `--clip-grad` | float | `1.0` | Grad clipping; `0` disables it on the Megatron and FSDP backends (Megatron flag). |
 | `--optimizer-cpu-offload` | flag | off | Megatron CPU Adam (Megatron flag). |
 | `--overlap-cpu-optimizer-d2h-h2d` | flag | off | Overlap D2H/H2D with compute (Megatron flag). |
 | `--use-precision-aware-optimizer` | flag | off | Precision-aware optimizer path (Megatron flag). |
