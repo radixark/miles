@@ -15,7 +15,11 @@ from torchtitan.training_engine import TrainingEngine
 
 from miles import platforms
 from miles.backends.torchtitan_utils import routing_replay
-from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher, valid_token_mask
+from miles.backends.torchtitan_utils.allgather_token_dispatcher import (
+    AllGatherTokenDispatcher,
+    set_ep_rank,
+    valid_token_mask,
+)
 from miles.backends.torchtitan_utils.host_adamw import install_host_adamw
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 
@@ -103,6 +107,8 @@ class TitanTrainer(Configurable):
         self.engine.initialize(hf_assets_path=config.hf_assets_path)
         self.parallelism = self.engine.parallelism_context
         self.model_parts = self.engine.model_parts
+        if any(isinstance(m, AllGatherTokenDispatcher) for part in self.model_parts for m in part.modules()):
+            set_ep_rank(self.parallelism.get_mesh("ep").get_local_rank(), self.engine.device)
         if not platforms.current_platform.premul_sum_reduce:
             _force_sum_reduction(self.model_parts)
         if config.true_on_policy:
