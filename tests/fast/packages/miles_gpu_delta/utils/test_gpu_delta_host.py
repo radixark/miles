@@ -1699,3 +1699,67 @@ def test_grown_and_shrunk_capacity_are_scale_invariant_and_bounded():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_failed_pin_releases_lease_for_peers_and_does_not_retry_on_reattach(tmp_path, monkeypatch):
+    """A failed cuMemHostRegister must neither hold the shared pin lease nor retry when reattaching."""
+    import torch
+
+    from miles_gpu_delta.utils import memory
+
+    (tmp_path / "prepared-1.bin").write_bytes(b"\x00" * 4096)
+    prepared = {"generation": 1, "capacity": 4096}
+    pin_calls = []
+
+    class FakeDriver:
+        def cuCtxGetCurrent(self):
+            return (0, 11)
+
+        def cuMemHostRegister(self, address, size, flags):
+            pin_calls.append((address, size, flags))
+            return (1,)  # CUDA_ERROR_INVALID_VALUE
+
+    monkeypatch.setattr(memory, "_driver", lambda: FakeDriver())
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
+
+    def make_cache():
+        cache = host.HostPreparationCache.__new__(host.HostPreparationCache)
+        cache.directory = tmp_path
+        cache.device = 0
+        cache.shared_allocation = None
+        cache.shared_capacity = None
+        cache._pin_lease = None
+        return cache
+
+    rank0 = make_cache()
+    rank1 = make_cache()
+    try:
+        m0 = {"host_rank_allocation_s": 0.0}
+        rank0._attach_shared_arena(prepared, m0, hardware=False)
+        assert not rank0.shared_allocation.registered
+        assert rank0.shared_allocation.pin_attempted
+        assert rank0._pin_lease is None
+        assert len(pin_calls) == 1
+
+        # Reattaching the same generation on rank0 reuses the pageable mapping without retrying registration.
+        m0_again = {"host_rank_allocation_s": 0.0}
+        rank0._attach_shared_arena(prepared, m0_again, hardware=False)
+        assert m0_again["host_rank_mapping_reused"] == 1
+        assert len(pin_calls) == 1
+
+        # A peer must still be able to take LOCK_EX on .pinned-1 (i.e. migration serialization is not skipped).
+        lease_probe = (tmp_path / ".pinned-1").open("a+b")
+        try:
+            fcntl.flock(lease_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lease_probe, fcntl.LOCK_UN)
+        finally:
+            lease_probe.close()
+
+        m1 = {"host_rank_allocation_s": 0.0}
+        rank1._attach_shared_arena(prepared, m1, hardware=False)
+        assert not rank1.shared_allocation.registered
+        assert rank1._pin_lease is None
+        assert len(pin_calls) == 2
+    finally:
+        rank0._close_shared()
+        rank1._close_shared()

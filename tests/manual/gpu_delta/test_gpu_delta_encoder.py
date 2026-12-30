@@ -665,13 +665,13 @@ def test_streaming_publisher_propagates_worker_failure_and_drains_without_deadlo
     encoder.clear_host_slab()
 
 
-def test_default_stream_encoder_roundtrips_batch_h2d_threshold(monkeypatch):
-    """GPU_DELTA_ENCODER_USE_DEFAULT_STREAM=1 must bypass cuMemcpyBatchAsync on the legacy stream."""
+def test_default_stream_encoder_roundtrips_batch_h2d_threshold():
+    """Passing the legacy default stream must bypass cuMemcpyBatchAsync and roundtrip cleanly."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    monkeypatch.setenv("GPU_DELTA_ENCODER_USE_DEFAULT_STREAM", "1")
+    device = torch.device("cuda", torch.cuda.current_device())
     codec = "bitcomp-zstd"
-    enc = gpu_delta_encoder.GpuBatchEncoder(torch.device("cuda", torch.cuda.current_device()), codec=codec)
+    enc = gpu_delta_encoder.GpuBatchEncoder(device, codec=codec, stream=torch.cuda.default_stream(device))
     assert enc.stream.cuda_stream == 0
     old = [np.full(2 * 1024 * 1024, i & 0xFF, dtype=np.uint8) for i in range(16)]
     current = [np.full(2 * 1024 * 1024, (i + 7) & 0xFF, dtype=np.uint8) for i in range(16)]

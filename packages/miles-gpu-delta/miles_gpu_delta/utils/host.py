@@ -332,7 +332,7 @@ class HostArena(_MetadataMapping):
                     )
                 self.shared_capacity = prepared
             return
-        if not replace and (self.shared_allocation is None or self.shared_allocation.registered):
+        if not replace and (self.shared_allocation is None or self.shared_allocation.pin_attempted):
             metrics["host_rank_mapping_reused"] = 1
             return
         if replace:
@@ -363,14 +363,16 @@ class HostArena(_MetadataMapping):
                     migrated = True
                 else:
                     self._map_and_pin_shared(prepared, replace)
+                    if self.shared_allocation.registered:
+                        fcntl.flock(lease, fcntl.LOCK_SH)
+                        self._pin_lease = lease
+                        lease = None
+            if migrated:
+                self._map_and_pin_shared(prepared, replace)
+                if self.shared_allocation.registered:
                     fcntl.flock(lease, fcntl.LOCK_SH)
                     self._pin_lease = lease
                     lease = None
-            if migrated:
-                self._map_and_pin_shared(prepared, replace)
-                fcntl.flock(lease, fcntl.LOCK_SH)
-                self._pin_lease = lease
-                lease = None
         finally:
             if lease is not None:
                 fcntl.flock(lease, fcntl.LOCK_UN)
