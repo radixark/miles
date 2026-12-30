@@ -85,7 +85,7 @@ def gather_log_data(
     reduction_by_key: dict[str, str] | None = None,
 ) -> dict[str, float] | None:
     """
-    Gather per-rank metrics, reduce on the DP source rank, and log.
+    Gather per-rank metrics, reduce on the DP source rank, and log on the metrics rank.
 
     ``(sum, count)`` tuple values reduce as ``Σsum / Σcount``; scalar keys
     reduce by mean unless `reduction_by_key` explicitly selects "min" or
@@ -121,15 +121,15 @@ def gather_log_data(
 
     if pg.rank == 0:
         reduced = reduce_gathered_log_dict(gathered_log_dict, pg.size, reduction_by_key)
-        reduced_log_dict = {f"{metric_name}/{key}": value for key, value in reduced.items()}
-        logger.info(f"{metric_name} {rollout_id}: {reduced_log_dict}")
+        raw_log_dict = {f"{metric_name}/{key}": value for key, value in reduced.items()}
 
-        # Calculate step once to avoid duplication
         step = compute_rollout_step(args, rollout_id)
         reduced_log_dict, step_key = namespace_metrics(
-            reduced_log_dict, trainer_model_id=args.trainer_model_id, step_name="rollout/step", step=step
+            raw_log_dict, trainer_model_id=args.trainer_model_id, step_name="rollout/step", step=step
         )
-        tracking.log(args, reduced_log_dict, step_key=step_key)
+        if parallel_state.is_metrics_rank:
+            logger.info(f"{metric_name} {rollout_id}: {raw_log_dict}")
+            tracking.log(args, reduced_log_dict, step_key=step_key)
 
         return reduced_log_dict
     else:
@@ -455,11 +455,7 @@ def log_perf_data(
     perf.log_perf_data_raw(
         rollout_id=rollout_id,
         args=args,
-        is_primary_rank=(
-            parallel_state.tp.rank == 0
-            and parallel_state.is_pp_last_stage
-            and parallel_state.effective_dp_cp.rank == 0
-        ),
+        is_primary_rank=parallel_state.is_metrics_rank,
         compute_total_fwd_flops=compute_total_fwd_flops,
         compute_total_train_flops=compute_total_train_flops,
         extra_metrics=extra_metrics,
