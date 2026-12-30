@@ -280,6 +280,7 @@ def test_torch_native_actor_coordinated_lifecycle(monkeypatch: pytest.MonkeyPatc
         def complete_coordinated_sync(self, publish_result):
             events.append(("complete", publish_result))
             self.has_pending_sync = False
+            return {"stage_s": 0.25}
 
         def wait_pending_sync(self):
             events.append(("wait_pending",))
@@ -324,7 +325,7 @@ def test_torch_native_actor_coordinated_lifecycle(monkeypatch: pytest.MonkeyPatc
     assert events[2][0] == "prepare"
 
     res = WeightUpdatePublishResult(status=WeightUpdatePublishStatus.SUCCEEDED, failed_cell_ids=("c0",))
-    actor.wait_pending_weight_update(publish_result=res)
+    assert actor.wait_pending_weight_update(publish_result=res) == {"stage_s": 0.25}
     assert actor._published_weight_version == 3
     assert ("complete", res) in events
     assert ("verify", ["engine-c1"], 3) in events
@@ -336,7 +337,7 @@ def test_torch_native_actor_coordinated_lifecycle(monkeypatch: pytest.MonkeyPatc
         proto.has_pending_sync = True
         updater.has_pending_sync = True
         actor.update_weights(info_with_ctx, "id-2", 1)
-        actor.wait_pending_weight_update(publish_result=WeightUpdatePublishResult(status=status))
+        assert actor.wait_pending_weight_update(publish_result=WeightUpdatePublishResult(status=status)) is None
         assert actor._published_weight_version == 3
         assert not any(ev[0] in ("verify", "receipt") for ev in events)
 
@@ -359,7 +360,7 @@ async def test_trainer_controller_wait_pending_updates_or_suppresses_event(monke
     controller._cells_by_id = {"t0": cell}
     controller._active_collective_op = None
     controller.args = Namespace(update_weights_timeout=15.0)
-    controller._execute_on = AsyncMock()
+    controller._execute_on = AsyncMock(return_value=[{"stage_s": 0.25}, None])
     payload = {
         "candidate_version": 5,
         "published_version": 5,
@@ -379,7 +380,7 @@ async def test_trainer_controller_wait_pending_updates_or_suppresses_event(monke
     controller._pending_weight_update_cell = cell
     controller._pending_weight_update_event_payload = dict(payload)
     res = WeightUpdatePublishResult(status=WeightUpdatePublishStatus.SUCCEEDED, failed_cell_ids=("c1",))
-    await controller.wait_pending_weight_update(publish_result=res)
+    assert await controller.wait_pending_weight_update(publish_result=res) == {"stage_s": 0.25}
     assert controller._execute_on.await_args.kwargs == {"timeout": 15.0, "publish_result": res}
     assert logged[0][1]["updated_cell_ids"] == ["c0"]
     assert logged[0][1]["failed_cell_ids"] == ["c1"]
@@ -394,15 +395,83 @@ async def test_trainer_controller_wait_pending_updates_or_suppresses_event(monke
         assert logged == []
 
 
-async def test_start_update_weights_coordinated_paths(tmp_path: Path):
+@pytest.mark.parametrize("cancel_at", ["publish", "trainer_commit", "finalize"])
+async def test_cancelling_blocking_update_cannot_leave_a_late_commit(cancel_at):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    coord = _DummyCoordinator()
+
+    async def pause_at(stage):
+        if cancel_at == stage:
+            started.set()
+            await release.wait()
+
+    async def publish(*_args):
+        await pause_at("publish")
+        return WeightUpdatePublishResult()
+
+    async def commit(**_kwargs):
+        await pause_at("trainer_commit")
+
+    async def finalize(**_kwargs):
+        await pause_at("finalize")
+        return []
+
+    coord.publish_fn = publish
+    actor = SimpleNamespace(
+        update_weights=AsyncMock(
+            return_value=WeightUpdateOutput(
+                weight_version=1, failed_cell_ids=(), pending_weight_update=True, pending_publish_payload={}
+            )
+        ),
+        wait_pending_weight_update=AsyncMock(side_effect=commit),
+    )
+    executor = SimpleNamespace(set_weight_version=AsyncMock())
+    controller = SimpleNamespace(
+        start_update_weights=AsyncMock(return_value=_make_info()),
+        end_update_weights=AsyncMock(side_effect=finalize),
+        abort_update_weights=AsyncMock(),
+    )
+    caller = asyncio.create_task(
+        start_update_weights(_base_orchestrator_args(), actor, executor, controller, coordinator=coord)
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    caller.cancel()
+    try:
+        if cancel_at != "publish":
+            # The remote commit can no longer be rolled back. Cancellation must wait for it.
+            await asyncio.sleep(0)
+            assert not caller.done()
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(caller, timeout=5)
+    finally:
+        release.set()
+    if cancel_at != "publish":
+        actor.wait_pending_weight_update.assert_awaited_once_with(publish_result=WeightUpdatePublishResult())
+        controller.end_update_weights.assert_awaited_once()
+        controller.abort_update_weights.assert_not_awaited()
+        executor.set_weight_version.assert_awaited_once_with(1, trainer_model_id=None)
+        return
+    actor.wait_pending_weight_update.assert_awaited_once_with(
+        publish_result=WeightUpdatePublishResult(status=WeightUpdatePublishStatus.UNKNOWN)
+    )
+    controller.abort_update_weights.assert_awaited_once()
+    controller.end_update_weights.assert_not_awaited()
+    executor.set_weight_version.assert_not_awaited()
+
+
+async def test_start_update_weights_coordinated_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     args = _base_orchestrator_args()
+    logged = []
+    monkeypatch.setattr(placement_group_mod.tracking, "log", lambda _args, row, **_kw: logged.append(row))
     info = _make_info(["c0", "c1"])
     staged = {"manifest": [["w", [2], "bfloat16"]], "num_trainer_ranks": 1, "skip_d2h": False}
 
     def _mocks(output: WeightUpdateOutput):
         actor = SimpleNamespace(
             update_weights=AsyncMock(return_value=output),
-            wait_pending_weight_update=AsyncMock(),
+            wait_pending_weight_update=AsyncMock(return_value=None),
             export_hf=AsyncMock(),
         )
         rollout_exec = SimpleNamespace(set_weight_version=AsyncMock())
@@ -415,14 +484,17 @@ async def test_start_update_weights_coordinated_paths(tmp_path: Path):
 
     # Blocking (can_bg=False) settles inline and returns None.
     coord = _DummyCoordinator(can_bg=False)
+    coord.publish_fn = AsyncMock(return_value=WeightUpdatePublishResult(metrics=(("publish_s", 0.5),)))
     actor, rx, inf = _mocks(
         WeightUpdateOutput(
             weight_version=1, failed_cell_ids=(), pending_weight_update=True, pending_publish_payload=staged
         )
     )
+    actor.wait_pending_weight_update.return_value = {"stage_s": 0.25}
     assert (
         await start_update_weights(args, actor, rx, inf, rollout_id=0, coordinator=coord, allow_overlap=True) is None
     )
+    assert logged == [{"rollout/step": 0, "stage_s": 0.25, "publish_s": 0.5}]
     assert coord.prepared == [(info, True)]
     assert actor.update_weights.await_args.kwargs["info"].attempt_context["d2h_and_unbind"] is True
     inf.end_update_weights.assert_awaited_once()
@@ -434,7 +506,7 @@ async def test_start_update_weights_coordinated_paths(tmp_path: Path):
 
     async def _gated_publish(_info, _staged, _v, _t):
         await gate.wait()
-        return WeightUpdatePublishResult(status=WeightUpdatePublishStatus.SUCCEEDED, failed_cell_ids=("c1",))
+        return WeightUpdatePublishResult(failed_cell_ids=("c1",), metrics=(("publish_s", 0.5),))
 
     coord.publish_fn = _gated_publish
     actor, rx, inf = _mocks(
@@ -445,8 +517,11 @@ async def test_start_update_weights_coordinated_paths(tmp_path: Path):
     pending = await start_update_weights(args, actor, rx, inf, rollout_id=1, coordinator=coord, allow_overlap=True)
     assert isinstance(pending, PendingWeightUpdate)
     inf.end_update_weights.assert_not_awaited()
+    actor.wait_pending_weight_update.return_value = {"stage_s": 0.25}
     gate.set()
-    await pending.settle()
+    assert await pending.settle() == {"stage_s": 0.25, "publish_s": 0.5}
+    assert await pending.settle() == {"stage_s": 0.25, "publish_s": 0.5}
+    actor.wait_pending_weight_update.assert_awaited_once()
     assert inf.end_update_weights.await_args.kwargs["failed_cell_ids"] == ("c1",)
 
     # Missing coordinator with pending_publish_payload notifies trainer FAILED and aborts.
@@ -558,7 +633,10 @@ async def test_start_update_weights_coordinated_paths(tmp_path: Path):
             weight_version=8, failed_cell_ids=(), pending_weight_update=True, pending_publish_payload=staged
         )
     )
+    coord.publish_fn = AsyncMock(return_value=WeightUpdatePublishResult(metrics=(("publish_s", 9.0),)))
+    logged.clear()
     await update_weights(args, actor, rx, inf, coordinator=coord)
+    assert not logged  # Startup does not share rollout 0's metric keys.
     assert coord.prepared == [(info, False)]
     inf.end_update_weights.assert_awaited_once()
 
@@ -574,6 +652,8 @@ def test_rpc_surface_roundtrips_coordinator_fields(status: WeightUpdatePublishSt
         spec = collect_rpc_method_specs(cls)["wait_pending_weight_update"]
         decoded = spec.serializer.decode_query(spec.serializer.encode_query({"publish_result": result}))
         assert decoded["publish_result"] == result
+        for metrics in (None, {"stage_s": 0.25}):
+            assert spec.serializer.decode_result(spec.serializer.encode_result(metrics)) == metrics
 
 
 async def test_train_and_train_async_close_coordinator_after_settle(monkeypatch: pytest.MonkeyPatch):

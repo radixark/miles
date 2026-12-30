@@ -199,8 +199,8 @@ class WeightUpdater:
     def wait_pending_sync(self) -> None:
         self.protocol.wait_pending_sync()
 
-    def complete_coordinated_sync(self, publish_result: WeightUpdatePublishResult) -> None:
-        self.protocol.complete_coordinated_sync(publish_result)
+    def complete_coordinated_sync(self, publish_result: WeightUpdatePublishResult) -> dict[str, float] | None:
+        return self.protocol.complete_coordinated_sync(publish_result)
 
     @torch.no_grad()
     def update_weights(

@@ -565,6 +565,7 @@ class TestPendingBackgroundWeightUpdate:
         *,
         weight_version: int | None = None,
         error: BaseException | None = None,
+        metrics: dict[str, float] | None = None,
     ) -> Any:
         class _FakePending:
             def __init__(self) -> None:
@@ -572,12 +573,13 @@ class TestPendingBackgroundWeightUpdate:
                 self.rollout_id = rollout_id
                 self.weight_version = weight_version
 
-            async def settle(self) -> None:
+            async def settle(self) -> dict[str, float] | None:
                 if not self.done:
                     events.append(f"settle_weight_update:{rollout_id}")
                     self.done = True
                 if error is not None:
                     raise error
+                return metrics
 
         return _FakePending()
 
@@ -793,7 +795,7 @@ class TestPendingBackgroundWeightUpdate:
             RolloutDataPack(sample_indices=[2]),
         ]
         monkeypatch.setattr(
-            train_async_driver.tracking, "log", lambda _args, metrics, *, step_key: logged.append((metrics, step_key))
+            placement_group_mod.tracking, "log", lambda _args, metrics, *, step_key: logged.append((metrics, step_key))
         )
 
         next_version = 0
@@ -859,7 +861,7 @@ class TestPendingBackgroundWeightUpdate:
         logged: list[dict[str, Any]] = []
         args = _make_args(fully_async=True, num_rollout=2, update_weights_interval=1)
         components = _install_driver_fakes(monkeypatch, args, events)
-        monkeypatch.setattr(train_async_driver.tracking, "log", lambda _args, metrics, **_kw: logged.append(metrics))
+        monkeypatch.setattr(placement_group_mod.tracking, "log", lambda _args, metrics, **_kw: logged.append(metrics))
         clock = {"now": 10.0}
         monkeypatch.setattr(train_async_driver.time, "perf_counter", lambda: clock["now"])
 
@@ -911,7 +913,7 @@ class TestPendingBackgroundWeightUpdate:
         args = _make_args(fully_async=True, num_rollout=3, update_weights_interval=1)
         components = _install_driver_fakes(monkeypatch, args, events)
         components.rollout_executor.try_get_results = [RolloutDataPack(sample_indices=[1]), None]
-        monkeypatch.setattr(train_async_driver.tracking, "log", lambda _args, metrics, **_kw: logged.append(metrics))
+        monkeypatch.setattr(placement_group_mod.tracking, "log", lambda _args, metrics, **_kw: logged.append(metrics))
 
         async def start_update_weights(
             _args: Any,
@@ -924,7 +926,10 @@ class TestPendingBackgroundWeightUpdate:
         ) -> Any:
             events.append(f"start_update_weights:{rollout_id}")
             return self._make_pending(
-                events, rollout_id, weight_version=None if rollout_id is None else rollout_id + 1
+                events,
+                rollout_id,
+                weight_version=None if rollout_id is None else rollout_id + 1,
+                metrics=None if rollout_id is None else {"stage_s": 0.1 + rollout_id, "publish_s": 5.0 + rollout_id},
             )
 
         monkeypatch.setattr(train_async_driver, "start_update_weights", start_update_weights)
@@ -940,6 +945,9 @@ class TestPendingBackgroundWeightUpdate:
             < events.index("actor_train:2")
         )
         assert [row["rollout/step"] for row in logged] == [0, 1, 2]
+        # A hit, immediate settle on a miss, and the final drain all belong to their own update.
+        assert [row["publish_s"] for row in logged] == [5.0, 6.0, 7.0]
+        assert [row["stage_s"] for row in logged] == [0.1, 1.1, 2.1]
         assert logged[0]["rollout/fully_async/pending_try_get_hit_rate"] == pytest.approx(1.0)
         assert logged[1]["rollout/fully_async/pending_try_get_hit"] == 0.0
         assert logged[1]["rollout/fully_async/pending_try_get_hit_rate"] == pytest.approx(0.5)

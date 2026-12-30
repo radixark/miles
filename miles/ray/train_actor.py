@@ -396,7 +396,9 @@ class TrainRayActor(NodeProbeMixin):
             return None
         return self.weight_updater.finalize_weights_export(export_dir, wait=wait)
 
-    def wait_pending_weight_update(self, publish_result: WeightUpdatePublishResult | None = None) -> None:
+    def wait_pending_weight_update(
+        self, publish_result: WeightUpdatePublishResult | None = None
+    ) -> dict[str, float] | None:
         """Block until any background weight transfer settles and surface its errors."""
         if self.weight_updater is None:
             return

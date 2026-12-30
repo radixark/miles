@@ -63,9 +63,11 @@ from miles.utils.hot_restart import (
     wait_trainers_idle,
     wait_until_worker_not_initialized,
 )
+from miles.utils.metric_utils import compute_rollout_step, namespace_metrics
 from miles.utils.retry_utils import NonRetryableError
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook_async
 from miles.utils.test_utils.fault_injector.models import FaultHookName
+from miles.utils.tracking_utils import tracking
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.types import DeployComponent, DeploymentIdentity
 from miles.utils.workers.worker_handle import BaseWorkerHandle
@@ -551,7 +553,7 @@ class PendingWeightUpdate:
         self._trainer_model_id = trainer_model_id
         self._coordinator = coordinator
         self._publish_task = publish_task
-        self._settle_task: asyncio.Task[None] | None = None
+        self._settle_task: asyncio.Task[dict[str, float] | None] | None = None
 
     @property
     def done(self) -> bool:
@@ -586,14 +588,14 @@ class PendingWeightUpdate:
         except Exception:
             logger.exception("Failed to abort weight update after coordinated publish failure")
 
-    async def _complete_transfer(self) -> WeightUpdateOutput:
+    async def _complete_transfer(self) -> tuple[WeightUpdateOutput, dict[str, float] | None]:
         if self._publish_task is None:
             try:
                 await self._actor_model.wait_pending_weight_update()
             except BaseException:
                 await self.abort()
                 raise
-            return self._output
+            return self._output, None
         try:
             publish_result = await self._publish_task
         except BaseException as error:
@@ -627,14 +629,28 @@ class PendingWeightUpdate:
             )
             raise NonRetryableError("No inference cell received the weights")
         try:
-            await self._actor_model.wait_pending_weight_update(publish_result=publish_result)
+            stage_metrics = await self._actor_model.wait_pending_weight_update(publish_result=publish_result)
         except BaseException:
             await self.abort()
             raise
-        return replace(self._output, failed_cell_ids=publish_result.failed_cell_ids)
+        metrics = (stage_metrics or {}) | dict(publish_result.metrics)
+        return replace(self._output, failed_cell_ids=publish_result.failed_cell_ids), metrics
 
-    async def _run_settle(self) -> None:
-        output = await self._complete_transfer()
+    async def _run_settle(self) -> dict[str, float] | None:
+        output, metrics = await self._complete_transfer()
+        replay_checkpoint_dir = None
+        if self._publish_task is not None and self._args.check_weight_update_replay_dir is not None:
+            replay_checkpoint_dir = os.path.join(
+                self._args.check_weight_update_replay_dir, f"weight_v{output.weight_version}"
+            )
+            try:
+                await self._actor_model.export_hf(
+                    0 if self._rollout_id is None else self._rollout_id, replay_checkpoint_dir
+                )
+            except BaseException:
+                shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
+                await self.abort()
+                raise
         await _finalize_update_weights(
             self._args,
             self._rollout_executor,
@@ -643,16 +659,36 @@ class PendingWeightUpdate:
             output=output,
             rollout_id=self._rollout_id,
             trainer_model_id=self._trainer_model_id,
-            replay_checkpoint_dir=None,
+            replay_checkpoint_dir=replay_checkpoint_dir,
         )
+        return metrics
 
-    async def settle(self) -> None:
+    async def settle(self) -> dict[str, float] | None:
+        """Commit once and return the timings for the rollout that started this update."""
         if self._settle_task is None:
             self._settle_task = asyncio.create_task(self._run_settle())
         if self._settle_task.done():
-            self._settle_task.result()
-            return
-        await asyncio.shield(self._settle_task)
+            return self._settle_task.result()
+        return await asyncio.shield(self._settle_task)
+
+
+def log_weight_update_metrics(
+    args, metrics: dict[str, float], *, rollout_id: int | None, trainer_model_id: str | None = None
+) -> None:
+    """Report an update on its own rollout, keeping startup out of the first training step."""
+    if rollout_id is None:
+        logger.info("Initial weight update metrics: %s", metrics)
+        return
+    try:
+        log_dict, step_key = namespace_metrics(
+            metrics,
+            trainer_model_id=trainer_model_id,
+            step_name="rollout/step",
+            step=compute_rollout_step(args, rollout_id),
+        )
+        tracking.log(args, log_dict, step_key=step_key)
+    except Exception:
+        logger.warning("Failed to log weight update metrics", exc_info=True)
 
 
 async def _finalize_update_weights(
@@ -793,40 +829,25 @@ async def start_update_weights(
             coordinator=coordinator,
             publish_task=publish_task,
         )
-        if args.check_weight_update_replay_dir is not None and output.weight_version is not None:
-            settled_output = await pending._complete_transfer()
-            replay_checkpoint_dir = os.path.join(
-                args.check_weight_update_replay_dir, f"weight_v{settled_output.weight_version}"
-            )
-            try:
-                await actor_model.export_hf(0 if rollout_id is None else rollout_id, replay_checkpoint_dir)
-            except BaseException:
-                shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
-                await inference_controller.abort_update_weights()
-                raise
-            await _finalize_update_weights(
-                args,
-                rollout_executor,
-                inference_controller,
-                info=info,
-                output=settled_output,
-                rollout_id=rollout_id,
-                trainer_model_id=trainer_model_id,
-                replay_checkpoint_dir=replay_checkpoint_dir,
-            )
-            return None
-        if run_in_background:
-            try:
+        try:
+            if run_in_background:
                 await asyncio.sleep(0)
-            except BaseException:
+                return pending
+            metrics = await pending.settle()
+        except asyncio.CancelledError:
+            # No caller owns the handle yet. Cancel an unfinished publish, but if publication
+            # already succeeded, finish committing it before the caller closes the coordinator.
+            if not pending.done:
                 publish_task.cancel()
                 try:
                     await pending.settle()
-                except BaseException:
+                except asyncio.CancelledError:
                     pass
-                raise
-            return pending
-        await pending.settle()
+                except Exception:
+                    logger.exception("Failed to drain a cancelled coordinated weight update")
+            raise
+        if metrics:
+            log_weight_update_metrics(args, metrics, rollout_id=rollout_id, trainer_model_id=trainer_model_id)
         return None
     if output.pending_weight_update:
         return PendingWeightUpdate(

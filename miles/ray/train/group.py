@@ -580,7 +580,9 @@ class TrainerController:
 
         return output
 
-    async def wait_pending_weight_update(self, publish_result: WeightUpdatePublishResult | None = None) -> None:
+    async def wait_pending_weight_update(
+        self, publish_result: WeightUpdatePublishResult | None = None
+    ) -> dict[str, float] | None:
         """Wait until any background weight transfer launched by update_weights settles."""
         with self._exclusive_collective_op("wait_pending_weight_update"):
             cell, self._pending_weight_update_cell = self._pending_weight_update_cell, None
@@ -593,7 +595,7 @@ class TrainerController:
                     "update settled"
                 )
             kwargs = {"publish_result": publish_result} if publish_result is not None else {}
-            await self._execute_on(
+            results = await self._execute_on(
                 cell, "wait_pending_weight_update", timeout=self.args.update_weights_timeout, **kwargs
             )
             if publish_result is not None and publish_result.status is not WeightUpdatePublishStatus.SUCCEEDED:
@@ -611,6 +613,8 @@ class TrainerController:
                         "failed_cell_ids": failed_cell_ids,
                     }
                 get_event_logger().log(WeightUpdateResultEvent, event_payload)
+            if publish_result is not None:
+                return results[0]  # Rank 0 owns the trainer-side timings.
 
     async def _update_weights_on_first_alive_cell(
         self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None

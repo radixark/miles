@@ -156,8 +156,8 @@ class WeightTransferProtocol(ABC):
     def wait_pending_sync(self) -> None:  # noqa: B027 — optional hook
         """Wait for any background weight transfer started by this protocol."""
 
-    def complete_coordinated_sync(self, publish_result: WeightUpdatePublishResult) -> None:
-        """Finalize trainer-side staging state using the coordinator's publish outcome."""
+    def complete_coordinated_sync(self, publish_result: WeightUpdatePublishResult) -> dict[str, float] | None:
+        """Finalize staging. Rank 0 may return timings to log with this background publish."""
         self.wait_pending_sync()
 
     def iteration_options(self, iterator: "HfWeightIteratorBase", *, exporting: bool) -> dict[str, bool]:

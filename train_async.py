@@ -8,6 +8,7 @@ from miles.ray.placement_group import (
     PendingWeightUpdate,
     create_components,
     create_trainer_handles,
+    log_weight_update_metrics,
     maybe_start_api_server,
     start_update_weights,
 )
@@ -17,14 +18,12 @@ from miles.utils.arguments import validate_async_off_policy_correction
 from miles.utils.async_utils import Disposer, eager_create_task, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
-from miles.utils.metric_utils import compute_rollout_step, namespace_metrics
 from miles.utils.misc import should_run_periodic_action
 from miles.utils.orchestration_utils import (
     OrchestratorStartupInfo,
     init_orchestration_script,
     parse_orchestrator_startup_info,
 )
-from miles.utils.tracking_utils import tracking
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +38,11 @@ def _log_background_weight_update_metrics(
     try_get_hit: bool | None,
     try_get_hits: int,
     try_get_attempts: int,
+    transfer_metrics: dict[str, float] | None,
 ) -> None:
     exposed_s = start_s + try_get_s + settle_wait_s
     metrics: dict[str, float] = {
+        **(transfer_metrics or {}),
         "perf/background_weight_update_start_time": start_s,
         "perf/background_weight_update_settle_wait_time": settle_wait_s,
         "perf/background_weight_update_exposed_time": exposed_s,
@@ -63,16 +64,7 @@ def _log_background_weight_update_metrics(
         exposed_s,
         suffix,
     )
-    try:
-        log_dict, step_key = namespace_metrics(
-            metrics,
-            trainer_model_id=None,
-            step_name="rollout/step",
-            step=compute_rollout_step(args, pending_rollout_id),
-        )
-        tracking.log(args, log_dict, step_key=step_key)
-    except Exception:
-        logger.warning("Failed to log background weight update metrics", exc_info=True)
+    log_weight_update_metrics(args, metrics, rollout_id=pending_rollout_id)
 
 
 # The framework supports other asynchronous approaches such as fully async (see miles/rollout/fully_async_rollout.py).
@@ -175,7 +167,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         try_get_hit = pending_try_get_hit
         t_settle0 = time.perf_counter()
         try:
-            await pending.settle()
+            transfer_metrics = await pending.settle()
         except BaseException:
             if pending_weight_update is pending and pending.done:
                 pending_weight_update = None
@@ -201,6 +193,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 try_get_hit=try_get_hit,
                 try_get_hits=try_get_hits,
                 try_get_attempts=try_get_attempts,
+                transfer_metrics=transfer_metrics,
             )
         if settled_here and deferred_prepare_rollout_id is not None:
             prepare_id, deferred_prepare_rollout_id = deferred_prepare_rollout_id, None

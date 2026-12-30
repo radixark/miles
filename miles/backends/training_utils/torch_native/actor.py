@@ -192,7 +192,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
         pending.publish()
         return True
 
-    def wait_pending_weight_update(self, publish_result: WeightUpdatePublishResult | None = None) -> None:
+    def wait_pending_weight_update(
+        self, publish_result: WeightUpdatePublishResult | None = None
+    ) -> dict[str, float] | None:
         if self.weight_updater is None:
             return
         if self._pending_update_error is not None:
@@ -200,10 +202,11 @@ class TorchNativeTrainRayActor(TrainRayActor):
             raise error
         pending_verify, self._pending_verify_version = self._pending_verify_version, None
         pending_update, self._pending_update = self._pending_update, None
+        stage_metrics = None
         if publish_result is None:
             self.weight_updater.wait_pending_sync()
         else:
-            self.weight_updater.complete_coordinated_sync(publish_result)
+            stage_metrics = self.weight_updater.complete_coordinated_sync(publish_result)
             if publish_result.status is not WeightUpdatePublishStatus.SUCCEEDED:
                 return
         if pending_verify is not None and self.args.ci_test:
@@ -220,6 +223,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             pending_version, pending_receipt = pending_update
             self._published_weight_version = pending_version
             self.weight_updater.protocol.record_candidate_receipt(pending_receipt)
+        return stage_metrics
 
     @timer
     def sleep(self) -> None:
