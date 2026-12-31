@@ -626,6 +626,10 @@ padded to `--seq-length`, and `--max-tokens-per-gpu` may not exceed
 reduce-scatters the gradients once per step instead of once per microbatch, at the cost of
 holding the full parameters and gradients on every rank. Pipeline parallelism refuses it.
 
+`--titan-fsdp-reduce-dtype` (float32 or bfloat16) is FSDP's gradient reduce dtype. Unset, it
+takes the platform's `fsdp_reduce_dtype` (float32; bfloat16 on TPU), or float32 under
+`--titan-fsdp-gather-once`, which accumulates microbatch gradients in it; the choice is logged.
+
 ### 4. Getting weights in and out
 
 Nothing to configure: weights are streamed to SGLang under HF names through the model's own

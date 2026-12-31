@@ -44,6 +44,8 @@ class Platform:
     tensor_parallel = True
     # the rollout engines' KV cache dtype when --sglang-kv-cache-dtype is left at "auto"; None keeps the engine's choice
     rollout_kv_cache_dtype: str | None = None
+    # FSDP's gradient reduce dtype when --titan-fsdp-reduce-dtype is unset
+    fsdp_reduce_dtype = "float32"
     # under --true-on-policy-mode the engine returns log-probs in the trainer's precision (bf16); True: in fp32
     true_on_policy_fp32_logprobs = False
     # torch_tpu lowers rowwise torch._scaled_mm and 2D x 3D torch._scaled_grouped_mm (--titan-fp8-recipe)

@@ -33,6 +33,9 @@ class TpuPlatform(Platform):
     # sglang-torchtpu turns "auto" into an fp8 KV cache without scales, which skews rollout logprobs against the
     # bf16 trainer; fp8 stays available through --sglang-kv-cache-dtype fp8_e4m3
     rollout_kv_cache_dtype = "bfloat16"
+    # XLA lowers FSDP's 1-D gradient reduce-scatter to an all-reduce plus a slice, so its time follows the bytes:
+    # bf16 halves them (and the reduce buffers); the sum is still accumulated in f32 inside the collective
+    fsdp_reduce_dtype = "bfloat16"
     titan_fp8_rowwise = True
     titan_params_on_device = True
     titan_auto_skip_actor_forward_only = True

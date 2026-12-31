@@ -1,3 +1,4 @@
+import logging
 import math
 from dataclasses import dataclass, field
 
@@ -13,6 +14,8 @@ from miles.backends.training_utils.loss.hub.response_layout import padded_rows_e
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK
 from miles.platforms import current_platform
 from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled
+
+logger = logging.getLogger(__name__)
 
 _FSDP_REDUCE_DTYPES = ("float32", "bfloat16")
 TITAN_FP8_RECIPES = ("rowwise", "rowwise_with_gw_hp")
@@ -33,8 +36,9 @@ class TorchtitanArgs(FSDPArgs):
     # FSDP all-gathers params once per pass and reduce-scatters grads once per step; each rank holds full
     # bf16 params and fp32 grads for the pass
     titan_fsdp_gather_once: bool = False
-    # FSDP's gradient reduce dtype: bfloat16 halves the reduce-scatter buffers and bytes
-    titan_fsdp_reduce_dtype: str = "float32"
+    # FSDP's gradient reduce dtype: bfloat16 halves the reduce-scatter buffers and bytes; unset: the platform's
+    # fsdp_reduce_dtype (float32 under --titan-fsdp-gather-once), resolved by _resolve_fsdp_reduce_dtype
+    titan_fsdp_reduce_dtype: str | None = None
     # static-shape EP dispatch (AllGatherTokenDispatcher): each rank's expert buffer holds this many times its own
     # routed rows (tokens x top-k) and drops the rows past it; unset: the worst case, every routed row, nothing dropped
     titan_moe_capacity_factor: float | None = None
@@ -80,6 +84,7 @@ def validate_torchtitan_args(args) -> None:
             "inside the rope kernel"
         )
 
+    _resolve_fsdp_reduce_dtype(args)
     if args.titan_fsdp_reduce_dtype not in _FSDP_REDUCE_DTYPES:
         raise ValueError(
             f"--titan-fsdp-reduce-dtype {args.titan_fsdp_reduce_dtype!r}: expected one of {_FSDP_REDUCE_DTYPES}"
@@ -149,6 +154,19 @@ def validate_torchtitan_args(args) -> None:
     if is_lora_enabled(args):
         _validate_lora_args(args)
     validate_response_layout_args(args)
+
+
+def _resolve_fsdp_reduce_dtype(args) -> None:
+    """An unset --titan-fsdp-reduce-dtype takes the platform's default, or float32 under --titan-fsdp-gather-once,
+    which accumulates the microbatch gradients in the reduce dtype. An explicit value is kept and validated."""
+    if args.titan_fsdp_reduce_dtype is not None:
+        return
+    if args.titan_fsdp_gather_once:
+        dtype, reason = "float32", "--titan-fsdp-gather-once accumulates microbatch gradients in it"
+    else:
+        dtype, reason = current_platform.fsdp_reduce_dtype, f"the {current_platform.device_type} default"
+    logger.info("--titan-fsdp-reduce-dtype unset: %s (%s)", dtype, reason)
+    args.titan_fsdp_reduce_dtype = dtype
 
 
 def _validate_params_on_device(args) -> None:
