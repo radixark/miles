@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import logging
 import math
+import os
 import threading
 from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -38,6 +39,7 @@ from miles.utils.checkpoint_service.upload.object_store import (
     join_key,
     transfer_read_timeout_s,
     validate_download_range_concurrency,
+    validate_s3_use_accelerate,
 )
 from miles.utils.checkpoint_service.upload.retry import (
     ExpiredCredentialsError,
@@ -75,6 +77,7 @@ _RETRYABLE_CODES = {
 _EXPIRED_CODES = {"ExpiredToken", "ExpiredTokenException", "TokenRefreshRequired", "RequestExpired"}
 # botocore credential provider methods that mean a person's login or long-term keys; env keys never refresh
 _USER_CREDENTIAL_METHODS = {"sso", "login", "shared-credentials-file", "config-file", "explicit", "env"}
+_CUSTOM_S3_ENDPOINT_ENV_VARS = ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL")
 
 
 class S3ObjectStore:
@@ -87,8 +90,10 @@ class S3ObjectStore:
         prefix: str,
         retrier: Retrier,
         download_range_concurrency: int = DEFAULT_DOWNLOAD_RANGE_CONCURRENCY,
+        s3_use_accelerate: bool = False,
     ) -> None:
         download_range_concurrency = validate_download_range_concurrency(download_range_concurrency)
+        s3_use_accelerate = validate_s3_use_accelerate(s3_use_accelerate)
         # keep default pool floor for the shared client even when range concurrency is lowered
         self._max_pool_connections = _PART_CONCURRENCY * 2 + max(
             download_range_concurrency, DEFAULT_DOWNLOAD_RANGE_CONCURRENCY
@@ -96,6 +101,7 @@ class S3ObjectStore:
         self._bucket = bucket
         self._prefix = prefix
         self._retrier = retrier
+        self._s3_use_accelerate = s3_use_accelerate
         self._session = boto3.Session()
         self._client = self._create_client()
         self._parts = ThreadPoolExecutor(max_workers=_PART_CONCURRENCY, thread_name_prefix="s3-upload-part")
@@ -374,6 +380,12 @@ class S3ObjectStore:
         self._client = self._create_client()
 
     def _create_client(self) -> Any:
+        # botocore refuses S3 Transfer Acceleration when any custom endpoint URL is configured
+        s3_config = (
+            {"use_accelerate_endpoint": True}
+            if self._s3_use_accelerate and not _has_custom_s3_endpoint(self._session)
+            else None
+        )
         return self._session.client(
             "s3",
             config=Config(
@@ -381,6 +393,7 @@ class S3ObjectStore:
                 connect_timeout=10,
                 read_timeout=transfer_read_timeout_s(_MIN_PART_BYTES),
                 max_pool_connections=self._max_pool_connections,
+                s3=s3_config,
             ),
         )
 
@@ -439,6 +452,24 @@ def _classify(code: str, *, status: int | None, message: str) -> StoreError:
 
 def _code(error: ClientError) -> str:
     return error.response.get("Error", {}).get("Code", "")
+
+
+def _has_custom_s3_endpoint(session: boto3.Session) -> bool:
+    botocore_session = session._session
+    if botocore_session.get_config_variable("ignore_configured_endpoint_urls"):
+        return False
+    if any(os.environ.get(name) for name in _CUSTOM_S3_ENDPOINT_ENV_VARS):
+        return True
+    scoped_config = botocore_session.get_scoped_config()
+    if scoped_config.get("endpoint_url"):
+        return True
+    if services_name := scoped_config.get("services"):
+        services = (botocore_session.full_config.get("services") or {}).get(services_name)
+        if isinstance(services, dict):
+            s3_service = services.get("s3")
+            if isinstance(s3_service, dict) and s3_service.get("endpoint_url"):
+                return True
+    return False
 
 
 def _status(error: ClientError) -> int | None:

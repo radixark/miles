@@ -117,7 +117,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
 
             # the trainer pads each microbatch's tail, which is one more sequence
             self.max_samples_per_microbatch = true_on_policy.MAX_SEQUENCES - 1
-        if cp_rank0 and get_parallel_state().is_metrics_rank:
+        if get_parallel_state().is_metrics_rank:
             init_tracking(args, primary=False)
 
         _load_initial_checkpoint(self.trainer.engine, load=args.backend.load)

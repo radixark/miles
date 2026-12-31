@@ -122,7 +122,7 @@ configured.
 
 ### `--session-message-matcher`
 
-Some harnesses do not replay history verbatim — they reserialize tool-call arguments or drop `reasoning_content` — and the default `strict` matcher counts that as divergence (v1 rollback, v2 branching). This flag loosens what "the same message" means during replay: choose a looser built-in selector (see [Agentic Rollout (TITO)](/user-guide/agentic-rollout#choose-replay-matching)) or supply your own matcher via a trusted dotted import path:
+Some harnesses do not replay history verbatim — they reserialize tool-call arguments or drop `reasoning_content` — and the default `strict` matcher counts that as divergence (v1 rollback, v2 branching). This flag loosens what "the same message" means during replay: choose a looser built-in selector (see [Agentic Rollout (TITO)](/user-guide/agentic-rollout#choose-replay-matching)) or supply your own matcher via a trusted dotted import path. If your harness deliberately strips `reasoning_content` to remove earlier thinking from context, keep comparing `reasoning_content` instead; see [Drop thinking between user turns](/user-guide/agentic-rollout#drop-thinking-between-user-turns).
 
 ```python
 def matcher(stored_message: dict[str, Any], replayed_message: dict[str, Any]) -> bool:
