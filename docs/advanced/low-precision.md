@@ -369,7 +369,8 @@ On the rollout side, the launcher sets `SGLANG_DSV4_FP4_EXPERTS=1` and the
 need `--update-weight-transfer-mode broadcast_packed`, which sends their UE8M0
 scales as bytes.
 
-`--routed-expert-qat` supports DeepSeek-V4 through the Megatron-Bridge provider.
+`--routed-expert-qat` supports DeepSeek-V4 through the Megatron-Bridge provider,
+and Ergo through its own provider when training uses an FP8 or FP4 recipe.
 It requires `--bf16` or `--fp16` with fp32 master weights and a Megatron-LM whose
 `TransformerConfig` has the `moe_expert_fake_quant` field. It does not support
 Megatron FSDP, the Transformer Engine op fuser, or CUDA graphs.

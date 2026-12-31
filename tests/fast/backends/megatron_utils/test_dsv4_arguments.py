@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from miles.utils.args.configs.custom_megatron_plugins import Dsv4MegatronPluginsConfig
+from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.arguments import validate_routed_expert_quantization_args
 from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE, is_dsv4_model, normalize_dsv4_args
 
@@ -120,6 +121,20 @@ def test_routed_expert_qat_rejects_paths_that_would_skip_the_rounding(overrides,
         validate_routed_expert_quantization_args(
             _quantization_args(routed_expert_qat="mxfp4", **overrides), _fp8_checkpoint_config()
         )
+
+
+def test_routed_expert_qat_on_ergo_needs_the_provider_that_applies_it():
+    config = SimpleNamespace(model_type="ergo")
+    ergo = {"routed_expert_qat": "mxfp4", "megatron_to_hf_mode": "raw"}
+    provider = CustomFunctionConfig(path="miles_plugins.models.ergo.ergo_model_provider")
+
+    validate_routed_expert_quantization_args(_quantization_args(**ergo, custom_model_provider_path=provider), config)
+
+    for other in (None, CustomFunctionConfig(path="pkg.model_provider")):
+        with pytest.raises(ValueError, match="Ergo's provider"):
+            validate_routed_expert_quantization_args(
+                _quantization_args(**ergo, custom_model_provider_path=other), config
+            )
 
 
 def test_routed_expert_qat_accepts_fp32_masters_of_a_precision_aware_optimizer():

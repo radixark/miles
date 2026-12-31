@@ -2814,15 +2814,20 @@ def validate_routed_expert_quantization_args(args, hf_config) -> None:
 
 # Models whose routed-expert layout keeps each 1x32 MXFP4 block of the trained weight intact through
 # the conversion to the rollout checkpoint, so that rounding in training matches the rollout encoding.
-_ROUTED_EXPERT_QAT_MODEL_TYPES = ("deepseek_v4",)
+_ROUTED_EXPERT_QAT_MODEL_TYPES = ("deepseek_v4", "ergo")
 
 
 def _validate_routed_expert_qat_args(args, hf_config) -> None:
-    if args.megatron_to_hf_mode != "bridge":
+    if hf_config.model_type == "ergo":
+        # Ergo has no Megatron-Bridge provider; its own model provider applies the flag.
+        provider = args.custom_model_provider_path
+        if provider is None or not provider.path.startswith("miles_plugins.models.ergo."):
+            raise ValueError("--routed-expert-qat on Ergo needs --custom-model-provider-path to be Ergo's provider.")
+    elif args.megatron_to_hf_mode != "bridge":
         raise ValueError(
             "--routed-expert-qat is configured through the Megatron-Bridge provider; use --megatron-to-hf-mode bridge."
         )
-    if args.custom_model_provider_path is not None:
+    elif args.custom_model_provider_path is not None:
         raise ValueError(
             "--routed-expert-qat is configured through the Megatron-Bridge provider, which "
             "--custom-model-provider-path replaces."
