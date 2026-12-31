@@ -86,12 +86,19 @@ def maybe_resume_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUp
     async_utils.wait_futures([updater.submit_client_call("continue_generation") for updater in cell_updaters])
 
 
-def weight_update_selector(*, speculative_algorithm: str | None, enable_mtp_training: bool) -> str:
+def weight_update_selector(*, enable_mtp_training: bool) -> str:
     """Engine runners a weight sync covers. A speculative draft is synced only when the
-    trainer trains its MTP layers (--enable-mtp-training); any other draft keeps its startup weights."""
-    if speculative_algorithm and not enable_mtp_training:
-        return "target"
-    return "all"
+    trainer trains its MTP layers (--enable-mtp-training); any other draft keeps its startup weights.
+    An engine without a draft runs only the target, so both selectors cover the same weights there."""
+    return "all" if enable_mtp_training else "target"
+
+
+def _mark_failed_weight_sync_results(cell_updaters: Sequence[_RolloutCellUpdater], results: list, *, op: str) -> None:
+    """Mark each cell that reported ``success=False`` errored (raises immediately when weight-update FT is off)."""
+    for updater, result in zip(cell_updaters, results, strict=True):
+        if isinstance(result, Mapping) and result.get("success") is False:
+            msg = result.get("message") or result.get("error_message") or result.get("error") or "unknown error"
+            updater.mark_errored(RuntimeError(f"{op} failed on a rollout engine: {msg}"))
 
 
 def begin_weight_update(
@@ -99,12 +106,13 @@ def begin_weight_update(
 ) -> None:
     """Open a weight-update session on the selected engines. ``sync_base=False``
     declares an adapter-only session: no quant unpack, base tensors rejected."""
-    async_utils.wait_futures(
+    results = async_utils.wait_futures(
         [
             updater.submit_client_call("begin_weight_update", selector=selector, sync_base=sync_base)
             for updater in cell_updaters
         ]
     )
+    _mark_failed_weight_sync_results(cell_updaters, results, op="begin_weight_update")
 
 
 def end_weight_update(
@@ -118,11 +126,7 @@ def end_weight_update(
             for updater in cell_updaters
         ]
     )
-    for updater, result in zip(cell_updaters, results, strict=True):
-        if isinstance(result, Mapping) and result.get("success") is False:
-            updater.mark_errored(
-                RuntimeError(f"end_weight_update failed on a rollout engine: {result.get('message')}")
-            )
+    _mark_failed_weight_sync_results(cell_updaters, results, op="end_weight_update")
 
 
 def register_lora_adapter(
@@ -140,12 +144,13 @@ def register_lora_adapter(
 
 
 def set_weight_version(cell_updaters: Sequence[_RolloutCellUpdater], weight_version: int) -> None:
-    async_utils.wait_futures(
+    results = async_utils.wait_futures(
         [
             updater.submit_client_call("update_weight_version", weight_version=str(weight_version))
             for updater in cell_updaters
         ]
     )
+    _mark_failed_weight_sync_results(cell_updaters, results, op="update_weight_version")
 
 
 def check_weight_sync_results(results: list, *, is_lora: bool) -> None:

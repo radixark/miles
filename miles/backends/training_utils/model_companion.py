@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.distributed as dist
 
 from miles.utils.types import SampleLineage
 
@@ -195,12 +194,14 @@ class SampleIdentityExtractor:
     @staticmethod
     def gather_sample_identities(local: list[SampleLineage]) -> list[SampleLineage]:
         from miles.backends.training_utils.parallel import get_parallel_state
+        from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
 
         parallel = get_parallel_state()
         if parallel.effective_dp.size == 1:
             return local
+        group = parallel.effective_dp.gloo_group
         gathered: list[list[SampleLineage] | None] = [None] * parallel.effective_dp.size
-        dist.all_gather_object(gathered, local, group=parallel.effective_dp.gloo_group)
+        GeneralPGUtil.create(group).all_gather_object(gathered, local, group=group)
         return [identity for identities in gathered if identities is not None for identity in identities]
 
 

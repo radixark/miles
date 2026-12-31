@@ -1,4 +1,4 @@
-"""Session server v1 with routing replay forcing, across a retract and a router-weight change.
+"""Session servers v1 and v2 with routing replay forcing, across a retract and a router-weight change.
 
 A control session runs two turns under the original router weights. A second session is retracted during turn 2
 while the router weights are perturbed, and turn 3 re-prefills its whole history (radix cache off). With forcing,
@@ -99,7 +99,7 @@ def _perturbed_router_checkpoint(out_dir: Path) -> str:
 
 
 @contextmanager
-def _serve_session(backend_url: str) -> Iterator[str]:
+def _serve_session(backend_url: str, version: str) -> Iterator[str]:
     port = find_available_port(31000)
     config = make_session_server_config(
         port=port,
@@ -113,7 +113,9 @@ def _serve_session(backend_url: str) -> Iterator[str]:
         apply_chat_template_kwargs={"enable_thinking": False},
         use_rollout_routing_replay=True,
         use_rollout_routing_replay_forcing=True,
-        use_session_server="v1",
+        use_session_server=version,
+        session_sample_picker_path="miles.rollout.session.v2.picker_hub.drop_same_prompt_retries",
+        session_sample_postprocessor_path="miles.rollout.session.v2.postprocessor_hub.default_postprocess",
         pause_generation_mode="retract",
         num_layers=_NUM_LAYERS,
     )
@@ -195,7 +197,11 @@ def test_routing_replay_forcing_keeps_first_computed_routes_across_retract_and_w
     assert server_info["routed_experts_forcing"]["version"] >= 1
     w1 = _perturbed_router_checkpoint(tmp_path / "w1")
 
-    with _serve_session(base_url) as session_url:
+    with _serve_session(base_url, "v1") as session_url, _serve_session(base_url, "v2") as tree_url:
+        # Reuse the weight switch below to exercise two generations of the same v2 prompt.
+        tree = f"{tree_url}/sessions/{_post(f'{tree_url}/sessions', {})['session_id']}"
+        prompt = [{"role": "user", "content": "Count from one to ten in English, separated by commas."}]
+        first = _chat(tree, prompt, max_tokens=64)["message"]
         control_endpoint, _ = _two_turns(session_url)
         endpoint, messages = _two_turns(session_url, during_turn_2=lambda: _switch_router_weights(base_url, w1))
         _chat(endpoint, [*messages, {"role": "user", "content": "Reply with exactly the label DONE."}], max_tokens=16)
@@ -234,6 +240,27 @@ def test_routing_replay_forcing_keeps_first_computed_routes_across_retract_and_w
         [sample] = decode_samples_and_merge_input_sample(samples_response.content, Sample()).samples
         assert np.array_equal(sample.rollout_routed_experts[: starts[2]], _turn_rows(records[:2]))
         assert sample.rollout_routed_experts.shape == (len(sample.tokens) - 1, _NUM_LAYERS, _ROUTED_EXPERTS_TOPK)
+
+        # A same-prompt retry after the switch must not overwrite the first root's routes.
+        retry = _chat(tree, prompt, max_tokens=3)["message"]
+        assert retry != first
+        [retried] = requests.get(tree, timeout=_HTTP_TIMEOUT_SECS).json()["records"]
+        _chat(tree, [*prompt, first, {"role": "user", "content": "Continue."}], max_tokens=8)
+        original, continued = requests.get(tree, timeout=_HTTP_TIMEOUT_SECS).json()["records"]
+        key = original["request"]["routed_experts_session_key"]
+        assert (
+            continued["request"]["routed_experts_session_key"]
+            == key
+            != retried["request"]["routed_experts_session_key"]
+        )
+        counters = continued["response"]["choices"][0]["meta_info"]["routed_experts_forcing"]
+        original_rows = _turn_rows([original])
+        assert counters["forced_tokens"] == counters["held_tokens"] == len(original_rows) > 0
+        response = requests.post(f"{tree}/samples", json={}, timeout=_HTTP_TIMEOUT_SECS)
+        assert response.status_code == 200, response.text
+        leaves = decode_samples_and_merge_input_sample(response.content, Sample()).samples
+        resumed = next(s for s in leaves if len(s.metadata["leaf"]["path_node_ids"]) == 2)
+        np.testing.assert_array_equal(resumed.rollout_routed_experts[: len(original_rows)], original_rows)
 
 
 if __name__ == "__main__":

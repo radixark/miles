@@ -108,7 +108,8 @@ Block layout is 128×128 with FP32 scales.
 (`miles/ray/train/actor_factory.py`), defaulting by hardware: `1` on Hopper, and
 `0` on Blackwell, where TransformerEngine emulates the block-wise recipe with
 MXFP8 and needs power-of-two scales. Override it only if you know you want the
-non-default for your GPU.
+non-default for your GPU. The DeepSeek-V4 launcher sets `0` on every GPU, because
+its rollout quantizes with power-of-two scales.
 
 For models that already ship 128×128 block-wise FP8 weights (DeepSeek-V3.2,
 `Qwen/Qwen3-30B-A3B-FP8`), point `--hf-checkpoint` at the
@@ -398,7 +399,7 @@ share a **channelwise / rowwise W8A8** forward contract from a single
 * **Weights, optimizer, and ICI sync**: Model parameters stay in BF16 with FP32
   AdamW master states (`--hf-checkpoint` is an unquantized BF16 directory).
   Trainer-to-engine weight updates stream BF16 tensors over ICI
-  (`--update-weight-transfer-mode ici`), and `sglang-torchtpu` re-quantizes each
+  (`--update-weight-transfer-mode custom --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.ici.UpdateWeightIci`), and `sglang-torchtpu` re-quantizes each
   updated projection in place to channelwise FP8 without double-quantization or
   `direct_compile` recompilation.
 * **High-precision exclusions**: `tok_embeddings`, `lm_head`, multimodal

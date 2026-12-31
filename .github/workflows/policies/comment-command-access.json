@@ -53,6 +53,7 @@
         "run-ci-mooncake",
         "run-ci-multimodal",
         "run-ci-multi-policy",
+        "run-ci-pd",
         "run-ci-precision",
         "run-ci-qwen35",
         "run-ci-replay",

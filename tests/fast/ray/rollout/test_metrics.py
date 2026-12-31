@@ -269,7 +269,7 @@ class TestComputeZeroStdMetrics:
 
 class TestComputeSpecMetrics:
     def test_aggregates_sglang_counters_before_computing_ratios(self):
-        args = make_args(sglang_speculative_algorithm="EAGLE")
+        args = make_args()
         samples = make_samples_grouped(1, 2)
         samples[0].spec_info = Sample.SpecInfo(
             spec_num_correct_drafts=1,
@@ -312,7 +312,7 @@ class TestComputeSpecMetrics:
         }
 
     def test_v2_deduplicates_session_carriers_and_includes_ordinary_samples(self):
-        args = make_args(sglang_speculative_algorithm="EAGLE", use_session_server="v2")
+        args = make_args(use_session_server="v2")
         session_1_metrics = self._spec_info(2, 4, 2, 6)
         ordinary_sample = Sample(
             spec_info=Sample.SpecInfo(
@@ -345,6 +345,13 @@ class TestComputeSpecMetrics:
             "spec_accept_rate": pytest.approx(3 / 5),
             "spec_accept_length": pytest.approx(5 / 2),
         }
+
+    @pytest.mark.parametrize("speculative_algorithm", [None, "EAGLE"])
+    def test_a_batch_without_speculative_verification_reports_nothing(self, speculative_algorithm):
+        """A batch with no verified drafts logs neither speculative metric, regardless of launch config."""
+        zero_session = self._member("sid-1", {"spec_info": Sample.SpecInfo().to_dict()})
+        args = make_args(sglang_speculative_algorithm=speculative_algorithm)
+        assert _compute_spec_metrics(args, [Sample(), zero_session]) == {}
 
 
 class TestTitoMismatchMetrics:
@@ -536,7 +543,7 @@ class TestR3Metrics:
     def test_turn_rates_count_every_turn_of_merged_and_single_turn_samples(self):
         samples = [
             make_sample(index=0, metadata={"lifecycle": [self._turn(0, 0), self._turn(1, 30), self._turn(0, 50)]}),
-            make_sample(index=1, metadata={"lifecycle": self._turn(0, 0)}),
+            make_sample(index=1, metadata={"leaf": True, "lifecycle": self._turn(0, 0)}),  # "leaf" from the dataset
             make_sample(index=2, metadata={"lifecycle": [self._turn(2)]}),  # an unkeyed turn has no forcing counters
         ]
 
@@ -544,6 +551,19 @@ class TestR3Metrics:
 
         assert (out["r3/retracted_turn_frac"], out["r3/forced_turn_frac"]) == (0.4, 0.5)
         assert not any(key.startswith("r3/") for key in _compute_metrics_from_samples(make_args(), samples))
+
+    def test_shared_turns_count_once_per_session_after_truncation(self):
+        root = self._turn(1, 0)
+        child = {**self._turn(0, 9), "turn": 2}
+        samples = [
+            make_sample(index=i, metadata={"session_id": session, "leaf": {"path_node_ids": path}, "lifecycle": turns})
+            for i, (session, path, turns) in enumerate(
+                [("a", [0, 1], [root]), ("a", [0, 2], [root, child]), ("b", [0], [root])]
+            )
+        ]
+        out = _compute_metrics_from_samples(make_args(use_rollout_routing_replay=True), samples)
+        assert out["r3/retracted_turn_frac"] == pytest.approx(2 / 3)
+        assert out["r3/forced_turn_frac"] == pytest.approx(1 / 3)
 
 
 class TestWeightVersionMetrics:

@@ -21,6 +21,32 @@ def test_an_unknown_accelerator_is_refused(monkeypatch):
         platforms._select_platform()
 
 
+def test_sail_is_probed_behind_the_cuda_default(monkeypatch):
+    """SAIL runs on torch.cuda, so only the cuda-family probe can tell it apart from NVIDIA."""
+    monkeypatch.delenv("MILES_ACCELERATOR", raising=False)
+    monkeypatch.setattr(platforms, "_is_sail", lambda: True)
+    platform = platforms._select_platform()
+    assert type(platform).__name__ == "SailPlatform"
+    assert platform.device_type == "cuda"
+    monkeypatch.setattr(platforms, "_is_sail", lambda: False)
+    assert type(platforms._select_platform()) is platforms.Platform
+
+
+def test_is_sail_probes_the_device_node_without_initializing_cuda(monkeypatch):
+    """_select_platform() runs at import, in CPU-only processes too, so a torch.cuda call in the probe would take a
+    context on device 0 of every one of them."""
+
+    def refuse():
+        raise AssertionError("the probe must not touch torch.cuda")
+
+    monkeypatch.setattr(platforms.torch.cuda, "is_available", refuse)
+    monkeypatch.setattr(platforms.torch.cuda, "get_device_name", refuse)
+    monkeypatch.setattr(platforms.os.path, "exists", lambda p: p == "/dev/alixpu")
+    assert platforms._is_sail() is True
+    monkeypatch.setattr(platforms.os.path, "exists", lambda p: False)
+    assert platforms._is_sail() is False
+
+
 def test_a_dynamic_helper_runs_eager_where_the_platform_compiles_static_shapes_only(monkeypatch):
     """The TPU compile backend rejects dynamic shapes, so the helper must stay the plain function there."""
 
@@ -48,7 +74,7 @@ def test_default_platform_spmd_safe_is_identity():
 
 
 def test_tpu_platform_exposes_non_colocated_capabilities(monkeypatch):
-    """TpuPlatform declares TPU Ray resources and supports ICI, tpu-sync, and disk-delta weight sync."""
+    """TpuPlatform declares TPU Ray resources and supports disk-delta and custom weight-sync plugins."""
     monkeypatch.setitem(sys.modules, "torch_tpu", ModuleType("torch_tpu"))
     spec = importlib.util.spec_from_file_location(
         "_test_tpu_platform_caps", Path(platforms.__file__).with_name("tpu.py")
@@ -59,7 +85,7 @@ def test_tpu_platform_exposes_non_colocated_capabilities(monkeypatch):
 
     assert platforms.Platform.ray_accelerator_resource == "GPU"
     assert tpu.ray_accelerator_resource == "TPU"
-    assert tpu.weight_transfer_modes == frozenset({"ici", "tpu-sync", "disk-delta"})
+    assert tpu.weight_transfer_modes == frozenset({"disk-delta", "custom"})
 
 
 def test_the_platform_judges_the_resolved_arguments_before_any_worker_starts(monkeypatch):

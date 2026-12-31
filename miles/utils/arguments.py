@@ -4,7 +4,7 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -23,6 +23,7 @@ from miles.backends.megatron_utils.megatron_config import (
 from miles.backends.megatron_utils.msc import require_enable_msc, validate_msc_checkpoint_args
 from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides
 from miles.backends.sglang_utils.arguments import validate_args as sglang_validate_args
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
@@ -53,7 +54,7 @@ from miles.utils.args.schema import reset_arg
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.config_snapshot.generated_value_registry import generated_value_registry
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
-from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType
+from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType, resolve_reasoning_and_tool_call_parser
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.file_arg_utils import resolve_file_arg
@@ -62,7 +63,7 @@ from miles.utils.hf_utils.config import is_dsa, load_hf_config
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
-from miles.utils.lora.utils import is_lora_enabled, lora_sync_sends_base
+from miles.utils.lora.utils import is_lora_enabled, is_multi_lora_enabled, lora_sync_sends_base
 from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp, pp_layer_splits
 from miles.utils.msc_utils import reject_msc_checkpoint_args, storage_path
 from miles.utils.object_store_config import (
@@ -77,10 +78,19 @@ from miles.utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_arg
 from miles.utils.run_uuid import generate_run_uuid, validate_run_uuid
 from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
+from miles.utils.weight_version import samples_must_carry_published_versions
 from miles.utils.workers.argv_utils import with_relax_parser_required_args, with_suppressed_parser_help
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH, DNS_LABEL_PATTERN
-from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend, resolve_worker_comm_backend
+from miles.utils.workers.types import (
+    ClusterBackend,
+    DeployComponent,
+    KubernetesColocateMode,
+    WorkerCommBackend,
+    resolve_kubernetes_colocate_mode,
+    resolve_worker_comm_backend,
+)
 from miles.utils.workers.worker_provider.static import parse_host_and_port
+from miles_plugins.models.deepseek_v4.arguments import DSV4_SPEC_MODULE
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +125,35 @@ def supports_partial_target_weight_update(args) -> bool:
     from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
 
     return get_weight_transfer_protocol_class(args).supports_partial_target
+
+
+def check_pd_weight_update(args, receiver_types: Iterable[WorkerType]) -> None:
+    """Reject a weight update that cannot serve prefill and decode engines. ``receiver_types`` are the types of the
+    engines that receive it: those in the launch config at startup, those actually found before each dispatch."""
+    if {WorkerType.PREFILL, WorkerType.DECODE}.isdisjoint(receiver_types):
+        return
+    if args.debug_train_only or args.debug_rollout_only:
+        return
+    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+
+    protocol_class = get_weight_transfer_protocol_class(args)
+    assert protocol_class.supports_pd, (
+        f"{protocol_class.__name__} (--update-weight-transfer-mode {args.update_weight_transfer_mode}) does not support "
+        "prefill-decode disaggregation. A custom protocol tested with it declares supports_pd = True."
+    )
+    assert args.debug_skip_weight_update or args.pause_generation_mode == "in_place", (
+        "Weight updates of prefill-decode engines require --pause-generation-mode in_place, because paused KV transfers "
+        "can block a cache flush. --fully-async --colocate cannot pause in place, so it cannot run them."
+    )
+
+
+def _check_pd_weight_update_args(args, *, sglang: SglangConfig) -> None:
+    if DeployComponent(args.deploy_component) is DeployComponent.INFERENCE:
+        return  # it sends no weights, so its transfer options are not used
+    receiver_types = set(sglang.weight_receiver_types)
+    if args.rollout_external_router_pd and not is_multi_lora_enabled(args):  # multi-LoRA never updates the base
+        receiver_types |= {WorkerType.PREFILL, WorkerType.DECODE}
+    check_pd_weight_update(args, receiver_types)
 
 
 def _resolve_rollout_functions(args) -> None:
@@ -384,9 +423,6 @@ def parse_args_and_get_parser(
                 "saves with only a rank-0 warning."
             )
         megatron_validate_args(args)
-        validate_lora_args_after_megatron(args)
-        # FSDP and torchtitan reach the platform's hook through validate_platform_args; Megatron reads no capability
-        current_platform.validate_args(args)
 
         # always use varlen
         args.variable_seq_lengths = True
@@ -396,6 +432,10 @@ def parse_args_and_get_parser(
                 "please use alltoall dispatcher instead."
             )
             args.moe_token_dispatcher_type = "alltoall"
+
+        validate_lora_args_after_megatron(args)
+        # FSDP and torchtitan reach the platform's hook through validate_platform_args; Megatron reads no capability
+        current_platform.validate_args(args)
 
         if args.pipeline_model_parallel_size == 1:
             assert args.decoder_first_pipeline_num_layers is None and args.decoder_last_pipeline_num_layers is None, (
@@ -420,6 +460,8 @@ def parse_args_and_get_parser(
         validate_hybrid_shard_args(args)
         validate_kernel_backend_args(args)
         validate_platform_args(args)
+
+    current_platform.validate_profiler_args(args)
 
     if backend != "megatron":
         training_backend_arg_names.update(
@@ -465,6 +507,9 @@ def parse_args_and_get_parser(
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
+    _check_pd_weight_update_args(args, sglang=sglang)
+    validate_score_centering_args(args, sglang=sglang)
+    args.require_prefill_weight_versions = _resolve_require_prefill_weight_versions(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
@@ -976,6 +1021,24 @@ def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
 _FT_DEFAULT_COMPONENTS: list[str] = ["rollout", "weight_update"]
 
 
+def _resolve_kubernetes_colocate_mode(args: argparse.Namespace) -> None:
+    mode = resolve_kubernetes_colocate_mode(
+        cluster_backend=ClusterBackend(args.cluster_backend),
+        colocate=args.colocate,
+        requested=args.kubernetes_colocate_mode,
+    )
+    args.kubernetes_colocate_mode = None if mode is None else mode.value
+    if mode is KubernetesColocateMode.PAIRING:
+        logger.warning(
+            f"--kubernetes-colocate-mode {mode.value} is unmaintained and may be removed; "
+            f"{KubernetesColocateMode.SAME_POD.value} is the supported mode"
+        )
+    assert not (mode is KubernetesColocateMode.SAME_POD and "train" in args.ft_components), (
+        f"--colocate with train fault tolerance is not supported yet under --kubernetes-colocate-mode {mode.value}: "
+        "healing a trainer cell restarts its pods and the engines in them, and a colocated run cannot yet lose engines"
+    )
+
+
 def _resolve_ft_components(args: argparse.Namespace) -> list[str]:
     if not args.use_fault_tolerance:
         if args.ft_components is not None:
@@ -1309,11 +1372,26 @@ def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> No
     """The replay reload reads with the engines' launch load format; a dummy one would load random weights."""
     if args.check_weight_update_replay_dir is None:
         return
-    if sglang.actor_value("load_format") == "dummy" or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
+    if "dummy" in sglang.actor_values("load_format") or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
         raise ValueError(
             "--check-weight-update-replay-dir reloads the exported checkpoint with the engines' load format, "
             "which is dummy here (--sglang-load-format dummy or MILES_SGLANG_DUMMY_LOAD=1)"
         )
+
+
+def _resolve_require_prefill_weight_versions(args, *, sglang: SglangConfig) -> bool:
+    """Whether every sample must say which weights computed its prompt KV. Only the engines that run prompts report it."""
+    if not current_platform.prefill_weight_versions or "enable_prefill_weight_versions" not in sglang.base_args:
+        return False  # the platform's engines do not report them, or the image's SGLang predates the option
+    enabled = sglang.actor_values(
+        "enable_prefill_weight_versions", worker_types=(WorkerType.PREFILL, WorkerType.REGULAR)
+    )
+    if any(enabled) and not all(enabled) and samples_must_carry_published_versions(args):
+        raise ValueError(
+            "enable_prefill_weight_versions must be the same for every engine that runs prompts: a sample does not "
+            "say which of them served it, so a missing version could not be told from one that was never reported"
+        )
+    return all(enabled)
 
 
 def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig) -> None:
@@ -1326,10 +1404,10 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
         raise ValueError("--inline-media and --shared-media-dir are alternatives: pick one way to carry media")
     if not args.multimodal_token_space_processing:
         return
-    if args.train_backend != "megatron":
+    if args.train_backend not in ("megatron", "fsdp"):
         raise ValueError(
-            f"--multimodal-token-space-processing supports the Megatron backend only, not {args.train_backend}: "
-            "the other trainers never consume the rebuilt media features."
+            f"--multimodal-token-space-processing supports the Megatron and FSDP backends only, not "
+            f"{args.train_backend}: the other trainers never consume the rebuilt media features."
         )
     if not sglang.actor_value("enable_token_space_processor"):
         raise ValueError(
@@ -1367,9 +1445,9 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
     """The Miles side of routing replay forcing; SGLang refuses at startup the engine settings it cannot honor."""
     if not args.use_rollout_routing_replay_forcing:
         return
-    if not args.use_rollout_routing_replay or args.use_session_server not in (True, "v1"):
+    if not args.use_rollout_routing_replay or args.use_session_server not in (True, "v1", "v2"):
         raise ValueError(
-            "--use-rollout-routing-replay-forcing requires --use-rollout-routing-replay and --use-session-server v1"
+            "--use-rollout-routing-replay-forcing requires --use-rollout-routing-replay and --use-session-server"
         )
     if args.router == RouterKind.MILES or args.sglang_router_policy not in (None, "manual", "consistent_hashing"):
         raise ValueError(
@@ -1379,7 +1457,10 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
 
 
 def miles_validate_args(args):
-    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+    from miles.backends.training_utils.weight_update.protocol import (
+        WeightTransferProtocol,
+        get_weight_transfer_protocol_class,
+    )
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
     if args.custom_config_path:
@@ -1401,6 +1482,7 @@ def miles_validate_args(args):
         raise ValueError(f"--train-gc-freeze supports --train-backend megatron only, not {args.train_backend}")
 
     args.ft_components = _resolve_ft_components(args)
+    _resolve_kubernetes_colocate_mode(args)
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (
         "rollout fault tolerance needs a partial-target weight update (--update-weight-transfer-mode p2p or a "
         "custom protocol that declares supports_partial_target, no --colocate): a rollout cell may be stopped "
@@ -1577,6 +1659,14 @@ def miles_validate_args(args):
         user_kwargs = dict(args.apply_chat_template_kwargs or {})
         user_kwargs.update(resolved_kwargs)
         args.apply_chat_template_kwargs = user_kwargs
+
+        # Without its parsers an engine returns reasoning and tool calls as plain content, so an agent sees no
+        # tool call and the episode ends early without an error.
+        args.sglang_reasoning_parser, args.sglang_tool_call_parser = resolve_reasoning_and_tool_call_parser(
+            tito_model,
+            user_reasoning_parser=args.sglang_reasoning_parser,
+            user_tool_call_parser=args.sglang_tool_call_parser,
+        )
 
     if args.chat_template_path is not None:
         if not os.path.isfile(args.chat_template_path):
@@ -1864,6 +1954,7 @@ def miles_validate_args(args):
             args.actor_num_gpus_per_node = min(8, args.rollout_num_gpus)
             args.actor_num_nodes = args.rollout_num_gpus // args.actor_num_gpus_per_node
         args.colocate = False
+        args.kubernetes_colocate_mode = None
         args.offload_train = args.offload_rollout = False
         # The forced value wins over the user's: no trainer runs, so a disk target would only trip
         # its --offload-train requirement on a recipe reused for a rollout-only run.
@@ -1888,9 +1979,7 @@ def miles_validate_args(args):
 
     if args.check_weight_update_selector is None:
         # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites
-        args.check_weight_update_selector = weight_update_selector(
-            speculative_algorithm=args.sglang_speculative_algorithm, enable_mtp_training=args.enable_mtp_training
-        )
+        args.check_weight_update_selector = weight_update_selector(enable_mtp_training=args.enable_mtp_training)
 
     if args.check_weight_update_replay_dir is not None:
         assert args.train_backend == "megatron", (
@@ -1922,17 +2011,11 @@ def miles_validate_args(args):
     assert (
         args.update_weights_timeout > 0
     ), f"--update-weights-timeout must be positive, got {args.update_weights_timeout!r}"
-    assert args.tpu_sync_parallelism > 0, f"--tpu-sync-parallelism must be positive, got {args.tpu_sync_parallelism!r}"
-    assert args.tpu_sync_group_size > 0, f"--tpu-sync-group-size must be positive, got {args.tpu_sync_group_size!r}"
-    assert (
-        args.tpu_sync_registration_timeout > 0
-    ), f"--tpu-sync-registration-timeout must be positive, got {args.tpu_sync_registration_timeout!r}"
     if args.update_weight_transfer_mode == "p2p":
         assert not args.colocate, (
             "P2P weight transfer mode is not compatible with --colocate. "
             "Please use broadcast mode or disable colocate."
         )
-        assert args.prefill_num_servers is None, "P2P weight transfer mode has not been tested when PD is enabled."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p (RDMA) weight transfer."
 
     if args.update_weight_transfer_mode == "disk-delta":
@@ -1941,9 +2024,6 @@ def miles_validate_args(args):
             "weights via CUDA IPC (only a handle crosses processes), so the delta bookkeeping "
             "(snapshot + diff + encode) is pure overhead."
         )
-        assert (
-            args.prefill_num_servers is None
-        ), "Disk-delta weight transfer mode has not been tested when PD is enabled."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for disk-delta weight transfer."
         assert args.update_weight_disk_dir, (
             "--update-weight-transfer-mode=disk-delta requires --update-weight-disk-dir to point at "
@@ -1962,57 +2042,12 @@ def miles_validate_args(args):
             "the baseline snapshot is seeded from its safetensors bytes."
         )
 
-    if args.update_weight_transfer_mode == "tpu-sync":
-        assert (
-            args.train_backend == "torchtitan"
-        ), "tpu-sync weight transfer is implemented for the torchtitan trainer only."
-        assert not args.colocate, "tpu-sync weight transfer needs disaggregated engines; drop --colocate."
-        assert args.prefill_num_servers is None, "tpu-sync weight transfer does not support PD yet."
-        assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
-        assert (
-            args.pipeline_model_parallel_size == 1
-        ), "tpu-sync weight transfer does not support pipeline parallelism yet."
-        assert (
-            not args.sglang_speculative_algorithm and not args.enable_mtp_training
-        ), "tpu-sync weight transfer does not support speculative decoding / MTP yet."
-
-    if args.update_weight_transfer_mode == "ici":
-        assert (
-            args.train_backend == "torchtitan"
-        ), "ICI weight transfer is implemented for the torchtitan trainer only."
-        assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.prefill_num_servers is None, "ICI weight transfer does not support prefill-decode disaggregation."
-        assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
-        assert (
-            not args.use_critic
-        ), "ICI weight transfer joins one trainer job to the slice; a critic would be a second."
-        assert not args.use_fault_tolerance, "ICI weight transfer cannot reconnect a restarted engine to the slice."
-        hf_config = load_hf_config(args.hf_checkpoint).get_text_config()
-        is_moe = any(
-            getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
-            for name in ("n_routed_experts", "num_experts", "num_local_experts")
-        )
-        # trainer rank i sends only its own experts, so engine rank i % k of every engine must own exactly those: an
-        # engine is one expert shard group, all trainer ranks or, under HSDP, one replica's dp_shard ranks
-        trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
-        shard_group = trainer_ranks // args.dp_replicate_size
-        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == shard_group, (
-            f"ICI weight transfer of a MoE model needs engines of {shard_group} devices (one per rank of the "
-            f"trainer's expert shard group: {trainer_ranks} trainer ranks / --dp-replicate-size "
-            f"{args.dp_replicate_size}) with --sglang-ep-size {shard_group}, got {args.rollout_num_gpus_per_engine} "
-            f"devices per engine and --sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale "
-            "experts."
-        )
-
     if args.update_weight_transfer_mode == "http-lora":
         assert is_lora_enabled(args) and not args.multi_lora, (
             "--update-weight-transfer-mode=http-lora publishes a single LoRA adapter: it needs --lora-rank > 0 "
             "and does not support multi-LoRA."
         )
         assert not args.colocate, "--update-weight-transfer-mode=http-lora is for non-colocated engines"
-        assert (
-            args.prefill_num_servers is None
-        ), "--update-weight-transfer-mode=http-lora has not been tested when PD is enabled."
         assert args.http_lora_ship == "tensors" or args.update_weight_disk_dir, (
             "--http-lora-ship path requires --update-weight-disk-dir as the staging directory (shared with "
             "the engines, or replicated by --custom-update-weight-post-write-path)."
@@ -2022,7 +2057,36 @@ def miles_validate_args(args):
             "which only --http-lora-ship tensors uses; path mode has no checksum to compare against."
         )
 
-    get_weight_transfer_protocol_class(args).validate_args(args)
+    protocol_class = get_weight_transfer_protocol_class(args)
+    protocol_class.validate_args(args)
+    if protocol_class.supports_background_sync:
+        assert not protocol_class.supports_partial_target, (
+            f"{protocol_class.__name__} cannot combine supports_background_sync with supports_partial_target: "
+            "pending background weight updates cannot be merged across trainer cells."
+        )
+        assert args.train_backend in {"fsdp", "torchtitan"}, (
+            f"{protocol_class.__name__} declares supports_background_sync=True, which is only supported by "
+            f"torch_native backends (fsdp, torchtitan), not {args.train_backend!r}."
+        )
+    if (
+        protocol_class.prepare_attempt is not WeightTransferProtocol.prepare_attempt
+        or protocol_class.make_receipt is not WeightTransferProtocol.make_receipt
+        or protocol_class.record_candidate_receipt is not WeightTransferProtocol.record_candidate_receipt
+    ):
+        assert args.train_backend in {"fsdp", "torchtitan"}, (
+            f"{protocol_class.__name__} overrides protocol receipt hooks, which are only wired for "
+            f"torch_native backends (fsdp, torchtitan), not {args.train_backend!r}."
+        )
+    if protocol_class.yields_rank_local_experts:
+        assert args.train_backend == "torchtitan", (
+            f"{protocol_class.__name__} declares yields_rank_local_experts=True, which is only implemented "
+            f"by the torchtitan weight iterator, not {args.train_backend!r}."
+        )
+    if protocol_class.validate_model_config.__func__ is not WeightTransferProtocol.validate_model_config.__func__:
+        assert args.train_backend == "torchtitan", (
+            f"{protocol_class.__name__} overrides validate_model_config, which is only called by "
+            f"the torchtitan backend, not {args.train_backend!r}."
+        )
 
     if args.colocate:
         if args.offload_train is None:
@@ -2349,6 +2413,12 @@ def miles_validate_args(args):
         assert args.context_parallel_size == 1 or (
             args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp
         ), "rollout indexer replay under context parallelism needs Megatron zigzag CP (no --allgather-cp) on THD"
+        if args.train_backend == "megatron" and any(t.spec and t.spec[0] == DSV4_SPEC_MODULE for t in trainer_args):
+            # THD rebases rollout picks by token count, but V4 picks index compressed keys.
+            assert args.qkv_format != "thd" or (not args.use_dynamic_batch_size and args.micro_batch_size == 1), (
+                "DeepSeek-V4 rollout indexer replay needs --micro-batch-size 1 without --use-dynamic-batch-size "
+                "under --qkv-format thd, or use --qkv-format bshd."
+            )
 
     if args.max_seq_len is not None:
         if args.rollout_max_prompt_len is None:
@@ -2393,8 +2463,10 @@ def miles_validate_args(args):
     if args.compile_warmup:
         validate_compile_warmup(args)
 
-    validate_score_centering_args(args)
-
+    if args.trie_packing:
+        validate_trie_packing_args(args)
+    elif args.response_only_logits:
+        validate_response_only_logits_args(args)
     _maybe_apply_dumper_overrides(args)
     _validate_store_survives_a_lost_trainer(args)
 
@@ -2538,6 +2610,52 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
                 f"got --global-batch-size {args.global_batch_size}"
             )
     return blockers
+
+
+def validate_response_only_logits_args(args, option: str = "--response-only-logits") -> None:
+    """Response-only logits: the rows of one thd micro-batch that predict a response, which FSDP's HF models compute
+    alone (logits_to_keep); FSDP runs no context parallelism, so each sample's rows are all on one rank."""
+    if args.train_backend != "fsdp":
+        raise ValueError(f"{option} only supports --train-backend fsdp")
+    if args.qkv_format != "thd":
+        raise ValueError(f"{option} keeps rows of a micro-batch packed as one row: it requires --qkv-format thd")
+    incompatible_options = [
+        name
+        for name, enabled in (
+            # the training forward must match the rollout bitwise, and an output layer over fewer rows may round apart
+            ("--true-on-policy-mode", args.true_on_policy_mode),
+            ("--multi-lora-n-adapters", args.multi_lora),
+            ("--enable-witness", args.enable_witness),
+            # a user loss cannot be assumed to read response-only logits
+            ("--loss-type custom_loss", args.loss_type == "custom_loss"),
+        )
+        if enabled
+    ]
+    if incompatible_options:
+        raise ValueError(f"{option} is incompatible with: {', '.join(incompatible_options)}")
+
+
+def validate_trie_packing_args(args) -> None:
+    """Trie rows are FSDP thd micro-batches; the FSDP actor checks the model once its HF config is loaded."""
+    option = "--trie-packing"
+    # a trie row holds only the rows that predict a response for the model to score: --trie-packing turns on
+    # --response-only-logits, whose checks apply under its name
+    args.response_only_logits = True
+    validate_response_only_logits_args(args, option)
+    if not args.use_dynamic_batch_size or args.max_tokens_per_gpu is None:
+        raise ValueError(
+            f"{option} bounds each trie by --max-tokens-per-gpu: it requires --use-dynamic-batch-size and "
+            "--max-tokens-per-gpu"
+        )
+    if args.balance_by_flops:
+        raise ValueError(f"{option} is incompatible with: --balance-by-flops")
+    if args.multimodal_keys is not None and not args.multimodal_token_space_processing:
+        raise ValueError(
+            f"{option} takes each sample's images and videos from the trainer's token-space processor, one item at "
+            "a time: with --multimodal-keys it requires --multimodal-token-space-processing"
+        )
+    if args.use_rollout_routing_replay and args.use_output_store:
+        raise ValueError(f"{option} needs inline routing for replay and cannot use --use-output-store")
 
 
 def validate_compile_warmup(args) -> None:

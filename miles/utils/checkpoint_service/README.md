@@ -164,6 +164,8 @@ images; for standalone installs, add them with `pip install 'miles[checkpoint-up
 newest committed step (or `--ckpt-step`), verifies every file's size and checksum, renames it into
 place and resumes from it; when the newest step fails verification it resumes from the one
 before, with an error in the log. Raise `--load-download-range-concurrency` (default 32, shared
-across files) when cross-region or high-latency `s3://` links limit per-stream throughput. Not on
-Kubernetes launches or split `--deploy-component` runs, which parse the arguments on more than one
-machine: download once and pass the local directory.
+across files) when cross-region or high-latency `s3://` links limit per-stream throughput, or set
+`MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE=1` to route `s3://` downloads through S3 Transfer
+Acceleration when the bucket has it enabled and no custom S3 endpoint is configured (uploads stay
+direct). Not on Kubernetes launches or split `--deploy-component` runs, which parse the arguments
+on more than one machine: download once and pass the local directory.

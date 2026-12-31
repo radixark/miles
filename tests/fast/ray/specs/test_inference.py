@@ -355,7 +355,6 @@ class TestComputeSpecSessionServer:
             allow_truncated_continuation=False,
             apply_chat_template_kwargs=None,
             use_rollout_indexer_replay=False,
-            sglang_speculative_algorithm=None,
             num_layers=None,
             moe_router_topk=None,
             save_debug_trajectory_data=None,
@@ -926,7 +925,6 @@ def _make_pin_args(*, pinned: bool):
         allow_truncated_continuation=False,
         apply_chat_template_kwargs=None,
         use_rollout_indexer_replay=False,
-        sglang_speculative_algorithm=None,
         num_layers=None,
         moe_router_topk=None,
         save_debug_trajectory_data=None,
@@ -1809,6 +1807,14 @@ class TestGroupDpPortReservation:
         assert [
             next(port.num_consecutive for port in spec.port_infos if port.name == "dist_init") for spec in specs
         ] == [35, 33]
+
+    def test_launch_gate_static_port_avoids_mooncake_auto_port_pools(self) -> None:
+        """The Kubernetes static gate port must stay outside Mooncake's 12300-14300 and 15000-17000 pools."""
+        (spec,) = specs_inference_engine(make_args())
+        gate_port = next(port.static_port for port in spec.port_infos if port.name == "gate")
+
+        assert not (12300 <= gate_port <= 14300)
+        assert not (15000 <= gate_port <= 17000)
 
 
 class TestEngineEnvironmentTiming:
