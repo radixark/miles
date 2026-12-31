@@ -135,7 +135,7 @@ def install_simple_fsdp() -> None:
     def _init_model_guard(self, *args, **kwargs):
         result = orig_init_model(self, *args, **kwargs)
         # Catch models whose parallelize() or _apply_fsdp() bypasses Decoder._apply_fsdp
-        # (e.g., DeepSeekV4Model, DeepSeekV3 MTP, FluxModel).
+        # (e.g., KimiK25Model, DeepSeekV4Model, DeepSeekV3 MTP, FluxModel).
         for part in self.model_parts:
             if any(isinstance(m, torch_fsdp.FSDPModule) for m in part.modules()):
                 raise ValueError(
