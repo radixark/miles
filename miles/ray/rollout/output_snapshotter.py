@@ -6,6 +6,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import numpy as np
+
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.output_store.dropped import record_dropped_samples, regenerated_on_restore, store_refs_of
 from miles.utils.simple_checkpointer import load_simple_checkpoint, save_simple_checkpoint
@@ -13,6 +15,44 @@ from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
 _MAX_RETAINED_OUTPUTS = 3
+_IMMUTABLE_REPLAY_FIELDS = ("rollout_routed_experts", "rollout_indexer_topk")
+
+
+def _is_immutably_backed(arr: np.ndarray) -> bool:
+    """Return True if ``arr`` is read-only all the way to its owning ndarray or an immutable ``bytes`` buffer."""
+    base: Any = arr
+    while isinstance(base, np.ndarray):
+        if base.flags.writeable:
+            return False
+        if base.flags.owndata:
+            return True
+        base = base.base
+    return isinstance(base, bytes)
+
+
+def _share_readonly_replay_arrays(data: list[Sample]) -> dict[int, Any]:
+    """Build a ``deepcopy`` memo sharing replay ndarrays whose backing buffers cannot be mutated in place.
+
+    Rollout routing/indexer replay tensors can exceed several GiB per batch on large MoE models and are never
+    mutated in place once captured. Marking owned arrays read-only enforces snapshot isolation without stalling
+    the ``RolloutExecutor`` event loop on a full buffer copy.
+    """
+    memo: dict[int, Any] = {}
+    for sample in data:
+        if not isinstance(sample, Sample):
+            continue
+        for field in _IMMUTABLE_REPLAY_FIELDS:
+            arr = getattr(sample, field)  # config-access-exempt: fixed Sample replay ndarray fields
+            if not isinstance(arr, np.ndarray) or arr.dtype.hasobject:
+                continue
+            if arr.flags.writeable:
+                if not arr.flags.owndata:
+                    continue
+                arr.setflags(write=False)
+                memo[id(arr)] = arr
+            elif _is_immutably_backed(arr):
+                memo[id(arr)] = arr
+    return memo
 
 
 class _RolloutExecutorOutputSnapshotter:
@@ -30,7 +70,8 @@ class _RolloutExecutorOutputSnapshotter:
         )
 
         self._snapshots[key] = copy.deepcopy(
-            _OutputSnapshotEntry(data=data, metadata=metadata, phase=_OutputSnapshotPhase.CAPTURED)
+            _OutputSnapshotEntry(data=data, metadata=metadata, phase=_OutputSnapshotPhase.CAPTURED),
+            _share_readonly_replay_arrays(data),
         )
         captured = [one for one, entry in self._snapshots.items() if entry.phase is _OutputSnapshotPhase.CAPTURED]
         for stale in captured[: max(len(captured) - _MAX_RETAINED_OUTPUTS, 0)]:
@@ -57,7 +98,7 @@ class _RolloutExecutorOutputSnapshotter:
         ), f"rollout {rollout_id} of trainer model {trainer_model_id} was already replayed"
 
         self._snapshots[key] = replace(entry, phase=_OutputSnapshotPhase.REPLAYED)
-        return copy.deepcopy(entry)
+        return copy.deepcopy(entry, _share_readonly_replay_arrays(entry.data))
 
     def discard_completed(self, *, completed_rollout_ids: dict[str | None, int]) -> None:
         self._snapshots = {

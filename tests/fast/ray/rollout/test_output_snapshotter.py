@@ -177,6 +177,52 @@ class TestRolloutExecutorOutputSnapshotter:
 
         assert resumed.get(trainer_model_id=None, rollout_id=3).data == [Sample(index=7, tokens=[1])]
 
+    def test_captured_replay_arrays_are_shared_readonly_without_copying_and_views_stay_isolated(
+        self, tmp_path: Path
+    ) -> None:
+        """Owned and bytes-backed replay ndarrays are shared read-only; writable-backed views are still copied."""
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
+        owned = np.arange(12, dtype=np.int32).reshape(3, 2, 2).copy()
+        bytes_backed = np.frombuffer(owned.tobytes(), dtype=np.int32).reshape(3, 2, 2)
+        backing = np.arange(12, dtype=np.int32).reshape(3, 2, 2)
+        writable_view = backing[:]
+        ro_view_of_writable = backing[:]
+        ro_view_of_writable.setflags(write=False)
+
+        samples = [
+            Sample(index=1, rollout_routed_experts=owned, rollout_indexer_topk=bytes_backed),
+            Sample(index=2, rollout_routed_experts=writable_view, rollout_indexer_topk=ro_view_of_writable),
+        ]
+        snapshotter.capture(trainer_model_id=None, rollout_id=1, data=samples, metadata={})
+
+        snap_samples = next(iter(snapshotter._snapshots.values())).data
+        assert snap_samples[0].rollout_routed_experts is owned
+        assert not owned.flags.writeable
+        assert snap_samples[0].rollout_indexer_topk is bytes_backed
+        with pytest.raises(ValueError, match="read-only"):
+            owned[0, 0, 0] = 99
+
+        # Writable-backed views must be copied so mutating the external backing buffer cannot alter the snapshot.
+        assert snap_samples[1].rollout_routed_experts is not writable_view
+        assert snap_samples[1].rollout_indexer_topk is not ro_view_of_writable
+        backing[0, 0, 0] = 777
+        assert snap_samples[1].rollout_routed_experts[0, 0, 0] == 0
+        assert snap_samples[1].rollout_indexer_topk[0, 0, 0] == 0
+
+        # Replacing the attribute on the caller's Sample does not alter the snapshot, and save/load round-trips cleanly.
+        samples[0].rollout_routed_experts = np.ones((3, 2, 2), dtype=np.int32)
+        snapshotter.save(tmp_path)
+        restored = _RolloutExecutorOutputSnapshotter(args=_args())
+        restored.load(tmp_path)
+        out = restored.get(trainer_model_id=None, rollout_id=1)
+        np.testing.assert_array_equal(
+            out.data[0].rollout_routed_experts, np.arange(12, dtype=np.int32).reshape(3, 2, 2)
+        )
+        assert (
+            out.data[0].rollout_routed_experts
+            is next(iter(restored._snapshots.values())).data[0].rollout_routed_experts
+        )
+
 
 class TestCheckpointProgressPruning:
     def test_repeated_restarts_keep_only_unfinished_batches(self, tmp_path: Path) -> None:
