@@ -21,6 +21,8 @@ class TpuPlatform(Platform):
     rooted_reduce = False
     # tpu_dist has no PREMUL_SUM
     premul_sum_reduce = False
+    # XLA drops unaligned FSDP2 _chunk_cat / all-gather and 1D reduce-scatter onto slow fallback paths on TPU
+    fsdp_comm_align = True
     # disk-delta across independent slices, or custom (e.g. tpu-weight-sync for delta/tpu-sync/ici); no NCCL/CUDA IPC
     weight_transfer_modes = frozenset({"disk-delta", "custom"})
     # sglang-torchtpu has no --enable-prefill-weight-versions, so its server args lack the key
