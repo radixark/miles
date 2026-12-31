@@ -2497,7 +2497,11 @@ class TestMtpTrainingValidation:
     """--mtp-num-layers describes the model; only --enable-mtp-training builds and trains the MTP layers."""
 
     def _validate(self, extra):
-        parser = get_megatron_arg_parser()
+        parser = (
+            build_torchtitan_parser(extra_args_provider=get_miles_extra_args_provider())
+            if "torchtitan" in extra
+            else get_megatron_arg_parser()
+        )
         args = parser.parse_args(extra + ["--num-rollout", "1"] + REQUIRED_ARGS)
         _set_megatron_parallel_sizes(args)
         miles_validate_args(args)
@@ -4492,7 +4496,12 @@ class TestWeightTransferModeSelection:
     def _parse_custom(self, extra=()):
         argv = ["--update-weight-transfer-mode", "custom", "--custom-weight-transfer-protocol-path", "test:protocol"]
         with patch.object(sys, "argv", ["test", "--num-rollout", "1", *argv, *extra, *REQUIRED_ARGS]):
-            args = get_megatron_arg_parser().parse_args()
+            parser = (
+                build_torchtitan_parser(extra_args_provider=get_miles_extra_args_provider())
+                if "torchtitan" in extra
+                else get_megatron_arg_parser()
+            )
+            args = parser.parse_args()
         _set_megatron_parallel_sizes(args)
         return args
 

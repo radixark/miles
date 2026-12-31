@@ -2940,21 +2940,29 @@ def _sample_without_loss_has_no_gradient(args) -> bool:
         or args.loss_type == "custom_loss"
         or args.custom_tis_function_path is not None
         or args.custom_pg_loss_reducer_function_path is not None
-        # the per-token loss is normalized by the tokens the trainer sees, and a fully masked sample counts as one
-        or args.calculate_per_token_loss
         # witness ids and sample ownership are allocated for every row before the delayed split
         or (args.delay_split_train_data_by_dp and (args.enable_witness or args.enable_sample_ownership_checker))
+        # log_rollout_data indexes trimmed local lists with the unpartitioned global raw_reward
+        or args.log_correct_samples
     ):
         return False
+    if args.train_backend == "torchtitan":
+        # AllGatherTokenDispatcher ranks every non-pad token by position across EP, so dropping a
+        # zero-gradient sample changes which remaining tokens stay within the capacity cap.
+        return (
+            args.titan_moe_capacity_factor is None or args.titan_moe_capacity_factor >= args.expert_model_parallel_size
+        )
     if args.train_backend != "megatron":
         return True
     aux_loss_coeffs = (
         args.moe_aux_loss_coeff if isinstance(args.moe_aux_loss_coeff, list) else [args.moe_aux_loss_coeff]
     )
-    # the router's auxiliary losses, its expert-bias update and the DSA indexer's KL loss count every
-    # forwarded token
+    # Megatron normalizes per-token loss in finalize_model_grads from the forwarded tokens alone (torch-native
+    # backends instead divide by the pre-drop num_step_tokens attached at the DP split); the router's auxiliary
+    # losses, its expert-bias update and the DSA indexer's KL loss also count every forwarded token
     return (
-        all(coeff == 0 for coeff in aux_loss_coeffs)
+        not args.calculate_per_token_loss
+        and all(coeff == 0 for coeff in aux_loss_coeffs)
         and not args.moe_z_loss_coeff
         and not (args.moe_router_enable_expert_bias and args.moe_router_bias_update_rate != 0)
         and not args.dsa_indexer_loss_coeff

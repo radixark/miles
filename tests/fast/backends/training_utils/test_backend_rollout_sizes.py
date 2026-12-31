@@ -118,6 +118,37 @@ class TestBackendRolloutSizes:
         rows = [iterator.get_next(["total_lengths"])["total_lengths"] for _ in range(2)]
         assert sorted(length for row in rows for length in row) == [4, 6, 6]
 
+    @pytest.mark.parametrize("lengths", [[4], [6, 6, 4]], ids=["single_row", "multi_row"])
+    def test_fixed_shape_shard_with_rows_left_out_packs_within_caps(
+        self, native_backend_owner_state: None, monkeypatch: pytest.MonkeyPatch, lengths: list[int]
+    ) -> None:
+        """On dynamic_shapes=False, a reduced single-step shard (down to 1 row) still packs into valid micro-batches."""
+        args = Namespace(
+            backend=Namespace(global_batch_size=8, micro_batch_size=1),
+            qkv_format="thd",
+            use_dynamic_global_batch_size=False,
+            use_dynamic_batch_size=True,
+            trie_packing=False,
+            max_tokens_per_gpu=10,
+            multimodal_token_space_processing=False,
+        )
+        data = {"total_lengths": lengths, "num_local_rows_per_step": len(lengths)}
+        monkeypatch.setattr(rollout_module.current_platform, "dynamic_shapes", False)
+        monkeypatch.setattr(type(rollout_module.current_platform), "current_device", lambda self: torch.device("cpu"))
+        monkeypatch.setattr(
+            rollout_module.GeneralPGUtil,
+            "create",
+            staticmethod(lambda group: SimpleNamespace(all_reduce=lambda *args, **kwargs: None)),
+        )
+
+        [iterator], counts = get_data_iterator(args=args, model=None, rollout_data=data, max_samples_per_microbatch=2)
+
+        assert counts == [1 if len(lengths) == 1 else 2]
+        assert get_num_rollouts(args=args, rollout_data=data, num_steps=1) == [8]
+        rows = [iterator.get_next(["total_lengths"])["total_lengths"] for _ in range(counts[0])]
+        assert all(sum(row) <= 10 and len(row) <= 2 for row in rows)
+        assert sorted(length for row in rows for length in row) == sorted(lengths)
+
     def test_vpp_rounds_the_micro_batch_count_up_to_a_full_group(
         self, native_backend_owner_state: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:

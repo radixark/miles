@@ -546,6 +546,13 @@ def _write_published_weight_version(directory: str, *, rollout_id: int, weight_v
 
 def _count_step_loss_tokens(data_iterator: DataIterator, num_microbatches: list[int]) -> torch.Tensor:
     """Each step's loss-token count summed over DP, needed before backward to normalize the per-token loss."""
+    if "num_step_tokens" in data_iterator.rollout_data:
+        precomputed = data_iterator.rollout_data["num_step_tokens"]
+        if len(precomputed) != len(num_microbatches):
+            raise ValueError(
+                f"num_step_tokens length ({len(precomputed)}) != num_microbatches length ({len(num_microbatches)})"
+            )
+        return torch.tensor(precomputed, dtype=torch.int64, device=platforms.current_platform.current_device())
     data_iterator.reset()
     local_counts = []
     for microbatches in num_microbatches:

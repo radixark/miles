@@ -225,6 +225,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "micro_batch_indices",
                 "num_rollouts",
                 "num_trained_rollouts",
+                "num_step_tokens",
                 "num_score_only_microbatches",
                 "num_scored_rollouts",
                 "num_local_rows_per_step",

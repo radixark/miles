@@ -3,7 +3,6 @@ from typing import Any
 
 import torch
 
-from miles import platforms
 from miles.backends.training_utils.data.trie.batch import trie_schedule_keys
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
 from miles.rollout.reward_shaping import (
@@ -70,6 +69,7 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "micro_batch_indices": ValueSpec(codec="auto"),
     "num_rollouts": ValueSpec(codec="auto"),
     "num_trained_rollouts": ValueSpec(codec="auto"),
+    "num_step_tokens": ValueSpec(codec="auto"),
     "num_score_only_microbatches": ValueSpec(codec="auto"),
     "num_scored_rollouts": ValueSpec(codec="auto"),
     "trained_seq_lens": ValueSpec(codec="auto"),
@@ -468,6 +468,11 @@ def split_train_data_by_dp_scheduled_raw(
 
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
     rows_without_gradient = _rows_without_gradient(args, data)
+    row_loss_tokens = (
+        [_count_sample_loss_tokens(mask) for mask in data["loss_masks"]]
+        if args.use_dynamic_batch_size and rows_without_gradient
+        else None
+    )
     schedule_tokens = trie_schedule_keys(data) if args.trie_packing else data["tokens"]
     schedule = build_dp_schedule(
         args,
@@ -478,6 +483,7 @@ def split_train_data_by_dp_scheduled_raw(
         tokens=schedule_tokens,
         rows_without_gradient=rows_without_gradient,
         score_rows_without_gradient=args.score_untrained_samples,
+        row_loss_tokens=row_loss_tokens,
     )
     partitions = schedule.partitions
     trained_partitions = [
@@ -513,7 +519,16 @@ def split_train_data_by_dp_scheduled_raw(
         shard["num_scored_rollouts"] = schedule.num_scored_rollouts
         if num_trained_rows < len(total_lengths):
             shard["trained_seq_lens"] = [total_lengths[row] for partition in trained_partitions for row in partition]
+            if schedule.num_step_tokens is not None:
+                shard["num_step_tokens"] = schedule.num_step_tokens
     return shards
+
+
+def _count_sample_loss_tokens(loss_mask: Any) -> int:
+    """Match ``objective.count_loss_tokens`` for one sample: supervised tokens, with a fully masked sample as 1."""
+    if isinstance(loss_mask, torch.Tensor):
+        return max(int(loss_mask.sum().item()), 1)
+    return max(int(sum(loss_mask)), 1)
 
 
 def _rows_without_gradient(args: Any, data: dict[str, Any]) -> frozenset[int]:
@@ -570,6 +585,7 @@ def split_train_data_by_dp_raw(
     shards = _package_shards(args, data, partitions)
     if len(rows) < len(total_lengths):
         _log_dp_schedule_trim(args=args, data=data, partitions=partitions)
+        num_step_tokens = [sum(_count_sample_loss_tokens(mask) for mask in data["loss_masks"])]
         logger.info(
             f"Training-side DP schedule: num_samples={len(total_lengths)}, num_trained_rows={len(rows)}, "
             f"rows_left_out={len(total_lengths) - len(rows)} "
@@ -578,6 +594,7 @@ def split_train_data_by_dp_raw(
         for shard in shards:
             shard["num_local_rows_per_step"] = len(rows) // dp_size
             shard["num_trained_rollouts"] = [len(rows)]
+            shard["num_step_tokens"] = num_step_tokens
             shard["trained_seq_lens"] = [total_lengths[row] for row in rows]
     return shards
 
@@ -586,7 +603,9 @@ def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, multiple
     """Rows the trainers schedule themselves: every row, less the rows that cannot change the gradient.
 
     The trainer cuts its shard into steps of equal row counts, so rows only leave a rollout that is one
-    optimizer step, and the shortest of them stay to keep the count a multiple of ``multiple_of``."""
+    optimizer step, and the shortest of them stay to keep the count a multiple of ``multiple_of``.
+    Fixed-shape trainers compile per micro-batch (padded to ``--seq-length``) and already vary the
+    micro-batch count per step under ``--use-dynamic-batch-size``."""
     num_rows = len(data["tokens"])
     every_row = list(range(num_rows))
     if (
@@ -596,8 +615,6 @@ def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, multiple
         or "adapter_slots" in data
         # the left-out rows are only scored through the rollout-side schedule
         or args.score_untrained_samples
-        # a fixed-shape trainer compiled its programs for a full step
-        or not platforms.current_platform.dynamic_shapes
         or num_rows != data.get("dynamic_global_batch_size", args.global_batch_size)
     ):
         return every_row
