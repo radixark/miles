@@ -117,7 +117,7 @@ def run_compaction(monkeypatch, tmp_path):
         records = [json.loads(line) for line in metrics_path.read_text().splitlines()]
         assert all(not record.get("hard_mismatch_count") for record in records)
         # Training refuses a session whose samples have different rewards, even one that failed verification.
-        assert {sample.reward for sample in output.samples} == {0.0}
+        assert len(output.samples) == 1 or {sample.reward for sample in output.samples} == {0.0}
         return output.samples, [r["verification_error"]["message"] for r in records if "verification_error" in r]
 
     return run

@@ -943,13 +943,13 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     samples = output.samples if isinstance(output.samples, list) else [output.samples]
     if not samples:
         raise AssertionError("Session multi-role e2e: generate returned no samples")
-    if kind is SessionVerifyKind.COMPACTION:
+    if len(samples) > 1:
         # The random reward model scores every sample on its own, but one session's samples must share a reward.
         for sample in samples:
             sample.reward = 0.0
-    elif len(samples) > 1:
-        leaves = [sample.metadata.get("leaf") for sample in samples]
-        _fail_sample(f"Session multi-role e2e: a {kind} session split into {len(samples)} samples: {leaves}")
+        if kind is not SessionVerifyKind.COMPACTION:
+            leaves = [sample.metadata.get("leaf") for sample in samples]
+            _fail_sample(f"Session multi-role e2e: a {kind} session split into {len(samples)} samples: {leaves}")
     _verify_tito_samples(samples, kind=kind, cut_kind=input.sample.metadata.get(SESSION_VERIFY_CUT_KIND_KEY))
 
     steps = {
