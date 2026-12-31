@@ -1996,7 +1996,10 @@ def test_titan_iterator_gather_fsdp_false_gathers_split_experts(tmp_path, rank_1
     safetensors.torch.save_file(
         {
             "model.layers.0.weight": torch.zeros(8, 4, dtype=torch.bfloat16),
-            **{f"model.layers.0.mlp.experts.{e}.down_proj.weight": torch.zeros(2, 3, dtype=torch.bfloat16) for e in range(4)},
+            **{
+                f"model.layers.0.mlp.experts.{e}.down_proj.weight": torch.zeros(2, 3, dtype=torch.bfloat16)
+                for e in range(4)
+            },
         },
         tmp_path / "model.safetensors",
     )
@@ -2021,6 +2024,10 @@ def test_titan_iterator_gather_fsdp_false_gathers_split_experts(tmp_path, rank_1
     gathered_calls = []
 
     class _FakePart(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._p = torch.nn.Parameter(torch.zeros(1))
+
         def state_dict(self, *args, **kwargs):
             return {
                 "layers.0.weight": dense_dt,
@@ -2072,12 +2079,14 @@ def test_titan_iterator_gather_fsdp_false_gathers_split_experts(tmp_path, rank_1
     ):
         emitted = dict(pair for bucket in iterator.iter_hf_weights(None) for pair in bucket)
 
-    assert gathered_calls == [expert_dt]
+    assert len(gathered_calls) == 1 and gathered_calls[0] is expert_dt
     assert isinstance(emitted["model.layers.0.weight"], DTensor)
     assert set(emitted) == {
         "model.layers.0.weight",
         *(f"model.layers.0.mlp.experts.{e}.down_proj.weight" for e in range(4)),
     }
     for e in range(4):
-        assert not isinstance(emitted[f"model.layers.0.mlp.experts.{e}.down_proj.weight"], DTensor)
-        assert emitted[f"model.layers.0.mlp.experts.{e}.down_proj.weight"].dtype == torch.bfloat16
+        expert_weight = emitted[f"model.layers.0.mlp.experts.{e}.down_proj.weight"]
+        assert not isinstance(expert_weight, DTensor)
+        assert expert_weight.dtype == torch.bfloat16
+        assert torch.equal(expert_weight, gathered_full[e].to(torch.bfloat16))
