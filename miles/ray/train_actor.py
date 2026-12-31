@@ -19,8 +19,12 @@ from miles.backends.training_utils.data.token_space_media_process import (
     build_trainer_processor,
 )
 from miles.backends.training_utils.types import TrainStepOutput
+from miles.backends.training_utils.weight_update.protocol import (
+    get_weight_transfer_protocol_class,
+    resolve_weight_transfer_protocol_args,
+)
 from miles.backends.training_utils.weight_update.weights_export import WeightsExport
-from miles.platforms import current_platform, tpu_shared_slice
+from miles.platforms import current_platform
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.utils import object_store, observers
 from miles.utils.args.runtime import TrainerConfig
@@ -64,6 +68,8 @@ class WeightUpdateOutput:
     failed_cell_ids: tuple[str, ...]
     debug_trainer_load_state_timestamp: float | None = None
     debug_weight_update_id: str | None = None
+    published_receipt: object | None = None
+    pending_weight_update: bool = False
 
     @classmethod
     def merge(cls, outputs: list["WeightUpdateOutput"]) -> "WeightUpdateOutput":
@@ -75,8 +81,21 @@ class WeightUpdateOutput:
         assert len(failed_cell_ids) == len(
             set(failed_cell_ids)
         ), f"a cell failed under more than one trainer cell: {failed_cell_ids}"
+        assert not any(
+            output.pending_weight_update for output in outputs
+        ), "cannot merge pending background weight updates across trainer cells"
         [weight_version] = weight_versions or {None}
-        return cls(weight_version=weight_version, failed_cell_ids=tuple(failed_cell_ids))
+        published_receipt = (
+            outputs[0].published_receipt
+            if outputs[0].published_receipt is not None
+            and all(output.published_receipt == outputs[0].published_receipt for output in outputs[1:])
+            else None
+        )
+        return cls(
+            weight_version=weight_version,
+            failed_cell_ids=tuple(failed_cell_ids),
+            published_receipt=published_receipt,
+        )
 
 
 def _held_gpu_ids(gpu_ids: list[int]) -> list[int]:
@@ -128,10 +147,10 @@ class TrainRayActor(NodeProbeMixin):
         os.environ["WORLD_SIZE"] = str(self._world_size)
         os.environ["RANK"] = str(self._rank)
         os.environ["LOCAL_RANK"] = str(get_local_gpu_id(gpu_ids))
-        if args.update_weight_transfer_mode == "ici":
-            # at construction, not in init(): the engine sharing the slice cannot finish starting (and be
-            # discovered) until the trainer joins it, and init() runs after discovery
-            tpu_shared_slice.join(tpu_shared_slice.spec(), job_rank=self._rank, job_size=self._world_size)
+        # At construction, not in init(): a protocol that shares devices with an engine must join before discovery.
+        get_weight_transfer_protocol_class(args).before_distributed_init(
+            resolve_weight_transfer_protocol_args(args), job_rank=self._rank, job_size=self._world_size
+        )
 
         configure_logger(
             args,
@@ -374,6 +393,11 @@ class TrainRayActor(NodeProbeMixin):
         if self.weight_updater is None:
             return None
         return self.weight_updater.finalize_weights_export(export_dir, wait=wait)
+
+    def wait_pending_weight_update(self) -> None:
+        """Block until any background weight transfer settles and surface its errors."""
+        if self.weight_updater is not None:
+            self.weight_updater.wait_pending_sync()
 
     @abc.abstractmethod
     def _get_parallel_config(self):

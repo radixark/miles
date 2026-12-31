@@ -6,12 +6,15 @@ file write) stalls every other episode, long enough under many episodes for thei
 sandbox SDK requests to time out. ``subproc`` gives each call a fresh child
 process, so a slow step, a crash or leaked state stays inside its own episode.
 It is a plain subprocess rather than a Ray task because
-``--cluster-backend kubernetes`` runs the rollout without Ray.
+``--cluster-backend kubernetes`` runs the rollout without Ray. ``forkserver``
+(``forked_agent_function``) forks the same process from a server that preloaded
+the agent's modules.
 """
 
 import asyncio
 import contextlib
 import ctypes
+import errno
 import logging
 import os
 import pickle
@@ -21,6 +24,7 @@ import subprocess
 import sys
 import threading
 import traceback
+import weakref
 from collections.abc import Awaitable, Callable
 from typing import Any, BinaryIO, NoReturn
 
@@ -29,7 +33,7 @@ from miles.utils.logging_utils import configure_logger_raw
 
 logger = logging.getLogger(__name__)
 
-AGENT_FUNCTION_MODES = ("subproc", "inline")
+AGENT_FUNCTION_MODES = ("subproc", "inline", "forkserver")
 
 # A cancelled agent gets this long to run its own cleanup (closing its sandbox) before its process exits.
 _CANCEL_GRACE_S = 120.0
@@ -68,7 +72,7 @@ class _ResultPipe:
             self._file.close()
 
 
-# set in a ``subproc`` agent process only (see report_to_caller)
+# set in an agent process only, under ``subproc`` or ``forkserver`` (see report_to_caller)
 _result_pipe: _ResultPipe | None = None
 
 
@@ -84,10 +88,10 @@ class _RemoteTraceback(Exception):
 
 
 def report_to_caller(item: Any) -> bool:
-    """Send a picklable ``item`` to the process that made this ``subproc`` agent call.
+    """Send a picklable ``item`` to the process that made this agent call, under ``subproc`` or ``forkserver``.
 
     The caller gets it right away, while the call still runs, through ``on_child_reports``.
-    Returns False, sending nothing, when not inside a ``subproc`` agent call."""
+    Returns False, sending nothing, when not inside such an agent call."""
     if _result_pipe is None:
         return False
     _result_pipe.send(_REPORT_FRAME, pickle.dumps(item))
@@ -101,14 +105,24 @@ async def call_agent_function(
     on_child_reports: Callable[[list[Any]], None] | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Await ``fn(**kwargs)`` on this loop (``inline``) or in a child process of its own (``subproc``).
+    """Await ``fn(**kwargs)`` on this loop (``inline``) or in a child process of its own (``subproc``,
+    ``forkserver``).
 
-    Under ``subproc``, ``on_child_reports`` receives each item the agent sends with ``report_to_caller``."""
+    Under ``subproc`` and ``forkserver``, ``on_child_reports`` receives each item the agent sends with
+    ``report_to_caller``."""
     if mode == "inline":
         return await fn(**kwargs)
     # pickled before the process starts, so an unpicklable argument fails here
     call = pickle.dumps(sys.path) + pickle.dumps((fn, kwargs, _CANCEL_GRACE_S, _LEFTOVER_CLEANUP_S))
-    proc = await _start_agent_process({**os.environ, rollout_limits.SCOPE_ENV_VAR: rollout_limits.current_scope()})
+    env = {**os.environ, rollout_limits.SCOPE_ENV_VAR: rollout_limits.current_scope()}
+    proc = None
+    if mode == "forkserver":
+        # imported here, since it imports this module for the processes it forks
+        from miles.rollout.agentic import forked_agent_function
+
+        proc = await forked_agent_function.fork_agent_process(fn, kwargs, env)
+    if proc is None:  # subproc, or a forkserver that cannot fork safely
+        proc = await _start_agent_process(env)
     try:
         await _send_call(proc, call)
         # not cancelled with the call, so reports from the agent's cancel cleanup (its teardown) still arrive
@@ -131,12 +145,14 @@ class _AgentProcess:
         stdin: asyncio.StreamWriter,
         stdout: asyncio.StreamReader,
         exited: asyncio.Future[int],
+        pidfd: "_Pidfd | None",
     ):
         self._popen = popen
         self.pid = popen.pid
         self.stdin = stdin
         self.stdout = stdout
         self._exited = exited
+        self._pidfd = pidfd
 
     @property
     def returncode(self) -> int | None:
@@ -146,9 +162,22 @@ class _AgentProcess:
         return await asyncio.shield(self._exited)
 
     def send_signal(self, sig: signal.Signals) -> None:
-        # Popen skips a process it has already reaped. While the exit thread is still inside its wait, Popen cannot
-        # check and signals anyway: a pid reused in the moment between the exit and the reap would get it, as with
-        # asyncio's ThreadedChildWatcher.
+        # Through the pidfd until the process is reaped, so a process that took its pid cannot get the signal. The
+        # loop reaps it and closes the pidfd on this thread, the loop's, so the pidfd cannot close in between.
+        if self._pidfd is not None and self._pidfd.fd is not None:
+            try:
+                signal.pidfd_send_signal(self._pidfd.fd, sig)
+                return
+            except OSError as error:  # a sandbox can allow pidfd_open and still refuse this
+                if error.errno not in _PIDFD_REFUSED:
+                    raise
+            # By pid instead: with its pidfd open the process is not reaped yet, so the pid is still its own, unless
+            # other code in this process reaps children it did not start.
+            os.kill(self.pid, sig)
+            return
+        # Popen skips a process it has already reaped. Without a pidfd, while the exit thread is still inside its
+        # wait, Popen cannot check and signals anyway: a pid reused in the moment between the exit and the reap would
+        # get it, as with asyncio's ThreadedChildWatcher.
         self._popen.send_signal(sig)
 
 
@@ -175,6 +204,7 @@ async def _start_agent_process(env: dict[str, str]) -> _AgentProcess:
         # connected before the process starts, so a call cancelled here leaves no process behind
         writer, reader, reading = await _open_streams(stdin, stdout)
         popen: subprocess.Popen | None = None
+        pidfd: _Pidfd | None = None
         try:
             popen = subprocess.Popen(
                 [sys.executable, "-c", _CHILD_BOOTSTRAP, str(os.getpid())],
@@ -183,19 +213,26 @@ async def _start_agent_process(env: dict[str, str]) -> _AgentProcess:
                 env=env,
             )
             exited: asyncio.Future[int] = loop.create_future()
-            # a thread per process waits for its exit, as asyncio's ThreadedChildWatcher does
-            threading.Thread(target=_wait_for_exit, args=(popen, loop, exited), daemon=True).start()
+            if (pidfd_number := _open_pidfd(popen.pid)) is not None:
+                pidfd = _Pidfd(pidfd_number)
+                # readable once the process exits, so the loop reaps it without a thread of its own
+                loop.add_reader(pidfd_number, _reap, popen, pidfd, exited)
+            else:
+                # a thread per process waits for its exit, as asyncio's ThreadedChildWatcher does
+                threading.Thread(target=_wait_for_exit, args=(popen, loop, exited), daemon=True).start()
         except BaseException:
             writer.close()
             reading.close()
-            if popen is not None:  # no thread to wait for it, as when the process is at its thread limit
+            if pidfd is not None:
+                pidfd.close()
+            if popen is not None:  # nothing waits for it, as when the process is at its thread limit
                 popen.kill()
                 popen.wait()
             raise
     finally:
         stdin_child.close()
         stdout_child.close()
-    return _AgentProcess(popen, writer, reader, exited)
+    return _AgentProcess(popen, writer, reader, exited, pidfd)
 
 
 async def _open_streams(
@@ -217,6 +254,46 @@ async def _open_streams(
         (reading if reading is not None else stdout).close()
         raise
     return writer, reader, reading
+
+
+# what a system without pidfds, or a sandbox that refuses them, fails a pidfd call with
+_PIDFD_REFUSED = (errno.ENOSYS, errno.EPERM, errno.EACCES)
+
+
+def _open_pidfd(pid: int) -> int | None:
+    """A pidfd for ``pid``, or None where there is none: macOS, Linux before 5.3, a sandbox that refuses it."""
+    pidfd_open = getattr(os, "pidfd_open", None)  # config-access-exempt: os.pidfd_open exists only on Linux
+    if pidfd_open is None:
+        return None
+    try:
+        return pidfd_open(pid)
+    except OSError as error:
+        if error.errno in _PIDFD_REFUSED:
+            return None
+        raise
+
+
+class _Pidfd:
+    """A process's pidfd: closed once the loop has reaped the process, or once dropped if the loop closed first.
+
+    The rollout's loop runs until its process exits; a caller's own loop can close while an agent process still runs
+    its leftover cleanup. The pidfd then closes with the process's last reference, and ``subprocess`` reaps the
+    process when the next one starts."""
+
+    def __init__(self, fd: int):
+        self.fd: int | None = fd
+        self._close = weakref.finalize(self, os.close, fd)
+
+    def close(self) -> None:
+        self._close()  # closes the fd at most once
+        self.fd = None
+
+
+def _reap(popen: subprocess.Popen, pidfd: _Pidfd, exited: asyncio.Future[int]) -> None:
+    asyncio.get_running_loop().remove_reader(pidfd.fd)
+    returncode = popen.wait()  # readable once the process has exited, so this only reaps it
+    pidfd.close()
+    _set_exit(exited, returncode)
 
 
 def _wait_for_exit(popen: subprocess.Popen, loop: asyncio.AbstractEventLoop, exited: asyncio.Future[int]) -> None:
