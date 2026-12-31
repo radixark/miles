@@ -10,7 +10,7 @@ serves rollouts as an external engine. Megatron-LM is not supported on TPU.
 
 One v7x 2x2x1 host has 4 chips with 2 TensorCores each, so 8 devices. The trainer runs as 4 ranks
 on devices 0-3 and the engine serves on devices 4-7. Both jobs share the host's slice, so weights
-move from trainer to engine over ICI (`--update-weight-transfer-mode ici`) without touching disk.
+move from trainer to engine over ICI (`--update-weight-transfer-mode custom --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.ici.UpdateWeightIci`) without touching disk.
 Several engines may share the slice: they take the slice ranks after the trainer's, in order, and
 need not match the trainer's size. A MoE model sends each trainer rank's own experts, so each engine
 must be one expert shard group of the trainer, with `--sglang-ep-size` equal to its devices: as many

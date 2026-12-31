@@ -34,6 +34,8 @@ class NemotronHAdapter(ArchAdapter):
         _repair_pattern_to_list()
 
     def patch_model(self, model, args):
+        if args.trie_packing:
+            raise ValueError("--trie-packing does not support NemotronH (Mamba2 hybrid)")
         # HF's NemotronH mixer hardcodes seq_idx=None, so per-document resets need a patch, not kwargs.
         from miles.backends.fsdp_utils.models.nemotron_h import apply_nemotron_h_sglang_match_patch
 

@@ -1,22 +1,29 @@
 import itertools
 import json
+import os
 import pickle
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from argparse import Namespace
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from types import ModuleType
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 import torch
 from pydantic import TypeAdapter, ValidationError
+from tests.fast.import_isolation_utils import run_with_blocked_imports
 
+from miles.backends.training_utils.weight_update.protocols.transports import mooncake as mooncake_transport
 from miles.ray.rollout.train_data_conversion import ROLLOUT_DATA_VALUE_SPEC
 from miles.utils import object_store
+from miles.utils.object_store_config import apply_mooncake_handshake_defaults, compute_mooncake_handshake_env_vars
+from miles.utils.output_store import config as output_store_config
 
 
 def _mooncake_available() -> bool:
@@ -340,8 +347,24 @@ class TestMooncakeSetupRetry:
         assert len(stores) == len(sleeps) + 1
         object_store.MooncakeBundleTransfer.assert_not_called()
 
-    def test_an_error_setup_raises_is_not_retried(self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Only the error code setup returns is waited out; an exception keeps ending the run at once."""
+    def test_bind_conflict_while_waiting_for_the_master_retries_on_a_fresh_store(
+        self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stores = [
+            Mock(setup=Mock(return_value=-1)),
+            Mock(setup=Mock(side_effect=RuntimeError("bind: Address already in use"))),
+            Mock(setup=Mock(return_value=0)),
+        ]
+        monkeypatch.setattr(object_store, "MooncakeDistributedStore", Mock(side_effect=stores))
+        monkeypatch.setattr(time, "sleep", lambda _: None)
+
+        self._make_store()
+
+        assert [store.setup.call_count for store in stores] == [1, 1, 1]
+        assert object_store.MooncakeBundleTransfer.call_args.args == (stores[-1],)
+
+    def test_setup_fails_fast_on_non_bind_errors(self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An invalid configuration still fails immediately."""
         error = ValueError("unknown protocol")
         create_store = Mock(return_value=Mock(setup=Mock(side_effect=error)))
         monkeypatch.setattr(object_store, "MooncakeDistributedStore", create_store)
@@ -503,3 +526,108 @@ class TestMooncakeReplicaFailover:
             store.put(value={"tokens": [1]})
         assert caught.value is error
         assert mooncake_reader.put.call_count == 1
+
+
+_HANDSHAKE_DEFAULTS = {"MC_HANDSHAKE_LISTEN_BACKLOG": "4096", "MC_HANDSHAKE_CONNECT_TIMEOUT": "30"}
+_STORE_ARGS = Namespace(
+    object_store_backend="mooncake", mooncake_store_init_kwargs=None, mooncake_replica_num=1, run_uuid="0a"
+)
+
+
+class TestMooncakeHandshakeDefaults:
+    @pytest.fixture(autouse=True)
+    def _unset_handshake_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in _HANDSHAKE_DEFAULTS:
+            monkeypatch.setenv(name, "")  # makes the teardown remove what the code under test sets
+            monkeypatch.delenv(name)
+
+    @pytest.fixture
+    def env_at_import(self, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str | None]]:
+        """The handshake variables at every import from a fake Mooncake that nothing has imported yet."""
+        seen: list[dict[str, str | None]] = []
+        client = Mock(setup=Mock(return_value=0), remove_by_regex=Mock(return_value=0))
+
+        def import_name(name: str) -> Mock:
+            if name.startswith("__"):
+                raise AttributeError(name)
+            seen.append({variable: os.environ.get(variable) for variable in _HANDSHAKE_DEFAULTS})
+            return Mock(return_value=client)
+
+        for name in ("mooncake", "mooncake.store", "mooncake.structured_object_store", "mooncake.engine"):
+            module = ModuleType(name)
+            module.__getattr__ = import_name
+            monkeypatch.setitem(sys.modules, name, module)
+        for name in (
+            "_MOONCAKE_AVAILABLE",
+            "MooncakeDistributedStore",
+            "ReplicateConfig",
+            "FieldSchema",
+            "MooncakeBundleTransfer",
+            "export_ref",
+            "import_ref",
+        ):
+            monkeypatch.setattr(object_store, name, None)
+
+        def create_backend(name: str, config: str) -> Any:
+            from mooncake.store import MooncakeDistributedStore
+
+            return MooncakeDistributedStore()
+
+        plugins = ModuleType("radix_transfer_plugins")
+        plugins.OutputStore, plugins.create_backend = Mock(), create_backend
+        monkeypatch.setitem(sys.modules, "radix_transfer_plugins", plugins)
+        return seen
+
+    @pytest.mark.parametrize(
+        "start_client",
+        [
+            pytest.param(
+                lambda: object_store._create_instance(_STORE_ARGS, contribute_segment=False), id="object-store"
+            ),
+            pytest.param(
+                lambda: output_store_config.connect_output_store({"local_hostname": None, "device_name": None}),
+                id="output-store",
+            ),
+            pytest.param(lambda: output_store_config.sweep_output_store(_STORE_ARGS), id="output-store-sweep"),
+            pytest.param(lambda: mooncake_transport._create_transfer_engine(), id="p2p-weight-transfer"),
+        ],
+    )
+    def test_every_client_miles_starts_sets_the_defaults_before_importing_mooncake(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        env_at_import: list[dict[str, str | None]],
+        start_client: Callable[[], Any],
+    ) -> None:
+        monkeypatch.setenv("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1")
+        monkeypatch.setattr("ray._private.services.get_node_ip_address", lambda: "127.0.0.1")
+
+        start_client()
+
+        assert env_at_import
+        assert all(env == _HANDSHAKE_DEFAULTS for env in env_at_import)
+
+    def test_importing_the_object_store_does_not_import_mooncake(self) -> None:
+        run_with_blocked_imports(
+            blocked_prefixes=("mooncake",),
+            script="""
+from miles.utils import object_store
+assert object_store._MOONCAKE_AVAILABLE is None
+""",
+        )
+
+    def test_a_ray_object_store_neither_imports_mooncake_nor_sets_the_defaults(
+        self, env_at_import: list[dict[str, str | None]]
+    ) -> None:
+        args = Namespace(object_store_backend="ray", worker_comm_backend="ray")
+        object_store._create_instance(args, contribute_segment=False)
+
+        assert env_at_import == []
+        assert not _HANDSHAKE_DEFAULTS.keys() & os.environ.keys()
+
+    def test_a_value_the_user_set_wins(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("MC_HANDSHAKE_LISTEN_BACKLOG", "8192")
+        expected = {"MC_HANDSHAKE_LISTEN_BACKLOG": "8192", "MC_HANDSHAKE_CONNECT_TIMEOUT": "30"}
+
+        assert compute_mooncake_handshake_env_vars() == expected
+        apply_mooncake_handshake_defaults()
+        assert {name: os.environ[name] for name in expected} == expected

@@ -82,6 +82,7 @@ from miles.rollout.agentic.session import openai_session_url
 logger = logging.getLogger(__name__)
 
 _DEFAULT_AGENT_TRIAL_TIMEOUT_S = 7200
+_DEFAULT_AGENT_MAX_INPUT_TOKENS = 32768
 _SAFE_INSTANCE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 # Harbor exception class names -> the exit_status vocabulary the reward path reads.
@@ -101,6 +102,15 @@ def _env_flag(var: str) -> bool:
 def _env_int(var: str) -> int | None:
     raw = os.getenv(var)
     return int(raw) if raw else None
+
+
+def _agent_max_input_tokens() -> int:
+    value = _env_int("AGENT_MAX_INPUT_TOKENS")
+    if value is None:
+        return _DEFAULT_AGENT_MAX_INPUT_TOKENS
+    if value <= 0:
+        raise ValueError("AGENT_MAX_INPUT_TOKENS must be a positive integer")
+    return value
 
 
 def _allowed_hosts(var: str) -> list[str]:
@@ -130,6 +140,8 @@ class HarnessBinding:
     env: Callable[[str, str], dict[str, str]]
     # the model name Harbor passes to the harness
     model_name: Callable[[str], str] = lambda model: model
+    # runs inside the rollout worker rather than the sandbox
+    runs_on_host: bool = False
 
 
 def _terminus_kwargs(
@@ -186,6 +198,15 @@ def _claude_code_env(session_url: str, api_key: str) -> dict[str, str]:
     if max_output_tokens := os.getenv("AGENT_MAX_OUTPUT_TOKENS"):
         env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = max_output_tokens
     return env
+
+
+def _mini_swe_agent_kwargs(
+    session_url: str, api_key: str, sampling_params: dict[str, Any], model: str, max_seq_len: int | None
+) -> dict[str, Any]:
+    # mini-swe-agent v3 reads model.context_window every turn and fails on models
+    # absent from LiteLLM's registry; v2 ignores the key
+    context_window = max_seq_len or _agent_max_input_tokens()
+    return {"config": {"model": {"context_window": context_window}}}
 
 
 def _mini_swe_agent_env(session_url: str, api_key: str) -> dict[str, str]:
@@ -257,16 +278,16 @@ def _opencode_env(session_url: str, api_key: str) -> dict[str, str]:
 
 
 HARNESS_BINDINGS: dict[str, HarnessBinding] = {
-    "terminus-2": HarnessBinding(kwargs=_terminus_kwargs, env=_openai_env),
-    "terminus-1": HarnessBinding(kwargs=_terminus_kwargs, env=_openai_env),
-    "terminus": HarnessBinding(kwargs=_terminus_kwargs, env=_openai_env),
+    "terminus-2": HarnessBinding(kwargs=_terminus_kwargs, env=_openai_env, runs_on_host=True),
+    "terminus-1": HarnessBinding(kwargs=_terminus_kwargs, env=_openai_env, runs_on_host=True),
+    "terminus": HarnessBinding(kwargs=_terminus_kwargs, env=_openai_env, runs_on_host=True),
     "claude-code": HarnessBinding(kwargs=_claude_code_kwargs, env=_claude_code_env),
     "opencode": HarnessBinding(
         kwargs=_opencode_kwargs,
         env=_opencode_env,
         model_name=lambda model: "/".join(_opencode_provider_model(model)),
     ),
-    "mini-swe-agent": HarnessBinding(kwargs=_no_kwargs, env=_mini_swe_agent_env),
+    "mini-swe-agent": HarnessBinding(kwargs=_mini_swe_agent_kwargs, env=_mini_swe_agent_env),
 }
 # Any other installed agent that speaks OpenAI chat completions.
 _DEFAULT_BINDING = HarnessBinding(kwargs=_no_kwargs, env=_openai_env)
@@ -379,6 +400,7 @@ def build_trial_config(
     request_kwargs: dict[str, Any],
     *,
     api_key: str | None = None,
+    cluster_session_url: str | None = None,
 ):
     from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig, VerifierConfig
 
@@ -388,12 +410,14 @@ def build_trial_config(
     # A trial without session authentication must not inherit the worker's credentials.
     resolved_api_key = api_key or "dummy"
     binding = HARNESS_BINDINGS.get(agent_name, _DEFAULT_BINDING)
+    # another node's external address may be unreachable from inside the cluster
+    agent_session_url = cluster_session_url if binding.runs_on_host and cluster_session_url else session_url
 
     raw_max_seq_len = metadata.get("max_seq_len") or _env_int("HARBOR_MAX_SEQ_LEN")
     max_seq_len = int(raw_max_seq_len) if raw_max_seq_len is not None else None
-    agent_kwargs = binding.kwargs(session_url, resolved_api_key, request_kwargs, model, max_seq_len)
+    agent_kwargs = binding.kwargs(agent_session_url, resolved_api_key, request_kwargs, model, max_seq_len)
     agent_kwargs["model_info"] = {
-        "max_input_tokens": int(os.getenv("AGENT_MAX_INPUT_TOKENS", "32768")),
+        "max_input_tokens": _agent_max_input_tokens(),
         "max_output_tokens": int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "8192")),
         "input_cost_per_token": 0.0,
         "output_cost_per_token": 0.0,
@@ -414,7 +438,7 @@ def build_trial_config(
             name=agent_name,
             model_name=binding.model_name(model),
             override_timeout_sec=float(agent_timeout) if agent_timeout else None,
-            env=binding.env(session_url, resolved_api_key),
+            env=binding.env(agent_session_url, resolved_api_key),
             kwargs=agent_kwargs,
             extra_allowed_hosts=_allowed_hosts("HARBOR_AGENT_ALLOWED_HOSTS"),
         ),
@@ -724,6 +748,7 @@ async def run(
     request_kwargs: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
     api_key: str | None = None,
+    cluster_base_url: str | None = None,
     **kwargs,
 ) -> dict[str, Any]:
     """Run one Harbor trial for the sample; return its verdict as metadata."""
@@ -732,12 +757,19 @@ async def run(
     metadata = metadata or {}
     request_kwargs = request_kwargs or {}
     session_url = openai_session_url(base_url)
+    cluster_session_url = openai_session_url(cluster_base_url) if cluster_base_url else None
     instance_id = metadata.get("instance_id")
     trial_timeout_s = _trial_timeout_s()
 
     # not the policy's doing: raising drops the sample instead of scoring it 0
     _ensure_provider_key()
-    config = build_trial_config(metadata, session_url, request_kwargs, api_key=api_key)
+    config = build_trial_config(
+        metadata,
+        session_url,
+        request_kwargs,
+        api_key=api_key,
+        cluster_session_url=cluster_session_url,
+    )
 
     reporter = _TrialSandboxReporter(
         sandbox_key=_sandbox_key(config),

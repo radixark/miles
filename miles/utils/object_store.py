@@ -20,25 +20,42 @@ except ImportError:
 from pydantic import AfterValidator, ConfigDict, Field, PlainSerializer
 
 from miles.utils.object_store_config import ObjectStoreBackend as ObjectStoreBackend
-from miles.utils.object_store_config import compute_mooncake_store_config
+from miles.utils.object_store_config import (
+    apply_mooncake_handshake_defaults,
+    compute_mooncake_store_config,
+    retry_on_mooncake_bind_conflict,
+)
 from miles.utils.pydantic_utils import StrictBaseModel
 from miles.utils.retry_utils import retry_until_deadline_sync
 from miles.utils.workers.types import WorkerCommBackend
 
 logger = logging.getLogger(__name__)
 
+_MOONCAKE_AVAILABLE: bool | None = None
 _MOONCAKE_IMPORT_ERROR: ImportError | None = None
+MooncakeDistributedStore: Any = None
+ReplicateConfig: Any = None
+FieldSchema: Any = None
+MooncakeBundleTransfer: Any = None
+export_ref: Any = None
+import_ref: Any = None
 
-try:
-    from mooncake.store import MooncakeDistributedStore, ReplicateConfig
-    from mooncake.structured_object_store import FieldSchema, MooncakeBundleTransfer, export_ref, import_ref
 
-    _MOONCAKE_AVAILABLE = True
-except ImportError as exc:
-    _MOONCAKE_AVAILABLE = False
-    _MOONCAKE_IMPORT_ERROR = exc
-    FieldSchema = None
-    ReplicateConfig = None
+def _ensure_mooncake_imported() -> None:
+    global _MOONCAKE_AVAILABLE, _MOONCAKE_IMPORT_ERROR
+    global MooncakeDistributedStore, ReplicateConfig, FieldSchema, MooncakeBundleTransfer, export_ref, import_ref
+
+    if _MOONCAKE_AVAILABLE is not None:
+        return
+    apply_mooncake_handshake_defaults()
+    try:
+        from mooncake.store import MooncakeDistributedStore, ReplicateConfig
+        from mooncake.structured_object_store import FieldSchema, MooncakeBundleTransfer, export_ref, import_ref
+
+        _MOONCAKE_AVAILABLE = True
+    except ImportError as exc:
+        _MOONCAKE_AVAILABLE = False
+        _MOONCAKE_IMPORT_ERROR = exc
 
 
 # ============================== types ==============================
@@ -200,7 +217,7 @@ class MooncakeObjectStore(BaseObjectStore):
 
         store_config = compute_mooncake_store_config(self._init_kwargs, contribute_segment=contribute_segment)
         store = retry_until_deadline_sync(
-            lambda: _setup_mooncake_store(store_config),
+            lambda: retry_on_mooncake_bind_conflict(lambda: _setup_mooncake_store(store_config)),
             total_seconds=_SETUP_RETRY_SECONDS,
             retry_if=lambda error: str(error).startswith(_SETUP_FAILED),
         )
@@ -265,6 +282,7 @@ def _is_mooncake_transfer_error(error: Exception) -> bool:
 
 
 def _check_mooncake_available() -> None:
+    _ensure_mooncake_imported()
     if not _MOONCAKE_AVAILABLE:
         raise ImportError("object-store-backend='mooncake' requires the mooncake package") from _MOONCAKE_IMPORT_ERROR
 
