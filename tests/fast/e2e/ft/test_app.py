@@ -81,6 +81,19 @@ class TestRunPipeline:
 
         assert events == ["run:baseline", "release:baseline"]
 
+    def test_a_failed_comparison_keeps_its_dumps(self, pipeline_dump_dir: Path) -> None:
+        """The dumps are the only record of what diverged."""
+
+        def fail_compare(dump_dir: str, _mode: FTTestMode) -> None:
+            Path(dump_dir).mkdir(parents=True)
+            raise AssertionError("diverged")
+
+        with pytest.raises(AssertionError, match="diverged") as excinfo:
+            _run_pipeline(compare_fn=fail_compare)
+
+        assert pipeline_dump_dir.is_dir()
+        assert excinfo.value.__notes__ == [f"Comparison dumps kept at {pipeline_dump_dir}"]
+
     def test_a_failed_release_blocks_the_next_side(self, pipeline_dump_dir: Path) -> None:
         """A target cannot start while the baseline's resource ownership remains unresolved."""
         events: list[str] = []
