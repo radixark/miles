@@ -86,6 +86,8 @@ on observed queueing:
 
 ## Pairs with
 
+* [Dynamo routing](/advanced/dynamo#choose-the-gpu-layout). Run one prefill
+  pool and one decode pool on dedicated rollout GPUs with synchronous training.
 * [DeepSeek-V3.2 recipe](/models/deepseek/deepseek-v3-2). PD is a clear win at
   671B scale.
 * [Speculative decoding](/advanced/speculative-decoding). Both are SGLang-side

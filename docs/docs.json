@@ -255,7 +255,8 @@
      {
       "group": "MoE & Routing",
       "pages": [
-       "advanced/miles-router"
+       "advanced/miles-router",
+       "advanced/dynamo"
       ]
      },
      {

@@ -32,6 +32,13 @@ speculative decoding, sampling-support replay, and LoRA training and serving.
 
   </Card>
 
+  <Card title="Dynamo Routing" icon="route" href="/advanced/dynamo">
+
+    Route rollouts by KV cache overlap and control when SGLang engines
+    serve requests after weight updates.
+
+  </Card>
+
   <Card title="Speculative Decoding" icon="rocket" href="/advanced/speculative-decoding">
 
     Draft + target speculative rollout, with online MTP-SFT for the draft.
