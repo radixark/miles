@@ -626,6 +626,12 @@ padded to `--seq-length`, and `--max-tokens-per-gpu` may not exceed
 reduce-scatters the gradients once per step instead of once per microbatch, at the cost of
 holding the full parameters and gradients on every rank. Pipeline parallelism refuses it.
 
+With `--expert-model-parallel-size` > 1 on a static-shape platform (TPU) the routed experts use
+the static-shape `AllGatherTokenDispatcher`. `--titan-moe-combine-onehot` sums each token's
+expert rows through a one-hot matmul instead of an `index_add_`, which XLA on TPU runs as a
+row-serialized scatter; unset, it takes the platform's `moe_combine_onehot` (True on TPU) and is
+logged. `--no-titan-moe-combine-onehot` keeps the scatter.
+
 ### 4. Getting weights in and out
 
 Nothing to configure: weights are streamed to SGLang under HF names through the model's own

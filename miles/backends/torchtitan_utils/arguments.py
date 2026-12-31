@@ -1,3 +1,4 @@
+import logging
 import math
 from dataclasses import dataclass, field
 
@@ -13,6 +14,8 @@ from miles.backends.training_utils.loss.hub.response_layout import padded_rows_e
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK
 from miles.platforms import current_platform
 from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled
+
+logger = logging.getLogger(__name__)
 
 _FSDP_REDUCE_DTYPES = ("float32", "bfloat16")
 TITAN_FP8_RECIPES = ("rowwise", "rowwise_with_gw_hp")
@@ -38,6 +41,9 @@ class TorchtitanArgs(FSDPArgs):
     # static-shape EP dispatch (AllGatherTokenDispatcher): each rank's expert buffer holds this many times its own
     # routed rows (tokens x top-k) and drops the rows past it; unset: the worst case, every routed row, nothing dropped
     titan_moe_capacity_factor: float | None = None
+    # static-shape EP dispatch: sum each token's expert rows through a one-hot matmul instead of an index_add_;
+    # unset: the platform's moe_combine_onehot (True on TPU, whose scatter applies the rows one after another)
+    titan_moe_combine_onehot: bool | None = None
     # dynamic rowwise W8A8 FP8 GEMMs on transformer block projections ("rowwise" or "rowwise_with_gw_hp")
     titan_fp8_recipe: str | None = None
     # module FQN substrings kept in BF16 when --titan-fp8-recipe is set
@@ -94,6 +100,7 @@ def validate_torchtitan_args(args) -> None:
                 "--titan-moe-capacity-factor sizes the static-shape EP dispatcher; it needs "
                 "--expert-model-parallel-size > 1 on a static-shape platform (TPU)"
             )
+    _resolve_moe_combine_onehot(args)
     if args.titan_fp8_recipe is not None and args.titan_fp8_recipe not in TITAN_FP8_RECIPES:
         raise ValueError(f"--titan-fp8-recipe {args.titan_fp8_recipe!r}: expected one of {TITAN_FP8_RECIPES}")
     if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:
@@ -149,6 +156,27 @@ def validate_torchtitan_args(args) -> None:
     if is_lora_enabled(args):
         _validate_lora_args(args)
     validate_response_layout_args(args)
+
+
+def _resolve_moe_combine_onehot(args) -> None:
+    """--titan-moe-combine-onehot concerns the static-shape EP dispatcher (--expert-model-parallel-size > 1 on a
+    static-shape platform). Unset: the platform's moe_combine_onehot there, False elsewhere; an explicit request
+    where that dispatcher does not run is refused."""
+    platform = current_platform
+    static_ep_dispatcher = args.expert_model_parallel_size > 1 and not platform.dynamic_shapes
+    if args.titan_moe_combine_onehot is None:
+        args.titan_moe_combine_onehot = static_ep_dispatcher and platform.moe_combine_onehot
+        if static_ep_dispatcher:
+            logger.info(
+                "--titan-moe-combine-onehot unset: %s (the %s default)",
+                args.titan_moe_combine_onehot,
+                platform.device_type,
+            )
+    elif args.titan_moe_combine_onehot and not static_ep_dispatcher:
+        raise ValueError(
+            "--titan-moe-combine-onehot is the static-shape EP dispatcher's combine; it needs "
+            "--expert-model-parallel-size > 1 on a static-shape platform (TPU)"
+        )
 
 
 def _validate_params_on_device(args) -> None:

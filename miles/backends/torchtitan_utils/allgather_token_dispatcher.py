@@ -7,6 +7,8 @@ import torch.distributed._functional_collectives as funcol
 import torch_remat as remat
 from torchtitan.models.common.moe.token_dispatcher import BaseEPTokenDispatcher, LocalDispatchMetadata
 
+from miles.kernels.tpu.moe_combine import onehot_sum
+
 # Module-level (not an nn.Module attribute) so torch.compile lifts it as a graph input instead of baking a constant.
 _valid_tokens_T: torch.Tensor | None = None
 
@@ -32,7 +34,13 @@ def _gather_copies(tokens_MD: torch.Tensor, token_indices_C: torch.Tensor) -> to
     return tokens_MD.index_select(0, token_indices_C)
 
 
-def _sum_copies(rows_CD: torch.Tensor, token_indices_C: torch.Tensor, num_tokens: int) -> torch.Tensor:
+def _sum_copies(
+    rows_CD: torch.Tensor, token_indices_C: torch.Tensor, num_tokens: int, *, onehot: bool
+) -> torch.Tensor:
+    """The buffer rows summed per token in f32, rounded once to the rows' dtype: an index_add_, or with `onehot` a
+    one-hot matmul (miles.kernels.tpu.moe_combine) where the platform's scatter serializes the rows."""
+    if onehot:
+        return onehot_sum(rows_CD, token_indices_C, num_tokens)
     sum_MD = rows_CD.new_zeros(num_tokens, rows_CD.shape[-1], dtype=torch.promote_types(rows_CD.dtype, torch.float32))
     return sum_MD.index_add_(0, token_indices_C, rows_CD.to(sum_MD.dtype)).to(rows_CD.dtype)
 
@@ -42,29 +50,30 @@ class _GatherCopies(torch.autograd.Function):
     index_select backward (an index_add in the grad's dtype, bf16) would not."""
 
     @staticmethod
-    def forward(ctx, tokens_MD, token_indices_C):
+    def forward(ctx, tokens_MD, token_indices_C, onehot):
         ctx.save_for_backward(token_indices_C)
         ctx.num_tokens = tokens_MD.shape[0]
+        ctx.onehot = onehot
         return _gather_copies(tokens_MD, token_indices_C)
 
     @staticmethod
     def backward(ctx, grad_CD):
         (token_indices_C,) = ctx.saved_tensors
-        return _sum_copies(grad_CD, token_indices_C, ctx.num_tokens), None
+        return _sum_copies(grad_CD, token_indices_C, ctx.num_tokens, onehot=ctx.onehot), None, None
 
 
 class _SumCopies(torch.autograd.Function):
     """The adjoint of _GatherCopies: the buffer rows summed per token, and each row's grad gathered from its token."""
 
     @staticmethod
-    def forward(ctx, rows_CD, token_indices_C, num_tokens):
+    def forward(ctx, rows_CD, token_indices_C, num_tokens, onehot):
         ctx.save_for_backward(token_indices_C)
-        return _sum_copies(rows_CD, token_indices_C, num_tokens)
+        return _sum_copies(rows_CD, token_indices_C, num_tokens, onehot=onehot)
 
     @staticmethod
     def backward(ctx, grad_MD):
         (token_indices_C,) = ctx.saved_tensors
-        return _gather_copies(grad_MD, token_indices_C), None, None
+        return _gather_copies(grad_MD, token_indices_C), None, None, None
 
 
 class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
@@ -73,19 +82,23 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
     Dispatch all-gathers every EP rank's tokens and routing; each rank sorts all ep*T*K routed rows so the rows of
     its own experts come first, in expert order, and keeps the first C as its buffer. Combine scatter-adds the
     weighted buffer rows onto all ep*T tokens and reduce-scatters them home, so its cost follows C, not ep*T*K.
-    All-gather and reduce-scatter are each other's backward, and so are the copy gather and the scatter-add.
-    By default C = ep*T*K, the worst case (every row on one rank), and no token is dropped; capacity_factor caps C
-    and drops the rows of the latest positions (_buffer_order).
+    All-gather and reduce-scatter are each other's backward, and so are the copy gather and the per-token sum
+    (a scatter-add, or with combine_onehot a one-hot matmul, which XLA on TPU runs in a fraction of the scatter's
+    time). By default C = ep*T*K, the worst case (every row on one rank), and no token is dropped; capacity_factor
+    caps C and drops the rows of the latest positions (_buffer_order).
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseEPTokenDispatcher.Config):
         # buffer rows per EP rank as a multiple of that rank's own T*K routed rows; None: every routed row of every rank
         capacity_factor: float | None = None
+        # sum the buffer rows per token as onehot[ep*T, C] @ rows[C, D] instead of an index_add_ (--titan-moe-combine-onehot)
+        combine_onehot: bool = False
 
     def __init__(self, config: Config):
         super().__init__(config)
         self.capacity_factor = config.capacity_factor
+        self.combine_onehot = config.combine_onehot
 
     def dispatch(
         self,
@@ -138,7 +151,7 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
 
         token_indices_C = order_C // self.top_k
         is_local_C = is_local_unsorted_N[order_C].unsqueeze(1)
-        copies_CD = _GatherCopies.apply(x_all_TD, token_indices_C)
+        copies_CD = _GatherCopies.apply(x_all_TD, token_indices_C, self.combine_onehot)
         # torch_tpu's grouped GEMM leaves the rows past the last offset (and their input grads) unmasked
         routed_input_CD = torch.where(is_local_C, copies_CD, 0)
         return (
@@ -207,5 +220,5 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
         # masked before the scores multiply, so the rows' unmasked NaNs reach no score gradient
         routed_output_CD = torch.where(is_local_C, routed_output_CD, 0)
         weighted_CD = (routed_output_CD * scores_C.reshape(-1, 1).to(torch.float32)).to(routed_output_CD.dtype)
-        out_all_TD = _SumCopies.apply(weighted_CD, token_indices_C, num_tokens)
+        out_all_TD = _SumCopies.apply(weighted_CD, token_indices_C, num_tokens, self.combine_onehot)
         return funcol.reduce_scatter_tensor_autograd(out_all_TD, "sum", 0, self.ep_mesh)

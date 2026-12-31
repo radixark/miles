@@ -27,6 +27,9 @@ class TpuPlatform(Platform):
     prefill_weight_versions = False
     # the tpu compile backend takes static shapes only
     dynamic_shapes = False
+    # XLA lowers the index_add_ to a scatter that applies the rows one after another (0.545 us a row on v7x); the
+    # one-hot matmul runs on the MXU in a fraction of that time
+    moe_combine_onehot = True
     # sglang-torchtpu's true on-policy log-prob kernel returns fp32, as the trainer's same kernel does
     true_on_policy_fp32_logprobs = True
     nvml_numa_affinity = False

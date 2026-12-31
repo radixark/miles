@@ -40,6 +40,9 @@ class Platform:
     gather_backward = True
     # torch._grouped_mm compiles here; elsewhere routed experts run on the platform's own MoE kernels
     grouped_mm = True
+    # the static-shape EP dispatcher sums each token's expert rows through a one-hot matmul instead of an index_add_
+    # when --titan-moe-combine-onehot is unset
+    moe_combine_onehot = False
     # torchtitan trains with --tensor-model-parallel-size > 1 here
     tensor_parallel = True
     # the rollout engines' KV cache dtype when --sglang-kv-cache-dtype is left at "auto"; None keeps the engine's choice

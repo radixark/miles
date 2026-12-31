@@ -2,7 +2,8 @@
 
 Each rank's MoE output and the gradients of its tokens, routing scores and own experts must equal one rank routing
 every token over all experts, also when every token picks the same rank's experts (the worst-case buffer fill);
-under a capacity factor, the reference skips the rows each rank drops past its buffer.
+under a capacity factor, the reference skips the rows each rank drops past its buffer. Every case runs the combine
+as the index_add_ and as the one-hot matmul (combine_onehot); in float64 the two agree to assert_close's defaults.
 """
 
 import functools
@@ -69,14 +70,16 @@ def _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD, kept_TK):
     return out_TD.detach(), x_TD.grad, scores_TK.grad, weight_EDD.grad
 
 
-def _worker(rank: int, world_size: int, port: int, capacity_factor: float | None) -> None:
+def _worker(rank: int, world_size: int, port: int, capacity_factor: float | None, combine_onehot: bool) -> None:
     init_gloo(rank, world_size, port=port)
     from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 
     mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
     AllGatherTokenDispatcher.ep_mesh = property(lambda self: mesh)
     dispatcher = AllGatherTokenDispatcher(
-        AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=capacity_factor)
+        AllGatherTokenDispatcher.Config(
+            num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=capacity_factor, combine_onehot=combine_onehot
+        )
     )
     shard = slice(rank * _TOKENS_PER_RANK, (rank + 1) * _TOKENS_PER_RANK)
     num_local_experts = _NUM_EXPERTS // world_size
@@ -113,12 +116,15 @@ def _worker(rank: int, world_size: int, port: int, capacity_factor: float | None
             )
 
 
+@pytest.mark.parametrize("combine_onehot", [False, True])
 @pytest.mark.parametrize("capacity_factor", [None, 1.0, 1.5])
-def test_allgather_dispatch_equals_routing_every_token_on_one_rank(capacity_factor):
-    run_multiprocess(functools.partial(_worker, capacity_factor=capacity_factor), world_size=2)
+def test_allgather_dispatch_equals_routing_every_token_on_one_rank(capacity_factor, combine_onehot):
+    run_multiprocess(
+        functools.partial(_worker, capacity_factor=capacity_factor, combine_onehot=combine_onehot), world_size=2
+    )
 
 
-def _cross_rank_padding_worker(rank: int, world_size: int, port: int) -> None:
+def _cross_rank_padding_worker(rank: int, world_size: int, port: int, combine_onehot: bool) -> None:
     init_gloo(rank, world_size, port=port)
     from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher, valid_token_mask
 
@@ -126,7 +132,9 @@ def _cross_rank_padding_worker(rank: int, world_size: int, port: int) -> None:
     AllGatherTokenDispatcher.ep_mesh = property(lambda self: mesh)
     # 12 routed rows/rank -> capacity 15; rank 0 has 1 real token (2 rows) + 5 pad, rank 1 has 6 real tokens (12 rows).
     dispatcher = AllGatherTokenDispatcher(
-        AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=1.25)
+        AllGatherTokenDispatcher.Config(
+            num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=1.25, combine_onehot=combine_onehot
+        )
     )
     shard = slice(rank * _TOKENS_PER_RANK, (rank + 1) * _TOKENS_PER_RANK)
     num_local_experts = _NUM_EXPERTS // world_size
@@ -159,8 +167,9 @@ def _cross_rank_padding_worker(rank: int, world_size: int, port: int) -> None:
         torch.testing.assert_close(actual, reference, msg=lambda m, name=name: f"rank={rank} {name}: {m}")
 
 
-def test_short_rank_padding_does_not_evict_long_rank_real_tokens():
-    run_multiprocess(_cross_rank_padding_worker, world_size=2)
+@pytest.mark.parametrize("combine_onehot", [False, True])
+def test_short_rank_padding_does_not_evict_long_rank_real_tokens(combine_onehot):
+    run_multiprocess(functools.partial(_cross_rank_padding_worker, combine_onehot=combine_onehot), world_size=2)
 
 
 def test_capacity_clamps_huge_finite_factor_without_overflow():
@@ -172,7 +181,8 @@ def test_capacity_clamps_huge_finite_factor_without_overflow():
     assert dispatcher._capacity(_TOKENS_PER_RANK, ep_size=2) == 2 * _TOKENS_PER_RANK * _TOP_K
 
 
-def test_gather_and_sum_copies_accumulate_bf16_in_fp32():
+@pytest.mark.parametrize("onehot", [False, True])
+def test_gather_and_sum_copies_accumulate_bf16_in_fp32(onehot):
     """Summing 1.0 + 16 * (1/512) in bf16 rounds every increment away to 1.0; fp32 accumulation yields 1.03125."""
     from miles.backends.torchtitan_utils.allgather_token_dispatcher import _GatherCopies, _SumCopies
 
@@ -180,9 +190,9 @@ def test_gather_and_sum_copies_accumulate_bf16_in_fp32():
     indices = torch.zeros(rows.shape[0], dtype=torch.int32)
     expected = torch.tensor([[1.03125]], dtype=torch.bfloat16)
 
-    summed = _SumCopies.apply(rows, indices, 1)
+    summed = _SumCopies.apply(rows, indices, 1, onehot)
     assert torch.equal(summed, expected)
 
     tokens = torch.zeros((1, 1), dtype=torch.bfloat16, requires_grad=True)
-    _GatherCopies.apply(tokens, indices).backward(rows)
+    _GatherCopies.apply(tokens, indices, onehot).backward(rows)
     assert torch.equal(tokens.grad, expected)
