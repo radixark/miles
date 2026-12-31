@@ -8,7 +8,10 @@ weights with small norms or biases whose per-rank element counts are not aligned
   misaligned input is pre-padded individually).
 - ``all_gather`` drops to a slower rewrite unless the per-rank buffer size is divisible by 1024 (and 128/256/512 can
   trigger multi-minute XLA compiles). Only the total per-rank buffer needs tail padding; ``fsdp::split_with_sizes_copy``
-  discards the trailing columns on copy-out.
+  discards the trailing columns on copy-out. To avoid per-parameter cast/copy ops and ``all_gather_copy_in``'s
+  ``as_strided`` copy on TPU, homogeneous mixed-precision units concatenate sharded parameter buffers first (with tail
+  zero padding) and perform a single dtype cast, and all units pack via ``torch.cat`` instead of
+  ``torch.ops.fsdp.all_gather_copy_in``.
 - ``reduce_scatter`` drops to a slower rewrite unless the buffer is 2D with a 128-element minor dimension and the
   per-rank total is a multiple of 49,152 for non-trivial units (``>= 16,384`` elements per rank).
 
@@ -32,7 +35,7 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import _get_device_handle
 from torch.distributed.fsdp._fully_shard import _fsdp_collectives, _fsdp_param_group
 from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather, ReduceScatter
-from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
+from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam, ShardedState
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +180,86 @@ def _split_with_sizes_copy_strip_tail(
     )
 
 
+def _can_fast_cast_all_gather(fsdp_params: list[FSDPParam]) -> bool:
+    """Whether ``fsdp_params`` can bypass ``_get_param_all_gather_inputs`` for a single cat + cast."""
+    if _fsdp_collectives.compiled_autograd_enabled():
+        return False
+    first_dtype = fsdp_params[0].param_dtype
+    if first_dtype is None or first_dtype == torch.uint8:
+        return False
+    return all(
+        p.param_dtype == first_dtype
+        and not p.offload_to_cpu
+        and p.sharded_state in (ShardedState.SHARDED, ShardedState.SHARDED_POST_FORWARD)
+        and not hasattr(p._sharded_local_tensor, "fsdp_pre_all_gather")
+        for p in fsdp_params
+    )
+
+
+def _pack_all_gather_input(
+    fsdp_params: list[FSDPParam],
+    device: torch.device,
+) -> tuple[torch.Tensor, int, torch.dtype, list[list[torch.dtype]], list[list[int]], list[int]]:
+    """Build the flat (tail-padded) per-rank all-gather input via ``torch.cat`` and optional fused cast."""
+    if _can_fast_cast_all_gather(fsdp_params):
+        dtype = fsdp_params[0].param_dtype
+        raw_inputs: list[torch.Tensor] = [
+            p._sharded_param_data if p.sharded_state == ShardedState.SHARDED else p._sharded_post_forward_param_data
+            for p in fsdp_params
+        ]
+        inp_split_sizes = [t.numel() for t in raw_inputs]
+        raw_numel = sum(inp_split_sizes)
+        padded_numel = _align_up(raw_numel, PER_RANK_ALIGN)
+        tail = padded_numel - raw_numel
+        if len({t.dtype for t in raw_inputs}) == 1:
+            parts = [t.reshape(-1) for t in raw_inputs]
+            if tail > 0:
+                parts.append(torch.zeros((tail,), dtype=parts[0].dtype, device=device))
+            all_gather_input = torch.cat(parts, dim=0)
+            if all_gather_input.dtype != dtype:
+                all_gather_input = all_gather_input.to(dtype)
+        else:
+            parts = [t.reshape(-1).to(dtype) for t in raw_inputs]
+            if tail > 0:
+                parts.append(torch.zeros((tail,), dtype=dtype, device=device))
+            all_gather_input = torch.cat(parts, dim=0)
+        return (
+            all_gather_input,
+            padded_numel,
+            dtype,
+            [[dtype] for _ in fsdp_params],
+            [[n] for n in inp_split_sizes],
+            inp_split_sizes,
+        )
+
+    param_all_gather_inputs = _fsdp_collectives._get_param_all_gather_inputs(fsdp_params)
+    (
+        param_all_gather_input_dtypes,
+        param_all_gather_input_numels,
+        dtype,
+    ) = _fsdp_collectives._get_all_gather_input_metadatas(param_all_gather_inputs)
+    if dtype == torch.uint8:
+        all_gather_inputs = [t.view(torch.uint8) for ts in param_all_gather_inputs for t in ts]
+    else:
+        all_gather_inputs = [*chain.from_iterable(param_all_gather_inputs)]
+    inp_split_sizes = [t.numel() for t in all_gather_inputs]
+    raw_numel = sum(inp_split_sizes)
+    padded_numel = _align_up(raw_numel, PER_RANK_ALIGN) if dtype != torch.uint8 else raw_numel
+    tail = padded_numel - raw_numel
+    parts = [t.reshape(-1) for t in all_gather_inputs]
+    if tail > 0:
+        parts.append(torch.zeros((tail,), dtype=dtype, device=device))
+    all_gather_input = torch.cat(parts, dim=0)
+    return (
+        all_gather_input,
+        padded_numel,
+        dtype,
+        param_all_gather_input_dtypes,
+        param_all_gather_input_numels,
+        inp_split_sizes,
+    )
+
+
 def _make_foreach_all_gather(orig: Callable[..., Any], target_device: str) -> Callable[..., Any]:
     @torch.no_grad()
     def _aligned_foreach_all_gather(
@@ -200,37 +283,17 @@ def _make_foreach_all_gather(orig: Callable[..., Any], target_device: str) -> Ca
                 all_gather_comm,
             )
 
-        rank = group.rank()
         device_handle = _get_device_handle(device.type)
         with device_handle.stream(all_gather_copy_in_stream):
-            param_all_gather_inputs = _fsdp_collectives._get_param_all_gather_inputs(fsdp_params)
             (
+                all_gather_input,
+                padded_numel,
+                dtype,
                 param_all_gather_input_dtypes,
                 param_all_gather_input_numels,
-                dtype,
-            ) = _fsdp_collectives._get_all_gather_input_metadatas(param_all_gather_inputs)
-            if dtype == torch.uint8:
-                all_gather_inputs = [t.view(torch.uint8) for ts in param_all_gather_inputs for t in ts]
-            else:
-                all_gather_inputs = [*chain.from_iterable(param_all_gather_inputs)]
-            inp_split_sizes = [t.numel() for t in all_gather_inputs]
-            raw_numel = sum(inp_split_sizes)
-            padded_numel = _align_up(raw_numel, PER_RANK_ALIGN) if dtype != torch.uint8 else raw_numel
-            tail = padded_numel - raw_numel
-            copy_inputs = all_gather_inputs
-            copy_splits = inp_split_sizes
-            if tail > 0:
-                copy_inputs = [*all_gather_inputs, torch.zeros((tail,), dtype=dtype, device=device)]
-                copy_splits = [*inp_split_sizes, tail]
+                inp_split_sizes,
+            ) = _pack_all_gather_input(fsdp_params, device)
             all_gather_output = all_gather_comm.allocate((padded_numel * world_size,), dtype=dtype, device=device)
-            all_gather_input, all_gather_output = torch.ops.fsdp.all_gather_copy_in(
-                copy_inputs,
-                all_gather_output,
-                copy_splits,
-                padded_numel,
-                rank,
-            )
-            del param_all_gather_inputs
         all_gather_stream.wait_stream(all_gather_copy_in_stream)
         with device_handle.stream(all_gather_stream):
             all_gather_work = all_gather_comm(

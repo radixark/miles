@@ -282,6 +282,86 @@ def test_foreach_all_gather_skips_padding_when_aligned_or_uint8(cpu_align_instal
     assert comm_u8.calls == [((20,), (10,))]
 
 
+@_REQUIRES_AG_HOOK
+@pytest.mark.parametrize("state", [ShardedState.SHARDED, ShardedState.SHARDED_POST_FORWARD])
+@pytest.mark.parametrize("mixed_src_dtypes", [False, True])
+def test_foreach_all_gather_fast_cast_cats_and_casts_once(cpu_align_installed, state, mixed_src_dtypes):
+    world_size = 2
+    t0 = torch.linspace(-1.0, 1.0, 17, dtype=torch.float32)
+    t1 = torch.linspace(2.0, 3.0, 1020, dtype=torch.bfloat16 if mixed_src_dtypes else torch.float32)
+    p0 = _FakeFSDPParam((34,), 0, world_size)
+    p1 = _FakeFSDPParam((2040,), 0, world_size)
+    for p, t in ((p0, t0), (p1, t1)):
+        p.param_dtype = torch.bfloat16
+        p.sharded_state = state
+        if state == ShardedState.SHARDED:
+            p._sharded_param_data = t
+        else:
+            p._sharded_post_forward_param_data = t
+
+    expected_local = torch.cat(
+        [t0.to(torch.bfloat16), t1.to(torch.bfloat16), torch.zeros(2048 - 1037, dtype=torch.bfloat16)]
+    )
+    comm = _FakeAllGather([expected_local, torch.zeros_like(expected_local)])
+    with (
+        patch.object(_fsdp_collectives, "_get_param_all_gather_inputs", side_effect=AssertionError("should bypass")),
+        patch.object(torch.ops.fsdp, "all_gather_copy_in", side_effect=AssertionError("should bypass")),
+    ):
+        result = _fsdp_param_group.foreach_all_gather(
+            [p0, p1], _FakeGroup(0, world_size), False, _FakeStream(), _FakeStream(), torch.device("cpu"), comm
+        )
+    assert comm.calls == [((4096,), (2048,))]
+    assert result.param_all_gather_input_dtypes == [[torch.bfloat16], [torch.bfloat16]]
+    assert result.param_all_gather_input_numels == [[17], [1020]]
+    assert result.all_gather_input_split_sizes == [17, 1020]
+    assert torch.equal(result.all_gather_output[:2048], expected_local)
+
+
+@pytest.mark.parametrize(
+    "reason", ["no_param_dtype", "mixed_param_dtype", "offload", "pre_hook", "uint8", "unsharded", "compiled_autograd"]
+)
+def test_foreach_all_gather_fast_cast_falls_back(cpu_align_installed, reason, monkeypatch):
+    p0 = _FakeFSDPParam((32,), 0, 2)
+    p1 = _FakeFSDPParam((32,), 0, 2)
+    for p in (p0, p1):
+        p.param_dtype = torch.bfloat16
+        p._sharded_param_data = torch.ones(16, dtype=torch.float32)
+        p.all_gather_inputs = [torch.ones(16, dtype=torch.bfloat16)]
+    if reason == "no_param_dtype":
+        p0.param_dtype = None
+        p1.param_dtype = None
+    elif reason == "mixed_param_dtype":
+        p1.param_dtype = torch.float32
+        p1.all_gather_inputs = [torch.ones(16, dtype=torch.float32)]
+    elif reason == "offload":
+        p0.offload_to_cpu = True
+    elif reason == "pre_hook":
+        p0._sharded_local_tensor = SimpleNamespace(fsdp_pre_all_gather=lambda *a: None)
+    elif reason == "uint8":
+        p0.param_dtype = torch.uint8
+        p1.param_dtype = torch.uint8
+        p0.all_gather_inputs = [torch.ones(16, dtype=torch.uint8)]
+        p1.all_gather_inputs = [torch.ones(16, dtype=torch.uint8)]
+    elif reason == "unsharded":
+        p0.sharded_state = ShardedState.UNSHARDED if hasattr(ShardedState, "UNSHARDED") else "other"
+    elif reason == "compiled_autograd":
+        monkeypatch.setattr(_fsdp_collectives, "compiled_autograd_enabled", lambda: True)
+
+    assert not fsdp_align._can_fast_cast_all_gather([p0, p1])
+    if reason in ("no_param_dtype", "offload", "pre_hook", "uint8", "compiled_autograd"):
+        peer_dt = torch.uint8 if reason == "uint8" else torch.bfloat16
+        comm = _FakeAllGather([torch.ones(32, dtype=peer_dt)] * 2)
+        with patch.object(
+            _fsdp_collectives,
+            "_get_param_all_gather_inputs",
+            return_value=[p0.all_gather_inputs, p1.all_gather_inputs],
+        ) as spy:
+            _fsdp_param_group.foreach_all_gather(
+                [p0, p1], _FakeGroup(0, 2), False, _FakeStream(), _FakeStream(), torch.device("cpu"), comm
+            )
+            spy.assert_called_once()
+
+
 @_REQUIRES_RS_HOOK
 @pytest.mark.parametrize(
     ("shapes", "expected_tail_align"),
