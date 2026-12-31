@@ -112,7 +112,7 @@ async def test_v2_collect_and_delete_release_nodes_without_cyclic_gc(monkeypatch
         sid = await v2._make_session(core, v2._two_turn_records(), v2._ACCUMULATED)
         live_session = core.registry.get_session(sid)
         assert any(node.children for node in live_session.tree.nodes)
-        # Without messages the mismatch check logs an exception, whose traceback keeps the session alive.
+        # Without messages the mismatch check logs an exception, and pytest's log capture keeps its traceback alive.
         live_session.tree.nodes[0].delta_messages.extend(
             [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]
         )
@@ -132,6 +132,8 @@ async def test_v2_collect_and_delete_release_nodes_without_cyclic_gc(monkeypatch
         gc.disable()
         try:
             assert (await core.collect_samples(sid, max_seq_len=None)).status_code == 200
+            # The worker drops its work item, which holds the snapshot, only after publishing the result.
+            await asyncio.get_running_loop().run_in_executor(core._sample_executor, lambda: None)
             assert snapshot_refs and all(ref() is None for ref in snapshot_refs)
             assert (await core.delete_session(sid)).status_code == 204
             assert all(ref() is None for ref in live_refs)
