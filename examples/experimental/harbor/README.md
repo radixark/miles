@@ -30,6 +30,7 @@ with the extra for your backend:
 # uv, not pip: the branch carries a uv-workspace dependency pip cannot resolve
 uv pip install "harbor[e2b] @ git+https://github.com/harbor-framework/harbor@harbor-miles-v0.20.0"
 # or harbor[daytona], harbor[modal], harbor[novita], ...
+# for Daytona, add 'daytona<1' to the same command: the branch calls the 0.x SDK
 ```
 
 ## 2. Provision the sandbox backend
