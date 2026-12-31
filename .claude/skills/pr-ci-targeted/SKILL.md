@@ -27,8 +27,8 @@ It prints:
 - every registered test the diff reaches, with backend, suite, labels, hardware,
   mode, `est_time`, disabled reason, and the first file it was
   reached from (one of possibly several; see step 4);
-- one ready-to-post `/rerun-test <file>` line per enabled CUDA test and per
-  labeled CPU test;
+- one ready-to-post `/rerun-test <file>` line per enabled CUDA test and per CPU
+  test that is labeled, nightly or weekly;
 - the domain labels that select those tests on a PR, as "reached / all tests
   the label selects". A domain label runs at regular cadence, so it never selects a
   `mode="nightly"` or `mode="weekly"` registration; those targets are listed
@@ -82,8 +82,8 @@ built from it (`-5layer`, `_lora`). Read the list before acting.
   and the trace only sees this repo. A changed module the fork imports needs the
   e2e tests of the models that use it, even when the script reports nothing.
 
-CPU tests without labels (`stage-a-cpu`, `stage-b-cpu`) run on every PR; they
-need no action. A labeled CPU registration (`register_cpu_ci(labels=[...])`,
+Regular CPU tests without labels (`stage-a-cpu`, `stage-b-cpu`) run on every PR;
+they need no action. A labeled CPU registration (`register_cpu_ci(labels=[...])`,
 e.g. `rollout`, `k8s`, `agentic`) is gated on `run-ci-<label>` like a GPU test,
 so it is listed with the `/rerun-test` lines.
 
@@ -102,7 +102,9 @@ so it is listed with the `/rerun-test` lines.
 - **Blackwell-specific code changed** → `/rerun-test` runs only on a test's home
   suite, which is Hopper for most tests that also list `blackwell` in
   `hardware`, so a file run reports green without executing the changed path.
-  Use the reached tests' domain labels plus `run-on-blackwell`.
+  Use the reached tests' domain labels plus `run-on-blackwell`. A nightly or
+  weekly target also needs its `run-mode-*` label, which runs that cadence's
+  whole scope and writes metric baselines.
 - **Don't add labels that are not needed.** Skip `bypass-fastfail` unless you
   need every failure from one run.
 

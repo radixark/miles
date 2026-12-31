@@ -25,8 +25,10 @@ def _gpu(path, labels=("precision",), disabled=None):
     )
 
 
-def _cpu(path, labels=()):
-    return CIRegistry(backend=HWBackend.CPU, filename=path, est_time=1, suite="stage-b-cpu", labels=list(labels))
+def _cpu(path, labels=(), mode="regular"):
+    return CIRegistry(
+        backend=HWBackend.CPU, filename=path, est_time=1, suite="stage-b-cpu", labels=list(labels), mode=mode
+    )
 
 
 def _scheduled(path, labels, mode="nightly"):
@@ -317,7 +319,7 @@ def test_a_deleted_module_still_reaches_its_importers(repo):
     assert set(result.reached) == {"tests/fast/test_uses_gone.py"}
 
 
-def test_rerun_targets_are_enabled_cuda_and_labeled_cpu_tests():
+def test_rerun_targets_are_enabled_cuda_and_gated_cpu_tests():
     registrations = {
         r.filename: [r]
         for r in (
@@ -325,6 +327,7 @@ def test_rerun_targets_are_enabled_cuda_and_labeled_cpu_tests():
             _gpu("tests/fast-gpu/test_off.py", disabled="flaky"),
             _cpu("tests/fast/test_labeled.py", ["rollout"]),
             _cpu("tests/fast/test_plain.py"),
+            _cpu("tests/fast/test_weekly.py", mode="weekly"),
         )
     }
     result = TRACER.Trace(
@@ -336,7 +339,11 @@ def test_rerun_targets_are_enabled_cuda_and_labeled_cpu_tests():
         unreferenced=[],
     )
 
-    assert TRACER.rerun_targets(result, registrations) == ["tests/fast-gpu/test_gpu.py", "tests/fast/test_labeled.py"]
+    assert TRACER.rerun_targets(result, registrations) == [
+        "tests/fast-gpu/test_gpu.py",
+        "tests/fast/test_labeled.py",
+        "tests/fast/test_weekly.py",
+    ]
 
 
 def test_label_coverage_counts_only_what_a_pr_label_selects():

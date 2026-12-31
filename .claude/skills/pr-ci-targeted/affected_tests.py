@@ -255,12 +255,15 @@ def trace(changed: list[str], registrations: dict[str, list[CIRegistry]], *, dep
 
 
 def rerun_targets(result: Trace, registrations: dict[str, list[CIRegistry]]) -> list[str]:
-    """Reached tests a PR run would skip without a label: enabled CUDA tests and labeled CPU tests."""
+    """Reached tests a PR run without labels skips: enabled CUDA tests, and CPU tests with labels or a non-regular mode."""
     return sorted(
         test
         for test in result.reached
         if any(
-            not r.disabled and (r.backend == HWBackend.CUDA or (r.backend == HWBackend.CPU and r.labels))
+            not r.disabled
+            and (
+                r.backend == HWBackend.CUDA or (r.backend == HWBackend.CPU and (r.labels or r.mode != REGULAR_CADENCE))
+            )
             for r in registrations[test]
         )
     )
@@ -324,7 +327,7 @@ def print_report(
         )
 
     targets = rerun_targets(result, registrations)
-    print(f"\n/rerun-test comments for the {len(targets)} enabled CUDA and labeled CPU tests (one comment each):")
+    print(f"\n/rerun-test comments for the {len(targets)} enabled CUDA and gated CPU tests (one comment each):")
     for test in targets:
         print(f"/rerun-test {test}")
 

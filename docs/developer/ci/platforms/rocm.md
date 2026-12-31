@@ -32,7 +32,7 @@ Every stage depends on both resolvers (`resolve-ci-policy` and `resolve-ci-image
 
 `pr-test-rocm.yml` runs the three MI350 stages of the [stage roster](/developer/ci/00-stage#stage-roster) through the [spur](/developer/ci/executors/spur) executor (`_run-ci-rocm.yml`).
 
-**Changed-file jobs.** PRs with `run-ci-amd`, `run-ci-all`, or a `run-mode-*` label also run eligible changed ROCm files not covered by the selected suites, using the [single-file plan](/developer/ci/01-label#manage-ci-from-pr-comments). `long` and `ft-long` require explicit `run-ci-long` and `run-ci-ft-long` labels. The planner reports skips and, if more than four files are eligible, lists them without launching file jobs. They use the suite's resolved image and share the ROCm `/rerun-test` queue. Without a usable diff, only suite selection applies.
+**Changed-file jobs.** PRs with `run-ci-amd`, `run-ci-all`, or a `run-mode-*` label also run eligible changed ROCm files not covered by the selected suites, using the [single-file plan](/developer/ci/01-label#manage-ci-from-pr-comments), which ignores the test's mode. `long` and `ft-long` require explicit `run-ci-long` and `run-ci-ft-long` labels. The planner reports skips and, if more than four files are eligible, lists them without launching file jobs. They use the suite's resolved image and share the ROCm `/rerun-test` queue. Without a usable diff, only suite selection applies.
 
 ## Secrets
 

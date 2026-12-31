@@ -9,8 +9,8 @@ name: PR Test (ROCm)
 #
 # Test selection is explicit rather than inherited from the CUDA suites. The
 # shared CI policy selects matching register_rocm_ci() labels for PR/nightly
-# runs and the full scope for weekly or explicitly called release runs; manual
-# dispatch keeps the full regular MI350 suite.
+# runs and the full scope for weekly or explicitly called release runs; a manual
+# dispatch selects as a PR carrying its `labels` input.
 #
 # The stages run on AMD's MI355X cluster: two Spur login-node runners each
 # submit one cluster job per shard (see _run-ci-rocm.yml) that asks for the
