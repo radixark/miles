@@ -20,7 +20,7 @@ ROCm installs the selected SGLang and Megatron-LM checkouts editable with `--no-
 
 ## Cadence coverage
 
-- **No schedule for now.** `pr-test-rocm.yml` has no cron, so Spur's two runners stay with PRs. The external nightly below runs the nightly scope every day. The ROCm registrations labelled only `long` are `cadence="nightly"`, so the suites run them only on a PR or manual dispatch labelled `run-cadence-weekly`, or `run-cadence-nightly` plus either `run-ci-long` or `run-ci-all`, which runs the full weekly-sized scope. One file runs alone with `/rerun-test <file> --hw rocm`, or as a [changed-file job](#stages-and-executors) on a PR labelled `run-ci-amd` and `run-ci-long`. Restore the cron when Spur gains runners or the external nightly stops covering that scope.
+- **No schedule for now.** `pr-test-rocm.yml` has no cron, so Spur's two runners stay with PRs. The external nightly below runs the nightly scope every day. The suites run the `cadence="weekly"` ROCm registrations only on a PR or manual dispatch labelled `run-cadence-weekly`, which runs the full weekly scope. One file runs alone with `/rerun-test <file> --hw rocm`, or as a [changed-file job](#stages-and-executors) on a PR labelled `run-ci-amd` and `run-ci-long`. Restore the cron when Spur gains runners or the external nightly stops covering that scope.
 - **External nightly.** SGLang's [ROCm 10 nightly](https://github.com/sgl-project/sglang/blob/main/.github/workflows/nightly-test-amd-miles-rocm10.yml) runs the same MI350 suites with `--cadence nightly`, still under their former `nightly-` names, which `run_suite.py` maps to them until that workflow moves, on its own MI35X runners and the newest Miles image.
 - **Release.** ROCm is outside the `release-ci` gate.
 

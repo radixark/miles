@@ -6,13 +6,18 @@ from tests.utils.dirs import get_test_data_dir, get_test_model_dir
 from miles.utils.external_utils import command_utils
 
 register_cuda_ci(
-    est_time=3000, suite="stage-c-2-gpu-h200", labels=["long"], hardware=["hopper", "blackwell"], num_gpus=2
+    est_time=3000,
+    suite="stage-c-2-gpu-h200",
+    labels=["long"],
+    cadence="weekly",
+    hardware=["hopper", "blackwell"],
+    num_gpus=2,
 )
 register_rocm_ci(
     est_time=3900,
     suite="stage-c-2-gpu-mi350",
     labels=["long"],
-    cadence="nightly",
+    cadence="weekly",
 )
 
 MODEL_DIR = get_test_model_dir()

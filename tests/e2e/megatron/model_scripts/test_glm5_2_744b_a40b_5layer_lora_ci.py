@@ -12,11 +12,11 @@ from miles.utils.external_utils import command_utils
 # every combination must pass. Functionality, not accuracy; 4 GPUs (TP=EP=4).
 
 
-# weekly only: `long` is outside run-ci-lora and the nightly scope
 register_cuda_ci(
     est_time=1800,
     suite="stage-c-4-gpu-h200",
     labels=["long"],
+    cadence="weekly",
     hardware=["hopper", "blackwell"],
     num_gpus=4,
 )

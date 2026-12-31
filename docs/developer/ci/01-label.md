@@ -10,7 +10,7 @@ A label is a GitHub PR label that changes what CI runs or how it fails. Three ki
 | Dispatch label | `run-on-blackwell` | selects which GPU generation runs them |
 | Cluster-backend label | `run-on-kubernetes`, `run-on-ray` | picks the cluster backend of the stages that can run either: Kubernetes without one, both with both |
 | Scope label | `run-ci-image` | run every enabled tag except `long`, `ft-short`, and `ft-long` |
-| Cadence label | `run-cadence-nightly`, `run-cadence-weekly` | run the PR as nightly or weekly does: that [cadence](#cadence-eligibility), its scope, fast-fail disabled, and [metric baselines written](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes); without one the run is regular |
+| Cadence label | `run-cadence-nightly`, `run-cadence-weekly` | run the PR as nightly or weekly does: that [cadence](#cadence-eligibility), every domain label, fast-fail disabled, and [metric baselines written](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes); without one the run is regular |
 | Scope label | `run-ci-all` | run every enabled tag |
 | Behavior label | `bypass-fastfail` | opt out of CUDA cross-stage gating and within-suite stopping |
 | Behavior label | `rebuild-ci-image` | force a rebuild of an eligible PR image (one whose inputs differ from the base), also on a PR that selects no CUDA or ROCm tests; does not select tests; every run rebuilds until the label is removed (see [Docker build](/developer/ci/02-docker-build)) |
@@ -210,7 +210,7 @@ Each of these workflows starts with a `resolve-ci-policy` job:
 
 ## Cadence eligibility
 
-There are four CI cadences: `regular`, the ordinary one; `nightly`, which broadens scope; `weekly`, which selects every enabled tag; and `release`, an explicit called-workflow cadence with weekly's selection but no rolling performance-baseline writes. Nightly, weekly, and release all bypass fast-fail. A schedule sets the cadence by its cron, a PR or a manual dispatch by a `run-cadence-nightly` or `run-cadence-weekly` label (weekly wins when both are present).
+There are four CI cadences: `regular`, the ordinary one; `nightly`; `weekly`; and `release`, an explicit called-workflow cadence with weekly's selection but no rolling performance-baseline writes. Nightly, weekly, and release all select every domain label and bypass fast-fail. A schedule sets the cadence by its cron, a PR or a manual dispatch by a `run-cadence-nightly` or `run-cadence-weekly` label (weekly wins when both are present).
 
 `register_*_ci(cadence=...)` names the narrowest cadence that runs the test:
 
@@ -220,7 +220,9 @@ There are four CI cadences: `regular`, the ordinary one; `nightly`, which broade
 | `cadence="nightly"` | — | yes | yes |
 | `cadence="weekly"` | — | — | yes |
 
-A registered cadence does not create a separate suite inventory and does not replace domain-label filtering: each cadence applies its own domain-label scope to the tests it admits, and no `run-ci-<x>` label brings in a test the cadence does not admit. To run one such test on a PR, use [`/rerun-test`](#manage-ci-from-pr-comments), which ignores the registered cadence. For example, a `cadence="nightly"` test carrying only `ft-long` remains outside the nightly scope unless `run-ci-ft-long` or `run-ci-all` explicitly includes it, while weekly and release include it automatically.
+The registered cadence alone decides which of these runs include a test; its domain labels only decide which regular runs select it. A label such as `long` therefore does not keep a test out of nightly: a test too long for every night declares `cadence="weekly"`.
+
+A registered cadence does not create a separate suite inventory, and no `run-ci-<x>` label brings in a test the cadence does not admit. The tests labelled only `long` or `ft-long` are all `cadence="weekly"`, so `run-ci-long` and `run-ci-ft-long` do not run them on a PR. To run one such test on a PR, use [`/rerun-test`](#manage-ci-from-pr-comments), which ignores the registered cadence.
 
 ## Broad CI scopes
 
@@ -229,14 +231,14 @@ The workflow's `resolve-ci-policy` job forwards trigger-specific facts or a call
 | Scope | Explicit source | Runs | Subtracts | Fast-fail |
 |---|---|---|---|---|
 | all | `run-ci-all` label | every enabled tag | — | determined by cadence |
+| nightly | `run-cadence-nightly` label, exact nightly cron, or local `--nightly` | every enabled tag | — | disabled on both levels (within-stage only for local runs) |
 | weekly | `run-cadence-weekly` label or exact weekly cron | every enabled tag | — | disabled on both levels |
 | release | `release-branch-cut.yml` calling with `cadence=release` | every enabled tag | — | disabled on both levels |
-| nightly | `run-cadence-nightly` label, exact nightly cron, or local `--nightly` | every enabled tag except `long` and `ft-long`, incl. `ft-short` | `long`, `ft-long` | disabled on both levels (within-stage only for local runs) |
 | image | `run-ci-image` label | every enabled tag except `long` and FT tags | `long`, `ft-short`, `ft-long` | determined by cadence |
 
-Release and weekly have the same scope and fast-fail policy; release carries no labels, so it asks for the [cluster backend](/developer/ci/00-stage#cluster-backend) Kubernetes, as `run-on-kubernetes` would. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
+Nightly, weekly, and release have the same scope and differ in the [registered cadences](#cadence-eligibility) they admit. Release admits the same tests as weekly and carries no labels, so it asks for the [cluster backend](/developer/ci/00-stage#cluster-backend) Kubernetes, as `run-on-kubernetes` would. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
 
-Rows are in precedence order: when scope signals overlap, the higher row wins (`run-ci-all` > weekly/release full scope > nightly > `run-ci-image`, the branch order of `resolve_policy`). `run-ci-all` widens only the domain scope; regular cadence still does not admit `cadence="nightly"` or `cadence="weekly"` registrations.
+When scope signals overlap, the widest wins: `run-ci-image` narrows none of the other rows. `run-ci-all` widens only the domain scope; regular cadence still does not admit `cadence="nightly"` or `cadence="weekly"` registrations.
 
 The generic triggers carry no policy. All scheduled runs use UTC, and `tests/ci/ci_policy.py::SCHEDULE_POLICIES` maps each exact cron to a cadence and a [cluster-backend label](#cluster-backend-labels):
 
@@ -249,9 +251,9 @@ The generic triggers carry no policy. All scheduled runs use UTC, and `tests/ci/
 
 Each weekend day runs weekly scope asking for one backend, so a long test that supports both runs on each every week; one that supports a single backend runs on it both days. Sunday's run exists only for that: it skips every stage that runs Ray in every run, which runs weekly scope once, on Saturday. A manual dispatch has no cadence of its own: it takes the one its required `labels` select (regular without a `run-cadence-*` label), so it runs only what those labels select ([Policy resolution](#policy-resolution)). A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
 
-A subtraction is not a per-test veto — it only stops that label from granting inclusion. A test carrying a subtracted label still runs when another of its labels is in the set. To keep a test out of nightly whatever its labels, declare `cadence="weekly"`.
+A subtraction is not a per-test veto — it only stops that label from granting inclusion. A test carrying a subtracted label still runs when another of its labels is in the set.
 
-A domain label explicitly requested on the PR wins over a scope subtraction: `run-ci-image` plus `run-ci-long` or `run-ci-ft-short`, and nightly plus `run-ci-long`, add the explicitly requested tests back rather than silently dropping the request.
+A domain label explicitly requested on the PR wins over a scope subtraction: `run-ci-image` plus `run-ci-ft-short` adds the explicitly requested tests back rather than silently dropping the request.
 
 ## Registration and scan scope
 

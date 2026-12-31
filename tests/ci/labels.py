@@ -14,7 +14,8 @@ Adding a new label:
 The workflow-only labels (`run-ci-all`, `run-ci-image`, `run-cadence-<cadence>`) are
 intentionally NOT listed here: they select a broad scope or cadence, which
 `tests/ci/ci_policy.py` `resolve_policy` maps to an include-label set drawn
-from the registry below.
+from the registry below. No label decides whether a test runs nightly or weekly;
+its registered `cadence` does.
 """
 
 KNOWN_LABELS: dict[str, str] = {

@@ -367,9 +367,9 @@ class TestResolvePolicy:
             (REGULAR_CADENCE, {"run-ci-image"}, _ALL - {"long", "ft-short", "ft-long"}, False),
             (REGULAR_CADENCE, {"run-ci-all"}, _ALL, False),
             (REGULAR_CADENCE, {"run-ci-image", "run-ci-all"}, _ALL, False),
-            (NIGHTLY_CADENCE, set(), _ALL - {"long", "ft-long"}, True),
-            (NIGHTLY_CADENCE, {"run-cadence-nightly"}, _ALL - {"long", "ft-long"}, True),
-            (NIGHTLY_CADENCE, {"run-ci-image", "run-cadence-nightly"}, _ALL - {"long", "ft-long"}, True),
+            (NIGHTLY_CADENCE, set(), _ALL, True),
+            (NIGHTLY_CADENCE, {"run-cadence-nightly"}, _ALL, True),
+            (NIGHTLY_CADENCE, {"run-ci-image", "run-cadence-nightly"}, _ALL, True),
             (NIGHTLY_CADENCE, {"run-cadence-nightly", "run-ci-all"}, _ALL, True),
             (WEEKLY_CADENCE, set(), _ALL, True),
             (WEEKLY_CADENCE, {"run-ci-image"}, _ALL, True),
@@ -446,10 +446,7 @@ class TestResolvePolicy:
         [
             (REGULAR_CADENCE, {"run-ci-image", "run-ci-long"}, _ALL - {"ft-short", "ft-long"}),
             (REGULAR_CADENCE, {"run-ci-image", "run-ci-ft-short"}, _ALL - {"long", "ft-long"}),
-            (NIGHTLY_CADENCE, {"run-cadence-nightly", "run-ci-long"}, _ALL - {"ft-long"}),
-            (NIGHTLY_CADENCE, {"run-cadence-nightly", "run-ci-ft-long"}, _ALL - {"long"}),
             (REGULAR_CADENCE, {"run-ci-image", "run-ci-ft-short", "run-ci-ft-long"}, _ALL - {"long"}),
-            (NIGHTLY_CADENCE, {"run-ci-ft-long"}, _ALL - {"long"}),
         ],
     )
     def test_explicit_domain_label_wins_over_scope_subtraction(self, cadence, labels, expected):
@@ -1004,9 +1001,6 @@ class TestRunSuiteCLI:
         explicit_policy = explicit.stdout.splitlines()[0]
         assert alias_policy == explicit_policy
         assert "cadence='nightly' bypass_fastfail=True" in alias_policy
-        assert "'ft-short'" in alias_policy
-        assert "'long'" not in alias_policy
-        assert "'ft-long'" not in alias_policy
         assert "Continue on error: True" in alias.stdout
 
     def test_nightly_alias_and_explicit_cadence_are_mutually_exclusive(self):
@@ -1141,7 +1135,7 @@ class TestRunSuitePolicyIntegration:
         assert captured["gate_write_baseline"] is True
 
     def test_weekly_policy_reaches_cuda_runner(self, monkeypatch):
-        tests = [_make("tests/e2e/test_weekly.py", suite="stage-c-8-gpu-h100", labels=["long"])]
+        tests = [_make("tests/e2e/test_weekly.py", suite="stage-c-8-gpu-h100", labels=["megatron"], cadence="weekly")]
         self._stub_collection(monkeypatch, tests)
         captured = {}
 
@@ -1422,19 +1416,25 @@ class TestFilterTestsBroadScopes:
             "tests/e2e/megatron.py",
         }
 
-    def test_nightly_scope_excludes_long_and_ft_long_but_selects_ft_short(self, broad_scope_tests):
+    @pytest.mark.parametrize("labels", [["megatron"], ["long"], ["ft-long"]])
+    @pytest.mark.parametrize(
+        ("run_cadence", "expected"),
+        [
+            (NIGHTLY_CADENCE, {"regular", "nightly"}),
+            (WEEKLY_CADENCE, {"regular", "nightly", "weekly"}),
+            (RELEASE_CADENCE, {"regular", "nightly", "weekly"}),
+        ],
+    )
+    def test_only_the_registered_cadence_separates_nightly_from_weekly(self, run_cadence, expected, labels):
+        policy = resolve_policy(run_cadence, set())
         enabled, _ = filter_tests(
-            broad_scope_tests,
+            [_make(cadence, labels=labels, cadence=cadence) for cadence in ("regular", "nightly", "weekly")],
             HWBackend.CUDA,
             "stage-c-8-gpu-h100",
-            admitted_cadences=_admitted(NIGHTLY_CADENCE),
-            labels=set(resolve_policy(NIGHTLY_CADENCE, set()).include_labels),
+            admitted_cadences=policy.admitted_cadences,
+            labels=set(policy.include_labels),
         )
-        assert _names(enabled) == {
-            "tests/e2e/precision.py",
-            "tests/e2e/megatron.py",
-            "tests/e2e/ft/short.py",
-        }
+        assert _names(enabled) == expected
 
     def test_subtracted_only_test_drops_out_entirely(self):
         tests = [
@@ -1446,8 +1446,7 @@ class TestFilterTestsBroadScopes:
             tests,
             HWBackend.CUDA,
             "stage-c-8-gpu-h100",
-            admitted_cadences=_admitted(NIGHTLY_CADENCE),
-            labels=set(resolve_policy(NIGHTLY_CADENCE, set()).include_labels),
+            labels=set(resolve_policy(REGULAR_CADENCE, {"run-ci-image"}).include_labels),
         )
         # A test whose only labels were subtracted is out of scope entirely,
         # including from the skip report.
@@ -1544,28 +1543,6 @@ class TestFilterTestsBaseDimensions:
         )
         assert regular_skipped == []
         assert _names(nightly_skipped) == {"tests/e2e/nightly.py"}
-
-    def test_nightly_only_ft_long_still_obeys_domain_scope(self):
-        tests = [_make("tests/e2e/ft/soak.py", labels=["ft-long"], cadence="nightly")]
-        standard_policy = resolve_policy(NIGHTLY_CADENCE, set())
-        explicit_policy = resolve_policy(NIGHTLY_CADENCE, {"run-ci-ft-long"})
-
-        standard, _ = filter_tests(
-            tests,
-            HWBackend.CUDA,
-            "stage-c-8-gpu-h100",
-            admitted_cadences=_admitted(NIGHTLY_CADENCE),
-            labels=set(standard_policy.include_labels),
-        )
-        explicit, _ = filter_tests(
-            tests,
-            HWBackend.CUDA,
-            "stage-c-8-gpu-h100",
-            admitted_cadences=_admitted(NIGHTLY_CADENCE),
-            labels=set(explicit_policy.include_labels),
-        )
-        assert standard == []
-        assert _names(explicit) == {"tests/e2e/ft/soak.py"}
 
     def test_unknown_suite_fails_instead_of_green_empty(self):
         with pytest.raises(ValueError, match="Unknown suite stage-c-unknown"):

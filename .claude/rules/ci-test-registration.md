@@ -124,7 +124,8 @@ register_cuda_ci(
 - `cadence` is separate: it names the narrowest cadence that runs the test.
   `cadence="nightly"` keeps it out of regular runs, `cadence="weekly"` out of
   nightly runs too; weekly and release runs leave none out. No domain label
-  overrides it, but `/rerun-test` does.
+  overrides it, but `/rerun-test` does. Labels never decide it either: a test
+  too long for every night declares `cadence="weekly"`, not only `long`.
 - Until a contributor's first PR merges, GitHub holds every CI run of a fork PR
   for a maintainer's "Approve and run", after every push. Any `run-ci-*` label
   a maintainer adds also approves the held runs, for that push and later ones.

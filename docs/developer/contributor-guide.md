@@ -180,7 +180,7 @@ in `tests/ci/labels.py`, and a value outside it is a collection-time error.
 |---|---|
 | `run-ci-<x>` | Selects tests declaring `<x>` |
 | `run-ci-all` | Every enabled tag |
-| `run-cadence-nightly` | Run as nightly does: adds `cadence="nightly"` tests, every tag except `long` and `ft-long`, fast-fail off |
+| `run-cadence-nightly` | Run as nightly does: every enabled test except `cadence="weekly"` ones, fast-fail off |
 | `run-cadence-weekly` | Run as weekly does: every enabled test, fast-fail off |
 | `run-ci-image` | Every tag except `long`, `ft-short`, `ft-long`; for validating an image bump |
 | `bypass-fastfail` | Run GPU stages even if `stage-a-cpu` failed, and let each suite continue past the first failure |

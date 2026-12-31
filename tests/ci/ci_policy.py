@@ -138,14 +138,13 @@ def resolve_policy(cadence: str, raw_labels: set[str]) -> RunPolicy:
 
     Broad scopes are large include sets:
 
+    - Nightly, weekly, and release cadences include every registered label, so they
+      differ in which tests they run only by `admitted_cadences`. Release never
+      writes the perf baseline.
     - `run-ci-all` includes every registered label.
-    - Weekly and release cadences include every registered label; release
-      differs from weekly only in never writing the perf baseline.
-    - Nightly cadence excludes `long` and `ft-long`.
     - `run-ci-image` excludes `long`, `ft-short`, and `ft-long`.
 
-    Branch order encodes the precedence `run-ci-all` > weekly > nightly >
-    `run-ci-image`.
+    `run-ci-image` narrows none of the other scopes when they are combined.
 
     Explicitly requested `run-ci-<x>` labels are unioned in last, so an
     explicit request always wins over a scope subtraction. A subtraction is
@@ -164,10 +163,8 @@ def resolve_policy(cadence: str, raw_labels: set[str]) -> RunPolicy:
 
     requested = strip_run_ci_prefix(raw_labels) & set(KNOWN_LABELS)
     blackwell_only = _BLACKWELL_ONLY_LABEL in raw_labels
-    if "run-ci-all" in raw_labels or cadence in {WEEKLY_CADENCE, RELEASE_CADENCE}:
+    if "run-ci-all" in raw_labels or cadence != REGULAR_CADENCE:
         scope = set(KNOWN_LABELS)
-    elif cadence == NIGHTLY_CADENCE:
-        scope = set(KNOWN_LABELS) - {"long", "ft-long"}
     elif blackwell_only:
         # The arch, not the domain, is the selection here.
         scope = set(KNOWN_LABELS)
@@ -185,12 +182,11 @@ def resolve_policy(cadence: str, raw_labels: set[str]) -> RunPolicy:
     if not dispatch_arches and blackwell_only:
         dispatch_arches = frozenset({"blackwell"})
 
-    full_cadences = {NIGHTLY_CADENCE, WEEKLY_CADENCE, RELEASE_CADENCE}
     return RunPolicy(
         cadence=cadence,
         include_labels=frozenset(scope | requested),
         admitted_cadences=_ADMITTED_CADENCES[cadence],
-        bypass_fastfail=cadence in full_cadences or "bypass-fastfail" in raw_labels,
+        bypass_fastfail=cadence != REGULAR_CADENCE or "bypass-fastfail" in raw_labels,
         write_baseline=cadence in {NIGHTLY_CADENCE, WEEKLY_CADENCE},
         dispatch_arches=dispatch_arches,
         absorb=absorb,
