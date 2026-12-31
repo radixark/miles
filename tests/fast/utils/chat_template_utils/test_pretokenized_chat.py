@@ -317,6 +317,7 @@ _APPEND_ROLE_FAMILIES = [
     (TITOTokenizerType.MINIMAX_M25, None),
     (TITOTokenizerType.MINIMAX_M27, None),
     (TITOTokenizerType.NEMOTRON3, "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16"),
+    (TITOTokenizerType.GEMMA4, None),
 ]
 
 _APPEND_SHAPES = {

@@ -10,12 +10,9 @@ class TestSynchronousRetry:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Retryable failures preserve the successful operation's exact result."""
-        clock = iter([0.0, 1.0])
-        sleeps: list[float] = []
+        sleeps = _fake_clock(monkeypatch, now=[0.0])
         attempts: list[int] = []
         result = object()
-        monkeypatch.setattr("miles.utils.retry_utils.time.monotonic", lambda: next(clock))
-        monkeypatch.setattr("miles.utils.retry_utils.time.sleep", sleeps.append)
 
         def operation() -> object:
             attempts.append(1)
@@ -34,21 +31,24 @@ class TestSynchronousRetry:
     def test_sleep_is_clipped_to_the_remaining_budget_and_last_error_is_preserved(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A retry cannot sleep beyond its deadline or replace the final operation error."""
-        clock = iter([0.0, 3.0, 5.0])
-        sleeps: list[float] = []
-        error = ConnectionError("last error")
-        monkeypatch.setattr("miles.utils.retry_utils.time.monotonic", lambda: next(clock))
-        monkeypatch.setattr("miles.utils.retry_utils.time.sleep", sleeps.append)
+        """A retry cannot sleep beyond its deadline, an attempt that starts at the deadline is the last, and
+        its error is the one raised."""
+        now = [0.0]
+        sleeps = _fake_clock(monkeypatch, now=now)
+        attempts: list[int] = []
+        errors = [ConnectionError("first error"), ConnectionError("second error"), ConnectionError("last error")]
 
         def operation() -> None:
-            raise error
+            attempts.append(1)
+            now[0] += 1.5
+            raise errors[len(attempts) - 1]
 
         with pytest.raises(ConnectionError) as captured:
-            retry_until_deadline_sync(operation, total_seconds=5, retry_if=lambda error: True, interval_seconds=10)
+            retry_until_deadline_sync(operation, total_seconds=5, retry_if=lambda error: True, interval_seconds=2)
 
-        assert captured.value is error
-        assert sleeps == [5, 2]
+        assert captured.value is errors[2]
+        assert len(attempts) == 3
+        assert sleeps == [2, 1.5]
 
     def test_an_attempt_that_outlasts_the_window_still_gets_its_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A read that blocked for minutes on a vanished peer is retried; the retry is the one that finds the
@@ -69,6 +69,29 @@ class TestSynchronousRetry:
         assert retry_until_deadline_sync(operation, total_seconds=120, retry_if=lambda error: True) == 7
         assert len(attempts) == 2
         assert sleeps == [1.0]
+
+    def test_a_later_attempt_that_outlasts_the_window_still_gets_its_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The first read is refused at once while the dead peer's pod is still up, which opens the window; the
+        second blocks for minutes connecting to the vanished pod and fails past the deadline. It started inside
+        the window, so the read is retried, and the retry reads the surviving replica."""
+        now = [0.0]
+        sleeps = _fake_clock(monkeypatch, now=now)
+        attempts: list[int] = []
+
+        def operation() -> int:
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise ConnectionError("connection refused")
+            if len(attempts) == 2:
+                now[0] += 540.0
+                raise ConnectionError("connection timed out")
+            return 7
+
+        assert retry_until_deadline_sync(operation, total_seconds=120, retry_if=lambda error: True) == 7
+        assert len(attempts) == 3
+        assert sleeps == [1.0, 0.0]
 
     def test_nonretryable_errors_escape_without_sleeping(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The retry predicate prevents retries for permanent errors."""
@@ -103,3 +126,15 @@ class TestSynchronousRetry:
         [record] = [record for record in caplog.records if "Operation failed" in record.message]
         assert record.exc_info is not None
         assert record.exc_info[0] is ConnectionError
+
+
+def _fake_clock(monkeypatch: pytest.MonkeyPatch, *, now: list[float]) -> list[float]:
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr("miles.utils.retry_utils.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("miles.utils.retry_utils.time.sleep", sleep)
+    return sleeps

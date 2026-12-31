@@ -74,9 +74,11 @@ class HfWeightIteratorBase(ABC):
     # The least gathered, most spread placement this implementation can produce; None gathers what is required
     # and never spreads.
     forced_placement: ClassVar[WeightUpdatePlacement | None] = None
+    supports_skip_checkpoint_towers: ClassVar[bool] = False
     # True when each rank yields only its own experts for an engine that takes them from it, whatever the
     # placement says: the ranks then stream different buckets.
     yields_rank_local_experts: bool = False
+    checkpoint_tower_names: frozenset[str] = frozenset()
 
     def __init__(
         self,
@@ -86,12 +88,14 @@ class HfWeightIteratorBase(ABC):
         placement: WeightUpdatePlacement,
         model_name: str,
         quantization_config: dict | None,
+        yields_rank_local_experts: bool = False,
     ) -> None:
         self.args = args
         self.model = model
         self.placement = placement
         self.model_name = model_name
         self.quantization_config = quantization_config
+        self.yields_rank_local_experts = yields_rank_local_experts
 
     @classmethod
     def build(
@@ -102,6 +106,7 @@ class HfWeightIteratorBase(ABC):
         required_placement: WeightUpdatePlacement,
         model_name: str,
         quantization_config: dict | None,
+        yields_rank_local_experts: bool = False,
     ) -> "HfWeightIteratorBase":
         return cls(
             args,
@@ -109,6 +114,7 @@ class HfWeightIteratorBase(ABC):
             placement=resolve_placement(required_placement, cls.forced_placement),
             model_name=model_name,
             quantization_config=quantization_config,
+            yields_rank_local_experts=yields_rank_local_experts,
         )
 
     def iter_hf_weights(
@@ -119,6 +125,7 @@ class HfWeightIteratorBase(ABC):
         adapters: Sequence[tuple[str, object]] = (),
         materialize: bool = True,
         route: HfNameRoute | None = None,
+        include_checkpoint_towers: bool = True,
     ) -> Iterator[list[tuple[str, torch.Tensor]]]:
         """Model weights as size-bounded buckets of HF-named GPU tensors;
         atomic update groups are never split across buckets.
@@ -137,8 +144,13 @@ class HfWeightIteratorBase(ABC):
             for unit in self._iter_hf_adapter_units(adapter, materialize=materialize):
                 yield [(f"{lora_name}:{name}", tensor) for name, tensor in unit]
 
+        if not include_checkpoint_towers and not self.supports_skip_checkpoint_towers:
+            raise NotImplementedError(f"{type(self).__name__} does not support include_checkpoint_towers=False")
+        param_kwargs = {} if include_checkpoint_towers else {"include_checkpoint_towers": False}
         hf_param_units = (
-            self._iter_hf_param_units(weights, materialize=materialize, route=route) if include_base else iter(())
+            self._iter_hf_param_units(weights, materialize=materialize, route=route, **param_kwargs)
+            if include_base
+            else iter(())
         )
         assert not (adapters and self.placement.spread_across_replicas), "adapter tensors are not spread"
         for lora_name, adapter in adapters:

@@ -76,7 +76,9 @@ servers on the head node. On a multi-node job see the network note in
 ranges must route from the sandbox network: one
 session-server port per worker starting at `--session-server-port` (30000-30031
 for `run.py`'s 32 workers) and the SGLang router's 31000. Host-process agents
-(terminus-2) call the model from the worker and need no sandbox egress.
+(terminus-2) call the model from the worker over the cluster session URL and
+need no sandbox egress, even when an external session-server address is
+configured for in-sandbox agents.
 
 ## 3. Prepare data
 

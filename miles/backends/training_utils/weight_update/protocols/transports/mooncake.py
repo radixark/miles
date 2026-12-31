@@ -8,6 +8,7 @@ from miles.backends.training_utils.weight_update.protocols.transports.remote_sha
     RemoteShard,
     assert_published_for,
 )
+from miles.utils.object_store_config import apply_mooncake_handshake_defaults, retry_on_mooncake_bind_conflict
 
 
 class MooncakeTransport:
@@ -67,14 +68,17 @@ class MooncakeTransport:
 
 
 def _create_transfer_engine() -> Any:
+    apply_mooncake_handshake_defaults()
     # not in miles' requirements
     from mooncake.engine import TransferEngine
 
-    transfer_engine = TransferEngine()
-    transfer_engine.initialize(
-        ray._private.services.get_node_ip_address(),
-        "P2PHANDSHAKE",
-        os.environ.get("MOONCAKE_PROTOCOL", "rdma"),
-        os.environ.get("MOONCAKE_DEVICE", ""),
-    )
-    return transfer_engine
+    host = ray._private.services.get_node_ip_address()
+    protocol = os.environ.get("MOONCAKE_PROTOCOL", "rdma")
+    device = os.environ.get("MOONCAKE_DEVICE", "")
+
+    def _init_engine() -> Any:
+        transfer_engine = TransferEngine()
+        transfer_engine.initialize(host, "P2PHANDSHAKE", protocol, device)
+        return transfer_engine
+
+    return retry_on_mooncake_bind_conflict(_init_engine)

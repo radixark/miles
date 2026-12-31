@@ -2,7 +2,13 @@ import asyncio
 import logging
 
 from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
-from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
+from miles.ray.placement_group import (
+    PendingWeightUpdate,
+    create_components,
+    create_trainer_handles,
+    maybe_start_api_server,
+    start_update_weights,
+)
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.ray.specs.train import compute_trainer_configs
 from miles.utils.arguments import validate_async_off_policy_correction
@@ -47,7 +53,12 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     maybe_start_mini_ft_controller(args)
 
     # always update weight first so that sglang has the loaded weights from training.
-    await update_weights(args, actor_model, rollout_executor, inference_controller)
+    pending_weight_update: PendingWeightUpdate | None = await start_update_weights(
+        args, actor_model, rollout_executor, inference_controller
+    )
+    if pending_weight_update is not None:
+        await pending_weight_update.settle()
+        pending_weight_update = None
 
     if args.check_weight_update_equal:
         await inference_controller.check_weights(
@@ -88,6 +99,16 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     # on every exit path the outstanding release lands before the executor's final audit and disposal
     disposer.add(settle_release)
 
+    async def settle_weight_update() -> None:
+        nonlocal pending_weight_update
+        if pending_weight_update is not None:
+            pending = pending_weight_update
+            try:
+                await pending.settle()
+            finally:
+                if pending_weight_update is pending and pending.done:
+                    pending_weight_update = None
+
     async def save_training_model(model, rollout_id, force_sync, save_subdir):
         if args.use_critic and args.offload_train:
             await model.onload()
@@ -98,6 +119,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     async def save(rollout_id, force_sync, save_subdir):
         # the executor's save records what it still holds: the trained rollout must be gone by then
         await settle_release()
+        # Settle background weight updates before persisting rollout version/state.
+        await settle_weight_update()
         # Persist data progress before model saving publishes the latest checkpoint.
         await rollout_executor.save(rollout_id, save_subdir=save_subdir)
         # saved in critic-only steps too: a resume restores the actor and the critic to the same rollout
@@ -117,15 +140,28 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     )
     disposer.add_exit(checkpointer.close)
 
+    async def settle_weight_update_on_exit(succeeded: bool) -> None:
+        try:
+            await settle_weight_update()
+        except Exception:
+            if succeeded:
+                raise
+            logger.exception("Failed to drain pending background weight update during error teardown")
+
+    # Registered after checkpointer.close so LIFO unwind settles pending updates before closing the checkpointer.
+    disposer.add_exit(settle_weight_update_on_exit)
+
     async def offload_train():
         if args.use_critic:
             return
         if args.offload_train:
+            await settle_weight_update()
             await actor_model.offload()
         else:
             await actor_model.clear_memory()
 
     async def prepare_and_generate(rollout_id):
+        await settle_weight_update()
         await inference_controller.prepare_rollout(rollout_id)
         return await rollout_executor.get(rollout_id)
 
@@ -148,6 +184,10 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         # In non-fully-async mode, defer prefetching N+1 across a scheduled save so
         # step N saves cleanly without waiting on or failing inside N+1.
         defer_next_for_save = not args.fully_async and has_next_rollout and checkpointer.scheduled_save_due(rollout_id)
+        # Never settle a pending background weight update concurrently with actor_model.train().
+        defer_next_for_pending_weight_update = (
+            not args.fully_async and has_next_rollout and pending_weight_update is not None
+        )
         if args.colocate:
             await inference_controller.pause_generation(mode=args.pause_generation_mode)
             await inference_controller.flush_cache()
@@ -156,7 +196,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 await inference_controller.offload_weights()
         else:
             # Start the next rollout early.
-            if has_next_rollout and not defer_next_drain and not defer_next_for_save:
+            if (
+                has_next_rollout
+                and not defer_next_drain
+                and not defer_next_for_save
+                and not defer_next_for_pending_weight_update
+            ):
+                await settle_weight_update()
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
         if args.use_critic:
@@ -166,6 +212,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             if rollout_id >= args.num_critic_only_steps:
                 await actor_model.train(rollout_id, rollout_data_curr_ref, external_data=values)
                 if args.offload_train:
+                    await settle_weight_update()
                     await actor_model.offload()
             remove_train_output_refs(values)
         else:
@@ -181,7 +228,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             rollout_data_next_future = None
         await checkpointer.after_train(rollout_id)
 
-        if defer_next_for_save and not args.colocate:
+        if (defer_next_for_save or defer_next_for_pending_weight_update) and not args.colocate:
+            await settle_weight_update()
             rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
         if args.colocate:
@@ -193,14 +241,18 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 # sync generate before update weights to prevent update weight in the middle of generation
                 rollout_data_curr_ref = await rollout_data_next_future
                 rollout_data_next_future = None
-            await update_weights(
+            await settle_weight_update()
+            export_dir = await checkpointer.engine_weights_export_dir(rollout_id)
+            pending_weight_update = await start_update_weights(
                 args,
                 actor_model,
                 rollout_executor,
                 inference_controller,
                 rollout_id=rollout_id,
-                export_dir=await checkpointer.engine_weights_export_dir(rollout_id),
+                export_dir=export_dir,
             )
+            if args.colocate or export_dir is not None or args.custom_checkpointer_path is not None:
+                await settle_weight_update()
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
         if args.colocate:
@@ -213,6 +265,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await checkpointer.after_update_weights(rollout_id)
 
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout):
+            await settle_weight_update()
             await inference_controller.prepare_eval()
             await eval_dispatcher.dispatch(rollout_id, force=rollout_id == args.num_rollout - 1)
 
@@ -226,6 +279,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_id,
             )
             break
+    await settle_weight_update()
     await settle_release()
 
 

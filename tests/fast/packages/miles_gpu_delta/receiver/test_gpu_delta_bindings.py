@@ -120,9 +120,9 @@ def test_block_scale_prior_is_identical_on_local_and_foreign_ranks(
         )
 
 
-@pytest.mark.parametrize("kind", ["ue8m0", "bf16-scalar", "bf16-vector", "scalar", "vector"])
+@pytest.mark.parametrize("kind", ["ue8m0", "ue8m0-block32", "bf16-scalar", "bf16-vector", "scalar", "vector"])
 def test_small_xor_is_reversible_without_live_preparation_writes(kind):
-    if kind == "ue8m0":
+    if kind.startswith("ue8m0"):
         before = torch.arange(255, dtype=torch.uint8)
         after = before.flip(0)
         target = before.view(torch.float8_e8m0fnu).float().reshape(17, 15)
@@ -133,7 +133,7 @@ def test_small_xor_is_reversible_without_live_preparation_writes(kind):
             [[0, 17], [0, 15]],
             (target,),
             encoding="xor_raw_bytes",
-            format="fp8-block128-ue8m0",
+            format="fp8-block32-ue8m0" if kind == "ue8m0-block32" else "fp8-block128-ue8m0",
         )
         expected = after.view(torch.float8_e8m0fnu).float().reshape(target.shape)
     else:
@@ -168,8 +168,22 @@ def test_small_xor_is_reversible_without_live_preparation_writes(kind):
             assert torch.equal(predicted, wanted)
         target.reshape(-1).view(torch.uint8).bitwise_xor_(physical_mask)
         assert torch.equal(target, wanted)
-    if kind == "ue8m0":
+    if kind.startswith("ue8m0"):
         assert target.reshape(-1).view(torch.int32)[0].item() == 0x00400000
+
+
+def test_ue8m0_mask_xors_a_canonical_u8_shadow_as_its_own_bytes():
+    # A receiver-owned shadow keeps the checkpoint's UE8M0 codes, so the mask needs no FP32 expansion.
+    before = torch.arange(255, dtype=torch.uint8)
+    after = before.flip(0)
+    target = before.clone().reshape(17, 15)
+    binding = TensorBinding(
+        "scale", "U8", (17, 15), [[0, 17], [0, 15]], (target,), encoding="xor_raw_bytes", format="fp8-block32-ue8m0"
+    )
+    ((actual, physical_mask, predicted),) = prepare_raw_xor([(binding, before ^ after)])
+    assert actual is target and predicted is None
+    target.reshape(-1).bitwise_xor_(physical_mask)
+    assert torch.equal(target.reshape(-1), after)
 
 
 def test_cutedsl_bindings_preserve_scale_images_padding_and_aliases():
@@ -1055,3 +1069,74 @@ def test_missing_layout_fields_are_admission_errors():
         ValueError, match="^unsupported FlashInfer expert layout: SimpleNamespace has no w2_weight_scale$"
     ):
         layout.expert_destinations(layer, 0, "down", "weight_scale", (128, 8), "F8_E4M3")
+
+
+def test_dsv41_fused_q_kv_a_binds_block32_scales_and_rejects_unaligned_rows(monkeypatch):
+    """Fused wqkv_a must bind wq_a/wkv block-32 scales on fused.weight_scale_inv and reject unaligned splits."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from miles_gpu_delta.receiver.bindings import ParameterBindings
+    from miles_gpu_delta.receiver.models import deepseek_v4
+
+    class Fp8LinearMethod:
+        def __init__(self):
+            self.block_quant = True
+            self.weight_block_size = [32, 32]
+            self.use_mxfp8 = False
+            self.use_marlin = False
+
+    class ReplicatedLinear(torch.nn.Module):
+        def __init__(self, total_rows, cols):
+            super().__init__()
+            self.quant_method = Fp8LinearMethod()
+            self.weight = torch.nn.Parameter(
+                torch.zeros((total_rows, cols), dtype=torch.float8_e4m3fn), requires_grad=False
+            )
+            self.weight_scale_inv = torch.nn.Parameter(
+                torch.ones((total_rows // 32, cols // 32), dtype=torch.float32), requires_grad=False
+            )
+
+    fp8_mod = ModuleType("sglang.srt.layers.quantization.fp8")
+    fp8_mod.Fp8LinearMethod = Fp8LinearMethod
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.quantization.fp8", fp8_mod)
+    monkeypatch.setattr(deepseek_v4, "_classes", lambda: {"ReplicatedLinear": ReplicatedLinear})
+
+    def _run_bind(q_rows, kv_rows):
+        fused = ReplicatedLinear(q_rows + kv_rows, 64)
+        attn = SimpleNamespace(fuse_wqa_wkv=True, wqkv_a=fused, q_lora_rank=q_rows, head_dim=kv_rows)
+        layer = SimpleNamespace(prefix="model.layers.0", attn=attn)
+        model = torch.nn.Module()
+        model.model = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+        model.model.layers[0].self_attn = torch.nn.Module()
+        model.model.layers[0].self_attn.wqkv_a = fused
+        mapper = object.__new__(deepseek_v4.DeepseekV4Mapping)
+        mapper.parameters = ParameterBindings(model, (), shadows=None)
+        meta_q = {
+            "dtype": "U8",
+            "shape": [q_rows // 32, 2],
+            "encoding": "xor_raw_bytes",
+            "format": "fp8-block32-ue8m0",
+        }
+        meta_kv = {
+            "dtype": "U8",
+            "shape": [kv_rows // 32, 2],
+            "encoding": "xor_raw_bytes",
+            "format": "fp8-block32-ue8m0",
+        }
+        bq = mapper._bind_q_kv_a(
+            "layers.0.attn.wq_a.scale", meta_q, "model.layers.0.self_attn.wq_a.weight_scale_inv", layer
+        )
+        bkv = mapper._bind_q_kv_a(
+            "layers.0.attn.wkv.scale", meta_kv, "model.layers.0.self_attn.wkv.weight_scale_inv", layer
+        )
+        return fused, bq, bkv
+
+    fused, bq, bkv = _run_bind(64, 32)
+    assert tuple(bq.storage[0].shape) == (2, 2) and bq.storage[0].data_ptr() == fused.weight_scale_inv.data_ptr()
+    assert tuple(bkv.storage[0].shape) == (1, 2)
+    assert bkv.storage[0].data_ptr() == fused.weight_scale_inv[2:].data_ptr()
+
+    with pytest.raises(ValueError, match="block-32 scale geometry"):
+        _run_bind(48, 16)

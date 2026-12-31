@@ -18,17 +18,26 @@ from miles.backends.training_utils.weight_update.hf_weight_iterator import HfNam
 
 @dataclass(frozen=True)
 class ExpertExchangePlan:
-    """What one rank sends to and receives from every rank of the group in one expert batch."""
+    """What one rank sends to and receives from every rank of the group in one expert batch.
 
-    unit_indices_by_dst_rank: tuple[tuple[int, ...], ...]
-    send_layouts_by_dst_rank: tuple[PayloadLayout, ...]
+    Destination ranks needing the same `unit_indices` share one packed send segment, since sends only read it.
+    """
+
+    send_unit_indices_by_segment: tuple[tuple[int, ...], ...]
+    send_layouts_by_segment: tuple[PayloadLayout, ...]
+    send_segment_by_dst_rank: tuple[int | None, ...]
     recv_layouts_by_src_rank: tuple[PayloadLayout, ...]
     # every segment is padded to it, so each received payload can be viewed as any of its dtypes
     segment_alignment: int
 
     @property
+    def send_segment_split_sizes(self) -> list[int]:
+        return [self._padded(layout.nbytes) for layout in self.send_layouts_by_segment]
+
+    @property
     def send_split_sizes(self) -> list[int]:
-        return [self._padded(layout.nbytes) for layout in self.send_layouts_by_dst_rank]
+        segment_sizes = self.send_segment_split_sizes
+        return [0 if index is None else segment_sizes[index] for index in self.send_segment_by_dst_rank]
 
     @property
     def recv_split_sizes(self) -> list[int]:
@@ -46,14 +55,26 @@ def plan_expert_exchange(
     assert len(layouts_by_rank) == len(
         route.hf_names_by_rank
     ), f"the route names {len(route.hf_names_by_rank)} ranks, the expert exchange spans {len(layouts_by_rank)}"
-    unit_indices_by_dst_rank = tuple(
-        _destined_unit_indices(layouts_by_rank[rank], needed_hf_names) for needed_hf_names in route.hf_names_by_rank
-    )
+    send_unit_indices_by_segment: list[tuple[int, ...]] = []
+    send_layouts_by_segment: list[PayloadLayout] = []
+    segment_of_unit_indices: dict[tuple[int, ...], int] = {}
+    send_segment_by_dst_rank: list[int | None] = []
+    for needed_hf_names in route.hf_names_by_rank:
+        unit_indices = _destined_unit_indices(layouts_by_rank[rank], needed_hf_names)
+        if not unit_indices:
+            send_segment_by_dst_rank.append(None)
+            continue
+        segment_index = segment_of_unit_indices.get(unit_indices)
+        if segment_index is None:
+            segment_index = len(send_unit_indices_by_segment)
+            segment_of_unit_indices[unit_indices] = segment_index
+            send_unit_indices_by_segment.append(unit_indices)
+            send_layouts_by_segment.append(select_units(layouts_by_rank[rank], unit_indices))
+        send_segment_by_dst_rank.append(segment_index)
     return ExpertExchangePlan(
-        unit_indices_by_dst_rank=unit_indices_by_dst_rank,
-        send_layouts_by_dst_rank=tuple(
-            select_units(layouts_by_rank[rank], unit_indices) for unit_indices in unit_indices_by_dst_rank
-        ),
+        send_unit_indices_by_segment=tuple(send_unit_indices_by_segment),
+        send_layouts_by_segment=tuple(send_layouts_by_segment),
+        send_segment_by_dst_rank=tuple(send_segment_by_dst_rank),
         recv_layouts_by_src_rank=tuple(
             select_units(layout, _destined_unit_indices(layout, route.hf_names_by_rank[rank]))
             for layout in layouts_by_rank
@@ -105,15 +126,20 @@ class ExpertExchange:
             dist.all_gather_object(layouts_by_rank, build_payload_layout(units), group=self._group)
             self._plan = plan_expert_exchange(layouts_by_rank, self._route, dist.get_rank(self._group))
         plan = self._plan
-        send_payload = torch.empty(sum(plan.send_split_sizes), dtype=torch.uint8, device=device)
-        send_segments = send_payload.split(plan.send_split_sizes)
+        send_payload = torch.empty(sum(plan.send_segment_split_sizes), dtype=torch.uint8, device=device)
+        unique_send_segments = send_payload.split(plan.send_segment_split_sizes)
         for unit_indices, layout, segment in zip(
-            plan.unit_indices_by_dst_rank,
-            plan.send_layouts_by_dst_rank,
-            send_segments,
+            plan.send_unit_indices_by_segment,
+            plan.send_layouts_by_segment,
+            unique_send_segments,
             strict=True,
         ):
             pack_units([units[index] for index in unit_indices], layout, segment)
+        empty = send_payload[:0]
+        send_segments = [
+            empty if segment_index is None else unique_send_segments[segment_index]
+            for segment_index in plan.send_segment_by_dst_rank
+        ]
         recv_payload = torch.empty(sum(plan.recv_split_sizes), dtype=torch.uint8, device=device)
         works = self._start_exchange_with_peers(
             send_segments=send_segments,

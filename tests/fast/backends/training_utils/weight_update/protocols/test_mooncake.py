@@ -217,6 +217,32 @@ def test_transfer_engine_uses_the_receiver_transport_environment(
     assert calls == [("127.0.0.1", "P2PHANDSHAKE", protocol or "rdma", device or "")]
 
 
+def test_transfer_engine_retries_with_a_fresh_instance_on_bind_conflict(
+    mooncake_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent sibling ranks racing on Mooncake's TCP port pool retry on a fresh TransferEngine."""
+    monkeypatch.setattr("miles.utils.object_store_config.time.sleep", lambda _s: None)
+    monkeypatch.setattr(mooncake_module.ray._private.services, "get_node_ip_address", lambda: "127.0.0.1")
+    created: list[Any] = []
+
+    class _FlakyEngine:
+        def __init__(self) -> None:
+            created.append(self)
+
+        def initialize(self, *_args: Any) -> None:
+            if len(created) == 1:
+                raise RuntimeError("bind: Address already in use")
+
+    sdk = ModuleType("mooncake.engine")
+    sdk.TransferEngine = _FlakyEngine
+    monkeypatch.setitem(sys.modules, "mooncake.engine", sdk)
+
+    engine = mooncake_module._create_transfer_engine()
+
+    assert len(created) == 2
+    assert engine is created[1]
+
+
 def test_a_rollout_engine_publishing_for_another_transport_is_rejected_at_connect(
     p2p_sender: Any, make_rollout_api: Any
 ) -> None:
