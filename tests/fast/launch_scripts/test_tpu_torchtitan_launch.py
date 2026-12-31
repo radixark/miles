@@ -83,7 +83,11 @@ class TestSubHostEngines:
         assert addrs == [f"http://localhost:{30000 + 10 * index}" for index in range(num_engines)]
         assert _flag(tokens, "--rollout-num-gpus") == "4"
         assert _flag(tokens, "--rollout-num-gpus-per-engine") == str(engine_tp)
-        assert _flag(tokens, "--update-weight-transfer-mode") == "ici"
+        assert _flag(tokens, "--update-weight-transfer-mode") == "custom"
+        assert (
+            _flag(tokens, "--custom-weight-transfer-protocol-path")
+            == "tpu_weight_sync.integrations.miles.ici.UpdateWeightIci"
+        )
 
     def test_one_tp4_server_is_the_default_and_pins_no_rendezvous_port(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
