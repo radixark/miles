@@ -21,6 +21,8 @@ class TpuPlatform(Platform):
     rooted_reduce = False
     # tpu_dist has no PREMUL_SUM
     premul_sum_reduce = False
+    # deterministic_scatter_add lowers to slow SparseCore scatter and a 2D [T*K*D] index gather on TPU backward
+    permute_local_moe_dispatcher = True
     # disk-delta across independent slices, or custom (e.g. tpu-weight-sync for delta/tpu-sync/ici); no NCCL/CUDA IPC
     weight_transfer_modes = frozenset({"disk-delta", "custom"})
     # sglang-torchtpu has no --enable-prefill-weight-versions, so its server args lack the key
