@@ -719,6 +719,35 @@ class TestInferenceEngineEnvVars:
         assert envs["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"
         assert int(envs["SGLANG_TIMEOUT_KEEP_ALIVE"]) > GeneralHttpClientProvider._LIMITS.keepalive_expiry
 
+    @pytest.mark.parametrize(
+        "worker_type, run_args, overrides, starts_mooncake",
+        [
+            ("regular", {}, {}, False),
+            ("regular", {"object_store_backend": "mooncake"}, {}, False),
+            ("regular", {"object_store_backend": "mooncake", "use_output_store": True}, {}, True),
+            ("regular", {}, {"remote_instance_weight_loader_start_seed_via_transfer_engine": True}, True),
+            ("regular", {}, {"moe_a2a_backend": "mooncake"}, True),
+            ("prefill", {}, {}, True),
+            ("decode", {}, {}, True),
+            ("decode", {}, {"disaggregation_transfer_backend": "mooncake_tcp"}, True),
+            ("decode", {}, {"disaggregation_transfer_backend": "nixl"}, False),
+        ],
+    )
+    def test_only_engines_that_start_mooncake_get_its_handshake_defaults(
+        self, monkeypatch, tmp_path, worker_type, run_args, overrides, starts_mooncake
+    ):
+        defaults = {"MC_HANDSHAKE_LISTEN_BACKLOG": "4096", "MC_HANDSHAKE_CONNECT_TIMEOUT": "30"}
+        for name in defaults:
+            monkeypatch.delenv(name, raising=False)
+        group = {"worker_type": worker_type, "num_gpus": 8, "num_gpus_per_engine": 1, "overrides": overrides}
+        config_path = tmp_path / "sglang.yaml"
+        config_path.write_text(make_sglang_config_yaml(server_groups=[group]))
+        (spec,) = specs_inference_engine(make_args(sglang_config=str(config_path), **run_args))
+
+        envs = spec.env_var(_make_engine_ctx(spec))
+
+        assert {name: envs[name] for name in defaults if name in envs} == (defaults if starts_mooncake else {})
+
 
 class TestSpecsInferenceEngine:
     def test_pg_slot_offsets_accumulate_and_placeholder_groups_keep_their_slots(self, tmp_path):
@@ -1865,3 +1894,27 @@ class TestEngineEnvironmentTiming:
             static_connections=compute_static_connections(specs, scaling=scaling),
         ).as_values()
         assert inherited_values["run"]["inferenceEngines"][0]["env"][key] == (ambient_value or "false")
+
+    def test_a_handshake_value_the_infra_sets_is_not_overridden_by_the_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The chart ranks infra.env above the run's env but below a pool's, where the default is written."""
+        for name in ("MC_HANDSHAKE_LISTEN_BACKLOG", "MC_HANDSHAKE_CONNECT_TIMEOUT"):
+            monkeypatch.delenv(name, raising=False)
+        args = make_args(object_store_backend="mooncake", use_output_store=True)
+        specs = specs_inference_engine(args)
+        scaling = ScalingConfig(sglang_scaling=args.sglang_scaling)
+        plan = _controller_layout().model_copy(
+            update={
+                "env": {"MC_HANDSHAKE_LISTEN_BACKLOG": "1024"},
+                "infra_env": {"MC_HANDSHAKE_LISTEN_BACKLOG": "8192"},
+            }
+        )
+
+        values = build_values(
+            specs, plan, scaling=scaling, static_connections=compute_static_connections(specs, scaling=scaling)
+        ).as_values()
+
+        environment = values["run"]["inferenceEngines"][0]["env"]
+        assert environment["MC_HANDSHAKE_LISTEN_BACKLOG"] == "8192"
+        assert environment["MC_HANDSHAKE_CONNECT_TIMEOUT"] == "30"
