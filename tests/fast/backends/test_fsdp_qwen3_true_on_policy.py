@@ -167,6 +167,7 @@ def test_qwen3_ref_model_uses_fp32_master_storage(monkeypatch):
     config = _tiny_config()
     args = SimpleNamespace(
         backend=SimpleNamespace(attn_implementation="eager", fp16=False, keep_fp32_master=True),
+        trie_packing=False,
         true_on_policy_mode=True,
         sglang=make_sglang_config(true_on_policy_contract=QWEN3_DENSE_TRUE_ON_POLICY_V1.name),
     )

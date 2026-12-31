@@ -82,6 +82,26 @@ rank r trainer rank r's experts. Any MoE launcher takes the `+ep` suffix.
 trainer on devices 0-1, TP4 student engine on 2-5, and TP2 teacher on 6-7. It covers `SGLANG_TPU_ENABLE_PROMPT_LOGPROB`,
 startup teacher readiness (`wait_teachers_ready`), `PaddedRows` with `--use-opd`, and `train/opd_reverse_kl`.
 
+## Weight-sync protocol rows (`ici`, `tpu-sync`, `tpu-delta`)
+
+| Row | Topology | Protocol | Gate suite |
+|---|---|---|---|
+| `qwen3_4b+ici` | 1× `2x2x1` host (`smoke.sh`) | `tpu_weight_sync.integrations.miles.ici.UpdateWeightIci` | `tpu-v7x-qwen3_4b-ici` |
+| `qwen3_4b+tpu_sync` | 2× `2x2x1` pods (`smoke_multislice.sh`) | `tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync` | `tpu-v7x-qwen3_4b-tpu_sync` |
+| `qwen3_4b+tpu_delta` | 2× `2x2x1` pods (`smoke_multislice.sh`) | `tpu_weight_sync.integrations.miles.delta.UpdateWeightTpuDelta` | `tpu-v7x-qwen3_4b-tpu_delta` |
+
+All three rows run the same 3-rollout (`smoke`) `Qwen3-4B` DAPO-Math GRPO recipe (`batch=8, n=4, gbs=32, max_response_len=1024`) with `--fully-async --max-weight-staleness 4 --use-tis` and `--ci-test --ci-disable-kl-checker --no-enable-sample-ownership-checker` so base sync, cold update, and warm update are exercised on matching step coordinates `0, 1, 2`. Multi-slice JobSets enable `network.enableDNSHostnames` and omit `exclusive-topology` (so both 1-host roles share the `2x2x1` pool); `smoke_multislice.sh` clears GKE's injected `MEGASCALE*` env vars before launching each independent slice.
+
+When `ENABLE_METRIC_GATE=true`, the trainer pod sets `MILES_CI_GATE_RECORD_DIR=/tmp/tpu-ci-metrics`, validates all five GPU-standard RL metrics (`train/grad_norm`, `train/ppo_kl`, `train/train_rollout_logprob_abs_diff`, `train/train_rollout_kl`, `rollout/raw_reward`) via `tests/ci/tpu_metrics.py`, and writes only those series to `/dev/termination-log` (4 KiB cap). After the JobSet completes, `run_jobset.sh` reads that termination message from the succeeded `miles-tpu-role=trainer` pod and `tests/ci/tpu_gate.py` checks it against Neon history on the Actions runner (scheduled `main` runs write history; PR runs compare against it; missing `NEON_DATABASE_URL` emits an explicit skip summary).
+
+## Nightly training + eval row
+
+`qwen3_4b+eval` is a nightly-only row (also runnable via `workflow_dispatch -f launchers=qwen3_4b+eval`; excluded from `run-ci-tpu` PR runs) that runs `Qwen3-4B` on 1× `2x2x1` host (`ici`) with `--recipe full` (100 rollouts, `batch=16, n=8, gbs=128`, 7168-token responses) and `--fully-async --max-weight-staleness 4 --use-tis`. It evaluates AIME-2024 every 10 rollouts and gates completion via `MetricChecker` (`--ci-metric-checker-key eval/aime --ci-metric-checker-threshold 0.28`, leaving `--ci-metric-checker-expect-num` unset so the ~0.20–0.23 step-0 baseline is allowed while at least one eval must meet the threshold). `enable_metric_gate` stays `false` because 100 steps × 5 metrics would exceed Kubernetes' 4 KiB `/dev/termination-log` cap.
+
+## Nightly multi-node trainer + multi-rollout row
+
+`qwen3_4b+multinode` is a nightly-only row (also runnable via `workflow_dispatch -f launchers=qwen3_4b+multinode`; excluded from `run-ci-tpu` PR runs) that tests a 2-host `2x2x2` trainer slice (16 TensorCores, `TORCH_TPU_TOPOLOGY=2,2,2,2`, `--num-nodes 2`, external Ray `MILES_RAY_NODE_RANK=0/1`, cross-host FSDP) paired with 2 independent `2x2x1` rollout hosts (4 TP4 SGLang engines total). Because `tpu-cluster` places `2x2x2` and `2x2x1` slices in separate Kueue LocalQueues (`tpu-nightly-2h` and `tpu-nightly-1h`), `render_jobset.py` emits two paired JobSets sharing one `SGLANG_ADMIN_API_KEY` and `run_jobset.sh` manages both lifecycles together (substituting the companion rollout JobSet name into `ROLLOUT_HOSTS_DNS`). It runs the 3-rollout `smoke` `Qwen3-4B` recipe with `tpu-delta`, `--fully-async --max-weight-staleness 4 --use-tis`, and `--ci-test --ci-disable-kl-checker --no-enable-sample-ownership-checker`; `enable_metric_gate` stays `false` because Ray may place `RolloutExecutor` on trainer worker pod 1 without shared storage between pods 0 and 1 (Neon gating for `tpu-delta` remains covered by `qwen3_4b+tpu_delta`).
+
 ## One-time setup (cluster admins)
 
 - **Workload Identity Federation.** The provider
