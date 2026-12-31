@@ -264,6 +264,10 @@ def namespace_to_train_args(ns: argparse.Namespace) -> str:
             parts.append(f"--use-session-server {ns.use_session_server}")
         else:
             parts.append("--use-session-server")
+    if SessionVerifyKind.COMPACTION in kinds:
+        # How many samples a compaction session yields depends on the model, and only dynamic batches split any
+        # number of them across the ranks.  Nothing trains on them, so the token cap does not matter.
+        parts.append("--use-dynamic-batch-size --max-tokens-per-gpu 16384")
     if ns.debug_rollout_only:
         parts.append("--debug-rollout-only")
     if ns.ci_test:

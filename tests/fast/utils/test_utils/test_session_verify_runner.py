@@ -91,6 +91,12 @@ def test_namespace_to_train_args_runs_one_rollout_step_per_kind_in_file_order(
     assert "spec-trajectory" not in train_args
 
 
+def test_namespace_to_train_args_batches_dynamically_only_with_the_compaction_rollout():
+    """Static micro-batches fail when a compaction session's sample count does not divide across the ranks."""
+    assert "--use-dynamic-batch-size" in _build_args(use_session_server="v2")
+    assert "--use-dynamic-batch-size" not in _build_args(use_session_server="v1")
+
+
 def test_the_normal_rollout_the_history_gate_judges_runs_last():
     assert session_verify_kinds(True, use_session_server="v2") == (
         SessionVerifyKind.SPEC,

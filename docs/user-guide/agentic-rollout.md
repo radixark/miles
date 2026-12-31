@@ -404,12 +404,14 @@ The GPU check runs four rollout steps, or three on session server v1:
   nothing to cut there stops early and counts toward the same ratio.
 - **Compaction rollout.** Session server v2 only, because v1 refuses to go back
   more than one turn. It summarizes the conversation and continues from the
-  summary, twice, with the requests Harbor's Terminus 2 sends: a summary, questions
-  from an empty context, answers in the old conversation, and a new conversation
-  that starts from them. The second time it first drops the last turn, as a harness
-  does after a context overflow. The server must put every reply under the right
-  tree node, and the session's samples must train each reply exactly once. A model
-  that replies without text where the summary needs it counts toward the same ratio.
+  summary, twice, with the sequence of requests Harbor's Terminus 2 sends: a
+  summary, questions from an empty context, answers in the old conversation, and
+  a new conversation that starts from them. The first time it replays the summary
+  without its reasoning, as Terminus 2 does. The second time it replays the
+  summary in full and first drops the last turn, as a harness does after a
+  context overflow. The server must put every reply under the right tree node,
+  and the session's samples must train each reply exactly once. A model that
+  replies without text where a step needs it counts toward the same ratio.
 - **Normal rollout.** It answers a tool call with `tool` messages and an answer
   with the next `user` question, the two continuations agents send most. Its
   mismatch rates are the ones CI tracks across runs.

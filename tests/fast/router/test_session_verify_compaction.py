@@ -1,7 +1,6 @@
 """The verifier's compaction rollout against a real v2 session server and a scripted engine."""
 
 import asyncio
-import itertools
 import json
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,13 +16,15 @@ from miles.utils import http_utils
 from miles.utils.function_registry import function_registry
 from miles.utils.test_utils import session_verify_agent
 from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, ProcessResult, with_mock_server
-from miles.utils.test_utils.session_verify_agent import (
+from miles.utils.test_utils.session_compaction import (
     ANSWERS_REQUEST_TEXT,
+    QUESTIONS_REQUEST_TEXT,
+    SUMMARY_REQUEST_TEXT,
+)
+from miles.utils.test_utils.session_verify_agent import (
     INITIAL_USER_PROMPT,
     MOCK_TOOL_RESULTS,
-    QUESTIONS_REQUEST_TEXT,
     SESSION_VERIFY_KIND_KEY,
-    SUMMARY_REQUEST_TEXT,
     UNFINISHED_KEY,
     USER_FOLLOWUP_TEXTS,
     SessionVerifyKind,
@@ -40,8 +41,7 @@ _POSTPROCESSOR_PATH = "miles.rollout.session.v2.postprocessor_hub.default_postpr
 _REPLIES_BY_MARKER = {
     **dict.fromkeys((INITIAL_USER_PROMPT, *USER_FOLLOWUP_TEXTS), _TOOL_CALL),
     **dict.fromkeys(MOCK_TOOL_RESULTS, "It is mild there."),
-    # Numbered: equal summaries make equal question prompts, and the second would replace the first as a retry.
-    SUMMARY_REQUEST_TEXT: "Summary <number>: I looked up the weather.",
+    SUMMARY_REQUEST_TEXT: "I looked up the weather.",
     QUESTIONS_REQUEST_TEXT.rpartition("{summary}")[2]: "Which unit was used?",
     ANSWERS_REQUEST_TEXT.rpartition("{questions}")[2]: "Celsius.",
 }
@@ -84,23 +84,30 @@ def run_compaction(monkeypatch, tmp_path):
     monkeypatch.setenv("MILES_SESSION_VERIFY_METRICS_PATH", str(metrics_path))
     monkeypatch.setattr(MockSGLangServer, "_compute_chat_completions_response", _parse_reply_like_sglang)
 
-    def run(*, thinking: str = _THINKING, num_cut_summaries: int = 0, replies_by_marker=_REPLIES_BY_MARKER):
-        summary_numbers = itertools.count()
+    def run(
+        *,
+        thinking: str = _THINKING,
+        num_cut_summaries: int = 0,
+        replies_by_marker=_REPLIES_BY_MARKER,
+        session_message_matcher: str = "strict",
+    ):
+        cut_summaries = iter(range(num_cut_summaries))
 
         def reply(prompt: str) -> ProcessResult:
             marker = max(replies_by_marker, key=prompt.rfind)
             text = thinking + replies_by_marker[marker]
-            if marker == SUMMARY_REQUEST_TEXT:
-                number = next(summary_numbers)
-                text = text.replace("<number>", str(number))
-                if number < num_cut_summaries:
-                    return ProcessResult(text, finish_reason="length")
+            if marker == SUMMARY_REQUEST_TEXT and next(cut_summaries, None) is not None:
+                return ProcessResult(text, finish_reason="length")
             return ProcessResult(text + _STOP_TOKEN)
 
         with (
             with_mock_server(model_name=_MODEL, process_fn=reply) as backend,
             _serve_session(
-                backend_url=backend.url, hf_checkpoint=_MODEL, version=V2, enable_thinking=bool(thinking)
+                backend_url=backend.url,
+                hf_checkpoint=_MODEL,
+                version=V2,
+                enable_thinking=bool(thinking),
+                session_message_matcher=session_message_matcher,
             ) as args,
         ):
             args.num_rollout = 1
@@ -109,7 +116,7 @@ def run_compaction(monkeypatch, tmp_path):
         records = [json.loads(line) for line in metrics_path.read_text().splitlines()]
         assert all(not record.get("hard_mismatch_count") for record in records)
         # Training refuses a session whose samples have different rewards, even one that failed verification.
-        assert len({sample.reward for sample in output.samples}) == 1
+        assert {sample.reward for sample in output.samples} == {0.0}
         return output.samples, [r["verification_error"]["message"] for r in records if "verification_error" in r]
 
     return run
@@ -136,8 +143,9 @@ def test_compaction_rollout_branches_where_terminus_2_does(run_compaction):
     ]
 
 
-def test_compaction_rollout_continues_the_summary_of_a_model_that_does_not_reason(run_compaction):
-    samples, errors = run_compaction(thinking="")
+@pytest.mark.parametrize("overrides", [{"thinking": ""}, {"session_message_matcher": "role_content_only"}])
+def test_compaction_rollout_continues_a_summary_replayed_as_the_session_stored_it(run_compaction, overrides):
+    samples, errors = run_compaction(**overrides)
 
     assert errors == []
     assert _get_leaf_paths(samples)[0] == [0, 1, 2, 4]

@@ -24,15 +24,16 @@ its prompt record:
   truncated turns (``--allow-truncated-continuation``), and then the next
   prompt must close the cut turn with the family's closer.
 - ``compaction`` summarizes the conversation and continues from the summary,
-  twice, with the requests Harbor's Terminus 2 sends.  Session server v2 only:
-  v1 refuses to go back more than one turn.  The server must put every reply
-  under the right tree node, and the session's samples must train each
-  generation exactly once.
+  twice, with the sequence of requests Harbor's Terminus 2 sends.  The first
+  time it replays the summary without its reasoning, as Terminus 2 does, the
+  second time with it.  Session server v2 only: v1 refuses to go back more than
+  one turn.  The server must put every reply under the right tree node, and the
+  session's samples must train each generation exactly once.
 
 Some steps outside the normal rollout need something of the model: a tool call,
 no tool call, a text reply, or a reply that has the structure to cut.  A sample
 whose model does not deliver is recorded as unfinished and stops at that step;
-the run fails only when too many samples of a rollout are unfinished (the
+the run fails only when too many sessions of a rollout are unfinished (the
 runner's ``UNFINISHED_RATIO_THRESHOLD``).
 """
 
@@ -42,7 +43,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
-from functools import wraps
+from functools import partial, wraps
 
 try:
     from enum import StrEnum
@@ -53,8 +54,16 @@ import httpx
 
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.generate_hub.agentic_tool_call import generate as _base_generate
+from miles.utils.chat_template_utils.message_matcher_hub import SessionMessageMatcher, resolve_session_message_matcher
 from miles.utils.chat_template_utils.tito_tokenizer import VALID_APPEND_ROLES, FixedTemplate, TITOTokenizerType
 from miles.utils.test_utils.openai_stream_client import stream_chat_completions
+from miles.utils.test_utils.session_compaction import (
+    ANSWERS_REQUEST_TEXT,
+    HANDOFF_TEXT,
+    QUESTIONS_REQUEST_TEXT,
+    SUMMARY_REQUEST_TEXT,
+    find_training_problems,
+)
 from miles.utils.test_utils.session_truncation import (
     check_continued_cuts,
     cut_length,
@@ -199,21 +208,6 @@ ASSISTANT_INPUT_TEXTS = (
     "The earlier Shanghai weather result was 30 degrees Celsius and rainy.",
 )
 ASSISTANT_INPUT_FOLLOWUP_TEXT = "Summarize the two weather results above in one sentence without calling a tool."
-
-# The compaction rollout's requests, in the order Terminus 2 sends them.
-SUMMARY_REQUEST_TEXT = (
-    "You are about to hand off your work to another agent. Summarize in a few sentences what you were asked "
-    "and what you found, without calling a tool."
-)
-QUESTIONS_REQUEST_TEXT = (
-    "You are picking up work from a previous agent. This is its summary:\n\n{summary}\n\n"
-    "Ask two short questions about what the summary leaves out, without calling a tool."
-)
-ANSWERS_REQUEST_TEXT = (
-    "The next agent has questions for you:\n\n{questions}\n\n"
-    "Answer each of them in one sentence, without calling a tool."
-)
-HANDOFF_TEXT = "Here are the answers the other agent provided:\n\n{answers}\n\nContinue the work. {next_question}"
 
 TOOLS = [
     {
@@ -648,7 +642,12 @@ async def _continue_until_answer(driver: _Driver, conversation: _Conversation, *
 
 
 async def _compact(
-    driver: _Driver, conversation: _Conversation, *, keep_reasoning: bool, text_request_args: dict
+    driver: _Driver,
+    conversation: _Conversation,
+    *,
+    keep_reasoning: bool,
+    text_request_args: dict,
+    message_matcher: SessionMessageMatcher,
 ) -> _Conversation:
     """Summarize *conversation* as Terminus 2 does and return the new conversation that replaces it.
 
@@ -671,16 +670,20 @@ async def _compact(
     summary_messages = [*conversation.messages, {"role": "user", "content": SUMMARY_REQUEST_TEXT}]
     summary, summary_node_id = await request_text(conversation.node_id, summary_messages, label="Summary")
 
-    questions_request = {"role": "user", "content": QUESTIONS_REQUEST_TEXT.format(summary=summary["content"])}
+    questions_text = QUESTIONS_REQUEST_TEXT.format(
+        agent_number=driver.events.count("compact") + 2, summary=summary["content"]
+    )
+    questions_request = {"role": "user", "content": questions_text}
     questions, _ = await request_text(None, [questions_request], label="Questions")
 
-    # A summary replayed without its reasoning is not the message the session stored, so the server
-    # must take it as new input after the turn before it.
-    replays_summary = keep_reasoning or not summary.get("reasoning_content")
+    # A summary replayed without its reasoning is not the message the session stored, unless the matcher ignores
+    # reasoning, so the server must take it as new input after the turn before it.
+    replayed_summary = replay(summary)
+    replays_summary = message_matcher(summary, replayed_summary)
     answers_request = {"role": "user", "content": ANSWERS_REQUEST_TEXT.format(questions=questions["content"])}
     answers, _ = await request_text(
         summary_node_id if replays_summary else conversation.node_id,
-        [*summary_messages, replay(summary), answers_request],
+        [*summary_messages, replayed_summary, answers_request],
         label="Answers",
     )
     driver.events.append("compact")
@@ -691,13 +694,18 @@ async def _compact(
     return _Conversation([system_message, questions_request, replay(questions), {"role": "user", "content": handoff}])
 
 
-async def _run_compaction(driver: _Driver, fixed: FixedTemplate) -> None:
+async def _run_compaction(driver: _Driver, fixed: FixedTemplate, message_matcher: SessionMessageMatcher) -> None:
     """Compact a conversation, then compact its successor after taking back the successor's last turn."""
-    text_request_args = {} if "none" in fixed.unsupported_tool_choices else NO_TOOL_CALL_REQUEST_ARGS
+    compact = partial(
+        _compact,
+        driver,
+        text_request_args={} if "none" in fixed.unsupported_tool_choices else NO_TOOL_CALL_REQUEST_ARGS,
+        message_matcher=message_matcher,
+    )
     conversation = _Conversation(build_initial_messages())
     await _continue_until_answer(driver, conversation, label="Initial")
     driver.events.append("initial")
-    conversation = await _compact(driver, conversation, keep_reasoning=False, text_request_args=text_request_args)
+    conversation = await compact(conversation, keep_reasoning=False)
     await _continue_until_answer(driver, conversation, label="First compaction")
 
     # A harness whose next turn overflows the context drops its last turns until a summary fits.
@@ -706,41 +714,8 @@ async def _run_compaction(driver: _Driver, fixed: FixedTemplate) -> None:
     driver.counters["user_count"] += 1
     await _continue_until_answer(driver, overflowing, label="Dropped turn")
     driver.events.append("drop_turn")
-    conversation = await _compact(driver, conversation, keep_reasoning=True, text_request_args=text_request_args)
+    conversation = await compact(conversation, keep_reasoning=True)
     await _continue_until_answer(driver, conversation, label="Second compaction")
-
-
-def _find_training_problems(samples, *, max_trim_tokens: int) -> list[str]:
-    """How *samples*, all of one compaction session, fail to train each kept generation exactly once.
-
-    A continued generation may leave its last *max_trim_tokens* tokens untrained: the next turn's template writes them.
-    """
-    spans_by_node_id = {g["node_id"]: g["completion_span"] for g in samples[0].metadata[GENERATIONS_KEY]}
-    num_training_samples_by_node_id = dict.fromkeys(spans_by_node_id, 0)
-    problems = []
-    for sample in samples:
-        leaf = sample.metadata["leaf"]
-        replaced = [node_id for node_id in leaf["path_node_ids"] if node_id not in spans_by_node_id]
-        if replaced:
-            problems.append(f"the sample of leaf {leaf['node_id']} keeps replaced generations {replaced}")
-            continue
-        prompt_len = len(sample.tokens) - sample.response_length
-        num_trained_tokens = 0
-        for node_id in leaf["path_node_ids"]:
-            start, end = spans_by_node_id[node_id]
-            num_trained = sum(sample.loss_mask[start - prompt_len : end - prompt_len])
-            num_trained_tokens += num_trained
-            num_training_samples_by_node_id[node_id] += num_trained > 0
-            if 0 < num_trained < end - start - max_trim_tokens:
-                problems.append(f"leaf {leaf['node_id']} trains {num_trained}/{end - start} tokens of node {node_id}")
-        if num_trained_tokens != sum(sample.loss_mask):
-            problems.append(f"leaf {leaf['node_id']} trains tokens outside its generations")
-    problems += [
-        f"node {node_id} is trained by {num_samples} samples"
-        for node_id, num_samples in num_training_samples_by_node_id.items()
-        if num_samples != 1
-    ]
-    return problems
 
 
 def _assert_rollout_supported(kind: SessionVerifyKind, tito_model: str, fixed: FixedTemplate) -> None:
@@ -801,7 +776,9 @@ async def run_agent(base_url, prompt, request_kwargs, metadata, **kwargs):
                     expected_status=_ACCEPTED if metadata["allow_truncated_continuation"] else _TRUNCATED_REFUSED,
                 )
             elif kind is SessionVerifyKind.COMPACTION:
-                await _run_compaction(driver, fixed)
+                await _run_compaction(
+                    driver, fixed, resolve_session_message_matcher(metadata["session_message_matcher"])
+                )
             else:
                 await _run_normal(driver, cycles=metadata.get("session_verify_cycles", DEFAULT_CYCLES))
         except _ModelBehaviorError as exc:
@@ -957,13 +934,15 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     if kind is SessionVerifyKind.TRUNCATE:
         input.sample.metadata["hf_checkpoint"] = input.args.hf_checkpoint
         input.sample.metadata["allow_truncated_continuation"] = input.args.allow_truncated_continuation
+    if kind is SessionVerifyKind.COMPACTION:
+        input.sample.metadata["session_message_matcher"] = input.args.session_message_matcher
 
     output = await _base_generate(input)
 
     samples = output.samples if isinstance(output.samples, list) else [output.samples]
     if not samples:
         raise AssertionError("Session multi-role e2e: generate returned no samples")
-    if len(samples) > 1:
+    if kind is SessionVerifyKind.COMPACTION:
         # The random reward model scores every sample on its own, but one session's samples must share a reward.
         for sample in samples:
             sample.reward = 0.0
@@ -987,9 +966,11 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
                 _fail_sample(f"Session multi-role e2e: {kind} sample {i} recorded probes {recorded}, expected {steps}")
             elif unfinished is not None and not os.environ.get("MILES_SESSION_VERIFY_METRICS_PATH"):
                 raise AssertionError(f"Session multi-role e2e: {kind} sample {i} is unfinished: {unfinished}")
-    if kind is SessionVerifyKind.COMPACTION and GENERATIONS_KEY in samples[0].metadata:
+    if kind is SessionVerifyKind.COMPACTION and "driver_events" in samples[0].metadata:
         max_trim_tokens = TITOTokenizerType.get_tokenizer_class(TITOTokenizerType(tito_model)).max_trim_tokens
-        problems = _find_training_problems(samples, max_trim_tokens=max_trim_tokens)
+        problems = find_training_problems(
+            samples, samples[0].metadata[GENERATIONS_KEY], max_trim_tokens=max_trim_tokens
+        )
         if problems:
             _fail_sample(
                 f"Session multi-role e2e: a compaction session does not train each generation once: {problems}"
