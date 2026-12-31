@@ -74,6 +74,11 @@ class Platform:
         """The CUDA device's marketing name (for peak-FLOPs lookup); None without a CUDA device."""
         return torch.cuda.get_device_name() if torch.cuda.is_available() else None
 
+    def attach_out_of_memory_observer(self, observer: Callable) -> bool:
+        """Calls `observer` on a device out-of-memory; False where the platform has no such hook."""
+        torch._C._cuda_attach_out_of_memory_observer(observer)
+        return True
+
     def optimization_barrier(self, tensor: torch.Tensor) -> torch.Tensor:
         """Keep the compiler from fusing producer/consumer layouts across `tensor` where needed."""
         return tensor

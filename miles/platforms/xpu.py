@@ -1,6 +1,7 @@
 """Intel GPUs through torch's native xpu device."""
 
 import functools
+from collections.abc import Callable
 
 import torch
 
@@ -23,3 +24,6 @@ class XpuPlatform(Platform):
     @functools.cache  # noqa: B019 -- one instance per process
     def device_name(self) -> str | None:
         return torch.xpu.get_device_name() if torch.xpu.is_available() else None
+
+    def attach_out_of_memory_observer(self, observer: Callable) -> bool:
+        return False
