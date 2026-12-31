@@ -27,7 +27,8 @@ from miles.backends.fsdp_utils.adaptations.trie_attention import (
     validate_trie_model,
 )
 from miles.backends.fsdp_utils.adaptations.trie_gather import gather_rows, trie_chains
-from miles.backends.training_utils.data.trie_packing import build_trie_layout, pack_trie_bins
+from miles.backends.training_utils.data.trie_packing import build_trie_layout
+from miles.utils.trie_packing import pack_trie_bins
 
 register_cpu_ci(est_time=15, suite="stage-a-cpu", labels=[])
 

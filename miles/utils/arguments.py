@@ -2461,7 +2461,9 @@ def miles_validate_args(args):
     if args.compile_warmup:
         validate_compile_warmup(args)
 
-    if args.response_only_logits:
+    if args.trie_packing:
+        validate_trie_packing_args(args)
+    elif args.response_only_logits:
         validate_response_only_logits_args(args)
     _maybe_apply_dumper_overrides(args)
     _validate_store_survives_a_lost_trainer(args)
@@ -2608,10 +2610,9 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
     return blockers
 
 
-def validate_response_only_logits_args(args) -> None:
+def validate_response_only_logits_args(args, option: str = "--response-only-logits") -> None:
     """Response-only logits: the rows of one thd micro-batch that predict a response, which FSDP's HF models compute
     alone (logits_to_keep); FSDP runs no context parallelism, so each sample's rows are all on one rank."""
-    option = "--response-only-logits"
     if args.train_backend != "fsdp":
         raise ValueError(f"{option} only supports --train-backend fsdp")
     if args.qkv_format != "thd":
@@ -2630,6 +2631,32 @@ def validate_response_only_logits_args(args) -> None:
     ]
     if incompatible_options:
         raise ValueError(f"{option} is incompatible with: {', '.join(incompatible_options)}")
+
+
+def validate_trie_packing_args(args) -> None:
+    """Trie rows are FSDP thd micro-batches; the FSDP actor checks the model once its HF config is loaded."""
+    option = "--trie-packing"
+    # a trie row holds only the rows that predict a response for the model to score: --trie-packing turns on
+    # --response-only-logits, whose checks apply under its name
+    args.response_only_logits = True
+    validate_response_only_logits_args(args, option)
+    if not args.use_dynamic_batch_size or args.max_tokens_per_gpu is None:
+        raise ValueError(
+            f"{option} bounds each trie by --max-tokens-per-gpu: it requires --use-dynamic-batch-size and "
+            "--max-tokens-per-gpu"
+        )
+    incompatible_options = [
+        name
+        for name, enabled in (
+            ("--balance-by-flops", args.balance_by_flops),
+            ("--use-rollout-routing-replay", args.use_rollout_routing_replay),
+            ("--multimodal-keys", args.multimodal_keys is not None),
+        )
+        if enabled
+    ]
+    if incompatible_options:
+        raise ValueError(f"{option} is incompatible with: {', '.join(incompatible_options)}")
+
 
 
 def validate_compile_warmup(args) -> None:

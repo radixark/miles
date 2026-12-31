@@ -22,6 +22,7 @@ from miles.backends.training_utils.data.token_space_media_process import (
     resolved_mrope_position_ids,
     resolved_multimodal_train_inputs,
 )
+from miles.backends.training_utils.data.trie_batch import TRIE_ROW_KEYS, fill_trie_batch
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
@@ -249,6 +250,7 @@ def get_batch(
     get_position_ids: bool = False,
     allgather_cp: bool = False,
     response_only_logits: bool = False,
+    trie_packing: bool = False,
 ) -> dict[str, torch.Tensor | list[torch.Tensor] | None]:
     """
     Generate a CP-ready micro-batch with packed sequence parameters.
@@ -265,6 +267,7 @@ def get_batch(
         pad_multiplier: Multiplier for padding size calculation (default: 128).
         response_only_logits: Have the model compute logits only at the rows that predict a response, recorded as
             "logits_to_keep" (--response-only-logits); the batch says so as "response_only_logits".
+        trie_packing: Lay the micro-batch out as one trie row instead (--trie-packing, `fill_trie_batch`).
 
     Returns a dict including:
     - "tokens": torch.LongTensor of shape [1, T_padded] on the current CUDA device
@@ -282,6 +285,8 @@ def get_batch(
     # fetch it here so callers don't have to know. None for non-multi-LoRA runs.
     if "adapter_slots" not in keys:
         keys = [*keys, "adapter_slots"]
+    if trie_packing:  # the fields its trie row is laid out from, likewise (a repeated key is one entry)
+        keys = [*keys, *TRIE_ROW_KEYS]
     batch = data_iterator.get_next(keys)
 
     if "dynamic_global_batch_size" in data_iterator.rollout_data:
@@ -300,6 +305,10 @@ def get_batch(
     pad_token_id = 0
     pad_size = parallel_state.tp.size * pad_multiplier
     pad = 0
+
+    if trie_packing:
+        assert qkv_format == "thd" and not allgather_cp and parallel_state.cp.size == 1, "trie rows are thd, no CP"
+        return fill_trie_batch(batch, pad_multiple=pad_size)
 
     # for cp, we need all tokens to calculate logprob
     batch["unconcat_tokens"] = tokens
@@ -626,6 +635,9 @@ def get_data_iterator(
             DataIterator(rollout_data, micro_batch_indices=micro_batch_indices) for _ in range(parallel_state.vpp_size)
         ]
         return data_iterator, rollout_data["num_microbatches"]
+
+    if args.trie_packing:
+        raise ValueError("--trie-packing requires a precomputed DP schedule")
 
     dp_size = parallel_state.effective_dp.size
     dp_group = parallel_state.effective_dp.group

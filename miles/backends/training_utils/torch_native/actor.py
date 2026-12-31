@@ -112,11 +112,15 @@ class TorchNativeTrainRayActor(TrainRayActor):
     @property
     def train_parallel_config(self) -> TrainParallelConfig:
         state = get_parallel_state()
+        # Uninitialized actors and minimal debug test namespaces may omit args or trie_packing.
+        args = getattr(self, "args", None)  # config-access-exempt: tests may query before init()
+        trie_packing = getattr(args, "trie_packing", False)  # config-access-exempt: minimal test namespaces omit it
         # Rollout packing cannot enforce fixed shapes, a fixed PP microbatch count or a sequence cap.
         return state.train_parallel_config(
             supports_precomputed_schedule=platforms.current_platform.dynamic_shapes
             and state.pp.size == 1
-            and self.max_samples_per_microbatch is None
+            and self.max_samples_per_microbatch is None,
+            share_prefix_min_tokens=1 if trie_packing else 0,
         )
 
     def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
@@ -465,6 +469,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
                 self.args.qkv_format,
                 get_position_ids=True,
                 response_only_logits=self.args.response_only_logits,
+                trie_packing=self.args.trie_packing,
             )
 
     @timer
