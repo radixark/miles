@@ -17,6 +17,7 @@ from miles.backends.torchtitan_utils import lora_names
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
 from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import (
+    checkpoint_tower_names,
     has_checkpoint_towers,
     is_tower_key,
     iter_checkpoint_tower_units,
@@ -27,6 +28,7 @@ from miles.utils.hf_utils.config import load_hf_config
 
 class TitanHfWeightIterator(HfWeightIteratorBase):
     forced_placement = None
+    supports_skip_checkpoint_towers = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -41,10 +43,17 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             or None  # config-access-exempt: HF models without query LoRA omit q_lora_rank
         )
         self._owned_towers: set[str] | None = None
-        # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
-        self.yields_rank_local_experts = self.args.update_weight_transfer_mode == "ici"
 
-    def _iter_hf_param_units(self, weights, *, materialize):
+    @property
+    def checkpoint_tower_names(self) -> frozenset[str]:
+        if not has_checkpoint_towers(self.args.hf_checkpoint):
+            return frozenset()
+        assert (
+            self._owned_towers is not None
+        ), "checkpoint_tower_names requires at least one base-weight iteration to identify trainer-owned towers"
+        return checkpoint_tower_names(self.args.hf_checkpoint, skip=self._owned_towers)
+
+    def _iter_hf_param_units(self, weights, *, materialize, include_checkpoint_towers: bool = True):
         owned_towers: set[str] | None = set() if self._owned_towers is None else None
         engine_size = self.args.rollout_num_gpus_per_engine if self.yields_rank_local_experts else None
         for name, tensor in hf_weights(
@@ -67,6 +76,8 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
                 dist.all_gather_object(gathered, owned_towers)
                 owned_towers = set().union(*gathered)
             self._owned_towers = owned_towers
+        if not include_checkpoint_towers:
+            return
         yield from iter_checkpoint_tower_units(
             self.args.hf_checkpoint, materialize=materialize, skip=self._owned_towers
         )
@@ -180,8 +191,11 @@ def _hf_weights_on_device(
         device = current_platform.current_device()
         dense = {k: _on_device(v, device) for k, v in state.items() if _GROUPED_EXPERTS not in k}
         yield from sorted(sd_adapter.to_hf(dense).items())
+        # per-expert adapters emit disjoint keys per rank without gathering
+        split_experts = adapter_splits_experts_per_rank(sd_adapter)
         for key in sorted(k for k in state if _GROUPED_EXPERTS in k):
-            yield from sorted(sd_adapter.to_hf({key: _on_device(state[key], device)}).items())
+            weight = gather_full_param(state[key]) if split_experts else _on_device(state[key], device)
+            yield from sorted(sd_adapter.to_hf({key: weight}).items())
         return
     layout = _StageLayout.from_trainer(trainer, complete_across_pp=complete_across_pp)
 

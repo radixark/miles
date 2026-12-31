@@ -4,6 +4,7 @@ from typing import Any
 import torch
 
 from miles import platforms
+from miles.backends.training_utils.data.trie.batch import trie_schedule_keys
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
 from miles.rollout.reward_shaping import (
     apply_length_penalty,
@@ -418,6 +419,11 @@ def split_train_data_by_dp(
     refusal = compute_dp_schedule_refusal(args, data, train_parallel_config)
     if refusal is None:
         return split_train_data_by_dp_scheduled_raw(args, data, train_parallel_config=train_parallel_config)
+    if args.trie_packing:
+        raise ValueError(
+            f"--trie-packing requires a precomputed DP schedule with a full batch of text or token-space rollouts: "
+            f"{refusal}"
+        )
     # The training side counts rows, so it would split a rollout's rows across steps and average by rows.
     rollout_ids = data.get("rollout_ids", [])
     num_rollouts = len(set(rollout_ids))
@@ -473,12 +479,14 @@ def split_train_data_by_dp_scheduled_raw(
 
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
     rows_without_gradient = _rows_without_gradient(args, data)
+    schedule_tokens = trie_schedule_keys(data) if args.trie_packing else data["tokens"]
     schedule = build_dp_schedule(
         args,
         train_parallel_config,
         total_lengths,
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
+        tokens=schedule_tokens,
         rows_without_gradient=rows_without_gradient,
         score_rows_without_gradient=args.score_untrained_samples,
     )
