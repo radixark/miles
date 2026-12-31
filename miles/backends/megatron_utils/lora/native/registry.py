@@ -323,9 +323,23 @@ def validate_native_lora_args(args, hf_modules: list[str]) -> None:
         "tensor-parallel sum over the buffer MCore's in-flight data-parallel reduce-scatter writes."
     )
     _model_type, spec = resolve_checkpoint_spec(args.hf_checkpoint)
+    selects_experts = _selects_experts(spec, hf_modules, args.hf_lora_targets)
     assert (
-        not _selects_experts(spec, hf_modules, args.hf_lora_targets) or args.expert_tensor_parallel_size == 1
+        not selects_experts or args.expert_tensor_parallel_size == 1
     ), f"native {spec.name} expert LoRA assumes --expert-tensor-parallel-size 1"
+    if args.multi_lora and selects_experts:
+        assert args.moe_token_dispatcher_type == "alltoall", (
+            "native multi-LoRA experts require --moe-token-dispatcher-type alltoall; "
+            f"got {args.moe_token_dispatcher_type!r}"
+        )
+        assert not args.moe_permute_fusion, "native multi-LoRA experts require moe_permute_fusion=False"
+        assert (
+            not args.moe_expert_capacity_factor
+        ), "native multi-LoRA experts do not support --moe-expert-capacity-factor"
+        assert (
+            not args.moe_router_padding_for_quantization
+        ), "native multi-LoRA experts do not support --moe-router-padding-for-quantization"
+        assert not args.fp8 and not args.fp4, "native multi-LoRA experts require BF16 (no fp8/fp4)"
     if spec.lm_head is not None and _selects_head(spec, hf_modules, args.hf_lora_targets):
         if isinstance(spec.lm_head, LMHeadSpec):
             assert args.vocab_size is not None, "native LoRA's lm_head adapter exports over --vocab-size; set it"

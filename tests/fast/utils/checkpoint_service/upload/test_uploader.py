@@ -17,6 +17,7 @@ from tests.fast.utils.checkpoint_service.upload.upload_fixtures import (
 
 from miles.utils.checkpoint_service import retention as checkpoint_retention
 from miles.utils.checkpoint_service.manifest import read_manifest, record_eval_result
+from miles.utils.checkpoint_service.upload import s3_store
 from miles.utils.checkpoint_service.upload import uploader as uploader_module
 from miles.utils.checkpoint_service.upload.remote_layout import (
     acquire_remote_lease,
@@ -80,6 +81,50 @@ class TestUpload:
         assert uploader.drain(timeout_s=10)
         assert uploader.metrics()["checkpoint_upload/remote_lag_steps"] == 0
         assert uploader.metrics()["checkpoint_upload/bytes_pending"] == 0
+
+    def test_create_uploader_never_enables_s3_accelerate_even_when_download_env_var_is_set(
+        self, tmp_path, monkeypatch
+    ):
+        """Checkpoint uploads stay direct to S3 even when download acceleration is opted in via the environment."""
+        monkeypatch.setenv("MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE", "1")
+        monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
+        monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+        client_configs = []
+
+        class _EmptyPaginator:
+            def paginate(self, **kwargs):
+                return []
+
+        class _StubClient:
+            def get_paginator(self, name):
+                return _EmptyPaginator()
+
+        def make_client(*_, config=None, **__):
+            client_configs.append(config)
+            return _StubClient()
+
+        monkeypatch.setattr(s3_store.boto3, "Session", lambda: SimpleNamespace(client=make_client))
+        monkeypatch.setattr(uploader_module, "run_preflight", lambda *_, **__: None)
+        monkeypatch.setattr(uploader_module.tracking, "define_step_key_metric_group", lambda *_, **__: None)
+        args = SimpleNamespace(
+            save=str(tmp_path),
+            start_rollout_id=0,
+            keep_recent_checkpoints=None,
+            keep_checkpoint_every=None,
+        )
+        config = SimpleNamespace(
+            save_upload_uri="s3://bucket/run",
+            save_upload_allow_user_credentials=False,
+            save_upload_max_lag_hours=None,
+        )
+
+        uploader = create_uploader(args, config, part_roots={"save": str(tmp_path)})
+        try:
+            assert len(client_configs) == 1
+            assert client_configs[0].s3 is None
+        finally:
+            uploader.close()
+            uploader._thread.join(timeout=5)
 
 
 class TestRestart:
