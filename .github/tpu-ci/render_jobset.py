@@ -124,6 +124,7 @@ def render(
     role_filter: str = "all",
     rollout_jobset_name: str = "",
     admin_api_key: str = "",
+    tpu_weight_sync_ref: str = "",
 ) -> dict:
     if weight_transfer_protocol not in WEIGHT_TRANSFER_PROTOCOLS:
         raise ValueError(
@@ -171,6 +172,7 @@ def render(
             {"name": "FULLY_ASYNC", "value": str(fully_async).lower()},
             {"name": "EVAL_CHECK", "value": str(eval_check).lower()},
             {"name": "RECIPE", "value": recipe},
+            {"name": "TWS_REF", "value": tpu_weight_sync_ref},
             _hf_token_env(),
         ]
         template = _build_pod_template(
@@ -209,6 +211,7 @@ def render(
                 {"name": "MODEL_NAME", "value": effective_model},
                 {"name": "WEIGHT_TRANSFER_PROTOCOL", "value": weight_transfer_protocol},
                 {"name": "RECIPE", "value": recipe},
+                {"name": "TWS_REF", "value": tpu_weight_sync_ref},
                 {"name": "ENABLE_METRIC_GATE", "value": str(enable_metric_gate).lower()},
                 {"name": "FULLY_ASYNC", "value": str(fully_async).lower()},
                 {"name": "SGLANG_ADMIN_API_KEY", "value": effective_admin_key},
@@ -363,6 +366,11 @@ def main() -> None:
         help="shared SGLANG_ADMIN_API_KEY across paired trainer/rollout JobSets",
     )
     parser.add_argument("--recipe", default="smoke")
+    parser.add_argument(
+        "--tpu-weight-sync-ref",
+        default="",
+        help="optional radixark/tpu-weight-sync commit or branch to install over the image pin",
+    )
     parser.add_argument("--compile-cache-bucket", default="", help="GCS bucket for the trainer's compile cache")
     parser.add_argument("--queue", default="tpu-prgate-1h", help="Kueue LocalQueue in the tpu-ci namespace")
     parser.add_argument("--deadline-s", type=int, required=True, help="the JobSet's activeDeadlineSeconds")
@@ -396,6 +404,7 @@ def main() -> None:
         role_filter=args.role_filter,
         rollout_jobset_name=args.rollout_jobset_name,
         admin_api_key=args.admin_api_key,
+        tpu_weight_sync_ref=args.tpu_weight_sync_ref,
     )
     print(json.dumps(jobset, indent=2))
 
