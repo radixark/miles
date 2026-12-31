@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from tests.fast.ray.rollout.conftest import make_args, make_serving_registry, track_server_cell
@@ -364,6 +365,64 @@ class TestTick:
         assert isinstance(cell._state, StatePendingWeights)
         assert cell_env["memory_calls"] == calls_after_first_tick
 
+    @pytest.mark.parametrize("driver_pause", [False, True])
+    async def test_admission_waits_for_driver_restore_and_resume(self, cell_env, driver_pause, monkeypatch):
+        cell = _make_cell(needs_offload=True)
+        registry = AsyncMock(withdraw_before_update=True, needs_cleanup=False)
+        cell.serving_registry = registry
+        await cell.init()
+        await cell.tick()
+        assert cell.kv_released
+        await cell.mark_weights_ready(weight_version="1")
+        registry.register.assert_not_awaited()
+        await cell.onload(tags=["kv_cache", "cuda_graph"])
+        assert not cell.kv_released and cell.is_serving
+        assert registry.register.await_args.kwargs["weight_version"] == "1"
+
+        client = AsyncMock()
+        monkeypatch.setattr(cell, "_build_api_client", lambda url: client)
+        if driver_pause:
+            await cell.pause_generation(mode="retract")
+        await cell.prepare_weight_update()
+        await cell.offload(tags=None)
+        await cell.onload(tags=["weights"])
+        await cell.mark_weights_ready(weight_version="2")
+        assert cell.is_pending_weights and cell.kv_released
+        assert registry.register.await_count == 1
+        await cell.onload(tags=["kv_cache", "cuda_graph"])
+        if driver_pause:
+            assert cell.is_pending_weights
+            await cell.continue_generation()
+        assert cell.is_serving and not cell.kv_released
+        assert registry.register.await_count == 2
+        assert registry.register.await_args.kwargs["weight_version"] == "2"
+
+    async def test_deferred_admission_failure_removes_the_worker(self, cell_env):
+        cell = _make_cell(needs_offload=True)
+        registry = AsyncMock(withdraw_before_update=True, needs_cleanup=False)
+        cell.serving_registry = registry
+        await cell.init()
+        await cell.tick()
+        await cell.mark_weights_ready(weight_version="1")
+        registry.register.side_effect = RuntimeError("admission failed")
+        with pytest.raises(RuntimeError, match="admission failed"):
+            await cell.onload(tags=[])
+        assert cell.is_errored
+        registry.unregister.assert_not_awaited()
+
+    async def test_failed_restore_cannot_publish_new_weights(self, result_api_client):
+        cell = _make_cell(needs_offload=True)
+        registry = AsyncMock(withdraw_before_update=True, needs_cleanup=False)
+        cell.serving_registry = registry
+        await cell.init()
+        await cell.tick()
+        await cell.mark_weights_ready(weight_version="1")
+        result_api_client.errors["resume_memory_occupation"] = RuntimeError("restore failed")
+        with pytest.raises(RuntimeError, match="restore failed"):
+            await cell.onload(tags=None)
+        assert cell.is_pending_weights and cell.kv_released
+        registry.register.assert_not_awaited()
+
     async def test_an_engine_sharing_gpus_with_the_trainer_hands_its_memory_back(self, cell_env):
         """Under colocation the engine must give the gpus back until the next rollout."""
         cell = _make_cell(needs_offload=True)
@@ -632,6 +691,53 @@ class TestTick:
         await cell.tick()
 
         assert isinstance(cell._state, StatePendingWeights)
+
+    async def test_retrying_initialization_after_a_failed_reset_does_not_re_snapshot_weights(
+        self, cell_env, monkeypatch
+    ):
+        """A reset that fails on the wire may already have scrambled engine weights, so a retry must keep the original baseline."""
+
+        class _FlakyResetApiClient(_RecordingApiClient):
+            reset_failures = 1
+
+            async def check_weights(self, **kwargs):
+                await super().check_weights(**kwargs)
+                if kwargs["action"] == "reset_tensors" and _FlakyResetApiClient.reset_failures > 0:
+                    _FlakyResetApiClient.reset_failures -= 1
+                    raise RuntimeError("transient ReadError after server scrambled weights")
+
+        monkeypatch.setattr(server_cell_module, "SGLangApiClient", _FlakyResetApiClient)
+        cell = _make_cell(args_overrides=dict(check_weight_update_equal=True))
+        await cell.init()
+
+        with pytest.raises(RuntimeError, match="transient ReadError"):
+            await cell.tick()
+        assert cell.is_initializing
+
+        await cell.tick()
+
+        assert isinstance(cell._state, StatePendingWeights)
+        checker_actions = [kwargs["action"] for name, kwargs in cell_env["memory_calls"] if name == "check_weights"]
+        assert checker_actions == ["snapshot", "reset_tensors", "reset_tensors"]
+
+    async def test_retrying_initialization_after_a_failed_memory_reconfiguration_does_not_re_snapshot_weights(
+        self, result_api_client
+    ):
+        """Releasing memory discards the loaded weights, so retrying a failed resume must not overwrite the pre-release baseline."""
+        result_api_client.errors["resume_memory_occupation"] = RuntimeError("engine refused to resume its weights")
+        cell = _make_cell(needs_offload=True, args_overrides=dict(check_weight_update_equal=True))
+        await cell.init()
+
+        with pytest.raises(RuntimeError, match="refused to resume"):
+            await cell.tick()
+        assert cell.is_initializing
+
+        result_api_client.errors.pop("resume_memory_occupation")
+        await cell.tick()
+
+        assert isinstance(cell._state, StatePendingWeights)
+        checker_actions = [kwargs["action"] for name, kwargs in result_api_client.calls if name == "check_weights"]
+        assert checker_actions == ["snapshot", "reset_tensors"]
 
 
 class TestRoutedExpertsForcingCapability:

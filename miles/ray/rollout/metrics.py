@@ -248,9 +248,21 @@ def _compute_r3_metrics(args, samples: list[Sample]) -> dict[str, float]:
     if not args.use_rollout_routing_replay:
         return {}
     segments = []
+    seen = set()
     for sample in samples:
         lifecycle = sample.metadata.get("lifecycle") or []
-        segments += lifecycle if isinstance(lifecycle, list) else [lifecycle]
+        session_id = sample.metadata.get("session_id")
+        # Session v2 writes a dict here, but dataset metadata can hold any value under "leaf".
+        leaf = sample.metadata.get("leaf")
+        path = leaf.get("path_node_ids") if isinstance(leaf, dict) else None
+        for segment in lifecycle if isinstance(lifecycle, list) else [lifecycle]:
+            # Retained v2 leaves can share turns. Truncation can leave only part of a path.
+            if session_id and path and "turn" in segment:
+                key = (session_id, path[segment["turn"] - 1])
+                if key in seen:
+                    continue
+                seen.add(key)
+            segments.append(segment)
     log_dict = {}
     if retractions := [segment["num_retractions"] for segment in segments if "num_retractions" in segment]:
         log_dict["r3/retracted_turn_frac"] = sum(count > 0 for count in retractions) / len(retractions)
@@ -359,8 +371,6 @@ def _compute_zero_std_metrics(args, all_samples: list[Sample]):
 
 
 def _compute_spec_metrics(args, all_samples: list[Sample]):
-    if args.sglang.common_value("speculative_algorithm") is None:
-        return {}
     carriers = {}
     spec_infos = []
     for sample in all_samples:
@@ -373,10 +383,12 @@ def _compute_spec_metrics(args, all_samples: list[Sample]):
     num_correct_drafts = sum(info.spec_num_correct_drafts for info in spec_infos)
     num_proposed_drafts = sum(info.spec_num_proposed_drafts for info in spec_infos)
     spec_verify_ct = sum(info.spec_verify_ct for info in spec_infos)
+    if spec_verify_ct == 0:
+        return {}
     completion_tokens = sum(info.completion_tokens for info in spec_infos)
     return {
         "spec_accept_rate": num_correct_drafts / num_proposed_drafts if num_proposed_drafts > 0 else 0.0,
-        "spec_accept_length": completion_tokens / spec_verify_ct if spec_verify_ct > 0 else 0.0,
+        "spec_accept_length": completion_tokens / spec_verify_ct,
     }
 
 

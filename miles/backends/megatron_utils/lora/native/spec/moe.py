@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import replace
 
 import torch
 import torch.nn as nn
 
-from miles.backends.megatron_utils.lora.native.modules.linear import attach_adapter_forward, attach_delta_forward
+from miles.backends.megatron_utils.lora.native.modules.expert_slots import (
+    ExpertSlotRouting,
+    NativeMultiLoRAExpertAdapter,
+    install_expert_slot_routing,
+)
+from miles.backends.megatron_utils.lora.native.modules.linear import (
+    NativeLoRAAdapter,
+    attach_adapter_forward,
+    attach_delta_forward,
+)
 from miles.backends.megatron_utils.lora.native.modules.moe import (
     LoRAGroupedFC1,
     LoRAGroupedFC2,
@@ -49,12 +61,13 @@ class GroupedExpertsSpec:
         experts = mlp.experts
         fc1, fc2 = experts.linear_fc1, experts.linear_fc2
         common = dict(
-            context=context,
             num_local_experts=experts.num_local_experts,
             moe_intermediate=config.moe_ffn_hidden_size,
             is_ep=parallel_state.get_expert_model_parallel_world_size() > 1,
         )
         count = 0
+        slotted: list[NativeMultiLoRAExpertAdapter] = []
+        routing_plan: ContextVar[ExpertSlotRouting | None] = ContextVar("expert_lora_routing", default=None)
         fc1_ref, fc2_ref = fc1.weight0, fc2.weight0
         fc1_width = fc1_ref.shape[1]
         if fc1_ref.dtype == torch.uint8:
@@ -78,27 +91,42 @@ class GroupedExpertsSpec:
         else:
             fc1_selectors = [f"0.{leaf}" for leaf in self.gate_up_hf_leaves]
         if any(context.lora.selects(f"{fc1_prefix}{selector}") for selector in fc1_selectors):
-            experts.lora_fc1_adapter = LoRAGroupedFC1(
-                hf_prefix=fc1_prefix,
-                hf_leaves=self.gate_up_hf_leaves,
-                reference=fc1_ref,
-                width=fc1_width,
-                **common,
+            experts.lora_fc1_adapter = _build_expert_adapter(
+                lambda slot_context: LoRAGroupedFC1(
+                    hf_prefix=fc1_prefix,
+                    hf_leaves=self.gate_up_hf_leaves,
+                    reference=fc1_ref,
+                    context=slot_context,
+                    width=fc1_width,
+                    **common,
+                ),
+                context,
+                slotted,
+                routing_plan,
             )
             attach_adapter_forward(fc1, experts.lora_fc1_adapter)
             count += 1
         fc2_prefix = context.naming.block_prefix(layer, fc2.weight0, [self.down_hf_leaf])
         fc2_selector = "down_proj" if self.packed_targets else f"0.{self.down_hf_leaf}"
         if context.lora.selects(f"{fc2_prefix}{fc2_selector}"):
-            experts.lora_fc2_adapter = LoRAGroupedFC2(
-                hf_prefix=fc2_prefix,
-                hf_leaf=self.down_hf_leaf,
-                reference=fc2_ref,
-                width=fc2.weight0.shape[0],
-                **common,
+            experts.lora_fc2_adapter = _build_expert_adapter(
+                lambda slot_context: LoRAGroupedFC2(
+                    hf_prefix=fc2_prefix,
+                    hf_leaf=self.down_hf_leaf,
+                    reference=fc2_ref,
+                    context=slot_context,
+                    width=fc2.weight0.shape[0],
+                    **common,
+                ),
+                context,
+                slotted,
+                routing_plan,
             )
             attach_adapter_forward(fc2, experts.lora_fc2_adapter)
             count += 1
+
+        if slotted:
+            install_expert_slot_routing(mlp, slotted[0])
 
         shared = getattr(
             mlp, "shared_experts", None
@@ -164,6 +192,8 @@ class ErgoExpertsSpec:
         experts = mlp.experts
         is_ep = parallel_state.get_expert_model_parallel_world_size() > 1
         count = 0
+        slotted: list[NativeMultiLoRAExpertAdapter] = []
+        routing_plan: ContextVar[ExpertSlotRouting | None] = ContextVar("expert_lora_routing", default=None)
         for host, leaf, adapter_attr in (
             (experts.linear_fc1, "up_proj", "lora_fc1_adapter"),
             (experts.linear_fc2, "down_proj", "lora_fc2_adapter"),
@@ -172,19 +202,28 @@ class ErgoExpertsSpec:
             if not context.lora.selects(f"{prefix}{leaf}"):
                 continue
             out_features, in_features = host.weight0.shape
-            adapter = LoRAPerExpertLinear(
-                hf_prefix=prefix,
-                hf_leaf=leaf,
-                reference=host.weight0,
-                context=context,
-                num_local_experts=experts.num_local_experts,
-                in_features=in_features,
-                out_features=out_features,
-                is_ep=is_ep,
+            adapter = _build_expert_adapter(
+                lambda slot_context, host=host, leaf=leaf, prefix=prefix, out_f=out_features, in_f=in_features: (
+                    LoRAPerExpertLinear(
+                        hf_prefix=prefix,
+                        hf_leaf=leaf,
+                        reference=host.weight0,
+                        context=slot_context,
+                        num_local_experts=experts.num_local_experts,
+                        in_features=in_f,
+                        out_features=out_f,
+                        is_ep=is_ep,
+                    )
+                ),
+                context,
+                slotted,
+                routing_plan,
             )
             setattr(experts, adapter_attr, adapter)
             attach_adapter_forward(host, adapter)
             count += 1
+        if slotted:
+            install_expert_slot_routing(mlp, slotted[0])
         return count
 
 
@@ -197,3 +236,20 @@ class DeepSeekV4GroupedExpertsSpec(GroupedExpertsSpec):
 
 def _sub_expert_delta(delta, index: int, x: torch.Tensor, host: nn.Module, *_host_args) -> torch.Tensor:
     return delta(x, host, index)
+
+
+def _build_expert_adapter(
+    build: Callable[[AttachContext], NativeLoRAAdapter],
+    context: AttachContext,
+    slotted: list[NativeMultiLoRAExpertAdapter],
+    routing_plan: ContextVar[ExpertSlotRouting | None],
+) -> NativeLoRAAdapter | NativeMultiLoRAExpertAdapter:
+    if context.lora.num_slots is None:
+        return build(context)
+    adapters = [
+        build(replace(context, lora=replace(context.lora, seed=context.lora.seed + slot)))
+        for slot in range(context.lora.num_slots)
+    ]
+    adapter = NativeMultiLoRAExpertAdapter(adapters, context, routing_plan)
+    slotted.append(adapter)
+    return adapter

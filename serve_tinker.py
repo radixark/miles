@@ -20,7 +20,7 @@ from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.arguments import parse_args
 from miles.utils.async_utils import Disposer, with_disposer
 from miles.utils.hf_utils.config import load_hf_config
-from miles.utils.http_utils import init_http_client
+from miles.utils.http_utils import close_rollout_clients, init_http_client
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo, init_orchestration_script
 
@@ -70,6 +70,7 @@ async def serve(args, *, disposer: Disposer):
     disposer.add(inference_controller)
     args.inference_runtime_mut_state.set_(await inference_controller.get_inference_runtime_immut_state())
     init_http_client(args)
+    disposer.add(close_rollout_clients)
 
     trainer = create_trainer_handles(args, trainer_configs=trainer_configs, capability=capability)[
         actor_config.trainer_id

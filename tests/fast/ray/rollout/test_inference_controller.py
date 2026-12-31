@@ -9,6 +9,7 @@ import pytest
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 from tests.fast.ray.rollout.conftest import make_args, make_serving_registry
 
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.ray.rollout import inference_controller as inference_controller_module
 from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin
@@ -130,6 +131,10 @@ class _RecordingServer:
     def engine_cell_ids(self) -> list[str]:
         return [cell.meta.cell_id for cell in self.engine_cells]
 
+    @property
+    def engine_worker_types(self) -> list[WorkerType]:
+        return [cell.meta.worker_type for cell in self.engine_cells]
+
     async def offload(self, tags=None):
         self.calls.append(("offload",))
         self.offload_tags.append(tags)
@@ -215,14 +220,18 @@ class _FakeUpdatableCell:
         api_client: object | None = None,
         num_gpus_per_engine: int = 1,
         gpu_offset: int = 0,
+        worker_type: WorkerType = WorkerType.REGULAR,
     ):
         self.meta = SimpleNamespace(
             workers_hash=workers_hash,
             cell_id=cell_id,
             num_gpus_per_engine=num_gpus_per_engine,
             gpu_offset=gpu_offset,
+            worker_type=worker_type,
         )
         self.api_client = api_client
+        self.kv_released = False
+        self.is_uninitialized = False
         self.marked_ready = 0
         self.marked_errored = 0
         self.finished_versions: list[str | None] = []
@@ -339,6 +348,8 @@ def _make_controller(
     controller._engine_provider = engines
     controller._router_providers = [_FakeWorkerProvider([])]
     controller._engine_topology_reporter = EngineTopologyReporter()
+    controller._published_protocol_receipts = {}
+    controller._active_weight_update_key = None
     return controller
 
 
@@ -973,6 +984,7 @@ class TestUpdatableModelSelection:
             engine_cell_ids=["eval-cell"],
             snapshot_cell_id_to_hashes={"eval-cell": "eval-incarnation"},
             receiver_pool="eval",
+            engine_worker_types=[WorkerType.REGULAR],
         )
         assert controller.context_lock.locked
         await controller.end_update_weights(info.snapshot_cell_id_to_hashes, failed_cell_ids=[])
@@ -1181,6 +1193,47 @@ class TestEnsureCellsReady:
 
 class TestMemoryLifecycleFanOut:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("split_offload", [False, True])
+    async def test_withdraws_before_offload_and_keeps_kv_released_during_transfer(self, split_offload):
+        cell = _FakeUpdatableCell("hash")
+        cell.kv_released = True
+        srv = _RecordingServer({"engine-0": cell}, update_weights=True)
+        controller = _make_controller({"default": srv})
+        controller.args = make_args(colocate=True, offload_rollout=True, ft_components=[])
+        srv.prepare_weight_update = AsyncMock(side_effect=lambda: srv.calls.append(("prepare_weight_update",)))
+        srv.onload = AsyncMock(side_effect=lambda tags: srv.calls.append(("restore", tags)))
+
+        if split_offload:
+            await controller.offload_kv()
+            await controller.offload_weights()
+        else:
+            await controller.offload()
+        assert srv.calls == [("prepare_weight_update",), ("offload",)] * (2 if split_offload else 1)
+
+        srv.calls.clear()
+        info = await controller.start_update_weights()
+        assert srv.calls == [("prepare_weight_update",)]
+        assert info.kv_offloaded_cell_ids == {"engine-0"}
+        assert not info[:0].kv_offloaded_cell_ids
+        await controller.end_update_weights(
+            snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes, failed_cell_ids=[]
+        )
+
+    @pytest.mark.asyncio
+    async def test_failed_dynamo_withdrawal_prevents_memory_release_and_restore(self):
+        srv = _RecordingServer(update_weights=True)
+        controller = _make_controller({"default": srv})
+        controller.args = make_args(colocate=True, offload_rollout=True, ft_components=[])
+        srv.prepare_weight_update = AsyncMock(side_effect=RuntimeError("withdraw failed"))
+
+        with pytest.raises(RuntimeError, match="withdraw failed"):
+            await controller.offload()
+        with pytest.raises(RuntimeError, match="withdraw failed"):
+            await controller.start_update_weights()
+        assert not srv.offload_tags and not srv.onload_tags
+        assert not controller.context_lock.locked
+
+    @pytest.mark.asyncio
     async def test_memory_lifecycle_entrypoints_fan_out_with_exact_tags(self):
         """Every server must be told exactly which memory pools to release and to reclaim."""
         first, second = _RecordingServer(model_name="a"), _RecordingServer(model_name="b")
@@ -1210,6 +1263,7 @@ class TestUpdatableEnginesPayload:
             engine_cell_ids=["engine-0", "engine-1"],
             snapshot_cell_id_to_hashes={"engine-0": "hash-a", "engine-1": "hash-b"},
             receiver_pool=receiver_pool,
+            engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE],
         )
 
         assert updatable[1:] == UpdatableEngines(
@@ -1219,6 +1273,7 @@ class TestUpdatableEnginesPayload:
             engine_cell_ids=["engine-1"],
             snapshot_cell_id_to_hashes={"engine-1": "hash-b"},
             receiver_pool=receiver_pool,
+            engine_worker_types=[WorkerType.DECODE],
         )
 
     @pytest.mark.asyncio
@@ -1227,10 +1282,20 @@ class TestUpdatableEnginesPayload:
         srv = _RecordingServer(
             {
                 "engine-0": _FakeUpdatableCell(
-                    "hash-a", cell_id="engine-0", api_client="client-0", num_gpus_per_engine=2, gpu_offset=0
+                    "hash-a",
+                    cell_id="engine-0",
+                    api_client="client-0",
+                    num_gpus_per_engine=2,
+                    gpu_offset=0,
+                    worker_type=WorkerType.PREFILL,
                 ),
                 "engine-1": _FakeUpdatableCell(
-                    "hash-b", cell_id="engine-1", api_client="client-1", num_gpus_per_engine=4, gpu_offset=2
+                    "hash-b",
+                    cell_id="engine-1",
+                    api_client="client-1",
+                    num_gpus_per_engine=4,
+                    gpu_offset=2,
+                    worker_type=WorkerType.DECODE,
                 ),
             },
             model_name="actor",
@@ -1249,6 +1314,7 @@ class TestUpdatableEnginesPayload:
             engine_gpu_offsets=[0, 2],
             engine_cell_ids=["engine-0", "engine-1"],
             snapshot_cell_id_to_hashes={"engine-0": "hash-a", "engine-1": "hash-b"},
+            engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE],
         )
 
     @pytest.mark.asyncio
@@ -1275,7 +1341,9 @@ class TestUpdatableEnginesPayload:
         assert updatable.engine_gpu_offsets == [0, 4]
         assert updatable.snapshot_cell_id_to_hashes == {"engine-early": "hash-early", "engine-late": "hash-late"}
 
-    @pytest.mark.parametrize("field", ["engine_gpu_counts", "engine_gpu_offsets", "engine_cell_ids"])
+    @pytest.mark.parametrize(
+        "field", ["engine_gpu_counts", "engine_gpu_offsets", "engine_cell_ids", "engine_worker_types"]
+    )
     def test_a_metadata_list_that_covers_fewer_engines_is_rejected(self, field: str) -> None:
         """Every metadata list must cover the same engines without silently truncating their pairing."""
         payload = dict(
@@ -2023,3 +2091,99 @@ class TestAdmissionUpdateCompletion:
             await controller.start_update_weights()
         assert server.engine_cells_calls == 0
         assert not controller.context_lock.locked
+
+    @pytest.mark.asyncio
+    async def test_published_protocol_receipt_is_scoped_and_cleared_on_abort_or_failure(self):
+        actor_cell = _FakeUpdatableCell("hash-a", cell_id="a")
+        other_cell = _FakeUpdatableCell("hash-b", cell_id="b")
+        controller = _make_controller(
+            {
+                "actor": _RecordingServer({"a": actor_cell}, model_name="actor", update_weights=True),
+                "other": _RecordingServer({"b": other_cell}, model_name="other", update_weights=True),
+            }
+        )
+        receipt_a = {"attempt": "a1", "version": 1}
+
+        info = await controller.start_update_weights(model_id="actor")
+        assert info.published_protocol_receipt is None
+        await controller.end_update_weights(
+            info.snapshot_cell_id_to_hashes,
+            failed_cell_ids=[],
+            weight_version="1",
+            published_protocol_receipt=receipt_a,
+        )
+
+        # Persisted for the same (model_id, receiver_pool), isolated from other models.
+        info_a2 = await controller.start_update_weights(model_id="actor")
+        assert info_a2.published_protocol_receipt == receipt_a
+        await controller.end_update_weights(
+            info_a2.snapshot_cell_id_to_hashes,
+            failed_cell_ids=["a"],
+            weight_version="2",
+            published_protocol_receipt={"attempt": "a2"},
+        )
+        # Restore the cell so later rounds still exercise admission against a live cell.
+        actor_cell.is_errored = False
+        actor_cell.is_pending_weights = True
+        actor_cell.is_pending_weights_or_serving = True
+
+        # Failed cell clears the receipt.
+        info_a3 = await controller.start_update_weights(model_id="actor")
+        assert info_a3.published_protocol_receipt is None
+        await controller.end_update_weights(
+            info_a3.snapshot_cell_id_to_hashes,
+            failed_cell_ids=[],
+            weight_version="3",
+            published_protocol_receipt=receipt_a,
+        )
+
+        # weight_version=None clears the receipt.
+        info_a4 = await controller.start_update_weights(model_id="actor")
+        assert info_a4.published_protocol_receipt == receipt_a
+        await controller.end_update_weights(
+            info_a4.snapshot_cell_id_to_hashes,
+            failed_cell_ids=[],
+            weight_version=None,
+            published_protocol_receipt=receipt_a,
+        )
+        info_a5 = await controller.start_update_weights(model_id="actor")
+        assert info_a5.published_protocol_receipt is None
+        await controller.end_update_weights(
+            info_a5.snapshot_cell_id_to_hashes,
+            failed_cell_ids=[],
+            weight_version="4",
+            published_protocol_receipt=receipt_a,
+        )
+
+        # abort_update_weights clears the receipt for the active key.
+        info_a6 = await controller.start_update_weights(model_id="actor")
+        assert info_a6.published_protocol_receipt == receipt_a
+        await controller.abort_update_weights()
+        info_a7 = await controller.start_update_weights(model_id="actor")
+        assert info_a7.published_protocol_receipt is None
+        await controller.end_update_weights(
+            info_a7.snapshot_cell_id_to_hashes,
+            failed_cell_ids=[],
+            weight_version="5",
+            published_protocol_receipt=receipt_a,
+        )
+
+        # Admission failure in end_update_weights clears the receipt.
+        info_a8 = await controller.start_update_weights(model_id="actor")
+        assert info_a8.published_protocol_receipt == receipt_a
+        actor_cell.mark_weights_ready = AsyncMock(side_effect=RuntimeError("admission boom"))
+        with pytest.raises(RuntimeError, match="admission boom"):
+            await controller.end_update_weights(
+                info_a8.snapshot_cell_id_to_hashes,
+                failed_cell_ids=[],
+                weight_version="6",
+                published_protocol_receipt={"attempt": "a8"},
+            )
+        info_a9 = await controller.start_update_weights(model_id="actor")
+        assert info_a9.published_protocol_receipt is None
+        await controller.abort_update_weights()
+
+        # Other model never saw actor's receipt.
+        info_other = await controller.start_update_weights(model_id="other")
+        assert info_other.published_protocol_receipt is None
+        await controller.abort_update_weights()

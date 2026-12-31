@@ -52,26 +52,75 @@ maybe_refresh() {
   fi
 }
 
-name="$(kubectl -n "$ns" create -f "$job_file" -o name)"
-echo "created ${name}"
-# a cancelled run's runner gets SIGTERM; exit through the EXIT trap so the JobSet goes too
-trap 'kubectl -n '"$ns"' delete '"$name"' --ignore-not-found --wait=false' EXIT
+created_jobsets=()
+patched_job_file=""
+cleanup_jobsets() {
+  local js
+  for js in "${created_jobsets[@]}"; do
+    kubectl -n "$ns" delete "$js" --ignore-not-found --wait=false || true
+  done
+  if [ -n "$patched_job_file" ]; then
+    rm -f "$patched_job_file"
+  fi
+}
+# a cancelled run's runner gets SIGTERM; exit through the EXIT trap so all JobSets go too
+trap cleanup_jobsets EXIT
 trap 'exit 143' TERM INT
-short="${name##*/}"
-sel="jobset.sigs.k8s.io/jobset-name=${short}"
 
 # No Workload means Kueue is not managing the JobSet: it would run with no admission control. Fail closed.
-uid="$(kubectl -n "$ns" get "$name" -o jsonpath='{.metadata.uid}')"
-wl_sel="kueue.x-k8s.io/job-uid=${uid}"
-for _ in $(seq 1 15); do
-  [ -n "$(kubectl -n "$ns" get workloads -l "$wl_sel" -o name 2>/dev/null)" ] && break
-  sleep 2
-done
-if [ -z "$(kubectl -n "$ns" get workloads -l "$wl_sel" -o name 2>/dev/null)" ]; then
-  echo "❌ ${label}: no Kueue Workload for ${short}; check the queue-name label and the LocalQueue"
+wait_for_workload() {
+  local js_name=$1
+  local uid wl_sel
+  uid="$(kubectl -n "$ns" get "$js_name" -o jsonpath='{.metadata.uid}')"
+  wl_sel="kueue.x-k8s.io/job-uid=${uid}"
+  for _ in $(seq 1 15); do
+    [ -n "$(kubectl -n "$ns" get workloads -l "$wl_sel" -o name 2>/dev/null)" ] && return 0
+    sleep 2
+  done
+  echo "❌ ${label}: no Kueue Workload for ${js_name##*/}; check the queue-name label and the LocalQueue"
   kubectl -n "$ns" get localqueues 2>/dev/null || true
-  exit 1
+  return 1
+}
+
+companion_name=""
+companion_sel=""
+primary_job_file="$job_file"
+if [ -n "${COMPANION_JOBSET_FILE:-}" ]; then
+  companion_name="$(kubectl -n "$ns" create -f "$COMPANION_JOBSET_FILE" -o name)"
+  created_jobsets+=("$companion_name")
+  echo "created companion ${companion_name}"
+  wait_for_workload "$companion_name" || exit 1
+  companion_short="${companion_name##*/}"
+  companion_sel="jobset.sigs.k8s.io/jobset-name=${companion_short}"
+  patched_job_file="${RUNNER_TEMP:-/tmp}/jobset-patched-$$.json"
+  sed "s/__ROLLOUT_JOBSET_NAME__/${companion_short}/g" "$job_file" > "$patched_job_file"
+  primary_job_file="$patched_job_file"
 fi
+
+name="$(kubectl -n "$ns" create -f "$primary_job_file" -o name)"
+created_jobsets+=("$name")
+echo "created ${name}"
+short="${name##*/}"
+sel="jobset.sigs.k8s.io/jobset-name=${short}"
+wait_for_workload "$name" || exit 1
+
+dump_and_fail_jobset() {
+  local js_name=$1
+  local js_sel=$2
+  local tag=$3
+  echo "❌ ${tag} FAILED"
+  kubectl -n "$ns" get pods -l "$js_sel" -o wide || true
+  kubectl -n "$ns" logs -l "$js_sel" --all-containers --tail=150 2>/dev/null || true
+  kubectl -n "$ns" get events --sort-by=.lastTimestamp 2>/dev/null | tail -n 40 || true
+  kubectl -n "$ns" describe "$js_name" | tail -n 100 || true
+  if [ "$js_name" = "$name" ] && [ -n "$companion_name" ]; then
+    echo "--- companion rollout diagnostics (${companion_name}) ---"
+    kubectl -n "$ns" get pods -l "$companion_sel" -o wide || true
+    kubectl -n "$ns" logs -l "$companion_sel" --all-containers --prefix=true --tail=100 2>/dev/null || true
+    kubectl -n "$ns" describe "$companion_name" | tail -n 60 || true
+  fi
+  exit 1
+}
 
 # What is left of the runner's 6 hours after the run itself, image pull (900 s) and setup (600 s) goes to queueing.
 admit_s=$((job_ceiling_s - run_budget_s - 900 - 600))
@@ -81,10 +130,29 @@ kubectl -n "$ns" get workloads 2>/dev/null || true
 admit_deadline=$(($(date +%s) + admit_s))
 auth_fails=0
 while true; do
+  primary_conditions="$(kubectl -n "$ns" get "$name" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+  if [[ " $primary_conditions " == *" Failed "* ]]; then
+    dump_and_fail_jobset "$name" "$sel" "$label"
+  fi
+  if [ -n "$companion_name" ]; then
+    companion_conditions="$(kubectl -n "$ns" get "$companion_name" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+    if [[ " $companion_conditions " == *" Failed "* ]]; then
+      dump_and_fail_jobset "$companion_name" "$companion_sel" "${label} (companion rollout)"
+    fi
+  fi
   # a dead kubectl looks like "no pods yet" with errors suppressed; count failures and re-mint credentials
   if pods="$(kubectl -n "$ns" get pods -l "$sel" -o name 2>&1)"; then
     auth_fails=0
-    [ -n "$pods" ] && break
+    if [ -n "$pods" ]; then
+      if [ -z "$companion_sel" ]; then
+        break
+      fi
+      if companion_phases="$(kubectl -n "$ns" get pods -l "$companion_sel" -o jsonpath='{.items[*].status.phase}' 2>&1)"; then
+        if [ -n "$companion_phases" ] && [[ " $companion_phases " != *" Failed "* ]]; then
+          break
+        fi
+      fi
+    fi
   else
     auth_fails=$((auth_fails + 1))
     if [ "$auth_fails" -ge 3 ]; then
@@ -111,6 +179,9 @@ until kubectl -n "$ns" get pods -l "$sel" -o jsonpath='{.items[*].status.phase}'
   sleep 5
 done
 kubectl -n "$ns" get pods -l "$sel" -o wide || true
+if [ -n "$companion_sel" ]; then
+  kubectl -n "$ns" get pods -l "$companion_sel" -o wide || true
+fi
 deadline=$(($(date +%s) + run_budget_s))
 
 # Stream the pod's log, re-attaching while the JobSet runs: the log is all that leaves the pod.
@@ -119,27 +190,52 @@ next_refresh=$(($(date +%s) + 2400))
 log="${RUNNER_TEMP:-/tmp}/tpu-pod-logs.txt"
 rm -f "$log"
 since=""
+last_log_rc=0
 while kubectl -n "$ns" get "$name" >/dev/null 2>&1 && [ "$(date +%s)" -lt "$deadline" ]; do
   conditions="$(kubectl -n "$ns" get "$name" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
   [[ " $conditions " == *" Completed "* || " $conditions " == *" Failed "* ]] && break
+  if [ -n "$companion_name" ]; then
+    companion_conditions="$(kubectl -n "$ns" get "$companion_name" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+    if [[ " $companion_conditions " == *" Failed "* ]]; then
+      dump_and_fail_jobset "$companion_name" "$companion_sel" "${label} (companion rollout)"
+    fi
+  fi
   if [ -n "$since" ]; then
-    echo "--- [$(date +%T)] log stream ended while ${label} is still running; re-attaching ---"
-    refresh_cluster_token || echo "credential refresh failed; continuing with the current token"
-    next_refresh=$(($(date +%s) + 2400))
+    if [ "$last_log_rc" -eq 124 ]; then
+      # Periodic timeout expired to poll companion status; only refresh token on normal 40-minute cadence.
+      maybe_refresh
+    else
+      echo "--- [$(date +%T)] log stream ended while ${label} is still running; re-attaching ---"
+      refresh_cluster_token || echo "credential refresh failed; continuing with the current token"
+      next_refresh=$(($(date +%s) + 2400))
+    fi
     range=(--since-time="$since")
   else
     range=(--tail=-1)
   fi
-  kubectl -n "$ns" logs -f -l "$sel" --all-containers=true --pod-running-timeout=15m "${range[@]}" 2>&1 \
-    | tee -a "$log" || true
+  last_log_rc=0
+  if [ -n "$companion_name" ]; then
+    # Bound kubectl logs -f so companion rollout failures are detected within ~2 minutes instead of blocking for an hour.
+    timeout 120 kubectl -n "$ns" logs -f -l "$sel" --all-containers=true --prefix=true --pod-running-timeout=15m "${range[@]}" 2>&1 \
+      | tee -a "$log" || last_log_rc=${PIPESTATUS[0]}
+  else
+    kubectl -n "$ns" logs -f -l "$sel" --all-containers=true --pod-running-timeout=15m "${range[@]}" 2>&1 \
+      | tee -a "$log" || last_log_rc=${PIPESTATUS[0]}
+  fi
   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  sleep 10
+  [ "$last_log_rc" -eq 124 ] || sleep 10
 done
 
 # verdict: the JobSet's Completed or Failed condition
 auth_fails=0
 while [ "$(date +%s)" -lt "$deadline" ]; do
   maybe_refresh
+  if [ -n "$companion_name" ]; then
+    companion_conditions="$(kubectl -n "$ns" get "$companion_name" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+    if [[ " $companion_conditions " == *" Failed "* ]]; then
+      dump_and_fail_jobset "$companion_name" "$companion_sel" "${label} (companion rollout)"
+    fi
+  fi
   if ! conditions="$(kubectl -n "$ns" get "$name" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null)"; then
     auth_fails=$((auth_fails + 1))
     [ "$auth_fails" -eq 3 ] && { refresh_cluster_token || true; }
@@ -152,16 +248,24 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   fi
   auth_fails=0
   if [[ " $conditions " == *" Completed "* ]]; then
+    if [ -n "${TPU_GATE_RECORD:-}" ]; then
+      # An earlier pod may have been evicted during admission; multi-slice jobs also run a rollout pod.
+      for attempt in 1 2 3; do
+        if kubectl -n "$ns" get pods -l "${sel},miles-tpu-role=trainer" --field-selector=status.phase=Succeeded -o json \
+          | jq -r '[.items[].status.containerStatuses[] | select(.name=="test") | .state.terminated.message // empty | select(length > 0)] | first // empty' > "$TPU_GATE_RECORD" \
+          && [ -s "$TPU_GATE_RECORD" ]; then
+          break
+        fi
+        [ "$attempt" -lt 3 ] || { echo "❌ Cannot retrieve TPU gate record for ${label}"; exit 1; }
+        sleep 5
+      done
+      [ -s "$TPU_GATE_RECORD" ] || { echo "❌ Missing TPU gate record for ${label}"; exit 1; }
+    fi
     echo "✅ ${label} PASSED"
     exit 0
   fi
   if [[ " $conditions " == *" Failed "* ]]; then
-    echo "❌ ${label} FAILED"
-    kubectl -n "$ns" get pods -l "$sel" -o wide || true
-    kubectl -n "$ns" logs -l "$sel" --all-containers --tail=150 2>/dev/null || true
-    kubectl -n "$ns" get events --sort-by=.lastTimestamp 2>/dev/null | tail -n 40 || true
-    kubectl -n "$ns" describe "$name" | tail -n 100 || true
-    exit 1
+    dump_and_fail_jobset "$name" "$sel" "$label"
   fi
   sleep 5
 done
