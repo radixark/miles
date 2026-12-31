@@ -420,7 +420,9 @@ def split_train_data_by_dp(
         shards = split_train_data_by_dp_scheduled_raw(args, data, train_parallel_config=train_parallel_config)
     else:
         if args.trie_packing:
-            raise ValueError("--trie-packing requires a precomputed DP schedule with a full batch of text rollouts")
+            raise ValueError(
+                "--trie-packing requires a precomputed DP schedule with a full batch of text or token-space rollouts"
+            )
         rollout_ids = data.get("rollout_ids", [])
         if "dynamic_global_batch_size" in data and (
             len(set(rollout_ids)) < len(rollout_ids)
@@ -447,7 +449,9 @@ def can_precompute_dp_schedule(
         return False
     if is_multi_lora_enabled(args):
         return False
-    if "multimodal_train_inputs" in data or "multimodal_inputs" in data:
+    if "multimodal_train_inputs" in data:
+        return False
+    if "multimodal_inputs" in data and not (args.trie_packing and args.multimodal_token_space_processing):
         return False
     if "rollout_ids" not in data:
         return False
@@ -470,6 +474,13 @@ def split_train_data_by_dp_scheduled_raw(
             [torch.as_tensor(row) for row in schedule_tokens],
             routed_experts=[torch.as_tensor(row) for row in data["rollout_routed_experts"]],
         )
+    if args.trie_packing and "multimodal_inputs" in data:
+        # Only the trainer knows the processed media content. Give each media row a unique root
+        # for budgeting, then let the trainer share identical items within the scheduled row.
+        schedule_tokens = [
+            [-1 - i, *row[1:]] if has_media(media) else row
+            for i, (row, media) in enumerate(zip(schedule_tokens, data["multimodal_inputs"], strict=True))
+        ]
     schedule = build_dp_schedule(
         args,
         train_parallel_config,

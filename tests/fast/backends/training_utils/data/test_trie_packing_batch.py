@@ -1,6 +1,7 @@
 """A trie-packed micro-batch must reach the loss exactly as standard packing does."""
 
 import random
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -8,8 +9,9 @@ import torch
 
 from miles.backends.training_utils.data import context_parallel
 from miles.backends.training_utils.data import rollout as data_utils
+from miles.backends.training_utils.data import token_space_media_process
 from miles.backends.training_utils.data.trie_batch import trie_sample_fields
-from miles.backends.training_utils.data.trie_packing import pack_trie_row, trie_packing_keys
+from miles.backends.training_utils.data.trie_packing import MediaItem, pack_trie_row, trie_packing_keys
 from miles.ray.rollout.train_data_conversion import split_train_data_by_dp
 from miles.utils.arguments import validate_trie_packing_args
 from miles.utils.dp_schedule import TrainParallelConfig
@@ -125,7 +127,6 @@ def _trie_args(**overrides):
         true_on_policy_mode=False,
         multi_lora=False,
         loss_type="policy_loss",
-        multimodal_keys=None,
         enable_witness=False,
         use_dynamic_batch_size=True,
         max_tokens_per_gpu=8192,
@@ -133,6 +134,8 @@ def _trie_args(**overrides):
         balance_by_flops=False,
         use_rollout_routing_replay=False,
         use_output_store=False,
+        multimodal_keys=None,
+        multimodal_token_space_processing=False,
         trie_packing=True,
         data_pad_size_multiplier=4,
         allow_partial_train_step=False,
@@ -144,8 +147,13 @@ def _trie_args(**overrides):
     return SimpleNamespace(**(values | overrides))
 
 
-def test_trie_packing_accepts_a_supported_run():
-    validate_trie_packing_args(_trie_args(balance_data=True))
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"multimodal_keys": {"image": "images"}, "multimodal_token_space_processing": True}],
+    ids=["text", "media_in_token_space"],
+)
+def test_trie_packing_accepts_a_supported_run(overrides):
+    validate_trie_packing_args(_trie_args(balance_data=True, **overrides))
 
 
 @pytest.mark.parametrize(
@@ -154,9 +162,9 @@ def test_trie_packing_accepts_a_supported_run():
         ({"train_backend": "megatron"}, "--train-backend"),
         ({"multi_lora": True}, "--multi-lora-n-adapters"),
         ({"enable_witness": True}, "--enable-witness"),
-        ({"multimodal_keys": {"image": "images"}}, "--multimodal-keys"),
         ({"loss_type": "custom_loss"}, "custom_loss"),
         ({"use_dynamic_batch_size": False}, "--use-dynamic-batch-size"),
+        ({"multimodal_keys": {"image": "images"}}, "--multimodal-token-space-processing"),
         ({"use_rollout_routing_replay": True, "use_output_store": True}, "--use-output-store"),
         ({"balance_by_flops": True}, "--balance-by-flops"),
     ],
@@ -164,6 +172,57 @@ def test_trie_packing_accepts_a_supported_run():
 def test_trie_packing_refuses_what_it_does_not_implement(override, message):
     with pytest.raises(ValueError, match=message):
         validate_trie_packing_args(_trie_args(**override))
+
+
+_IMAGE = 99
+
+
+def _rebuilt(inputs: dict[str, torch.Tensor], items: list[MediaItem]) -> Future:
+    build = Future()
+    build.set_result(token_space_media_process._SampleBuild(inputs, None, items))
+    return build
+
+
+def test_the_token_budget_holds_for_samples_whose_images_differ():
+    """Placeholders of different images have one id; the schedule must not count them as shared."""
+    rng = random.Random(0)
+    system = [rng.randrange(1, 50) for _ in range(10)]
+    tokens, multimodal = [], []
+    for _ in range(8):
+        tokens.append(torch.tensor(system + [_IMAGE] * 8 + [rng.randrange(1, 50) for _ in range(6)]))
+        multimodal.append({"pixel_values": torch.randn(8, 4), "image_grid_thw": torch.tensor([[1, 2, 4]])})
+    # each sample's one image: its placeholders, and its rows of the sample's tensors
+    spans, rows = ((len(system), len(system) + 8),), {"pixel_values": (0, 8), "image_grid_thw": (0, 1)}
+    rollout = {
+        "tokens": tokens,
+        "total_lengths": [len(sample) for sample in tokens],
+        "response_lengths": [3] * len(tokens),
+        "loss_masks": [torch.ones(3, dtype=torch.int)] * len(tokens),
+        # each sample's finished token-space build, one image its one item
+        "multimodal_train_inputs": [
+            _rebuilt(media, [MediaItem.from_rows(_IMAGE, spans, rows, media)]) for media in multimodal
+        ],
+    }
+    rollout.update(trie_sample_fields(rollout))  # as get_data_iterator does
+    assert rollout["trie_packing_keys"] == trie_packing_keys(tokens, media=rollout["trie_media_items"])
+    budget = max(rollout["total_lengths"]) + 10
+    shards = _shards(
+        [row.tolist() for row in tokens],
+        columns={"multimodal_inputs": [{"images": [f"/{i}.png"]} for i in range(len(tokens))]},
+        multimodal_token_space_processing=True,
+        max_tokens_per_gpu=budget,
+    )
+    for shard in shards:
+        assert shard["num_microbatches"] == [4]
+        for batch in shard["micro_batch_indices"]:
+            rows = [shard["partition"][i] for i in batch]
+            layout = pack_trie_row(
+                [tokens[i].tolist() for i in rows],
+                [3] * len(rows),
+                pad_multiple=4,
+                packing_keys=[rollout["trie_packing_keys"][i] for i in rows],
+            )
+            assert layout.num_tokens <= budget
 
 
 def _shards(tokens, *, dp=2, masks=None, columns=None, **overrides):

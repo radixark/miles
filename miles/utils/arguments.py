@@ -1402,10 +1402,10 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
         raise ValueError("--inline-media and --shared-media-dir are alternatives: pick one way to carry media")
     if not args.multimodal_token_space_processing:
         return
-    if args.train_backend != "megatron":
+    if args.train_backend not in ("megatron", "fsdp"):
         raise ValueError(
-            f"--multimodal-token-space-processing supports the Megatron backend only, not {args.train_backend}: "
-            "the other trainers never consume the rebuilt media features."
+            f"--multimodal-token-space-processing supports the Megatron and FSDP backends only, not "
+            f"{args.train_backend}: the other trainers never consume the rebuilt media features."
         )
     if not sglang.actor_value("enable_token_space_processor"):
         raise ValueError(
@@ -2647,8 +2647,11 @@ def validate_trie_packing_args(args) -> None:
         )
     if args.balance_by_flops:
         raise ValueError(f"{option} is incompatible with: --balance-by-flops")
-    if args.multimodal_keys is not None:
-        raise ValueError(f"{option} is incompatible with: --multimodal-keys")
+    if args.multimodal_keys is not None and not args.multimodal_token_space_processing:
+        raise ValueError(
+            f"{option} takes each sample's images and videos from the trainer's token-space processor, one item at "
+            "a time: with --multimodal-keys it requires --multimodal-token-space-processing"
+        )
     if args.use_rollout_routing_replay and args.use_output_store:
         raise ValueError(f"{option} needs inline routing for replay and cannot use --use-output-store")
 

@@ -8,6 +8,7 @@ import torch.distributed as dist
 
 from miles.backends.fsdp_utils import checkpoint
 from miles.backends.fsdp_utils.adaptations import routing_replay
+from miles.backends.fsdp_utils.adaptations.packing import keep_packing_kwargs_out_of_vision
 from miles.backends.fsdp_utils.adaptations.trie_attention import (
     FLASH_ATTN_MODULES,
     TrieAttentionArgs,
@@ -244,6 +245,8 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         self.arch_adapter.patch_model(model, self.args)
         self.hub_kernels.bind(model)
+        if self.args.trie_packing:
+            keep_packing_kwargs_out_of_vision(model)
         if keep_fp32_master:
             model = apply_fp32_master(model, self.precision_policy.sync_dtype_resolver)
         return model
@@ -460,6 +463,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
                 "miles_trie_attn_args": TrieAttentionArgs(batch["trie_layout"], batch["tokens"].device),
                 # only the rows that predict a response, back to back (response_only_logits)
                 "logits_to_keep": batch["logits_to_keep"],
+                **(batch.get("multimodal_train_inputs") or {}),
             }
         model_args = {
             "input_ids": batch["tokens"],

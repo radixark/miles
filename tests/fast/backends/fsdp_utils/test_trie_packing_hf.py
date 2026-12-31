@@ -7,24 +7,30 @@ windows, and response-only logits. ``tests/fast-gpu/test_fsdp_trie_packing.py`` 
 
 import random
 import sys
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
 import torch
 from tests.fast.backends.fsdp_utils.reference_flash_attn import flash_attn_varlen_func, use_reference_flash_attn_4
-from transformers import Glm4MoeLiteConfig, Qwen3Config, Qwen3MoeConfig
+from transformers import Glm4MoeLiteConfig, Qwen3Config, Qwen3MoeConfig, Qwen3VLConfig
 from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteForCausalLM
 from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeForCausalLM
+from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLForConditionalGeneration
 
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
 from miles.backends.fsdp_utils.adaptations import routing_replay, trie_attention
+from miles.backends.fsdp_utils.adaptations.packing import keep_packing_kwargs_out_of_vision
 from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
 from miles.backends.fsdp_utils.adaptations.trie_attention import register_trie_attention, trie_attn_implementation
 from miles.backends.fsdp_utils.adaptations.trie_gather import trie_chains
 from miles.backends.training_utils.data import context_parallel
 from miles.backends.training_utils.data import rollout as data_utils
-from miles.backends.training_utils.data.trie_batch import trie_sample_fields
+from miles.backends.training_utils.data import token_space_media_process
+from miles.backends.training_utils.data.token_space_media_process import resolved_multimodal_train_inputs
+from miles.backends.training_utils.data.trie_batch import trie_row_layout, trie_sample_fields
+from miles.backends.training_utils.data.trie_packing import MediaItem
 from miles.backends.training_utils.replay import data as replay_data
 from miles.utils.replay_base import routing_replay_manager
 
@@ -123,6 +129,8 @@ def _log_probs(logits, targets):
 def _solo(model, samples) -> torch.Tensor:
     model.set_attn_implementation("sdpa")
     out = []
+    multimodal = samples.get("multimodal_train_inputs")
+    media = [None] * len(samples["tokens"]) if multimodal is None else resolved_multimodal_train_inputs(multimodal)
     for index, total in enumerate(samples["total_lengths"]):
         tokens, response = samples["tokens"][index], samples["response_lengths"][index]
         positions = torch.arange(total)[None]
@@ -130,6 +138,7 @@ def _solo(model, samples) -> torch.Tensor:
             input_ids=tokens[None],
             position_ids=positions,
             use_cache=False,
+            **(media[index] or {}),
         ).logits
         out.append(_log_probs(logits[0, total - response - 1 : total - 1], tokens[-response:]))
     return torch.cat(out)
@@ -144,6 +153,8 @@ def _trie_iterator(rollout, micro_batch_indices=None) -> data_utils.DataIterator
 def _trie(model, samples, iterator=None) -> torch.Tensor:
     model.set_attn_implementation(trie_attn_implementation(model.config, "sdpa"))
     keys = ["tokens", "loss_masks", "total_lengths", "response_lengths"]
+    if "multimodal_train_inputs" in samples:
+        keys.append("multimodal_train_inputs")
     batch = data_utils.get_batch(
         iterator or _trie_iterator(samples),
         keys,
@@ -298,3 +309,185 @@ def test_rollout_routing_replay_on_a_trie_row_matches_each_sample_alone(
     for name, parameter in model.named_parameters():
         if name in solo_grads:
             torch.testing.assert_close(parameter.grad, solo_grads[name], rtol=1e-4, atol=1e-6, msg=name)
+
+
+_IMAGE, _VISION_START, _VISION_END, _VIDEO = _VOCAB - 1, _VOCAB - 2, _VOCAB - 3, _VOCAB - 4
+_IMAGE_GRID = (1, 4, 4)  # 16 patch rows, 4 placeholder tokens after the 2x2 merge
+_VIDEO_GRID = (2, 4, 4)  # two frames of 4 placeholder tokens
+
+
+def _tiny_vl_model():
+    torch.manual_seed(0)
+    config = Qwen3VLConfig(
+        text_config=dict(
+            vocab_size=_VOCAB,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            # FA4's backward is wrong at head dim 16, which trie attention refuses (trie_attention._KEY_TILES)
+            head_dim=32,
+            rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "mrope_section": [8, 4, 4]},
+        ),
+        vision_config=dict(
+            depth=2,
+            hidden_size=32,
+            intermediate_size=64,
+            num_heads=2,
+            patch_size=4,
+            temporal_patch_size=2,
+            spatial_merge_size=2,
+            out_hidden_size=64,
+            deepstack_visual_indexes=[0],
+        ),
+        image_token_id=_IMAGE,
+        video_token_id=_VIDEO,
+        vision_start_token_id=_VISION_START,
+        vision_end_token_id=_VISION_END,
+    )
+    model = Qwen3VLForConditionalGeneration._from_config(config, attn_implementation="sdpa")
+    keep_packing_kwargs_out_of_vision(model)
+    return model
+
+
+def _vl_samples(device: torch.device | str = "cpu") -> dict:
+    """Prompts that differ only in their image must not share it, even where their images straddle the end of
+    the prompt; two images are each shared, and an image and a video, whose frames text separates, sit in
+    responses."""
+    rng = random.Random(4)
+    text = lambda length: [rng.randrange(1, _VOCAB - 8) for _ in range(length)]  # noqa: E731
+    image = lambda: torch.randn(16, 3 * 2 * 4 * 4)  # noqa: E731
+    shown, other, answered = image(), image(), image()
+    placeholder = [_VISION_START] + [_IMAGE] * 4 + [_VISION_END]
+    system, question = text(12), text(3)
+    prompts = [
+        (system + placeholder + question, [shown]),
+        (system + placeholder + question, [shown]),
+        (system + placeholder + question, [other]),
+        (system + placeholder + question, [other]),
+        (system + placeholder[:-2], [shown]),  # the prompt ends inside its image
+        (system + placeholder[:-2], [other]),
+    ]
+    frame = [_VISION_START] + [_VIDEO] * 4 + [_VISION_END]
+    tokens, total_lengths, response_lengths, multimodal = [], [], [], []
+    for index, (prompt, images) in enumerate(prompts):
+        response = text(3) + (placeholder + text(2) if index == 1 else text(2))
+        if index == 3:
+            response = text(2) + frame + text(1) + frame + text(2)
+        if index >= 4:
+            response = [_IMAGE, _VISION_END] + text(4)
+        images = images + ([answered] if index == 1 else [])
+        tokens.append(torch.tensor(prompt + response))
+        total_lengths.append(len(prompt) + len(response))
+        response_lengths.append(len(response))
+        videos = [torch.randn(32, 96)] if index == 3 else []
+        # on the device, as the token-space build moves them
+        inputs = {name: value.to(device) for name, value in _merged(images, videos).items()}
+        multimodal.append(_rebuilt(inputs, _media_items(tokens[-1], inputs, images, videos)))
+    return {
+        "tokens": tokens,
+        "loss_masks": [torch.ones(length, dtype=torch.int) for length in response_lengths],
+        "total_lengths": total_lengths,
+        "response_lengths": response_lengths,
+        "multimodal_train_inputs": multimodal,
+    }
+
+
+def _rebuilt(inputs: dict[str, torch.Tensor], items: list[MediaItem]) -> Future:
+    """A sample's finished token-space build, as prepare_rollout_data leaves it in multimodal_train_inputs: its
+    processor tensors, and its items for trie packing."""
+    build = Future()
+    build.set_result(token_space_media_process._SampleBuild(inputs, None, items))
+    return build
+
+
+def _merged(images: list[torch.Tensor], videos: list[torch.Tensor]) -> dict[str, torch.Tensor]:
+    """A sample's processor tensors, its images' and videos' merged as a Qwen-VL processor merges them."""
+    merged = {"pixel_values": torch.cat(images), "image_grid_thw": torch.tensor([_IMAGE_GRID] * len(images))}
+    if videos:
+        merged |= {
+            "pixel_values_videos": torch.cat(videos),
+            "video_grid_thw": torch.tensor([_VIDEO_GRID] * len(videos)),
+        }
+    return merged
+
+
+def _media_items(
+    tokens: torch.Tensor, inputs: dict[str, torch.Tensor], images: list[torch.Tensor], videos: list[torch.Tensor]
+) -> list[MediaItem]:
+    """The sample's items as the trainer's token-space processor builds them: each image and video takes the next
+    run of its placeholders (4 and 8 here) and its rows of the sample's processor tensors ``inputs``."""
+    items = []
+    for placeholder, kind_items, keys in (
+        (_IMAGE, images, ("pixel_values", "image_grid_thw")),
+        (_VIDEO, videos, ("pixel_values_videos", "video_grid_thw")),
+    ):
+        if not kind_items:
+            continue
+        positions = (tokens == placeholder).nonzero().squeeze(1)
+        start = 0
+        for index, (item_positions, patches) in enumerate(
+            zip(positions.split(len(positions) // len(kind_items)), kind_items, strict=True)
+        ):
+            rows = {keys[0]: (start, start + len(patches)), keys[1]: (index, index + 1)}
+            items.append(MediaItem.from_rows(placeholder, _runs(item_positions), rows, inputs))
+            start += len(patches)
+    return items
+
+
+def _runs(indices: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """The runs of consecutive ``indices``, half-open, as SGLang spans an item's placeholders."""
+    breaks = [0, *((indices.diff() != 1).nonzero().squeeze(1) + 1).tolist(), len(indices)]
+    return tuple(
+        (int(indices[first]), int(indices[last - 1]) + 1) for first, last in zip(breaks[:-1], breaks[1:], strict=True)
+    )
+
+
+def test_images_merge_on_content_and_each_is_fed_once(cpu_trie):
+    model = _tiny_vl_model()
+    samples = _vl_samples()
+
+    model.zero_grad()
+    solo = _solo(model, samples)
+    solo.sum().backward()
+    solo_grads = {
+        name: parameter.grad.clone() for name, parameter in model.named_parameters() if parameter.grad is not None
+    }
+    model.zero_grad()
+    trie = _trie(model, samples)
+    trie.sum().backward()
+
+    torch.testing.assert_close(trie, solo, rtol=0, atol=1e-5)
+    for name, parameter in model.named_parameters():
+        if name in solo_grads:
+            torch.testing.assert_close(parameter.grad, solo_grads[name], rtol=1e-4, atol=1e-5, msg=name)
+
+
+def test_routing_replay_lays_a_row_with_images_out_as_get_batch_does(cpu_trie, rollout_routing_replay, monkeypatch):
+    """The replay fill lays out each micro-batch's row itself, ahead of get_batch: laid out either way, the row must
+    hold the same media."""
+    samples = _vl_samples()
+    routes = [torch.zeros(len(tokens) - 1, 1, 1, dtype=torch.long) for tokens in samples["tokens"]]
+    rollout_data = samples | {"rollout_routed_experts": routes}
+    iterator = _trie_iterator(rollout_data)
+    replayed = []
+
+    def recorded_trie_row_layout(micro_batch, *, pad_multiple):
+        replayed.append(trie_row_layout(micro_batch, pad_multiple=pad_multiple))
+        return replayed[-1]
+
+    monkeypatch.setattr(replay_data, "trie_row_layout", recorded_trie_row_layout)
+    args = SimpleNamespace(
+        use_rollout_routing_replay=True,
+        qkv_format="thd",
+        allgather_cp=False,
+        data_pad_size_multiplier=8,
+        train_backend="fsdp",
+        save_debug_train_data=None,
+        trie_packing=True,
+    )
+    routing_replay.attach(args, [iterator], [1], rollout_data)
+    routing_replay_manager.wait_filled(0)
+    batch = data_utils.get_batch(iterator, list(samples), pad_multiplier=8, qkv_format="thd", trie_packing=True)
+    torch.testing.assert_close(replayed[0].tokens, batch["trie_layout"].tokens)
