@@ -101,12 +101,17 @@ def get_param_name_remap(config_path: str, weight_map: dict[str, str]) -> Callab
         config = json.load(config_file)
     if "DeepseekV4ForCausalLM" in config.get("architectures", []) and "embed.weight" in weight_map:
         # The model-specific mapper depends on SGLang's optional runtime dependencies.
-        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+        try:  # sglang-miles on v1.0.1 moved the name map out of the model class
+            from sglang.srt.model_loader.deepseek_v4_names import remap_weight_name_to_dpsk_hf_format
+        except ImportError:
+            from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
+            remap_weight_name_to_dpsk_hf_format = DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format
 
         # Native mtp.0.* tensors belong to SGLang's extra layer after the decoder;
         # is_nextn leaves ordinary decoder names on the same mapping path.
         return partial(
-            DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format,
+            remap_weight_name_to_dpsk_hf_format,
             is_nextn=True,
             num_hidden_layers=config["num_hidden_layers"],
         )

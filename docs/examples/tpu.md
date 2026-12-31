@@ -69,3 +69,6 @@ their mean accuracy.
 | mean response length (tokens) | 3,434 | 3,691 |
 
 Synchronous and fully async GRPO reach the same accuracy: AIME 2024 roughly doubles, from 0.20-0.23 to about 0.48-0.49.
+
+See also [large_models.md](https://github.com/radixark/miles/blob/main/examples/tpu/large_models.md) for Qwen3-30B-A3B and Qwen3.8-27B GRPO runs, and [opd.md](https://github.com/radixark/miles/blob/main/examples/tpu/opd.md) for
+on-policy distillation on one TPU v7x host.
