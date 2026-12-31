@@ -761,13 +761,20 @@ async def start_update_weights(
     replay_checkpoint_dir = None
     deadline = time.monotonic() + args.update_weights_timeout if coordinator is not None else None
     publish_task: asyncio.Task[WeightUpdatePublishResult] | None = None
+    coordinator_allow_overlap = False
     run_in_background = False
     staged_for_coordinator = False
     try:
         if coordinator is not None:
-            attempt_context = coordinator.prepare_attempt_context(
-                info, allow_overlap=allow_overlap and args.check_weight_update_replay_dir is None
+            # In fully-async mode, try_get() advances the KV cache namespace as soon as
+            # start_update_weights() returns pending, before publish() pauses engines;
+            # in_place skips flush_cache(), so keep coordinated updates synchronous.
+            coordinator_allow_overlap = (
+                allow_overlap
+                and args.check_weight_update_replay_dir is None
+                and not (args.fully_async and args.pause_generation_mode == "in_place")
             )
+            attempt_context = coordinator.prepare_attempt_context(info, allow_overlap=coordinator_allow_overlap)
             info = replace(info, attempt_context=attempt_context)
         output: WeightUpdateOutput = await actor_model.update_weights(
             info=info, rollout_id=rollout_id, export_dir=export_dir
@@ -779,10 +786,8 @@ async def start_update_weights(
                     "Weight transfer protocol returned pending_publish_payload without an orchestrator coordinator"
                 )
             assert output.pending_weight_update and output.weight_version is not None and deadline is not None
-            run_in_background = (
-                allow_overlap
-                and args.check_weight_update_replay_dir is None
-                and coordinator.can_publish_in_background(output.pending_publish_payload)
+            run_in_background = coordinator_allow_overlap and coordinator.can_publish_in_background(
+                output.pending_publish_payload
             )
             publish_started = time.monotonic()
             publish_task = asyncio.create_task(

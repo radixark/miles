@@ -662,6 +662,47 @@ async def test_start_update_weights_coordinated_paths(tmp_path: Path, monkeypatc
     assert inf.end_update_weights.await_args.kwargs["replay_checkpoint_dir"] == str(replay_dir / "weight_v7")
     assert not (replay_dir / "weight_v7").exists()
 
+    # Fully-async + in_place skips flush_cache() while try_get() can advance the KV cache
+    # namespace before publish() pauses engines, so coordinated updates stay synchronous.
+    in_place_async_args = _base_orchestrator_args(fully_async=True, pause_generation_mode="in_place")
+    coord = _DummyCoordinator(can_bg=True)
+    actor, rx, inf = _mocks(
+        WeightUpdateOutput(
+            weight_version=7, failed_cell_ids=(), pending_weight_update=True, pending_publish_payload=staged
+        )
+    )
+    assert (
+        await start_update_weights(
+            in_place_async_args, actor, rx, inf, rollout_id=2, coordinator=coord, allow_overlap=True
+        )
+        is None
+    )
+    assert coord.prepared == [(info, False)]
+
+    # Non-in_place fully-async, non-fully-async in_place, and uncoordinated protocols
+    # (which pause before returning, e.g. delta) still return PendingWeightUpdate.
+    for case_args in (
+        _base_orchestrator_args(fully_async=True, pause_generation_mode="retract"),
+        _base_orchestrator_args(fully_async=False, pause_generation_mode="in_place"),
+    ):
+        coord = _DummyCoordinator(can_bg=True)
+        actor, rx, inf = _mocks(
+            WeightUpdateOutput(
+                weight_version=7, failed_cell_ids=(), pending_weight_update=True, pending_publish_payload=staged
+            )
+        )
+        pending = await start_update_weights(
+            case_args, actor, rx, inf, rollout_id=2, coordinator=coord, allow_overlap=True
+        )
+        assert isinstance(pending, PendingWeightUpdate)
+        assert coord.prepared == [(info, True)]
+        await pending.settle()
+
+    actor, rx, inf = _mocks(WeightUpdateOutput(weight_version=7, failed_cell_ids=(), pending_weight_update=True))
+    pending = await start_update_weights(in_place_async_args, actor, rx, inf, rollout_id=2, allow_overlap=True)
+    assert isinstance(pending, PendingWeightUpdate)
+    await pending.settle()
+
     # update_weights forwards coordinator with allow_overlap=False.
     coord = _DummyCoordinator(can_bg=True)
     actor, rx, inf = _mocks(
