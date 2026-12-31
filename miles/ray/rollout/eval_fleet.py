@@ -11,12 +11,14 @@ the eval fn's business, exactly as on the training engines.
 import asyncio
 import dataclasses
 import logging
+import uuid
 from argparse import Namespace
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.ray.specs.inference import inference_controller_worker_name
 from miles.rollout.checkpoint_eval import EvalSkip, retarget_args
 from miles.rollout.inference_rollout.inference_rollout_common import GenerateState
+from miles.router.backend import make_router_backend
 from miles.utils.args.component_rollout import InferenceRuntimeMutState
 from miles.utils.http_utils import wait_http_ok
 from miles.utils.workers.rpc.client.misc import ServerRestartedError
@@ -176,5 +178,7 @@ class InferenceControllerEvalFleet:
         await wait_http_ok(
             f"http://{self._srv.router_ip}:{self._srv.router_port}/generate",
             json_payload={"input_ids": [0], "sampling_params": {"max_new_tokens": 1, "temperature": 0}},
+            # a router that places requests by key rejects a request without one
+            headers=make_router_backend(self.args).routing_headers(uuid.uuid4().hex, self.args.sglang.models),
             timeout=timeout,
         )
