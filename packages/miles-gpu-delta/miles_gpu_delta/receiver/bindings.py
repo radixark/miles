@@ -33,6 +33,10 @@ _TORCH_DTYPES = {name: dtype for dtype, name in _DTYPES.items()}
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _EXPERT_RE = re.compile(r"(.+\.experts)\.(\d+)\.(gate|up|down)_proj\.(.+)")
 
+# Formats whose U8 UE8M0 scales SGLang serves as their exact FP32 values.
+_UE8M0_FP32_FORMATS = frozenset({"fp8-block128-ue8m0", "fp8-block32-ue8m0"})
+BLOCK32_FP8 = "fp8-block32-ue8m0"
+
 STATIC_CALIBRATION = "static activation calibration"
 REMOTE_EXPERT = "expert projection owned by another EP/TP rank"
 
@@ -81,7 +85,7 @@ class TensorBinding:
         if self.is_raw and (self.segments or len(self.storage) != 1):
             # prepare_raw_xor XORs one typed target with the payload on its device.
             raise ValueError(f"a raw-mask binding targets one typed tensor: {self.name}")
-        self.raw_ue8m0 = self.format == "fp8-block128-ue8m0" and self.dtype == "U8"
+        self.raw_ue8m0 = self.format in _UE8M0_FP32_FORMATS and self.dtype == "U8"
         full = all(
             start == 0 and stop == extent for (start, stop), extent in zip(self.slices, self.shape, strict=True)
         )
@@ -137,10 +141,12 @@ def prepare_raw_xor(items, derived_targets=()):
             and payload.numel() == binding._canonical_nbytes
             else binding.selected_bytes(payload).reshape(-1)
         )
-        if not binding.raw_ue8m0 and binding.torch_dtype == target.dtype and id(target) not in derived_targets:
+        # a canonical U8 shadow keeps the UE8M0 bytes themselves
+        ue8m0 = binding.raw_ue8m0 and target.dtype != torch.uint8
+        if not ue8m0 and binding.torch_dtype == target.dtype and id(target) not in derived_targets:
             prepared.append((target, mask, None))
         else:
-            key = binding.torch_dtype, target.dtype, binding.raw_ue8m0, target.device
+            key = binding.torch_dtype, target.dtype, ue8m0, target.device
             groups.setdefault(key, []).append((target, mask))
     for (canonical_dtype, target_dtype, ue8m0, _), members in groups.items():
         targets, masks = zip(*members, strict=True)
@@ -266,7 +272,10 @@ def _moe_binding(name, meta, layer, expert, projection, suffix, layout):
             format=meta["format"],
         )
     byte_suffix = suffix
-    if layout.format == "mxfp8" and suffix == "weight_scale_inv":
+    if suffix == "weight_scale_inv" and (
+        layout.format == "mxfp8" or (layout.format == "mxfp4" and meta.get("checkpoint_dtype") == "F8_E8M0")
+    ):
+        # an F8_E8M0 checkpoint scale reaches the MXFP4 kernel image as its own bytes; U8 codes would be cast
         byte_suffix = "weight_scale"
     elif layout.format == "mxfp4" and suffix == "weight_packed":
         byte_suffix = "weight"
@@ -436,8 +445,66 @@ def _require_unquantized(name, module):
         raise ValueError(f"unsupported dense delta quantization {quant_name}: {name}")
 
 
+def _require_block32_fp8(name, module):
+    """A dense linear serving the checkpoint's block-32 FP8 bytes and FP32 scale values untouched after load."""
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+    method = module.quant_method
+    if type(method) is not Fp8LinearMethod:
+        raise ValueError(f"unsupported block-32 FP8 quantization {type(method).__name__}: {name}")
+    rewrites = {
+        "block quantization": not method.block_quant or list(method.weight_block_size) != [32, 32],
+        "MXFP8 checkpoint": method.use_mxfp8,
+        "Marlin": method.use_marlin,
+        "MXFP8 view without a separate swizzled scale": _serves_mxfp8_view(module)
+        and not (
+            method.mxfp8_dense_backend.is_flashinfer_cutlass() or method.mxfp8_dense_backend.is_flashinfer_cutedsl()
+        ),
+        # config-access-exempt: SGLang sets these per platform at post-load only
+        "Hopper BF16 copy": getattr(module, "_block_fp8_bf16_weight", None) is not None,
+        "DeepGEMM MXFP8 input": getattr(module, "deepgemm_mxfp8_input", False),
+        "rewritten storage": module.weight.dtype != torch.float8_e4m3fn
+        or module.weight_scale_inv.dtype != torch.float32,
+    }
+    found = [reason for reason, present in rewrites.items() if present]
+    if found:
+        raise ValueError(f"unsupported block-32 FP8 serving path for {name}: {', '.join(found)}")
+
+
+def _serves_mxfp8_view(module):
+    return getattr(module, "block_fp8_mxfp8_ready", False)  # config-access-exempt: set only by the MXFP8 view.
+
+
+def _mxfp8_view_image(prefix, module):
+    """FlashInfer CUTLASS/CuTe DSL's swizzled UE8M0 scale of a block-32 FP8 linear served as MXFP8.
+
+    It reads the untouched FP8 weight and this image, which post-load derives from the FP32 block scales.
+    """
+    from flashinfer import block_scale_interleave
+    from sglang.srt.layers.quantization.fp8_utils import block_fp8_scale_to_mxfp8_e8m0
+
+    shape = tuple(module.weight.shape)
+
+    def compute(scale):
+        rows = block_fp8_scale_to_mxfp8_e8m0(scale, shape, [32, 32])
+        return (block_scale_interleave(rows).contiguous(),)
+
+    destination = module.weight_scale_inv_swizzled
+    return ComputedImage(f"{prefix}.weight_scale_inv_swizzled", (module.weight_scale_inv,), (destination,), compute)
+
+
+def _require_admitted_dense(name, meta, module):
+    if module is None:
+        # a receiver-owned canonical shadow
+        return
+    if meta.get("format") == BLOCK32_FP8:
+        _require_block32_fp8(name, module)
+    else:
+        _require_unquantized(name, module)
+
+
 def dense_target(name, meta, module, target, slices):
-    _require_unquantized(name, module)
+    _require_admitted_dense(name, meta, module)
     if tuple(target.shape) != tuple(stop - start for start, stop in slices):
         if hasattr(
             module, "shard_indices"
@@ -528,13 +595,17 @@ def _merged_partition(module):
     return rank, size, sizes
 
 
-def merged_column_target(param, module, shard, canonical_shape):
+def merged_column_target(param, module, shard, canonical_shape, block=1):
     """Mirror ``MergedColumnParallelLinear.weight_loader`` for one int shard; returns ``(live view, slices)``.
 
     Shard ``s`` fills local rows from ``sum(output_sizes[:s]) // tp`` with canonical rows
     ``[rank * width, (rank + 1) * width)`` of its own checkpoint tensor, ``width = output_sizes[s] // tp``.
+    ``block`` is the rows one canonical row covers: 32 for a block-32 FP8 projection's scales.
     """
     rank, size, sizes = _merged_partition(module)
+    if any(extent % (size * block) for extent in sizes):
+        raise ValueError("merged column blocks must divide their TP group")
+    sizes = [extent // block for extent in sizes]
     if type(shard) is not int or not 0 <= shard < len(sizes):
         raise ValueError(f"unsupported merged column shard: {shard!r}")
     dim = _output_dim(param)
@@ -705,6 +776,7 @@ class ParameterBindings:
         self.aliases = AliasGroups()
         self.shadows = shadows
         self.shadowed = {}  # canonical name -> its shadow; the layout fills them at the first prepare
+        self.computed = {}  # served module prefix -> image its loader computes from bound storage
 
     def module(self, name):
         """The served model's module ``name``; a canonical tensor that names no module is unclassified."""
@@ -730,7 +802,7 @@ class ParameterBindings:
         parameter that ``module`` owns.
         """
         _require_canonical_dtype(meta)
-        _require_unquantized(name, module)
+        _require_admitted_dense(name, meta, module)
         return _direct_binding(name, meta, view, [list(axis) for axis in slices])
 
     def bind(self, name, meta, target_name):
@@ -765,9 +837,15 @@ class ParameterBindings:
         target = self.params.get(target_name)
         if target is None:
             return self._bind_gate_up_shard(name, meta, target_name)
-        module = self.modules[target_name.rsplit(".", 1)[0]]
+        prefix = target_name.rsplit(".", 1)[0]
+        module = self.modules[prefix]
         target, slices = dense_target(name, meta, module, target, _full_slices(meta["shape"]))
+        self._add_mxfp8_view(prefix, meta, module)
         return _direct_binding(name, meta, target, slices, live_name=None if target_name == name else target_name)
+
+    def _add_mxfp8_view(self, prefix, meta, module):
+        if meta.get("format") == BLOCK32_FP8 and _serves_mxfp8_view(module) and prefix not in self.computed:
+            self.computed[prefix] = _mxfp8_view_image(prefix, module)
 
     def _bind_gate_up_shard(self, name, meta, target_name):
         """A gate or up projection the loader serves as one shard of a merged ``gate_up_proj``, declared fused."""
@@ -775,9 +853,12 @@ class ParameterBindings:
             candidate = target_name.replace(source_stem, "gate_up_proj")
             if source_stem not in target_name or ".experts." in target_name or candidate not in self.params:
                 continue
-            fused, module = self.params[candidate], self.modules[candidate.rsplit(".", 1)[0]]
-            _require_unquantized(name, module)
-            view, slices = merged_column_target(fused, module, shard, meta["shape"])
+            prefix = candidate.rsplit(".", 1)[0]
+            fused, module = self.params[candidate], self.modules[prefix]
+            _require_admitted_dense(name, meta, module)
+            self._add_mxfp8_view(prefix, meta, module)
+            block = 32 if meta.get("format") == BLOCK32_FP8 and candidate.endswith("weight_scale_inv") else 1
+            view, slices = merged_column_target(fused, module, shard, meta["shape"], block)
             binding = _direct_binding(name, meta, view, slices, live_name=candidate)
             self.aliases.declare(name, candidate, binding, fused)
             return binding

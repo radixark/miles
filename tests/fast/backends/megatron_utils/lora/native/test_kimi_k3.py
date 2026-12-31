@@ -453,13 +453,17 @@ def test_kda_o_proj_delta_stays_a_partial_sum(monkeypatch):
     torch.testing.assert_close(output, inputs @ (weight + scale * lora_b @ lora_a).t())
 
 
-def test_slots_wrap_every_dense_host_and_leave_the_grouped_experts_outside():
-    """The specs' own attach builds slot modules; the grouped experts have none, which a multi-LoRA attach refuses."""
+def test_slots_wrap_dense_shared_and_routed_expert_hosts(monkeypatch):
+    """The specs' own attach builds slot modules for dense, shared-expert, and grouped routed-expert hosts."""
+    from miles.backends.megatron_utils.lora.native.spec import moe as moe_spec
+
+    routed = []
+    monkeypatch.setattr(moe_spec, "install_expert_slot_routing", lambda mlp, ref: routed.append((mlp, ref)))
     model = _model(num_slots=3)
 
     multi_adapters = list(iter_multi_lora_adapters([model]))
     assert {len(multi_adapter.adapters) for multi_adapter in multi_adapters} == {3}
     blocks = {name.rsplit(".", 1)[0] for name, module in model.named_modules() if module in multi_adapters}
-    assert {"mla", "dense", "moe.shared_experts"} <= blocks, blocks
-    with pytest.raises(AssertionError, match="sit outside the slots"):
-        assert_every_adapter_slotted([model])
+    assert {"mla", "dense", "moe.shared_experts", "moe.experts"} <= blocks, blocks
+    assert routed == [(model.moe, model.moe.experts.lora_fc1_adapter)]
+    assert_every_adapter_slotted([model])

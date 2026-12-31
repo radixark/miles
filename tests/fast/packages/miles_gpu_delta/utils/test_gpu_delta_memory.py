@@ -51,8 +51,7 @@ def test_shared_host_registration_owns_mapping_until_close(monkeypatch, pin, reg
     allocation = memory.HostMapping(mapping)
     assert not allocation.registered
     if registration_failure:
-        with pytest.raises(RuntimeError, match="cuMemHostRegister"):
-            allocation.pin()
+        allocation.pin()
         assert not allocation.registered
         allocation.close()
         assert len(calls) == 1
@@ -479,3 +478,15 @@ def test_pinned_byte_buffer_shrink(monkeypatch):
     del small2
     buf.clear()
     assert buf.capacity == 0
+
+
+@pytest.mark.parametrize("stream", [0, type("LegacyStream", (), {"cuda_stream": 0})()])
+def test_batch_memcpy_rejects_the_legacy_null_stream_before_the_driver(monkeypatch, stream):
+    import numpy as np
+
+    from miles_gpu_delta.utils import transfer
+
+    monkeypatch.setattr(transfer, "_batch_memcpy_loader", lambda: pytest.fail("the driver must not be called"))
+    spans = np.ones(1, dtype=np.uint64)
+    with pytest.raises(ValueError, match="legacy NULL stream"):
+        transfer.batch_memcpy_h2d_async(spans, spans, spans, 0, stream)

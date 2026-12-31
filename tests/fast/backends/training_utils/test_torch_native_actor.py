@@ -14,6 +14,7 @@ from tests.fast.fixtures.fsync_recorder import record_fsyncs
 
 from miles.backends.training_utils.checkpoint.pending_save import PendingSave
 from miles.backends.training_utils.data.rollout import DataIterator
+from miles.backends.training_utils.metrics import log_utils
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState, set_parallel_state
 from miles.backends.training_utils.torch_native import actor as base_module
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
@@ -310,7 +311,9 @@ def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
         calculate_per_token_loss=True,
         use_sampling_support_replay=False,
         data_pad_size_multiplier=1,
+        response_only_logits=False,
         ci_test=False,
+        trie_packing=False,
     )
     samples = _local_samples(rank)
     rollout_data = {
@@ -787,8 +790,7 @@ def test_train_forwards_weight_updater_pop_metrics_to_perf_log(monkeypatch: pyte
     monkeypatch.setattr(base_module, "response_layout_type", lambda _args: SimpleNamespace(sample_device="cpu"))
     monkeypatch.setattr(base_module, "get_rollout_data", lambda **_kwargs: ({}, nullcontext()))
     monkeypatch.setattr(base_module, "routing_replay", SimpleNamespace(reset=lambda: None))
-    monkeypatch.setattr(base_module.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(base_module.perf, "log_perf_data_raw", lambda **kwargs: recorded.append(kwargs))
+    monkeypatch.setattr(base_module, "log_perf_data", lambda **kwargs: recorded.append(kwargs))
 
     actor.train(rollout_id=7, rollout_data_ref=None)
 
@@ -800,3 +802,37 @@ def test_train_forwards_weight_updater_pop_metrics_to_perf_log(monkeypatch: pyte
     actor.weight_updater = None
     actor.train(rollout_id=8, rollout_data_ref=None)
     assert recorded[1]["extra_metrics"] == {}
+
+
+@pytest.mark.parametrize(
+    ("global_rank", "is_metrics_rank"),
+    [(0, False), (3, True)],
+    ids=["rank0_non_metrics_rank", "nonzero_metrics_rank"],
+)
+def test_train_routes_perf_logging_through_is_metrics_rank(
+    monkeypatch: pytest.MonkeyPatch, global_rank: int, is_metrics_rank: bool
+) -> None:
+    """`TorchNativeTrainRayActor.train()` gates perf logging on `is_metrics_rank`, not global rank 0."""
+    actor = _Provider()
+    actor._before_train = lambda: None
+    actor._train_core = lambda **_kwargs: None
+    actor.output_store = None
+    actor.token_space_processor = None
+    actor.weight_updater = None
+
+    recorded: list[dict] = []
+
+    monkeypatch.setattr(TorchNativeTrainRayActor, "train_parallel_config", None)
+    monkeypatch.setattr(base_module, "inverse_timer", _noop_timer)
+    monkeypatch.setattr(base_module, "timer", _noop_timer)
+    monkeypatch.setattr(base_module, "response_layout_type", lambda _args: SimpleNamespace(sample_device="cpu"))
+    monkeypatch.setattr(base_module, "get_rollout_data", lambda **_kwargs: ({}, nullcontext()))
+    monkeypatch.setattr(base_module, "routing_replay", SimpleNamespace(reset=lambda: None))
+    monkeypatch.setattr(base_module.dist, "get_rank", lambda: global_rank)
+    monkeypatch.setattr(log_utils, "get_parallel_state", lambda: SimpleNamespace(is_metrics_rank=is_metrics_rank))
+    monkeypatch.setattr(log_utils.perf, "log_perf_data_raw", lambda **kwargs: recorded.append(kwargs))
+
+    actor.train(rollout_id=7, rollout_data_ref=None)
+
+    assert len(recorded) == 1
+    assert recorded[0]["is_primary_rank"] is is_metrics_rank

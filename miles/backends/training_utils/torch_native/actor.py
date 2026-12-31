@@ -27,11 +27,12 @@ from miles.backends.training_utils.loss.objective import (
     count_loss_tokens,
     loss_function,
 )
-from miles.backends.training_utils.metrics import perf, train_dump
+from miles.backends.training_utils.metrics import train_dump
 from miles.backends.training_utils.metrics.checks import check_grad_norm
 from miles.backends.training_utils.metrics.log_utils import (
     aggregate_forward_results,
     aggregate_train_losses,
+    log_perf_data,
     log_rollout_data,
     log_train_step,
     train_rollout_logprob_abs_diffs,
@@ -112,11 +113,15 @@ class TorchNativeTrainRayActor(TrainRayActor):
     @property
     def train_parallel_config(self) -> TrainParallelConfig:
         state = get_parallel_state()
+        # Uninitialized actors and minimal debug test namespaces may omit args or trie_packing.
+        args = getattr(self, "args", None)  # config-access-exempt: tests may query before init()
+        trie_packing = getattr(args, "trie_packing", False)  # config-access-exempt: minimal test namespaces omit it
         # Rollout packing cannot enforce fixed shapes, a fixed PP microbatch count or a sequence cap.
         return state.train_parallel_config(
             supports_precomputed_schedule=platforms.current_platform.dynamic_shapes
             and state.pp.size == 1
-            and self.max_samples_per_microbatch is None
+            and self.max_samples_per_microbatch is None,
+            share_prefix_min_tokens=1 if trie_packing else 0,
         )
 
     def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
@@ -267,13 +272,12 @@ class TorchNativeTrainRayActor(TrainRayActor):
                     # Before the shard is released, on failure too: the replay fills still read it.
                     routing_replay.reset()
 
-        perf.log_perf_data_raw(
+        log_perf_data(
             rollout_id=rollout_id,
             args=self.args,
-            is_primary_rank=dist.get_rank() == 0,
             compute_total_fwd_flops=self._fwd_tflops,
-            extra_metrics=self.weight_updater.pop_metrics() if self.weight_updater is not None else {},
             compute_total_train_flops=self._train_tflops,
+            extra_metrics=self.weight_updater.pop_metrics() if self.weight_updater is not None else {},
         )
         self._heartbeat.bump()
         return TrainStepOutput(outcome=TrainStepOutcome.NORMAL)
@@ -464,6 +468,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
                 self.args.data_pad_size_multiplier,
                 self.args.qkv_format,
                 get_position_ids=True,
+                response_only_logits=self.args.response_only_logits,
+                trie_packing=self.args.trie_packing,
             )
 
     @timer
