@@ -182,3 +182,38 @@ class TestFSDPTrainParallelConfigWiring:
         monkeypatch.setattr(base_module.platforms.current_platform, "dynamic_shapes", dynamic_shapes)
         fsdp_debug_actor.max_samples_per_microbatch = sequence_cap
         assert not fsdp_debug_actor.train_parallel_config.supports_precomputed_schedule
+
+    @pytest.mark.parametrize(
+        ("use_dynamic", "balance_by_flops", "trie_packing", "sequence_cap", "pp_size", "expected"),
+        [
+            (True, False, False, None, 1, True),
+            (False, False, False, None, 1, False),
+            (True, True, False, None, 1, False),
+            (True, False, True, None, 1, False),
+            (True, False, False, 8, 1, False),
+            (True, False, False, None, 2, False),
+        ],
+    )
+    def test_fixed_shape_precomputed_schedule_gating(
+        self,
+        fsdp_three_rank_state,
+        fsdp_debug_actor,
+        monkeypatch,
+        use_dynamic,
+        balance_by_flops,
+        trie_packing,
+        sequence_cap,
+        pp_size,
+        expected,
+    ):
+        if pp_size > 1:
+            fsdp_three_rank_state.pp = fsdp_three_rank_state.intra_dp
+        monkeypatch.setattr(base_module, "get_parallel_state", lambda: fsdp_three_rank_state)
+        monkeypatch.setattr(base_module.platforms.current_platform, "dynamic_shapes", False)
+        fsdp_debug_actor.args = SimpleNamespace(
+            use_dynamic_batch_size=use_dynamic,
+            balance_by_flops=balance_by_flops,
+            trie_packing=trie_packing,
+        )
+        fsdp_debug_actor.max_samples_per_microbatch = sequence_cap
+        assert fsdp_debug_actor.train_parallel_config.supports_precomputed_schedule is expected
