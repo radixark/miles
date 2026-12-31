@@ -70,6 +70,11 @@ class ProcessStart(TypedDict):
     gpus: list[int]  # physical GPU indices on the node held by this process
 
 
+class ParallelRank(TypedDict):
+    rank: int
+    size: int
+
+
 class TrajectoryEvent(TypedDict):
     ts: float
     kind: str  # attempt_start, gen_start, gen_end, tool_start, tool_end, attempt_end
@@ -180,6 +185,10 @@ class Observer:
 
     def engine_topology(self, engines: list[EngineInfo]) -> None: ...
 
+    def parallel_layout(self, layout: dict[str, ParallelRank]) -> None:
+        """A training process's place in each parallel dimension ("dp", "cp", "tp", "pp", "ep", "etp"),
+        reported each time its backend sets the layout; the latest report holds."""
+
     def data_buffer(self, length: int) -> None: ...
 
     def sandbox_report(self, report: SandboxReport) -> None: ...
@@ -254,6 +263,9 @@ class Observers(metaclass=SingletonMeta):
 
     def engine_topology(self, engines: list[EngineInfo]) -> None:
         self._each("engine_topology", engines)
+
+    def parallel_layout(self, layout: dict[str, ParallelRank]) -> None:
+        self._each("parallel_layout", layout)
 
     def data_buffer(self, length: int) -> None:
         self._each("data_buffer", length)
