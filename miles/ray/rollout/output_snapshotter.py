@@ -6,6 +6,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import numpy
+
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.output_store.dropped import record_dropped_samples, regenerated_on_restore, store_refs_of
 from miles.utils.simple_checkpointer import load_simple_checkpoint, save_simple_checkpoint
@@ -29,7 +31,7 @@ class _RolloutExecutorOutputSnapshotter:
             "a replayed batch must not be captured again"
         )
 
-        self._snapshots[key] = copy.deepcopy(
+        self._snapshots[key] = _copy_entry(
             _OutputSnapshotEntry(data=data, metadata=metadata, phase=_OutputSnapshotPhase.CAPTURED)
         )
         captured = [one for one, entry in self._snapshots.items() if entry.phase is _OutputSnapshotPhase.CAPTURED]
@@ -57,7 +59,7 @@ class _RolloutExecutorOutputSnapshotter:
         ), f"rollout {rollout_id} of trainer model {trainer_model_id} was already replayed"
 
         self._snapshots[key] = replace(entry, phase=_OutputSnapshotPhase.REPLAYED)
-        return copy.deepcopy(entry)
+        return _copy_entry(entry)
 
     def discard_completed(self, *, completed_rollout_ids: dict[str | None, int]) -> None:
         self._snapshots = {
@@ -125,3 +127,16 @@ class _OutputSnapshotEntry:
     data: list[Sample]
     metadata: dict[str, Any]
     phase: _OutputSnapshotPhase
+
+
+def _copy_entry(entry: _OutputSnapshotEntry) -> _OutputSnapshotEntry:
+    """``copy.deepcopy``, but it shares numpy arrays, which nothing writes in place, and copies each list of numbers in
+    one step. Routing arrays dominate a long-context batch's size, and per-token lists the time to copy it."""
+    memo: dict[int, Any] = {}
+    for sample in entry.data:
+        for value in vars(sample).values():
+            if isinstance(value, numpy.ndarray):
+                memo[id(value)] = value
+            elif type(value) is list and {int, float}.issuperset(map(type, value)):
+                memo[id(value)] = value.copy()
+    return copy.deepcopy(entry, memo)
