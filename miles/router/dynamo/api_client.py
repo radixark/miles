@@ -107,10 +107,10 @@ async def _sse_events(chunks: AsyncIterable[bytes], *, max_event_bytes: int) -> 
         raise RetryableGenerateError("incomplete SSE event")
 
 
-async def post_generate(args, url: str, payload: dict, *, headers=None) -> dict:
+async def post_generate(args, url: str, payload: dict, *, headers=None, split_logprobs: bool = False) -> dict:
     config = args.dynamo_config
     if config is None:
-        return await post(url, payload, headers=headers)
+        return await post(url, payload, headers=headers, split_logprobs=split_logprobs)
     # Native incremental aborts echo only the last output ID; cumulative logprobs restore the full result.
     if payload.get("return_logprob") is not True:
         raise GenerateProtocolError("Dynamo native generation requires return_logprob=True for cumulative aborts")

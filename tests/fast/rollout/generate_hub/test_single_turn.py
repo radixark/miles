@@ -201,8 +201,9 @@ class TestEndpointRouting:
         requested_urls: list[str] = []
 
         async def fake_post(
-            url: str, payload: dict[str, object], headers: dict[str, str] | None = None
+            url: str, payload: dict[str, object], headers: dict[str, str] | None = None, *, split_logprobs: bool
         ) -> dict[str, object]:
+            assert split_logprobs
             requested_urls.append(url)
             return {"text": "", "meta_info": {"finish_reason": {"type": "stop"}}}
 

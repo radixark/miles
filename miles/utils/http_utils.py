@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import inspect
 import ipaddress
 import json
@@ -9,9 +10,11 @@ import os
 import random
 import socket
 import subprocess
+import threading
 import time
 import urllib.parse
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -31,6 +34,7 @@ NO_RETRY_HEADER = "x-should-retry"
 _CONNECT_ATTEMPT_TIMEOUT_SECONDS = 1.0
 _CONNECT_RETRY_INTERVAL_SECONDS = 0.5
 _LARGE_JSON_DECODE_THRESHOLD_BYTES = 65536
+_GENERATE_DECODE_LOCK = threading.RLock()
 _ROLLOUT_JSON_SERIALIZE = partial(json.dumps, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 # Keep large fields and gateway metadata readable so _post can see x-should-retry.
 # aiohttp added the separate 128-header limit and max_headers option in 3.13.4.
@@ -569,9 +573,70 @@ def _decode_response_json(response):
         return response.text
 
 
+@dataclass(frozen=True)
+class _FlatTokenLogprobs:
+    token_ids: list[int]
+    logprobs: list[float]
+
+    def __len__(self) -> int:
+        # Top-k and weight-version metadata both use the sampled token count.
+        return len(self.token_ids)
+
+
+def split_output_token_logprobs(meta_info: dict) -> tuple[list[int], list[float]]:
+    """Read either pre-split /generate logprobs or the original rows (including streamed replies)."""
+    rows = meta_info.get("output_token_logprobs")
+    if isinstance(rows, _FlatTokenLogprobs):
+        return rows.token_ids, rows.logprobs
+    if not rows:
+        return [], []
+    return [row[1] for row in rows], [row[0] for row in rows]
+
+
+def _decode_and_split_logprobs(response):
+    output = _decode_response_json(response)
+    meta = output.get("meta_info") if isinstance(output, dict) else None
+    if isinstance(meta, dict) and meta.get("output_token_logprobs") is not None:
+        try:
+            meta["output_token_logprobs"] = _FlatTokenLogprobs(*split_output_token_logprobs(meta))
+        except (IndexError, KeyError, TypeError) as exc:
+            # A malformed row must not cause _post to replay a completed generation.
+            raise ResponseDecodeError("Malformed output_token_logprobs") from exc
+    return output
+
+
+def _decode_generate_response(response):
+    """Drop the transient per-token lists before automatic collection resumes."""
+    if len(response.content) < _LARGE_JSON_DECODE_THRESHOLD_BYTES:
+        return _decode_and_split_logprobs(response)
+
+    # GC state is interpreter-wide. Serialize large decodes across loop threads and
+    # keep all I/O, including retry backoff, outside this synchronous section.
+    with _GENERATE_DECODE_LOCK:
+        was_enabled = gc.isenabled()
+        if was_enabled:
+            gc.disable()
+        try:
+            return _decode_and_split_logprobs(response)
+        finally:
+            if was_enabled:
+                gc.enable()
+
+
 async def _post(
-    client, url, payload, max_retries=60, action="post", headers=None, response_decoder=None, response_timeout=None
+    client,
+    url,
+    payload,
+    max_retries=60,
+    action="post",
+    headers=None,
+    response_decoder=None,
+    response_timeout=None,
+    *,
+    split_logprobs: bool = False,
 ):
+    if split_logprobs and (action != "post" or response_decoder is not None):
+        raise ResponseDecodeError("split_logprobs requires a buffered POST")
     if response_decoder is not None and action != "post":
         raise ResponseDecodeError("response_decoder supports only action='post'")
     retry_count = 0
@@ -595,7 +660,7 @@ async def _post(
                     url, json=payload or {}, headers=headers
                 )  # config-access-exempt: attribute selected at runtime from action
             response.raise_for_status()
-            output = _decode_response_json(response)
+            output = _decode_generate_response(response) if split_logprobs else _decode_response_json(response)
         except Exception as e:
             if isinstance(e, ResponseDecodeError) and not e.retryable:
                 raise
@@ -769,6 +834,7 @@ def _init_ray_distributed_post(args):
             headers=None,
             response_decoder=None,
             response_timeout=None,
+            split_logprobs: bool = False,
         ):
             return await _post(
                 self._client,
@@ -779,6 +845,7 @@ def _init_ray_distributed_post(args):
                 headers=headers,
                 response_decoder=response_decoder,
                 response_timeout=response_timeout,
+                split_logprobs=split_logprobs,
             )
 
     # Create actors per node
@@ -850,8 +917,17 @@ async def close_rollout_clients() -> None:
 
 # TODO may generalize the name since it now contains http DELETE/GET etc (with retries and remote-execution)
 async def post(
-    url, payload, max_retries=60, action="post", headers=None, response_decoder=None, response_timeout=None
+    url,
+    payload,
+    max_retries=60,
+    action="post",
+    headers=None,
+    response_decoder=None,
+    response_timeout=None,
+    *,
+    split_logprobs: bool = False,
 ):
+    """Opt in to split_logprobs only for /generate callers using split_output_token_logprobs."""
     # If distributed mode is enabled and actors exist, dispatch via Ray.
     if _distributed_post_enabled and _post_actors:
         try:
@@ -865,6 +941,7 @@ async def post(
                     headers=headers,
                     response_decoder=response_decoder,
                     response_timeout=response_timeout,
+                    split_logprobs=split_logprobs,
                 )
         except ResponseDecodeError:
             # A completed decoder failure is not an actor outage; do not replay it locally.
@@ -887,6 +964,7 @@ async def post(
         headers=headers,
         response_decoder=response_decoder,
         response_timeout=response_timeout,
+        split_logprobs=split_logprobs,
     )
 
 

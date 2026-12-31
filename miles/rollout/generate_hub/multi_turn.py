@@ -69,7 +69,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
 
         gen_t0 = time.time()
         headers = compute_routing_headers(args, sample)
-        output = await post_generate(args, url, payload, headers=headers)
+        output = await post_generate(args, url, payload, headers=headers, split_logprobs=True)
         sink = None if input.evaluation else TrajectoryLifecycle().sink
         if sink is not None:
             tokens = output.get("meta_info", {}).get("completion_tokens", "")
