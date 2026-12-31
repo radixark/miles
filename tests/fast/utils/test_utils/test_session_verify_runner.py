@@ -92,7 +92,7 @@ def test_namespace_to_train_args_runs_one_rollout_step_per_kind_in_file_order(
 
 
 def test_namespace_to_train_args_batches_dynamically_only_with_the_compaction_rollout():
-    """Static micro-batches fail when a compaction session's sample count does not divide across the ranks."""
+    """Static micro-batches fail when the compaction step's sample count does not divide across the ranks."""
     assert "--use-dynamic-batch-size" in _build_args(use_session_server="v2")
     assert "--use-dynamic-batch-size" not in _build_args(use_session_server="v1")
 

@@ -918,7 +918,8 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
       rollout, in order; an unfinished one carries the probes up to the step it
       stopped at.  Without a metrics sidecar an unfinished sample fails here
       (with one, the runner gates how many there are across the run).
-    - A compaction session's samples must train each generation exactly once.
+    - A compaction session's samples must train each generation exactly once;
+      a session of any other rollout is one conversation and yields one sample.
     - Without a metrics sidecar, at least one normal sample must have answered
       a tool call (with one, the runner checks this across the run).
     """
@@ -946,6 +947,9 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         # The random reward model scores every sample on its own, but one session's samples must share a reward.
         for sample in samples:
             sample.reward = 0.0
+    elif len(samples) > 1:
+        leaves = [sample.metadata.get("leaf") for sample in samples]
+        _fail_sample(f"Session multi-role e2e: a {kind} session split into {len(samples)} samples: {leaves}")
     _verify_tito_samples(samples, kind=kind, cut_kind=input.sample.metadata.get(SESSION_VERIFY_CUT_KIND_KEY))
 
     steps = {

@@ -20,6 +20,7 @@ from miles.utils.test_utils.session_compaction import (
     ANSWERS_REQUEST_TEXT,
     QUESTIONS_REQUEST_TEXT,
     SUMMARY_REQUEST_TEXT,
+    find_training_problems,
 )
 from miles.utils.test_utils.session_verify_agent import (
     INITIAL_USER_PROMPT,
@@ -208,3 +209,31 @@ def test_compaction_rollout_rejects_a_replaced_generation_in_the_samples(run_com
 
     [error] = errors
     assert "the sample of leaf 2 keeps replaced generations [2]" in error
+
+
+_FULL_LOSS_MASK = [1, 1, 1, 0, 1, 1, 1]  # reply, one template token, reply
+
+
+@pytest.mark.parametrize(
+    ("loss_mask", "max_trim_tokens", "problems"),
+    [
+        (_FULL_LOSS_MASK, 0, []),
+        ([1, 1, 0, 0, 1, 1, 1], 1, []),
+        ([1, 1, 0, 0, 1, 1, 1], 0, ["leaf 1 trains 2/3 tokens of node 0"]),
+        ([1, 0, 1, 0, 1, 1, 1], 1, ["leaf 1 trains 2/3 tokens of node 0"]),
+        # The last reply must be trained in full, whether its end is masked or missing from the sample.
+        ([1, 1, 1, 0, 1, 1, 0], 1, ["leaf 1 trains 2/3 tokens of node 1"]),
+        (_FULL_LOSS_MASK[:-1], 1, ["leaf 1 trains 2/3 tokens of node 1"]),
+    ],
+)
+def test_find_training_problems_allows_only_the_trim_of_a_continued_reply(loss_mask, max_trim_tokens, problems):
+    prompt_len = 2
+    sample = Sample(
+        tokens=[0] * (prompt_len + len(loss_mask)),
+        response_length=len(loss_mask),
+        loss_mask=loss_mask,
+        metadata={"leaf": {"node_id": 1, "path_node_ids": [0, 1]}},
+    )
+    generations = [{"node_id": 0, "completion_span": (2, 5)}, {"node_id": 1, "completion_span": (6, 9)}]
+
+    assert find_training_problems([sample], generations, max_trim_tokens=max_trim_tokens) == problems

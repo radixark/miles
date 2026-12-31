@@ -47,8 +47,8 @@ def find_training_problems(samples: list[Sample], generations: list[dict], *, ma
             if not any(loss_mask):
                 continue
             num_training_samples_by_node_id[node_id] += 1
-            num_trimmable = 0 if node_id == leaf["node_id"] else max_trim_tokens
-            if not all(loss_mask[: end - start - num_trimmable]):
+            num_required = end - start - (0 if node_id == leaf["node_id"] else max_trim_tokens)
+            if sum(loss_mask[:num_required]) < num_required:
                 problems.append(
                     f"leaf {leaf['node_id']} trains {sum(loss_mask)}/{end - start} tokens of node {node_id}"
                 )
