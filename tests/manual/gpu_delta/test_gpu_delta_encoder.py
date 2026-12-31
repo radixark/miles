@@ -663,3 +663,21 @@ def test_streaming_publisher_propagates_worker_failure_and_drains_without_deadlo
         writer.close()
     assert encoder.stream.query() and encoder._finalize_stream.query()
     encoder.clear_host_slab()
+
+
+def test_default_stream_encoder_roundtrips_batch_h2d_threshold():
+    """Passing the legacy default stream must bypass cuMemcpyBatchAsync and roundtrip cleanly."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda", torch.cuda.current_device())
+    codec = "bitcomp-zstd"
+    enc = gpu_delta_encoder.GpuBatchEncoder(device, codec=codec, stream=torch.cuda.default_stream(device))
+    assert enc.stream.cuda_stream == 0
+    old = [np.full(2 * 1024 * 1024, i & 0xFF, dtype=np.uint8) for i in range(16)]
+    current = [np.full(2 * 1024 * 1024, (i + 7) & 0xFF, dtype=np.uint8) for i in range(16)]
+    pairs = [(_pinned(before), _pinned(after)) for before, after in zip(old, current, strict=True)]
+    results = enc.finish_device(enc.encode_device(pairs))
+    assert len(results) == 16
+    for index, (frames, payload, outer, _changed, _metrics) in enumerate(results):
+        np.testing.assert_array_equal(_decode(frames, payload, outer, old[index], codec), current[index])
+    enc.clear_host_slab()
