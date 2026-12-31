@@ -27,11 +27,12 @@ from miles.backends.training_utils.loss.objective import (
     count_loss_tokens,
     loss_function,
 )
-from miles.backends.training_utils.metrics import perf, train_dump
+from miles.backends.training_utils.metrics import train_dump
 from miles.backends.training_utils.metrics.checks import check_grad_norm
 from miles.backends.training_utils.metrics.log_utils import (
     aggregate_forward_results,
     aggregate_train_losses,
+    log_perf_data,
     log_rollout_data,
     log_train_step,
     train_rollout_logprob_abs_diffs,
@@ -267,13 +268,12 @@ class TorchNativeTrainRayActor(TrainRayActor):
                     # Before the shard is released, on failure too: the replay fills still read it.
                     routing_replay.reset()
 
-        perf.log_perf_data_raw(
+        log_perf_data(
             rollout_id=rollout_id,
             args=self.args,
-            is_primary_rank=dist.get_rank() == 0,
             compute_total_fwd_flops=self._fwd_tflops,
-            extra_metrics=self.weight_updater.pop_metrics() if self.weight_updater is not None else {},
             compute_total_train_flops=self._train_tflops,
+            extra_metrics=self.weight_updater.pop_metrics() if self.weight_updater is not None else {},
         )
         self._heartbeat.bump()
         return TrainStepOutput(outcome=TrainStepOutcome.NORMAL)
