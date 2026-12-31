@@ -80,13 +80,13 @@ void int4_quant_1x32_kernel(
 
             val = rintf(val / scale);
         } else {
-            float block_min = warpReduceMin(val);
-            float block_max = warpReduceMax(val);
+            float block_min = fminf(warpReduceMin(val), 0.0f);
+            float block_max = fmaxf(warpReduceMax(val), 0.0f);
 
             scale = fmaxf((block_max - block_min) * ASYM_CONS, 1e-5f);
             zero = fminf(fmaxf(-rintf(block_min / scale), 0.0f), 15.0f);
             
-            val = rintf(val / scale) + zero;
+            val = fminf(fmaxf(rintf(val / scale) + zero, 0.0f), 15.0f);
         }
         
         if (col < N) {
@@ -146,13 +146,13 @@ void int4_quant_32x1_kernel(
 
             val = rintf(val / scale);
         } else {
-            float block_min = warpReduceMin(val);
-            float block_max = warpReduceMax(val);
+            float block_min = fminf(warpReduceMin(val), 0.0f);
+            float block_max = fmaxf(warpReduceMax(val), 0.0f);
 
             scale = fmaxf((block_max - block_min) * ASYM_CONS, 1e-5f);
             zero = fminf(fmaxf(-rintf(block_min / scale), 0.0f), 15.0f);
             
-            val = rintf(val / scale) + zero;
+            val = fminf(fmaxf(rintf(val / scale) + zero, 0.0f), 15.0f);
         }
         
         if (row < end_row) {
@@ -190,12 +190,7 @@ __global__ void int4_quant_common_kernel(
     
     const int needed_warps = ceil_div(N, BLOCK_N);
     const int iters = ceil_div(BLOCK_M * BLOCK_N, 32);
-    int warp_rows = 1;
 
-    if (BLOCK_N <= WARP_SIZE) {
-        warp_rows = WARP_SIZE / BLOCK_N;
-    }
-    
     for (int item = warp_id; item < needed_warps; item += WARPS_PER_BLOCK) {
         float local_max = -INFINITY;
         float local_min = INFINITY;
@@ -203,18 +198,12 @@ __global__ void int4_quant_common_kernel(
         float val = 0.0f;
         float scale, zero = 0.0f;
 
-        const int row_off = lane_id / BLOCK_N;
-        const int col_off = lane_id % BLOCK_N;
         int row, col = 0;
-        
+
         for (int i = 0; i < iters; ++i) {
-            if (BLOCK_N <= WARP_SIZE) {
-                row = start_row + i * warp_rows + row_off;
-                col = item * BLOCK_N + col_off;
-            } else {
-                row = start_row;
-                col = item * BLOCK_N + i * WARP_SIZE + col_off;
-            }
+            const int idx = i * WARP_SIZE + lane_id;
+            row = start_row + idx / BLOCK_N;
+            col = item * BLOCK_N + idx % BLOCK_N;
 
             if (row < M && col < N) {
                 val = static_cast<float>(x[row * stride_xm + col * stride_xn]);
@@ -234,27 +223,23 @@ __global__ void int4_quant_common_kernel(
             float block_max = warpReduceMax(local_max);
             scale = fmaxf(block_max * SYM_CONS, 1e-5f);
         } else {
-            float block_max = warpReduceMax(local_max);
-            float block_min = warpReduceMin(local_min);
+            float block_max = fmaxf(warpReduceMax(local_max), 0.0f);
+            float block_min = fminf(warpReduceMin(local_min), 0.0f);
             scale = fmaxf((block_max - block_min) * ASYM_CONS, 1e-5f);
             zero = fminf(fmaxf(-rintf(block_min / scale), 0.0f), 15.0f);
         }
 
         for (int i = 0; i < iters; ++i) {
-            if (BLOCK_N <= WARP_SIZE) {
-                row = start_row + i * warp_rows + row_off;
-                col = item * BLOCK_N + col_off;
-            } else {
-                row = start_row;
-                col = item * BLOCK_N + i * WARP_SIZE + col_off;
-            }
+            const int idx = i * WARP_SIZE + lane_id;
+            row = start_row + idx / BLOCK_N;
+            col = item * BLOCK_N + idx % BLOCK_N;
 
             if (row < M && col < N) {
                 float val = static_cast<float>(x[row * stride_xm + col * stride_xn]);
                 if (sym) {
                     val = rintf(val / scale);
                 } else {
-                    val = rintf(val / scale) + zero;
+                    val = fminf(fmaxf(rintf(val / scale) + zero, 0.0f), 15.0f);
                 }
                 
                 out[row * stride_om + col * stride_on] = static_cast<scalar_t>(val);
