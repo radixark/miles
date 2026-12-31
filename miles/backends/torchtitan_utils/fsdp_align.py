@@ -182,7 +182,7 @@ def _split_with_sizes_copy_strip_tail(
 
 def _can_fast_cast_all_gather(fsdp_params: list[FSDPParam]) -> bool:
     """Whether ``fsdp_params`` can bypass ``_get_param_all_gather_inputs`` for a single cat + cast."""
-    if _fsdp_collectives.compiled_autograd_enabled():
+    if torch.compiler.is_compiling():
         return False
     first_dtype = fsdp_params[0].param_dtype
     if first_dtype is None or first_dtype == torch.uint8:

@@ -318,7 +318,7 @@ def test_foreach_all_gather_fast_cast_cats_and_casts_once(cpu_align_installed, s
 
 
 @pytest.mark.parametrize(
-    "reason", ["no_param_dtype", "mixed_param_dtype", "offload", "pre_hook", "uint8", "unsharded", "compiled_autograd"]
+    "reason", ["no_param_dtype", "mixed_param_dtype", "offload", "pre_hook", "uint8", "unsharded", "compiling"]
 )
 def test_foreach_all_gather_fast_cast_falls_back(cpu_align_installed, reason, monkeypatch):
     p0 = _FakeFSDPParam((32,), 0, 2)
@@ -344,11 +344,11 @@ def test_foreach_all_gather_fast_cast_falls_back(cpu_align_installed, reason, mo
         p1.all_gather_inputs = [torch.ones(16, dtype=torch.uint8)]
     elif reason == "unsharded":
         p0.sharded_state = ShardedState.UNSHARDED if hasattr(ShardedState, "UNSHARDED") else "other"
-    elif reason == "compiled_autograd":
-        monkeypatch.setattr(_fsdp_collectives, "compiled_autograd_enabled", lambda: True)
+    elif reason == "compiling":
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
 
     assert not fsdp_align._can_fast_cast_all_gather([p0, p1])
-    if reason in ("no_param_dtype", "offload", "pre_hook", "uint8", "compiled_autograd"):
+    if reason in ("no_param_dtype", "offload", "pre_hook", "uint8", "compiling"):
         peer_dt = torch.uint8 if reason == "uint8" else torch.bfloat16
         comm = _FakeAllGather([torch.ones(32, dtype=peer_dt)] * 2)
         with patch.object(
