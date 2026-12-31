@@ -2258,6 +2258,23 @@ class TestWeightUpdateResultEvent:
                 await group.wait_pending_weight_update()
         assert len(self._results(_event_log_dir)) == 1
 
+    async def test_pending_weight_update_fails_loudly_on_partial_target_path(self, _event_log_dir: Path):
+        """Partial-target multi-cell updates have no single owning cell, so pending_weight_update must fail loudly."""
+        cells = [_FakeTrainerCell(cell_index=0, output=_output(5))]
+        controller = self._controller(cells)
+        controller._pending_weight_update_cell = None
+        controller._pending_weight_update_event_payload = {"stale": True}
+        controller._update_weights_on_every_alive_cell = AsyncMock(
+            return_value=WeightUpdateOutput(weight_version=5, failed_cell_ids=(), pending_weight_update=True)
+        )
+
+        with pytest.raises(NonRetryableError, match="partial-target multi-cell weight updates"):
+            await controller.update_weights(info=_make_engines(1), rollout_id=3)
+
+        assert controller._pending_weight_update_cell is None
+        assert controller._pending_weight_update_event_payload is None
+        assert self._results(_event_log_dir) == []
+
     async def test_wait_pending_weight_update_rejects_concurrent_train(self):
         """Running wait_pending_weight_update while train is in flight would race collectives on the cell."""
         group = TrainerController.__new__(TrainerController)
