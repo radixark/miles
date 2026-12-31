@@ -53,8 +53,8 @@ ASSISTANT_TEXT_MISMATCH_RATIO_THRESHOLD = 0.2
 # How many per-sample assistant_text examples a failed soft gate quotes, so a CI
 # log shows what drifted without the preserved sidecar file.
 _ASSISTANT_MISMATCH_EXAMPLES = 3
-# Share of a spec or truncate rollout's samples that may stop early because the model did not
-# call the tool, did not stop calling it, or gave no reply to cut, where a step needs that.
+# Share of a rollout's sessions that may stop early because the model did not call the tool,
+# did not stop calling it, or gave no text or no reply to cut, where a step needs that.
 # Measured on CI for the spec rollout: up to 2 of 32.
 UNFINISHED_RATIO_THRESHOLD = 0.2
 
@@ -93,16 +93,17 @@ SESSION_VERIFY_INVARIANT_ARGS: dict[str, Any] = {
 }
 
 
-def session_verify_kinds(spec_trajectory: bool) -> tuple[SessionVerifyKind, ...]:
+def session_verify_kinds(spec_trajectory: bool, *, use_session_server: bool | str) -> tuple[SessionVerifyKind, ...]:
     """The rollouts of one verifier run, one per rollout step, in order.
 
-    The spec and truncate rollouts, which probe what the family declares, run
-    first, so the run's last step is the normal rollout, the one the
-    metric-history gate judges (``steps="last"``).
+    The normal rollout is the run's last step, the one the metric-history gate
+    judges (``steps="last"``).  Session server v1 cannot serve the compaction
+    rollout: it refuses to go back more than one turn.
     """
-    if spec_trajectory:
-        return (SessionVerifyKind.SPEC, SessionVerifyKind.TRUNCATE, SessionVerifyKind.NORMAL)
-    return (SessionVerifyKind.NORMAL,)
+    if not spec_trajectory:
+        return (SessionVerifyKind.NORMAL,)
+    compaction = (SessionVerifyKind.COMPACTION,) if use_session_server == "v2" else ()
+    return (SessionVerifyKind.SPEC, SessionVerifyKind.TRUNCATE, *compaction, SessionVerifyKind.NORMAL)
 
 
 def session_verify_extras(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -132,9 +133,10 @@ def session_verify_extras(parser: argparse.ArgumentParser) -> argparse.ArgumentP
         default=True,
         help=(
             "Run the spec rollout (every continuation the family's continuation roles "
-            "accept or refuse) and the truncate rollout (continuing a reply cut by "
-            "max_tokens) as rollout steps before the normal rollout.  Turn off to run "
-            "the normal rollout alone."
+            "accept or refuse), the truncate rollout (continuing a reply cut by "
+            "max_tokens) and, on session server v2, the compaction rollout (continuing "
+            "from a summary) as rollout steps before the normal rollout.  Turn off to "
+            "run the normal rollout alone."
         ),
     )
     parser.set_defaults(**SESSION_VERIFY_INVARIANT_ARGS)
@@ -195,11 +197,12 @@ def namespace_to_train_args(ns: argparse.Namespace) -> str:
     level) so the runner stays pinned to whatever the caller's Namespace
     declared, regardless of any drift in miles' upstream default.
     """
+    kinds = session_verify_kinds(ns.session_verify_spec_trajectory, use_session_server=ns.use_session_server)
     parts: list[str] = [
         f"--hf-checkpoint {ns.hf_checkpoint}",
         f"--prompt-data {ns.prompt_data}",
         f"--input-key {ns.input_key}",
-        f"--num-rollout {len(session_verify_kinds(ns.session_verify_spec_trajectory))}",
+        f"--num-rollout {len(kinds)}",
         # The prompt file lays out one rollout step per kind; keep it in file order.
         "--no-rollout-shuffle",
         f"--rollout-batch-size {ns.rollout_batch_size}",
@@ -322,7 +325,7 @@ def run_session_verify(args: argparse.Namespace, *, wire_format: SessionWireForm
         raise ValueError(f"unsupported session verification wire format: {wire_format}")
     if wire_format == "anthropic" and args.session_verify_spec_trajectory:
         raise ValueError("the Anthropic session verification agent runs only the normal rollout")
-    kinds = session_verify_kinds(args.session_verify_spec_trajectory)
+    kinds = session_verify_kinds(args.session_verify_spec_trajectory, use_session_server=args.use_session_server)
 
     backend = command_utils.default_config().create_backend()
     args.sglang_reasoning_parser, args.sglang_tool_call_parser = resolve_reasoning_and_tool_call_parser(
@@ -383,7 +386,7 @@ def assert_session_verify_metrics(
 
     A journaled verifier assertion, a rollout of *kinds* with no recorded
     sample, a probe that got another status than the family declares, more
-    unfinished samples in a rollout than ``UNFINISHED_RATIO_THRESHOLD`` allows,
+    unfinished sessions in a rollout than ``UNFINISHED_RATIO_THRESHOLD`` allows,
     and a normal rollout that never answered a tool call (when
     ``require_append_tool``) fail.  A truncate rollout also fails when a
     continued cut turn was not closed by the family's closer, or, in a run that
@@ -417,11 +420,11 @@ def assert_session_verify_metrics(
             )
         _assert_continued_cuts(kind, summary)
         _assert_hard_mismatches(kind, summary, special_token_count_threshold=special_token_count_threshold)
-        if len(summary["unfinished"]) > UNFINISHED_RATIO_THRESHOLD * summary["samples"]:
+        if len(summary["unfinished"]) > UNFINISHED_RATIO_THRESHOLD * summary["sessions"]:
             raise AssertionError(
-                f"Session multi-role e2e: {len(summary['unfinished'])}/{summary['samples']} {kind} samples "
+                f"Session multi-role e2e: {len(summary['unfinished'])}/{summary['sessions']} {kind} sessions "
                 f"stopped before their last step, above the ratio {UNFINISHED_RATIO_THRESHOLD}: the model "
-                f"did not do what a step needs (call the tool, stop calling it, or give a reply to cut) "
+                f"did not do what a step needs (call the tool, stop calling it, or give text or a reply to cut) "
                 f"(first={summary['unfinished'][:3]})."
             )
 
@@ -483,6 +486,7 @@ def _read_sample_records(metrics_path: str) -> list[dict]:
 def _summarize(entries: list[dict]) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "samples": len(entries),
+        "sessions": 0,
         "with_assistant_mismatch": 0,
         "assistant_examples": [],
         "with_hard_mismatch": 0,
@@ -509,8 +513,11 @@ def _summarize(entries: list[dict]) -> dict[str, Any]:
         for cut in entry.get("cuts", []):
             summary["continued_cut_kinds"].add(cut["kind"])
             summary["cut_problems"] += cut["problems"]
-        if entry.get("unfinished") is not None:
-            summary["unfinished"].append(entry["unfinished"][:300])
+        # A compaction session yields several samples, and each repeats what the agent reported.
+        if entry.get("sample_index", 0) == 0:
+            summary["sessions"] += 1
+            if entry.get("unfinished") is not None:
+                summary["unfinished"].append(entry["unfinished"][:300])
         if entry.get("had_assistant_mismatch"):
             summary["with_assistant_mismatch"] += 1
             if len(summary["assistant_examples"]) < _ASSISTANT_MISMATCH_EXAMPLES and entry.get(
@@ -553,7 +560,7 @@ def _assert_continued_cuts(kind: SessionVerifyKind, summary: dict[str, Any]) -> 
         raise AssertionError(
             f"Session multi-role e2e: no truncate sample continued a turn cut in {missing}; "
             f"continued kinds={sorted(summary['continued_cut_kinds'])}, "
-            f"unfinished samples={len(summary['unfinished'])}."
+            f"unfinished sessions={len(summary['unfinished'])}."
         )
 
 

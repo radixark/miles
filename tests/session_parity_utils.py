@@ -222,7 +222,9 @@ def assert_sample_bitwise_equal(
 
 
 @contextmanager
-def _serve_session(*, backend_url: str, hf_checkpoint: str, version: str) -> Iterator[SimpleNamespace]:
+def _serve_session(
+    *, backend_url: str, hf_checkpoint: str, version: str, enable_thinking: bool = False
+) -> Iterator[SimpleNamespace]:
     port = find_available_port(31000)
     instance_id = f"session-parity-{version}"
     session_addr = f"127.0.0.1:{port}"
@@ -230,7 +232,7 @@ def _serve_session(*, backend_url: str, hf_checkpoint: str, version: str) -> Ite
         miles_router_timeout=_CHAT_TIMEOUT_SECS,
         hf_checkpoint=hf_checkpoint,
         chat_template_path=None,
-        apply_chat_template_kwargs={"enable_thinking": False},
+        apply_chat_template_kwargs={"enable_thinking": enable_thinking},
         tito_model="qwen3",
         use_session_server=version,
         use_rollout_routing_replay=False,

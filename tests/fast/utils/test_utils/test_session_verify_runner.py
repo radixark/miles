@@ -78,22 +78,34 @@ def test_namespace_to_train_args_allows_model_specific_rollout_max_response_len(
     assert "--rollout-max-response-len 16384" in train_args
 
 
-@pytest.mark.parametrize(("spec_trajectory", "num_rollout"), [(True, 3), (False, 1)])
-def test_namespace_to_train_args_runs_one_rollout_step_per_kind_in_file_order(spec_trajectory, num_rollout):
-    train_args = _build_args(session_verify_spec_trajectory=spec_trajectory)
+@pytest.mark.parametrize(
+    ("spec_trajectory", "use_session_server", "num_rollout"), [(True, "v2", 4), (True, "v1", 3), (False, "v2", 1)]
+)
+def test_namespace_to_train_args_runs_one_rollout_step_per_kind_in_file_order(
+    spec_trajectory, use_session_server, num_rollout
+):
+    train_args = _build_args(session_verify_spec_trajectory=spec_trajectory, use_session_server=use_session_server)
 
     assert f"--num-rollout {num_rollout}" in train_args
     assert "--no-rollout-shuffle" in train_args
     assert "spec-trajectory" not in train_args
 
 
-def test_spec_and_truncate_rollouts_run_before_the_normal_rollout_the_history_gate_judges():
-    assert session_verify_kinds(True) == (
+def test_the_normal_rollout_the_history_gate_judges_runs_last():
+    assert session_verify_kinds(True, use_session_server="v2") == (
         SessionVerifyKind.SPEC,
         SessionVerifyKind.TRUNCATE,
+        SessionVerifyKind.COMPACTION,
         SessionVerifyKind.NORMAL,
     )
-    assert session_verify_kinds(False) == _NORMAL
+    assert session_verify_kinds(False, use_session_server="v2") == _NORMAL
+
+
+@pytest.mark.parametrize("use_session_server", [True, "v1"])
+def test_session_server_v1_skips_the_compaction_rollout(use_session_server):
+    kinds = session_verify_kinds(True, use_session_server=use_session_server)
+
+    assert kinds == (SessionVerifyKind.SPEC, SessionVerifyKind.TRUNCATE, SessionVerifyKind.NORMAL)
 
 
 def test_prompt_data_spreads_truncate_samples_over_the_cut_kinds(monkeypatch, tmp_path):
@@ -228,10 +240,12 @@ def test_namespace_to_train_args_emits_cuda_graph_max_batch_size():
 
 
 def test_rollout_table_lists_the_spec_probes(capsys):
-    _print_rollout_table("deepseekv4", spec_trajectory=True, allow_truncated_continuation=True)
+    _print_rollout_table(
+        "deepseekv4", spec_trajectory=True, use_session_server="v2", allow_truncated_continuation=True
+    )
 
     output = capsys.readouterr().out
-    assert "0. spec" in output and "1. truncate" in output and "2. normal" in output
+    assert "0. spec" in output and "1. truncate" in output and "2. compaction" in output and "3. normal" in output
     assert "Truncate probe (200: the run continues truncated turns):" in output
     assert f"  - {CONTINUE_CUT_STEP}" in output
     assert "Roles after a tool call:     ['tool']" in output
@@ -669,8 +683,23 @@ def test_session_verify_metrics_gates_the_share_of_unfinished_spec_samples(tmp_p
     if not raises:
         assert_session_verify_metrics(str(metrics_path), kinds=_SPEC_THEN_NORMAL, assistant_text_threshold=1.0)
         return
-    with pytest.raises(AssertionError, match="3/10 spec samples stopped before their last step.*still calls a tool"):
+    with pytest.raises(AssertionError, match="3/10 spec sessions stopped before their last step.*still calls a tool"):
         assert_session_verify_metrics(str(metrics_path), kinds=_SPEC_THEN_NORMAL, assistant_text_threshold=1.0)
+
+
+def test_session_verify_metrics_counts_a_session_with_several_samples_once(tmp_path):
+    """A finished compaction session has more samples than one that stopped early, which would dilute the ratio."""
+    metrics_path = tmp_path / "metrics.jsonl"
+    stopped = [{"kind": "compaction", "sample_index": i, "unfinished": "no text"} for i in range(2)]
+    finished = [{"kind": "compaction", "sample_index": i, "unfinished": None} for i in range(7)]
+    _write_metrics(metrics_path, [*stopped, *finished * 3, _normal(driver_events=["append_tool"])])
+
+    with pytest.raises(AssertionError, match="1/4 compaction sessions stopped before their last step"):
+        assert_session_verify_metrics(
+            str(metrics_path),
+            kinds=(SessionVerifyKind.COMPACTION, SessionVerifyKind.NORMAL),
+            assistant_text_threshold=1.0,
+        )
 
 
 def test_session_verify_metrics_rejects_an_unmet_expectation_of_an_unfinished_spec_sample(tmp_path):
@@ -746,6 +775,7 @@ def test_run_session_verify_preserves_sidecar_on_failure(monkeypatch, tmp_path, 
         actor_num_gpus_per_node=8,
         rollout_batch_size=16,
         session_verify_spec_trajectory=False,
+        use_session_server="v2",
         assistant_text_threshold=0.2,
         ci_tito_special_token_count_threshold=0.0,
     )
