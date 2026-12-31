@@ -2281,6 +2281,11 @@ def test_install_simple_fsdp_gating_and_unsupported_configs(monkeypatch):
     compat.install()
     assert compat._SIMPLE_FSDP_INSTALLED is False
 
+    monkeypatch.setenv("MILES_TPU_SIMPLE_FSDP", "true")
+    with pytest.raises(ValueError, match="must be '0', '1', or unset"):
+        compat.install()
+    assert compat._SIMPLE_FSDP_INSTALLED is False
+
     monkeypatch.setenv("MILES_TPU_SIMPLE_FSDP", "1")
     monkeypatch.setattr(platforms, "current_platform", SimpleNamespace(device_type="cuda"))
     with pytest.raises(ValueError, match="only supported on TPU"):

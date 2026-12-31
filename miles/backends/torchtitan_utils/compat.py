@@ -26,7 +26,10 @@ def backport_torch_apis() -> None:
 
 def install() -> None:
     _patch_fsdp2_grad_accumulation_attr_error()
-    if os.environ.get("MILES_TPU_SIMPLE_FSDP") == "1":
+    simple_fsdp_env = os.environ.get("MILES_TPU_SIMPLE_FSDP", "")
+    if simple_fsdp_env not in ("", "0", "1"):
+        raise ValueError(f"MILES_TPU_SIMPLE_FSDP must be '0', '1', or unset, got {simple_fsdp_env!r}")
+    if simple_fsdp_env == "1":
         from miles.platforms import current_platform
 
         if current_platform.device_type != "tpu":
