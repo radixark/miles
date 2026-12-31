@@ -231,6 +231,26 @@ class TestTheLaunchedTrainArguments:
         assert launch.value_of("--eval-top-k") == "1"
         assert soak["dump_dir"].name == f"random_crash_fully_async_{_MIXED_MODE}"
 
+    @pytest.mark.parametrize("fully_async", [False, True])
+    def test_kubernetes_runs_carry_the_same_probe_grace_and_final_eval_as_ray(
+        self, harness: ScenarioHarness, monkeypatch: pytest.MonkeyPatch, fully_async: bool
+    ) -> None:
+        """Without the zero first-wait and final eval, Kubernetes soaks end before a healed cell is ready again."""
+        monkeypatch.setenv("MILES_SCRIPT_CLUSTER_BACKEND", ClusterBackend.KUBERNETES.value)
+        monkeypatch.setenv("MILES_SCRIPT_NAMESPACE", "ci-test")
+        _run(_MIXED_MODE, seed=7, num_steps=9, fully_async=fully_async)
+
+        (launch,) = harness.launches
+        assert launch.config.cluster_backend is ClusterBackend.KUBERNETES
+        assert launch.value_of("--trainer-heartbeat-checker-first-wait") == "0"
+        assert launch.value_of("--eval-interval") == "9"
+        assert "--skip-eval-before-train" in launch.argv
+        assert launch.value_of("--eval-prompt-data") == "gsm8k"
+        assert f"{DATA_DIR}/gsm8k/test.parquet" in launch.argv
+        assert launch.value_of("--n-samples-per-eval-prompt") == "1"
+        assert launch.value_of("--eval-max-response-len") == "200"
+        assert launch.value_of("--eval-top-k") == "1"
+
     def test_the_fully_async_entry_soaks_trainers_and_real_engines_through_the_async_driver(
         self, harness: ScenarioHarness
     ) -> None:

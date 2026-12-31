@@ -1,3 +1,5 @@
+from collections.abc import Awaitable, Callable
+
 import httpx
 
 from miles.utils.http_utils import GeneralHttpClientProvider
@@ -10,8 +12,12 @@ _MAX_DELAY_SECONDS = 5.0
 _ATTEMPT_TIMEOUT_SECONDS = 30.0
 
 
-async def activate_launch_gate(gate_url: str, timeout: float = 1800.0) -> None:
+async def activate_launch_gate(
+    resolve_gate_url: Callable[[], Awaitable[str]], *, worker_name: str, timeout: float = 1800.0
+) -> None:
     async def _activate(remaining_seconds: float) -> None:
+        # Resolved per attempt: a pod the workload recreates while we wait comes back at another address.
+        gate_url = await resolve_gate_url()
         response = await GeneralHttpClientProvider.client().post(
             f"{gate_url}/gate/activate",
             json={},
@@ -25,5 +31,5 @@ async def activate_launch_gate(gate_url: str, timeout: float = 1800.0) -> None:
         retry_on=(httpx.HTTPError, OSError),
         initial_delay=_INITIAL_DELAY_SECONDS,
         max_delay=_MAX_DELAY_SECONDS,
-        log_fields=dict(gate_url=gate_url),
+        log_fields=dict(worker_name=worker_name),
     )
