@@ -11,7 +11,7 @@ returns each engine to service once it reports the new policy version.
 ## Requirements
 
 The [Qwen3-4B GRPO recipe](https://github.com/radixark/miles/tree/3423bbefe448f5126a1dc28358acc8227e14b683/examples/dynamo_sidecar)
-uses one node with eight H100 GPUs.
+uses eight GPUs on a single node.
 
 * Install [Dynamo](https://github.com/ai-dynamo/dynamo/commit/95bfd880b233c11a228df490ac2aee13b225b1b2)
   with controller-managed sidecars and the [SGLang backport for Miles](https://github.com/AndyDai-nv/sglang/commit/bda122ece59b9bb93e8b999b8a3fabbadef1a059)
