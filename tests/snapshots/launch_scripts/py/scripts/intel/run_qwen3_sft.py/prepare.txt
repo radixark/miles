@@ -1,0 +1,22 @@
+### 0
+mkdir -p /root/models /root/datasets
+
+### 1
+hf download Qwen/Qwen3-4B-Base
+  --local-dir /root/models/Qwen3-4B-Base
+
+### 2
+hf download
+  --repo-type dataset teknium/OpenHermes-2.5
+  --local-dir /root/datasets/OpenHermes-2.5
+
+### 3
+python3 -c '
+import json, sys
+import pandas as pd
+roles = {"system": "system", "human": "user", "gpt": "assistant"}
+with open(sys.argv[1]) as f:
+    rows = json.load(f)
+messages = [[{"role": roles[t["from"]], "content": t["value"]} for t in r["conversations"]] for r in rows]
+pd.DataFrame({"messages": messages}).to_parquet(sys.argv[2])
+' /root/datasets/OpenHermes-2.5/openhermes2_5.json /root/datasets/openhermes2_5.parquet
