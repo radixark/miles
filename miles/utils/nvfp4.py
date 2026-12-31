@@ -50,6 +50,37 @@ def _clear_negative_zero(qweight: torch.Tensor) -> torch.Tensor:
     return torch.where(high == 0x80, 0, high) | torch.where(low == 0x08, 0, low)
 
 
+# The midpoints between neighboring E2M1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6.
+_E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+
+
+def _te_quantizes_nvfp4_on(device: torch.device) -> bool:
+    """Transformer Engine's NVFP4 cast kernels need Blackwell."""
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 10
+
+
+def _quantize_1d_in_torch(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """TE's 1D recipe for devices it has no NVFP4 kernel for: packed E2M1 codes, E4M3 block scales, decode scale.
+    The scale arithmetic keeps TE's order of operations, so the bytes are the ones its kernel writes."""
+    if _nvfp4_4over6_enabled():
+        raise NotImplementedError("NVTE_NVFP4_4OVER6 needs Transformer Engine's NVFP4 kernels, which need Blackwell.")
+    fp32_max = torch.finfo(torch.float32).max
+    blocks = weight.float().unflatten(1, (-1, NVFP4_GROUP_SIZE))
+    block_amax = blocks.abs().amax(dim=-1, keepdim=True)
+    global_encode = nvfp4_global_encode_scale_te(block_amax.amax())
+    global_decode = torch.div(1.0, global_encode)
+    block_scale = block_amax * (global_encode * torch.ones_like(global_encode).div(FP4_E2M1_MAX))
+    block_scale = block_scale.clamp(max=FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+    encode = torch.div(1.0, block_scale.float() * global_decode).clamp(max=fp32_max)
+    scaled = (blocks * encode).clamp(-FP4_E2M1_MAX, FP4_E2M1_MAX).flatten(1)
+    midpoints = torch.tensor(_E2M1_MIDPOINTS, device=weight.device)
+    code = torch.bucketize(scaled.abs(), midpoints, out_int32=True)
+    # bucketize puts a value on a midpoint below it; a tie goes to the even code
+    code += torch.isin(scaled.abs(), midpoints) & (code % 2 == 1)
+    code = (code + 8 * (scaled < 0)).to(torch.uint8)
+    return code[:, 0::2] | (code[:, 1::2] << 4), block_scale.squeeze(-1), global_decode
+
+
 def _pad_rows_for_te_quantizer(weight: torch.Tensor) -> torch.Tensor:
     pad_rows = (-weight.shape[0]) % TE_NVFP4_ROW_ALIGNMENT
     if pad_rows == 0:
@@ -63,6 +94,10 @@ def nvfp4_quantize_1d(
     *,
     clear_negative_zero: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if not _te_quantizes_nvfp4_on(weight.device):
+        qweight, block_scale, global_decode = _quantize_1d_in_torch(weight)
+        return _clear_negative_zero(qweight) if clear_negative_zero else qweight, block_scale, global_decode
+
     from transformer_engine.pytorch.tensor.nvfp4_tensor import NVFP4Quantizer
 
     weight = weight.contiguous()
