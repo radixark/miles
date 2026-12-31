@@ -99,7 +99,7 @@ class UpdateWeightFromColocatedP2P(UpdateWeightP2P):
                 cell_updater.submit_client_call(
                     "update_weights_from_colocated_param_bytes",
                     socket_paths_by_device_uuid=self._socket_paths_by_device_uuid,
-                    timeout_s=self.args.p2p_transfer_timeout,
+                    timeout_s=self.args.update_weight_engine_request_timeout,
                 )
                 for cell_updater in self.cell_updaters_of_cell_id.values()
             ]

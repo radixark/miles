@@ -391,7 +391,12 @@ class RolloutRelatedConfig(BaseConfig):
     ] = 30.0
     update_weight_engine_request_timeout: A[
         float,
-        Arg(help="Seconds allowed for one weight-update request to a rollout engine before its cell is given up."),
+        Arg(
+            help=(
+                "Seconds allowed for one weight-update request to a rollout engine before its cell is given up. "
+                "With colocated p2p this also bounds the engine-side pull stream."
+            )
+        ),
     ] = 300.0
     update_weights_timeout: A[
         float,
@@ -405,7 +410,8 @@ class RolloutRelatedConfig(BaseConfig):
             help=(
                 "What a P2P weight update writes over. The rollout engines must publish their weights for it: "
                 "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine for mooncake, "
-                "--sglang-remote-instance-weight-loader-start-seed-via-nixl for nixl."
+                "--sglang-remote-instance-weight-loader-start-seed-via-nixl for nixl. "
+                "Unused with --colocate, which always uses the local pull transport."
             ),
         ),
     ] = "mooncake"

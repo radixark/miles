@@ -21,9 +21,11 @@ With `--colocate`, `--update-weight-transfer-mode p2p` replaces the default CUDA
 loads, through its model replica, the param bytes of the engine rank on its own GPU into transfer buffers, and that
 engine rank copies them into its weights over CUDA IPC (`update_weights_from_colocated_param_bytes`). Engine weights
 in torch_memory_saver memory cannot be mapped by another process, so the engine pulls instead of the trainer writing.
-Per sync each engine gets one control request, and each trainer rank receives only the expert tensors its engine rank
-loads. miles enables `--sglang-enable-engine-info-bootstrap` for it; LoRA, PD, eval engines
-on GPUs of their own (`--eval-num-gpus`) and rollout fault tolerance are not supported.
+Per sync each engine gets one control request (bounded by `--update-weight-engine-request-timeout` for the whole
+stream, including the engine-side receive), and each trainer rank receives only the expert tensors its engine rank
+loads. miles enables `--sglang-enable-engine-info-bootstrap` for it; `--p2p-transport` does not apply, and LoRA, PD,
+multi-cell training (`--indep-dp` with >1 cell), eval engines on GPUs of their own (`--eval-num-gpus`), and rollout
+fault tolerance are not supported.
 
 ## How It Works
 

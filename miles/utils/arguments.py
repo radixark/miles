@@ -64,7 +64,11 @@ from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
 from miles.utils.lora.utils import is_lora_enabled, is_multi_lora_enabled, lora_sync_sends_base
-from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp, pp_layer_splits
+from miles.utils.megatron_args_utils import (
+    compute_megatron_world_size_except_dp,
+    compute_trainer_num_cells,
+    pp_layer_splits,
+)
 from miles.utils.msc_utils import reject_msc_checkpoint_args, storage_path
 from miles.utils.object_store_config import (
     MOONCAKE_MASTER_ADDRESS_KEY,
@@ -2026,6 +2030,13 @@ def miles_validate_args(args):
             assert args.kubernetes_colocate_mode != KubernetesColocateMode.PAIRING.value, (
                 "colocated p2p communicates over a node-local Unix socket and requires trainer and engine "
                 f"in the same pod (not --kubernetes-colocate-mode {KubernetesColocateMode.PAIRING.value})"
+            )
+            assert (
+                compute_trainer_num_cells(args, total_gpus=args.actor_num_nodes * args.actor_num_gpus_per_node) == 1
+            ), "colocated p2p requires a single trainer cell so every engine GPU shares its rank with the sender cell"
+            assert args.p2p_transport == "mooncake", (
+                f"--p2p-transport {args.p2p_transport} has no effect with --colocate "
+                "(colocated p2p always uses the local pull transport); omit --p2p-transport"
             )
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p weight transfer."
 
