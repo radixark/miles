@@ -298,6 +298,14 @@ class TestMooncakeObjectStore:
             object_store.init_instance(args)
 
 
+def _track_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Advance the clock only when the operation or retry loop sleeps."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "monotonic", lambda: sum(sleeps))
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    return sleeps
+
+
 class TestMooncakeSetupRetry:
     def _make_store(self) -> object_store.MooncakeObjectStore:
         return object_store.MooncakeObjectStore(
@@ -311,16 +319,13 @@ class TestMooncakeSetupRetry:
         """Every store the code under test creates, and every sleep it takes on a clock only sleeping advances."""
         results = iter(setup_results)
         stores: list[Mock] = []
-        sleeps: list[float] = []
 
         def create_store() -> Mock:
             stores.append(Mock(setup=Mock(side_effect=lambda config: next(results))))
             return stores[-1]
 
         monkeypatch.setattr(object_store, "MooncakeDistributedStore", create_store)
-        monkeypatch.setattr(time, "monotonic", lambda: sum(sleeps))
-        monkeypatch.setattr(time, "sleep", sleeps.append)
-        return stores, sleeps
+        return stores, _track_sleeps(monkeypatch)
 
     def test_setup_outlasts_a_master_that_is_not_answering_yet(
         self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
@@ -404,13 +409,17 @@ class TestMooncakeReplicaFailover:
         self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A read of a replica on a just-died segment fails only after the 60 s transfer timeout."""
-        ticks = iter([0.0, 60.0])
-        monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
-        monkeypatch.setattr(time, "sleep", lambda seconds: None)
-        mooncake_reader.get.side_effect = [
-            RuntimeError("batch_get_into failed for miles-object-store/default/x/meta: expected 2817, got -800"),
-            {"value": 42},
-        ]
+        _track_sleeps(monkeypatch)
+
+        def read(*args: Any, **kwargs: Any) -> dict[str, int]:
+            if mooncake_reader.get.call_count == 1:
+                time.sleep(60.0)
+                raise RuntimeError(
+                    "batch_get_into failed for miles-object-store/default/x/meta: expected 2817, got -800"
+                )
+            return {"value": 42}
+
+        mooncake_reader.get.side_effect = read
         store = object_store.MooncakeObjectStore(
             Namespace(mooncake_store_init_kwargs={"local_hostname": "127.0.0.1"}, mooncake_replica_num=2),
             contribute_segment=False,
@@ -422,9 +431,7 @@ class TestMooncakeReplicaFailover:
         self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """An unavailable replicated object cannot retry forever."""
-        ticks = iter([0.0, object_store._TRANSFER_RETRY_SECONDS + 1])
-        monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
-        monkeypatch.setattr(time, "sleep", lambda seconds: None)
+        sleeps = _track_sleeps(monkeypatch)
         error = json.JSONDecodeError("Expecting value", "", 0)
         mooncake_reader.get.side_effect = error
         store = object_store.MooncakeObjectStore(
@@ -434,7 +441,8 @@ class TestMooncakeReplicaFailover:
         with pytest.raises(json.JSONDecodeError) as caught:
             store.get(object_store._MooncakeStoreObjectRef(payload="ref"))
         assert caught.value is error
-        assert mooncake_reader.get.call_count == 2
+        assert sum(sleeps) == object_store._TRANSFER_RETRY_SECONDS
+        assert mooncake_reader.get.call_count == len(sleeps) + 1
 
     @pytest.mark.parametrize(
         "error",
@@ -476,9 +484,7 @@ class TestMooncakeReplicaFailover:
     ) -> None:
         """A permanently unavailable write target fails within the retry budget."""
         monkeypatch.setattr(object_store, "ReplicateConfig", Namespace)
-        ticks = iter([0.0, object_store._TRANSFER_RETRY_SECONDS + 1])
-        monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
-        monkeypatch.setattr(time, "sleep", lambda seconds: None)
+        sleeps = _track_sleeps(monkeypatch)
         error = RuntimeError("put failed for key: -800")
         mooncake_reader.put.side_effect = error
         store = object_store.MooncakeObjectStore(
@@ -488,7 +494,8 @@ class TestMooncakeReplicaFailover:
         with pytest.raises(RuntimeError) as caught:
             store.put(value={"tokens": [1]})
         assert caught.value is error
-        assert mooncake_reader.put.call_count == 2
+        assert sum(sleeps) == object_store._TRANSFER_RETRY_SECONDS
+        assert mooncake_reader.put.call_count == len(sleeps) + 1
 
     def test_a_single_replica_write_retries_after_its_target_dies(
         self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
