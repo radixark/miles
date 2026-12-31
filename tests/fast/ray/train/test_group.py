@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +16,7 @@ from tests.fast.train_parallel_config_utils import make_train_parallel_config
 
 import miles.ray.train.group as group_module
 import miles.utils.test_utils.fault_injector.controller as fault_hook_module
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
@@ -1322,6 +1324,7 @@ class TestUpdateWeightsReturnsTheVersion:
         group._trainer_id = "trainer-0"
         group._debug_trainer_load_state_timestamp = 0.0
         group._cells_by_id = _one_alive_cell()
+        group._active_collective_op = None
         group._execute_on = AsyncMock(return_value=per_worker_outputs)
         return group
 
@@ -1372,9 +1375,10 @@ class TestAFailedSyncChangesSendersOnlyWhereTheProtocolAllowsIt:
 
     async def _update(self, group: TrainerController) -> WeightUpdateOutput:
         with function_registry.temporary("test:protocol", self._protocol_class):
-            return await group._update_weights_on_first_alive_cell(
+            output, _cell = await group._update_weights_on_first_alive_cell(
                 _make_engines(1), debug_weight_update_id="id", rollout_id=None, export_dir=None
             )
+            return output
 
     async def test_by_default_the_sync_is_retried_on_the_next_cell(self):
         group = self._make_group(WeightTransferProtocol)
@@ -1400,6 +1404,7 @@ class TestModelOwnedWeightVersions:
         controller._trainer_id = "trainer-0"
         controller._debug_trainer_load_state_timestamp = 0.0
         controller._cells_by_id = _one_alive_cell()
+        controller._active_collective_op = None
         controller._execute_on = AsyncMock(side_effect=[[_output(version), _output(version)] for version in versions])
         info = _make_engines(1)
 
@@ -1415,6 +1420,7 @@ class TestModelOwnedWeightVersions:
         controller._trainer_id = "trainer-0"
         controller._debug_trainer_load_state_timestamp = 0.0
         controller._cells_by_id = _one_alive_cell()
+        controller._active_collective_op = None
         controller._execute_on = AsyncMock(side_effect=[RuntimeError("cell died"), [_output(12), _output(12)]])
 
         assert (await controller.update_weights(info=_make_engines(1))).weight_version == 12
@@ -1556,7 +1562,9 @@ class TestUpdateWeightsReachesTheWorker:
     async def test_the_engine_snapshot_reaches_the_worker_and_its_version_comes_back(self):
         """A worker that never sees the snapshot broadcasts to engines that were not part of the update window."""
         info = SimpleNamespace(
-            engine_cell_ids=["trainer-actor-0"], snapshot_cell_id_to_hashes={"trainer-actor-0": "workers-hash-9"}
+            engine_worker_types=None,
+            engine_cell_ids=["trainer-actor-0"],
+            snapshot_cell_id_to_hashes={"trainer-actor-0": "workers-hash-9"},
         )
         group = await _make_alive_controller(num_cells=1)
         for handle in get_raw_actor_handles(_cell(group, 0)):
@@ -1571,7 +1579,7 @@ class TestUpdateWeightsReachesTheWorker:
 
     async def test_reloading_the_trainer_state_does_not_rewind_the_published_version(self):
         """A hot restart reloads the cells while the controller survives, and restarting at version 1 would republish an old ordinal."""
-        info = SimpleNamespace(engine_cell_ids=[], snapshot_cell_id_to_hashes={})
+        info = _make_engines(0)
         group = await _make_alive_controller(num_cells=1)
         handles = get_raw_actor_handles(_cell(group, 0))
         for handle in handles:
@@ -1597,9 +1605,7 @@ class TestUpdateWeightsCarriesTheRollout:
         for handle in get_raw_actor_handles(_cell(group, 0)):
             ray.get(handle.set_update_weights_return_value.remote(_output(1)))
 
-        output = await group.update_weights(
-            info=SimpleNamespace(engine_cell_ids=[], snapshot_cell_id_to_hashes={}), rollout_id=rollout_id
-        )
+        output = await group.update_weights(info=_make_engines(0), rollout_id=rollout_id)
 
         for handle in get_raw_actor_handles(_cell(group, 0)):
             [update_call] = [c for c in ray.get(handle.get_calls.remote()) if c[0] == "update_weights"]
@@ -1656,8 +1662,10 @@ def _make_partial_target_controller(cells: list[_FakeTrainerCell], *, timeout: f
     controller.args = SimpleNamespace(
         debug_train_only=False,
         debug_rollout_only=False,
+        debug_skip_weight_update=False,
         trainer_model_id=None,
         colocate=False,
+        pause_generation_mode="retract",
         update_weight_transfer_mode="p2p",
         custom_weight_transfer_protocol_path=None,
         update_weights_timeout=timeout,
@@ -1665,6 +1673,7 @@ def _make_partial_target_controller(cells: list[_FakeTrainerCell], *, timeout: f
     controller._trainer_id = "trainer-0"
     controller._cells_by_id = {cell.cell_id: cell for cell in cells}
     controller._debug_trainer_load_state_timestamp = None
+    controller._active_collective_op = None
     return controller
 
 
@@ -1739,6 +1748,60 @@ class TestUpdateWeightsFromEveryAliveCell:
         assert _targets_of(cells[0]) == [["rollout-0"]]
         assert _targets_of(cells[1]) == [["rollout-1"]]
         assert _targets_of(cells[2]) == []
+
+    @pytest.mark.parametrize("debug_flag", ["debug_rollout_only", "debug_train_only"])
+    async def test_debug_runs_that_transfer_nothing_skip_pd_transfer_validation(self, debug_flag):
+        cell = _FakeTrainerCell(cell_index=0, output=_output(None))
+        controller = _make_partial_target_controller([cell])
+        setattr(controller.args, debug_flag, True)
+        controller.args.update_weight_transfer_mode = "disk-delta"
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+
+        output = await controller.update_weights(info=info)
+
+        assert output.weight_version is None
+        assert cell.received_infos == [info]
+
+    async def test_separate_trainer_rejects_unsupported_pd_transfer_before_dispatch(self):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.update_weight_transfer_mode = "disk-delta"
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+        with pytest.raises(AssertionError, match="UpdateWeightFromDiskDelta"):
+            await controller.update_weights(info=info)
+        assert _targets_of(cell) == []
+
+    async def test_separate_trainer_rejects_a_pd_pause_mode_other_than_in_place_before_dispatch(self):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.update_weight_transfer_mode = "broadcast"
+        controller.args.pause_generation_mode = "retract"
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+        with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+            await controller.update_weights(info=info)
+        assert _targets_of(cell) == []
+
+    @pytest.mark.parametrize(
+        ("transfer_mode", "pause_mode", "roles"),
+        [
+            pytest.param(
+                "broadcast", "in_place", [WorkerType.PREFILL, WorkerType.DECODE], id="pd_with_supported_modes"
+            ),
+            pytest.param("disk-delta", "retract", [WorkerType.REGULAR, WorkerType.REGULAR], id="regular_receivers"),
+        ],
+    )
+    async def test_pd_validation_stops_only_pd_receivers_with_unsupported_modes(
+        self, transfer_mode, pause_mode, roles
+    ):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.update_weight_transfer_mode = transfer_mode
+        controller.args.pause_generation_mode = pause_mode
+        info = replace(_make_engines(2), engine_worker_types=roles)
+
+        await controller.update_weights(info=info)
+
+        assert cell.received_infos == [info]
 
     async def test_the_targets_are_shared_only_among_the_cells_that_are_alive(self):
         """A share handed to a dead cell would leave its engines on the previous weights."""
@@ -2132,6 +2195,7 @@ class TestWeightUpdateResultEvent:
         group._trainer_id = "trainer-0"
         group._debug_trainer_load_state_timestamp = 7.0
         group._cells_by_id = _one_alive_cell()
+        group._active_collective_op = None
         group._execute_on = AsyncMock(return_value=[_output(2, "rollout-1"), _output(2, "rollout-1")])
 
         output = await group.update_weights(info=_make_engines(2), rollout_id=1)
@@ -2148,9 +2212,82 @@ class TestWeightUpdateResultEvent:
 
         assert output.weight_version == 5
 
+    async def test_pending_weight_update_targets_owning_cell_and_defers_result_event(self, _event_log_dir: Path):
+        class _BgProtocol(WeightTransferProtocol):
+            supports_background_sync = True
+
+            def connect(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def send_bucket(self, bucket):
+                raise NotImplementedError
+
+        args = _make_broadcast_args()
+        args.colocate = False
+        args.update_weight_transfer_mode = "custom"
+        args.custom_weight_transfer_protocol_path = "test:bg_protocol"
+        cell_0 = SimpleNamespace(cell_id="cell-0", cell_index=0, is_alive=True)
+        cell_1 = SimpleNamespace(cell_id="cell-1", cell_index=1, is_alive=True)
+        group = TrainerController.__new__(TrainerController)
+        group.args = args
+        group._trainer_id = "trainer-0"
+        group._debug_trainer_load_state_timestamp = 7.0
+        group._cells_by_id = {"cell-0": cell_0, "cell-1": cell_1}
+        group._pending_weight_update_cell = None
+        group._pending_weight_update_event_payload = None
+        group._active_collective_op = None
+        pending_out = WeightUpdateOutput(weight_version=5, failed_cell_ids=(), pending_weight_update=True)
+        group._execute_on = AsyncMock(side_effect=[[pending_out, pending_out], None])
+
+        with function_registry.temporary("test:bg_protocol", _BgProtocol):
+            await group.update_weights(info=_make_engines(1), rollout_id=2)
+            # Result event must not be published before background sync settles.
+            assert self._results(_event_log_dir) == []
+            await group.wait_pending_weight_update()
+
+        assert group._execute_on.await_args_list[1].args[:2] == (cell_0, "wait_pending_weight_update")
+        [event] = self._results(_event_log_dir)
+        assert event.published_version == 5
+
+        # If the owning cell died before settlement, fail loudly even when cell-1 is alive.
+        group._pending_weight_update_cell = cell_0
+        group._pending_weight_update_event_payload = {"dummy": True}
+        cell_0.is_alive = False
+        with function_registry.temporary("test:bg_protocol", _BgProtocol):
+            with pytest.raises(RuntimeError, match="cell-0 died before its pending background weight update"):
+                await group.wait_pending_weight_update()
+        assert len(self._results(_event_log_dir)) == 1
+
+    async def test_wait_pending_weight_update_rejects_concurrent_train(self):
+        """Running wait_pending_weight_update while train is in flight would race collectives on the cell."""
+        group = TrainerController.__new__(TrainerController)
+        group.args = _make_broadcast_args()
+        group._trainer_id = "trainer-0"
+        group._active_collective_op = "train"
+        group._pending_weight_update_cell = None
+        group._pending_weight_update_event_payload = None
+        with pytest.raises(RuntimeError, match="cannot run wait_pending_weight_update while train is in flight"):
+            await group.wait_pending_weight_update()
+
+    async def test_wait_pending_weight_update_is_noop_when_nothing_is_pending(self):
+        """With no tracked pending update, wait_pending_weight_update issues no RPC."""
+        group = TrainerController.__new__(TrainerController)
+        group.args = _make_broadcast_args()
+        group._trainer_id = "trainer-0"
+        group._active_collective_op = None
+        group._pending_weight_update_cell = None
+        group._pending_weight_update_event_payload = None
+        group._execute_first_alive = AsyncMock()
+        group._execute_on = AsyncMock()
+
+        await group.wait_pending_weight_update()
+
+        group._execute_first_alive.assert_not_awaited()
+        group._execute_on.assert_not_awaited()
+
     async def test_reloading_the_trainer_state_starts_a_new_lineage(self, _event_log_dir: Path):
         """A load_state rewinds the weights, so later results must not share the earlier lineage."""
-        info = SimpleNamespace(engine_cell_ids=["rollout-0"], snapshot_cell_id_to_hashes={"rollout-0": "h"})
+        info = _make_engines(1)
         group = await _make_alive_controller(num_cells=1)
         for handle in get_raw_actor_handles(_cell(group, 0)):
             ray.get(handle.set_update_weights_return_value.remote(_output(1)))
@@ -2254,3 +2391,11 @@ class TestIndependentDpInitialization:
             assert all(cell.is_alive for cell in group._cells)
         finally:
             await group.dispose()
+
+
+async def test_unique_supports_unhashable_values_and_rejects_empty_or_mismatched():
+    assert group_module._unique([{"a": [1, 2]}, {"a": [1, 2]}]) == {"a": [1, 2]}
+    with pytest.raises(ValueError, match="empty"):
+        group_module._unique([])
+    with pytest.raises(ValueError, match="differing"):
+        group_module._unique([{"a": 1}, {"a": 2}])

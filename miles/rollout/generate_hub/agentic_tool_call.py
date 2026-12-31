@@ -16,6 +16,7 @@ Agent function contract:
       request_kwargs: dict,
       metadata: dict,       # sample.metadata — env-specific fields
       api_key: str = ...,   # passed when --session-server-auth is enabled
+      cluster_base_url: str = ...,  # in-cluster session URL (passed when accepted)
       **kwargs,
   ) -> dict | None:
       ...
@@ -31,6 +32,7 @@ Agent function contract:
 
 import argparse
 import functools
+import inspect
 import logging
 import time
 from collections.abc import Callable
@@ -48,6 +50,7 @@ from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils.function_registry import load_function
 from miles.utils.output_store.dropped import record_dropped_samples
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.rollout_data_config import lower_limit
 from miles.utils.types import Sample
 
@@ -61,7 +64,6 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         "Pass --use-session-server to start the session server."
     )
     use_v2 = input.args.use_session_server == "v2"
-    collect_spec_metrics = use_v2 and input.args.sglang.common_value("speculative_algorithm") is not None
     # a mixed dataset may name a lower length limit
     max_seq_len = lower_limit(input.args.max_seq_len, input.sample.max_seq_len)
     tracer = await OpenAIEndpointTracer.create(
@@ -105,6 +107,9 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         }
         if tracer.api_key is not None:
             agent_call_kwargs["api_key"] = tracer.api_key
+        # omit for older agent functions without **kwargs or an explicit parameter
+        if _accepts_kwarg(custom_agent_function, "cluster_base_url"):
+            agent_call_kwargs["cluster_base_url"] = tracer.base_url
         agent_metadata = await call_agent_function(
             custom_agent_function,
             mode=input.args.custom_agent_function_mode,
@@ -141,8 +146,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     if collect_failed:
         sample = deepcopy(input.sample)
         sample.status = Sample.Status.ABORTED
-        if collect_spec_metrics:
-            sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
+        sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
         return GenerateFnOutput(samples=[sample] if use_v2 else sample)
 
     if not result.samples:
@@ -157,25 +161,17 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         sample.status = Sample.Status.ABORTED
         if refused_turns:
             sample.metadata[FORCING_REFUSED_TURNS_KEY] = refused_turns  # counted by MetricGatherer.on_forcing_refusals
-        if collect_spec_metrics:
-            sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
+        sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
         return GenerateFnOutput(samples=[sample] if use_v2 else sample)
 
-    session_rollout_metrics = None
-    if collect_spec_metrics:
-        session_rollout_metrics = result.session_metadata[SESSION_ROLLOUT_METRICS_KEY]
-        if session_rollout_metrics["session_id"] != tracer.session_id:
-            raise ValueError(
-                "session_rollout_metrics.session_id does not match the collected session: "
-                f"{session_rollout_metrics['session_id']!r} != {tracer.session_id!r}"
-            )
-        if session_rollout_metrics["metrics"] is None:
-            raise ValueError("a successful session collect must carry metrics")
-
     samples = result.samples
-    if collect_spec_metrics:
+    if use_v2:
+        try:
+            session_rollout_metrics = _validated_session_rollout_metrics(result.session_metadata, tracer.session_id)
+        except NonRetryableError:
+            record_dropped_samples(samples)
+            raise
         for sample in samples:
-            sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
             sample.metadata[SESSION_ROLLOUT_METRICS_KEY] = session_rollout_metrics
     if use_v2 and len(samples) > 1:
         # FIXME: handle sample index issues.
@@ -210,6 +206,35 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     return GenerateFnOutput(samples=sample)
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        or (p.name == name and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY))
+        for p in sig.parameters.values()
+    )
+
+
+def _validated_session_rollout_metrics(session_metadata: dict[str, Any], session_id: str) -> dict[str, Any]:
+    session_rollout_metrics = session_metadata.get(SESSION_ROLLOUT_METRICS_KEY)
+    if not isinstance(session_rollout_metrics, dict):
+        raise NonRetryableError(
+            f"v2 session collect reply missing {SESSION_ROLLOUT_METRICS_KEY!r} dict "
+            f"(got {type(session_rollout_metrics).__name__})"
+        )
+    if session_rollout_metrics.get("session_id") != session_id:
+        raise NonRetryableError(
+            "session_rollout_metrics.session_id does not match the collected session: "
+            f"{session_rollout_metrics.get('session_id')!r} != {session_id!r}"
+        )
+    if session_rollout_metrics.get("metrics") is None:
+        raise NonRetryableError("a successful session collect must carry metrics")
+    return session_rollout_metrics
+
+
 @functools.cache
 def _warn_max_seq_len_does_not_stop_the_agent() -> None:
     """Once per process: the session server leaves the agent's control flow alone, so the limit only truncates."""
@@ -226,7 +251,8 @@ def _add_arguments(parser: argparse.ArgumentParser):
         choices=AGENT_FUNCTION_MODES,
         default="subproc",
         help="Where each agent call runs: subproc, a child process of its own so one episode's "
-        "blocking step or crash cannot stall the others; or inline, on the rollout's event loop.",
+        "blocking step or crash cannot stall the others; forkserver, the same, forked from a server that "
+        "preloaded the agent's modules; or inline, on the rollout's event loop.",
     )
 
 

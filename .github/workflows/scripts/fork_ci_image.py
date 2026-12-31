@@ -30,6 +30,7 @@ from tests.ci.ci_policy import resolve_workflow_inputs  # noqa: E402
 
 API_URL = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 CPU_JOBS = {f"stage-a-cpu ({partition}) / run-cpu" for partition in range(4)}
+ACTIVE_RUN_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
 REQUEST_KEYS = {"pr", "merge_sha", "inputs_hash", "run_id", "run_attempt", "force_rebuild", "labels"}
 # The PR_IMAGE_ARCHES key whose PR-side job sends a request -> its source workflow and
 # the architectures the request covers (each built by one publisher job).
@@ -100,7 +101,7 @@ def parse_request(data):
 
 def validate_identity(request, run, pr, repository, workflow_id):
     require(run["id"] == request["run_id"] and run["run_attempt"] == request["run_attempt"], "Stale run attempt")
-    require(run["event"] == "pull_request" and run["status"] == "in_progress", "Expected an active PR run")
+    require(run["event"] == "pull_request" and run["status"] in ACTIVE_RUN_STATUSES, "Expected an active PR run")
     require(run["repository"]["full_name"] == repository, "Wrong run repository")
     require(
         run["workflow_id"] == workflow_id
@@ -225,7 +226,7 @@ def wait_request(event, repository, run_id):
 def require_active_source(request, repository):
     run = api(f"repos/{repository}/actions/runs/{request['run_id']}")
     require(
-        run["run_attempt"] == request["run_attempt"] and run["status"] == "in_progress",
+        run["run_attempt"] == request["run_attempt"] and run["status"] in ACTIVE_RUN_STATUSES,
         "Source CI attempt is no longer active",
     )
     return run

@@ -81,6 +81,13 @@ async def run_agent(base_url, prompt, request_kwargs, metadata, **kwargs):
 ```
 
 - `base_url` already includes `/sessions/<id>`; do not append the session path.
+  When an external session-server address is configured
+  (`--session-server-external-host` or `MILES_NODE_EXTERNAL_IP`), `base_url`
+  carries that external address for agents running outside the cluster.
+- `cluster_base_url` (passed when your function accepts it or `**kwargs`)
+  carries the in-cluster session URL. Agents that run inside the rollout worker
+  process should dial it rather than another node's external address; it equals
+  `base_url` when no external address is configured.
 - `prompt` is the input sample's OpenAI `messages` list.
 - `request_kwargs` contains the rollout sampling settings in
   `ChatCompletionRequest`-compatible form. For example, Miles maps
@@ -115,6 +122,44 @@ for their sandbox requests to time out. The contract changes in three ways:
 
 Cancelling a call cancels the agent inside its process, so cleanup such as closing
 a sandbox still runs; an agent still running two minutes later is stopped.
+
+`--custom-agent-function-mode forkserver` keeps that contract and changes only
+how the process starts. Under `subproc` each call's fresh interpreter imports the
+agent's stack again, and a step starts all its calls at once, so the imports run
+once per sample on the same CPUs before any request reaches the engines. Under
+`forkserver` the rollout process starts a server that imports the agent
+function's module once, then forks a process per call from it. The agent function
+may also name what its server imports beyond its own module, and the answer can
+differ from call to call: a `preload_modules` attribute takes each call's keyword
+arguments and returns the modules to preload:
+
+```python
+async def run_agent(base_url, prompt, request_kwargs, metadata, **kwargs):
+    ...  # the agent function above
+
+
+def _preload(*, metadata, **kwargs) -> list[str]:
+    # a module, or an entry point within one, such as "my_harness.Agent.from_config"
+    return [metadata["harness"]]
+
+
+run_agent.preload_modules = _preload
+```
+
+Each set of modules gets a server of its own, kept for the run, so a run that
+mixes agents forks each from its own server; the same modules in another order
+are another set. Forking a process that runs threads can deadlock it, so if a
+preloaded module starts a Python thread at import, the calls for that set fall
+back to `subproc`,
+with a warning naming the module. Every fork also shares whatever else the
+imports left open, such as a connection, a file or a process pool's queues, so a
+preloaded module should open those on first use rather than at import. Forks inherit the environment the
+server started with, at the first call for its modules, rather than the rollout
+process's at the time of the call. Only Python's threads are checked: a native
+pool that is not safe to fork, such as an OpenMP pool, started at import can hang
+a fork that uses it. A server that dies is replaced on
+the next call; a module that fails to import, or an entry point it does not
+define, fails every call that preloads it for the rest of the run.
 
 `--custom-agent-function-mode inline` runs the agent on the rollout's event loop,
 as before; use it for debugging and for agents that keep state across calls.
@@ -228,7 +273,7 @@ replay, every pause mode requests only additional R3 rows, so earlier turns keep
 the routes they were decoded with even when a `retract` weight sync makes a later
 turn re-prefill them. A turn retracted while it is decoding still re-prefills with
 recomputed routes, and R3 replays those for the tokens it decoded before the retract,
-unless v1 runs with
+unless the run uses
 [routing replay forcing](/advanced/miles-router#experimental-routing-replay-forcing),
 which makes the engine reuse the first-computed routes.
 
@@ -256,8 +301,21 @@ its episode at the limit instead of looping on replies SGLang auto-truncated.
 There is no auto-detection. Pick the family matching your model. Each named
 family resolves a maintainer-verified `FIXED_TEMPLATE` registration from
 `--tito-model` alone. The registration owns the bundled Jinja or
-HuggingFace-native template, fixed template arguments, and the bundled SGLang
-reasoning and tool-call parsers.
+HuggingFace-native template and the fixed template arguments.
+
+Most named families also register their SGLang reasoning and tool-call parsers.
+On the engines it launches, Miles then sets `--sglang-reasoning-parser` and
+`--sglang-tool-call-parser` for you: you can omit the flags, and a value that
+disagrees with the registered one is an error. In these cases Miles sets nothing
+and checks nothing, so set the parsers yourself. Without them the agent receives
+no `tool_calls`, and its episode can end after the first reply:
+
+| Case | What to set |
+|---|---|
+| `kimi25` | `--sglang-reasoning-parser kimi_k2 --sglang-tool-call-parser kimi_k2_raw_id` |
+| `inkling` | `--sglang-reasoning-parser inkling --sglang-tool-call-parser inkling` |
+| `default` | Both flags, with the parsers your model needs |
+| Engines Miles does not launch, such as `--rollout-external-engine-addrs` | `--reasoning-parser` and `--tool-call-parser` where you start the engines |
 
 A named family rejects `--chat-template-path` overrides and conflicting fixed
 arguments. Use `--tito-model default` for a custom or checkpoint-native renderer,

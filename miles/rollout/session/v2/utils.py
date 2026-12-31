@@ -90,6 +90,7 @@ def build_leaf_material(
             sample = merge_samples(turns, registry.tokenizer)
         adopt_session_records(sample, records)
         flat: dict[str, Any] = {
+            "session_id": session_id,
             "accumulated_token_ids": list(leaf.token_ids),
             "turn_args": filter_turn_args(leaf.turn_args),
             "leaf": {

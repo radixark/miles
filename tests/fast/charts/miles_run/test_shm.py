@@ -55,6 +55,13 @@ def _pod_spec_of_sole_pool(*args: str) -> dict[str, Any]:
     return pool["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]
 
 
+def _pod_spec_of_pool_that_hosts_engines(*args: str) -> dict[str, Any]:
+    trainer = [{**TRAINER[0], "hostedLayout": "{}"}]
+    rendered = render_run("--set-json", f"run.trainerEngines={json.dumps(with_object_names(trainer))}", *args)
+    pool = objects_of_kind(rendered, "LeaderWorkerSet")[0]
+    return pool["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]
+
+
 def _pod_spec_of_colocated_trainer_pool() -> dict[str, Any]:
     rendered = render_run(
         "--set-json",
@@ -108,6 +115,46 @@ class TestPoolPodsShareTheHostSharedMemory:
         assert len(_shm_mounts(pod_spec)) == 1
         assert pod_spec["hostIPC"] is True
 
+    def test_a_pool_that_hosts_engines_keeps_shared_memory_to_its_own_pod(self):
+        """Two engine workers that see one /dev/shm take each other for neighbours on a node and hang at startup."""
+        pod_spec = _pod_spec_of_pool_that_hosts_engines()
+
+        assert _shm_volume(pod_spec) == {"name": "dev-shm", "emptyDir": {"medium": "Memory"}}
+        assert _shm_mounts(pod_spec) == [{"name": "dev-shm", "mountPath": "/dev/shm"}]
+        assert "hostIPC" not in pod_spec
+
+    def test_a_pool_that_hosts_engines_keeps_a_cluster_sized_volume_of_its_own(self):
+        """An emptyDir is private to its pod already, and the size limit the cluster gave it must survive."""
+        pod_spec = _pod_spec_of_pool_that_hosts_engines(
+            "--set",
+            "infra.devShm.hostPath=null",
+            "--set-json",
+            'infra.devShm.emptyDir={"medium":"Memory","sizeLimit":"8Gi"}',
+        )
+
+        assert _shm_volume(pod_spec)["emptyDir"] == {"medium": "Memory", "sizeLimit": "8Gi"}
+
+    def test_a_pool_that_hosts_engines_keeps_an_empty_emptydir_as_the_cluster_wrote_it(self):
+        """An emptyDir with no field set is the node's default medium, not memory the pod is charged for."""
+        pod_spec = _pod_spec_of_pool_that_hosts_engines(
+            "--set", "infra.devShm.hostPath=null", "--set-json", "infra.devShm.emptyDir={}"
+        )
+
+        assert _shm_volume(pod_spec)["emptyDir"] == {}
+
+    def test_a_pool_that_hosts_engines_mounts_its_volume_where_sglang_looks(self):
+        """The engines open /dev/shm whatever path the cluster mounts its shared memory at for other pools."""
+        pod_spec = _pod_spec_of_pool_that_hosts_engines(
+            "--set",
+            "infra.devShm.hostPath=null",
+            "--set-json",
+            'infra.devShm.emptyDir={"medium":"Memory"}',
+            "--set",
+            "infra.devShm.mountPath=/mnt/shared-memory",
+        )
+
+        assert _shm_mounts(pod_spec) == [{"name": "dev-shm", "mountPath": "/dev/shm"}]
+
     def test_a_pool_that_shares_no_handles_gets_the_directory_and_not_the_namespace(self):
         """A run nothing colocates needs the size nccl asks for, and no second pod holds handles into it."""
         pod_spec = _pod_spec_of_sole_pool()
@@ -120,6 +167,13 @@ class TestPoolPodsShareTheHostSharedMemory:
         pod_spec = _pod_spec_of_sole_pool("--set", "infra.devShm.hostPath.path=/run/shm")
 
         assert _shm_volume(pod_spec)["hostPath"]["path"] == "/run/shm"
+
+    def test_a_runner_that_shares_the_node_mounts_its_own_directory_of_it(self):
+        """Runners on one node each clear their own jobs' shm, so each job mounts its runner's directory."""
+        pod_spec = _pod_spec_of_sole_pool("--set", "infra.devShm.subPath=miles-${NAMESPACE}-runner-a")
+
+        assert _shm_volume(pod_spec)["hostPath"]["path"] == "/dev/shm"
+        assert _shm_mounts(pod_spec)[0]["subPath"] == f"miles-{NAMESPACE}-runner-a"
 
     def test_a_cluster_that_would_rather_size_it_itself_can_ask_for_memory(self):
         """The size knob the run lost only ever made sense on a volume of the pod's own, which is this one."""
