@@ -24,27 +24,30 @@ def _normalize_text(text: str) -> str:
 # lowercase filler word may sit between keyword and letter, and never a negation ("is not A").
 _LETTER = r"\(?([A-Z])\)?(?![A-Za-z0-9])"
 _FILLER = r"(?:(?!(?:not|never|no)\b)[a-z]+\s+)?"
-# A negated predicate right after an option/choice mention, e.g. "Option A is incorrect" or
-# "Choice B: wrong", marks an elimination step rather than a commitment.
-_ELIMINATION_AFTER = (
-    r"(?:\s*[:\-])?\s*(?i:(?:is|are|can(?:\s+be|'t\s+be)?|cannot\s+be|should\s+be|must\s+be|would\s+be)?\s*"
-    r"(?:also\s+|clearly\s+|definitely\s+|obviously\s+|simply\s+)?"
-    r"(?:not\b|incorrect\b|wrong\b|false\b|invalid\b|eliminated\b|ruled\s+out\b|impossible\b|too\s+|fails\b))"
-)
+# A bare mention of "option A" in a comparison or elimination is not a decision.
+# Require a commitment, in priority order. A standalone final letter is handled below.
 _LETTER_PATTERNS = [
-    r"(?i:final\s*(?:answer|option))\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
-    r"(?i:answer)\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
-    r"\b([A-Z])\)?\s*(?i:is\s*(?:the\s*)?correct)",
-    r"(?i:option|choice)\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER + r"(?!" + _ELIMINATION_AFTER + r")",
+    r"\b(?i:final\s*(?:answer|option|choice))\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
+    r"\b(?i:answer|my choice|correct option)\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
+    r"\b(?i:I\s+(?:would\s+)?(?:choose|pick|select)\s+(?:(?:option|choice)\s+)?)" + _LETTER,
+    r"\b([A-Z])\)?\s+(?i:is\s+(?:the\s+)?(?:correct|best|right)\b)",
+    r"\b(?i:option|choice)\s*(?i:is\b|:)\s*" + _LETTER,
+    r"\b(?i:matches|matching|corresponds to|is|only)\s+(?i:option|choice)\s+" + _LETTER,
+    r"^(?i:option|choice)\s+" + _LETTER + r"(?=[.!]\s|\s+(?i:because|since)\b)",
+    r"(?:[,:]\s*|\b(?i:therefore|thus|so)\s+)(?i:option|choice)\s+" + _LETTER + r"[.!]?$",
 ]
+_STANDALONE_CHOICE = r"(?:(?i:option|choice)\s+)?" + _LETTER + r"[.!]?"
+# Read the label before stripping markup. A value can itself contain nested
+# LaTeX or assignments such as \boxed{\text{D: A = 1, B = 2}}.
+_BOXED_LABEL = r"(?:\${1,2}|\\\[)?\s*\\boxed\{(?:\\text\{)?\(?([A-Z])\)?:\s+\S.*\}"
+_ALTERNATIVE = re.compile(r"\s+(?i:or|and)\s+(?:(?i:option|choice)\s+)?" + _LETTER)
 # An option label at the start of the answer, e.g. "C. 42 eV" or "(C) 42 eV" inside a box.
 # The text after it must not be another option label, so "(A) (B) (C) (D)" is not a commitment.
 _LEADING_LABEL = r"\s*\(?([A-Z])(?:[.:]|\))\s+(?!\(?[A-Z](?:[.:)\s]|$))\S.*"
 # A letter that ends the answer, e.g. "I pick B", "Therefore, B." or a bare "(B)".
 _TRAILING_LETTER = r"(?:^|[^\w(])\(?([A-Z])\)?[.!]?\s*$"
-# Text right before that trailing letter that makes it a hedge or a rejection rather than a
-# commitment: one item of a list ("A B C D", "A or B") or a negated option ("not C").
-_NOT_COMMITTED_TAIL = r"(?:\b[A-Z]\)?\s*(?:[,./;]|\bor\b|\band\b)?|(?i:\b(?:not|never|no)))\s*\(?$"
+# Exclude lists, negations and incidental option mentions from the trailing-letter fallback.
+_NOT_COMMITTED_TAIL = r"(?:\b[A-Z]\)?\s*(?:[,./;]|\bor\b|\band\b)?|(?i:\b(?:not|never|no|option|choice)))\s*\(?$"
 
 
 def _unwrap_markup(text: str) -> str:
@@ -63,17 +66,41 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
     if not response:
         return None
 
-    text = _unwrap_markup(_strip_chain_of_thought(response)).strip()
+    visible = _strip_chain_of_thought(response)
+    text = _unwrap_markup(visible).strip()
     valid_letters = {letter.upper() for letter in valid_letters}
-    for pattern in _LETTER_PATTERNS:
-        matches = [match for match in re.finditer(pattern, text) if match.group(1) in valid_letters]
-        if matches:
-            return matches[-1].group(1)
+    # A final line containing only the choice (often a boxed letter) resolves earlier discussion.
+    last_line = text.rsplit("\n", 1)[-1].strip()
+    match = re.fullmatch(_STANDALONE_CHOICE, last_line)
+    if match and match.group(1) in valid_letters:
+        return match.group(1)
 
-    last_line = text.splitlines()[-1] if text else ""
+    final_line = visible.rstrip(" \t\r\n$").rsplit("\n", 1)[-1].strip()
+    match = re.fullmatch(_BOXED_LABEL, final_line)
+    if match and match.group(1) in valid_letters:
+        return match.group(1)
+
+    for pattern in _LETTER_PATTERNS:
+        # A later explicit correction can supersede an earlier answer.
+        selected = None
+        for match in re.finditer(pattern, text):
+            if match.group(1) in valid_letters and not _ALTERNATIVE.match(text, match.end()):
+                selected = match.group(1)
+        if selected:
+            return selected
+
     match = re.search(_TRAILING_LETTER, last_line)
     if match and match.group(1) in valid_letters and not re.search(_NOT_COMMITTED_TAIL, last_line[: match.start(1)]):
         return match.group(1)
+
+    # A single displayed choice may precede an explanation. Never take an
+    # inline comparison or a list of boxes as an answer.
+    if visible.count(r"\boxed{") == 1:
+        line = next(line for line in visible.splitlines() if r"\boxed{" in line)
+        choice = _unwrap_markup(line).strip()
+        match = re.fullmatch(_STANDALONE_CHOICE, choice) or re.fullmatch(_LEADING_LABEL, choice)
+        if match and match.group(1) in valid_letters:
+            return match.group(1)
 
     # Only a single-line answer may be read by its leading label; a multi-line walkthrough that
     # opens with "A. Incorrect because ..." has not chosen A.
