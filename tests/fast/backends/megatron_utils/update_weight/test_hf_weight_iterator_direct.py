@@ -8,7 +8,7 @@ from tests.fast.fixtures.inkling_provider_fixtures import inkling_adapter_model,
 
 from miles.backends.megatron_utils.update_weight import hf_weight_iterator_direct as direct_module
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator_direct import HfWeightIteratorDirect
-from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
+from miles.backends.training_utils.weight_update.hf_weight_iterator import HfNameRoute, WeightUpdatePlacement
 from miles.utils.args.custom_function import CustomFunctionConfig
 
 _ = inkling_adapter_model, inkling_provider_env
@@ -121,6 +121,54 @@ class TestLocalExpertPlacement:
 
         assert ("peer.expert.weight" in names) is yields
         assert bool(names) is yields
+
+    @pytest.mark.parametrize("materialize", [True, False])
+    def test_routed_expert_exchange_overlaps_batches_and_joins_when_not_materializing(
+        self,
+        expert_owner_iterator: Callable[..., HfWeightIteratorDirect],
+        monkeypatch: pytest.MonkeyPatch,
+        materialize: bool,
+    ) -> None:
+        """The lookahead starts batch i+1 before finishing batch i, yields the last batch, and still runs every
+        batch's exchange collective on a non-materializing rank."""
+        iterator = expert_owner_iterator(0, gather_pp=True, gather_ep=True, update_weight_buffer_size=1)
+        assert len(iterator._expert_batches) == 2
+        events: list[str] = []
+        created: list[int] = []
+
+        class _FakeExchange:
+            def __init__(self, *, group, route):
+                self._index = len(created)
+                created.append(self._index)
+
+            def start(self, units, *, device):
+                events.append(f"start:{self._index}")
+                return units
+
+            def finish(self, in_flight):
+                events.append(f"finish:{self._index}")
+                return in_flight
+
+        monkeypatch.setattr(direct_module, "ExpertExchange", _FakeExchange)
+        monkeypatch.setattr(
+            iterator, "_convert_to_hf_param_units", lambda named_params: [[named] for named in named_params]
+        )
+        monkeypatch.setattr(direct_module.torch.cuda, "current_device", lambda: "cpu")
+        monkeypatch.setattr(direct_module.torch, "device", lambda *args: "cpu")
+        monkeypatch.setattr(direct_module, "_iter_mm_tower_units", lambda args, materialize: iter(()))
+        iterator._non_expert_batches = []
+        weights = {info.name: torch.ones(1) for batch in iterator._expert_batches for info in batch.param_infos}
+        route = HfNameRoute(hf_names_by_rank=(frozenset(weights), frozenset()))
+
+        names = [
+            name
+            for unit in iterator._iter_hf_param_units(weights, materialize=materialize, route=route)
+            for name, _ in unit
+        ]
+
+        assert events == ["start:0", "start:1", "finish:0", "finish:1"]
+        expected = [f"decoder.layers.0.mlp.experts.linear_fc1.weight{i}" for i in (0, 1)]
+        assert names == (expected if materialize else [])
 
     @pytest.mark.parametrize("etp_size,gather_ep", [(1, False), (2, True)])
     def test_experts_split_over_etp_are_still_gathered_across_ep(

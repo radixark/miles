@@ -38,11 +38,15 @@ class _RecordingApiClient:
         engine_index: int,
         failing_method: str | None = None,
         gates: dict[str, threading.Event] | None = None,
+        rejected_method: str | None = None,
+        rejected_message: str = "engine rejected",
     ):
         self._calls = calls
         self._engine_index = engine_index
         self._failing_method = failing_method
         self._gates = gates if gates is not None else {}
+        self._rejected_method = rejected_method
+        self._rejected_message = rejected_message
 
     def __getattr__(self, name: str):
         async def method(**kwargs):
@@ -50,6 +54,8 @@ class _RecordingApiClient:
                 raise TimeoutError(f"{name} gate timed out")
             if name == self._failing_method:
                 raise RuntimeError(f"{name} failed")
+            if name == self._rejected_method:
+                return {"success": False, "message": self._rejected_message}
             self._calls.append((self._engine_index, name, kwargs))
             return {"success": True}
 
@@ -62,6 +68,8 @@ def _make_engines(
     failing_method: str | None = None,
     failing_engine_index: int = 0,
     later_engine_gates: dict[str, threading.Event] | None = None,
+    rejected_method: str | None = None,
+    rejected_message: str = "engine rejected",
 ) -> list[_RecordingApiClient]:
     return [
         _RecordingApiClient(
@@ -69,6 +77,8 @@ def _make_engines(
             engine_index,
             failing_method if engine_index == failing_engine_index else None,
             later_engine_gates if engine_index == _ENGINE_COUNT - 1 else None,
+            rejected_method if engine_index == failing_engine_index else None,
+            rejected_message,
         )
         for engine_index in range(_ENGINE_COUNT)
     ]
@@ -93,7 +103,6 @@ def _make_updater(
     protocol = SimpleNamespace(
         use_weight_update_session=True,
         needs_base_resync_for_lora=False,
-        hf_name_route=None,
         is_sender=True,
         group_name="test",
         rollout_engines=engines,
@@ -106,6 +115,8 @@ def _make_updater(
         ),
         required_placement=MagicMock(),
         supports_lora=False,
+        yields_rank_local_experts=False,
+        iteration_options=lambda *a, **k: {},
         begin_sync=begin_sync,
         begin_sync_versions=begin_sync_versions,
         after_session_open=MagicMock(),
@@ -302,6 +313,39 @@ class TestWeightUpdateSessionFrame:
             else:
                 assert not cell.is_errored
                 assert observed == phases
+
+    @pytest.mark.parametrize("rejected_method", ["begin_weight_update", "end_weight_update", "update_weight_version"])
+    def test_a_rejected_session_rpc_isolates_the_cell_under_ft_and_surfaces_message(
+        self, rejected_method: str
+    ) -> None:
+        calls: list[tuple[int, str, dict]] = []
+        updater = _make_updater(
+            _make_engines(calls, rejected_method=rejected_method, rejected_message="engine rejected"),
+            weight_update_ft=True,
+        )
+        updater.args = updater.args.model_copy(update={"colocate": False, "update_weight_transfer_mode": "p2p"})
+
+        _run(updater)
+
+        phases = _PREPARE_PHASES + _FINALIZE_PHASES
+        cell_0 = updater.protocol.cell_updaters_of_cell_id["cell-0"]
+        cell_1 = updater.protocol.cell_updaters_of_cell_id["cell-1"]
+        assert cell_0.is_errored
+        assert "engine rejected" in str(cell_0._error)
+        assert [name for index, name, _ in calls if index == 0] == phases[: phases.index(rejected_method)]
+        assert not cell_1.is_errored
+        assert [name for index, name, _ in calls if index == 1] == phases
+
+    @pytest.mark.parametrize("rejected_method", ["begin_weight_update", "end_weight_update", "update_weight_version"])
+    def test_a_rejected_session_rpc_raises_with_message_without_ft(self, rejected_method: str) -> None:
+        calls: list[tuple[int, str, dict]] = []
+        updater = _make_updater(
+            _make_engines(calls, rejected_method=rejected_method, rejected_message="engine rejected"),
+            weight_update_ft=False,
+        )
+
+        with pytest.raises(RuntimeError, match="engine rejected"):
+            _run(updater)
 
     def test_a_trainer_protocol_failure_still_aborts_before_engine_publication(self) -> None:
         """A trainer-wide transfer failure must escape without publishing or resuming any engine."""

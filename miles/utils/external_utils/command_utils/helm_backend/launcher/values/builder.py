@@ -23,6 +23,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc 
 )
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.pool_entry import build_entry
 from miles.utils.external_utils.command_utils.helm_backend.naming import RunNames
+from miles.utils.object_store_config import MOONCAKE_HANDSHAKE_DEFAULTS
 from miles.utils.workers.connection_config import StaticConnConfig, build_static_conn_config
 from miles.utils.workers.naming import compute_cell_id
 from miles.utils.workers.serving.utils import override_env
@@ -36,7 +37,11 @@ _COLOCATE_PAIRING_COMPONENT = "colocate-pairing"
 def build_values(
     specs: list[BaseSpec], plan: LaunchPlan, *, scaling: ScalingConfig, static_connections: StaticConnConfig
 ) -> MilesRunChartValues:
-    with override_env(plan.env):
+    # An engine's handshake defaults go into its pool's env, which the chart ranks above infra.env.
+    infra_handshake_env = {
+        name: value for name, value in plan.infra_env.items() if name in MOONCAKE_HANDSHAKE_DEFAULTS
+    }
+    with override_env(plan.env | infra_handshake_env):
         return MilesRunChartValues(
             run=_build_run_values(specs, plan, scaling=scaling, static_connections=static_connections),
             extra_manifests=plan.extra_manifests or None,

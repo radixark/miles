@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -157,11 +158,13 @@ class FakeHostMapping:
 
     def __init__(self, mapping):
         self.registered = False
+        self.pin_attempted = False
         self.mapping = mapping
         self.capacity = len(mapping)
         self.view = memoryview(mapping)
 
     def pin(self):
+        self.pin_attempted = True
         self.registered = True
 
     def close(self):
@@ -1024,6 +1027,32 @@ class TestHostSnapshot(unittest.TestCase):
             fcntl.flock(probe, fcntl.LOCK_UN)
 
 
+@pytest.mark.parametrize(
+    "fstype,admitted",
+    [("tmpfs", True), ("ext4", True), ("xfs", True), ("nfs4", False), ("fuse.sshfs", False), ("cifs", False)],
+)
+def test_host_cache_admits_tmpfs_or_local_disk_and_rejects_emulated_flock(tmp_path, monkeypatch, fstype, admitted):
+    # The innermost mount decides; NFS, CIFS and FUSE emulate flock with POSIX locks cohort reclamation cannot use.
+    root = tmp_path / "cache"
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "22 1 0:21 / / rw - overlay overlay rw\n"
+        f"23 22 0:22 / {str(tmp_path.resolve()).replace(' ', chr(92) + '040')} rw - {fstype} {fstype} rw\n"
+    )
+    real_open = open
+
+    def fake_open(path, *args, **kwargs):
+        return real_open(mountinfo if path == "/proc/self/mountinfo" else path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    monkeypatch.setenv("GPU_DELTA_HOST_CACHE_DIR", str(root))
+    if admitted:
+        assert host._cache_base() == root.resolve()
+    else:
+        with pytest.raises(ValueError, match="tmpfs or a local ext4/xfs disk"):
+            host._cache_base()
+
+
 @pytest.mark.parametrize("pause", ["after-mkdir", "before-live-lock"])
 def test_owner_reclaims_only_unlocked_cohorts_under_the_root_lock(tmp_path, pause):
     live = host._attach_namespace(tmp_path, tmp_path / "live", reclaim=False)
@@ -1673,3 +1702,196 @@ def test_grown_and_shrunk_capacity_are_scale_invariant_and_bounded():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_failed_pin_releases_lease_for_peers_and_does_not_retry_on_reattach(tmp_path, monkeypatch):
+    """A failed cuMemHostRegister must neither hold the shared pin lease nor retry when reattaching."""
+    import torch
+    from miles_gpu_delta.utils import host_worker, memory
+
+    backing = tmp_path / "prepared-1.bin"
+    backing.write_bytes(b"\x00" * 4096)
+    prepared = {
+        "generation": 1,
+        "capacity": 4096,
+        "file": "prepared-1.bin",
+        "identity": host_worker._identity(os.stat(backing)),
+    }
+    pin_calls = []
+
+    class FakeDriver:
+        def cuCtxGetCurrent(self):
+            return (0, 11)
+
+        def cuMemHostRegister(self, address, size, flags):
+            pin_calls.append((address, size, flags))
+            return (1,)  # CUDA_ERROR_INVALID_VALUE
+
+    monkeypatch.setattr(memory, "_driver", lambda: FakeDriver())
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
+
+    def make_cache():
+        cache = host.HostArena.__new__(host.HostArena)
+        cache.directory = tmp_path
+        cache.device = 0
+        cache.shared_allocation = None
+        cache.shared_capacity = None
+        cache._pin_lease = None
+        cache.hardware = None
+        return cache
+
+    rank0 = make_cache()
+    rank1 = make_cache()
+    try:
+        m0 = {"host_rank_allocation_s": 0.0}
+        rank0._attach_shared_arena(prepared, m0, hardware=False)
+        assert not rank0.shared_allocation.registered
+        assert rank0.shared_allocation.pin_attempted
+        assert rank0._pin_lease is None
+        assert len(pin_calls) == 1
+
+        # Reattaching the same generation on rank0 reuses the pageable mapping without retrying registration.
+        m0_again = {"host_rank_allocation_s": 0.0}
+        rank0._attach_shared_arena(prepared, m0_again, hardware=False)
+        assert m0_again["host_rank_mapping_reused"] == 1
+        assert len(pin_calls) == 1
+
+        # A peer must still be able to take LOCK_EX on .pinned-1 (i.e. migration serialization is not skipped).
+        lease_probe = (tmp_path / ".pinned-1").open("a+b")
+        try:
+            fcntl.flock(lease_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lease_probe, fcntl.LOCK_UN)
+        finally:
+            lease_probe.close()
+
+        m1 = {"host_rank_allocation_s": 0.0}
+        rank1._attach_shared_arena(prepared, m1, hardware=False)
+        assert not rank1.shared_allocation.registered
+        assert rank1._pin_lease is None
+        assert len(pin_calls) == 2
+    finally:
+        rank0._close_shared()
+        rank1._close_shared()
+
+
+def test_failed_pin_releases_lease_inside_pin_lock_serializing_peers(tmp_path, monkeypatch):
+    """After a failed cuMemHostRegister, .pinned-<gen> must be unlocked before .pin.lock is released."""
+    import contextlib
+
+    import torch
+    from miles_gpu_delta.utils import host_worker, memory
+
+    backing = tmp_path / "prepared-1.bin"
+    backing.write_bytes(b"\x00" * 4096)
+    prepared = {
+        "generation": 1,
+        "capacity": 4096,
+        "file": "prepared-1.bin",
+        "identity": host_worker._identity(os.stat(backing)),
+    }
+
+    rank_a_paused = threading.Event()
+    resume_rank_a = threading.Event()
+    rank_b_in_pin = threading.Event()
+    release_rank_b = threading.Event()
+    rank_c_started = threading.Event()
+    state_lock = threading.Lock()
+    active_pins = [0]
+    max_concurrent_pins = [0]
+    call_order = []
+
+    rank_tag = threading.local()
+
+    class FakeDriver:
+        def cuCtxGetCurrent(self):
+            return (0, 11)
+
+        def cuMemHostRegister(self, address, size, flags):
+            tag = getattr(rank_tag, "name", "?")
+            with state_lock:
+                active_pins[0] += 1
+                max_concurrent_pins[0] = max(max_concurrent_pins[0], active_pins[0])
+                call_order.append(("enter", tag))
+            try:
+                if tag == "B":
+                    rank_b_in_pin.set()
+                    assert release_rank_b.wait(5)
+                return (1,)  # CUDA_ERROR_INVALID_VALUE
+            finally:
+                with state_lock:
+                    call_order.append(("exit", tag))
+                    active_pins[0] -= 1
+
+    orig_exclusive_lock = host._exclusive_lock
+
+    @contextlib.contextmanager
+    def paused_exclusive_lock(path, cancelled=None):
+        with orig_exclusive_lock(path, cancelled):
+            yield
+        if getattr(rank_tag, "name", None) == "A":
+            # Pause rank A immediately after releasing .pin.lock, before outer finally runs.
+            rank_a_paused.set()
+            assert resume_rank_a.wait(5)
+
+    monkeypatch.setattr(memory, "_driver", lambda: FakeDriver())
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
+    monkeypatch.setattr(host, "_exclusive_lock", paused_exclusive_lock)
+
+    def make_cache():
+        cache = host.HostArena.__new__(host.HostArena)
+        cache.directory = tmp_path
+        cache.device = 0
+        cache.shared_allocation = None
+        cache.shared_capacity = None
+        cache._pin_lease = None
+        cache.hardware = None
+        return cache
+
+    caches = {name: make_cache() for name in ("A", "B", "C")}
+    errors = []
+
+    def run_rank(name):
+        rank_tag.name = name
+        try:
+            if name == "C":
+                rank_c_started.set()
+            caches[name]._attach_shared_arena(prepared, {"host_rank_allocation_s": 0.0}, hardware=False)
+        except BaseException as exc:
+            errors.append((name, exc))
+
+    t_a = threading.Thread(target=run_rank, args=("A",))
+    t_b = threading.Thread(target=run_rank, args=("B",))
+    t_c = threading.Thread(target=run_rank, args=("C",))
+    try:
+        t_a.start()
+        assert rank_a_paused.wait(5)
+        # While A is paused after releasing .pin.lock, B must still serialize under .pin.lock.
+        t_b.start()
+        assert rank_b_in_pin.wait(5)
+        t_c.start()
+        assert rank_c_started.wait(5)
+        # Give C time to reach .pin.lock and verify it does not enter registration concurrently with B.
+        time.sleep(0.05)
+        assert max_concurrent_pins[0] == 1
+        resume_rank_a.set()
+        time.sleep(0.05)
+        assert max_concurrent_pins[0] == 1
+        release_rank_b.set()
+        for t in (t_a, t_b, t_c):
+            t.join(5)
+            assert not t.is_alive()
+        assert not errors
+        assert max_concurrent_pins[0] == 1
+        assert call_order == [
+            ("enter", "A"),
+            ("exit", "A"),
+            ("enter", "B"),
+            ("exit", "B"),
+            ("enter", "C"),
+            ("exit", "C"),
+        ]
+    finally:
+        resume_rank_a.set()
+        release_rank_b.set()
+        for cache in caches.values():
+            cache._close_shared()

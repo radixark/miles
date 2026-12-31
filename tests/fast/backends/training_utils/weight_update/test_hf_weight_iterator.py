@@ -120,6 +120,11 @@ class TestIterHfWeightsTemplate:
         names = self._names(iterator.iter_hf_weights(None, include_base=False, adapters=[("miles_lora", None)]))
         assert names == [f"miles_lora:{n}" for n, _ in SAMPLE_LORA_WEIGHTS]
 
+    def test_include_checkpoint_towers_false_requires_iterator_opt_in(self):
+        iterator = _StubIterator(SAMPLE_LORA_WEIGHTS, base=SAMPLE_BASE_ONLY_WEIGHTS)
+        with pytest.raises(NotImplementedError, match="include_checkpoint_towers=False"):
+            list(iterator.iter_hf_weights(None, include_checkpoint_towers=False))
+
     def test_each_adapter_keeps_its_own_prefix(self):
         """A genexp in the chaining loop late-binds the name and stamps every adapter with the last one."""
         iterator = _StubIterator(SAMPLE_LORA_WEIGHTS)

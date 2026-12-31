@@ -2,13 +2,18 @@ import functools
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
+from typing import Any
 
 import torch
 import torch.distributed as dist
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
-from miles.backends.training_utils.weight_update.hf_weight_iterator import HfNameRoute, WeightUpdatePlacement
+from miles.backends.training_utils.weight_update.hf_weight_iterator import (
+    HfNameRoute,
+    HfWeightIteratorBase,
+    WeightUpdatePlacement,
+)
 from miles.backends.training_utils.weight_update.protocols.p2p import UpdateWeightP2P
 from miles.backends.training_utils.weight_update.protocols.transports.local_pull import (
     LocalPullTransport,
@@ -36,8 +41,13 @@ class UpdateWeightFromColocatedP2P(UpdateWeightP2P):
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
+        self._hf_name_route: HfNameRoute | None = None
         self._socket_paths_by_device_uuid: dict[str, str] = {}
         self._pull_ops: list[Future] = []
+
+    def iteration_options(self, iterator: HfWeightIteratorBase, *, exporting: bool) -> dict[str, Any]:
+        # an hf export writes from every rank's full bucket stream, so disable expert routing on export rounds
+        return {} if exporting else {"route": self._hf_name_route}
 
     def connect(
         self,
@@ -61,7 +71,7 @@ class UpdateWeightFromColocatedP2P(UpdateWeightP2P):
             selector,
         )
         # rebuilt at the next sync from the new pairing's mappings
-        self.hf_name_route = None
+        self._hf_name_route = None
         socket_paths = [None] * dist.get_world_size()
         dist.all_gather_object(
             socket_paths,
@@ -77,8 +87,8 @@ class UpdateWeightFromColocatedP2P(UpdateWeightP2P):
     ) -> bool:
         """After p2p's setup, route each rank only the expert tensors its engine rank loads; every rank joins."""
         super().begin_sync(weight_version, iter_buckets)
-        if self.hf_name_route is None:
-            self.hf_name_route = self._gather_hf_name_route()
+        if self._hf_name_route is None:
+            self._hf_name_route = self._gather_hf_name_route()
         return True
 
     def after_session_open(self) -> None:

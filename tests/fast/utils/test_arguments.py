@@ -2741,16 +2741,16 @@ class TestRoutingReplayForcingValidation:
         argv = ["--use-rollout-routing-replay-forcing", *extra, "--num-rollout", "1", *REQUIRED_ARGS]
         miles_validate_args(get_megatron_arg_parser().parse_args(argv))
 
+    @pytest.mark.parametrize("session_version", [[], ["v1"], ["v2"]])
     @pytest.mark.parametrize("policy", [[], ["--sglang-router-policy", "consistent_hashing"]])
-    def test_a_v1_session_layout_that_pins_sessions_passes(self, policy):
-        self._validate([*self._R3_V1, *policy])
+    def test_a_session_layout_that_pins_sessions_passes(self, session_version, policy):
+        self._validate([*self._R3_V1, *session_version, *policy])
 
     @pytest.mark.parametrize(
         ("extra", "reason"),
         [
-            (["--use-session-server"], "and --use-session-server v1"),
-            (["--use-rollout-routing-replay"], "and --use-session-server v1"),
-            ([*_R3_V1, "v2"], "and --use-session-server v1"),
+            (["--use-session-server"], "and --use-session-server"),
+            (["--use-rollout-routing-replay"], "and --use-session-server"),
             ([*_R3_V1, "--router", "miles"], "pins a session to one engine"),
             ([*_R3_V1, "--sglang-router-policy", "round_robin"], "pins a session to one engine"),
         ],
@@ -2893,7 +2893,14 @@ class TestAllowTruncatedContinuationResolution:
 
     @pytest.mark.parametrize(
         ("tito_model", "expected"),
-        [("qwen3", True), ("deepseekv4", True), ("default", False), ("inkling", True), ("muse_spark", True)],
+        [
+            ("qwen3", True),
+            ("deepseekv4", True),
+            ("default", False),
+            ("inkling", True),
+            ("muse_spark", True),
+            ("gemma4", True),
+        ],
     )
     def test_an_omitted_flag_takes_the_family_default(self, caplog, tito_model, expected):
         """A family continues truncated turns by default exactly when it declares a closer."""
@@ -3126,6 +3133,15 @@ class TestTitoFixedTemplateConfiguration:
         assert args.chat_template_path.endswith("/muse_spark_fixed.jinja")
         assert args.sglang_chat_template == args.chat_template_path
         assert args.apply_chat_template_kwargs == {}
+
+    def test_gemma4_resolves_family(self):
+        args = self._parse(["--use-session-server", "--tito-model", "gemma4"])
+        miles_validate_args(args)
+        assert args.chat_template_path.endswith("/gemma4_fixed.jinja")
+        assert args.sglang_chat_template == args.chat_template_path
+        assert args.apply_chat_template_kwargs == {"preserve_thinking": True, "enable_thinking": True}
+        assert args.sglang_reasoning_parser == "gemma4"
+        assert args.sglang_tool_call_parser == "gemma4"
 
     @pytest.mark.parametrize(
         ("family", "template"),
@@ -4516,6 +4532,44 @@ class TestWeightTransferModeSelection:
             with pytest.raises(AssertionError, match="needs a partial-target weight update"):
                 miles_validate_args(self._parse_custom(["--use-fault-tolerance"]))
 
+    def test_custom_protocol_capabilities_are_validated_against_backend(self):
+        class BgAndPartialProtocol(WeightTransferProtocol):
+            supports_background_sync = True
+            supports_partial_target = True
+
+        class BgProtocol(WeightTransferProtocol):
+            supports_background_sync = True
+
+        class ReceiptProtocol(WeightTransferProtocol):
+            def make_receipt(self, *, attempt_id, weight_version, snapshot_cell_id_to_hashes):
+                return {"attempt_id": attempt_id}
+
+        class LocalExpertProtocol(WeightTransferProtocol):
+            yields_rank_local_experts = True
+
+        class ModelConfigProtocol(WeightTransferProtocol):
+            @classmethod
+            def validate_model_config(cls, args, model_config):
+                pass
+
+        with function_registry.temporary("test:protocol", BgAndPartialProtocol):
+            with pytest.raises(AssertionError, match="cannot combine supports_background_sync"):
+                miles_validate_args(self._parse_custom(["--train-backend", "torchtitan"]))
+        with function_registry.temporary("test:protocol", BgProtocol):
+            with pytest.raises(AssertionError, match="only supported by torch_native backends"):
+                miles_validate_args(self._parse_custom(["--train-backend", "megatron"]))
+        with function_registry.temporary("test:protocol", ReceiptProtocol):
+            with pytest.raises(AssertionError, match="receipt hooks"):
+                miles_validate_args(self._parse_custom(["--train-backend", "megatron"]))
+        with function_registry.temporary("test:protocol", LocalExpertProtocol):
+            with pytest.raises(AssertionError, match="torchtitan weight iterator"):
+                miles_validate_args(self._parse_custom(["--train-backend", "fsdp"]))
+        with function_registry.temporary("test:protocol", ModelConfigProtocol):
+            for backend in ("megatron", "fsdp"):
+                with pytest.raises(AssertionError, match="overrides validate_model_config"):
+                    miles_validate_args(self._parse_custom(["--train-backend", backend]))
+            miles_validate_args(self._parse_custom(["--train-backend", "torchtitan"]))
+
     @pytest.mark.parametrize(
         "extra",
         [
@@ -5383,21 +5437,21 @@ class TestMultimodalTokenSpaceProcessingArgs:
         with pytest.raises(ValueError, match=match):
             _check_multimodal_token_space_processing_args(args, sglang=sglang)
 
-    @pytest.mark.parametrize("train_backend", ["fsdp", "torchtitan"])
-    def test_a_trainer_that_never_consumes_the_rebuilt_features_is_rejected(self, train_backend):
+    def test_a_trainer_that_never_consumes_the_rebuilt_features_is_rejected(self):
         """torchtitan has no consumer of multimodal_train_inputs, so it would train on placeholder tokens alone."""
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
             inline_media=False,
             rollout_external_engine_addrs=None,
             hf_checkpoint="/ckpt",
-            train_backend=train_backend,
+            train_backend="torchtitan",
         )
 
-        with pytest.raises(ValueError, match="Megatron backend only"):
+        with pytest.raises(ValueError, match="Megatron and FSDP backends only"):
             _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
 
-    def test_supported_settings_pass(self):
+    @pytest.mark.parametrize("train_backend", ["megatron", "fsdp"])
+    def test_supported_settings_pass(self, train_backend):
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
             inline_media=False,
@@ -5405,7 +5459,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
             trainer_mm_processor_worker_num=1,
             trainer_mm_io_worker_num=0,
             hf_checkpoint="/ckpt",
-            train_backend="megatron",
+            train_backend=train_backend,
         )
 
         _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
@@ -5698,7 +5752,6 @@ class TestNonGpuWholeHostArgValidation:
 
         # On TPU with ICI shared-slice, sub-slice engines remain allowed.
         monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
-        monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:30108")
         monkeypatch.setattr(
             sys,
             "argv",
@@ -5714,11 +5767,14 @@ class TestNonGpuWholeHostArgValidation:
                 "4",
                 "--rollout-num-gpus-per-engine",
                 "2",
-                mode="ici",
+                "--custom-weight-transfer-protocol-path",
+                "test_plugins.CustomProtocol",
+                mode="custom",
             ),
         )
-        ici_config, _ = parse_args_and_get_parser()
-        assert ici_config.update_weight_transfer_mode == "ici"
+        with function_registry.temporary("test_plugins.CustomProtocol", UpdateWeightFromDistributed):
+            custom_config, _ = parse_args_and_get_parser()
+        assert custom_config.update_weight_transfer_mode == "custom"
 
 
 class _UndeclaredProtocol(UpdateWeightFromDistributed):
@@ -5797,7 +5853,7 @@ class TestPdWeightUpdateValidation:
         )
         return argparse.Namespace(**(values | overrides))
 
-    @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "tpu-sync", "ici", "http-lora"])
+    @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "http-lora"])
     def test_a_built_in_mode_that_does_not_declare_pd_is_rejected(self, mode):
         args = self._args(update_weight_transfer_mode=mode, http_lora_ship="tensors")
         with pytest.raises(AssertionError, match="does not support prefill-decode disaggregation"):
@@ -5872,19 +5928,6 @@ class TestPerEngineStartupChecks:
         check(args, sglang=self._sglang(decode={"load_format": "safetensors"}, load_format="auto"))
         with pytest.raises(ValueError, match="dummy"):
             check(args, sglang=self._sglang(**{dummy: {"load_format": "dummy"}}, load_format="auto"))
-
-    def test_tpu_sync_refuses_a_group_that_speculates(self, monkeypatch, tmp_path):
-        groups = [
-            {"worker_type": "regular", "num_gpus": 1},
-            {"worker_type": "regular", "num_gpus": 1, "overrides": {"speculative_algorithm": "EAGLE"}},
-        ]
-        argv = self._two_engine_argv(tmp_path, [{"name": "default", "server_groups": groups}])
-        monkeypatch.setattr(torch, "__version__", "2.14.0")
-        monkeypatch.setattr(
-            sys, "argv", TestNonGpuWholeHostArgValidation._torchtitan_argv(tmp_path, *argv, mode="tpu-sync")
-        )
-        with pytest.raises(ValueError, match="does not support speculative decoding"):
-            parse_args_and_get_parser()
 
     @staticmethod
     def _require_prefill_versions(sglang: SglangConfig, **overrides: object) -> bool:
