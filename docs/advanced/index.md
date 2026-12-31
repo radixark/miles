@@ -53,7 +53,7 @@ and LoRA training and serving.
 
   </Card>
 
-  <Card title="RL Training with Miles and NVIDIA Dynamo" icon="layer-group" href="/advanced/dynamo">
+  <Card title="RL with Miles and Dynamo" icon="layer-group" href="/advanced/dynamo">
 
     Train Qwen3-4B with GRPO on dedicated or shared GPUs, or split
     prefill and decode across separate engines.
