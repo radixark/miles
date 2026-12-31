@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from sglang.srt.server_args import ServerArgs
 
 from miles.utils.environ import use_legacy_rollout_v1
-from miles.utils.object_store_config import _parse_size, compute_mooncake_store_config
+from miles.utils.object_store_config import _parse_size, compute_mooncake_store_config, retry_on_mooncake_bind_conflict
 from miles.utils.workers.argv_utils import _record_field_names
 from miles.utils.workers.types import DeployComponent
 
@@ -176,11 +176,19 @@ def sweep_output_store(args: argparse.Namespace) -> int:
     # mooncake ships with SGLang and the Mooncake object store backend; it is not a Miles dependency.
     from mooncake.store import MooncakeDistributedStore
 
-    store = MooncakeDistributedStore()
     # A remove-only client: no segment, no local buffer.
-    config = compute_mooncake_store_config(args.mooncake_store_init_kwargs or {}, contribute_segment=False)
-    if error := store.setup({**config, "local_buffer_size": 0}):
-        raise RuntimeError(f"Mooncake store setup failed: {error}")
+    config = {
+        **compute_mooncake_store_config(args.mooncake_store_init_kwargs or {}, contribute_segment=False),
+        "local_buffer_size": 0,
+    }
+
+    def _setup_store() -> Any:
+        store = MooncakeDistributedStore()
+        if error := store.setup(config):
+            raise RuntimeError(f"Mooncake store setup failed: {error}")
+        return store
+
+    store = retry_on_mooncake_bind_conflict(_setup_store)
     try:
         # run_uuid is lowercase hex, so the prefix holds no regex metacharacter.
         removed = store.remove_by_regex(f"^{_run_key_prefix(args)}/", True)
@@ -201,8 +209,9 @@ def connect_output_store(config: dict[str, Any]) -> OutputStore:
     local = compute_mooncake_store_config({}, contribute_segment=False)
     node_values = {"local_hostname": local["local_hostname"], "device_name": local["rdma_devices"]}
     config = {**config, **{key: value for key, value in node_values.items() if config[key] is None}}
+    payload = json.dumps(config)
 
-    return OutputStore(backend=create_backend(_BACKEND, json.dumps(config)))
+    return OutputStore(backend=retry_on_mooncake_bind_conflict(lambda: create_backend(_BACKEND, payload)))
 
 
 def trainer_output_store(args: argparse.Namespace) -> OutputStore | None:

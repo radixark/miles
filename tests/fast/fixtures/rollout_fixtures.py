@@ -5,7 +5,7 @@ Fixtures to test rollout-function
 import json
 from argparse import Namespace
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
@@ -21,8 +21,9 @@ from miles.router.config import compute_miles_router_config
 from miles.router.router import MilesRouter
 from miles.utils.args.component_rollout import InferenceRuntimeMutState
 from miles.utils.arguments import parse_args
+from miles.utils.async_utils import run
 from miles.utils.function_registry import load_function
-from miles.utils.http_utils import find_available_port, init_http_client
+from miles.utils.http_utils import close_rollout_clients, find_available_port, init_http_client
 from miles.utils.misc import SingletonMeta
 from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, with_mock_server
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
@@ -171,12 +172,16 @@ def rollout_env(tmp_path, request) -> RolloutEnv:
             )
             r.raise_for_status()
 
-            if _needs_session_server(config.extra_argv):
-                with _with_session_server(args, router_server.url):
-                    data_source = load_function(args.data_source_path)(args)
-                    yield RolloutEnv(args=args, data_source=data_source, mock_server=mock_server)
-            else:
+            session = (
+                _with_session_server(args, router_server.url)
+                if _needs_session_server(config.extra_argv)
+                else nullcontext()
+            )
+            with session:
                 data_source = load_function(args.data_source_path)(args)
-                yield RolloutEnv(args=args, data_source=data_source, mock_server=mock_server)
+                try:
+                    yield RolloutEnv(args=args, data_source=data_source, mock_server=mock_server)
+                finally:
+                    run(close_rollout_clients())
 
     SingletonMeta.clear_all_instances()

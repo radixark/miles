@@ -5,6 +5,7 @@ Module-level so that a fresh process imports them the way it imports a real agen
 
 import asyncio
 import os
+import signal
 import sys
 import threading
 import time
@@ -67,6 +68,13 @@ async def ignore_cancellation(*, pid_file: str, **kwargs) -> None:
             await asyncio.sleep(3600)
         except asyncio.CancelledError:
             pass
+
+
+async def ignore_sigterm(*, pid_file: str, **kwargs) -> None:
+    """Never learns of its cancellation, like an agent process that cannot run Python: only SIGKILL ends it."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    Path(pid_file).write_text(str(os.getpid()))
+    time.sleep(3600)
 
 
 async def leave_cleanup_thread(*, marker: str, delay_s: float, **kwargs) -> int:

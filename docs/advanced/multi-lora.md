@@ -89,9 +89,10 @@ documents failure handling.
 Multi-LoRA runs on models with [Megatron-Bridge LoRA](/advanced/lora#lora-training-implementations)
 support that SGLang can serve LoRA for, within the constraints below. On
 [native LoRA](/advanced/lora#native-lora) (`--megatron-to-hf-mode raw`) the slots cover dense
-projections and lm_head: grouped expert adapters are refused at startup, and so are GDN `in_proj`
-and GLM-5.3 KDA slots under context parallelism. The gateway has not yet been run end to end on
-native.
+projections, grouped routed experts (all-to-all, expert TP=1, `moe_permute_fusion=False`, BF16, no
+capacity or quantization padding), and lm_head; shared-expert list wrappers and GDN `in_proj` /
+GLM-5.3 KDA slots under context parallelism are refused at startup. The gateway has not yet been
+run end to end on native.
 
 | Model | Launcher / CI |
 |---|---|
@@ -109,8 +110,9 @@ native.
 
 The trainer rejects a multi-LoRA launch that breaks any of these constraints:
 
-- On native LoRA (`--megatron-to-hf-mode raw`): no expert adapters, and context parallel size 1 for GDN
-  `in_proj` / GLM-5.3 KDA slots.
+- On native LoRA (`--megatron-to-hf-mode raw`): for grouped routed experts, all-to-all dispatch,
+  expert tensor parallel size 1, `moe_permute_fusion=False`, BF16 experts (no FP8/FP4), and no
+  capacity or quantization padding; context parallel size 1 for GDN `in_proj` / GLM-5.3 KDA slots.
 - Separate training and sampling GPUs: no `--colocate` and no `--offload-train`,
   because each adapter's gradients stay in GPU buffers between calls.
 - `--pipeline-model-parallel-size 1` and `--qkv-format thd`.
