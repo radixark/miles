@@ -104,6 +104,7 @@ def _run_case(
     loss_fn: str,
     shapes: list[tuple[int, int]],
     recompute: bool = False,
+    allgather_cp: bool = False,
 ) -> None:
     init_gloo(rank, world_size, port=port)
     tp_group = [dist.new_group([r]) for r in range(world_size)][rank]
@@ -112,7 +113,7 @@ def _run_case(
         true_on_policy_mode=False,
         rollout_temperature=1.0,
         log_probs_chunk_size=64,
-        allgather_cp=False,
+        allgather_cp=allgather_cp,
         multi_lora=True,
         calculate_per_token_loss=False,
         recompute_loss_function=recompute,
@@ -125,24 +126,42 @@ def _run_case(
 
     # cp=1 reference over the full packed logits.
     _set_parallel_state(rank=0, world_size=1, tp_group=tp_group)
+    args_cp1 = make_args(
+        true_on_policy_mode=False,
+        rollout_temperature=1.0,
+        log_probs_chunk_size=64,
+        allgather_cp=False,
+        multi_lora=True,
+        calculate_per_token_loss=False,
+        recompute_loss_function=recompute,
+        use_dynamic_global_batch_size=True,
+        global_batch_size=len(shapes),
+    )
     logits_full = torch.cat([d["logits"] for d in datums], dim=0).unsqueeze(0).requires_grad_(True)
     batch_full = _batch(datums, [d["rollout_log_probs"] for d in datums], loss_fn)
-    base_loss, _, base_logging = loss_function(args, batch_full, 1, logits_full)
-    base_log_probs = tinker_losses._target_logprobs(args, batch_full, logits_full)
+    base_loss, _, base_logging = loss_function(args_cp1, batch_full, 1, logits_full)
+    base_log_probs = tinker_losses._target_logprobs(args_cp1, batch_full, logits_full)
     base_loss.backward()
     grad_full = logits_full.grad.squeeze(0)
 
-    # cp>1: slice each sample's logits into this rank's zigzag shard and
-    # pre-slice rollout_log_probs like get_rollout_data does.
+    # cp>1: slice logits into this rank's CP shard (contiguous for allgather_cp,
+    # zigzag otherwise) and pre-slice rollout_log_probs like get_rollout_data does.
     _set_parallel_state(rank=rank, world_size=world_size, tp_group=tp_group)
-    logits_local = (
-        torch.cat(
-            [slice_with_cp(d["logits"], 0.0, "thd") for d in datums],
-            dim=0,
+    if allgather_cp:
+        cat_logits = torch.cat([d["logits"] for d in datums], dim=0)
+        pad = (-cat_logits.size(0)) % world_size
+        if pad:
+            cat_logits = torch.cat([cat_logits, torch.zeros((pad, VOCAB_SIZE), dtype=cat_logits.dtype)], dim=0)
+        logits_local = cat_logits.chunk(world_size, dim=0)[rank].unsqueeze(0).detach().requires_grad_(True)
+    else:
+        logits_local = (
+            torch.cat(
+                [slice_with_cp(d["logits"], 0.0, "thd") for d in datums],
+                dim=0,
+            )
+            .unsqueeze(0)
+            .requires_grad_(True)
         )
-        .unsqueeze(0)
-        .requires_grad_(True)
-    )
     rollout_log_probs_local = [
         torch.as_tensor(
             slice_log_prob_with_cp(d["rollout_log_probs"], total, response),
@@ -171,14 +190,22 @@ def _run_case(
     dist.all_reduce(cp_loss_sum, group=dist.group.WORLD)
     torch.testing.assert_close(cp_loss_sum, base_loss.detach(), rtol=1e-6, atol=1e-6)
 
-    # (c) logits gradients land on this rank's zigzag shard of grad_full.
-    offset = 0
-    expected_grad_chunks = []
-    for d in datums:
-        total = d["unconcat_tokens"].numel()
-        expected_grad_chunks.append(slice_with_cp(grad_full[offset : offset + total], 0.0, "thd"))
-        offset += total
-    torch.testing.assert_close(grad_local, torch.cat(expected_grad_chunks, dim=0), rtol=1e-6, atol=1e-6)
+    # (c) logits gradients land on this rank's CP shard of grad_full.
+    if allgather_cp:
+        padded_grad = grad_full
+        pad = (-padded_grad.size(0)) % world_size
+        if pad:
+            padded_grad = torch.cat([padded_grad, torch.zeros((pad, VOCAB_SIZE), dtype=padded_grad.dtype)], dim=0)
+        expected_grad = padded_grad.chunk(world_size, dim=0)[rank]
+    else:
+        offset = 0
+        expected_grad_chunks = []
+        for d in datums:
+            total = d["unconcat_tokens"].numel()
+            expected_grad_chunks.append(slice_with_cp(grad_full[offset : offset + total], 0.0, "thd"))
+            offset += total
+        expected_grad = torch.cat(expected_grad_chunks, dim=0)
+    torch.testing.assert_close(grad_local, expected_grad, rtol=1e-6, atol=1e-6)
 
     # (d) per_datum outputs are full-response and identical on every rank.
     base_per_datum = base_logging["per_datum"]
@@ -189,10 +216,11 @@ def _run_case(
         torch.testing.assert_close(cp_output["logprobs"], base_output["logprobs"], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("allgather_cp", [False, True], ids=["zigzag", "allgather"])
 @pytest.mark.parametrize("shapes", [DATUM_SHAPES, EMPTY_RANK_SHAPES], ids=["ragged", "empty_rank"])
 @pytest.mark.parametrize("loss_fn", sorted(tinker_losses.TINKER_LOSS_FUNCTIONS))
-def test_tinker_cp2_matches_cp1(loss_fn: str, shapes: list[tuple[int, int]]) -> None:
-    run_multiprocess(partial(_run_case, loss_fn=loss_fn, shapes=shapes))
+def test_tinker_cp2_matches_cp1(loss_fn: str, shapes: list[tuple[int, int]], allgather_cp: bool) -> None:
+    run_multiprocess(partial(_run_case, loss_fn=loss_fn, shapes=shapes, allgather_cp=allgather_cp))
 
 
 @pytest.mark.parametrize("recompute", [False, True], ids=["direct", "recompute"])
