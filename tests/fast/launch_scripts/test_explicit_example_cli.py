@@ -11,6 +11,8 @@ from tests.fast.launch_scripts.py_harness import (
     install_command_recorder,
 )
 
+from miles.rollout.agentic import credentials
+
 
 class TestExplicitExampleCli:
     @pytest.mark.parametrize(
@@ -20,7 +22,6 @@ class TestExplicitExampleCli:
                 "examples/experimental/hud/run_hud2048.py",
                 {
                     "--hud-env-dir": "/root/v6browser",
-                    "--hud-snapshot-name": "miles-hud-v6browser",
                     "--hud-max-steps": "24",
                     "--hud-shot-width": "512",
                     "--hud-max-tokens-per-turn": "512",
@@ -45,8 +46,9 @@ class TestExplicitExampleCli:
         monkeypatch.setattr(
             importlib.util,
             "find_spec",
-            lambda name, *args: object() if name in {"hud", "daytona"} else find_spec(name, *args),
+            lambda name, *args: object() if name == "hud" else find_spec(name, *args),
         )
+        monkeypatch.setattr(credentials, "preflight_daytona_v2", lambda: None)
         recording = install_command_recorder(monkeypatch)
         module = import_launch_script(REPO_ROOT / script)
 

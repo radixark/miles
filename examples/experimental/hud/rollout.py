@@ -42,6 +42,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from examples.experimental.hud.daytona_runtime import DaytonaRuntime
 from PIL import Image as PILImage
 
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
@@ -57,7 +58,6 @@ _gate: asyncio.Semaphore | None = None
 
 class HudConfig(BaseConfig):
     hud_env_dir: A[str, Arg()]
-    hud_snapshot_name: A[str, Arg()]
     hud_max_steps: A[int, Arg()] = 24
     hud_shot_width: A[int, Arg()] = 640
     hud_max_tokens_per_turn: A[int, Arg()] = 512
@@ -85,21 +85,14 @@ def _load_daytona_key(args: Any) -> None:
 def _shared_runtime(args: Any):
     """One DaytonaRuntime for the whole process.
 
-    Sharing matters: the runtime resolves (and, when stale, rebuilds) the env
-    snapshot once per process; per-episode instances would race on that.
+    Sharing matters: the runtime resolves the env package's image once per
+    process; per-episode instances would each upload the package again.
     """
     global _runtime
     with _runtime_lock:
         if _runtime is None:
             _load_daytona_key(args)
-            from daytona import Image  # noqa: PLC0415 - not part of the training image
-            from hud.eval import DaytonaRuntime  # noqa: PLC0415
-
-            dockerfile = Path(args.hud_env_dir).expanduser() / "Dockerfile.hud"
-            _runtime = DaytonaRuntime(
-                args.hud_snapshot_name,
-                image=Image.from_dockerfile(dockerfile) if dockerfile.exists() else None,
-            )
+            _runtime = DaytonaRuntime(args.hud_env_dir, episode_timeout_s=int(args.hud_episode_timeout_s))
         return _runtime
 
 

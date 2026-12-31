@@ -29,6 +29,7 @@ stability -- needs real training, so go there next rather than widening this.
 import os
 from pathlib import Path
 
+from miles.rollout.agentic.credentials import preflight_daytona_v2
 from miles.utils.external_utils import command_utils
 
 MODEL_NAME = os.environ.get("MILES_SCRIPT_MODEL_NAME", "Qwen3-VL-4B-Instruct")
@@ -46,19 +47,20 @@ BATCH_SIZE, SAMPLES_PER_PROMPT = (1, 2) if SMOKE else (4, 8)
 def preflight() -> dict[str, str]:
     """Check what every episode needs, before any GPU is claimed.
 
-    Both failures this catches -- a missing SDK, a missing Daytona credential --
-    would otherwise first appear inside an episode, where the sample is dropped
-    and the rollout loop simply refills: a silent churn burning GPUs instead of
-    an error. (The credential contract follows the openenv example's: workers
-    read the key from their own environment or from a file, and the launcher
-    forwards only the *path*, because worker env rides Ray's runtime_env, which
-    is echoed into driver logs and persisted in job metadata in plaintext.)
+    The failures this catches -- a missing SDK, a Daytona SDK too old for the v2
+    API, a missing Daytona credential -- would otherwise first appear inside an
+    episode, where the sample is dropped and the rollout loop simply refills: a
+    silent churn burning GPUs instead of an error. (The credential contract
+    follows the openenv example's: workers read the key from their own
+    environment or from a file, and the launcher forwards only the *path*,
+    because worker env rides Ray's runtime_env, which is echoed into driver
+    logs and persisted in job metadata in plaintext.)
     """
     import importlib.util  # noqa: PLC0415 - launch-time only
 
-    for module, hint in (("hud", "pip install hud"), ("daytona", "pip install daytona")):
-        if importlib.util.find_spec(module) is None:
-            raise SystemExit(f"the rollout needs the {module} SDK: {hint}")
+    if importlib.util.find_spec("hud") is None:
+        raise SystemExit("the rollout needs the hud SDK: pip install 'hud>=0.6.13,<0.6.22'")
+    preflight_daytona_v2()
 
     key_file = Path(os.environ.get("DAYTONA_API_KEY_FILE", "~/.config/daytona/api_key")).expanduser()
     try:
@@ -115,10 +117,10 @@ def execute():
         #
         # The env package: `hud init v6browser --preset browser` (no API key; public
         # starter with 2048 + a todo app in real Chromium). Point hud_env_dir at it;
-        # the snapshot is built cloud-side by Daytona from its Dockerfile.hud on first
-        # use and rebuilt automatically whenever the package's content hash changes --
-        # which also means a laptop and a training node each build their own unless
-        # the directory content is byte-identical (mind stray __pycache__).
+        # its image is built cloud-side by Daytona from its Dockerfile.hud on first
+        # use and again whenever the package's content changes -- which also means a
+        # laptop and a training node each build their own unless the directory
+        # content is byte-identical (mind stray __pycache__).
         #
         # That package needs one edit before it is trainable (README has the sed): run
         # the browser in --kiosk on a 1280x1200 desktop. As scaffolded, the browser's
@@ -128,7 +130,6 @@ def execute():
         # click the page); a small one cannot, and with every episode then scoring zero
         # there is no reward spread for RL to learn the escape from either.
         "--hud-env-dir /root/v6browser "
-        "--hud-snapshot-name miles-hud-v6browser "
         # Turns are the expensive axis -- every turn re-prefills the whole screenshot
         # history through the vision encoder -- while keys within one press() call are
         # nearly free. Vision tokens go with screenshot *area*, so width is the lever:

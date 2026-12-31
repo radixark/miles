@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 
 import pytest
-from examples.experimental.hud import rollout
+from examples.experimental.hud import rollout, run_hud2048
 
 from miles.utils.args.custom_view import ImmutableNamespace
 
@@ -48,6 +48,20 @@ class TestHudCredentialOwnership:
             rollout._load_daytona_key(ImmutableNamespace(hud_daytona_key_file=str(tmp_path / "missing")))
 
         assert "DAYTONA_API_KEY" not in os.environ
+
+
+class TestHudLaunchCheck:
+    def test_a_daytona_sdk_without_the_v2_api_fails_the_launch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An older Daytona SDK imports fine, so unchecked every episode would fail and be refilled."""
+
+        def too_old() -> None:
+            raise RuntimeError("needs daytona>=2.20")
+
+        monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+        monkeypatch.setattr(run_hud2048, "preflight_daytona_v2", too_old)
+
+        with pytest.raises(RuntimeError, match="needs daytona>=2.20"):
+            run_hud2048.preflight()
 
 
 class TestHudSandboxLimit:
