@@ -282,7 +282,7 @@ def test_validates_changed_inputs_without_executing_source(source):
     "labels,cpu",
     [
         (["run-ci-image"], "success"),
-        (["nightly"], "failure"),
+        (["run-mode-nightly"], "failure"),
         (["run-ci-image", "bypass-fastfail"], "failure"),
     ],
 )

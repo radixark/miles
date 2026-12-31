@@ -14,7 +14,7 @@ from tests.ci.file_run import plan_file_run
 register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
 
 
-def registration(name, count, *, nightly=False, disabled=None, est_time=60):
+def registration(name, count, *, mode="regular", disabled=None, est_time=60):
     return CIRegistry(
         backend=HWBackend.CUDA,
         filename=f"tests/fast-gpu/test_{name}.py",
@@ -23,7 +23,7 @@ def registration(name, count, *, nightly=False, disabled=None, est_time=60):
         hardware=["hopper", "blackwell"],
         labels=["megatron"],
         num_gpus=count,
-        nightly=nightly,
+        mode=mode,
         disabled=disabled,
     )
 
@@ -43,7 +43,7 @@ def test_blackwell_plan_mixes_minimum_counts_without_stage_barriers():
 def test_dynamic_plan_preserves_selection_and_disabled_coverage(cadence, expected):
     tests = [
         registration("regular", 1),
-        registration("nightly", 2, nightly=True),
+        registration("nightly", 2, mode="nightly"),
         registration("disabled", 4, disabled="broken"),
     ]
     jobs = plan_jobs(tests, ["stage-c-4-gpu-b200"], cadence, ["run-ci-megatron", "run-on-blackwell"])

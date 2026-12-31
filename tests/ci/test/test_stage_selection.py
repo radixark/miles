@@ -271,12 +271,15 @@ def test_cli_publishes_all_gpu_stages_for_docs_diff(tmp_path):
         (["rebuild-ci-image"], "", set()),
         (["run-ci-megatron"], None, set()),
         (["run-ci-megatron"], ", disabled='unavailable'", set()),
-        (["run-ci-megatron"], ", nightly=True", set()),
+        (["run-ci-megatron"], ", mode='nightly'", set()),
+        (["run-ci-megatron"], ", mode='weekly'", set()),
         (["run-ci-megatron"], "", {"stage-c-4-gpu-h200"}),
         (["run-ci-amd"], "", {"stage-c-4-gpu-mi350"}),
         (["run-ci-megatron", "run-ci-amd"], "", {"stage-c-4-gpu-h200", "stage-c-4-gpu-mi350"}),
         (["run-ci-image"], "", {"stage-c-4-gpu-h200", "stage-c-4-gpu-mi350"}),
-        (["nightly"], ", nightly=True", {"stage-c-4-gpu-h200", "stage-c-4-gpu-mi350"}),
+        (["run-mode-nightly"], ", mode='nightly'", {"stage-c-4-gpu-h200", "stage-c-4-gpu-mi350"}),
+        (["run-mode-nightly"], ", mode='weekly'", {"stage-c-4-gpu-mi350"}),
+        (["run-mode-weekly"], ", mode='weekly'", {"stage-c-4-gpu-h200", "stage-c-4-gpu-mi350"}),
     ],
 )
 def test_policy_cli_image_demand_matches_selected_gpu_tests(

@@ -24,7 +24,7 @@ register_rocm_ci(
     est_time=2000,
     suite="stage-c-4-gpu-mi350",
     labels=["megatron", "weight-update", "short", "mooncake"],
-    nightly=True,
+    mode="nightly",
     disabled="Outdated and simple.",
 )
 

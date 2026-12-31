@@ -18,7 +18,7 @@ RERUN_COMMAND = "rerun-failed-ci"
 RUN_FILE_COMMAND = "rerun-test"
 RUN_FILE_WORKFLOW = "run-ci-file.yml"
 RUN_FILE_WORKFLOW_REF = "main"
-CLEAR_EXACT_LABELS = frozenset({"nightly", "bypass-fastfail"})
+CLEAR_EXACT_LABELS = frozenset({"bypass-fastfail"})
 RERUN_WORKFLOWS = (
     ("pre-commit.yml", ".github/workflows/pre-commit.yml"),
     ("pr-test.yml", ".github/workflows/pr-test.yml"),
@@ -667,7 +667,7 @@ def require_access(
 
 
 def _is_ci_control_label(label):
-    return label.startswith(("run-ci", "run-on-")) or label in CLEAR_EXACT_LABELS
+    return label.startswith(("run-ci", "run-on-", "run-mode-")) or label in CLEAR_EXACT_LABELS
 
 
 def _latest_failed_run(

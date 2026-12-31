@@ -25,14 +25,14 @@ PYTHONPATH=. python3 .claude/skills/pr-ci-targeted/affected_tests.py --base orig
 
 It prints:
 - every registered test the diff reaches, with backend, suite, labels, hardware,
-  whether it is nightly, `est_time`, disabled reason, and the first file it was
+  mode, `est_time`, disabled reason, and the first file it was
   reached from (one of possibly several; see step 4);
 - one ready-to-post `/rerun-test <file>` line per enabled CUDA test and per
   labeled CPU test;
 - the domain labels that select those tests on a PR, as "reached / all tests
-  the label selects". A PR label runs at regular cadence, so it never selects a
-  nightly registration; nightly-only targets are listed apart and keep their
-  `/rerun-test` lines, which bypass the cadence gate.
+  the label selects". A domain label runs at regular cadence, so it never selects a
+  `mode="nightly"` or `mode="weekly"` registration; those targets are listed
+  apart and keep their `/rerun-test` lines, which ignore the mode.
 - hubs: files whose dependents reach more than `--hub-limit` (40) enabled CUDA
   tests within `--depth` (3) hops, such as shared arguments or launcher utils,
   each with where the trace met it ("changed", or the hop and file it came
@@ -98,7 +98,7 @@ so it is listed with the `/rerun-test` lines.
   set of domain labels that covers them. A nearby hub does not count when CI
   never takes the path to it (the Helm launcher; see step 1). Prefer a label
   whose "reached / all" ratio is high. Labels cover regular registrations only:
-  keep `/rerun-test` for the nightly-only targets.
+  keep `/rerun-test` for the nightly and weekly targets.
 - **Blackwell-specific code changed** → `/rerun-test` runs only on a test's home
   suite, which is Hopper for most tests that also list `blackwell` in
   `hardware`, so a file run reports green without executing the changed path.
@@ -120,7 +120,7 @@ gh pr comment <N> -R radixark/miles --body "/rerun-test tests/fast-gpu/test_x.py
 
 How the run behaves:
 - It runs on the test's home suite, at the PR head SHA at dispatch time.
-- Domain labels and the nightly gate do not apply.
+- Domain labels and the test's mode do not apply.
 - A disabled, unregistered or ROCm-only file fails the resolve job.
 
 The workflow reacts with 👍, then posts a status comment. It edits that comment

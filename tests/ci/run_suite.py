@@ -109,14 +109,14 @@ def filter_tests(
     ci_tests: list[CIRegistry],
     hw: HWBackend,
     suite: str,
-    admit_nightly_tests: bool = False,
+    admitted_modes: frozenset[str] = frozenset({REGULAR_CADENCE}),
     labels: set[str] | None = None,
     dispatch_arches: frozenset[str] = frozenset(),
     absorb: bool = False,
 ) -> tuple[list[CIRegistry], list[CIRegistry]]:
     """Filter registered tests down to the set that should run.
 
-    The base predicate (hw / suite / cadence eligibility / disabled) is applied first.
+    The base predicate (hw / suite / mode / disabled) is applied first.
     Label selection then keeps a test iff it declares no labels (the CPU
     always-on case) or any of its labels is in `labels` -- the effective
     include set from `resolve_policy` (the requested domain labels for a plain
@@ -138,8 +138,8 @@ def filter_tests(
         and runs_in_stage(t, suite, dispatch_arches=dispatch_arches, absorb=absorb)
         and registration_matches_selection(
             t.labels,
-            t.nightly,
-            admit_nightly_tests=admit_nightly_tests,
+            t.mode,
+            admitted_modes=admitted_modes,
             include_labels=label_set,
         )
     ]
@@ -401,7 +401,7 @@ def run_a_suite(args):
         all_tests,
         hw,
         suite,
-        policy.admit_nightly_tests,
+        policy.admitted_modes,
         labels=include_labels,
         dispatch_arches=policy.dispatch_arches,
         absorb=policy.absorb,
@@ -504,7 +504,7 @@ def main():
         dest="cadence",
         action="store_const",
         const=NIGHTLY_CADENCE,
-        help="Local alias for --cadence nightly; matches the nightly tag's selection and failure policy.",
+        help="Local alias for --cadence nightly; matches the run-mode-nightly label's selection and failure policy.",
     )
     parser.add_argument(
         "--timeout-per-file",

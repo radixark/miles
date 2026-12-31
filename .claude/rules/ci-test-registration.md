@@ -74,7 +74,7 @@ introducing skips or reducing the parallel topology that the test covers.
 
 A new test needs no ROCm registration. A file has at most one ROCm registration.
 A nightly-only one is
-`register_rocm_ci(..., suite="stage-c-<N>-gpu-mi350", labels=[...], nightly=True)`
+`register_rocm_ci(..., suite="stage-c-<N>-gpu-mi350", labels=[...], mode="nightly")`
 and keeps `<N>` equal to its CUDA stage's GPU count: a change that moves the CUDA
 registration to a stage with a different GPU count updates `<N>` in the same
 commit. ROCm has only `stage-c` suites, so `stage-b-2-gpu-h200` pairs with
@@ -121,8 +121,10 @@ register_cuda_ci(
   `labels=["megatron"]` runs only when the PR carries `run-ci-megatron`. If a
   gated test does not run, add the matching `run-ci-<label>`; a maintainer can
   add `run-ci-all` to select every label.
-- Cadence is separate: `nightly=True` keeps a registration out of regular runs,
-  while nightly, weekly, and release runs include both kinds.
+- `mode` is separate: it names the narrowest cadence that runs the test.
+  `mode="nightly"` keeps it out of regular runs, `mode="weekly"` out of nightly
+  runs too; weekly and release runs include every mode. No domain label
+  overrides it, but `/rerun-test` does.
 - Until a contributor's first PR merges, GitHub holds every CI run of a fork PR
   for a maintainer's "Approve and run", after every push. Any `run-ci-*` label
   a maintainer adds also approves the held runs, for that push and later ones.
@@ -140,8 +142,8 @@ is the measured whole-file runtime, rounded up as in step 4 but without the 1.25
 factor; this applies to CPU files too. `perf` selects nothing and is not a
 domain label.
 
-An enabled `register_cuda_ci` test with neither `nightly=True` nor a `long` or
-`ft-long` label keeps `est_time` at or below 2400 s; cut its workload until it
+An enabled regular-mode `register_cuda_ci` test without a `long` or `ft-long`
+label keeps `est_time` at or below 2400 s; cut its workload until it
 fits.
 
 1. Before the first run, use an upper bound that safely exceeds the expected

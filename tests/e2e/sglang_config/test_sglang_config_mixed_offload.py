@@ -24,10 +24,10 @@ register_cuda_ci(
     suite="stage-c-4-gpu-h200",
     labels=["short"],
     hardware=["hopper", "blackwell"],
-    nightly=True,
+    mode="nightly",
     num_gpus=4,
 )
-register_rocm_ci(est_time=300, suite="stage-c-4-gpu-mi350", labels=["short"], nightly=True)
+register_rocm_ci(est_time=300, suite="stage-c-4-gpu-mi350", labels=["short"], mode="nightly")
 
 MODEL_NAME = "Qwen2.5-0.5B-Instruct"
 MODEL_TYPE = "qwen2.5-0.5B"

@@ -74,7 +74,7 @@ def _make(
     backend: HWBackend = HWBackend.CUDA,
     suite: str = "stage-c-8-gpu-h100",
     est_time: float = 60.0,
-    nightly: bool = False,
+    mode: str = "regular",
     disabled: str | None = None,
     cluster_backends: tuple[str, ...] = ("kubernetes", "ray"),
 ) -> CIRegistry:
@@ -84,7 +84,7 @@ def _make(
         est_time=est_time,
         suite=suite,
         labels=["megatron"],
-        nightly=nightly,
+        mode=mode,
         disabled=disabled,
         implicit=False,
         cluster_backends=cluster_backends,
@@ -116,7 +116,7 @@ def test_cuda_file_image_comes_from_the_given_repository():
 )
 def test_cuda_file_resolves_to_its_suite_runner_and_image(suite, runner):
     tests = [
-        _make("tests/e2e/x/test_a.py", suite=suite, nightly=True),
+        _make("tests/e2e/x/test_a.py", suite=suite, mode="weekly"),
         _make("tests/e2e/x/test_b.py"),
     ]
     plan = plan_file_run(tests, "tests/e2e/x/test_a.py", "dev")
@@ -299,7 +299,7 @@ def test_rocm_only_file_suggests_explicit_hardware():
 )
 def test_explicit_rocm_selects_one_registration_and_its_spur_allocation(suite, num_gpus):
     path = "tests/e2e/x/test_a.py"
-    rocm = _make(path, backend=HWBackend.ROCM, suite=suite, est_time=2400, nightly=True)
+    rocm = _make(path, backend=HWBackend.ROCM, suite=suite, est_time=2400, mode="nightly")
     plan = plan_file_run([_make(path), rocm], path, "", hw="rocm")
     command = shlex.split(plan.pop("execute_command"))
     assert command == [
@@ -328,7 +328,7 @@ def test_explicit_rocm_selects_one_registration_and_its_spur_allocation(suite, n
 
 def test_rocm_uses_the_enabled_registration_and_requested_image():
     path = "tests/e2e/x/test_a.py"
-    two = _make(path, backend=HWBackend.ROCM, suite="stage-c-2-gpu-mi350", nightly=True)
+    two = _make(path, backend=HWBackend.ROCM, suite="stage-c-2-gpu-mi350", mode="nightly")
     plan = plan_file_run([two], path, "debug", hw="rocm")
     assert plan["suite"] == two.suite
     assert plan["num_gpus"] == "2"
@@ -485,7 +485,7 @@ def test_main_rejects_rocm_file_over_spur_budget_and_reports_the_limit(monkeypat
     test_file = source / "tests" / "e2e" / "long" / "test_over_budget.py"
     test_file.parent.mkdir(parents=True)
     test_file.write_text(
-        'register_rocm_ci(est_time=24000, suite="stage-c-4-gpu-mi350", labels=["long"], nightly=True)\n'
+        'register_rocm_ci(est_time=24000, suite="stage-c-4-gpu-mi350", labels=["long"], mode="nightly")\n'
     )
     (source / "tests" / "ci").mkdir()
     shutil.copy(Path(__file__).parents[1] / "labels.py", source / "tests" / "ci" / "labels.py")

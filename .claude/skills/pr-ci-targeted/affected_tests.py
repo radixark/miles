@@ -26,7 +26,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from tests.ci.ci_policy import registration_matches_selection
+from tests.ci.ci_policy import REGULAR_CADENCE, registration_matches_selection
 from tests.ci.ci_register import CIRegistry, HWBackend, collect_tests, discover_ci_files
 from tests.ci.stage_selection import known_no_gpu_path
 
@@ -267,9 +267,12 @@ def rerun_targets(result: Trace, registrations: dict[str, list[CIRegistry]]) -> 
 
 
 def selected_by_label(registration: CIRegistry, label: str) -> bool:
-    """Whether `run-ci-<label>` selects this registration on a PR (regular cadence, so never a nightly one)."""
+    """Whether `run-ci-<label>` selects this registration on a PR (regular cadence, so only in regular mode)."""
     return label in registration.labels and registration_matches_selection(
-        registration.labels, registration.nightly, admit_nightly_tests=False, include_labels={label}
+        registration.labels,
+        registration.mode,
+        admitted_modes=frozenset({REGULAR_CADENCE}),
+        include_labels={label},
     )
 
 
@@ -290,11 +293,13 @@ def label_coverage(targets: list[str], registrations: dict[str, list[CIRegistry]
     return [(label, count, total[label]) for label, count in reached.most_common()]
 
 
-def nightly_only(targets: list[str], registrations: dict[str, list[CIRegistry]]) -> list[str]:
+def scheduled_only(targets: list[str], registrations: dict[str, list[CIRegistry]]) -> list[str]:
     return [
         test
         for test in targets
-        if all(r.nightly for r in registrations[test] if not r.disabled and r.backend != HWBackend.ROCM)
+        if all(
+            r.mode != REGULAR_CADENCE for r in registrations[test] if not r.disabled and r.backend != HWBackend.ROCM
+        )
     ]
 
 
@@ -310,12 +315,12 @@ def print_report(
 ) -> None:
     rows = [(test, r) for test in sorted(result.reached) for r in registrations[test]]
     print(f"{n_changed} changed files vs {base}; {len(rows)} registered tests reached\n")
-    print("| test | backend | suite | labels | hardware | nightly | est_time | disabled | first reached via |")
+    print("| test | backend | suite | labels | hardware | mode | est_time | disabled | first reached via |")
     print("|---|---|---|---|---|---|---|---|---|")
     for test, r in rows:
         print(
             f"| {test} | {r.backend.name} | {r.suite} | {','.join(r.labels)} | {','.join(r.hardware)} "
-            f"| {'yes' if r.nightly else ''} | {r.est_time:.0f} | {r.disabled or ''} | {result.reached[test]} |"
+            f"| {r.mode} | {r.est_time:.0f} | {r.disabled or ''} | {result.reached[test]} |"
         )
 
     targets = rerun_targets(result, registrations)
@@ -332,9 +337,9 @@ def print_report(
         unfollowed = [*unfollowed[:MAX_UNFOLLOWED_LISTED], f"... {len(unfollowed) - MAX_UNFOLLOWED_LISTED} more"]
     sections = [
         (
-            "Nightly-only targets (no PR label selects them; keep their /rerun-test lines, which bypass the cadence"
-            " gate)",
-            nightly_only(targets, registrations),
+            "Nightly and weekly targets (no domain label selects them; keep their /rerun-test lines, which ignore"
+            " the mode)",
+            scheduled_only(targets, registrations),
         ),
         (
             f"Hubs not followed (each reaches more than {hub_limit} GPU tests within {depth} hops; needs domain labels"

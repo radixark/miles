@@ -76,7 +76,7 @@ def plan_file_run(
     """Map one registered test file to the hw/suite/runner/image that runs it.
 
     An explicit file request is the selection, so domain labels and the
-    nightly cadence gate do not apply; only `disabled` still blocks the run.
+    test's mode do not apply; only `disabled` still blocks the run.
     AUTO preserves CPU/CUDA selection. An explicit ROCm request uses the file's
     one enabled ROCm registration. Ambiguous selections are errors.
 

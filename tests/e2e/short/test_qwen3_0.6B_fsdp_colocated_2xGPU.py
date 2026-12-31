@@ -12,7 +12,7 @@ register_rocm_ci(
     est_time=3900,
     suite="stage-c-2-gpu-mi350",
     labels=["long"],
-    nightly=True,
+    mode="nightly",
 )
 
 MODEL_DIR = get_test_model_dir()

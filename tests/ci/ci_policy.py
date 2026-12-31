@@ -11,13 +11,35 @@ from dataclasses import dataclass, replace
 from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES, DEFAULT_CLUSTER_BACKEND, KNOWN_ARCHES
 from tests.ci.labels import KNOWN_LABELS, PERF_LABEL
 
+REGULAR_CADENCE = "regular"
+NIGHTLY_CADENCE = "nightly"
+WEEKLY_CADENCE = "weekly"
+# Release-branch CI: weekly's full scope, but never writes the rolling perf
+# baseline — release branches run frozen dependency SHAs, and letting them
+# write baselines would poison the nightly comparisons.
+RELEASE_CADENCE = "release"
+
+# The `mode` a registration may declare: the narrowest cadence that runs the test.
+TEST_MODES = frozenset({REGULAR_CADENCE, NIGHTLY_CADENCE, WEEKLY_CADENCE})
+_ADMITTED_MODES = {
+    REGULAR_CADENCE: frozenset({REGULAR_CADENCE}),
+    NIGHTLY_CADENCE: frozenset({REGULAR_CADENCE, NIGHTLY_CADENCE}),
+    WEEKLY_CADENCE: TEST_MODES,
+    RELEASE_CADENCE: TEST_MODES,
+}
+CI_CADENCES = frozenset(_ADMITTED_MODES)
+
+# The label that puts a PR or a manual dispatch on a cadence; without one the run is regular.
+# Broadest first: a PR carrying both runs weekly.
+MODE_LABELS = {f"run-mode-{cadence}": cadence for cadence in (WEEKLY_CADENCE, NIGHTLY_CADENCE)}
+
 _RUN_CI_PREFIX = "run-ci-"
-# `run-on-<arch>` and `run-on-<backend>` lack the `run-ci-` prefix, so membership here is what
-# admits it past `_SAFE_RUN_CI_LABEL` and keeps `strip_run_ci_prefix` quiet.
+# `run-mode-<cadence>`, `run-on-<arch>` and `run-on-<backend>` lack the `run-ci-` prefix, so
+# membership here is what admits them past `_SAFE_RUN_CI_LABEL` and keeps `strip_run_ci_prefix` quiet.
 # `run-ci-blackwell-only` matches the prefix regex already and, being absent
 # from KNOWN_LABELS, is dropped from the domain set like any other scope label.
 _WORKFLOW_ONLY_LABELS = (
-    {"nightly", "bypass-fastfail"}
+    {"bypass-fastfail", *MODE_LABELS}
     | {f"run-on-{backend}" for backend in CLUSTER_BACKENDS}
     | {f"run-on-{arch}" for arch in KNOWN_ARCHES}
 )
@@ -27,15 +49,6 @@ _WORKFLOW_ONLY_LABELS = (
 # moves whatever it can onto Blackwell.
 _BLACKWELL_ONLY_LABEL = "run-ci-blackwell-only"
 _SAFE_RUN_CI_LABEL = re.compile(r"^run-ci-[A-Za-z0-9][A-Za-z0-9_.-]*$")
-
-REGULAR_CADENCE = "regular"
-NIGHTLY_CADENCE = "nightly"
-WEEKLY_CADENCE = "weekly"
-# Release-branch CI: weekly's full scope, but never writes the rolling perf
-# baseline — release branches run frozen dependency SHAs, and letting them
-# write baselines would poison the nightly comparisons.
-RELEASE_CADENCE = "release"
-CI_CADENCES = frozenset({REGULAR_CADENCE, NIGHTLY_CADENCE, WEEKLY_CADENCE, RELEASE_CADENCE})
 
 # Stages whose executor cannot run Kubernetes: they run Ray in every run.
 _RAY_ONLY_STAGES = tuple(
@@ -61,7 +74,8 @@ SCHEDULE_POLICIES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
 class RunPolicy:
     cadence: str
     include_labels: frozenset[str]
-    admit_nightly_tests: bool
+    # The registration modes this run includes; a test in any other mode is skipped whatever its labels.
+    admitted_modes: frozenset[str]
     bypass_fastfail: bool
     write_baseline: bool
     # Arches this run executes on; empty means "each test on its own default".
@@ -87,7 +101,7 @@ def strip_run_ci_prefix(raw_labels: Iterable[str]) -> set[str]:
     """Strip the `run-ci-` prefix from each PR-side label.
 
     Inputs are the canonical PR-side CI label names forwarded by the workflow
-    (e.g. `["run-ci-megatron", "nightly"]`). Empty input yields an empty set.
+    (e.g. `["run-ci-megatron", "run-mode-nightly"]`). Empty input yields an empty set.
     Known workflow-only labels (`_WORKFLOW_ONLY_LABELS`) are consumed
     elsewhere and skipped silently; any other item missing the `run-ci-`
     prefix is skipped after a `warnings.warn(...)`, because silently
@@ -109,12 +123,16 @@ def strip_run_ci_prefix(raw_labels: Iterable[str]) -> set[str]:
     return stripped
 
 
+def _labeled_cadence(raw_labels: Iterable[str]) -> str:
+    return next((cadence for label, cadence in MODE_LABELS.items() if label in raw_labels), REGULAR_CADENCE)
+
+
 def resolve_policy(cadence: str, raw_labels: set[str]) -> RunPolicy:
     """Resolve selection and within-stage failure behavior from explicit inputs.
 
     The workflow adapter resolves trigger-specific facts into a cadence and
     raw labels; this function never infers policy from a GitHub event name. A
-    test runs iff it is cadence-eligible and declares no labels (the CPU
+    test runs iff the cadence admits its mode and it declares no labels (the CPU
     always-on case) or any of its labels is in the effective include set. GPU
     registrations are validated separately to require a non-empty label set.
 
@@ -140,8 +158,9 @@ def resolve_policy(cadence: str, raw_labels: set[str]) -> RunPolicy:
     """
     if cadence not in CI_CADENCES:
         raise ValueError(f"Unknown CI cadence {cadence!r}; expected one of {sorted(CI_CADENCES)}")
-    if "nightly" in raw_labels and cadence != NIGHTLY_CADENCE:
-        raise ValueError("The nightly workflow label requires cadence='nightly'")
+    labeled = _labeled_cadence(raw_labels)
+    if labeled not in {REGULAR_CADENCE, cadence}:
+        raise ValueError(f"Label 'run-mode-{labeled}' requires cadence={labeled!r}, got {cadence!r}")
 
     requested = strip_run_ci_prefix(raw_labels) & set(KNOWN_LABELS)
     blackwell_only = _BLACKWELL_ONLY_LABEL in raw_labels
@@ -170,7 +189,7 @@ def resolve_policy(cadence: str, raw_labels: set[str]) -> RunPolicy:
     return RunPolicy(
         cadence=cadence,
         include_labels=frozenset(scope | requested),
-        admit_nightly_tests=cadence in full_cadences,
+        admitted_modes=_ADMITTED_MODES[cadence],
         bypass_fastfail=cadence in full_cadences or "bypass-fastfail" in raw_labels,
         write_baseline=cadence in {NIGHTLY_CADENCE, WEEKLY_CADENCE},
         dispatch_arches=dispatch_arches,
@@ -184,13 +203,13 @@ def resolve_policy(cadence: str, raw_labels: set[str]) -> RunPolicy:
 
 def registration_matches_selection(
     labels: Iterable[str],
-    nightly: bool,
+    mode: str,
     *,
-    admit_nightly_tests: bool,
+    admitted_modes: frozenset[str],
     include_labels: Iterable[str],
 ) -> bool:
-    """Return whether one registration is selected by cadence and labels."""
-    if nightly and not admit_nightly_tests:
+    """Return whether one registration is selected by its mode and labels."""
+    if mode not in admitted_modes:
         return False
     labels = set(labels) - {PERF_LABEL}
     return not labels or bool(labels & set(include_labels))
@@ -259,7 +278,7 @@ def resolve_workflow_inputs(
         else:
             raw_labels = _dispatch_labels(dispatch_labels)
             skipped_stages = _dispatch_skipped_stages(dispatch_stages)
-        cadence = NIGHTLY_CADENCE if "nightly" in raw_labels else REGULAR_CADENCE
+        cadence = _labeled_cadence(raw_labels)
     elif event_name == "schedule":
         try:
             cadence, raw_labels, skipped_stages = SCHEDULE_POLICIES[schedule]
@@ -272,7 +291,8 @@ def resolve_workflow_inputs(
     if event_name == "workflow_dispatch" and not run_policy.include_labels:
         raise ValueError(
             f"Dispatch labels {list(raw_labels)} choose no test domain; "
-            "add nightly, run-ci-all (every label), or run-ci-<label> for a label in tests/ci/labels.py"
+            "add run-mode-nightly, run-mode-weekly, run-ci-all (every label), "
+            "or run-ci-<label> for a label in tests/ci/labels.py"
         )
     return WorkflowPolicy(
         cadence=cadence,
@@ -335,8 +355,8 @@ def main() -> int:
                 and reg.disabled is None
                 and registration_matches_selection(
                     reg.labels,
-                    reg.nightly,
-                    admit_nightly_tests=run_policy.admit_nightly_tests,
+                    reg.mode,
+                    admitted_modes=run_policy.admitted_modes,
                     include_labels=run_policy.include_labels,
                 )
                 for reg in registrations

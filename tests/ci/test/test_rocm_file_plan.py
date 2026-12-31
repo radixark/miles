@@ -64,7 +64,8 @@ def _plan(root, diff, labels, *, cadence="regular", skip_suite=True, pr_body="")
         (["run-ci-precision"], "regular", 0),
         (["run-ci-amd"], "regular", 1),
         (["run-ci-all"], "regular", 1),
-        (["nightly"], "nightly", 1),
+        (["run-mode-nightly"], "nightly", 1),
+        (["run-mode-weekly"], "weekly", 1),
     ],
 )
 def test_only_amd_opt_in_labels_plan_files(tmp_path, labels, cadence, expected):

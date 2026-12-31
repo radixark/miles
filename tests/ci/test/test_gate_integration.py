@@ -966,12 +966,12 @@ class TestHarnessEnforcement:
         assert f"Test Summary: {int(allowed)}/1 passed" in caplog.text
 
 
-@pytest.mark.parametrize("nightly", [False, True])
+@pytest.mark.parametrize("mode", ["regular", "weekly"])
 @pytest.mark.parametrize(
     "baseline_n,current,allowed", [(9, 0.90, True), (10, 0.90, False), (10, 0.30, True), (10, None, False)]
 )
 def test_comment_file_command_runs_gate_without_writing_history(
-    tmp_path, store, monkeypatch, caplog, nightly, baseline_n, current, allowed
+    tmp_path, store, monkeypatch, caplog, mode, baseline_n, current, allowed
 ):
     workflow = yaml.safe_load((Path(__file__).parents[3] / ".github/workflows/run-ci-file.yml").read_text())
     assert workflow["jobs"]["run-cuda-file"]["with"]["execute_command"] == (
@@ -984,7 +984,7 @@ def test_comment_file_command_runs_gate_without_writing_history(
             'constraint={"rel_up": 0.20, "rel_down": 0.20})',
         )
     )
-    test_file.write_text(test_file.read_text().replace('labels=["megatron"]', f'labels=["long"], nightly={nightly}'))
+    test_file.write_text(test_file.read_text().replace('labels=["megatron"]', f'labels=["long"], mode="{mode}"'))
     other = Path(_write_test_file(tmp_path, "", name="test_not_requested.py"))
     monkeypatch.chdir(tmp_path)
     registry = _registry(test_file.name)

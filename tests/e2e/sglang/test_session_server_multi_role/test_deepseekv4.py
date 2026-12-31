@@ -2,9 +2,13 @@ from tests.ci.ci_register import register_cuda_ci, register_rocm_ci
 from tests.ci.metric_history import register_ci_gate
 from tests.e2e.sglang.test_session_server_multi_role._common import ModelConfig, run_both_versions
 
-# Runs weekly only: nightly skips tests labeled `long`.
 register_cuda_ci(
-    est_time=1900, suite="stage-c-4-gpu-h200", labels=["long"], hardware=["hopper", "blackwell"], num_gpus=4
+    est_time=1900,
+    suite="stage-c-4-gpu-h200",
+    labels=["sglang"],
+    hardware=["hopper", "blackwell"],
+    num_gpus=4,
+    mode="weekly",
 )
 register_rocm_ci(est_time=3000, suite="stage-c-4-gpu-mi350", labels=["sglang"])
 register_ci_gate(metric_key="rollout/tito_session_mismatch_rate/v1/assistant_text")

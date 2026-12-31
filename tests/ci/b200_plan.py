@@ -27,7 +27,7 @@ def plan_jobs(registrations, suites, cadence, labels, match_all_labels=False):
             registrations,
             HWBackend.CUDA,
             suite,
-            policy.admit_nightly_tests,
+            policy.admitted_modes,
             selected_labels,
             policy.dispatch_arches,
             policy.absorb,

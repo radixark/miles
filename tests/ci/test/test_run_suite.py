@@ -52,7 +52,7 @@ def _make(
     suite: str = "stage-c-8-gpu-h100",
     labels: list[str] | None = None,
     est_time: float = 60.0,
-    nightly: bool = False,
+    mode: str = REGULAR_CADENCE,
     disabled: str | None = None,
     hardware: list[str] | None = None,
     cluster_backends: tuple[str, ...] = ("kubernetes", "ray"),
@@ -73,7 +73,7 @@ def _make(
         suite=suite,
         labels=list(labels),
         hardware=list(hardware),
-        nightly=nightly,
+        mode=mode,
         disabled=disabled,
         implicit=False,
         cluster_backends=cluster_backends,
@@ -340,11 +340,11 @@ class TestStripRunCiPrefix:
         assert len(caught) == 0
 
     def test_workflow_only_labels_skipped_without_warning(self):
-        # `nightly` / `bypass-fastfail` are cadence/behavior switches consumed
+        # `run-mode-*` / `bypass-fastfail` are cadence/behavior switches consumed
         # by the resolved policy, not malformed domain labels.
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            result = strip_run_ci_prefix(["nightly", "bypass-fastfail", "run-ci-megatron"])
+            result = strip_run_ci_prefix(["run-mode-nightly", "run-mode-weekly", "bypass-fastfail", "run-ci-megatron"])
         assert result == {"megatron"}
         assert len(caught) == 0
 
@@ -366,11 +366,13 @@ class TestResolvePolicy:
             (REGULAR_CADENCE, {"run-ci-all"}, _ALL, False),
             (REGULAR_CADENCE, {"run-ci-image", "run-ci-all"}, _ALL, False),
             (NIGHTLY_CADENCE, set(), _ALL - {"long", "ft-long"}, True),
-            (NIGHTLY_CADENCE, {"nightly"}, _ALL - {"long", "ft-long"}, True),
-            (NIGHTLY_CADENCE, {"run-ci-image", "nightly"}, _ALL - {"long", "ft-long"}, True),
-            (NIGHTLY_CADENCE, {"nightly", "run-ci-all"}, _ALL, True),
+            (NIGHTLY_CADENCE, {"run-mode-nightly"}, _ALL - {"long", "ft-long"}, True),
+            (NIGHTLY_CADENCE, {"run-ci-image", "run-mode-nightly"}, _ALL - {"long", "ft-long"}, True),
+            (NIGHTLY_CADENCE, {"run-mode-nightly", "run-ci-all"}, _ALL, True),
             (WEEKLY_CADENCE, set(), _ALL, True),
             (WEEKLY_CADENCE, {"run-ci-image"}, _ALL, True),
+            (WEEKLY_CADENCE, {"run-mode-weekly"}, _ALL, True),
+            (WEEKLY_CADENCE, {"run-mode-weekly", "run-mode-nightly"}, _ALL, True),
             (RELEASE_CADENCE, set(), _ALL, True),
             (RELEASE_CADENCE, {"run-ci-image"}, _ALL, True),
         ],
@@ -380,7 +382,6 @@ class TestResolvePolicy:
         assert policy.cadence == cadence
         assert policy.include_labels == expected
         scheduled_cadence = cadence in {NIGHTLY_CADENCE, WEEKLY_CADENCE}
-        assert policy.admit_nightly_tests is (scheduled_cadence or cadence == RELEASE_CADENCE)
         assert policy.bypass_fastfail is bypass
         # Release runs weekly's scope, but its frozen dependency SHAs must
         # never write the rolling perf baseline.
@@ -391,7 +392,7 @@ class TestResolvePolicy:
         [
             (set(), frozenset(), False),
             ({"run-ci-megatron"}, frozenset(), False),
-            ({"nightly"}, frozenset(), False),
+            ({"run-mode-nightly"}, frozenset(), False),
             ({"run-on-hopper"}, frozenset({"hopper"}), True),
             ({"run-on-blackwell"}, frozenset({"blackwell"}), True),
             ({"run-on-hopper", "run-on-blackwell"}, frozenset({"hopper", "blackwell"}), True),
@@ -402,7 +403,7 @@ class TestResolvePolicy:
         ],
     )
     def test_dispatch_resolution(self, labels, dispatch, absorb):
-        cadence = NIGHTLY_CADENCE if "nightly" in labels else REGULAR_CADENCE
+        cadence = NIGHTLY_CADENCE if "run-mode-nightly" in labels else REGULAR_CADENCE
         policy = resolve_policy(cadence, labels)
         assert policy.dispatch_arches == dispatch
         assert policy.absorb is absorb
@@ -424,19 +425,27 @@ class TestResolvePolicy:
             resolve_policy("hourly", set())
 
     def test_nightly_tag_and_explicit_cadence_converge(self):
-        assert resolve_policy(NIGHTLY_CADENCE, {"nightly"}) == resolve_policy(NIGHTLY_CADENCE, set())
+        assert resolve_policy(NIGHTLY_CADENCE, {"run-mode-nightly"}) == resolve_policy(NIGHTLY_CADENCE, set())
 
-    def test_nightly_label_requires_resolved_nightly_cadence(self):
-        with pytest.raises(ValueError, match="nightly workflow label"):
-            resolve_policy(REGULAR_CADENCE, {"nightly"})
+    @pytest.mark.parametrize(
+        ("cadence", "label"),
+        [
+            (REGULAR_CADENCE, "run-mode-nightly"),
+            (REGULAR_CADENCE, "run-mode-weekly"),
+            (NIGHTLY_CADENCE, "run-mode-weekly"),
+        ],
+    )
+    def test_mode_label_requires_its_resolved_cadence(self, cadence, label):
+        with pytest.raises(ValueError, match=f"'{label}' requires cadence="):
+            resolve_policy(cadence, {label})
 
     @pytest.mark.parametrize(
         ("cadence", "labels", "expected"),
         [
             (REGULAR_CADENCE, {"run-ci-image", "run-ci-long"}, _ALL - {"ft-short", "ft-long"}),
             (REGULAR_CADENCE, {"run-ci-image", "run-ci-ft-short"}, _ALL - {"long", "ft-long"}),
-            (NIGHTLY_CADENCE, {"nightly", "run-ci-long"}, _ALL - {"ft-long"}),
-            (NIGHTLY_CADENCE, {"nightly", "run-ci-ft-long"}, _ALL - {"long"}),
+            (NIGHTLY_CADENCE, {"run-mode-nightly", "run-ci-long"}, _ALL - {"ft-long"}),
+            (NIGHTLY_CADENCE, {"run-mode-nightly", "run-ci-ft-long"}, _ALL - {"long"}),
             (REGULAR_CADENCE, {"run-ci-image", "run-ci-ft-short", "run-ci-ft-long"}, _ALL - {"long"}),
             (NIGHTLY_CADENCE, {"run-ci-ft-long"}, _ALL - {"long"}),
         ],
@@ -744,7 +753,7 @@ class TestWorkflowScopeSeam:
             collect_tests(discover_ci_files()),
             HWBackend.CUDA,
             suite,
-            policy.admit_nightly_tests,
+            policy.admitted_modes,
             labels=set(policy.include_labels),
             dispatch_arches=policy.dispatch_arches,
             absorb=policy.absorb,
@@ -767,7 +776,7 @@ class TestWorkflowScopeSeam:
             collect_tests(discover_ci_files()),
             HWBackend.CPU,
             "stage-b-cpu",
-            policy.admit_nightly_tests,
+            policy.admitted_modes,
             labels=set(policy.include_labels),
             dispatch_arches=policy.dispatch_arches,
             absorb=policy.absorb,
@@ -1071,14 +1080,14 @@ class TestRunSuitePolicyIntegration:
     def test_regular_all_scope_does_not_unlock_nightly_only(self):
         tests = [
             _make("tests/e2e/regular.py", labels=["megatron"]),
-            _make("tests/e2e/nightly.py", labels=["megatron"], nightly=True),
+            _make("tests/e2e/nightly.py", labels=["megatron"], mode="nightly"),
         ]
         policy = resolve_policy(REGULAR_CADENCE, {"run-ci-all"})
         enabled, _ = filter_tests(
             tests,
             HWBackend.CUDA,
             "stage-c-8-gpu-h100",
-            admit_nightly_tests=policy.admit_nightly_tests,
+            admitted_modes=policy.admitted_modes,
             labels=set(policy.include_labels),
         )
         assert _names(enabled) == {"tests/e2e/regular.py"}
@@ -1086,14 +1095,14 @@ class TestRunSuitePolicyIntegration:
     def test_weekly_full_scope_admits_nightly_only_tests(self):
         tests = [
             _make("tests/e2e/regular.py", labels=["long"]),
-            _make("tests/e2e/nightly.py", labels=["ft-long"], nightly=True),
+            _make("tests/e2e/nightly.py", labels=["ft-long"], mode="nightly"),
         ]
         policy = resolve_policy(WEEKLY_CADENCE, set())
         enabled, _ = filter_tests(
             tests,
             HWBackend.CUDA,
             "stage-c-8-gpu-h100",
-            admit_nightly_tests=policy.admit_nightly_tests,
+            admitted_modes=policy.admitted_modes,
             labels=set(policy.include_labels),
         )
         assert _names(enabled) == {"tests/e2e/regular.py", "tests/e2e/nightly.py"}
@@ -1296,6 +1305,10 @@ def cuda_h100_tests():
     ]
 
 
+def _admitted(cadence: str) -> frozenset[str]:
+    return resolve_policy(cadence, set()).admitted_modes
+
+
 def _names(tests: list[CIRegistry]) -> set[str]:
     return {t.filename for t in tests}
 
@@ -1412,7 +1425,7 @@ class TestFilterTestsBroadScopes:
             broad_scope_tests,
             HWBackend.CUDA,
             "stage-c-8-gpu-h100",
-            admit_nightly_tests=True,
+            admitted_modes=_admitted(NIGHTLY_CADENCE),
             labels=set(resolve_policy(NIGHTLY_CADENCE, set()).include_labels),
         )
         assert _names(enabled) == {
@@ -1431,7 +1444,7 @@ class TestFilterTestsBroadScopes:
             tests,
             HWBackend.CUDA,
             "stage-c-8-gpu-h100",
-            admit_nightly_tests=True,
+            admitted_modes=_admitted(NIGHTLY_CADENCE),
             labels=set(resolve_policy(NIGHTLY_CADENCE, set()).include_labels),
         )
         # A test whose only labels were subtracted is out of scope entirely,
@@ -1487,57 +1500,51 @@ class TestFilterTestsBaseDimensions:
         )
         assert _names(enabled) == {"tests/fast/t.py"}
 
-    @staticmethod
-    def _cadence_tests():
-        return [
-            _make("tests/e2e/regular.py", labels=["megatron"], nightly=False),
-            _make("tests/e2e/nightly.py", labels=["megatron"], nightly=True),
-        ]
-
-    def test_regular_run_excludes_nightly_only(self):
+    @pytest.mark.parametrize(
+        ("cadence", "modes"),
+        [
+            (REGULAR_CADENCE, {"regular"}),
+            (NIGHTLY_CADENCE, {"regular", "nightly"}),
+            (WEEKLY_CADENCE, {"regular", "nightly", "weekly"}),
+            (RELEASE_CADENCE, {"regular", "nightly", "weekly"}),
+        ],
+    )
+    def test_a_run_includes_the_modes_its_cadence_admits(self, cadence, modes):
+        # The domain label is requested in every run, so only the mode decides.
+        policy = resolve_policy(cadence, {"run-ci-megatron"})
         enabled, _ = filter_tests(
-            self._cadence_tests(),
+            [_make(f"tests/e2e/{mode}.py", mode=mode) for mode in ("regular", "nightly", "weekly")],
             HWBackend.CUDA,
             "stage-c-8-gpu-h100",
-            admit_nightly_tests=False,
-            labels={"megatron"},
+            admitted_modes=policy.admitted_modes,
+            labels=set(policy.include_labels),
         )
-        assert _names(enabled) == {"tests/e2e/regular.py"}
-
-    def test_nightly_run_includes_regular_and_nightly_only(self):
-        enabled, _ = filter_tests(
-            self._cadence_tests(),
-            HWBackend.CUDA,
-            "stage-c-8-gpu-h100",
-            admit_nightly_tests=True,
-            labels={"megatron"},
-        )
-        assert _names(enabled) == {"tests/e2e/regular.py", "tests/e2e/nightly.py"}
+        assert _names(enabled) == {f"tests/e2e/{mode}.py" for mode in modes}
 
     def test_disabled_nightly_only_is_skipped_only_when_eligible(self):
         tests = [
             _make("tests/e2e/regular.py", labels=["megatron"]),
-            _make("tests/e2e/nightly.py", labels=["megatron"], nightly=True, disabled="flaky"),
+            _make("tests/e2e/nightly.py", labels=["megatron"], mode="nightly", disabled="flaky"),
         ]
         _, regular_skipped = filter_tests(
             tests,
             HWBackend.CUDA,
             "stage-c-8-gpu-h100",
-            admit_nightly_tests=False,
+            admitted_modes=_admitted(REGULAR_CADENCE),
             labels={"megatron"},
         )
         _, nightly_skipped = filter_tests(
             tests,
             HWBackend.CUDA,
             "stage-c-8-gpu-h100",
-            admit_nightly_tests=True,
+            admitted_modes=_admitted(NIGHTLY_CADENCE),
             labels={"megatron"},
         )
         assert regular_skipped == []
         assert _names(nightly_skipped) == {"tests/e2e/nightly.py"}
 
     def test_nightly_only_ft_long_still_obeys_domain_scope(self):
-        tests = [_make("tests/e2e/ft/soak.py", labels=["ft-long"], nightly=True)]
+        tests = [_make("tests/e2e/ft/soak.py", labels=["ft-long"], mode="nightly")]
         standard_policy = resolve_policy(NIGHTLY_CADENCE, set())
         explicit_policy = resolve_policy(NIGHTLY_CADENCE, {"run-ci-ft-long"})
 
@@ -1545,14 +1552,14 @@ class TestFilterTestsBaseDimensions:
             tests,
             HWBackend.CUDA,
             "stage-c-8-gpu-h100",
-            admit_nightly_tests=True,
+            admitted_modes=_admitted(NIGHTLY_CADENCE),
             labels=set(standard_policy.include_labels),
         )
         explicit, _ = filter_tests(
             tests,
             HWBackend.CUDA,
             "stage-c-8-gpu-h100",
-            admit_nightly_tests=True,
+            admitted_modes=_admitted(NIGHTLY_CADENCE),
             labels=set(explicit_policy.include_labels),
         )
         assert standard == []

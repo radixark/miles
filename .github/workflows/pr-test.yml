@@ -45,7 +45,7 @@ on:
         type: string
         default: 'dev'
       labels:
-        description: 'PR labels to select as, e.g. "nightly run-on-ray"; run-ci-all selects every label'
+        description: 'PR labels to select as, e.g. "run-mode-nightly run-on-ray"; run-ci-all selects every label'
         required: true
         type: string
       stages:

@@ -11,7 +11,7 @@ register_rocm_ci(
     est_time=2400,
     suite="stage-c-4-gpu-mi350",
     labels=["long"],
-    nightly=True,
+    mode="nightly",
 )
 
 MODEL_NAME = "Qwen3-0.6B"

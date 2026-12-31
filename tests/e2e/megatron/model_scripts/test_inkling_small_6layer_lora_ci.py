@@ -21,7 +21,7 @@ register_rocm_ci(
     est_time=900,
     suite="stage-c-4-gpu-mi350",
     labels=["megatron", "model-scripts", "lora"],
-    nightly=True,
+    mode="nightly",
 )
 
 register_ci_gate(metric_key="train/grad_norm")

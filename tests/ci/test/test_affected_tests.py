@@ -29,7 +29,7 @@ def _cpu(path, labels=()):
     return CIRegistry(backend=HWBackend.CPU, filename=path, est_time=1, suite="stage-b-cpu", labels=list(labels))
 
 
-def _nightly(path, labels):
+def _scheduled(path, labels, mode="nightly"):
     return CIRegistry(
         backend=HWBackend.CUDA,
         filename=path,
@@ -37,7 +37,7 @@ def _nightly(path, labels):
         suite="stage-c-2-gpu-h200",
         labels=list(labels),
         hardware=["hopper"],
-        nightly=True,
+        mode=mode,
     )
 
 
@@ -345,18 +345,20 @@ def test_label_coverage_counts_only_what_a_pr_label_selects():
         for r in (
             _gpu("tests/e2e/test_regular.py", labels=["short"]),
             _gpu("tests/e2e/test_other.py", labels=["short"]),
-            _nightly("tests/e2e/test_nightly.py", labels=["short"]),
+            _scheduled("tests/e2e/test_nightly.py", labels=["short"]),
+            _scheduled("tests/e2e/test_weekly.py", labels=["short"], mode="weekly"),
             _gpu("tests/e2e/test_off.py", labels=["short"], disabled="flaky"),
         )
     }
     registrations["tests/e2e/test_mixed.py"] = [
         _gpu("tests/e2e/test_mixed.py", labels=["long"]),
-        _nightly("tests/e2e/test_mixed.py", labels=["long"]),
+        _scheduled("tests/e2e/test_mixed.py", labels=["long"]),
     ]
-    targets = ["tests/e2e/test_regular.py", "tests/e2e/test_nightly.py", "tests/e2e/test_mixed.py"]
+    scheduled = ["tests/e2e/test_nightly.py", "tests/e2e/test_weekly.py"]
+    targets = ["tests/e2e/test_regular.py", *scheduled, "tests/e2e/test_mixed.py"]
 
     assert TRACER.label_coverage(targets, registrations) == [("short", 1, 2), ("long", 1, 1)]
-    assert TRACER.nightly_only(targets, registrations) == ["tests/e2e/test_nightly.py"]
+    assert TRACER.scheduled_only(targets, registrations) == scheduled
 
 
 def test_unreadable_registrations_are_reported_instead_of_aborting(repo):

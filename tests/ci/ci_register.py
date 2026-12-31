@@ -4,6 +4,7 @@ import warnings
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
+from tests.ci.ci_policy import NIGHTLY_CADENCE, REGULAR_CADENCE, TEST_MODES
 from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES, KNOWN_ARCHES, auto_arch
 from tests.ci.labels import KNOWN_LABELS, PERF_LABEL
 
@@ -23,14 +24,14 @@ __all__ = [
 CPU_FAST_EST_TIME_LIMIT_S = 30
 
 # Only these two parameters may be passed positionally; everything else
-# (labels, nightly, disabled) is keyword-only.
+# (labels, mode, disabled) is keyword-only.
 _POSITIONAL_PARAMS = ("est_time", "suite")
 
 # All accepted keyword arguments (in addition to the positional pair above).
 # `hardware` is CUDA-only; CPU has no GPU generation and ROCm is a separate
 # backend rather than a CUDA arch.
 _VALID_KWARGS = frozenset(
-    {"est_time", "suite", "labels", "nightly", "disabled", "hardware", "num_gpus", "cluster_backends"}
+    {"est_time", "suite", "labels", "mode", "nightly", "disabled", "hardware", "num_gpus", "cluster_backends"}
 )
 
 _REGISTER_NAMES = frozenset({"register_cpu_ci", "register_cuda_ci", "register_rocm_ci"})
@@ -54,7 +55,7 @@ class CIRegistry:
     labels: list[str] = field(default_factory=list)
     # GPU generations this test supports; CUDA only, always non-empty there.
     hardware: list[str] = field(default_factory=list)
-    nightly: bool = False
+    mode: str = REGULAR_CADENCE  # one of TEST_MODES
     disabled: str | None = None  # None = enabled, string = disabled reason
     # True only when collect_tests synthesized this entry by directory
     # convention (currently for tests/fast/ files that declare no register
@@ -81,6 +82,7 @@ def register_cpu_ci(
     suite: str,
     *,
     labels: list[str] | None = None,
+    mode: str = REGULAR_CADENCE,
     nightly: bool = False,
     disabled: str | None = None,
 ):
@@ -88,11 +90,15 @@ def register_cpu_ci(
 
     Estimates above 30 seconds require `stage-b-cpu` and at least one domain
     label; `perf` is not one. A shorter test without a domain label is
-    always-on within every cadence that admits it. A domain label gates the
+    always-on within every cadence that admits its mode. A domain label gates the
     test on the resolved domain scope; a PR can include `<x>` with
     `run-ci-<x>`, while broad scopes include many domain labels at once.
-    `nightly=True` adds a cadence gate: regular runs exclude the test, while
-    nightly and weekly runs include it alongside regular registrations.
+
+    `mode` is the narrowest cadence that runs the test, for every backend:
+    `"regular"` tests run in every cadence, `"nightly"` tests in nightly, weekly
+    and release runs, `"weekly"` tests in weekly and release runs only.
+    `nightly=True` is the older spelling of `mode="nightly"`, still accepted for
+    PRs opened before `mode` existed.
     """
     return None
 
@@ -105,6 +111,7 @@ def register_cuda_ci(
     hardware: list[str],
     num_gpus: int | None = None,
     cluster_backends: list[str] | None = None,
+    mode: str = REGULAR_CADENCE,
     nightly: bool = False,
     disabled: str | None = None,
 ):
@@ -133,6 +140,7 @@ def register_rocm_ci(
     suite: str,
     *,
     labels: list[str],
+    mode: str = REGULAR_CADENCE,
     nightly: bool = False,
     disabled: str | None = None,
 ):
@@ -252,9 +260,15 @@ class RegistryVisitor(ast.NodeVisitor):
         if (backend != HWBackend.CPU or slow_cpu) and not domain_labels:
             raise ValueError(f"{self.filename}: labels in {func_name}() must contain at least one domain label")
 
-        nightly = parsed.get("nightly", False)
-        if not isinstance(nightly, bool):
-            raise ValueError(f"{self.filename}: nightly must be a boolean in {func_name}()")
+        mode = parsed.get("mode", REGULAR_CADENCE)
+        if mode not in TEST_MODES:
+            raise ValueError(f"{self.filename}: mode must be one of {sorted(TEST_MODES)} in {func_name}()")
+        if "nightly" in parsed:
+            if not isinstance(parsed["nightly"], bool):
+                raise ValueError(f"{self.filename}: nightly must be a boolean in {func_name}()")
+            if "mode" in parsed:
+                raise ValueError(f"{self.filename}: pass mode without nightly in {func_name}()")
+            mode = NIGHTLY_CADENCE if parsed["nightly"] else REGULAR_CADENCE
 
         disabled = parsed.get("disabled", None)
         if disabled is not None and not isinstance(disabled, str):
@@ -301,7 +315,7 @@ class RegistryVisitor(ast.NodeVisitor):
             suite=parsed["suite"],
             labels=list(labels),
             hardware=list(hardware),
-            nightly=nightly,
+            mode=mode,
             disabled=disabled,
             implicit=False,
             num_gpus=num_gpus,
@@ -424,7 +438,7 @@ def _make_implicit_cpu_registry(filename: str) -> CIRegistry:
         est_time=1.0,
         suite="stage-a-cpu",
         labels=[],
-        nightly=False,
+        mode=REGULAR_CADENCE,
         disabled=None,
         implicit=True,
     )

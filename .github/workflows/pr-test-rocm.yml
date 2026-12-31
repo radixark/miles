@@ -33,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       labels:
-        description: 'PR labels to select as, e.g. "nightly"; run-ci-all selects every label'
+        description: 'PR labels to select as, e.g. "run-mode-nightly"; run-ci-all selects every label'
         required: true
         type: string
       ci_megatron_pr:
