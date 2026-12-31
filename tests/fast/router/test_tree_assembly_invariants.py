@@ -98,7 +98,7 @@ def _oracle_pick(state):
         if leaf.parent is None:
             kept.append(leaf)
             continue
-        later = [s for s in leaf.parent.children if s.seq > leaf.seq]
+        later = [seq for seq in leaf.parent.children if seq > leaf.seq]
         if not later:
             kept.append(leaf)
             continue
