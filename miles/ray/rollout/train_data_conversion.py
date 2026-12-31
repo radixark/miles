@@ -21,6 +21,7 @@ from miles.utils.object_store import ValueSpec
 from miles.utils.output_store.dropped import has_inline_replay
 from miles.utils.output_store.plan import FIELDS, SamplingMaskSegments, StorePlanError
 from miles.utils.rollout_topk_logprobs import requests_support_logprobs
+from miles.utils.routed_experts import narrow_routed_experts
 from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
 from miles.utils.timer import Timer
 from miles.utils.types import Sample
@@ -198,7 +199,9 @@ def convert_samples_to_train_data(
         compact_score_centering_candidates(args, train_data)
 
     if samples[0].rollout_routed_experts is not None:
-        train_data["rollout_routed_experts"] = [sample.rollout_routed_experts for sample in samples]
+        train_data["rollout_routed_experts"] = [
+            narrow_routed_experts(sample.rollout_routed_experts) for sample in samples
+        ]
     elif args.use_rollout_routing_replay and not has_store_plan:
         raise ValueError(
             "--use-rollout-routing-replay is set but the rollout samples carry no "

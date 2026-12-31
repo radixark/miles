@@ -17,6 +17,23 @@ ROUTED_EXPERTS_DTYPES = (np.dtype("|u1"), np.dtype("<i2"), np.dtype("<i4"))
 _ZSTD_MAGIC = b"SGRE"
 
 
+def narrow_routed_experts(rows: np.ndarray) -> np.ndarray:
+    """Losslessly narrow an ``int32`` routed-experts array to ``uint8`` or ``int16`` when its values fit.
+
+    Matches the narrow dtypes already stored by the ``zstd`` codec (``ROUTED_EXPERTS_DTYPES``); non-``int32`` and
+    empty arrays are returned unchanged.
+    """
+    if rows.dtype != np.dtype(np.int32) or rows.size == 0:
+        return rows
+    lo = int(rows.min())
+    hi = int(rows.max())
+    if lo >= 0 and hi <= np.iinfo(np.uint8).max:
+        return rows.astype(np.uint8)
+    if np.iinfo(np.int16).min <= lo and hi <= np.iinfo(np.int16).max:
+        return rows.astype(np.int16)
+    return rows
+
+
 def num_forwarded_rows(rows: np.ndarray | None) -> int:
     """Rows a forward produced, leaving out the trailing -1 rows of tokens no forward ran yet.
 

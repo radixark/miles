@@ -31,7 +31,7 @@ from miles.utils.output_store.plan import (
     store_ref_from_dict,
 )
 from miles.utils.processing_utils import encode_image_for_rollout_engine, extract_multimodal_train_inputs
-from miles.utils.routed_experts import decode_routed_experts, num_forwarded_rows
+from miles.utils.routed_experts import decode_routed_experts, narrow_routed_experts, num_forwarded_rows
 from miles.utils.types import Sample
 
 
@@ -313,7 +313,9 @@ def _decode_topk_buffer(info: str, num_tokens: int, num_layers: int, topk: int) 
 
 def get_routed_experts_from_response(args, output, num_tokens: int):
     payload = output["meta_info"].get("routed_experts")
-    return None if payload is None else decode_routed_experts(payload, num_tokens, args.num_layers)
+    return (
+        None if payload is None else narrow_routed_experts(decode_routed_experts(payload, num_tokens, args.num_layers))
+    )
 
 
 def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
@@ -323,16 +325,22 @@ def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
     start = payload.get("routed_experts_start_len", 0)
     # The engine's token count: it may expand multimodal prompts beyond sample.tokens.
     num_tokens = meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1 - start
-    patch = decode_routed_experts(routed_experts, num_tokens, args.num_layers)
+    patch = narrow_routed_experts(decode_routed_experts(routed_experts, num_tokens, args.num_layers))
     if start == 0:
         return patch
     retained = sample.rollout_routed_experts
     assert (
         retained is not None and num_forwarded_rows(retained) == start
     ), f"additional R3 asked for rows from {start} but the sample retains {num_forwarded_rows(retained)}"
-    # Rows past start pad a tool observation no forward ran; this response's rows replace them. The rows
-    # kept are all forwarded, so they go back to the engine's dtype from the padding's signed one.
-    return np.concatenate([retained[:start].astype(patch.dtype, copy=False), patch])
+    # Rows past start pad a tool observation no forward ran; this response's rows replace them. Keep patch.dtype
+    # when all retained forwarded rows fit in it (stripping the padding's wider signed dtype), otherwise promote
+    # so earlier turns with larger expert ids or negative markers never overflow.
+    kept = retained[:start]
+    common = np.promote_types(kept.dtype, patch.dtype)
+    pinfo = np.iinfo(patch.dtype)
+    if kept.size > 0 and pinfo.min <= int(kept.min()) and int(kept.max()) <= pinfo.max:
+        common = patch.dtype
+    return np.concatenate([kept.astype(common, copy=False), patch.astype(common, copy=False)])
 
 
 def get_indexer_topk_from_response(args, output, sample):
