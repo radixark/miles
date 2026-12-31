@@ -99,6 +99,17 @@ def install_simple_fsdp() -> None:
             raise ValueError(
                 f"MILES_TPU_SIMPLE_FSDP=1 cannot wrap {type(self).__name__}: submodules are already FSDP2-sharded"
             )
+        if training.mixed_precision_reduce != training.mixed_precision_param:
+            # torchtitan's SimpleFSDP skips ctx.set_output_grad_dtype under Dynamo (simple_fsdp.py:356-358),
+            # so gradients inside compiled blocks round to param_dtype before reduction.
+            logger.warning(
+                "MILES_TPU_SIMPLE_FSDP=1 with mixed_precision_reduce=%s != mixed_precision_param=%s: "
+                "under torch.compile, gradients round to %s on entry before reduction to %s",
+                training.mixed_precision_reduce,
+                training.mixed_precision_param,
+                training.mixed_precision_param,
+                training.mixed_precision_reduce,
+            )
         for m in self.modules():
             if getattr(m, "inplace_wgrad_accum", False):  # config-access-exempt: Linear exposes inplace_wgrad_accum
                 # SimpleFSDP rejects inplace_wgrad_accum=True (e.g., on lm_head).

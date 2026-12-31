@@ -2210,7 +2210,7 @@ def _install_fake_simple_fsdp_deps(monkeypatch):
     )
 
 
-def test_install_simple_fsdp_patches_and_caches_subclasses(monkeypatch):
+def test_install_simple_fsdp_patches_and_caches_subclasses(monkeypatch, caplog):
     from miles.backends.torchtitan_utils import compat
 
     env = _install_fake_simple_fsdp_deps(monkeypatch)
@@ -2233,13 +2233,19 @@ def test_install_simple_fsdp_patches_and_caches_subclasses(monkeypatch):
     assert layer_a.bias == 2 and layer_b.bias == 3
 
     pc = SimpleNamespace(pp_enabled=False)
-    tr = SimpleNamespace(enable_cpu_offload=False)
+    tr = SimpleNamespace(
+        enable_cpu_offload=False,
+        mixed_precision_param="bfloat16",
+        mixed_precision_reduce="float32",
+    )
     par = SimpleNamespace(
         fsdp_defer_gradient_reduction=False,
         fsdp_reshard_after_forward="default",
         fsdp_symm_mem_scope=None,
     )
-    env.FakeDecoder._apply_fsdp(layer_a, parallelism_context=pc, training=tr, parallelism=par)
+    with caplog.at_level("WARNING", logger=compat.logger.name):
+        env.FakeDecoder._apply_fsdp(layer_a, parallelism_context=pc, training=tr, parallelism=par)
+    assert "mixed_precision_reduce=float32 != mixed_precision_param=bfloat16" in caplog.text
     assert layer_a.inplace_wgrad_accum is False
     assert ("apply_simple_fsdp", False, pc, tr) in env.calls
 
@@ -2287,7 +2293,11 @@ def test_install_simple_fsdp_gating_and_unsupported_configs(monkeypatch):
 
     layer = env.FakeLayer(1)
     ok_pc = SimpleNamespace(pp_enabled=False)
-    ok_tr = SimpleNamespace(enable_cpu_offload=False)
+    ok_tr = SimpleNamespace(
+        enable_cpu_offload=False,
+        mixed_precision_param="bfloat16",
+        mixed_precision_reduce="bfloat16",
+    )
     ok_par = SimpleNamespace(
         fsdp_defer_gradient_reduction=False,
         fsdp_reshard_after_forward="default",
