@@ -15,13 +15,23 @@ from miles.backends.megatron_utils.sglang import (
 from miles.kernels.quant.fp8_blockwise import fp8_blockwise_cast
 
 
-def quantize_params_fp8(args, megatron_name, converted_named_params, quantization_config):
+def quantize_params_fp8(args, megatron_name, converted_named_params, quantization_config, block_fp8_weights=None):
     assert quantization_config["quant_method"] == "fp8"
     fmt = quantization_config.get("fmt", "e4m3")
     assert fmt == "e4m3", f"Unsupported FP8 format: {fmt}"
     assert quantization_config["activation_scheme"] == "dynamic"
     weight_block_size = quantization_config.get("weight_block_size", None)
     is_skipped = _layer_skip_predicate(quantization_config)
+
+    # A fused Bridge source can yield both FP8 and high-precision destinations.
+    if block_fp8_weights is not None:
+        result = []
+        for name, weight in converted_named_params:
+            if name in block_fp8_weights:
+                result.extend(_quantize_param(args, name, weight, weight_block_size, is_skipped))
+            else:
+                result.append((name, weight))
+        return result
 
     decoder_layers_pattern = r"module\.module\.decoder\.layers\.(\d+)\.(.+)"
     match = re.match(decoder_layers_pattern, megatron_name)

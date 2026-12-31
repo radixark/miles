@@ -31,7 +31,15 @@ def _is_packed_mxfp4_expert(name: str, param) -> bool:
     )
 
 
-def quantize_params(args, megatron_name, converted_named_params, quantization_config, packed_weight_basenames=None):
+def quantize_params(
+    args,
+    megatron_name,
+    converted_named_params,
+    quantization_config,
+    packed_weight_basenames=None,
+    *,
+    block_fp8_weights=None,
+):
     # Trainers using frozen packed MXFP4 experts (uint8) must dequantize any tensor not passed through
     # directly as compressed-tensors MXFP4 (e.g. BF16 rollout, FP8/NVFP4 re-quantization, or an expert
     # left unquantized in the target checkpoint's packed_weight_basenames).
@@ -69,7 +77,7 @@ def quantize_params(args, megatron_name, converted_named_params, quantization_co
             if routed_expert_format == "mxfp4":
                 return quantize_params_mxfp4(converted_named_params)
             return quantize_routed_expert_params_mxfp8(converted_named_params)
-        return quantize_params_fp8(args, megatron_name, converted_named_params, quantization_config)
+        return quantize_params_fp8(args, megatron_name, converted_named_params, quantization_config, block_fp8_weights)
     elif quantization_config["quant_method"] == "mxfp8":
         return quantize_params_mxfp8(args, megatron_name, converted_named_params, quantization_config)
     elif quantization_config["quant_method"] == "mxfp4":

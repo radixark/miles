@@ -1,9 +1,12 @@
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.megatron_utils.megatron_to_hf.processors import quantizer_fp8
+from miles.backends.megatron_utils.update_weight import hf_weight_iterator_bridge as bridge
 
 
 class TestResolvedFp8ScaleFormat:
@@ -78,3 +81,50 @@ class TestResolvedFp8ScaleFormat:
             quantizer_fp8._get_scale_format(
                 SimpleNamespace(sglang=config), "model.layers.0.mlp.experts.0.weight", [128, 128]
             )
+
+
+@pytest.mark.parametrize(
+    "source", ["language_model.decoder.layers.0.self_attention.in_proj.weight", "other.fused.weight"]
+)
+def test_bridge_fp8_follows_rollout_destinations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    """Sibling outputs of one fused projection may have different rollout precisions."""
+    trainer = tmp_path / "trainer"
+    trainer.mkdir()
+    (trainer / "model.safetensors.index.json").write_text('{"weight_map": {}}')
+    (tmp_path / "config.json").write_text("{}")
+    names = ["query.weight", "query.weight_scale_inv", "gate.weight"]
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(names, "model.safetensors")})
+    )
+    monkeypatch.setattr(bridge.megatron_bridge_utils, "load_auto_bridge", lambda checkpoint: None)
+    monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
+    monkeypatch.setattr(quantizer_fp8, "should_deepgemm_weight_requant_ue8m0", None)
+    monkeypatch.setattr(quantizer_fp8, "fp8_blockwise_cast", lambda weight, size: ("fp8", "scale"))
+    config = {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
+    args = SimpleNamespace(ref_load=str(trainer), hf_checkpoint=str(tmp_path), backend=SimpleNamespace(vocab_size=1))
+    iterator = bridge.HfWeightIteratorBridge(
+        args,
+        [],
+        placement=bridge.HfWeightIteratorBridge.forced_placement,
+        model_name="test",
+        quantization_config=config,
+    )
+    inputs = [("query.weight", "bf16", source), ("gate.weight", "bf16", source)]
+    assert list(iterator._postprocess_and_quantize(inputs, "base")) == [
+        ("query.weight", "fp8", (source,)),
+        ("query.weight_scale_inv", "scale", (source,)),
+        ("gate.weight", "bf16", (source,)),
+    ]
+
+    # The direct converter still uses its Megatron mapping without reading a rollout checkpoint.
+    raw = quantizer_fp8.quantize_params_fp8(
+        args, "module.module.decoder.layers.0.mlp.linear_fc1.weight", [("gate.weight", "bf16")], config
+    )
+    assert raw == [("gate.weight", "fp8"), ("gate.weight_scale_inv", "scale")]
+
+
+def test_bridge_block_fp8_rejects_missing_scales(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors.index.json").write_text('{"weight_map": {"w.weight": "model.safetensors"}}')
+    with pytest.raises(ValueError, match="weight_scale_inv"):
+        bridge._load_block_fp8_weights(str(tmp_path))

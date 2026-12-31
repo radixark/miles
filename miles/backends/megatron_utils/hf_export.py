@@ -21,7 +21,7 @@ from miles.backends.training_utils.parallel import get_parallel_state
 from miles.backends.training_utils.weight_update.snapshot_publisher import SnapshotPublisher
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
-from miles.utils.megatron_bridge_utils import load_auto_bridge, patch_megatron_model
+from miles.utils.megatron_bridge_utils import load_auto_bridge, patch_megatron_model, select_bridge_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +58,9 @@ def save_hf_model(
                 hf_checkpoint=args.hf_checkpoint,
             )
         else:
-            bridge = _get_hf_bridge(args.hf_checkpoint)
+            # A quantized rollout checkpoint can require scales absent from the full-precision trainer.
+            checkpoint = args.hf_checkpoint if is_lora_model(model) else select_bridge_checkpoint(args)
+            bridge = _get_hf_bridge(checkpoint)
             with patch_megatron_model(model):
                 bridge.save_hf_pretrained(model, path=checkpoint_dir)
             torch.distributed.barrier(group=get_gloo_group())

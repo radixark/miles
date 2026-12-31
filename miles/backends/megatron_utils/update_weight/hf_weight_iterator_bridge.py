@@ -13,7 +13,11 @@ from miles.backends.megatron_utils.update_weight.hf_weight_iterator import (
 )
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils import megatron_bridge_utils
-from miles.utils.hf_utils.weight_mapping import get_param_name_remap_for_checkpoint
+from miles.utils.hf_utils.weight_mapping import (
+    get_checkpoint_weight_map,
+    get_param_name_remap,
+    get_param_name_remap_for_checkpoint,
+)
 from miles.utils.lora.utils import is_lora_weight_name
 
 from ..megatron_to_hf import postprocess_hf_param
@@ -29,13 +33,17 @@ class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        bridge_checkpoint = _select_bridge_checkpoint(self.args)
+        bridge_checkpoint = megatron_bridge_utils.select_bridge_checkpoint(self.args)
         self._bridge = megatron_bridge_utils.load_auto_bridge(bridge_checkpoint)
         # Bridge may export official DSV4 checkpoint names, e.g. layers.0.attn.wq_a.weight,
         # while SGLang's model uses model.layers.0.self_attn.wq_a.weight.
         # Resolve the mapping once so postprocessing, quantization, and bucketing
         # all use SGLang's model namespace.
         self._remap_hf_name = _load_checkpoint_name_remap(bridge_checkpoint)
+        self._block_fp8_weights = None
+        config = self.quantization_config
+        if config and config["quant_method"] == "fp8" and config.get("weight_block_size") is not None:
+            self._block_fp8_weights = _load_block_fp8_weights(self.args.hf_checkpoint)
         self._export_dtypes = None
 
     def _iter_hf_param_units(self, weights, *, materialize):
@@ -160,33 +168,33 @@ class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
                     [(hf_name, weight)],
                     self.quantization_config,
                     self.packed_weight_basenames,
+                    block_fp8_weights=self._block_fp8_weights,
                 ):
                     yield q_hf_name, q_weight, megatron_param_names
             else:
                 yield hf_name, weight, megatron_param_names
 
 
+def _load_block_fp8_weights(checkpoint: str) -> set[str]:
+    """Map the rollout checkpoint's inverse scales into the same namespace as the exported weights."""
+    names = get_checkpoint_weight_map(checkpoint)
+    remap = get_param_name_remap(str(Path(checkpoint) / "config.json"), names)
+    weights = {remap(name.removesuffix("_scale_inv")) for name in names if name.endswith(".weight_scale_inv")}
+    if not weights:
+        raise ValueError(f"Block FP8 rollout checkpoint {checkpoint} has no .weight_scale_inv tensors")
+    return weights
+
+
 def _load_checkpoint_name_remap(checkpoint):
     """Resolve export names from the checkpoint's architecture and tensor namespace."""
     path = Path(checkpoint)
-    if not (path / "config.json").is_file() or not _has_safetensors(path):
+    if not (path / "config.json").is_file() or not megatron_bridge_utils.has_safetensors(path):
         logger.warning(
             "Checkpoint %s has no local config or safetensors weights/index; preserving Bridge export names.",
             checkpoint,
         )
         return lambda name: name
     return get_param_name_remap_for_checkpoint(path)
-
-
-def _has_safetensors(path: Path) -> bool:
-    return (path / "model.safetensors.index.json").is_file() or any(path.glob("*.safetensors"))
-
-
-def _select_bridge_checkpoint(args):
-    """Use the HF trainer seed for export mappings when one is available."""
-    if args.ref_load is not None and _has_safetensors(Path(args.ref_load)):
-        return args.ref_load
-    return args.hf_checkpoint
 
 
 def _gather_export_dtypes(conversion_tasks):

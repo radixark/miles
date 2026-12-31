@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from pathlib import Path
 
 from miles.backends.training_utils.model_companion import ModelCompanionInstallationUtils
 
@@ -6,6 +7,17 @@ try:
     from megatron.core.utils import unwrap_model
 except ImportError:
     unwrap_model = None
+
+
+def has_safetensors(path: Path) -> bool:
+    return (path / "model.safetensors.index.json").is_file() or any(path.glob("*.safetensors"))
+
+
+def select_bridge_checkpoint(args):
+    """Use the HF trainer seed for export mappings when one is available."""
+    if args.ref_load is not None and has_safetensors(Path(args.ref_load)):
+        return args.ref_load
+    return args.hf_checkpoint
 
 
 def load_auto_bridge(hf_checkpoint: str):

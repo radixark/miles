@@ -8,13 +8,14 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from miles.backends.megatron_utils import hf_export
 from miles.backends.megatron_utils.update_weight import hf_weight_iterator_bridge as bridge_iterator
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator_bridge import (
     HfWeightIteratorBridge,
     _load_checkpoint_name_remap,
     _process_conversion_tasks,
-    _select_bridge_checkpoint,
 )
+from miles.utils.megatron_bridge_utils import select_bridge_checkpoint
 
 
 def test_bridge_uses_direct_hf_trainer_seed_for_export_mappings(tmp_path):
@@ -24,7 +25,7 @@ def test_bridge_uses_direct_hf_trainer_seed_for_export_mappings(tmp_path):
     rollout_schema = tmp_path / "rollout-schema"
     rollout_schema.mkdir()
 
-    selected = _select_bridge_checkpoint(
+    selected = select_bridge_checkpoint(
         Namespace(load=str(trainer_seed), ref_load=str(trainer_seed), hf_checkpoint=str(rollout_schema))
     )
 
@@ -39,7 +40,7 @@ def test_bridge_uses_hf_reference_after_resume(tmp_path):
     trainer_seed.mkdir()
     (trainer_seed / "model.safetensors.index.json").write_text("{}")
 
-    selected = _select_bridge_checkpoint(
+    selected = select_bridge_checkpoint(
         Namespace(
             load=str(training_checkpoint),
             ref_load=str(trainer_seed),
@@ -48,6 +49,28 @@ def test_bridge_uses_hf_reference_after_resume(tmp_path):
     )
 
     assert selected == str(trainer_seed)
+
+
+@pytest.mark.parametrize("hf_seed", [True, False])
+def test_full_weight_bridge_save_uses_trainer_schema_when_available(tmp_path, monkeypatch, hf_seed):
+    ref = tmp_path / "reference"
+    ref.mkdir()
+    if hf_seed:
+        (ref / "model.safetensors.index.json").write_text("{}")
+    args = Namespace(megatron_to_hf_mode="bridge", ref_load=str(ref), hf_checkpoint="rollout")
+    get_bridge = Mock()
+    monkeypatch.setattr(hf_export, "_get_hf_bridge", get_bridge)
+    monkeypatch.setattr(hf_export, "is_lora_model", lambda model: False)
+    monkeypatch.setattr(hf_export, "get_parallel_state", Mock())
+    monkeypatch.setattr(hf_export, "patch_megatron_model", lambda model: nullcontext())
+    monkeypatch.setattr(hf_export, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(hf_export, "torch", Mock())
+
+    hf_export.save_hf_model(
+        args, 0, [], publisher=Mock(), adapter_slots=None, path=tmp_path / "export", raise_on_error=True
+    )
+
+    get_bridge.assert_called_once_with(str(ref) if hf_seed else "rollout")
 
 
 @pytest.mark.parametrize("indexed", [True, False])
@@ -81,7 +104,7 @@ def test_bridge_canonicalizes_names_before_postprocessing(native_names, plain_ex
     hf_name = "model.layers.0.self_attn.wq_a.weight"
     source_name = "layers.0.attn.wq_a.weight" if native_names else hf_name
     iterator = object.__new__(HfWeightIteratorBridge)
-    iterator.args = Namespace(params_dtype=torch.bfloat16)
+    iterator.args = Namespace(params_dtype=torch.bfloat16, offload_train=False)
     iterator.quantization_config = None
     iterator.model = []
     iterator._export_dtypes = None
