@@ -31,6 +31,7 @@ from miles.utils.chat_template_utils.tito_tokenizer.deepseek import (
     DeepSeekV32TITOTokenizer,
     DeepSeekV41TITOTokenizer,
 )
+from miles.utils.chat_template_utils.tito_tokenizer.gemma import Gemma4TITOTokenizer
 from miles.utils.chat_template_utils.tito_tokenizer.glm import GLM47TITOTokenizer, GLM53TITOTokenizer
 from miles.utils.chat_template_utils.tito_tokenizer.inkling import InklingTITOTokenizer
 from miles.utils.chat_template_utils.tito_tokenizer.kimi import (
@@ -57,6 +58,7 @@ __all__ = [
     "FixedTemplate",
     "GLM47TITOTokenizer",
     "GLM53TITOTokenizer",
+    "Gemma4TITOTokenizer",
     "InklingTITOTokenizer",
     "Kimi25TITOTokenizer",
     "Kimi26TITOTokenizer",
@@ -108,6 +110,7 @@ class TITOTokenizerType(StrEnum):
     DEEPSEEKV41 = "deepseekv41"
     INKLING = "inkling"
     MUSE_SPARK = "muse_spark"
+    GEMMA4 = "gemma4"
 
     @classmethod
     def get_tokenizer_class(cls, t: TITOTokenizerType) -> type[TITOTokenizer]:
@@ -151,6 +154,8 @@ class TITOTokenizerType(StrEnum):
                 return InklingTITOTokenizer
             case cls.MUSE_SPARK:
                 return MuseSparkTITOTokenizer
+            case cls.GEMMA4:
+                return Gemma4TITOTokenizer
             case _:
                 raise ValueError(f"Unknown TITOTokenizerType: {t!r}")
 
