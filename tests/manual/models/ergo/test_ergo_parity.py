@@ -250,7 +250,9 @@ def test_expert_output_norm_matches_reference(naive):
             for rows, expert in zip(expert_output.split(tokens_per_expert), local_experts, strict=True)
         ]
     )
-    assert torch.equal(expert_norm(expert_output, tokens_per_expert, local_experts), expected)
+    send_order = torch.tensor([3, 0, 1, 8, 4, 2, 9, 5, 6, 7])
+    actual = expert_norm(expert_output, tokens_per_expert, local_experts, send_order)
+    assert torch.equal(actual, expected[send_order])
 
 
 def _reference_activations(naive, config, state: dict, input_ids: torch.Tensor) -> list[dict[str, torch.Tensor]]:

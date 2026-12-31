@@ -113,8 +113,14 @@ class ErgoMoELayer(MoELayer):
         # the sort into expert order has read the all-to-all's output; nothing reads it again
         _release_if_copied(hidden_states, dispatched_input)
         expert_output, mlp_bias = self.experts(dispatched_input, tokens_per_expert, permuted_probs)
-        expert_output = self.expert_output_norm(expert_output, tokens_per_expert.tolist(), self.local_expert_indices)
-        return self.token_dispatcher.combine_preprocess(expert_output), mlp_bias
+        # Without expert TP, combine_preprocess only sorts the rows into the order they are sent in. The norm writes them
+        # in that order itself, so the sort needs no second tensor of every row.
+        rows = torch.arange(expert_output.shape[0], device=expert_output.device)
+        send_order = self.token_dispatcher.combine_preprocess(rows.unsqueeze(1)).squeeze(1)
+        expert_output = self.expert_output_norm(
+            expert_output, tokens_per_expert.tolist(), self.local_expert_indices, send_order
+        )
+        return expert_output, mlp_bias
 
     def postprocess(self, output: torch.Tensor, shared_expert_output: torch.Tensor) -> torch.Tensor:
         # exact bf16 -> fp32 upcast; the combine only reorders rows before here, so the fp32 sums are unchanged

@@ -83,7 +83,8 @@ def layer():
 
 
 def _expert_rows(layer) -> torch.Tensor:
-    return layer.norm(layer.expert_output, layer.combine.tokens_per_expert, list(range(EXPERTS)))
+    rows = layer.expert_output.clone()  # the norm's backward overwrites the rows it is given
+    return layer.norm(rows, layer.combine.tokens_per_expert, list(range(EXPERTS)), torch.arange(ROWS))
 
 
 def _run(layer, upcast_in_expert: bool):
@@ -100,6 +101,34 @@ def _run(layer, upcast_in_expert: bool):
 def _assert_bitwise(names, actual, expected) -> None:
     for name, a, e in zip(names, actual, expected, strict=True):
         torch.testing.assert_close(a, e.view_as(a), rtol=0, atol=0, msg=f"{name} differs")
+
+
+class _ExpertsOutput(torch.autograd.Function):
+    """Returns a view made inside a custom Function, as Transformer Engine's GroupedLinear does."""
+
+    @staticmethod
+    def forward(ctx, rows):
+        return rows.clone().view(-1, HIDDEN)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad
+
+
+class _Allocations(TorchDispatchMode):
+    """The row count of the largest [rows, HIDDEN] tensor allocated under it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        inputs = {a.untyped_storage().data_ptr() for a in args if isinstance(a, torch.Tensor)}
+        out = func(*args, **(kwargs or {}))
+        if isinstance(out, torch.Tensor) and out.dim() == 2 and out.shape[1] == HIDDEN:
+            if out.untyped_storage().data_ptr() not in inputs:
+                self.rows = max(self.rows, out.shape[0])
+        return out
 
 
 class _Upcasts(TorchDispatchMode):
@@ -309,7 +338,7 @@ def _norm_reference(norm, rows, split, experts):
 
 
 def _norm(norm, rows, split, experts):
-    return norm(rows, split, experts)
+    return norm(rows, split, experts, torch.arange(len(rows)))
 
 
 def _run_norm(split, norm_fn):
@@ -393,7 +422,7 @@ def _dispatch_and_compute():
     moe.token_dispatcher = _Dispatch()
     moe.local_expert_indices = [0]
     moe.experts = lambda rows, tokens_per_expert, probs: (rows.float() * 1.5, None)
-    moe.expert_output_norm = lambda rows, tokens_per_expert, experts: rows * 2.0
+    moe.expert_output_norm = lambda rows, tokens_per_expert, experts, send_order: rows * 2.0
     permuted, _, _, _, _ = permute(tokens, routing_map, num_out_tokens=ROWS)
     received, probs = moe.dispatch(permuted, torch.ones(ROWS))
     out, _ = moe.routed_experts_compute(received, probs)
@@ -448,12 +477,6 @@ def test_row_chunks_cover_every_row_once_and_fold_a_short_tail() -> None:
     assert list(ops._row_chunks(210, 100)) == [(0, 100), (100, 210)]
 
 
-if __name__ == "__main__":
-    import sys
-
-    sys.exit(pytest.main([__file__, "-v"]))
-
-
 @pytest.mark.parametrize("split", [[256] * EXPERTS, [0, 1200, 1, 128, 0, 135, 47, 537]])
 def test_the_expert_norm_upcasts_one_chunk_at_a_time(monkeypatch, split):
     """The busiest expert must not decide how many rows are fp32 at once, in the forward or the backward."""
@@ -476,10 +499,55 @@ def test_the_expert_norm_upcasts_one_chunk_at_a_time(monkeypatch, split):
     expected_grads = torch.autograd.grad(expected, (rows, norm.weight), grad)
 
     with _Upcasts() as upcasts:
-        out = norm(rows, split, experts)
+        out = norm(rows, split, experts, torch.arange(len(rows)))
         grads = torch.autograd.grad(out, (rows, norm.weight), grad)
 
     _assert_bitwise(("output", "rows grad"), (out, grads[0]), (expected, expected_grads[0]))
     # summed chunk by chunk, so it rounds differently from one sum over all of an expert's rows
     torch.testing.assert_close(grads[1], expected_grads[1], rtol=1e-5, atol=1e-6)
     assert upcasts.rows and max(upcasts.rows) <= chunk + chunk // 4
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_the_expert_norm_writes_its_rows_in_the_order_the_dispatcher_sends_them(monkeypatch, dtype) -> None:
+    """It replaces the dispatcher's sort of the normed rows, and its backward needs no second tensor of every row."""
+    monkeypatch.setattr(ops, "EXPERT_NORM_CHUNK_ROWS", 64)
+    generator = torch.Generator().manual_seed(4)
+    sent = torch.randint(0, 40, (EXPERTS, 6), generator=generator)
+    order = torch.arange(sent.numel()).view(EXPERTS, 6).T.flatten()
+    tokens_per_expert, total = sent.sum(1).tolist(), int(sent.sum())
+    dispatcher = SimpleNamespace(combine_preprocess=lambda rows: sort_chunks_by_idxs(rows, sent.flatten(), order)[0])
+    leaf = torch.randn(total, HIDDEN, generator=generator).to(dtype).requires_grad_()
+    grad = torch.randn(total, HIDDEN, generator=generator).to(dtype)
+    norm = ErgoExpertOutputNorm(CONFIG)
+    moe = ErgoMoELayer.__new__(ErgoMoELayer)
+    torch.nn.Module.__init__(moe)
+    moe.token_dispatcher, moe.expert_output_norm = dispatcher, norm
+    moe.local_expert_indices = list(range(EXPERTS))
+    moe.experts = lambda rows, tokens_per_expert, probs: (_ExpertsOutput.apply(rows), None)
+    dispatcher.dispatch_postprocess = lambda rows, probs: (rows, torch.tensor(tokens_per_expert), probs)
+
+    expected = dispatcher.combine_preprocess(_norm_reference(norm, leaf, tokens_per_expert, list(range(EXPERTS))))
+    expected_grads = torch.autograd.grad(expected, (leaf, norm.weight), grad)
+    actual, _ = moe.routed_experts_compute(leaf, None)
+    with _Allocations() as backward:
+        actual_grads = torch.autograd.grad(actual, (leaf, norm.weight), grad)
+
+    _assert_bitwise(("output", "rows grad"), (actual, actual_grads[0]), (expected, expected_grads[0]))
+    torch.testing.assert_close(actual_grads[1], expected_grads[1], rtol=1e-5, atol=1e-6)
+    assert total > 4 * 64 and backward.rows <= 64 + 64 // 4
+
+
+def test_the_expert_norm_refuses_a_second_backward_over_its_overwritten_rows() -> None:
+    norm = ErgoExpertOutputNorm(CONFIG)
+    rows = torch.randn(EXPERTS, HIDDEN).requires_grad_() * 1.0
+    out = norm(rows, [1] * EXPERTS, list(range(EXPERTS)), torch.arange(EXPERTS)).sum()
+    out.backward(retain_graph=True)
+    with pytest.raises(AssertionError, match="once per forward"):
+        out.backward()
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))

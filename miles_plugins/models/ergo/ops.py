@@ -72,11 +72,18 @@ class ErgoExpertOutputNorm(nn.Module):
         self.weight = _fp32_param(config.num_moe_experts * config.hidden_size, config, fill=1.0)
 
     def forward(
-        self, expert_output: torch.Tensor, tokens_per_expert: list[int], local_expert_indices: list[int]
+        self,
+        expert_output: torch.Tensor,
+        tokens_per_expert: list[int],
+        local_expert_indices: list[int],
+        send_order: torch.Tensor,
     ) -> torch.Tensor:
+        """``norm(expert_output)[send_order]``, without holding both. The backward overwrites ``expert_output``."""
         weights = self.weight.view(self.num_experts, -1)[local_expert_indices]
         # rounded per expert as the rollout engine does; ErgoMoELayer upcasts them after the combine all-to-all
-        return _ChunkedExpertRMSNorm.apply(expert_output, weights, tokens_per_expert, self.eps)
+        targets = torch.empty_like(send_order)
+        targets[send_order] = torch.arange(len(send_order), device=send_order.device)
+        return _ChunkedExpertRMSNorm.apply(expert_output, weights, tokens_per_expert, self.eps, targets)
 
 
 # fp32 rows per chunk of the expert norm; the busiest expert sets the peak without it
@@ -93,24 +100,28 @@ def _expert_row_chunks(tokens_per_expert):
 
 
 class _ChunkedExpertRMSNorm(torch.autograd.Function):
-    """F.rms_norm(rows.float(), ...).to(rows.dtype) per expert, in chunks. It saves the rows rather than their fp32
-    copy; the backward rebuilds that copy chunk by chunk and runs the same norm and backward on it."""
+    """F.rms_norm(rows.float(), ...).to(rows.dtype) per expert, in chunks, with row i written to output row targets[i].
+    It saves the rows rather than their fp32 copy; the backward rebuilds that copy chunk by chunk, runs the same norm and
+    backward on it, and writes the rows' gradient over the rows, which nothing reads after it."""
 
     @staticmethod
-    def forward(ctx, rows: torch.Tensor, weights: torch.Tensor, tokens_per_expert: list[int], eps: float):
+    def forward(ctx, rows: torch.Tensor, weights: torch.Tensor, tokens_per_expert: list[int], eps: float, targets):
         assert len(tokens_per_expert) == len(weights) and sum(tokens_per_expert) == len(rows)
-        ctx.save_for_backward(rows, weights)
-        ctx.tokens_per_expert, ctx.eps = tuple(tokens_per_expert), eps
+        ctx.save_for_backward(rows, weights, targets)
+        ctx.tokens_per_expert, ctx.eps, ctx.rows_overwritten = tuple(tokens_per_expert), eps, False
         output = torch.empty_like(rows)
         for expert, start, end in _expert_row_chunks(tokens_per_expert):
             weight = weights[expert]
-            output[start:end] = F.rms_norm(rows[start:end].float(), weight.shape, weight, eps)
+            normed = F.rms_norm(rows[start:end].float(), weight.shape, weight, eps)
+            output.index_copy_(0, targets[start:end], normed.to(rows.dtype))
         return output
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        rows, weights = ctx.saved_tensors
-        grad_rows = torch.empty_like(rows)
+        rows, weights, targets = ctx.saved_tensors
+        assert not ctx.rows_overwritten, "the backward overwrites its saved rows, so it runs once per forward"
+        ctx.rows_overwritten = True
+        grad_rows = rows.data  # autograd refuses an in-place write to rows, a view that a custom Function returned
         grad_weights = torch.zeros_like(weights)
         for expert, start, end in _expert_row_chunks(ctx.tokens_per_expert):
             with torch.enable_grad():
@@ -118,11 +129,12 @@ class _ChunkedExpertRMSNorm(torch.autograd.Function):
                 weight = weights[expert].detach().requires_grad_()
                 normed = F.rms_norm(upcast, weight.shape, weight, ctx.eps)
             # .to(rows.dtype)'s backward casts the gradient up; .float()'s casts it back down
-            grad_upcast, grad_weight = torch.autograd.grad(normed, (upcast, weight), grad_output[start:end].float())
+            grad_chunk = grad_output.index_select(0, targets[start:end]).float()
+            grad_upcast, grad_weight = torch.autograd.grad(normed, (upcast, weight), grad_chunk)
             grad_rows[start:end] = grad_upcast
             grad_weights[expert] += grad_weight
             del upcast, normed, grad_upcast  # before the next chunk allocates its own
-        return grad_rows, grad_weights, None, None
+        return grad_rows, grad_weights, None, None, None
 
 
 # backward rows per chunk; every chunk keeps >= 600 rows, so CUDA's per-row sums keep the full-size launch shape
