@@ -14,7 +14,7 @@ register_rocm_ci(
     est_time=24000,
     suite="stage-c-4-gpu-mi350",
     labels=["long"],
-    mode="nightly",
+    cadence="nightly",
     disabled="exceeds the 3-hour Spur job limit; re-enable once ROCm can run it within that budget (#4862)",
 )
 

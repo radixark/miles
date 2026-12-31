@@ -255,14 +255,15 @@ def trace(changed: list[str], registrations: dict[str, list[CIRegistry]], *, dep
 
 
 def rerun_targets(result: Trace, registrations: dict[str, list[CIRegistry]]) -> list[str]:
-    """Reached tests a PR run without labels skips: enabled CUDA tests, and CPU tests with labels or a non-regular mode."""
+    """Reached tests a PR run without labels skips: enabled CUDA tests, and CPU tests with labels or a non-regular cadence."""
     return sorted(
         test
         for test in result.reached
         if any(
             not r.disabled
             and (
-                r.backend == HWBackend.CUDA or (r.backend == HWBackend.CPU and (r.labels or r.mode != REGULAR_CADENCE))
+                r.backend == HWBackend.CUDA
+                or (r.backend == HWBackend.CPU and (r.labels or r.cadence != REGULAR_CADENCE))
             )
             for r in registrations[test]
         )
@@ -270,11 +271,11 @@ def rerun_targets(result: Trace, registrations: dict[str, list[CIRegistry]]) -> 
 
 
 def selected_by_label(registration: CIRegistry, label: str) -> bool:
-    """Whether `run-ci-<label>` selects this registration on a PR (regular cadence, so only in regular mode)."""
+    """Whether `run-ci-<label>` selects this registration on a PR (a regular run, so only a regular-cadence one)."""
     return label in registration.labels and registration_matches_selection(
         registration.labels,
-        registration.mode,
-        admitted_modes=frozenset({REGULAR_CADENCE}),
+        registration.cadence,
+        admitted_cadences=frozenset({REGULAR_CADENCE}),
         include_labels={label},
     )
 
@@ -301,7 +302,7 @@ def scheduled_only(targets: list[str], registrations: dict[str, list[CIRegistry]
         test
         for test in targets
         if all(
-            r.mode != REGULAR_CADENCE for r in registrations[test] if not r.disabled and r.backend != HWBackend.ROCM
+            r.cadence != REGULAR_CADENCE for r in registrations[test] if not r.disabled and r.backend != HWBackend.ROCM
         )
     ]
 
@@ -318,12 +319,12 @@ def print_report(
 ) -> None:
     rows = [(test, r) for test in sorted(result.reached) for r in registrations[test]]
     print(f"{n_changed} changed files vs {base}; {len(rows)} registered tests reached\n")
-    print("| test | backend | suite | labels | hardware | mode | est_time | disabled | first reached via |")
+    print("| test | backend | suite | labels | hardware | cadence | est_time | disabled | first reached via |")
     print("|---|---|---|---|---|---|---|---|---|")
     for test, r in rows:
         print(
             f"| {test} | {r.backend.name} | {r.suite} | {','.join(r.labels)} | {','.join(r.hardware)} "
-            f"| {r.mode} | {r.est_time:.0f} | {r.disabled or ''} | {result.reached[test]} |"
+            f"| {r.cadence} | {r.est_time:.0f} | {r.disabled or ''} | {result.reached[test]} |"
         )
 
     targets = rerun_targets(result, registrations)
@@ -341,7 +342,7 @@ def print_report(
     sections = [
         (
             "Nightly and weekly targets (no domain label selects them; keep their /rerun-test lines, which ignore"
-            " the mode)",
+            " the cadence)",
             scheduled_only(targets, registrations),
         ),
         (

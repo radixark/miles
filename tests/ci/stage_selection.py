@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from tests.ci.ci_policy import MODE_LABELS, RunPolicy, registration_matches_selection, strip_run_ci_prefix
+from tests.ci.ci_policy import CADENCE_LABELS, RunPolicy, registration_matches_selection, strip_run_ci_prefix
 from tests.ci.ci_register import CIRegistry
 from tests.ci.labels import KNOWN_LABELS
 from tests.ci.run_suite import runs_in_stage
@@ -28,7 +28,7 @@ PR_GPU_STAGES = frozenset(
 
 # Broad over domain labels; the resolved policy still restricts
 # `run-ci-blackwell-only` to Blackwell stages.
-_BROAD_PR_SCOPES = frozenset({*MODE_LABELS, "run-ci-all", "run-ci-image", "run-ci-blackwell-only"})
+_BROAD_PR_SCOPES = frozenset({*CADENCE_LABELS, "run-ci-all", "run-ci-image", "run-ci-blackwell-only"})
 # Keep this allowlist to paths proven not to affect GPU runtime. Every
 # unmatched path deliberately fans out to all local GPU stages.
 _NO_GPU_PATHS = frozenset({".pre-commit-config.yaml", "scripts/tools/sync_example_docs.py"})
@@ -104,8 +104,8 @@ def _runnable_stages(registrations: Iterable[CIRegistry], run_policy: RunPolicy)
             continue
         if not registration_matches_selection(
             registration.labels,
-            registration.mode,
-            admitted_modes=run_policy.admitted_modes,
+            registration.cadence,
+            admitted_cadences=run_policy.admitted_cadences,
             include_labels=run_policy.include_labels,
         ):
             continue
@@ -128,7 +128,7 @@ def _explicit_scope_stages(
     for registration in registrations:
         if registration.disabled is not None:
             continue
-        if registration.mode not in run_policy.admitted_modes:
+        if registration.cadence not in run_policy.admitted_cadences:
             continue
         if not set(registration.labels) & requested_labels:
             continue

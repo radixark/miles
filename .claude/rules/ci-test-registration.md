@@ -74,8 +74,8 @@ introducing skips or reducing the parallel topology that the test covers.
 
 A new test needs no ROCm registration. A file has at most one ROCm registration.
 A nightly or weekly one is
-`register_rocm_ci(..., suite="stage-c-<N>-gpu-mi350", labels=[...], mode="nightly")`
-(or `mode="weekly"`) and keeps `<N>` equal to its CUDA stage's GPU count: a change
+`register_rocm_ci(..., suite="stage-c-<N>-gpu-mi350", labels=[...], cadence="nightly")`
+(or `cadence="weekly"`) and keeps `<N>` equal to its CUDA stage's GPU count: a change
 that moves the CUDA registration to a stage with a different GPU count updates
 `<N>` in the same commit. ROCm has only `stage-c` suites, so `stage-b-2-gpu-h200`
 pairs with `stage-c-2-gpu-mi350`. `tests/ci/test/test_ci_rocm_nightly_gpu_count.py`
@@ -121,9 +121,9 @@ register_cuda_ci(
   `labels=["megatron"]` runs only when the PR carries `run-ci-megatron`. If a
   gated test does not run, add the matching `run-ci-<label>`; a maintainer can
   add `run-ci-all` to select every label.
-- `mode` is separate: it names the narrowest cadence that runs the test.
-  `mode="nightly"` keeps it out of regular runs, `mode="weekly"` out of nightly
-  runs too; weekly and release runs include every mode. No domain label
+- `cadence` is separate: it names the narrowest cadence that runs the test.
+  `cadence="nightly"` keeps it out of regular runs, `cadence="weekly"` out of
+  nightly runs too; weekly and release runs leave none out. No domain label
   overrides it, but `/rerun-test` does.
 - Until a contributor's first PR merges, GitHub holds every CI run of a fork PR
   for a maintainer's "Approve and run", after every push. Any `run-ci-*` label
@@ -142,7 +142,7 @@ is the measured whole-file runtime, rounded up as in step 4 but without the 1.25
 factor; this applies to CPU files too. `perf` selects nothing and is not a
 domain label.
 
-An enabled regular-mode `register_cuda_ci` test without a `long` or `ft-long`
+An enabled regular-cadence `register_cuda_ci` test without a `long` or `ft-long`
 label keeps `est_time` at or below 2400 s; cut its workload until it
 fits.
 

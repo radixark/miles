@@ -11,7 +11,7 @@ Adding a new label:
    The workflow does not need editing -- the generic stage job filters tests
    by labels at runtime.
 
-The workflow-only labels (`run-ci-all`, `run-ci-image`, `run-mode-<cadence>`) are
+The workflow-only labels (`run-ci-all`, `run-ci-image`, `run-cadence-<cadence>`) are
 intentionally NOT listed here: they select a broad scope or cadence, which
 `tests/ci/ci_policy.py` `resolve_policy` maps to an include-label set drawn
 from the registry below.

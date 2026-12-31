@@ -25,13 +25,13 @@ def _gpu(path, labels=("precision",), disabled=None):
     )
 
 
-def _cpu(path, labels=(), mode="regular"):
+def _cpu(path, labels=(), cadence="regular"):
     return CIRegistry(
-        backend=HWBackend.CPU, filename=path, est_time=1, suite="stage-b-cpu", labels=list(labels), mode=mode
+        backend=HWBackend.CPU, filename=path, est_time=1, suite="stage-b-cpu", labels=list(labels), cadence=cadence
     )
 
 
-def _scheduled(path, labels, mode="nightly"):
+def _scheduled(path, labels, cadence="nightly"):
     return CIRegistry(
         backend=HWBackend.CUDA,
         filename=path,
@@ -39,7 +39,7 @@ def _scheduled(path, labels, mode="nightly"):
         suite="stage-c-2-gpu-h200",
         labels=list(labels),
         hardware=["hopper"],
-        mode=mode,
+        cadence=cadence,
     )
 
 
@@ -327,7 +327,7 @@ def test_rerun_targets_are_enabled_cuda_and_gated_cpu_tests():
             _gpu("tests/fast-gpu/test_off.py", disabled="flaky"),
             _cpu("tests/fast/test_labeled.py", ["rollout"]),
             _cpu("tests/fast/test_plain.py"),
-            _cpu("tests/fast/test_weekly.py", mode="weekly"),
+            _cpu("tests/fast/test_weekly.py", cadence="weekly"),
         )
     }
     result = TRACER.Trace(
@@ -353,7 +353,7 @@ def test_label_coverage_counts_only_what_a_pr_label_selects():
             _gpu("tests/e2e/test_regular.py", labels=["short"]),
             _gpu("tests/e2e/test_other.py", labels=["short"]),
             _scheduled("tests/e2e/test_nightly.py", labels=["short"]),
-            _scheduled("tests/e2e/test_weekly.py", labels=["short"], mode="weekly"),
+            _scheduled("tests/e2e/test_weekly.py", labels=["short"], cadence="weekly"),
             _gpu("tests/e2e/test_off.py", labels=["short"], disabled="flaky"),
         )
     }

@@ -146,8 +146,8 @@ def test_domain_label_adds_only_stages_with_matching_tests():
     ("label", "cadence"),
     [
         ("run-ci-all", REGULAR_CADENCE),
-        ("run-mode-nightly", NIGHTLY_CADENCE),
-        ("run-mode-weekly", WEEKLY_CADENCE),
+        ("run-cadence-nightly", NIGHTLY_CADENCE),
+        ("run-cadence-weekly", WEEKLY_CADENCE),
     ],
 )
 def test_broad_scope_adds_every_runnable_stage(label, cadence):
@@ -280,15 +280,15 @@ def test_cli_publishes_all_gpu_stages_for_docs_diff(tmp_path):
         (["rebuild-ci-image"], "", set()),
         (["run-ci-megatron"], None, set()),
         (["run-ci-megatron"], ", disabled='unavailable'", set()),
-        (["run-ci-megatron"], ", mode='nightly'", set()),
-        (["run-ci-megatron"], ", mode='weekly'", set()),
+        (["run-ci-megatron"], ", cadence='nightly'", set()),
+        (["run-ci-megatron"], ", cadence='weekly'", set()),
         (["run-ci-megatron"], "", {"stage-c-4-gpu-h200"}),
         (["run-ci-amd"], "", {"stage-c-4-gpu-mi350"}),
         (["run-ci-megatron", "run-ci-amd"], "", {"stage-c-4-gpu-h200", "stage-c-4-gpu-mi350"}),
         (["run-ci-image"], "", {"stage-c-4-gpu-h200", "stage-c-4-gpu-mi350"}),
-        (["run-mode-nightly"], ", mode='nightly'", {"stage-c-4-gpu-h200", "stage-c-4-gpu-mi350"}),
-        (["run-mode-nightly"], ", mode='weekly'", {"stage-c-4-gpu-mi350"}),
-        (["run-mode-weekly"], ", mode='weekly'", {"stage-c-4-gpu-h200", "stage-c-4-gpu-mi350"}),
+        (["run-cadence-nightly"], ", cadence='nightly'", {"stage-c-4-gpu-h200", "stage-c-4-gpu-mi350"}),
+        (["run-cadence-nightly"], ", cadence='weekly'", {"stage-c-4-gpu-mi350"}),
+        (["run-cadence-weekly"], ", cadence='weekly'", {"stage-c-4-gpu-h200", "stage-c-4-gpu-mi350"}),
     ],
 )
 def test_policy_cli_image_demand_matches_selected_gpu_tests(

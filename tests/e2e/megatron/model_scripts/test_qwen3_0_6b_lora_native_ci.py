@@ -13,7 +13,7 @@ register_cuda_ci(
     est_time=1500, suite="stage-c-2-gpu-h200", labels=["megatron", "model-scripts", "lora"], hardware=["hopper"]
 )
 register_rocm_ci(
-    est_time=700, suite="stage-c-2-gpu-mi350", labels=["megatron", "model-scripts", "lora"], mode="nightly"
+    est_time=700, suite="stage-c-2-gpu-mi350", labels=["megatron", "model-scripts", "lora"], cadence="nightly"
 )
 
 

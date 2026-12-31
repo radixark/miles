@@ -3,14 +3,14 @@
 import json
 import os
 
-from tests.ci.ci_policy import MODE_LABELS, RunPolicy, resolve_policy
+from tests.ci.ci_policy import CADENCE_LABELS, RunPolicy, resolve_policy
 from tests.ci.ci_register import CIRegistry, HWBackend, collect_tests, discover_ci_files
 from tests.ci.file_run import FileRunError, RocmFileTimeoutError, plan_file_run
 from tests.ci.rocm import ROCM_CHANGED_FILE_LIMIT, ROCM_STAGES, pr_image_tag
 from tests.ci.run_suite import filter_tests
 from tests.ci.stage_selection import ChangedFile, read_changed_files
 
-_OPT_IN_LABELS = frozenset({"run-ci-amd", "run-ci-all", *MODE_LABELS})
+_OPT_IN_LABELS = frozenset({"run-ci-amd", "run-ci-all", *CADENCE_LABELS})
 _LONG_LABELS = frozenset({"long", "ft-long"})
 _RERUN_HINT = "Use `/rerun-test <file> --hw rocm` to request an individual file."
 
@@ -32,7 +32,7 @@ def plan_jobs(
     for suite in ROCM_STAGES:
         if suite not in skipped_stages:
             selected, _ = filter_tests(
-                registrations, HWBackend.ROCM, suite, policy.admitted_modes, set(policy.include_labels)
+                registrations, HWBackend.ROCM, suite, policy.admitted_cadences, set(policy.include_labels)
             )
             paths.difference_update(test.filename for test in selected)
 

@@ -61,14 +61,14 @@ def _plan(tmp_path, hw, selection_args, *, registration_options="", empty=False)
         ("", ["--labels", "run-ci-megatron"], True),
         ("", ["--match-all-labels"], True),
         (', disabled="flaky"', ["--match-all-labels"], False),
-        (', mode="nightly"', ["--match-all-labels"], False),
-        (', mode="nightly"', ["--cadence", "nightly"], True),
-        (', mode="nightly"', ["--cadence", "weekly"], True),
-        (', mode="nightly"', ["--cadence", "release"], True),
-        (', mode="weekly"', ["--match-all-labels"], False),
-        (', mode="weekly"', ["--cadence", "nightly"], False),
-        (', mode="weekly"', ["--cadence", "weekly"], True),
-        (', mode="weekly"', ["--cadence", "release"], True),
+        (', cadence="nightly"', ["--match-all-labels"], False),
+        (', cadence="nightly"', ["--cadence", "nightly"], True),
+        (', cadence="nightly"', ["--cadence", "weekly"], True),
+        (', cadence="nightly"', ["--cadence", "release"], True),
+        (', cadence="weekly"', ["--match-all-labels"], False),
+        (', cadence="weekly"', ["--cadence", "nightly"], False),
+        (', cadence="weekly"', ["--cadence", "weekly"], True),
+        (', cadence="weekly"', ["--cadence", "release"], True),
         (', disabled="flaky"', ["--cadence", "weekly"], False),
     ],
 )
@@ -122,10 +122,10 @@ def test_arch_dispatch_does_not_allocate_the_tests_original_runner(tmp_path):
 
 @pytest.mark.parametrize("hw", ["cuda", "rocm"])
 def test_invalid_registration_fails_without_an_empty_success_plan(tmp_path, hw):
-    result, output = _plan(tmp_path, hw, ["--match-all-labels"], registration_options=', mode="hourly"')
+    result, output = _plan(tmp_path, hw, ["--match-all-labels"], registration_options=', cadence="hourly"')
 
     assert result.returncode != 0
-    assert "mode must be one of" in result.stderr
+    assert "cadence must be one of" in result.stderr
     assert "has_tests" not in output
 
 

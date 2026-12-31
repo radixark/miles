@@ -1,6 +1,6 @@
 """A regular CUDA test fits in 2400 s.
 
-A regular-mode `register_cuda_ci` test without a `long` or `ft-long` label keeps `est_time` at or below 2400 s; a longer one has its workload cut
+A regular-cadence `register_cuda_ci` test without a `long` or `ft-long` label keeps `est_time` at or below 2400 s; a longer one has its workload cut
 until it fits. A disabled registration is checked when it is re-enabled.
 """
 
@@ -25,7 +25,7 @@ def test_regular_cuda_tests_fit_the_cap(monkeypatch):
         for r in collect_tests(discover_ci_files())
         if r.backend is HWBackend.CUDA
         and r.disabled is None
-        and r.mode == REGULAR_CADENCE
+        and r.cadence == REGULAR_CADENCE
         and not _LONG_LABELS & set(r.labels)
         and r.est_time > _REGULAR_EST_TIME_CAP_S
     )

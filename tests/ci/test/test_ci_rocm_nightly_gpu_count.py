@@ -1,6 +1,6 @@
 """A file's nightly or weekly ROCm registration asks for as many GPUs as its CUDA stage.
 
-A ``mode="nightly"`` or ``mode="weekly"`` ROCm registration names
+A ``cadence="nightly"`` or ``cadence="weekly"`` ROCm registration names
 ``stage-c-<N>-gpu-mi350``, where ``<N>`` is the GPU count the test needs, as in a
 CUDA stage name. When a file registered for both moves its CUDA registration to a
 stage with a different GPU count, ``<N>`` moves with it in the same commit, so the
@@ -31,7 +31,7 @@ def test_rocm_nightly_gpu_count_follows_the_cuda_stage(monkeypatch):
         (r.filename, r.suite, f"CUDA stage has {cuda_gpus[r.filename]} GPUs")
         for r in registrations
         if r.backend is HWBackend.ROCM
-        and r.mode != REGULAR_CADENCE
+        and r.cadence != REGULAR_CADENCE
         and (match := _ROCM_STAGE.match(r.suite))
         and r.filename in cuda_gpus
         and int(match.group(1)) != cuda_gpus[r.filename]

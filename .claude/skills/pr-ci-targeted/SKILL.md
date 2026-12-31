@@ -25,14 +25,14 @@ PYTHONPATH=. python3 .claude/skills/pr-ci-targeted/affected_tests.py --base orig
 
 It prints:
 - every registered test the diff reaches, with backend, suite, labels, hardware,
-  mode, `est_time`, disabled reason, and the first file it was
+  cadence, `est_time`, disabled reason, and the first file it was
   reached from (one of possibly several; see step 4);
 - one ready-to-post `/rerun-test <file>` line per enabled CUDA test and per CPU
   test that is labeled, nightly or weekly;
 - the domain labels that select those tests on a PR, as "reached / all tests
   the label selects". A domain label runs at regular cadence, so it never selects a
-  `mode="nightly"` or `mode="weekly"` registration; those targets are listed
-  apart and keep their `/rerun-test` lines, which ignore the mode.
+  `cadence="nightly"` or `cadence="weekly"` registration; those targets are listed
+  apart and keep their `/rerun-test` lines, which ignore the cadence.
 - hubs: files whose dependents reach more than `--hub-limit` (40) enabled CUDA
   tests within `--depth` (3) hops, such as shared arguments or launcher utils,
   each with where the trace met it ("changed", or the hop and file it came
@@ -103,7 +103,7 @@ so it is listed with the `/rerun-test` lines.
   suite, which is Hopper for most tests that also list `blackwell` in
   `hardware`, so a file run reports green without executing the changed path.
   Use the reached tests' domain labels plus `run-on-blackwell`. A nightly or
-  weekly target also needs its `run-mode-*` label, which runs that cadence's
+  weekly target also needs its `run-cadence-*` label, which runs that cadence's
   whole scope and writes metric baselines.
 - **Don't add labels that are not needed.** Skip `bypass-fastfail` unless you
   need every failure from one run.
@@ -122,7 +122,7 @@ gh pr comment <N> -R radixark/miles --body "/rerun-test tests/fast-gpu/test_x.py
 
 How the run behaves:
 - It runs on the test's home suite, at the PR head SHA at dispatch time.
-- Domain labels and the test's mode do not apply.
+- Domain labels and the test's cadence do not apply.
 - A disabled, unregistered or ROCm-only file fails the resolve job.
 
 The workflow reacts with 👍, then posts a status comment. It edits that comment

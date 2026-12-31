@@ -3,7 +3,7 @@
 CPU estimates above 30 seconds require `stage-b-cpu` and non-empty domain labels;
 only CPU registrations at or below that budget may omit `labels`. Non-empty
 labels gate selection on the resolved domain scope; omitted/None/[] labels
-are always-on within an eligible cadence. `mode` sets the narrowest cadence
+are always-on within an eligible cadence. `cadence` sets the narrowest cadence
 that runs the test; `num_gpus` declares the minimum CUDA allocation; `labels` is
 keyword-only.
 """
@@ -144,23 +144,23 @@ class TestRegisterPositive:
         assert r.disabled == "known regression in megatron 0.12"
 
     @pytest.mark.parametrize(
-        ("argument", "mode"),
+        ("argument", "cadence"),
         [
             ("", "regular"),
-            ('mode="regular"', "regular"),
-            ('mode="nightly"', "nightly"),
-            ('mode="weekly"', "weekly"),
-            # The spelling PR heads from before `mode` still use.
+            ('cadence="regular"', "regular"),
+            ('cadence="nightly"', "nightly"),
+            ('cadence="weekly"', "weekly"),
+            # The spelling PR heads from before `cadence` still use.
             ("nightly=True", "nightly"),
             ("nightly=False", "regular"),
         ],
     )
-    def test_mode_is_the_narrowest_cadence(self, tmp_path, argument, mode):
+    def test_cadence_is_the_narrowest_that_runs_the_test(self, tmp_path, argument, cadence):
         path = _make_fixture(
             f'register_cuda_ci(600, "stage-c-8-gpu-h100", labels=["megatron"], hardware=["hopper"], {argument})',
             tmp_path,
         )
-        assert ut_parse_one_file(path)[0].mode == mode
+        assert ut_parse_one_file(path)[0].cadence == cadence
 
 
 # --- Negative: rejected shapes (each error message is part of the contract) -
@@ -169,7 +169,7 @@ class TestRegisterPositive:
 class TestRegisterNegative:
     @pytest.mark.parametrize("est_time", [30.01, 60])
     @pytest.mark.parametrize("suite", ["stage-a-cpu", "stage-c-cpu"])
-    @pytest.mark.parametrize("extra", ["", ', mode="nightly"', ', disabled="tracked in #123"'])
+    @pytest.mark.parametrize("extra", ["", ', cadence="nightly"', ', disabled="tracked in #123"'])
     def test_slow_cpu_requires_stage_b(self, tmp_path, est_time, suite, extra):
         path = _make_fixture(
             f'register_cpu_ci(est_time={est_time}, suite="{suite}", labels=["precision"]{extra})', tmp_path
@@ -385,13 +385,13 @@ class TestRegisterNegative:
     @pytest.mark.parametrize(
         ("arguments", "error"),
         [
-            ('mode="release"', "mode must be one of"),
-            ('mode="Weekly"', "mode must be one of"),
-            ("mode=None", "mode must be one of"),
-            ('mode="weekly", nightly=True', "pass mode without nightly"),
+            ('cadence="release"', "cadence must be one of"),
+            ('cadence="Weekly"', "cadence must be one of"),
+            ("cadence=None", "cadence must be one of"),
+            ('cadence="weekly", nightly=True', "pass cadence without nightly"),
         ],
     )
-    def test_invalid_mode_rejected(self, tmp_path, arguments, error):
+    def test_invalid_cadence_rejected(self, tmp_path, arguments, error):
         path = _make_fixture(
             f'register_cuda_ci(600, "stage-c-8-gpu-h100", labels=["megatron"], hardware=["hopper"], {arguments})',
             tmp_path,
@@ -602,7 +602,7 @@ class TestCollectTestsImplicitFallback:
         assert r.suite == "stage-a-cpu"
         assert r.est_time == 1.0
         assert r.labels == []
-        assert r.mode == "regular"
+        assert r.cadence == "regular"
         assert r.disabled is None
         assert r.implicit is True
         assert r.filename == path
@@ -927,7 +927,7 @@ class TestNoSemanticDefaultRegisterCpuCi:
         assert not _is_semantic_default_register_cpu_ci(call)
 
     def test_predicate_rejects_extra_kwarg(self):
-        call = self._parse_call('register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[], mode="nightly")')
+        call = self._parse_call('register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[], cadence="nightly")')
         assert not _is_semantic_default_register_cpu_ci(call)
 
     def test_predicate_rejects_positional_args(self):

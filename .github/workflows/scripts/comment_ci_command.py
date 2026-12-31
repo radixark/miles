@@ -667,7 +667,7 @@ def require_access(
 
 
 def _is_ci_control_label(label):
-    return label.startswith(("run-ci", "run-on-", "run-mode-")) or label in CLEAR_EXACT_LABELS
+    return label.startswith(("run-ci", "run-on-", "run-cadence-")) or label in CLEAR_EXACT_LABELS
 
 
 def _latest_failed_run(

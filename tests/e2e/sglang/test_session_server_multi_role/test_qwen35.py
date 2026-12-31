@@ -8,7 +8,7 @@ register_cuda_ci(
     labels=["sglang"],
     hardware=["hopper", "blackwell"],
     num_gpus=2,
-    mode="weekly",
+    cadence="weekly",
 )
 register_rocm_ci(est_time=750, suite="stage-c-2-gpu-mi350", labels=["sglang"])
 register_ci_gate(metric_key="rollout/tito_session_mismatch_rate/v1/assistant_text")

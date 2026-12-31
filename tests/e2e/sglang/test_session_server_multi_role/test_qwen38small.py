@@ -8,7 +8,7 @@ register_cuda_ci(
     labels=["sglang"],
     hardware=["hopper", "blackwell"],
     num_gpus=2,
-    mode="weekly",
+    cadence="weekly",
 )
 register_rocm_ci(est_time=700, suite="stage-c-2-gpu-mi350", labels=["sglang"])
 # Each rate covers 32 sessions, so it moves in 1/32 steps and healthy runs land up to 0.125 above the mean.

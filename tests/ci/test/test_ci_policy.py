@@ -10,7 +10,7 @@ import pytest
 from tests.ci.ci_policy import (
     NIGHTLY_CADENCE,
     REGULAR_CADENCE,
-    TEST_MODES,
+    TEST_CADENCES,
     WEEKLY_CADENCE,
     resolve_policy,
     resolve_workflow_inputs,
@@ -52,23 +52,23 @@ register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
                 [
                     "ignored",
                     "run-ci-megatron",
-                    "run-mode-nightly",
+                    "run-cadence-nightly",
                     "run-ci-megatron",
                     "run-ci-a_B.c-d",
                     "run-ci-/unsafe",
                 ]
             ),
             NIGHTLY_CADENCE,
-            ("run-ci-megatron", "run-mode-nightly", "run-ci-megatron", "run-ci-a_B.c-d"),
+            ("run-ci-megatron", "run-cadence-nightly", "run-ci-megatron", "run-ci-a_B.c-d"),
             True,
             ("kubernetes",),
         ),
         (
             "pull_request",
             "",
-            '["run-mode-nightly", "run-mode-weekly", "run-mode-release", "nightly"]',
+            '["run-cadence-nightly", "run-cadence-weekly", "run-cadence-release", "nightly"]',
             WEEKLY_CADENCE,
-            ("run-mode-nightly", "run-mode-weekly"),
+            ("run-cadence-nightly", "run-cadence-weekly"),
             True,
             ("kubernetes",),
         ),
@@ -122,7 +122,7 @@ def test_unknown_trigger_is_rejected():
 
 
 def test_nightly_label_and_nightly_schedule_share_the_same_run_policy():
-    labeled = resolve_workflow_inputs("pull_request", "", '["run-mode-nightly"]')
+    labeled = resolve_workflow_inputs("pull_request", "", '["run-cadence-nightly"]')
     scheduled = resolve_workflow_inputs("schedule", "0 15 * * 1,3,5", "not JSON")
 
     assert resolve_policy(labeled.cadence, set(labeled.raw_labels)) == resolve_policy(
@@ -135,7 +135,7 @@ def test_weekly_schedule_resolves_to_independent_full_policy():
     policy = resolve_policy(scheduled.cadence, set(scheduled.raw_labels))
 
     assert policy.cadence == WEEKLY_CADENCE
-    assert policy.admitted_modes == TEST_MODES
+    assert policy.admitted_cadences == TEST_CADENCES
     assert policy.bypass_fastfail is True
     assert policy.write_baseline is True
 
@@ -151,9 +151,9 @@ def test_weekly_schedule_resolves_to_independent_full_policy():
             "needs_stage_b_cpu=false\n",
         ),
         (
-            '["run-ci-megatron", "run-mode-nightly", "run-ci-megatron", "ignored"]',
+            '["run-ci-megatron", "run-cadence-nightly", "run-ci-megatron", "ignored"]',
             "existing=value\ncadence=nightly\n"
-            "raw_labels=run-ci-megatron run-mode-nightly run-ci-megatron\n"
+            "raw_labels=run-ci-megatron run-cadence-nightly run-ci-megatron\n"
             "bypass_fastfail=true\n"
             "skipped_stages=[]\nneeds_cuda_image=true\n"
             "needs_stage_b_cpu=true\n",
@@ -286,11 +286,11 @@ def test_a_dispatch_selects_as_a_pr_with_its_labels_on_the_stages_it_names():
         "workflow_dispatch",
         "",
         "",
-        dispatch_labels="run-mode-nightly run-on-ray",
+        dispatch_labels="run-cadence-nightly run-on-ray",
         dispatch_stages="stage-c-8-gpu-h200",
     )
 
-    assert (policy.cadence, policy.raw_labels) == (NIGHTLY_CADENCE, ("run-mode-nightly", "run-on-ray"))
+    assert (policy.cadence, policy.raw_labels) == (NIGHTLY_CADENCE, ("run-cadence-nightly", "run-on-ray"))
     assert resolve_policy(policy.cadence, set(policy.raw_labels)).cluster_backends == ("ray",)
     assert set(policy.skipped_stages) == set(CUDA_STAGES) - {"stage-c-8-gpu-h200"}
 
@@ -298,12 +298,12 @@ def test_a_dispatch_selects_as_a_pr_with_its_labels_on_the_stages_it_names():
 @pytest.mark.parametrize(
     ("labels", "stages", "error"),
     [
-        ("run-mode-nightley", "", "select nothing"),
+        ("run-cadence-nightley", "", "select nothing"),
         ("nightly", "", "select nothing"),
         ("run-ci-megatorn", "", "select nothing"),
         ("run-on-ray", "", "choose no test domain"),
         ("", "", "choose no test domain"),
-        ("run-mode-nightly", "stage-c-8-gpu-h300", "not CUDA stages"),
+        ("run-cadence-nightly", "stage-c-8-gpu-h300", "not CUDA stages"),
     ],
 )
 def test_a_dispatch_refuses_what_it_cannot_select(tmp_path, labels, stages, error):

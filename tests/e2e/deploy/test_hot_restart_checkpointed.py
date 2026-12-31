@@ -8,7 +8,7 @@ register_cuda_ci(
     labels=["deploy"],
     hardware=["hopper"],
     # Nightly: together they add 45 minutes to the regular Kubernetes shard, which one runner runs serially.
-    mode="nightly",
+    cadence="nightly",
     num_gpus=8,
     # Kubernetes only: hot restart exists only on the Kubernetes backend.
     cluster_backends=["kubernetes"],

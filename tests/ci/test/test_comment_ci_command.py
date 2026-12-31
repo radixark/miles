@@ -795,8 +795,8 @@ def test_repository_writer_clears_only_ci_control_labels(permission):
                 "run-ci-historical",
                 "run-on-blackwell",
                 "run-on-hopper",
-                "run-mode-nightly",
-                "run-mode-weekly",
+                "run-cadence-nightly",
+                "run-cadence-weekly",
                 "bypass-fastfail",
                 "documentation",
                 "bug",
@@ -809,12 +809,12 @@ def test_repository_writer_clears_only_ci_control_labels(permission):
 
     removed = [
         "bypass-fastfail",
+        "run-cadence-nightly",
+        "run-cadence-weekly",
         "run-ci",
         "run-ci-all",
         "run-ci-historical",
         "run-ci-short",
-        "run-mode-nightly",
-        "run-mode-weekly",
         "run-on-blackwell",
         "run-on-hopper",
     ]
@@ -1620,7 +1620,7 @@ def test_clear_stops_after_partial_failure_without_retry_or_rollback():
 
 def test_clear_rejects_a_final_response_with_a_new_ci_control_label():
     api = FakeAPI(pull(labels=("run-ci-short",)))
-    api.remove_label = lambda _pull_number, _label: [{"name": "run-mode-nightly"}]
+    api.remove_label = lambda _pull_number, _label: [{"name": "run-cadence-nightly"}]
 
     with pytest.raises(HANDLER.CommentCommandError, match="all CI labels were removed"):
         HANDLER.process_event(event(body="/clear-labels"), policy(), api)

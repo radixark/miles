@@ -21,7 +21,7 @@ register_cuda_ci(
     suite="stage-c-4-gpu-h200",
     labels=["short"],
     hardware=["hopper", "blackwell"],
-    mode="nightly",
+    cadence="nightly",
     num_gpus=4,
     disabled=(
         "Colocated fault tolerance is unsupported: miles_validate_args rejects rollout fault tolerance without a "
@@ -33,7 +33,7 @@ register_rocm_ci(
     est_time=600,
     suite="stage-c-4-gpu-mi350",
     labels=["short"],
-    mode="nightly",
+    cadence="nightly",
     disabled=(
         "Colocated fault tolerance is unsupported: miles_validate_args rejects rollout fault tolerance without a "
         "partial-target P2P weight update, which --colocate cannot provide. Unblock condition: a decision to port "

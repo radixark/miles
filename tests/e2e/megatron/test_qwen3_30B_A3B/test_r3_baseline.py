@@ -16,7 +16,7 @@ register_rocm_ci(
     est_time=1000,
     suite="stage-c-4-gpu-mi350",
     labels=["megatron", "replay"],
-    mode="nightly",
+    cadence="nightly",
     disabled="Outdated and simple.",
 )
 
