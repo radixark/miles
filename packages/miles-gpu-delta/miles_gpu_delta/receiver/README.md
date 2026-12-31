@@ -45,12 +45,15 @@ in a format their kernel backend admits (`kernel_backends/`, below) and their mo
 mapping routes; every other mutable tensor is high precision (BF16 or F32) and served
 unquantized. A shared expert that SGLang fuses into the routed `FusedMoE` counts as one
 of its routed experts. Generic dense binding admits only `UnquantizedLinearMethod`,
-`UnquantizedEmbeddingMethod` or a plain module without a quantization method; every
-quantized dense method is rejected at admission, and F8_E8M0 is not a canonical dtype.
+`UnquantizedEmbeddingMethod` or a plain module without a quantization method, with one
+exception: a checkpoint declaring block-32 UE8M0 FP8 (`weight_block_size` [32, 32],
+`scale_fmt` ue8m0; DeepSeek-V4.1's release) also admits `Fp8LinearMethod` projections
+that serve its FP8 bytes and FP32 scale values unchanged, or FlashInfer CUTLASS/CuTe DSL's
+MXFP8 view of them, whose swizzled scale is a computed image. The canonical plan of
+such a checkpoint relabels its F8_E8M0 scales and I8 packed MXFP4 bytes as U8 without
+changing a byte; F8_E8M0 itself is not a canonical dtype.
 GPU delta never binds static drafts or frozen modules (below), so it places no
-constraint on their format; SGLang must still load them. Checkpoints that quantize
-dense layers, such as DeepSeek-V4.1's released block-FP8 projections, are out of
-scope; RL runs convert them first. The primary recipe is NVFP4 W4A16 routed experts
+constraint on their format; SGLang must still load them. The primary recipe is NVFP4 W4A16 routed experts
 on FlashInfer's CuTe DSL or MegaMoE runner, with every other tensor high precision; the
 receiver tests cover it in depth, and the E2E test serves it on CuTe DSL. The other
 admitted formats and runners are implemented for completeness and future extension,
@@ -63,7 +66,7 @@ qualification (see the E2E test in the development guide).
 | Module | Served architectures | Mapping-specific contract |
 | --- | --- | --- |
 | `deepseek_v2.py` | `DeepseekV2ForCausalLM`, `DeepseekV3ForCausalLM`, `DeepseekV32ForCausalLM`, `GlmMoeDsaForCausalLM` | The DeepSeek-V2 runtime that DeepSeek and GLM DSA checkpoints share: canonical name mutation, unequal Q/KV-A fusion, indexer fusion and MLA consumer views; its MLA helpers also serve mappings of other `DeepseekV2AttentionMLA` subclasses |
-| `deepseek_v4.py` | `DeepseekV4ForCausalLM`, model type `deepseek_v41` only | DeepSeek-V4.1's BF16 dense projections, with fused rows bound as aliases, and ModelOpt NVFP4 routed experts |
+| `deepseek_v4.py` | `DeepseekV4ForCausalLM`, model type `deepseek_v41` only | DeepSeek-V4.1's BF16 or block-32 FP8 dense projections, with fused rows bound as aliases and the loader-dequantized `wo_a` as a computed image of canonical shadows, and ModelOpt NVFP4 or release MXFP4 routed experts |
 | `kimi_k3.py` | `KimiK3ForConditionalGeneration` (`kimi_k3`), `KimiK31ForConditionalGeneration` (`kimi_k31`) | Kimi-K3/K3.1 KDA and MLA layers, K3.1 DSA lightning indexer (with merged `_wk_gate_weight` views and lossless BF16->FP32 `k_norm`), F32 `o_norm` and attention-residual scores as computed images, and compressed-tensors MXFP4 or ModelOpt NVFP4 routed experts |
 
 Kimi-K3 NVFP4 W4A16 (with frozen DSPARK drafting) is exercised end-to-end by
