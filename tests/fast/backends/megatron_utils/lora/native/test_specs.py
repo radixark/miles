@@ -276,11 +276,18 @@ def _native_run_args(tmp_path, model_type, **overrides):
         hf_checkpoint=str(tmp_path),
         lora_rank=8,
         lora_train_only=False,
+        multi_lora=False,
         colocate=True,
         overlap_param_gather=False,
         moe_shared_expert_overlap=False,
         overlap_grad_reduce=False,
         expert_tensor_parallel_size=1,
+        moe_token_dispatcher_type="alltoall",
+        moe_permute_fusion=False,
+        moe_expert_capacity_factor=None,
+        moe_router_padding_for_quantization=False,
+        fp8=None,
+        fp4=None,
         hf_lora_targets=[],
         enable_mtp_training=False,
         untie_embeddings_and_output_weights=False,
@@ -325,6 +332,41 @@ def test_expert_tensor_parallelism_matters_only_once_the_targets_reach_the_route
     with pytest.raises(AssertionError, match="expert-tensor-parallel-size"):
         validate_native_lora_args(
             _native_run_args(tmp_path, "qwen3_6_moe", hf_lora_targets=experts, expert_tensor_parallel_size=2),
+            _HF_MODULES,
+        )
+
+
+@pytest.mark.parametrize(
+    "override, message",
+    [
+        ({"moe_token_dispatcher_type": "flex"}, "moe-token-dispatcher-type alltoall"),
+        ({"moe_permute_fusion": True}, "moe_permute_fusion=False"),
+        ({"moe_expert_capacity_factor": 1.25}, "moe-expert-capacity-factor"),
+        ({"moe_router_padding_for_quantization": True}, "moe-router-padding-for-quantization"),
+        ({"fp8": "hybrid"}, "no fp8/fp4"),
+        ({"fp4": "e2m1"}, "no fp8/fp4"),
+    ],
+)
+def test_multi_lora_expert_cli_constraints_fail_at_arg_validation(tmp_path, override, message):
+    experts = ["model.language_model.layers.*.mlp.experts.gate_up_proj"]
+    # Single LoRA and attention-only multi-LoRA are unaffected by routed-expert slot constraints.
+    validate_native_lora_args(
+        _native_run_args(tmp_path, "qwen3_6_moe", hf_lora_targets=experts, multi_lora=False, **override),
+        _HF_MODULES,
+    )
+    validate_native_lora_args(
+        _native_run_args(
+            tmp_path,
+            "qwen3_6_moe",
+            hf_lora_targets=["model.language_model.layers.*.self_attn.q_proj"],
+            multi_lora=True,
+            **override,
+        ),
+        _HF_MODULES,
+    )
+    with pytest.raises(AssertionError, match=message):
+        validate_native_lora_args(
+            _native_run_args(tmp_path, "qwen3_6_moe", hf_lora_targets=experts, multi_lora=True, **override),
             _HF_MODULES,
         )
 

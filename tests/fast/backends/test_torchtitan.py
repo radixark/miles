@@ -1036,8 +1036,20 @@ def _state(dist_stub, meshes: dict[str, int], world: int | None = None, **kwargs
 def test_context_parallelism_stays_inside_the_trainer_and_absent_axes_are_trivial(dist_stub):
     state = _state(dist_stub, {"dp": 4, "loss": 8, "cp": 2})
     assert (state.intra_dp.size, state.intra_dp_cp.size, state.cp.size) == (4, 4, 1)
+    assert state.backend_cp_rank == 0
+    assert state.is_metrics_rank is True
     for axis in (state.tp, state.pp, state.ep, state.etp, state.indep_dp):
         assert (axis.size, axis.rank) == (1, 0)
+
+
+@pytest.mark.parametrize("cp_rank", [0, 1], ids=["cp_rank0", "cp_rank1"])
+def test_create_titan_parallel_state_records_backend_cp_rank_for_metrics_selection(dist_stub, cp_rank):
+    """Non-zero backend CP peers share DP rank 0, so `is_metrics_rank` must exclude them."""
+    with patch.object(tp.dist, "get_rank", lambda group=None: cp_rank if group == "pg(size=2)" else 0):
+        state = _state(dist_stub, {"dp": 4, "loss": 8, "cp": 2})
+    assert state.cp.rank == 0
+    assert state.backend_cp_rank == cp_rank
+    assert state.is_metrics_rank is (cp_rank == 0)
 
 
 def test_every_absent_axis_shares_one_collectively_built_singleton_group(dist_stub):
@@ -1989,3 +2001,104 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
         fake_trainer.parallelism = SimpleNamespace(get_optional_mesh=lambda axis: object() if axis == "pp" else None)
         with pytest.raises(NotImplementedError, match="does not support PP"):
             list(iterator.iter_hf_weights(None))
+
+
+def test_titan_iterator_gather_fsdp_false_gathers_split_experts(tmp_path, rank_1_of_4_mesh):
+    """Per-expert HF adapters must gather grouped experts under gather_fsdp=False so ranks emit identical keys."""
+    safetensors.torch.save_file(
+        {
+            "model.layers.0.weight": torch.zeros(8, 4, dtype=torch.bfloat16),
+            **{
+                f"model.layers.0.mlp.experts.{e}.down_proj.weight": torch.zeros(2, 3, dtype=torch.bfloat16)
+                for e in range(4)
+            },
+        },
+        tmp_path / "model.safetensors",
+    )
+
+    dense_dt = DTensor.from_local(
+        torch.ones(2, 4, dtype=torch.float32),
+        rank_1_of_4_mesh,
+        [Shard(0)],
+        shape=(8, 4),
+        stride=(4, 1),
+        run_check=False,
+    )
+    expert_dt = DTensor.from_local(
+        torch.ones(1, 2, 3, dtype=torch.float32),
+        rank_1_of_4_mesh,
+        [Shard(0)],
+        shape=(4, 2, 3),
+        stride=(6, 3, 1),
+        run_check=False,
+    )
+    gathered_full = torch.arange(24, dtype=torch.float32).reshape(4, 2, 3)
+    gathered_calls = []
+
+    class _FakePart(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._p = torch.nn.Parameter(torch.zeros(1))
+
+        def state_dict(self, *args, **kwargs):
+            return {
+                "layers.0.weight": dense_dt,
+                "layers.0.feed_forward.routed_experts.w2.weight": expert_dt,
+            }
+
+    class _SplitAdapter:
+        from_hf_map = {
+            "model.layers.{}.mlp.experts.{}.down_proj.weight": "layers.{}.feed_forward.routed_experts.w2.weight",
+        }
+
+        def to_hf(self, state):
+            out = {}
+            for k, v in state.items():
+                if k == "layers.0.weight":
+                    out["model.layers.0.weight"] = v
+                elif k.endswith(".routed_experts.w2.weight"):
+                    for e in range(v.shape[0]):
+                        out[f"model.layers.0.mlp.experts.{e}.down_proj.weight"] = v[e]
+            return out
+
+    def _fake_gather(param):
+        gathered_calls.append(param)
+        return gathered_full
+
+    fake_trainer = SimpleNamespace(
+        config=SimpleNamespace(training=SimpleNamespace(enable_cpu_offload=False)),
+        model_parts=[_FakePart()],
+        parallelism=SimpleNamespace(get_optional_mesh=lambda axis: None),
+        engine=SimpleNamespace(state_dict_adapter=_SplitAdapter()),
+    )
+
+    iterator = titan_weight_iterator.TitanHfWeightIterator.__new__(titan_weight_iterator.TitanHfWeightIterator)
+    iterator.args = Namespace(
+        hf_checkpoint=str(tmp_path),
+        update_weight_transfer_mode="disk-delta",
+        update_weight_buffer_size=1 << 30,
+    )
+    iterator.model = fake_trainer
+    iterator.placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
+    iterator.model_name = "qwen3"
+    iterator._q_lora_rank = None
+    iterator._engine_dtypes = titan_weight_iterator._checkpoint_dtypes(str(tmp_path))
+    iterator._owned_towers = None
+
+    with (
+        patch.object(titan_weight_iterator.current_platform, "current_device", return_value=torch.device("cpu")),
+        patch.object(titan_weight_iterator, "gather_full_param", side_effect=_fake_gather),
+    ):
+        emitted = dict(pair for bucket in iterator.iter_hf_weights(None) for pair in bucket)
+
+    assert len(gathered_calls) == 1 and gathered_calls[0] is expert_dt
+    assert isinstance(emitted["model.layers.0.weight"], DTensor)
+    assert set(emitted) == {
+        "model.layers.0.weight",
+        *(f"model.layers.0.mlp.experts.{e}.down_proj.weight" for e in range(4)),
+    }
+    for e in range(4):
+        expert_weight = emitted[f"model.layers.0.mlp.experts.{e}.down_proj.weight"]
+        assert not isinstance(expert_weight, DTensor)
+        assert expert_weight.dtype == torch.bfloat16
+        assert torch.equal(expert_weight, gathered_full[e].to(torch.bfloat16))

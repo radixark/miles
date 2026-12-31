@@ -67,9 +67,10 @@ class TokenSeqComparator:
         even though it lives inside a role's turn (e.g. Kimi's
         ``<|im_middle|>`` between role name and body) and so must not
         split the segment.
-    assistant_start_str : str
-        Decoded text prefix identifying assistant content segments, e.g.
-        ``"<|im_start|>assistant"`` (Qwen3) or ``"<|assistant|>"`` (GLM).
+    assistant_start_str : str | tuple[str, ...] | None
+        Decoded text prefix (or tuple of prefixes) identifying assistant content
+        segments, e.g. ``"<|im_start|>assistant"`` (Qwen3), ``"<|assistant|>"``
+        (GLM), or ``("<|turn>model", "<tool_response|>")`` (Gemma 4).
         Used to classify content mismatches as assistant vs non-assistant.
     trim_trailing_ids : set[int] | None
         Token IDs to strip from both sequence tails before comparison
@@ -81,7 +82,7 @@ class TokenSeqComparator:
     def __init__(
         self,
         tokenizer,
-        assistant_start_str: str,
+        assistant_start_str: str | tuple[str, ...] | None,
         special_token_ids: set[int] | None = None,
         trim_trailing_ids: set[int] | None = None,
     ):
