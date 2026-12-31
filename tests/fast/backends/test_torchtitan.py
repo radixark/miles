@@ -2243,6 +2243,8 @@ def test_install_simple_fsdp_patches_and_caches_subclasses(monkeypatch, caplog):
         created_classes.append(type(layer_no_bias))
         assert type(layer_a) is type(layer_b)
         assert type(layer_no_bias) is not type(layer_a)
+        for cls in created_classes:
+            assert sys.modules[cls.__module__].__dict__[cls.__name__] is cls
         assert layer_a._sfsdp_params["weight"].param_fqn == "weight"
         assert layer_b._sfsdp_params["weight"].param_fqn == "weight"
         assert layer_a.weight == 11 and layer_b.weight == 21
