@@ -2126,6 +2126,8 @@ def _install_fake_simple_fsdp_deps(monkeypatch):
 
         def read_data(self, plan, planner):
             calls.append(("read_data", self.thread_count, plan, planner))
+            if plan == "fail":
+                raise RuntimeError("read boom")
             return "ok"
 
     class _FakeEngine:
@@ -2221,16 +2223,35 @@ def test_install_simple_fsdp_patches_and_caches_subclasses(monkeypatch, caplog):
     compat.install_simple_fsdp()
     assert env.sfsdp_mod._register_parametrization is first_reg
 
+    layer_empty = env.FakeLayer(5, 6)
+    orig_empty_cls = type(layer_empty)
+    env.sfsdp_mod._register_parametrization(layer_empty, [], lambda pn: env.FakeParam(pn))
+    assert type(layer_empty) is orig_empty_cls
+
     layer_a, layer_b = env.FakeLayer(10, 1), env.FakeLayer(20, 2)
-    env.sfsdp_mod._register_parametrization(layer_a, ["weight", "bias"], lambda pn: env.FakeParam(f"layers.0.{pn}"))
-    env.sfsdp_mod._register_parametrization(layer_b, ["bias", "weight"], lambda pn: env.FakeParam(f"layers.1.{pn}"))
-    assert type(layer_a) is type(layer_b)
-    generated_cls = type(layer_a)
-    assert sys.modules[generated_cls.__module__].__dict__.pop(generated_cls.__name__) is generated_cls
-    assert layer_a._sfsdp_params["weight"].param_fqn == "weight"
-    assert layer_b._sfsdp_params["weight"].param_fqn == "weight"
-    assert layer_a.weight == 11 and layer_b.weight == 21
-    assert layer_a.bias == 2 and layer_b.bias == 3
+    layer_no_bias = env.FakeLayer(30, 3)
+    created_classes = []
+    try:
+        env.sfsdp_mod._register_parametrization(
+            layer_a, ["weight", "bias"], lambda pn: env.FakeParam(f"layers.0.{pn}")
+        )
+        created_classes.append(type(layer_a))
+        env.sfsdp_mod._register_parametrization(
+            layer_b, ["bias", "weight"], lambda pn: env.FakeParam(f"layers.1.{pn}")
+        )
+        env.sfsdp_mod._register_parametrization(layer_no_bias, ["weight"], lambda pn: env.FakeParam(f"layers.2.{pn}"))
+        created_classes.append(type(layer_no_bias))
+        assert type(layer_a) is type(layer_b)
+        assert type(layer_no_bias) is not type(layer_a)
+        assert layer_a._sfsdp_params["weight"].param_fqn == "weight"
+        assert layer_b._sfsdp_params["weight"].param_fqn == "weight"
+        assert layer_a.weight == 11 and layer_b.weight == 21
+        assert layer_a.bias == 2 and layer_b.bias == 3
+        assert layer_no_bias.weight == 31 and not hasattr(layer_no_bias, "bias")
+        assert layer_no_bias._parameters["bias"] == 3
+    finally:
+        for cls in created_classes:
+            sys.modules[cls.__module__].__dict__.pop(cls.__name__, None)
 
     pc = SimpleNamespace(pp_enabled=False)
     tr = SimpleNamespace(
@@ -2253,6 +2274,9 @@ def test_install_simple_fsdp_patches_and_caches_subclasses(monkeypatch, caplog):
     assert reader.read_data("p", "pl") == "ok"
     assert reader.thread_count == 8
     assert ("read_data", 1, "p", "pl") in env.calls
+    with pytest.raises(RuntimeError, match="read boom"):
+        reader.read_data("fail", "pl")
+    assert reader.thread_count == 8
 
     engine = env.FakeEngine()
     assert engine.load_checkpoint("/ckpt") == "loaded"
