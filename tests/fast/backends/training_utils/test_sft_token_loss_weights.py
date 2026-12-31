@@ -59,30 +59,32 @@ def test_token_loss_weights_roundtrips_convert_prepare_and_get_batch_for_megatro
     """token_loss_weights must survive convert_samples_to_train_data -> prepare_rollout_data -> get_batch."""
     import ast
     from pathlib import Path
-    from miles.backends.training_utils.data.rollout import get_batch, prepare_rollout_data
+
+    from tests.fast.fixtures.score_centering_fixtures import _args
+
+    from miles.backends.training_utils.data.rollout import DataIterator, get_batch, prepare_rollout_data
+    from miles.backends.training_utils.torch_native.actor import TRAIN_KEYS
     from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data
     from miles.utils.types import Sample
 
     make_parallel_state()
-    args = make_args(
+    args = _args(
         loss_type="sft_loss",
-        true_on_policy_mode=False,
-        qkv_format="thd",
+        rollout_top_logprobs_num=0,
+        enable_witness=False,
+        multimodal_token_space_processing=False,
         data_pad_size_multiplier=1,
-        calculate_per_token_loss=False,
-        use_kl_loss=False,
-        use_opd=False,
-        use_rollout_logprobs=False,
-        advantage_estimator="grpo",
+        qkv_format="thd",
         allgather_cp=False,
-        debug_train_only=False,
         debug_rollout_only=False,
-        rollout_global_dataset=False,
-        use_dynamic_batch_size=False,
-        micro_batch_size=1,
         global_batch_size=1,
-        n_samples_per_prompt=1,
-        rollout_batch_size=1,
+        sample_without_loss_has_no_gradient=False,
+        score_untrained_samples=False,
+        zero_advantage_has_no_gradient=False,
+        custom_reward_post_process_path=None,
+        custom_view=None,
+        grpo_std_normalization=False,
+        multi_lora_n_adapters=0,
     )
     sample = Sample(
         prompt="hi",
@@ -93,7 +95,7 @@ def test_token_loss_weights_roundtrips_convert_prepare_and_get_batch_for_megatro
         reward=1.0,
         status=Sample.Status.COMPLETED,
     )
-    train_data = convert_samples_to_train_data(args, [sample])
+    train_data = convert_samples_to_train_data(args, [sample], {}, None, None)
     assert "token_loss_weights" in train_data
 
     monkeypatch.setattr("miles.backends.training_utils.data.rollout.current_platform.current_device", lambda: "cpu")
@@ -103,22 +105,24 @@ def test_token_loss_weights_roundtrips_convert_prepare_and_get_batch_for_megatro
 
     # Extract the exact key lists passed to get_batch in Megatron and torch-native actors so missing keys are caught.
     repo_root = Path(__file__).resolve().parents[4]
-    for rel_path in (
-        "miles/backends/megatron_utils/model.py",
-        "miles/backends/training_utils/torch_native/actor.py",
-    ):
-        tree = ast.parse((repo_root / rel_path).read_text())
-        key_lists = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "get_batch":
-                if len(node.args) >= 2 and isinstance(node.args[1], ast.List):
-                    keys = [elt.value for elt in node.args[1].elts if isinstance(elt, ast.Constant)]
-                    key_lists.append(keys)
-        assert key_lists, f"no get_batch call found in {rel_path}"
-        assert any("token_loss_weights" in keys for keys in key_lists), f"token_loss_weights missing in {rel_path}"
-        keys = next(k for k in key_lists if "token_loss_weights" in k)
+    megatron_tree = ast.parse((repo_root / "miles/backends/megatron_utils/model.py").read_text())
+    megatron_key_lists = []
+    for node in ast.walk(megatron_tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "get_batch":
+            if len(node.args) >= 2 and isinstance(node.args[1], ast.List):
+                megatron_key_lists.append([elt.value for elt in node.args[1].elts if isinstance(elt, ast.Constant)])
+    assert any("token_loss_weights" in keys for keys in megatron_key_lists)
+    megatron_keys = next(keys for keys in megatron_key_lists if "token_loss_weights" in keys)
+    assert "token_loss_weights" in TRAIN_KEYS
 
-        micro_batch = get_batch(iter([prepared]), keys, pad_size_multiplier=1, qkv_format="thd", allgather_cp=False)
+    for keys in (megatron_keys, TRAIN_KEYS):
+        micro_batch = get_batch(
+            DataIterator(prepared, micro_batch_size=1),
+            keys,
+            pad_multiplier=1,
+            qkv_format="thd",
+            allgather_cp=False,
+        )
         assert "token_loss_weights" in micro_batch
         torch.testing.assert_close(
             micro_batch["token_loss_weights"][0], torch.tensor([2.0, 0.0, 0.5], dtype=torch.float32)
