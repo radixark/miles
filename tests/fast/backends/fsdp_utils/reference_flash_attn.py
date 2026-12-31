@@ -14,7 +14,7 @@ from typing import NamedTuple
 import torch
 from tests.fast.backends.training_utils.reference_trie_attention import reference_attention
 
-from miles.backends.fsdp_utils.adaptations import trie_attention
+from miles.backends.fsdp_utils.adaptations.trie import attention as trie_attention
 
 TILE = 4
 FORWARD_KEY_TILE = 6

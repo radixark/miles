@@ -38,21 +38,24 @@ from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextForCausa
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLForConditionalGeneration
 
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
-from miles.backends.fsdp_utils.adaptations import routing_replay, trie_attention, trie_linear_attention
+from miles.backends.fsdp_utils.adaptations import routing_replay
 from miles.backends.fsdp_utils.adaptations.packing import keep_packing_kwargs_out_of_vision
 from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
-from miles.backends.fsdp_utils.adaptations.trie_attention import register_trie_attention, trie_attn_implementation
-from miles.backends.fsdp_utils.adaptations.trie_gather import trie_chains
-from miles.backends.fsdp_utils.adaptations.trie_linear_attention import install_trie_linear_attention
+from miles.backends.fsdp_utils.adaptations.trie import attention as trie_attention
+from miles.backends.fsdp_utils.adaptations.trie import linear_attention as trie_linear_attention
+from miles.backends.fsdp_utils.adaptations.trie.attention import register_trie_attention, trie_attn_implementation
+from miles.backends.fsdp_utils.adaptations.trie.gather import trie_chains
+from miles.backends.fsdp_utils.adaptations.trie.linear_attention import install_trie_linear_attention
 from miles.backends.training_utils.data import context_parallel
 from miles.backends.training_utils.data import rollout as data_utils
 from miles.backends.training_utils.data import token_space_media_process
 from miles.backends.training_utils.data.token_space_media_process import resolved_multimodal_train_inputs
-from miles.backends.training_utils.data.trie_batch import trie_row_layout, trie_sample_fields
-from miles.backends.training_utils.data.trie_packing import MediaItem, build_trie_layout
+from miles.backends.training_utils.data.trie.batch import trie_row_layout, trie_sample_fields
+from miles.backends.training_utils.data.trie.layout import build_trie_layout
+from miles.backends.training_utils.data.trie.media import MediaItem
 from miles.backends.training_utils.replay import data as replay_data
 from miles.utils.replay_base import routing_replay_manager
-from miles.utils.trie_packing import pack_trie_bins
+from miles.utils.trie.pack import pack_trie_bins
 
 _VOCAB = 128
 _WINDOW = 12

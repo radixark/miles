@@ -22,7 +22,7 @@ from miles.backends.training_utils.data.token_space_media_process import (
     resolved_mrope_position_ids,
     resolved_multimodal_train_inputs,
 )
-from miles.backends.training_utils.data.trie_batch import TRIE_ROW_KEYS, fill_trie_batch, trie_sample_fields
+from miles.backends.training_utils.data.trie.batch import TRIE_ROW_KEYS, fill_trie_batch, trie_sample_fields
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
 from miles.utils.audit_utils.witness.allocator import WitnessInfo

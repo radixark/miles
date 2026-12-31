@@ -9,14 +9,14 @@ import torch.distributed as dist
 from miles.backends.fsdp_utils import checkpoint
 from miles.backends.fsdp_utils.adaptations import routing_replay
 from miles.backends.fsdp_utils.adaptations.packing import keep_packing_kwargs_out_of_vision
-from miles.backends.fsdp_utils.adaptations.trie_attention import (
+from miles.backends.fsdp_utils.adaptations.trie.attention import (
     FLASH_ATTN_MODULES,
     TrieAttentionArgs,
     register_trie_attention,
     trie_attn_implementation,
     validate_trie_model,
 )
-from miles.backends.fsdp_utils.adaptations.trie_linear_attention import install_trie_linear_attention
+from miles.backends.fsdp_utils.adaptations.trie.linear_attention import install_trie_linear_attention
 from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.training_utils.checkpoint.pending_save import PendingSave

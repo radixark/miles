@@ -4,7 +4,7 @@ from typing import Any
 import torch
 
 from miles import platforms
-from miles.backends.training_utils.data.trie_packing import trie_packing_keys
+from miles.backends.training_utils.data.trie.batch import trie_schedule_keys
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
 from miles.rollout.reward_shaping import (
     apply_length_penalty,
@@ -468,19 +468,7 @@ def split_train_data_by_dp_scheduled_raw(
 
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
     rows_without_gradient = _rows_without_gradient(args, data)
-    schedule_tokens = data["tokens"]
-    if args.trie_packing and "rollout_routed_experts" in data:
-        schedule_tokens = trie_packing_keys(
-            [torch.as_tensor(row) for row in schedule_tokens],
-            routed_experts=[torch.as_tensor(row) for row in data["rollout_routed_experts"]],
-        )
-    if args.trie_packing and "multimodal_inputs" in data:
-        # Only the trainer knows the processed media content. Give each media row a unique root
-        # for budgeting, then let the trainer share identical items within the scheduled row.
-        schedule_tokens = [
-            [-1 - i, *row[1:]] if has_media(media) else row
-            for i, (row, media) in enumerate(zip(schedule_tokens, data["multimodal_inputs"], strict=True))
-        ]
+    schedule_tokens = trie_schedule_keys(data) if args.trie_packing else data["tokens"]
     schedule = build_dp_schedule(
         args,
         train_parallel_config,

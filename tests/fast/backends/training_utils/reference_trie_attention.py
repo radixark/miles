@@ -2,7 +2,7 @@
 
 import torch
 
-from miles.backends.training_utils.data.trie_packing import TriePackedLayout
+from miles.backends.training_utils.data.trie.layout import TriePackedLayout
 
 
 def reference_attention(

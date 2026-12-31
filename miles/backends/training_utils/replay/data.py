@@ -7,8 +7,8 @@ import torch
 import torch.distributed as dist
 
 from miles.backends.training_utils.data.context_parallel import CPLayout, take_ranges
-from miles.backends.training_utils.data.trie_batch import TRIE_ROW_KEYS, trie_row_layout
-from miles.backends.training_utils.data.trie_packing import trie_replay_rows
+from miles.backends.training_utils.data.trie.batch import TRIE_ROW_KEYS, trie_row_layout
+from miles.backends.training_utils.data.trie.layout import trie_replay_rows
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.output_store.plan import ForwardSegments, RowRead, StorePlanError, is_segments_column
 from miles.utils.replay_base import BaseReplayManager

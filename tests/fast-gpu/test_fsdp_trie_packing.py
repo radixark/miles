@@ -39,7 +39,7 @@ from triton.runtime.autotuner import Autotuner
 from miles.backends.fsdp_utils import actor as fsdp_actor
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
 from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
-from miles.backends.fsdp_utils.adaptations.trie_attention import (
+from miles.backends.fsdp_utils.adaptations.trie.attention import (
     _FORWARD_KEY_TILES,
     _KEY_TILES,
     FLASH_ATTN_MODULES,
@@ -49,8 +49,8 @@ from miles.backends.fsdp_utils.adaptations.trie_attention import (
     trie_attention_forward,
     trie_attn_implementation,
 )
-from miles.backends.fsdp_utils.adaptations.trie_gather import gather_rows, trie_chains
-from miles.backends.fsdp_utils.adaptations.trie_linear_attention import (
+from miles.backends.fsdp_utils.adaptations.trie.gather import gather_rows, trie_chains
+from miles.backends.fsdp_utils.adaptations.trie.linear_attention import (
     DELTA_RULE_CHUNK,
     TrieLinearSchedule,
     _delta_rule_kernel,
@@ -62,9 +62,9 @@ from miles.backends.fsdp_utils.adaptations.trie_linear_attention import (
 from miles.backends.training_utils.data import context_parallel
 from miles.backends.training_utils.data import rollout as data_utils
 from miles.backends.training_utils.data.token_space_media_process import resolved_multimodal_train_inputs
-from miles.backends.training_utils.data.trie_batch import trie_sample_fields
-from miles.backends.training_utils.data.trie_packing import build_trie_layout
-from miles.utils.trie_packing import pack_trie_bins
+from miles.backends.training_utils.data.trie.batch import trie_sample_fields
+from miles.backends.training_utils.data.trie.layout import build_trie_layout
+from miles.utils.trie.pack import pack_trie_bins
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
