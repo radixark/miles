@@ -55,6 +55,8 @@ class TestSampleWithoutLossHasNoGradient:
             {"enable_mtp_training": True},
             {"custom_model_provider_path": "pkg.fn"},
             {"loss_type": "custom_loss"},
+            {"custom_tis_function_path": "pkg.fn"},
+            {"custom_pg_loss_reducer_function_path": "pkg.fn"},
             {"calculate_per_token_loss": True},
             {"delay_split_train_data_by_dp": True, "enable_witness": True},
             {"delay_split_train_data_by_dp": True, "enable_sample_ownership_checker": True},
@@ -95,8 +97,6 @@ class TestZeroAdvantageHasNoGradient:
             {"normalize_advantages": True},
             {"advantage_estimator": "ppo"},
             {"loss_type": "sft_loss"},
-            {"custom_tis_function_path": "pkg.fn"},
-            {"custom_pg_loss_reducer_function_path": "pkg.fn"},
         ],
     )
     def test_any_term_or_rescaling_outside_the_advantage_keeps_the_sample_in_training(self, override: dict) -> None:
