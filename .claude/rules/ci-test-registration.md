@@ -73,13 +73,13 @@ Every new CUDA test must declare `num_gpus` explicitly. Never lower it by
 introducing skips or reducing the parallel topology that the test covers.
 
 A new test needs no ROCm registration. A file has at most one ROCm registration.
-A nightly-only one is
+A nightly or weekly one is
 `register_rocm_ci(..., suite="stage-c-<N>-gpu-mi350", labels=[...], mode="nightly")`
-and keeps `<N>` equal to its CUDA stage's GPU count: a change that moves the CUDA
-registration to a stage with a different GPU count updates `<N>` in the same
-commit. ROCm has only `stage-c` suites, so `stage-b-2-gpu-h200` pairs with
-`stage-c-2-gpu-mi350`. `tests/ci/test/test_ci_rocm_nightly_gpu_count.py` rejects
-a mismatch.
+(or `mode="weekly"`) and keeps `<N>` equal to its CUDA stage's GPU count: a change
+that moves the CUDA registration to a stage with a different GPU count updates
+`<N>` in the same commit. ROCm has only `stage-c` suites, so `stage-b-2-gpu-h200`
+pairs with `stage-c-2-gpu-mi350`. `tests/ci/test/test_ci_rocm_nightly_gpu_count.py`
+rejects a mismatch.
 
 ## Declaration
 
