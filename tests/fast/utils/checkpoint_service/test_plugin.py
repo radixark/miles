@@ -184,6 +184,7 @@ def test_the_plugin_flags_parse_and_point_the_load_at_the_newest_committed_step(
 
 def test_load_download_range_concurrency_flag_parses_and_reaches_object_store(tmp_path, monkeypatch):
     """The CLI flag must wire through CheckpointServiceConfig into open_object_store during remote resume."""
+    monkeypatch.delenv("MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE", raising=False)
     source_save, download_dir = tmp_path / "src_save", tmp_path / "dl"
     store = FakeObjectStore()
     commit_local_step(source_save, 3)
@@ -193,7 +194,7 @@ def test_load_download_range_concurrency_flag_parses_and_reaches_object_store(tm
 
     opened_concurrencies = []
 
-    def fake_open(uri, *, retrier, download_range_concurrency=None):
+    def fake_open(uri, *, retrier, download_range_concurrency=None, s3_use_accelerate=False):
         opened_concurrencies.append(download_range_concurrency)
         return store
 

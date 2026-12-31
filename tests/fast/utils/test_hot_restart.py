@@ -824,6 +824,8 @@ class TestAnInterruptedWeightUpdateIsDrainedBeforeTakeOver:
         controller.args = SimpleNamespace(colocate=False)
         controller.context_lock = ContextLock("InferenceController")
         controller.servers = {}
+        controller._published_protocol_receipts = {}
+        controller._active_weight_update_key = None
         controller._init_once = InitOnce("InferenceController")
         with controller._init_once.guarding():
             pass

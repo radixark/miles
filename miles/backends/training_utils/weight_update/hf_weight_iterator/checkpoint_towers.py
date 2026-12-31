@@ -63,6 +63,10 @@ def has_checkpoint_towers(hf_checkpoint: str) -> bool:
     return bool(_tower_keys_by_shard(hf_checkpoint))
 
 
+def checkpoint_tower_names(hf_checkpoint: str, *, skip: Collection[str] = ()) -> frozenset[str]:
+    return frozenset(name for _, keys in _tower_keys_by_shard(hf_checkpoint) for name in keys if name not in skip)
+
+
 @functools.cache
 def load_checkpoint_towers(hf_checkpoint: str) -> tuple[tuple[str, torch.Tensor], ...]:
     towers = []
