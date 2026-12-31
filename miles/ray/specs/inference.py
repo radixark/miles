@@ -246,11 +246,6 @@ class SessionServerSpec(BaseCommandSpec):
             pin_to_head=args.pin_rollout_manager_to_head or bool(args.session_server_external_host),
         )
 
-    def env_var(self, ctx: WorkerLaunchContext) -> dict[str, str]:
-        if ctx.args.use_output_store:
-            return compute_mooncake_handshake_env_vars()
-        return {}
-
     def launch_command(self, ctx: LaunchCommandContext) -> str:
         args = ctx.args
         interpreter_prefix = self.interpreter_prefix
@@ -339,7 +334,6 @@ class InferenceEngineSpec(BaseCommandSpec):
             ctx.args,
             pp_size=self.server_group_config.pp_size,
             health_check_timeout_seconds=self.partial_static_meta.values["health_check_timeout_seconds"],
-            server_group_config=self.server_group_config,
         )
         if (dynamo := ctx.args.dynamo_config) is not None:
             envs = (
@@ -348,6 +342,9 @@ class InferenceEngineSpec(BaseCommandSpec):
                 )
                 | envs
             )
+        if _inference_engine_uses_mooncake(ctx.args, self.server_group_config):
+            # Lowest priority: --dynamo-config may set these variables too.
+            envs = compute_mooncake_handshake_env_vars() | envs
         return envs
 
     def launch_command(self, ctx: LaunchCommandContext) -> str:
@@ -486,26 +483,19 @@ def _compute_spec_inference_engine(
     )
 
 
-def _inference_engine_uses_mooncake(args, server_group_config: ServerGroupConfig | None) -> bool:
-    if args.use_output_store:
-        return True
-    group_args = (
-        args.sglang.base_args | server_group_config.overrides
-        if server_group_config is not None
-        else args.sglang.base_args
-    )
-    return bool(group_args.get("remote_instance_weight_loader_start_seed_via_transfer_engine")) or (
-        group_args.get("moe_a2a_backend") == "mooncake"
+def _inference_engine_uses_mooncake(args, server_group_config: ServerGroupConfig) -> bool:
+    engine_args = args.sglang.base_args | server_group_config.overrides
+    # SGLang names mooncake as the transfer backend of every engine, but only PD engines start it.
+    is_pd = server_group_config.worker_type in (WorkerType.PREFILL, WorkerType.DECODE)
+    return (
+        args.use_output_store
+        or engine_args["remote_instance_weight_loader_start_seed_via_transfer_engine"]
+        or engine_args["moe_a2a_backend"] == "mooncake"
+        or (is_pd and engine_args["disaggregation_transfer_backend"] in ("mooncake", "mooncake_tcp"))
     )
 
 
-def compute_inference_engine_env_vars(
-    args,
-    *,
-    pp_size: int,
-    health_check_timeout_seconds: int,
-    server_group_config: ServerGroupConfig | None = None,
-) -> dict[str, str]:
+def compute_inference_engine_env_vars(args, *, pp_size: int, health_check_timeout_seconds: int) -> dict[str, str]:
     env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
         key: os.environ.get(key, default_val)
         for key, default_val in {
@@ -536,6 +526,4 @@ def compute_inference_engine_env_vars(
     # Match the trainer's temperature-scaled logprobs on every worker,
     # overriding inherited environment and dumper settings.
     env_vars["SGLANG_RETURN_ORIGINAL_LOGPROB"] = "0"
-    if _inference_engine_uses_mooncake(args, server_group_config):
-        env_vars = compute_mooncake_handshake_env_vars() | env_vars
     return env_vars

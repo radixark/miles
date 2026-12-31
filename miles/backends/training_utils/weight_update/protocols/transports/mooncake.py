@@ -64,8 +64,8 @@ class MooncakeTransport:
 
 
 def _create_transfer_engine() -> Any:
-    # not in miles' requirements
     apply_mooncake_handshake_defaults()
+    # not in miles' requirements
     from mooncake.engine import TransferEngine
 
     host = ray._private.services.get_node_ip_address()

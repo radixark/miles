@@ -9,11 +9,10 @@ from miles.ray.specs.inference import (
 )
 from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.args.runtime import RolloutConfig
-from miles.utils.object_store_config import ObjectStoreBackend, compute_mooncake_handshake_env_vars
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.naming import compute_cell_id, compute_worker_name
 from miles.utils.workers.worker_handle import BaseWorkerHandle
-from miles.utils.workers.worker_spec import BaseServeSpec, SchedulingSpec, WorkerCtorContext, WorkerLaunchContext
+from miles.utils.workers.worker_spec import BaseServeSpec, SchedulingSpec, WorkerCtorContext
 
 ROLLOUT_EXECUTOR_POOL_ID = "rollout-executor"
 ROLLOUT_EXECUTOR_WORKER_CLASS = "miles.ray.rollout.rollout_executor.RolloutExecutor"
@@ -38,11 +37,6 @@ class RolloutExecutorSpec(BaseServeSpec):
             num_cpus_per_worker=1,
             pin_to_head=self.args.pin_rollout_manager_to_head,
         )
-
-    def env_var(self, ctx: WorkerLaunchContext) -> dict[str, str]:
-        if ctx.args.object_store_backend == ObjectStoreBackend.MOONCAKE.value or ctx.args.use_output_store:
-            return compute_mooncake_handshake_env_vars()
-        return {}
 
     def ctor_kwargs(self, ctx: WorkerCtorContext) -> dict[str, Any]:
         return dict(

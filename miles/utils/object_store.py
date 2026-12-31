@@ -19,7 +19,6 @@ except ImportError:
     _ray_free = None
 from pydantic import AfterValidator, ConfigDict, Field, PlainSerializer
 
-from miles.utils.object_store_config import MOONCAKE_HANDSHAKE_DEFAULTS
 from miles.utils.object_store_config import ObjectStoreBackend as ObjectStoreBackend
 from miles.utils.object_store_config import (
     apply_mooncake_handshake_defaults,
@@ -32,9 +31,6 @@ from miles.utils.workers.types import WorkerCommBackend
 
 logger = logging.getLogger(__name__)
 
-_MOONCAKE_HANDSHAKE_DEFAULTS = MOONCAKE_HANDSHAKE_DEFAULTS
-_apply_mooncake_handshake_defaults = apply_mooncake_handshake_defaults
-
 _MOONCAKE_AVAILABLE: bool | None = None
 _MOONCAKE_IMPORT_ERROR: ImportError | None = None
 MooncakeDistributedStore: Any = None
@@ -46,33 +42,16 @@ import_ref: Any = None
 
 
 def _ensure_mooncake_imported() -> None:
-    """Apply handshake defaults right before loading Mooncake, without polluting non-Mooncake processes."""
     global _MOONCAKE_AVAILABLE, _MOONCAKE_IMPORT_ERROR
     global MooncakeDistributedStore, ReplicateConfig, FieldSchema, MooncakeBundleTransfer, export_ref, import_ref
 
-    _apply_mooncake_handshake_defaults()
     if _MOONCAKE_AVAILABLE is not None:
         return
+    apply_mooncake_handshake_defaults()
     try:
-        from mooncake.store import MooncakeDistributedStore as _Store
-        from mooncake.store import ReplicateConfig as _ReplicateConfig
-        from mooncake.structured_object_store import FieldSchema as _FieldSchema
-        from mooncake.structured_object_store import MooncakeBundleTransfer as _BundleTransfer
-        from mooncake.structured_object_store import export_ref as _export_ref
-        from mooncake.structured_object_store import import_ref as _import_ref
+        from mooncake.store import MooncakeDistributedStore, ReplicateConfig
+        from mooncake.structured_object_store import FieldSchema, MooncakeBundleTransfer, export_ref, import_ref
 
-        if MooncakeDistributedStore is None:
-            MooncakeDistributedStore = _Store
-        if ReplicateConfig is None:
-            ReplicateConfig = _ReplicateConfig
-        if FieldSchema is None:
-            FieldSchema = _FieldSchema
-        if MooncakeBundleTransfer is None:
-            MooncakeBundleTransfer = _BundleTransfer
-        if export_ref is None:
-            export_ref = _export_ref
-        if import_ref is None:
-            import_ref = _import_ref
         _MOONCAKE_AVAILABLE = True
     except ImportError as exc:
         _MOONCAKE_AVAILABLE = False
@@ -283,7 +262,6 @@ class MooncakeObjectStore(BaseObjectStore):
 
 
 def _setup_mooncake_store(store_config: dict[str, Any]) -> Any:
-    _ensure_mooncake_imported()
     # Every attempt gets a fresh store, since a store whose setup failed is not known to be reusable.
     store = MooncakeDistributedStore()
     if setup_error := store.setup(store_config):
@@ -312,7 +290,6 @@ def _check_mooncake_available() -> None:
 def _field_schemas_for_value(value: Any, value_spec: dict[str, ValueSpec] | None) -> dict[str, Any] | None:
     if value_spec is None:
         return None
-    _ensure_mooncake_imported()
     return {
         field: FieldSchema(
             codec=spec.codec,

@@ -178,8 +178,8 @@ def sweep_output_store(args: argparse.Namespace) -> int:
     Only for the end of the run: ``force`` removes keys under a read's lease too, which no reader holds by
     then. Each field of an object is its own key.
     """
-    # mooncake ships with SGLang and the Mooncake object store backend; it is not a Miles dependency.
     apply_mooncake_handshake_defaults()
+    # mooncake ships with SGLang and the Mooncake object store backend; it is not a Miles dependency.
     from mooncake.store import MooncakeDistributedStore
 
     # A remove-only client: no segment, no local buffer.
@@ -207,8 +207,8 @@ def sweep_output_store(args: argparse.Namespace) -> int:
 
 def connect_output_store(config: dict[str, Any]) -> OutputStore:
     """A client of the output store ``config`` names, for this process."""
-    # radix_transfer_plugins ships with SGLang and is not a Miles dependency.
     apply_mooncake_handshake_defaults()
+    # radix_transfer_plugins ships with SGLang and is not a Miles dependency.
     from radix_transfer_plugins import OutputStore, create_backend
 
     # This node's address and device, resolved as Miles resolves its own Mooncake client's

@@ -5,19 +5,25 @@ import pickle
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from argparse import Namespace
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from types import ModuleType
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 import torch
 from pydantic import TypeAdapter, ValidationError
+from tests.fast.import_isolation_utils import run_with_blocked_imports
 
+from miles.backends.training_utils.weight_update.protocols.transports import mooncake as mooncake_transport
 from miles.ray.rollout.train_data_conversion import ROLLOUT_DATA_VALUE_SPEC
 from miles.utils import object_store
+from miles.utils.object_store_config import apply_mooncake_handshake_defaults, compute_mooncake_handshake_env_vars
+from miles.utils.output_store import config as output_store_config
 
 
 def _mooncake_available() -> bool:
@@ -522,165 +528,106 @@ class TestMooncakeReplicaFailover:
         assert mooncake_reader.put.call_count == 1
 
 
+_HANDSHAKE_DEFAULTS = {"MC_HANDSHAKE_LISTEN_BACKLOG": "4096", "MC_HANDSHAKE_CONNECT_TIMEOUT": "30"}
+_STORE_ARGS = Namespace(
+    object_store_backend="mooncake", mooncake_store_init_kwargs=None, mooncake_replica_num=1, run_uuid="0a"
+)
+
+
 class TestMooncakeHandshakeDefaults:
-    def test_importing_object_store_does_not_pollute_non_mooncake_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from miles.utils import object_store_config
+    @pytest.fixture(autouse=True)
+    def _unset_handshake_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in _HANDSHAKE_DEFAULTS:
+            monkeypatch.setenv(name, "")  # makes the teardown remove what the code under test sets
+            monkeypatch.delenv(name)
 
-        monkeypatch.delenv("MC_HANDSHAKE_LISTEN_BACKLOG", raising=False)
-        monkeypatch.delenv("MC_HANDSHAKE_CONNECT_TIMEOUT", raising=False)
+    @pytest.fixture
+    def env_at_import(self, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str | None]]:
+        """The handshake variables at every import from a fake Mooncake that nothing has imported yet."""
+        seen: list[dict[str, str | None]] = []
+        client = Mock(setup=Mock(return_value=0), remove_by_regex=Mock(return_value=0))
 
-        ray_store = object_store._create_instance(
-            Namespace(object_store_backend="ray", worker_comm_backend="ray"), contribute_segment=False
-        )
-        assert isinstance(ray_store, object_store.RayObjectStore)
-        assert "MC_HANDSHAKE_LISTEN_BACKLOG" not in os.environ
-        assert "MC_HANDSHAKE_CONNECT_TIMEOUT" not in os.environ
+        def import_name(name: str) -> Mock:
+            if name.startswith("__"):
+                raise AttributeError(name)
+            seen.append({variable: os.environ.get(variable) for variable in _HANDSHAKE_DEFAULTS})
+            return Mock(return_value=client)
 
-        assert object_store_config.compute_mooncake_handshake_env_vars() == {
-            "MC_HANDSHAKE_LISTEN_BACKLOG": "4096",
-            "MC_HANDSHAKE_CONNECT_TIMEOUT": "30",
-        }
-        monkeypatch.setenv("MC_HANDSHAKE_LISTEN_BACKLOG", "8192")
-        monkeypatch.setenv("MC_HANDSHAKE_CONNECT_TIMEOUT", "60")
-        assert object_store_config.compute_mooncake_handshake_env_vars() == {
-            "MC_HANDSHAKE_LISTEN_BACKLOG": "8192",
-            "MC_HANDSHAKE_CONNECT_TIMEOUT": "60",
-        }
-
-    def test_defaults_applied_when_unset_and_respects_user_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("MC_HANDSHAKE_LISTEN_BACKLOG", raising=False)
-        monkeypatch.delenv("MC_HANDSHAKE_CONNECT_TIMEOUT", raising=False)
-        object_store._apply_mooncake_handshake_defaults()
-        assert os.environ["MC_HANDSHAKE_LISTEN_BACKLOG"] == "4096"
-        assert os.environ["MC_HANDSHAKE_CONNECT_TIMEOUT"] == "30"
-
-        monkeypatch.setenv("MC_HANDSHAKE_LISTEN_BACKLOG", "8192")
-        monkeypatch.setenv("MC_HANDSHAKE_CONNECT_TIMEOUT", "60")
-        object_store._apply_mooncake_handshake_defaults()
-        assert os.environ["MC_HANDSHAKE_LISTEN_BACKLOG"] == "8192"
-        assert os.environ["MC_HANDSHAKE_CONNECT_TIMEOUT"] == "60"
-
-    def test_setup_mooncake_store_applies_handshake_defaults_before_setup(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("MC_HANDSHAKE_LISTEN_BACKLOG", raising=False)
-        monkeypatch.delenv("MC_HANDSHAKE_CONNECT_TIMEOUT", raising=False)
-        seen: dict[str, str | None] = {}
-
-        class _FakeStore:
-            def setup(self, _cfg):
-                seen["backlog"] = os.environ.get("MC_HANDSHAKE_LISTEN_BACKLOG")
-                seen["timeout"] = os.environ.get("MC_HANDSHAKE_CONNECT_TIMEOUT")
-                return 0
-
-        monkeypatch.setattr(object_store, "_MOONCAKE_AVAILABLE", True)
-        monkeypatch.setattr(object_store, "MooncakeDistributedStore", _FakeStore, raising=False)
-        object_store._setup_mooncake_store({})
-        assert seen == {"backlog": "4096", "timeout": "30"}
-
-    def test_worker_specs_and_inprocess_clients_propagate_handshake_defaults_only_when_mooncake_active(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import sys
-        import types
-
-        from miles.backends.training_utils.weight_update.protocols.transports import mooncake as mooncake_transport
-        from miles.ray.specs.inference import SessionServerSpec, compute_inference_engine_env_vars
-        from miles.ray.specs.rollout import RolloutExecutorSpec
-        from miles.ray.specs.train import TrainerControllerSpec, compute_trainer_env_vars
-        from miles.utils.output_store import config as output_store_cfg
-
-        monkeypatch.delenv("MC_HANDSHAKE_LISTEN_BACKLOG", raising=False)
-        monkeypatch.delenv("MC_HANDSHAKE_CONNECT_TIMEOUT", raising=False)
-
-        base_sglang = Namespace(base_args={}, models=[])
-        ray_args = Namespace(
-            use_output_store=False,
-            object_store_backend="ray",
-            update_weight_transfer_mode="broadcast",
-            p2p_transport="mooncake",
-            sglang=base_sglang,
-            sglang_pp_layer_partition=None,
-            dumper_enable=False,
-            dumper_inference=False,
-            dumper_source_patcher_config_train=None,
-            offload_train=False,
-            train_backend="megatron",
-            train_env_vars={},
-        )
-        ray_ctx = Namespace(args=ray_args)
-
-        assert "MC_HANDSHAKE_LISTEN_BACKLOG" not in compute_inference_engine_env_vars(
-            ray_args, pp_size=1, health_check_timeout_seconds=20
-        )
-        assert SessionServerSpec.env_var(None, ray_ctx) == {}
-        assert RolloutExecutorSpec.env_var(None, ray_ctx) == {}
-        assert TrainerControllerSpec.env_var(None, ray_ctx) == {}
-        assert "MC_HANDSHAKE_LISTEN_BACKLOG" not in compute_trainer_env_vars(ray_args, ray_ctx, fp8_scales="0")
-
-        mc_args = Namespace(**{**vars(ray_args), "use_output_store": True, "object_store_backend": "mooncake"})
-        mc_ctx = Namespace(args=mc_args)
-        for env in (
-            compute_inference_engine_env_vars(mc_args, pp_size=1, health_check_timeout_seconds=20),
-            SessionServerSpec.env_var(None, mc_ctx),
-            RolloutExecutorSpec.env_var(None, mc_ctx),
-            TrainerControllerSpec.env_var(None, mc_ctx),
-            compute_trainer_env_vars(mc_args, mc_ctx, fp8_scales="0"),
+        for name in ("mooncake", "mooncake.store", "mooncake.structured_object_store", "mooncake.engine"):
+            module = ModuleType(name)
+            module.__getattr__ = import_name
+            monkeypatch.setitem(sys.modules, name, module)
+        for name in (
+            "_MOONCAKE_AVAILABLE",
+            "MooncakeDistributedStore",
+            "ReplicateConfig",
+            "FieldSchema",
+            "MooncakeBundleTransfer",
+            "export_ref",
+            "import_ref",
         ):
-            assert env["MC_HANDSHAKE_LISTEN_BACKLOG"] == "4096"
-            assert env["MC_HANDSHAKE_CONNECT_TIMEOUT"] == "30"
+            monkeypatch.setattr(object_store, name, None)
 
-        # --train-env-vars overrides default handshake values
-        override_args = Namespace(**{**vars(mc_args), "train_env_vars": {"MC_HANDSHAKE_LISTEN_BACKLOG": "16384"}})
-        assert (
-            compute_trainer_env_vars(override_args, Namespace(args=override_args), fp8_scales="0")[
-                "MC_HANDSHAKE_LISTEN_BACKLOG"
-            ]
-            == "16384"
-        )
+        def create_backend(name: str, config: str) -> Any:
+            from mooncake.store import MooncakeDistributedStore
 
-        # SGLang P2P transfer engine also receives handshake defaults even without --use-output-store
-        p2p_sglang = Namespace(
-            base_args={"remote_instance_weight_loader_start_seed_via_transfer_engine": True}, models=[]
-        )
-        p2p_engine_args = Namespace(**{**vars(ray_args), "sglang": p2p_sglang})
-        p2p_engine_env = compute_inference_engine_env_vars(p2p_engine_args, pp_size=1, health_check_timeout_seconds=20)
-        assert p2p_engine_env["MC_HANDSHAKE_LISTEN_BACKLOG"] == "4096"
+            return MooncakeDistributedStore()
 
-        # In-process connect_output_store and MooncakeTransport._create_transfer_engine set defaults before import
-        seen_connect: dict[str, str | None] = {}
-        fake_rtp = types.ModuleType("radix_transfer_plugins")
-        fake_rtp.create_backend = lambda backend, cfg: (
-            seen_connect.update(
-                backlog=os.environ.get("MC_HANDSHAKE_LISTEN_BACKLOG"),
-                timeout=os.environ.get("MC_HANDSHAKE_CONNECT_TIMEOUT"),
-            )
-            or "backend"
-        )
-        fake_rtp.OutputStore = lambda backend: backend
-        monkeypatch.setitem(sys.modules, "radix_transfer_plugins", fake_rtp)
-        monkeypatch.setattr(
-            output_store_cfg,
-            "compute_mooncake_store_config",
-            lambda _kw, *, contribute_segment: {"local_hostname": "127.0.0.1", "rdma_devices": ""},
-        )
-        output_store_cfg.connect_output_store({"local_hostname": "127.0.0.1", "device_name": ""})
-        assert seen_connect == {"backlog": "4096", "timeout": "30"}
+        plugins = ModuleType("radix_transfer_plugins")
+        plugins.OutputStore, plugins.create_backend = Mock(), create_backend
+        monkeypatch.setitem(sys.modules, "radix_transfer_plugins", plugins)
+        return seen
 
-        monkeypatch.delenv("MC_HANDSHAKE_LISTEN_BACKLOG", raising=False)
-        monkeypatch.delenv("MC_HANDSHAKE_CONNECT_TIMEOUT", raising=False)
-        seen_te: dict[str, str | None] = {}
-        fake_mc = types.ModuleType("mooncake")
-        fake_mc_engine = types.ModuleType("mooncake.engine")
-
-        class _FakeTransferEngine:
-            def initialize(self, *_args):
-                seen_te["backlog"] = os.environ.get("MC_HANDSHAKE_LISTEN_BACKLOG")
-                seen_te["timeout"] = os.environ.get("MC_HANDSHAKE_CONNECT_TIMEOUT")
-
-        fake_mc_engine.TransferEngine = _FakeTransferEngine
-        monkeypatch.setitem(sys.modules, "mooncake", fake_mc)
-        monkeypatch.setitem(sys.modules, "mooncake.engine", fake_mc_engine)
+    @pytest.mark.parametrize(
+        "start_client",
+        [
+            pytest.param(
+                lambda: object_store._create_instance(_STORE_ARGS, contribute_segment=False), id="object-store"
+            ),
+            pytest.param(
+                lambda: output_store_config.connect_output_store({"local_hostname": None, "device_name": None}),
+                id="output-store",
+            ),
+            pytest.param(lambda: output_store_config.sweep_output_store(_STORE_ARGS), id="output-store-sweep"),
+            pytest.param(lambda: mooncake_transport._create_transfer_engine(), id="p2p-weight-transfer"),
+        ],
+    )
+    def test_every_client_miles_starts_sets_the_defaults_before_importing_mooncake(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        env_at_import: list[dict[str, str | None]],
+        start_client: Callable[[], Any],
+    ) -> None:
+        monkeypatch.setenv("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1")
         monkeypatch.setattr("ray._private.services.get_node_ip_address", lambda: "127.0.0.1")
-        mooncake_transport._create_transfer_engine()
-        assert seen_te == {"backlog": "4096", "timeout": "30"}
+
+        start_client()
+
+        assert env_at_import
+        assert all(env == _HANDSHAKE_DEFAULTS for env in env_at_import)
+
+    def test_importing_the_object_store_does_not_import_mooncake(self) -> None:
+        run_with_blocked_imports(
+            blocked_prefixes=("mooncake",),
+            script="""
+from miles.utils import object_store
+assert object_store._MOONCAKE_AVAILABLE is None
+""",
+        )
+
+    def test_a_ray_object_store_neither_imports_mooncake_nor_sets_the_defaults(
+        self, env_at_import: list[dict[str, str | None]]
+    ) -> None:
+        args = Namespace(object_store_backend="ray", worker_comm_backend="ray")
+        object_store._create_instance(args, contribute_segment=False)
+
+        assert env_at_import == []
+        assert not _HANDSHAKE_DEFAULTS.keys() & os.environ.keys()
+
+    def test_a_value_the_user_set_wins(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("MC_HANDSHAKE_LISTEN_BACKLOG", "8192")
+        expected = {"MC_HANDSHAKE_LISTEN_BACKLOG": "8192", "MC_HANDSHAKE_CONNECT_TIMEOUT": "30"}
+
+        assert compute_mooncake_handshake_env_vars() == expected
+        apply_mooncake_handshake_defaults()
+        assert {name: os.environ[name] for name in expected} == expected

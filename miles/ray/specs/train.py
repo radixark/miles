@@ -14,7 +14,6 @@ from miles.utils.environ import default_fp8_block_scaling_fp32_scales
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.math_utils import exact_div
 from miles.utils.megatron_args_utils import compute_trainer_num_cells
-from miles.utils.object_store_config import ObjectStoreBackend, compute_mooncake_handshake_env_vars
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.naming import (
     TRAINER_CONTROLLER_POOL_ID_PREFIX,
@@ -77,11 +76,6 @@ class TrainerControllerSpec(BaseServeSpec):
             num_gpus_per_worker=0,
             num_cpus_per_worker=1,
         )
-
-    def env_var(self, ctx: WorkerLaunchContext) -> dict[str, str]:
-        if ctx.args.object_store_backend == ObjectStoreBackend.MOONCAKE.value or ctx.args.use_output_store:
-            return compute_mooncake_handshake_env_vars()
-        return {}
 
     def ctor_kwargs(self, ctx: WorkerCtorContext) -> dict[str, Any]:
         args = ctx.args
@@ -217,18 +211,8 @@ def compute_trainer_pool_id(trainer_id: str) -> str:
     return f"trainer-engine-{trainer_id}"
 
 
-def _trainer_uses_mooncake(args) -> bool:
-    return (
-        args.object_store_backend == ObjectStoreBackend.MOONCAKE.value
-        or args.use_output_store
-        or (args.update_weight_transfer_mode == "p2p" and args.p2p_transport == "mooncake")
-    )
-
-
 def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str) -> dict[str, str]:
-    mooncake_env_vars = compute_mooncake_handshake_env_vars() if _trainer_uses_mooncake(args) else {}
     env_vars = {
-        **mooncake_env_vars,
         # because sglang will always set NCCL_CUMEM_ENABLE to 0
         # we need also set it to 0 to prevent nccl error.
         "NCCL_CUMEM_ENABLE": os.environ.get("NCCL_CUMEM_ENABLE", "0"),

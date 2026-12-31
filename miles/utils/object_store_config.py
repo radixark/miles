@@ -23,10 +23,12 @@ MOONCAKE_HANDSHAKE_DEFAULTS: dict[str, str] = {
 
 
 def compute_mooncake_handshake_env_vars() -> dict[str, str]:
+    """For an SGLang engine, which runs no Miles code; Miles' own processes call apply_mooncake_handshake_defaults."""
     return {key: os.environ.get(key, default) for key, default in MOONCAKE_HANDSHAKE_DEFAULTS.items()}
 
 
 def apply_mooncake_handshake_defaults() -> None:
+    """Call before importing Mooncake: 0.3.13 and older read these variables at import."""
     for key, default in MOONCAKE_HANDSHAKE_DEFAULTS.items():
         os.environ.setdefault(key, default)
 
