@@ -2893,7 +2893,14 @@ class TestAllowTruncatedContinuationResolution:
 
     @pytest.mark.parametrize(
         ("tito_model", "expected"),
-        [("qwen3", True), ("deepseekv4", True), ("default", False), ("inkling", True), ("muse_spark", True)],
+        [
+            ("qwen3", True),
+            ("deepseekv4", True),
+            ("default", False),
+            ("inkling", True),
+            ("muse_spark", True),
+            ("gemma4", True),
+        ],
     )
     def test_an_omitted_flag_takes_the_family_default(self, caplog, tito_model, expected):
         """A family continues truncated turns by default exactly when it declares a closer."""
@@ -3126,6 +3133,15 @@ class TestTitoFixedTemplateConfiguration:
         assert args.chat_template_path.endswith("/muse_spark_fixed.jinja")
         assert args.sglang_chat_template == args.chat_template_path
         assert args.apply_chat_template_kwargs == {}
+
+    def test_gemma4_resolves_family(self):
+        args = self._parse(["--use-session-server", "--tito-model", "gemma4"])
+        miles_validate_args(args)
+        assert args.chat_template_path.endswith("/gemma4_fixed.jinja")
+        assert args.sglang_chat_template == args.chat_template_path
+        assert args.apply_chat_template_kwargs == {"preserve_thinking": True, "enable_thinking": True}
+        assert args.sglang_reasoning_parser == "gemma4"
+        assert args.sglang_tool_call_parser == "gemma4"
 
     @pytest.mark.parametrize(
         ("family", "template"),
