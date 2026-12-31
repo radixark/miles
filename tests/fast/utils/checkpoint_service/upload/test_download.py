@@ -108,6 +108,10 @@ class TestDownload:
 
 
 class TestResolveRemoteLoad:
+    @pytest.fixture(autouse=True)
+    def _clear_s3_accelerate_env(self, monkeypatch):
+        monkeypatch.delenv("MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE", raising=False)
+
     def _args(self, tmp_path, **overrides):
         return SimpleNamespace(
             **{
@@ -124,7 +128,11 @@ class TestResolveRemoteLoad:
 
     def test_a_remote_load_becomes_the_downloaded_checkpoint_root(self, tmp_path, monkeypatch):
         store = _remote_with_steps(tmp_path, 4)
-        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
+        monkeypatch.setattr(
+            download,
+            "open_object_store",
+            lambda uri, retrier, download_range_concurrency=None, s3_use_accelerate=False: store,
+        )
         args = self._args(tmp_path)
 
         resolve_remote_load(args)
@@ -136,7 +144,7 @@ class TestResolveRemoteLoad:
         store = _remote_with_steps(tmp_path, 4)
         opened_calls = []
 
-        def fake_open(uri, *, retrier, download_range_concurrency=None):
+        def fake_open(uri, *, retrier, download_range_concurrency=None, s3_use_accelerate=False):
             opened_calls.append((uri, download_range_concurrency))
             return store
 
@@ -201,7 +209,11 @@ class TestResolveRemoteLoad:
         """The run saves that step again; its manifest or a tombstone would refuse the upload forever."""
         store = _remote_with_steps(tmp_path, 0, 1)
         store.objects[read_remote_manifest(store, 1)["files"]["save"][0]["key"]] = b"corrupt"
-        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
+        monkeypatch.setattr(
+            download,
+            "open_object_store",
+            lambda uri, retrier, download_range_concurrency=None, s3_use_accelerate=False: store,
+        )
 
         resolve_remote_load(self._args(tmp_path, save_upload_uri="s3://bucket/run/"))
 
@@ -222,7 +234,11 @@ class TestResolveRemoteLoad:
                 "download_file",
                 lambda key, path: path.write_bytes(b"torn") if "step_000000001" in key else download_file(key, path),
             )
-        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
+        monkeypatch.setattr(
+            download,
+            "open_object_store",
+            lambda uri, retrier, download_range_concurrency=None, s3_use_accelerate=False: store,
+        )
 
         with pytest.raises(ValueError, match="leases it" if cause == "leased" else "remote copy is intact"):
             resolve_remote_load(self._args(tmp_path, save_upload_uri="s3://bucket/run/"))
@@ -240,7 +256,11 @@ class TestResolveRemoteLoad:
         store = _remote_with_steps(tmp_path, 0, 1, 2)
         store.objects[read_remote_manifest(store, 2)["files"]["save"][0]["key"]] = b"corrupt"
         store.objects[tombstone_key(1)] = b""
-        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
+        monkeypatch.setattr(
+            download,
+            "open_object_store",
+            lambda uri, retrier, download_range_concurrency=None, s3_use_accelerate=False: store,
+        )
 
         with pytest.raises(ValueError, match=r"newer steps \[1\]"):
             resolve_remote_load(self._args(tmp_path, save_upload_uri="s3://bucket/run"))
@@ -249,7 +269,88 @@ class TestResolveRemoteLoad:
 
     def test_resuming_an_older_step_into_the_same_uri_is_refused_before_training(self, tmp_path, monkeypatch):
         store = _remote_with_steps(tmp_path, 0, 1)
-        monkeypatch.setattr(download, "open_object_store", lambda uri, retrier, download_range_concurrency=None: store)
+        monkeypatch.setattr(
+            download,
+            "open_object_store",
+            lambda uri, retrier, download_range_concurrency=None, s3_use_accelerate=False: store,
+        )
 
         with pytest.raises(ValueError, match=r"newer steps \[1\] \(committed or pruned\) again"):
             resolve_remote_load(self._args(tmp_path, save_upload_uri="s3://bucket/run", ckpt_step=0))
+
+    @pytest.mark.parametrize(
+        "env_value, expected",
+        [
+            (None, False),
+            ("", False),
+            ("   ", False),
+            ("0", False),
+            ("false", False),
+            ("FALSE", False),
+            ("no", False),
+            ("off", False),
+            (" 0 ", False),
+            ("1", True),
+            ("true", True),
+            ("TRUE", True),
+            ("True", True),
+            ("yes", True),
+            ("YES", True),
+            ("on", True),
+            ("ON", True),
+            (" true ", True),
+        ],
+    )
+    def test_s3_accelerate_env_var_parsing(self, monkeypatch, env_value, expected):
+        if env_value is None:
+            monkeypatch.delenv("MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE", raising=False)
+        else:
+            monkeypatch.setenv("MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE", env_value)
+
+        assert download._s3_download_accelerate_enabled() is expected
+
+    @pytest.mark.parametrize("bad_value", ["2", "enabled", "maybe", "tru"])
+    def test_invalid_s3_accelerate_env_var_raises_value_error(self, monkeypatch, bad_value):
+        monkeypatch.setenv("MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE", bad_value)
+
+        with pytest.raises(ValueError, match="MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE"):
+            download._s3_download_accelerate_enabled()
+
+    @pytest.mark.parametrize(
+        "load_uri, env_value, expected_accelerate",
+        [
+            ("s3://bucket/run", None, False),
+            ("s3://bucket/run", "0", False),
+            ("s3://bucket/run", "1", True),
+            ("s3://bucket/run", "TRUE", True),
+            ("gs://bucket/run", "1", False),
+            ("gs://bucket/run", None, False),
+        ],
+        ids=["s3-unset", "s3-falsy", "s3-1", "s3-true", "gs-ignores-env", "gs-unset"],
+    )
+    def test_resolve_remote_load_passes_s3_use_accelerate_only_for_s3_when_enabled(
+        self, tmp_path, monkeypatch, load_uri, env_value, expected_accelerate
+    ):
+        store = _remote_with_steps(tmp_path, 4)
+        if env_value is None:
+            monkeypatch.delenv("MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE", raising=False)
+        else:
+            monkeypatch.setenv("MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE", env_value)
+        opened_calls = []
+
+        def fake_open(uri, *, retrier, download_range_concurrency=None, s3_use_accelerate=False):
+            opened_calls.append((uri, s3_use_accelerate))
+            return store
+
+        monkeypatch.setattr(download, "open_object_store", fake_open)
+
+        resolve_remote_load(self._args(tmp_path, load=load_uri))
+
+        assert opened_calls == [(load_uri, expected_accelerate)]
+
+    def test_invalid_s3_accelerate_env_var_stops_s3_resume_before_opening_store(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE", "bogus")
+        monkeypatch.setattr(download, "open_object_store", lambda *_, **__: pytest.fail("opened store"))
+
+        with pytest.raises(ValueError, match="MILES_CHECKPOINT_DOWNLOAD_S3_ACCELERATE"):
+            resolve_remote_load(self._args(tmp_path, load="s3://bucket/run"))

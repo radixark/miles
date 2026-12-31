@@ -11,7 +11,7 @@ from miles.backends.fsdp_utils.arguments import (
 )
 from miles.backends.training_utils.loss.hub.response_layout import padded_rows_enabled, validate_response_layout_args
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK
-from miles.platforms import current_platform, tpu_shared_slice
+from miles.platforms import current_platform
 from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled
 
 _FSDP_REDUCE_DTYPES = ("float32", "bfloat16")
@@ -99,11 +99,6 @@ def validate_torchtitan_args(args) -> None:
     if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:
         raise ValueError("--titan-fp8-filter-fqns requires --titan-fp8-recipe")
     _validate_platform_args(args)
-    if args.update_weight_transfer_mode == "ici" and tpu_shared_slice.spec() is None:
-        raise ValueError(
-            f"--update-weight-transfer-mode ici needs {tpu_shared_slice.ENV_VAR} on the trainer, naming the slice "
-            "it shares with the engine"
-        )
     if args.titan_fsdp_gather_once and args.pipeline_model_parallel_size > 1:
         raise ValueError("--titan-fsdp-gather-once does not apply to the pipeline schedule; drop it under PP")
     # with gradient sync off until the last microbatch, FSDP accumulates the unsharded gradients in the reduce dtype

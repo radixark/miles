@@ -5,7 +5,7 @@ from collections.abc import Callable
 from typing import Any
 
 from miles.utils.workers.argv_utils import CONFIG_JSON_FLAG, ORCHESTRATOR_CONFIG_FLAG
-from miles.utils.workers.env_vars import WORKER_METADATA_ENV_VAR
+from miles.utils.workers.env_vars import HOSTED_LAYOUT_ENV_VAR, WORKER_METADATA_ENV_VAR
 
 _SECRET_ENV_VAR_PATTERN = re.compile(
     r"(^|_)(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|DATABASE_URL)$", re.IGNORECASE
@@ -31,7 +31,7 @@ _REDACTED_HASH_CHARS = 16
 def redact_env_vars(env_vars: dict[str, Any]) -> dict[str, Any]:
     redacted = {}
     for name, value in sorted(env_vars.items()):
-        if name == WORKER_METADATA_ENV_VAR:
+        if name in (WORKER_METADATA_ENV_VAR, HOSTED_LAYOUT_ENV_VAR):
             value = _redact_config_json(str(value))
         elif _SECRET_ENV_VAR_PATTERN.search(name):
             value = _redact_secret_value(value)

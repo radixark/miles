@@ -13,7 +13,7 @@ in how rollouts and training overlap and in the loss:
 
 One v7x 2x2x1 host has 4 chips with 2 TensorCores each, so 8 devices. The torchtitan trainer runs as 4 FSDP ranks on
 devices 0-3, and sglang-torchtpu serves rollouts with TP 4 on devices 4-7. After each training step the trainer sends its
-weights to the engine over ICI (`--update-weight-transfer-mode ici`). The launcher and environment are those of
+weights to the engine over ICI (`--update-weight-transfer-mode custom --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.ici.UpdateWeightIci`). The launcher and environment are those of
 [`scripts/tpu`](../../scripts/tpu/README.md); the image is `radixark/miles:dev-tpu`.
 
 ## Run
@@ -66,3 +66,6 @@ their mean accuracy.
 | mean response length (tokens) | 3,434 | 3,691 |
 
 Synchronous and fully async GRPO reach the same accuracy: AIME 2024 roughly doubles, from 0.20-0.23 to about 0.48-0.49.
+
+See also [large_models.md](large_models.md) for Qwen3-30B-A3B and Qwen3.8-27B GRPO runs, and [opd.md](opd.md) for
+on-policy distillation on one TPU v7x host.

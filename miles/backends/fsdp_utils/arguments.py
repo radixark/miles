@@ -7,7 +7,6 @@ from dataclasses import dataclass
 
 import yaml
 
-from miles.backends.training_utils.weight_update.protocol_registry import CUSTOM_MODE
 from miles.platforms import current_platform
 
 logger = logging.getLogger(__name__)
@@ -200,9 +199,9 @@ def validate_platform_args(args) -> None:
         raise ValueError(
             f"--log-probs-backend fused is a Triton kernel; on {platform.device_type} use --log-probs-backend torch"
         )
-    # colocate syncs through CUDA IPC, outside the transfer modes; a custom protocol class brings its own transport
+    # colocate syncs through CUDA IPC, outside the transfer modes
     modes = platform.weight_transfer_modes
-    if modes is not None and (args.colocate or args.update_weight_transfer_mode not in (*modes, CUSTOM_MODE)):
+    if modes is not None and (args.colocate or args.update_weight_transfer_mode not in modes):
         raise ValueError(
             f"on {platform.device_type} the trainer syncs weights with --update-weight-transfer-mode "
             f"{' or '.join(sorted(modes))} to disaggregated engines; got "
