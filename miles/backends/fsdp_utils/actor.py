@@ -16,6 +16,7 @@ from miles.backends.fsdp_utils.adaptations.trie_attention import (
     trie_attn_implementation,
     validate_trie_model,
 )
+from miles.backends.fsdp_utils.adaptations.trie_linear_attention import install_trie_linear_attention
 from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.training_utils.checkpoint.pending_save import PendingSave
@@ -247,6 +248,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         self.hub_kernels.bind(model)
         if self.args.trie_packing:
             keep_packing_kwargs_out_of_vision(model)
+            install_trie_linear_attention(model)
         if keep_fp32_master:
             model = apply_fp32_master(model, self.precision_policy.sync_dtype_resolver)
         return model
