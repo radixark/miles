@@ -1,20 +1,29 @@
 ---
-title: Dynamo Routing
-description: Route rollout requests through NVIDIA Dynamo and keep SGLang engines on the trainer's policy version during weight updates.
+title: RL Training with Miles and NVIDIA Dynamo
+description: Train Qwen3-4B with GRPO using Miles and NVIDIA Dynamo on dedicated GPUs, colocated GPUs, or separate prefill and decode engines.
 ---
 
-When a rollout samples several answers to the same prompt, each answer
-starts with the same prefix. With KV-aware routing, NVIDIA Dynamo can
-prefer an SGLang engine that has already cached that prefix, reducing
-repeated prefill work.
+Miles runs the RL training loop and manages the SGLang engines that generate
+samples. NVIDIA Dynamo dispatches rollout requests to those engines. In
+synchronous training, Miles scores the responses, trains the policy, and
+updates the engines before the next batch.
 
-With `--router dynamo`, Miles starts a Dynamo frontend and one sidecar per
-SGLang engine. The rollout worker sends `/generate` to the frontend. The
-selected sidecar calls its local SGLang engine over gRPC. Miles collects
-the streamed tokens and log probabilities into the usual `Sample`.
-Weight updates go directly from the trainer to the engines.
+## Choose a training layout
 
-## Requirements
+These three synchronous GRPO runs used Qwen3-4B on one node with eight
+H100 80 GB GPUs. Each step sampled four answers to each of four DAPO Math
+prompts, for 16 training samples. Each SGLang engine used two GPUs (TP2).
+
+| Layout | Training GPUs | Rollout GPUs | Steps completed | Samples |
+| --- | --- | --- | ---: | ---: |
+| [Non-colocated](#non-colocated-training) | 4 | 4 across two engines | 500 | 8,000 |
+| [Colocated](#colocated-training) | 8 | Same 8 across four engines | 50 | 800 |
+| [Prefill/decode disaggregation](#prefill-and-decode-disaggregation) | 4 | 2 for prefill and 2 for decode | 5 | 80 |
+
+All three runs completed every request on the first attempt. The runs used
+different response limits and durations to check each layout independently.
+
+## Set up the runtime
 
 * Use one model with Miles-managed SGLang engines and the standard
   [single-turn or multi-turn generate function](/user-guide/generate-endpoint).
@@ -30,7 +39,7 @@ Weight updates go directly from the trainer to the engines.
   services share a network namespace. Across nodes or pods, use addresses
   reachable from the frontend and every engine.
 
-## Enable Dynamo
+### Configure Dynamo
 
 Save this as `dynamo.json` and give each concurrent job a unique `namespace`
 so the frontend discovers only that job's engines.
@@ -53,58 +62,97 @@ so the frontend discovers only that job's engines.
 }
 ```
 
-Pass both flags to `train.py`. Set the routing policy in
-`frontend.router_mode` and remove any `--sglang-router-policy` from the recipe.
-Miles assigns the gRPC and KV event ports.
+## Run Qwen3-4B GRPO
 
-```bash
---router dynamo --dynamo-config /path/to/dynamo.json
-```
-
-For example, the [Qwen3-4B launcher](https://github.com/radixark/miles/blob/main/scripts/run_qwen3_4b.py)
-shares eight GPUs between training and rollout. Run from the repository root
-with `dynamo.json` in the current directory on the GPU node.
+The commands use the [Qwen3-4B GRPO recipe](https://github.com/radixark/miles/tree/3423bbefe448f5126a1dc28358acc8227e14b683/examples/dynamo_sidecar).
+If your checkout lacks the [launcher](https://raw.githubusercontent.com/radixark/miles/3423bbefe448f5126a1dc28358acc8227e14b683/scripts/run_qwen3_4b_dynamo.py),
+save it as `scripts/run_qwen3_4b_dynamo.py`. Run from the Miles repository
+root on the GPU node. Prepare the dataset and Megatron checkpoint once.
 
 ```bash
 python scripts/run_qwen3_4b.py prepare
-python scripts/run_qwen3_4b.py train \
-  --extra-args="--router dynamo --dynamo-config $PWD/dynamo.json --num-rollout 5"
 ```
 
-## Choose the GPU layout
+Choose one layout below. For a short check, set `--num-rollout 5`. The
+commands use the step counts, response limits, and checkpoint intervals
+from the runs in the table.
 
-With `--colocate`, training and rollout take turns on the same GPUs. Use
-synchronous training and keep `--update-weights-interval 1` so Miles can
-return the engines to service after each offload.
+### Non-colocated training
 
-For dedicated rollout GPUs, start from a recipe without `--colocate`. On an
-eight-GPU node, these settings give the trainer four GPUs and run two
-tensor-parallel engines on the other four.
+Use separate GPUs to keep the trainer and rollout engines resident in memory.
+Each rollout engine handles both prefill and decode. The 500-step run used
+a 4,096-token response limit. Both engines received all 500 weight updates,
+and the trainer saved four checkpoints.
 
 ```bash
---actor-num-nodes 1 --actor-num-gpus-per-node 4 \
---rollout-num-gpus 4 --rollout-num-gpus-per-engine 2
+python scripts/run_qwen3_4b_dynamo.py --layout dedicated \
+  --dynamo-config "$PWD/dynamo.json" --num-rollout 500 \
+  --extra-args="--save-interval 125"
 ```
 
-By default each engine handles both prefill and decode. To dedicate one
-engine to each phase, add the following flags. Dynamo supports
-[prefill/decode disaggregation](/advanced/pd-disaggregation) with synchronous
-training, dedicated rollout GPUs, and `SGLANG_RUST_SERVER=1` in `sidecar.env`.
+### Colocated training
+
+Use the full node for each phase in turn. Miles offloads the rollout engines
+for training and restores them for the next rollout. Keep
+`--update-weights-interval 1` so all four engines can serve the updated policy
+after each handoff. In this run all four engines returned to service after
+each of the 50 updates. Colocation requires synchronous training with Dynamo.
 
 ```bash
---prefill-num-servers 1 \
---sglang-disaggregation-transfer-backend mooncake \
---pause-generation-mode in_place
+python scripts/run_qwen3_4b_dynamo.py --layout colocate \
+  --dynamo-config "$PWD/dynamo.json" --num-rollout 50 \
+  --extra-args="--rollout-max-response-len 2048 --save-interval 50"
 ```
+
+### Prefill and decode disaggregation
+
+Keep four GPUs for training and split the other four between two engines.
+The prefill engine processes each prompt and transfers its KV cache to the
+decode engine through Mooncake. All 80 requests in this run used both engines.
+
+```bash
+python scripts/run_qwen3_4b_dynamo.py --layout pd \
+  --dynamo-config "$PWD/dynamo.json" --num-rollout 5 \
+  --extra-args="--rollout-max-response-len 2048"
+```
+
+Dynamo supports [PD disaggregation](/advanced/pd-disaggregation) with
+synchronous training, dedicated rollout GPUs, and `SGLANG_RUST_SERVER=1`
+in `sidecar.env`.
+
+## Adapt an existing training recipe
+
+`--layout` belongs to the example launcher. In your own recipe, pass
+`--router dynamo --dynamo-config /path/to/dynamo.json` to `train.py`.
+Set `frontend.router_mode` in the JSON and remove any `--sglang-router-policy`.
+For the layouts above, use the following Miles arguments.
+
+| Layout | Arguments for `train.py` |
+| --- | --- |
+| Non-colocated | `--actor-num-gpus-per-node 4 --rollout-num-gpus 4 --rollout-num-gpus-per-engine 2` |
+| Colocated | `--colocate --actor-num-gpus-per-node 8 --rollout-num-gpus-per-engine 2 --update-weights-interval 1` |
+| PD | Start with the non-colocated arguments and add `--prefill-num-servers 1 --sglang-disaggregation-transfer-backend mooncake --pause-generation-mode in_place`. |
+
+## How a training step works
+
+At startup Miles launches a Dynamo frontend and a sidecar for each SGLang
+engine. Each synchronous training step then follows the same sequence.
+
+1. **Generate.** Rollout workers send `/generate` requests to the frontend.
+   With `router_mode` set to `kv`, Dynamo can reuse cached prompt prefixes
+   across samples by choosing an engine that already holds them.
+2. **Train.** Miles collects the tokens and log probabilities from the
+   response stream, scores the answers, and computes GRPO advantages within
+   each group of four answers. The trainer uses the resulting batch to
+   update the policy.
+3. **Publish weights.** Miles withdraws the engines from discovery and
+   updates their weights directly. An engine can serve again once its
+   sidecar reports that it is ready and its weight version matches the
+   trainer's completed update.
 
 ## Check that engines are serving
 
-The frontend can start before any engine is ready. Before a weight update,
-Miles withdraws each engine from discovery. SGLang pauses generation while
-the trainer updates the weights. Miles admits an engine again once its
-sidecar reports that the engine is ready and its weight version matches
-the trainer's completed update.
-
+The frontend can start before the first weight sync.
 If the frontend is up but no requests reach an engine, set `DYN_SYSTEM_HOST`
 and `DYN_SYSTEM_PORT` in your shell to the values in that engine's launch
 command. Query the sidecar during rollout.
