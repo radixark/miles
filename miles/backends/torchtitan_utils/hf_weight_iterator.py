@@ -191,8 +191,11 @@ def _hf_weights_on_device(
         device = current_platform.current_device()
         dense = {k: _on_device(v, device) for k, v in state.items() if _GROUPED_EXPERTS not in k}
         yield from sorted(sd_adapter.to_hf(dense).items())
+        # per-expert adapters emit disjoint keys per rank without gathering
+        split_experts = adapter_splits_experts_per_rank(sd_adapter)
         for key in sorted(k for k in state if _GROUPED_EXPERTS in k):
-            yield from sorted(sd_adapter.to_hf({key: _on_device(state[key], device)}).items())
+            weight = gather_full_param(state[key]) if split_experts else _on_device(state[key], device)
+            yield from sorted(sd_adapter.to_hf({key: weight}).items())
         return
     layout = _StageLayout.from_trainer(trainer, complete_across_pp=complete_across_pp)
 

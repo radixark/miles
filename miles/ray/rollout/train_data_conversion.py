@@ -4,6 +4,7 @@ from typing import Any, NamedTuple
 import torch
 
 from miles import platforms
+from miles.backends.training_utils.data.trie.batch import trie_schedule_keys
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
 from miles.rollout.reward_shaping import (
     apply_length_penalty,
@@ -438,6 +439,10 @@ def plan_dp_split(args: Any, data: dict[str, Any], train_parallel_config: TrainP
     know its own, but only its own shard."""
     if can_precompute_dp_schedule(args, data, train_parallel_config):
         return _plan_scheduled_dp_split(args, data, train_parallel_config=train_parallel_config)
+    if args.trie_packing:
+        raise ValueError(
+            "--trie-packing requires a precomputed DP schedule with a full batch of text or token-space rollouts"
+        )
     rollout_ids = data.get("rollout_ids", [])
     if "dynamic_global_batch_size" in data and (
         len(set(rollout_ids)) < len(rollout_ids)
@@ -474,7 +479,9 @@ def can_precompute_dp_schedule(
         return False
     if is_multi_lora_enabled(args):
         return False
-    if "multimodal_train_inputs" in data or "multimodal_inputs" in data:
+    if "multimodal_train_inputs" in data:
+        return False
+    if "multimodal_inputs" in data and not (args.trie_packing and args.multimodal_token_space_processing):
         return False
     if "rollout_ids" not in data:
         return False
@@ -499,12 +506,14 @@ def _plan_scheduled_dp_split(
 
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
     rows_without_gradient = _rows_without_gradient(args, data)
+    schedule_tokens = trie_schedule_keys(data) if args.trie_packing else data["tokens"]
     schedule = build_dp_schedule(
         args,
         train_parallel_config,
         total_lengths,
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
+        tokens=schedule_tokens,
         rows_without_gradient=rows_without_gradient,
         score_rows_without_gradient=args.score_untrained_samples,
     )
