@@ -5,10 +5,13 @@ stores and trains each shared token once: a token attends to its ancestors and i
 call computes over the row in place (``TriePackedLayout.subtree_ends``).
 Samples merge wherever their tokens agree, responses included, and each reads its rows back along its own
 path through the trie, so its per-token values stay its own.
+
+With rollout routing replay, samples share a token only where their rollouts also routed it alike.
 """
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -16,6 +19,29 @@ import torch
 
 from miles.utils.compressed_trie import TriePackedSequences
 from miles.utils.trie_packing import build_trie
+
+
+def trie_packing_keys(tokens: Sequence[torch.Tensor], *, routed_experts: Sequence[torch.Tensor]) -> list[list[int]]:
+    """Each sample's packing key per token, which ``pack_trie_bins`` merges samples on in place of their tokens:
+    samples share a token only where their keys agree.
+
+    A token's key is its id together with the routing the rollout recorded for it: a shared token replays one
+    routing, but the rollout can route it differently for two samples (prefilled on different engines, or decoded
+    in different batches).
+
+    ``tokens[i]`` holds sample ``i``'s token ids (lengths vary by sample), ``routed_experts[i]`` the experts the
+    rollout routed each of them but the last to, ``[len(tokens[i]) - 1, layers, top_k]``.
+    """
+    packing_keys = []
+    for sample, experts in zip(tokens, routed_experts, strict=True):
+        rows = [row.tobytes() for row in experts.flatten(1).numpy()] + [b""]
+        packing_keys.append(
+            [
+                int.from_bytes(hashlib.blake2b(token.to_bytes(16, "little") + row, digest_size=8).digest(), "little")
+                for token, row in zip(sample.tolist(), rows, strict=True)
+            ]
+        )
+    return packing_keys
 
 
 @dataclass(frozen=True)
@@ -106,13 +132,15 @@ def pack_trie_row(
     response_lengths: Sequence[int],
     *,
     pad_multiple: int,
+    packing_keys: Sequence[Sequence[int]] | None = None,
 ) -> TriePackedLayout:
     """The samples packed into one trie, laid out as one row, in their order: sample ``i``'s path is
     ``sample_paths[i]``."""
     # a response's first token is predicted from the last prompt token's row
     if any(len(sample) - response < 1 for sample, response in zip(tokens, response_lengths, strict=True)):
         raise ValueError("trie packing needs at least one prompt token per sample")
-    return build_trie_layout(build_trie(tokens), pad_multiple=pad_multiple)
+    packed = build_trie(tokens, packing_keys)
+    return build_trie_layout(packed, pad_multiple=pad_multiple)
 
 
 def trie_logits_to_keep(layout: TriePackedLayout, response_lengths: Sequence[int]) -> torch.Tensor:
@@ -132,8 +160,7 @@ def trie_replay_rows(layout: TriePackedLayout, rows: Sequence[torch.Tensor]) -> 
     ``rows[i]`` holds one row per token of sample ``i`` (``-1`` rows where the rollout recorded none, as for
     its final token). A token takes the row of a sample that holds it, at the token's logical
     position; padding tokens take ``-1`` rows. A token several samples share replays that one sample's
-    rollout routing, so it is exact when the rollout routed those samples' shared prefix alike, as it does
-    when they hit one radix-cache entry.
+    rollout routing, which is each sharing sample's own when the row was packed on ``trie_packing_keys``.
     """
     missing = rows[0].new_full((1, *rows[0].shape[1:]), -1)
     offsets = torch.tensor([0] + [sample_rows.size(0) for sample_rows in rows]).cumsum(0)

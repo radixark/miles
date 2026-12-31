@@ -8,7 +8,8 @@ import torch
 
 from miles.backends.training_utils.data import context_parallel
 from miles.backends.training_utils.data import rollout as data_utils
-from miles.backends.training_utils.data.trie_packing import pack_trie_row
+from miles.backends.training_utils.data.trie_batch import trie_sample_fields
+from miles.backends.training_utils.data.trie_packing import pack_trie_row, trie_packing_keys
 from miles.ray.rollout.train_data_conversion import split_train_data_by_dp
 from miles.utils.arguments import validate_trie_packing_args
 from miles.utils.dp_schedule import TrainParallelConfig
@@ -130,6 +131,8 @@ def _trie_args(**overrides):
         max_tokens_per_gpu=8192,
         balance_data=False,
         balance_by_flops=False,
+        use_rollout_routing_replay=False,
+        use_output_store=False,
         trie_packing=True,
         data_pad_size_multiplier=4,
         allow_partial_train_step=False,
@@ -154,6 +157,7 @@ def test_trie_packing_accepts_a_supported_run():
         ({"multimodal_keys": {"image": "images"}}, "--multimodal-keys"),
         ({"loss_type": "custom_loss"}, "custom_loss"),
         ({"use_dynamic_batch_size": False}, "--use-dynamic-batch-size"),
+        ({"use_rollout_routing_replay": True, "use_output_store": True}, "--use-output-store"),
         ({"balance_by_flops": True}, "--balance-by-flops"),
     ],
 )
@@ -162,7 +166,7 @@ def test_trie_packing_refuses_what_it_does_not_implement(override, message):
         validate_trie_packing_args(_trie_args(**override))
 
 
-def _shards(tokens, *, dp=2, masks=None, **overrides):
+def _shards(tokens, *, dp=2, masks=None, columns=None, **overrides):
     args = _trie_args(**({"global_batch_size": len(tokens), "max_tokens_per_gpu": 7} | overrides))
     parallel = TrainParallelConfig(
         dp_size=dp,
@@ -174,6 +178,7 @@ def _shards(tokens, *, dp=2, masks=None, **overrides):
         share_prefix_min_tokens=1 if args.trie_packing else 0,
     )
     data = {"tokens": tokens, "rollout_ids": list(range(len(tokens)))}
+    data.update(columns or {})
     if masks is not None:
         data["loss_masks"] = masks
     return split_train_data_by_dp(args, data, parallel)
@@ -231,3 +236,14 @@ def test_balance_data_weighs_distinct_tokens():
 def test_trie_packing_refuses_a_training_side_schedule():
     with pytest.raises(ValueError, match="precomputed DP schedule"):
         split_train_data_by_dp(_trie_args(), {}, None)
+
+
+def test_the_token_budget_holds_for_samples_whose_routing_differs():
+    tokens = [[1, 2, 3, 4]] * 4
+    experts = [torch.full((3, 2, 2), i, dtype=torch.int32) for i in (0, 1, 0, 1)]
+    shards = _shards(tokens, columns={"rollout_routed_experts": [row.numpy() for row in experts]})
+    assert sorted(shard["partition"] for shard in shards) == [[0, 2], [1, 3]]
+    rollout = {"tokens": list(map(torch.tensor, tokens)), "rollout_routed_experts": experts}
+    keys = trie_sample_fields(rollout)["trie_packing_keys"]
+    assert keys == trie_packing_keys(rollout["tokens"], routed_experts=experts)
+    assert keys[0] == keys[2] != keys[1]

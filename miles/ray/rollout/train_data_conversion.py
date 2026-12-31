@@ -4,6 +4,7 @@ from typing import Any
 import torch
 
 from miles import platforms
+from miles.backends.training_utils.data.trie_packing import trie_packing_keys
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
 from miles.rollout.reward_shaping import (
     apply_length_penalty,
@@ -463,13 +464,19 @@ def split_train_data_by_dp_scheduled_raw(
 
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
     rows_without_gradient = _rows_without_gradient(args, data)
+    schedule_tokens = data["tokens"]
+    if args.trie_packing and "rollout_routed_experts" in data:
+        schedule_tokens = trie_packing_keys(
+            [torch.as_tensor(row) for row in schedule_tokens],
+            routed_experts=[torch.as_tensor(row) for row in data["rollout_routed_experts"]],
+        )
     schedule = build_dp_schedule(
         args,
         train_parallel_config,
         total_lengths,
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
-        tokens=data["tokens"],
+        tokens=schedule_tokens,
         rows_without_gradient=rows_without_gradient,
         score_rows_without_gradient=args.score_untrained_samples,
     )

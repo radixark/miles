@@ -22,7 +22,7 @@ from miles.backends.training_utils.data.token_space_media_process import (
     resolved_mrope_position_ids,
     resolved_multimodal_train_inputs,
 )
-from miles.backends.training_utils.data.trie_batch import TRIE_ROW_KEYS, fill_trie_batch
+from miles.backends.training_utils.data.trie_batch import TRIE_ROW_KEYS, fill_trie_batch, trie_sample_fields
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
@@ -630,6 +630,8 @@ def get_data_iterator(
 
     if "micro_batch_indices" in rollout_data:
         assert args.use_dynamic_global_batch_size == ("dynamic_global_batch_size" in rollout_data)
+        if args.trie_packing:
+            rollout_data.update(trie_sample_fields(rollout_data))
         micro_batch_indices = rollout_data["micro_batch_indices"]
         data_iterator = [
             DataIterator(rollout_data, micro_batch_indices=micro_batch_indices) for _ in range(parallel_state.vpp_size)

@@ -2649,6 +2649,8 @@ def validate_trie_packing_args(args) -> None:
         raise ValueError(f"{option} is incompatible with: --balance-by-flops")
     if args.multimodal_keys is not None:
         raise ValueError(f"{option} is incompatible with: --multimodal-keys")
+    if args.use_rollout_routing_replay and args.use_output_store:
+        raise ValueError(f"{option} needs inline routing for replay and cannot use --use-output-store")
 
 
 def validate_compile_warmup(args) -> None:

@@ -1,9 +1,32 @@
 """Pack token sequences into prefix tries for scheduling and model input layout."""
 
+import dataclasses
 from collections.abc import Sequence
 
-from miles.utils.compressed_trie import TriePackedSequences
+from miles.utils.compressed_trie import CompressedTrie, TriePackedSequences
 from miles.utils.token_trie_builder import TokenTrieBuilder
+
+
+def _pack_trie_bins_on_packing_keys(
+    token_seqs: Sequence[Sequence[int]], max_bin_width: int | None, packing_keys: Sequence[Sequence[int]]
+) -> list[TriePackedSequences]:
+    """``pack_trie_bins`` on each sample's packing keys, with the token ids put back in the tries it returns."""
+    token_ids = {}
+    for sample, sample_packing_keys in zip(token_seqs, packing_keys, strict=True):
+        token_ids.update(zip(sample_packing_keys, sample, strict=True))
+    tries = pack_trie_bins(packing_keys, max_bin_width)
+    return [
+        dataclasses.replace(
+            packed,
+            trie=CompressedTrie(
+                segments=tuple(
+                    dataclasses.replace(segment, token_ids=tuple(token_ids[key] for key in segment.token_ids))
+                    for segment in packed.trie.segments
+                )
+            ),
+        )
+        for packed in tries
+    ]
 
 
 def _find_best_fit_bin(
@@ -26,6 +49,7 @@ def _find_best_fit_bin(
 def pack_trie_bins(
     token_seqs: Sequence[Sequence[int]],
     max_bin_width: int | None,
+    packing_keys: Sequence[Sequence[int]] | None = None,
 ) -> list[TriePackedSequences]:
     """Best-fit samples into tries of at most ``max_bin_width`` tokens before padding; ``None`` sets no bound, so
     every sample goes in one trie.
@@ -33,6 +57,8 @@ def pack_trie_bins(
     A sample longer than ``max_bin_width`` gets a trie of its own, as it trains alone under standard packing: no
     other sample fits beside it.
     """
+    if packing_keys is not None:
+        return _pack_trie_bins_on_packing_keys(token_seqs, max_bin_width, packing_keys)
     if max_bin_width is not None and max_bin_width <= 0:
         raise ValueError(f"max_bin_width must be positive, got {max_bin_width}")
     token_seqs = [tuple(token_seq) for token_seq in token_seqs]
@@ -60,6 +86,8 @@ def pack_trie_bins(
     return [builder.flatten() for builder in bin_builders]
 
 
-def build_trie(tokens: Sequence[Sequence[int]]) -> TriePackedSequences:
-    (packed,) = pack_trie_bins(tokens, None)
+def build_trie(
+    tokens: Sequence[Sequence[int]], packing_keys: Sequence[Sequence[int]] | None = None
+) -> TriePackedSequences:
+    (packed,) = pack_trie_bins(tokens, None, packing_keys)
     return packed
