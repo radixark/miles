@@ -104,3 +104,17 @@ def test_titan_params_on_device_turns_fsdp_cpu_offload_off(tmp_path, monkeypatch
     config = build_trainer_config(args, hf_assets_path=hf, lr_total_steps=1, dump_subdir="actor")
 
     assert config.params_on_device and not config.training.enable_cpu_offload
+
+
+def test_titan_fsdp_pin_layers_reaches_trainer_config(tmp_path, monkeypatch):
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import build_trainer_config
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 8)
+    hf = _checkpoint_dir(tmp_path / "hf", tie_word_embeddings=False)
+    config = build_trainer_config(
+        _config_args(titan_fsdp_pin_layers=12), hf_assets_path=hf, lr_total_steps=1, dump_subdir="actor"
+    )
+    assert config.fsdp_pin_layers == 12
+    assert config.parallelism.fsdp_reshard_after_forward == "default"
+    assert not config.parallelism.fsdp_defer_gradient_reduction

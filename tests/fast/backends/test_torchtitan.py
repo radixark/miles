@@ -42,6 +42,7 @@ def _args(**overrides) -> Namespace:
         colocate=False,
         update_weight_transfer_mode="broadcast",
         titan_fsdp_gather_once=False,
+        titan_fsdp_pin_layers=0,
         titan_moe_capacity_factor=None,
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
@@ -589,6 +590,7 @@ def _config_args(
         gradient_checkpointing=False,
         optimizer_cpu_offload=False,
         titan_fsdp_gather_once=False,
+        titan_fsdp_pin_layers=0,
         titan_moe_capacity_factor=None,
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
@@ -1680,6 +1682,7 @@ def test_gather_once_reduces_gradients_on_the_last_microbatch_only(monkeypatch, 
     monkeypatch.setattr(titan_trainer, "FSDPModule", Root)
     trainer = SimpleNamespace(
         model_parts=[Root()],
+        _pinned_fsdp_blocks=[],
         config=SimpleNamespace(
             parallelism=SimpleNamespace(
                 fsdp_defer_gradient_reduction=gather_once,
@@ -1698,6 +1701,97 @@ def test_gather_once_reduces_gradients_on_the_last_microbatch_only(monkeypatch, 
         for last in (False, False, True)
     ]
     assert calls == [call for group in per_microbatch for call in group] + [("reshard", None)]
+
+
+def test_fsdp_pin_layers_parser_and_validation(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    parser = arguments.build_torchtitan_parser()
+    assert parser.parse_args([]).titan_fsdp_pin_layers == 0
+    assert parser.parse_args(["--titan-fsdp-pin-layers", "20"]).titan_fsdp_pin_layers == 20
+
+    with pytest.raises(ValueError, match="expected a value >= 0"):
+        validate_torchtitan_args(_args(titan_fsdp_pin_layers=-1))
+    with pytest.raises(ValueError, match="pipeline schedule"):
+        validate_torchtitan_args(_args(titan_fsdp_pin_layers=4, pipeline_model_parallel_size=2))
+    with pytest.raises(ValueError, match="cannot be combined with --titan-fsdp-gather-once"):
+        validate_torchtitan_args(_args(titan_fsdp_pin_layers=4, titan_fsdp_gather_once=True))
+    # unlike gather_once, pin_layers still reduce-scatters gradients every microbatch, so bfloat16 is allowed
+    validate_torchtitan_args(_args(titan_fsdp_pin_layers=4, titan_fsdp_reduce_dtype="bfloat16"))
+
+
+def test_fsdp_pin_layers_pins_subset_and_reshards_on_last_and_error(monkeypatch, caplog):
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils import trainer as titan_trainer
+    from miles.backends.torchtitan_utils.trainer import TitanTrainer
+
+    events = []
+
+    class FakeFSDPBlock(torch.nn.Module):
+        def __init__(self, idx: int):
+            super().__init__()
+            self.idx = idx
+            self.reshard_after_fwd = True
+            self.in_forward = False
+
+        def set_reshard_after_forward(self, value: bool, recurse: bool = True):
+            self.reshard_after_fwd = value
+            events.append((self.idx, "fwd", value, recurse))
+
+        def set_reshard_after_backward(self, value: bool, *, recurse: bool = True):
+            events.append((self.idx, "bwd", value, recurse))
+
+        def reshard(self):
+            # mirrors FSDPParamGroup.reshard(): skips when still in FORWARD with reshard_after_forward=False
+            if self.in_forward and not self.reshard_after_fwd:
+                events.append((self.idx, "reshard_skipped"))
+                return
+            events.append((self.idx, "reshard"))
+
+    monkeypatch.setattr(titan_trainer, "FSDPModule", FakeFSDPBlock)
+
+    plain = torch.nn.Module()
+    plain.add_module("layers", torch.nn.ModuleList([torch.nn.Linear(2, 2)]))
+    assert titan_trainer._pin_fsdp_blocks([plain], 0) == []
+    with pytest.raises(ValueError, match="found no FSDPModule blocks"):
+        titan_trainer._pin_fsdp_blocks([plain], 2)
+
+    blocks = [FakeFSDPBlock(i) for i in range(3)]
+    model = torch.nn.Module()
+    model.add_module("layers", torch.nn.ModuleList(blocks))
+    pinned = titan_trainer._pin_fsdp_blocks([model], 2)
+    assert pinned == blocks[:2]
+    assert events == [(0, "fwd", False, False), (1, "fwd", False, False)]
+    events.clear()
+
+    trainer = SimpleNamespace(
+        model_parts=[model],
+        _pinned_fsdp_blocks=pinned,
+        config=SimpleNamespace(
+            parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=False, fsdp_reshard_after_forward="default")
+        ),
+    )
+    trainer._reshard_pinned_blocks = lambda: TitanTrainer._reshard_pinned_blocks(trainer)
+    TitanTrainer._defer_gradient_reduction(trainer, is_last_microbatch=False)
+    TitanTrainer._defer_gradient_reduction(trainer, is_last_microbatch=True)
+    assert events == [
+        (0, "bwd", False, False),
+        (1, "bwd", False, False),
+        (0, "bwd", True, False),
+        (1, "bwd", True, False),
+    ]
+    events.clear()
+
+    # mid-forward unwind still reshards pinned blocks and restores reshard_after_forward=False
+    blocks[0].in_forward = True
+    TitanTrainer._reshard_kept_params(trainer)
+    assert (0, "reshard") in events and (1, "reshard") in events
+    assert (0, "reshard_skipped") not in events
+    assert not blocks[0].reshard_after_fwd and not blocks[1].reshard_after_fwd
+
+    with caplog.at_level("WARNING"):
+        all_pinned = titan_trainer._pin_fsdp_blocks([model], 10)
+    assert len(all_pinned) == 3
+    assert "exceeds the 3 FSDPModule" in caplog.text
 
 
 def test_the_fsdp_reduce_dtype_reaches_torchtitans_training_config(monkeypatch, tmp_path, single_gpu_dims):

@@ -1,4 +1,5 @@
 import contextlib
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -19,6 +20,8 @@ from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGather
 from miles.backends.torchtitan_utils.host_adamw import install_host_adamw
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 
+logger = logging.getLogger(__name__)
+
 _FLEX_BLOCK = 128
 _CP_LENGTH_BUCKET = 1024
 
@@ -29,6 +32,35 @@ def _force_sum_reduction(model_parts: list[torch.nn.Module]) -> None:
         for module in model.modules():
             if isinstance(module, FSDPModule):
                 module.set_force_sum_reduction_for_comms(True)
+
+
+def _pin_fsdp_blocks(model_parts: list[torch.nn.Module], num_layers: int) -> list[FSDPModule]:
+    """Keep the first ``num_layers`` FSDP transformer blocks gathered across microbatches of a step."""
+    if num_layers == 0:
+        return []
+    pinned: list[FSDPModule] = []
+    total_blocks = 0
+    for model in model_parts:
+        for block in model.get_submodule("layers").children():
+            total_blocks += 1
+            if isinstance(block, FSDPModule) and len(pinned) < num_layers:
+                block.set_reshard_after_forward(False, recurse=False)
+                pinned.append(block)
+    if not pinned:
+        raise ValueError(
+            f"fsdp_pin_layers={num_layers} found no FSDPModule blocks under 'layers' "
+            f"(inspected {total_blocks} block(s)); drop --titan-fsdp-pin-layers when FSDP sharding is inactive"
+        )
+    if len(pinned) < num_layers:
+        logger.warning(
+            "fsdp_pin_layers=%d exceeds the %d FSDPModule block(s) under 'layers'; pinning all %d",
+            num_layers,
+            len(pinned),
+            len(pinned),
+        )
+    else:
+        logger.info("Pinned %d/%d FSDPModule block(s) across microbatches", len(pinned), total_blocks)
+    return pinned
 
 
 def _compile_blocks(model_parts: list[torch.nn.Module], *, backend: str) -> None:
@@ -76,9 +108,17 @@ class TitanTrainer(Configurable):
         # --titan-params-on-device: fp32 params and grads stay on the device; the AdamW update runs on the host
         # (host_adamw.py)
         params_on_device: bool = False
+        # --titan-fsdp-pin-layers: keep the first N FSDP transformer blocks unsharded across microbatches of a step
+        fsdp_pin_layers: int = 0
 
         def __post_init__(self) -> None:
             TrainingEngine.Config.__post_init__(self)
+            if self.fsdp_pin_layers < 0:
+                raise ValueError(f"fsdp_pin_layers={self.fsdp_pin_layers}: expected a value >= 0")
+            if self.fsdp_pin_layers > 0 and self.parallelism.pipeline_parallel_degree > 1:
+                raise ValueError("fsdp_pin_layers is unsupported with pipeline parallelism")
+            if self.fsdp_pin_layers > 0 and self.parallelism.fsdp_defer_gradient_reduction:
+                raise ValueError("fsdp_pin_layers cannot be combined with fsdp_defer_gradient_reduction")
             validate_model_training_config(
                 self.model,
                 parallelism=self.parallelism,
@@ -105,6 +145,7 @@ class TitanTrainer(Configurable):
         self.model_parts = self.engine.model_parts
         if not platforms.current_platform.premul_sum_reduce:
             _force_sum_reduction(self.model_parts)
+        self._pinned_fsdp_blocks = _pin_fsdp_blocks(self.model_parts, config.fsdp_pin_layers)
         if config.true_on_policy:
             # TPU only (validated at startup): it imports sglang_tpu
             from miles.backends.torchtitan_utils import true_on_policy
@@ -285,15 +326,19 @@ class TitanTrainer(Configurable):
                 for loss in microbatches["losses"] or []:
                     self.engine.loss += loss.detach()
             else:
-                for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
-                    self._defer_gradient_reduction(is_last_microbatch=index == len(prepared) - 1)
-                    with valid_token_mask(valid_masks[index]):
-                        pred = self.model_parts[0](inputs, **model_kwargs)
-                    loss, _ = self.loss_fn(pred, labels)
-                    del pred
-                    with spmd.no_typecheck():
-                        loss.backward()
-                    self.engine.loss += loss.detach()
+                try:
+                    for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
+                        self._defer_gradient_reduction(is_last_microbatch=index == len(prepared) - 1)
+                        with valid_token_mask(valid_masks[index]):
+                            pred = self.model_parts[0](inputs, **model_kwargs)
+                        loss, _ = self.loss_fn(pred, labels)
+                        del pred
+                        with spmd.no_typecheck():
+                            loss.backward()
+                        self.engine.loss += loss.detach()
+                finally:
+                    if self._pinned_fsdp_blocks:
+                        self._reshard_pinned_blocks()
         return self.loss_fn.collect() if self.has_last_stage() else []
 
     def run_forward(self, batches, compute: Callable) -> list:
@@ -308,11 +353,13 @@ class TitanTrainer(Configurable):
                 with self._pp_valid_token_masks(valid_masks, has_probe=has_probe):
                     self.engine.pp_schedule.eval(**self._pipeline_microbatches(prepared))
             else:
-                for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
-                    with valid_token_mask(valid_masks[index]):
-                        pred = self.model_parts[0](inputs, **model_kwargs)
-                    self.loss_fn(pred, labels)
-                self._reshard_kept_params()
+                try:
+                    for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
+                        with valid_token_mask(valid_masks[index]):
+                            pred = self.model_parts[0](inputs, **model_kwargs)
+                        self.loss_fn(pred, labels)
+                finally:
+                    self._reshard_kept_params()
         return self.loss_fn.collect() if self.has_last_stage() else []
 
     def _defer_gradient_reduction(self, *, is_last_microbatch: bool) -> None:
@@ -322,14 +369,28 @@ class TitanTrainer(Configurable):
             root.set_is_last_backward(is_last_microbatch)
             root.set_reshard_after_backward(is_last_microbatch)
             root.set_requires_gradient_sync(is_last_microbatch)
+        for block in self._pinned_fsdp_blocks:
+            block.set_reshard_after_backward(is_last_microbatch, recurse=False)
+
+    def _reshard_pinned_blocks(self) -> None:
+        # temporarily enable reshard_after_forward so FSDPParamGroup.reshard() does not no-op if a prior exception
+        # unwound mid-forward while its training state was still FORWARD
+        for block in self._pinned_fsdp_blocks:
+            block.set_reshard_after_backward(True, recurse=False)
+            block.set_reshard_after_forward(True, recurse=False)
+            try:
+                block.reshard()
+            finally:
+                block.set_reshard_after_forward(False, recurse=False)
 
     def _reshard_kept_params(self) -> None:
-        # params a forward-only pass left gathered (fsdp_reshard_after_forward="never") are freed once at its end
-        if self.config.parallelism.fsdp_reshard_after_forward != "never":
-            return
-        for module in self.model_parts[0].modules():
-            if isinstance(module, FSDPModule):
-                module.reshard()
+        # params a pass left gathered (fsdp_reshard_after_forward="never" or pinned blocks) are freed at its end
+        if self.config.parallelism.fsdp_reshard_after_forward == "never":
+            for module in self.model_parts[0].modules():
+                if isinstance(module, FSDPModule):
+                    module.reshard()
+        if self._pinned_fsdp_blocks:
+            self._reshard_pinned_blocks()
 
     def zero_grad(self) -> None:
         self.optimizers.zero_grad(set_to_none=True)

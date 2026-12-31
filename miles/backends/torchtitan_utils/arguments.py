@@ -33,6 +33,9 @@ class TorchtitanArgs(FSDPArgs):
     # FSDP all-gathers params once per pass and reduce-scatters grads once per step; each rank holds full
     # bf16 params and fp32 grads for the pass
     titan_fsdp_gather_once: bool = False
+    # keep the first N FSDP transformer blocks unsharded across microbatches of a step (resharded on the last
+    # microbatch and after forward-only passes); gradients still reduce-scatter every microbatch
+    titan_fsdp_pin_layers: int = 0
     # FSDP's gradient reduce dtype: bfloat16 halves the reduce-scatter buffers and bytes
     titan_fsdp_reduce_dtype: str = "float32"
     # static-shape EP dispatch (AllGatherTokenDispatcher): each rank's expert buffer holds this many times its own
@@ -106,6 +109,15 @@ def validate_torchtitan_args(args) -> None:
         raise ValueError(
             f"--titan-fsdp-gather-once would accumulate microbatch gradients in --titan-fsdp-reduce-dtype "
             f"{args.titan_fsdp_reduce_dtype}; use float32 with it"
+        )
+    if args.titan_fsdp_pin_layers < 0:
+        raise ValueError(f"--titan-fsdp-pin-layers {args.titan_fsdp_pin_layers}: expected a value >= 0")
+    if args.titan_fsdp_pin_layers > 0 and args.pipeline_model_parallel_size > 1:
+        raise ValueError("--titan-fsdp-pin-layers does not apply to the pipeline schedule; drop it under PP")
+    if args.titan_fsdp_pin_layers > 0 and args.titan_fsdp_gather_once:
+        raise ValueError(
+            "--titan-fsdp-pin-layers cannot be combined with --titan-fsdp-gather-once, "
+            "which already keeps every FSDP parameter gathered"
         )
     if args.ref_update_interval is not None:
         raise ValueError("--ref-update-interval is not supported by the torchtitan backend")
