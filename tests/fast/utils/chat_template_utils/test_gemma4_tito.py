@@ -149,9 +149,34 @@ _TRUNCATION_FIXTURES: dict[str, tuple[list[dict[str, Any]], dict[str, Any]]] = {
 }
 
 
+_COMPLETE_CALL_BODIES = (
+    'call:get_weather{city:<|"|>Paris<|"|>}',
+    'call:get_date{timezone:<|"|>UTC<|"|>}',
+)
+
+
+def _expected_cut_state(prompt: str, prefix_text: str, *, has_real_calls: bool) -> tuple[str, str, int]:
+    """Independent oracle for ``(cut_kind, closer, completed_calls)`` on ``_TRUNCATION_FIXTURES``."""
+    prompt_opens_think = prompt.rfind("<|channel>") > prompt.rfind("<channel|>")
+    in_think = (prompt_opens_think or "<|channel>" in prefix_text) and "<channel|>" not in prefix_text
+    if in_think:
+        in_inner_call = prefix_text.count("<|tool_call>") > prefix_text.count("<tool_call|>")
+        if in_inner_call:
+            return "tool_call", "<tool_call|><channel|><turn|>", 0
+        return "reasoning", "<channel|><turn|>", 0
+    if not has_real_calls:
+        return "answer", "<turn|>", 0
+    after_think = prefix_text.split("<channel|>", 1)[1] if "<channel|>" in prefix_text else prefix_text
+    completed_calls = sum(body in after_think for body in _COMPLETE_CALL_BODIES)
+    in_call = after_think.count("<|tool_call>") > after_think.count("<tool_call|>")
+    cut_kind = "tool_call" if in_call else "answer"
+    closer = ("<tool_call|>" if in_call else "") + ("<|tool_response>" if completed_calls else "<turn|>")
+    return cut_kind, closer, completed_calls
+
+
 @pytest.mark.parametrize("fixture", list(_TRUNCATION_FIXTURES))
 def test_close_at_every_cut(gemma4_tito, fixture):
-    """Every cut token closes cleanly and merges with zero hard comparator mismatches."""
+    """Every cut token matches the independent closer oracle and merges with zero hard mismatches."""
     messages, assistant = _TRUNCATION_FIXTURES[fixture]
     template_args = gemma4_tito.default_template_args(_TOOLS)
     prompt = gemma4_tito.apply_chat_template(messages, add_generation_prompt=True, template_args=template_args)
@@ -164,16 +189,27 @@ def test_close_at_every_cut(gemma4_tito, fixture):
     sampled = _encode(gemma4_tito, with_turn[len(prompt) :].rstrip())
     start = len(prompt_ids)
     comparator = gemma4_tito.create_comparator()
-    tool_resp_id = gemma4_tito.tokenizer.convert_tokens_to_ids("<|tool_response>")
+    has_real_calls = bool(assistant.get("tool_calls"))
 
     for cut in range(len(sampled)):
         token_ids = prompt_ids + sampled[:cut]
-        closed = token_ids + gemma4_tito.close_truncated_turn(token_ids, start)
+        prefix_text = gemma4_tito.tokenizer.decode(sampled[:cut])
+        expected_cut_kind, expected_closer, completed_calls = _expected_cut_state(
+            prompt, prefix_text, has_real_calls=has_real_calls
+        )
+        closer = gemma4_tito.close_truncated_turn(token_ids, start)
+        assert gemma4_tito.cut_kind(token_ids, start) == expected_cut_kind
+        assert gemma4_tito.tokenizer.decode(closer) == expected_closer
+        closed = token_ids + closer
         assert gemma4_tito.check_turn_structure(closed, (start, len(closed))) == []
 
-        stored = assistant if (closed[-1] == tool_resp_id and assistant.get("tool_calls")) else _assistant("partial")
+        stored = (
+            _assistant(assistant["content"], tool_calls=_CALLS[:completed_calls])
+            if completed_calls
+            else _assistant("partial")
+        )
         old_msgs = messages + [stored]
-        appended = _TOOL_RESULTS[: len(stored["tool_calls"])] if stored.get("tool_calls") else [_NEXT_USER]
+        appended = _TOOL_RESULTS[:completed_calls] if completed_calls else [_NEXT_USER]
         new_msgs = old_msgs + appended
         merged = gemma4_tito.merge_tokens(old_msgs, new_msgs, closed, template_args=template_args)
         assert merged[: len(closed)] == closed
@@ -190,13 +226,13 @@ def test_close_at_every_cut(gemma4_tito, fixture):
         ("<bos><|turn>user\nQ<turn|>\n<|turn>model\n", "<|channel>thought\nWork", "reasoning", "<channel|><turn|>"),
         (
             "<bos><|turn>user\nQ<turn|>\n<|turn>model\n",
-            '<|channel>thought\nOk<channel|><|tool_call>call:get_weather{city:<|"|>Par',
+            '<|channel>thought\nOk<channel|><|tool_call>call:get_weather{city:<|"|>a}b',
             "tool_call",
             "<tool_call|><turn|>",
         ),
         (
             "<bos><|turn>user\nQ<turn|>\n<|turn>model\n",
-            '<|channel>thought\nOk<channel|><|tool_call>call:get_weather{city:<|"|>Paris<|"|>}',
+            '<|channel>thought\nOk<channel|><|tool_call>call:get_weather{city:<|"|>a}b<|"|>}',
             "tool_call",
             "<tool_call|><|tool_response>",
         ),

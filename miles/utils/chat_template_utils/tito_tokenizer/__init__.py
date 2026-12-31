@@ -164,7 +164,7 @@ def get_tito_tokenizer(
     tokenizer: Any,
     tokenizer_type: TITOTokenizerType | str = TITOTokenizerType.DEFAULT,
     chat_template_kwargs: dict[str, Any] | None = None,
-    assistant_start_str: str | None = None,
+    assistant_start_str: str | tuple[str, ...] | None = None,
     allow_stop_token_replace: bool | None = None,
 ) -> TITOTokenizer:
     """Create a ``TITOTokenizer`` instance.
@@ -174,9 +174,9 @@ def get_tito_tokenizer(
         tokenizer_type: Explicit type (string or enum).  Corresponds to the
             ``--tito-model`` CLI argument.
         chat_template_kwargs: Extra kwargs forwarded to ``template.apply_chat_template``.
-        assistant_start_str: Decoded text prefix identifying assistant content
-            segments (e.g. ``"<|im_start|>assistant"``).  Auto-detected from
-            the chat template by default; pass explicitly to override.
+        assistant_start_str: Decoded text prefix (or tuple of prefixes) identifying
+            assistant content segments (e.g. ``"<|im_start|>assistant"``).
+            Auto-detected from the chat template by default; pass explicitly to override.
         allow_stop_token_replace: The run's resolved ``--allow-stop-token-replace``;
             ``None`` keeps the family default.
     """
