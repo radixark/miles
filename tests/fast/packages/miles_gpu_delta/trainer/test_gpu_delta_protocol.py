@@ -1266,6 +1266,176 @@ def test_inexact_expert_scale_cannot_be_published():
         protocol._write_raw_tensors()
 
 
+def test_inplace_snapshot_env_validation(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPU_DELTA_INPLACE_SNAPSHOT", "yes")
+    with pytest.raises(ValueError, match="GPU_DELTA_INPLACE_SNAPSHOT must be 0 or 1"):
+        _setup(tmp_path)
+    monkeypatch.setenv("GPU_DELTA_INPLACE_SNAPSHOT", "1")
+    monkeypatch.setenv("GPU_DELTA_KEEP_HF_BASE", "1")
+    with pytest.raises(ValueError, match="GPU_DELTA_INPLACE_SNAPSHOT=1 requires GPU_DELTA_KEEP_HF_BASE=0"):
+        _setup(tmp_path)
+
+
+def test_inplace_snapshot_overwrites_matrices_without_next_snapshot_and_recovers_from_checkpoint(
+    tmp_path, single_rank, monkeypatch
+):
+    monkeypatch.setenv("GPU_DELTA_KEEP_HF_BASE", "0")
+    monkeypatch.setenv("GPU_DELTA_INPLACE_SNAPSHOT", "1")
+    mat_a_hf = np.array([[1, 2], [3, 4]], dtype=np.uint8)
+    mat_b_hf = np.array([[10, 20, 30], [40, 50, 60]], dtype=np.uint8)
+    raw_hf = np.array([7, 8, 9, 10], dtype=np.uint8)
+    safetensors.numpy.save_file({"mat_a": mat_a_hf, "mat_b": mat_b_hf, "w": raw_hf}, tmp_path / "model.safetensors")
+    (tmp_path / "config.json").write_text('{"architectures": ["DeepseekV3ForCausalLM"], "num_hidden_layers": 1}')
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock)
+    monkeypatch.setattr(torch.cuda, "Stream", Mock)
+    monkeypatch.setattr(torch.cuda, "Event", Mock)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *a: None)
+    monkeypatch.setattr(gpu_delta, "get_data_replica_rank_and_size", lambda *a: (0, 1))
+    monkeypatch.setattr(gpu_delta.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(gpu_delta.dist, "gather_object", lambda shard, shards, **kw: shards.__setitem__(0, shard))
+    monkeypatch.setattr(gpu_delta.gpu_delta_metrics, "activation_metrics", lambda result: {})
+
+    seen_encode_pairs = []
+    slab_releases = []
+
+    class _FakeEncoder:
+        def open_streaming_publisher(self, writer, plan):
+            return None
+
+        def __init__(self, device, codec, frame_bytes):
+            self.device = SimpleNamespace(index=None)
+            self.codec = codec
+            self.frame_bytes = frame_bytes
+            self.stream = Mock()
+            self.finalization_metrics = {}
+
+        def encode_device(self, pairs):
+            seen_encode_pairs.append([(old.clone().numpy(), cur.clone().numpy()) for old, cur in pairs])
+            return _encoded_batch(pairs)
+
+        def finish_device(self, encoded, reuse_host_slab=False):
+            return [
+                ([], b"x", {"encoded_bytes": 1, "decoded_bytes": 1, "frames": []}, changed, metrics)
+                for _, _, changed, metrics in encoded
+            ]
+
+        def take_last_slab(self):
+            return None
+
+        def clear_host_slab(self):
+            slab_releases.append(self.codec)
+
+    monkeypatch.setattr(gpu_delta_encoder, "GpuBatchEncoder", _FakeEncoder)
+    protocol = gpu_delta.UpdateWeightFromGpuDelta(
+        Namespace(
+            hf_checkpoint=str(tmp_path),
+            run_uuid="run",
+            update_weight_transfer_mode="custom",
+            sglang=SimpleNamespace(models=[]),
+            update_weight_disk_dir=str(tmp_path / "delta"),
+            custom_update_weight_post_write_path=None,
+            update_weight_buffer_size=5,
+            update_weight_engine_request_timeout=1,
+            ft_components=["rollout", "weight_update"],
+            pause_generation_mode="retract",
+        )
+    )
+    protocol.get_export_plan()
+    protocol.is_sender = True
+    events = []
+    protocol.rollout_engines = [_Engine(protocol, events, 0), _Engine(protocol, events, 1)]
+    protocol._engine_cell_ids = ("cell-0", "cell-1")
+    protocol.cell_updaters_of_cell_id = gpu_delta.create_rollout_cell_updaters(
+        protocol.args, protocol.rollout_engines, ["cell-0", "cell-1"]
+    )
+    protocol.connect(
+        protocol.rollout_engines,
+        [1, 1],
+        [0, 1],
+        ["cell-0", "cell-1"],
+        _PARALLEL_STATE,
+        gpu_delta.UpdateWeightFromGpuDelta.required_placement,
+        None,
+    )
+
+    def init_buckets(materialize):
+        assert materialize
+        yield [
+            ("mat_a", torch.from_numpy(mat_a_hf)),
+            ("mat_b", torch.from_numpy(mat_b_hf)),
+            ("w", torch.from_numpy(raw_hf)),
+        ]
+
+    async def activate(clients, cohort, publication, weight_version=None, **options):
+        return _activation_result(cohort)
+
+    monkeypatch.setattr(gpu_delta.gpu_delta_session, "activate_publication", activate)
+
+    # Step 1: mat_a (4B) and mat_b (6B) form two batches under limit=5; both overwrite _snapshot in-place.
+    step1_a = mat_a_hf + 5
+    step1_b = mat_b_hf + 3
+    step1_w = raw_hf + 2
+    assert protocol.begin_sync(1, init_buckets)
+    protocol.send_bucket([("mat_a", torch.from_numpy(step1_a)), ("mat_b", torch.from_numpy(step1_b))])
+    protocol.send_bucket([("w", torch.from_numpy(step1_w))])
+    protocol.after_base_weights()
+    assert set(protocol._next_snapshot) == {"w"}
+    assert not protocol._ephemeral_staging
+    assert len(slab_releases) == 1
+    # Encoder saw original HF bytes vs step 1 target, then _snapshot was overwritten in place.
+    np.testing.assert_array_equal(seen_encode_pairs[0][0][0], mat_a_hf.reshape(-1))
+    np.testing.assert_array_equal(seen_encode_pairs[0][0][1], step1_a.reshape(-1))
+    np.testing.assert_array_equal(seen_encode_pairs[1][0][0], mat_b_hf.reshape(-1))
+    np.testing.assert_array_equal(seen_encode_pairs[1][0][1], step1_b.reshape(-1))
+    np.testing.assert_array_equal(protocol._snapshot["mat_a"].numpy(), step1_a.reshape(-1))
+    np.testing.assert_array_equal(protocol._snapshot["mat_b"].numpy(), step1_b.reshape(-1))
+    protocol.finalize(1)
+    np.testing.assert_array_equal(protocol._snapshot["w"].numpy(), step1_w)
+
+    # Step 2 with a replaced engine: recovery must XOR against disk HF checkpoint, not overwritten _snapshot.
+    protocol.rollout_engines[1].index = 2
+    protocol.rollout_engines[0].stream_id = protocol._stream_id
+    protocol.rollout_engines[0].delta_version = 1
+    protocol.connect(
+        protocol.rollout_engines,
+        [1, 1],
+        [0, 1],
+        ["cell-0", "cell-1"],
+        _PARALLEL_STATE,
+        gpu_delta.UpdateWeightFromGpuDelta.required_placement,
+        None,
+    )
+    step2_a = mat_a_hf + 11
+    step2_b = mat_b_hf + 7
+    step2_w = raw_hf + 4
+    seen_encode_pairs.clear()
+    assert protocol.begin_sync(2, init_buckets)
+    protocol.send_bucket([("mat_b", torch.from_numpy(step2_b))])
+    protocol.send_bucket([("mat_a", torch.from_numpy(step2_a)), ("w", torch.from_numpy(step2_w))])
+    protocol.after_base_weights()
+    assert set(protocol._next_snapshot) == {"w"}
+    assert len(slab_releases) == 2
+    # Step 2 ordinary delta used step 1 as baseline.
+    np.testing.assert_array_equal(seen_encode_pairs[0][0][0], step1_b.reshape(-1))
+    np.testing.assert_array_equal(seen_encode_pairs[0][0][1], step2_b.reshape(-1))
+    np.testing.assert_array_equal(seen_encode_pairs[1][0][0], step1_a.reshape(-1))
+    np.testing.assert_array_equal(seen_encode_pairs[1][0][1], step2_a.reshape(-1))
+
+    seen_encode_pairs.clear()
+    protocol.finalize(2)
+    # Recovery inside finalize() XORed step 2 targets (including new raw tensor w!) against disk HF checkpoint.
+    np.testing.assert_array_equal(seen_encode_pairs[0][0][0], mat_a_hf.reshape(-1))
+    np.testing.assert_array_equal(seen_encode_pairs[0][0][1], step2_a.reshape(-1))
+    np.testing.assert_array_equal(seen_encode_pairs[1][0][0], mat_b_hf.reshape(-1))
+    np.testing.assert_array_equal(seen_encode_pairs[1][0][1], step2_b.reshape(-1))
+    assert protocol._recovery_payload.raw["w"] == bytes(int(b) ^ int(t) for b, t in zip(raw_hf, step2_w, strict=True))
+    assert set(protocol._next_snapshot) == {"w"}
+    np.testing.assert_array_equal(protocol._snapshot["w"].numpy(), step2_w)
+
+
 def test_dsv41_release_delta_still_attempts_reverse_on_measurement_failure(monkeypatch):
     """If logprobs measurement fails after forward activation, reverse activation must still run."""
     import asyncio
@@ -1299,3 +1469,180 @@ def test_dsv41_release_delta_still_attempts_reverse_on_measurement_failure(monke
     with pytest.raises(RuntimeError, match="measurement failed"):
         asyncio.run(mod._apply_measure_and_reverse(object(), object(), object(), report))
     assert calls == [("activate", False), ("logprobs",), ("activate", True), ("clear",)]
+
+
+def test_inplace_snapshot_bounds_incomplete_staging_on_reordered_partial_batches(monkeypatch):
+    """Interleaved partial batches must not grow ephemeral staging past the batch buffer limit."""
+    protocol = object.__new__(gpu_delta.UpdateWeightFromGpuDelta)
+    protocol.args = Namespace(update_weight_buffer_size=8)
+    protocol._inplace_snapshot = True
+    protocol._error = None
+    protocol._kimi_k3_linear_num_heads = None
+    protocol._direct_gpu = {}
+    protocol._direct_gpu_bytes = 0
+    protocol._ephemeral_staging = {}
+    protocol._ephemeral_staging_bytes = 0
+    protocol._next_snapshot = {}
+    protocol._encoding_jobs = []
+    protocol._gpu_batch_names = [[f"b{i}_a", f"b{i}_b"] for i in range(10)]
+    protocol._batch_by_name = {name: idx for idx, names in enumerate(protocol._gpu_batch_names) for name in names}
+    protocol._batch_remaining = [2] * 10
+    protocol._snapshot = {
+        name: torch.zeros(4, dtype=torch.uint8) for names in protocol._gpu_batch_names for name in names
+    }
+    protocol._plan = {
+        name: {"name": name, "dtype": "U8", "shape": [4], "encoding": "xor_bytes"} for name in protocol._snapshot
+    }
+    protocol._seen = set()
+    protocol._capturing = False
+    protocol._encoder_pool = None
+    protocol._raw_pool = None
+
+    class _NoopStream:
+        def wait_stream(self, _other):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+    protocol._staging_stream = _NoopStream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _NoopStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: s)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _s: None)
+    orig_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: orig_empty(*a, **kw))
+
+    for i in range(10):
+        protocol.send_bucket([(f"b{i}_a", torch.full((4,), i, dtype=torch.uint8))])
+        if protocol._error is not None:
+            break
+    assert isinstance(protocol._error, ValueError)
+    assert "incomplete staging exceeded" in str(protocol._error)
+    assert protocol._direct_gpu_bytes + protocol._ephemeral_staging_bytes <= 8
+
+
+def test_inplace_snapshot_enqueues_completed_batch_mid_bucket_before_charging_next(monkeypatch):
+    """In-order export whose bucket spans two encoder batches must enqueue batch 0 before charging batch 1."""
+    protocol = object.__new__(gpu_delta.UpdateWeightFromGpuDelta)
+    protocol.args = Namespace(update_weight_buffer_size=28)
+    protocol._inplace_snapshot = True
+    protocol._error = None
+    protocol._kimi_k3_linear_num_heads = None
+    protocol._direct_gpu = {}
+    protocol._direct_gpu_bytes = 0
+    protocol._ephemeral_staging = {}
+    protocol._ephemeral_staging_bytes = 0
+    protocol._next_snapshot = {}
+    protocol._encoding_jobs = []
+    protocol._gpu_batch_names = [["a", "b", "c"], ["d", "e", "f"]]
+    protocol._batch_by_name = {name: idx for idx, names in enumerate(protocol._gpu_batch_names) for name in names}
+    protocol._batch_remaining = [3, 3]
+    protocol._snapshot = {
+        "norm": torch.zeros(6, dtype=torch.uint8),
+        **{name: torch.zeros(8, dtype=torch.uint8) for name in ("a", "b", "c", "d", "e", "f")},
+    }
+    protocol._plan = {
+        "norm": {"name": "norm", "dtype": "BF16", "shape": [3], "encoding": "raw"},
+        **{
+            name: {"name": name, "dtype": "BF16", "shape": [2, 2], "encoding": "bitcomp_zstd"}
+            for name in ("a", "b", "c", "d", "e", "f")
+        },
+    }
+    protocol._seen = set()
+    protocol._capturing = False
+    protocol._raw_pool = None
+    protocol._streaming_publisher = None
+    protocol._inplace_d2h_stream = None
+
+    events = []
+
+    class _TrackedStream:
+        def __init__(self, label):
+            self.label = label
+
+        def wait_stream(self, other):
+            events.append(("wait_stream", self.label, other.label))
+
+        def wait_event(self, ev):
+            assert ev.recorded
+            events.append(("wait_event", self.label, ev.stream_label))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+    class _TrackedEvent:
+        def __init__(self):
+            self.recorded = False
+            self.stream_label = None
+
+        def record(self, stream):
+            self.recorded = True
+            self.stream_label = stream.label
+            events.append(("record_event", stream.label))
+
+    caller_stream = _TrackedStream("caller")
+    staging_stream = _TrackedStream("staging")
+    encoder_stream = _TrackedStream("encoder")
+    protocol._staging_stream = staging_stream
+
+    encoded_batches = []
+
+    def fake_encode(tensors):
+        encoded_batches.append([cur.clone() for _old, cur in tensors])
+        events.append(("encode", len(tensors)))
+        return _encoded_batch(tensors)
+
+    protocol._gpu_encoder = Mock(stream=encoder_stream, encode_device=Mock(side_effect=fake_encode))
+
+    class _InlinePool:
+        def submit(self, fn, *args):
+            result = fn(*args)
+            fut = Mock()
+            fut.done.return_value = True
+            fut.result.return_value = result
+            return fut
+
+        def shutdown(self, wait=False):
+            pass
+
+    protocol._encoder_pool = _InlinePool()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: caller_stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: s)
+    monkeypatch.setattr(torch.cuda, "Event", _TrackedEvent)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _s: None)
+    orig_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: orig_empty(*a, **kw))
+
+    def bf16_matrix(val):
+        return torch.full((2, 2), val, dtype=torch.bfloat16)
+
+    protocol.send_bucket(
+        [("norm", torch.full((3,), 1.0, dtype=torch.bfloat16)), ("a", bf16_matrix(2.0)), ("b", bf16_matrix(3.0))]
+    )
+    assert protocol._error is None
+    assert len(protocol._encoding_jobs) == 0
+
+    # Bucket 2 completes batch 0 at "c" (24B <= 28B) and then stages "d", "e" (16B <= 28B) without exceeding 28B.
+    protocol.send_bucket([("c", bf16_matrix(4.0)), ("d", bf16_matrix(5.0)), ("e", bf16_matrix(6.0))])
+    assert protocol._error is None
+    assert len(protocol._encoding_jobs) == 1
+
+    protocol.send_bucket([("f", bf16_matrix(7.0))])
+    assert protocol._error is None
+    assert len(protocol._encoding_jobs) == 2
+    assert protocol._direct_gpu_bytes == 0
+    assert protocol._ephemeral_staging_bytes == 0
+    assert len(encoded_batches) == 2
+    # Every encode must be preceded by a staging wait_stream + record_event -> encoder wait_event.
+    assert events.count(("record_event", "staging")) == 2
+    assert events.count(("wait_event", "encoder", "staging")) == 2
+    for name, expected_val in [("a", 2.0), ("b", 3.0), ("c", 4.0)]:
+        assert torch.equal(protocol._snapshot[name], bf16_matrix(expected_val).reshape(-1).view(torch.uint8))
+    for name, expected_val in [("d", 5.0), ("e", 6.0), ("f", 7.0)]:
+        assert torch.equal(protocol._snapshot[name], bf16_matrix(expected_val).reshape(-1).view(torch.uint8))
