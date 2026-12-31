@@ -33,6 +33,7 @@ def _make_args(*, use_support_replay: bool) -> Namespace:
         trainer_model_id=0,
         log_multi_turn=False,
         log_correct_samples=False,
+        use_kl_loss=False,
     )
 
 
@@ -74,7 +75,6 @@ def test_selected_token_logprobs_renormalizes_over_sampling_mask(native_single_r
         masks.append(RolloutSamplingMask(ids=torch.cat(ids_parts), offsets=torch.tensor(offsets, dtype=torch.int64)))
 
     args = _make_args(use_support_replay=True)
-    args.use_kl_loss = False
     result = get_log_probs_and_entropy(
         SelectedTokenLogProbs(selected=selected, entropy=torch.zeros(1, total_tokens)),
         args=args,
