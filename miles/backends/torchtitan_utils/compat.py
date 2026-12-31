@@ -104,10 +104,10 @@ def install_simple_fsdp() -> None:
             )
         if training.mixed_precision_reduce != training.mixed_precision_param:
             # torchtitan's SimpleFSDP skips ctx.set_output_grad_dtype under Dynamo (simple_fsdp.py:356-358),
-            # so gradients inside compiled blocks round to param_dtype before reduction.
+            # so gradients inside compiled blocks enter backward in param_dtype before reduction.
             logger.warning(
                 "MILES_TPU_SIMPLE_FSDP=1 with mixed_precision_reduce=%s != mixed_precision_param=%s: "
-                "under torch.compile, gradients round to %s on entry before reduction to %s",
+                "under torch.compile, gradients enter backward in %s before reduction to %s",
                 training.mixed_precision_reduce,
                 training.mixed_precision_param,
                 training.mixed_precision_param,
