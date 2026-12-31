@@ -191,7 +191,9 @@ def _can_fast_cast_all_gather(fsdp_params: list[FSDPParam]) -> bool:
         p.param_dtype == first_dtype
         and not p.offload_to_cpu
         and p.sharded_state in (ShardedState.SHARDED, ShardedState.SHARDED_POST_FORWARD)
-        and not hasattr(p._sharded_local_tensor, "fsdp_pre_all_gather")
+        and not hasattr(
+            p._sharded_local_tensor, "fsdp_pre_all_gather"
+        )  # config-access-exempt: optional FSDP2 tensor-subclass hook matching _fsdp_collectives
         for p in fsdp_params
     )
 
