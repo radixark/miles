@@ -49,7 +49,7 @@ at 2026-08-04 or later.
 asserts them at launch):
 
 ```bash
-pip install openenv daytona fastmcp
+pip install openenv 'daytona>=2.20,<3' fastmcp
 pip install --no-build-isolation --no-deps -e $OPENENV_ROOT/envs/tbench2_env
 ```
 
@@ -64,16 +64,20 @@ install into `site-packages` carries neither.
 **terminal-bench-2 checkout** — task definitions; each `task.toml` names the
 official `docker_image`. Point `OPENENV_TB2_TASKS_DIR` at it.
 
-**Daytona** org with quota for `--async-max-concurrent-samples` concurrent
-sandboxes (128 in the reference config; each 2 vCPU / 4 GiB / 10 GiB). Keep
-the credential in a file outside git:
+**Daytona** organization whose
+[concurrent-sandbox limit](https://www.daytona.com/docs/limits#organization-limits)
+covers `--async-max-concurrent-samples` (128 in the reference config, more than
+the Starter plan allows). Each sandbox has the size its task declares: 1 core /
+2 GiB / 10 GiB for most, 4 cores / 8 GiB / 10 GiB at most. Keep the credential in
+a file outside git:
 
 ```bash
 printf 'export DAYTONA_API_KEY=dtn_...\n' > ~/.daytona_env && chmod 600 ~/.daytona_env
 ```
 
-Images are built per task and cached by definition hash (first episode of a
-task ~10 min, repeats ~1 min).
+Images are built per task and found again by their definition: the first episode
+of a task waits for the build (17 to 84 s across the suite), repeats only for
+the env server to start (about 10 s).
 
 **Model and data** under `--model-dir` / `--data-dir`:
 

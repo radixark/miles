@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Protocol
 
 import openenv_sandbox_common as sandbox_common
-from miles.rollout.agentic.credentials import PROVIDER_CREDENTIALS, provision_provider
+from miles.rollout.agentic.credentials import PROVIDER_CREDENTIALS, preflight_daytona_v2, provision_provider
 
 
 class LaunchArgs(Protocol):
@@ -203,6 +203,8 @@ def apply_optional_env_vars(env: dict[str, str], args: LaunchArgs) -> None:
         provision_provider(
             env, spec, arg_path=getattr(args, spec["arg_attr"], "") or ""
         )  # config-access-exempt: provider registry selects credential fields; launchers may instead use environment credentials
+        if backend == "daytona":
+            preflight_daytona_v2()
         # Preflight the env package the recipe bakes into each task image —
         # shared by every sandbox backend. The import check catches a missing
         # install; the source probe catches an install that imports fine but

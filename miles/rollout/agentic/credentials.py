@@ -26,6 +26,13 @@ import importlib.metadata
 import os
 from pathlib import Path
 
+# The SDK for recipes that call Daytona's v2 API: 2.20 is the first release that
+# handles sandbox starts queued for capacity. Not the registry entry's
+# sdk_min_version, because Harbor launches read that entry too, and the Harbor
+# branch its recipes pin calls the v0 API through the 0.x SDK.
+_DAYTONA_V2_MIN_VERSION = "2.20"
+_DAYTONA_V2_INSTALL = f"pip install 'daytona>={_DAYTONA_V2_MIN_VERSION},<3'"
+
 PROVIDER_CREDENTIALS = {
     "daytona": {
         "provider": "Daytona",
@@ -35,7 +42,7 @@ PROVIDER_CREDENTIALS = {
         "default_path": "~/.config/daytona/api_key",
         "provision_hint": "mkdir -p ~/.config/daytona && echo dtn_... > ~/.config/daytona/api_key",
         "sdk": "daytona",
-        "sdk_hint": "pip install daytona (or pip install -e '<OpenEnv>/envs/tbench2_env[daytona]')",
+        "sdk_hint": f"{_DAYTONA_V2_INSTALL} (with Harbor instead: harbor[daytona] and 'daytona<1')",
         "forward": (),
         "target": None,
     },
@@ -224,6 +231,11 @@ def preflight_sdk(module: str, install_hint: str, min_version: str | None = None
         return
     if _version_tuple(installed) < _version_tuple(min_version):
         raise RuntimeError(f"this sandbox mode needs {module}>={min_version} (installed: {installed}): {install_hint}")
+
+
+def preflight_daytona_v2() -> None:
+    """Preflight the Daytona SDK for a recipe that calls Daytona's v2 API."""
+    preflight_sdk("daytona", _DAYTONA_V2_INSTALL, _DAYTONA_V2_MIN_VERSION)
 
 
 def _version_tuple(version: str) -> tuple[int, ...]:

@@ -25,6 +25,7 @@ from typing import Literal
 
 import typer
 
+from miles.rollout.agentic.credentials import preflight_daytona_v2
 from miles.utils.external_utils import command_utils
 
 app = typer.Typer()
@@ -114,10 +115,11 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
 
 def _assert_openenv_deps():
     """Fail at launch, not 20 minutes later inside a Ray actor."""
-    for mod in ("openenv", "tbench2_env", "daytona", "fastmcp"):
+    for mod in ("openenv", "tbench2_env", "fastmcp"):
         assert (
             importlib.util.find_spec(mod) is not None
         ), f"{mod} is not installed in this container; see README.md prerequisites"
+    preflight_daytona_v2()
 
 
 def _execute_train(args: ScriptArgs):
