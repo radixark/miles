@@ -1036,8 +1036,20 @@ def _state(dist_stub, meshes: dict[str, int], world: int | None = None, **kwargs
 def test_context_parallelism_stays_inside_the_trainer_and_absent_axes_are_trivial(dist_stub):
     state = _state(dist_stub, {"dp": 4, "loss": 8, "cp": 2})
     assert (state.intra_dp.size, state.intra_dp_cp.size, state.cp.size) == (4, 4, 1)
+    assert state.backend_cp_rank == 0
+    assert state.is_metrics_rank is True
     for axis in (state.tp, state.pp, state.ep, state.etp, state.indep_dp):
         assert (axis.size, axis.rank) == (1, 0)
+
+
+@pytest.mark.parametrize("cp_rank", [0, 1], ids=["cp_rank0", "cp_rank1"])
+def test_create_titan_parallel_state_records_backend_cp_rank_for_metrics_selection(dist_stub, cp_rank):
+    """Non-zero backend CP peers share DP rank 0, so `is_metrics_rank` must exclude them."""
+    with patch.object(tp.dist, "get_rank", lambda group=None: cp_rank if group == "pg(size=2)" else 0):
+        state = _state(dist_stub, {"dp": 4, "loss": 8, "cp": 2})
+    assert state.cp.rank == 0
+    assert state.backend_cp_rank == cp_rank
+    assert state.is_metrics_rank is (cp_rank == 0)
 
 
 def test_every_absent_axis_shares_one_collectively_built_singleton_group(dist_stub):

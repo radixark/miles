@@ -50,6 +50,8 @@ class ParallelState:
     meshes: dict[str, DeviceMesh] = field(default_factory=dict)
     cp_comm_type: str | list[str] | tuple[str, ...] | None = None
     is_pp_last_stage: bool = True
+    # rank on a backend-internal CP mesh when Miles keeps cp trivial
+    backend_cp_rank: int = 0
     vpp_size: int | None = 1
     microbatch_group_size_per_vp_stage: int | None = None
 
@@ -87,7 +89,12 @@ class ParallelState:
 
     @property
     def is_metrics_rank(self) -> bool:
-        return self.effective_dp_cp.rank == 0 and self.tp.rank == 0 and self.is_pp_last_stage
+        return (
+            self.effective_dp_cp.rank == 0
+            and self.tp.rank == 0
+            and self.is_pp_last_stage
+            and self.backend_cp_rank == 0
+        )
 
     @property
     def is_ulysses_cp(self) -> bool:

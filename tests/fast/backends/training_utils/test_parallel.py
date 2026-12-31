@@ -179,3 +179,35 @@ class TestTrainParallelConfig:
         assert config.cp_size == 2
         assert not config.independent_dp
         assert not config.supports_precomputed_schedule
+
+
+class TestIsMetricsRank:
+    @pytest.mark.parametrize(
+        ("dp_rank", "tp_rank", "is_pp_last_stage", "backend_cp_rank", "expected"),
+        [
+            (0, 0, True, 0, True),
+            (1, 0, True, 0, False),
+            (0, 1, True, 0, False),
+            (0, 0, False, 0, False),
+            (0, 0, True, 1, False),
+        ],
+        ids=["primary", "nonzero_dp", "nonzero_tp", "not_pp_last", "nonzero_backend_cp"],
+    )
+    def test_requires_primary_position_on_every_parallel_axis(
+        self,
+        dp_rank: int,
+        tp_rank: int,
+        is_pp_last_stage: bool,
+        backend_cp_rank: int,
+        expected: bool,
+    ) -> None:
+        """Only rank 0 across DP/CP, TP, backend CP, and the last PP stage emits metrics."""
+        state = _parallel_state(
+            intra_dp=GroupInfo(rank=dp_rank, size=2, group=None),
+            indep_dp=GroupInfo(rank=0, size=1, group=None),
+        )
+        state.tp = GroupInfo(rank=tp_rank, size=2, group=None)
+        state.is_pp_last_stage = is_pp_last_stage
+        state.backend_cp_rank = backend_cp_rank
+
+        assert state.is_metrics_rank is expected
