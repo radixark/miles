@@ -164,17 +164,19 @@ class HostMapping:
         self.capacity = len(mapping)
         self.view = memoryview(mapping)
         self.registered = False
+        self.pin_attempted = False
 
     def pin(self):
         """Register the existing CPU mapping once, without replacing its views."""
-        if not self.registered:
+        if not self.pin_attempted:
+            self.pin_attempted = True
             self.driver = driver = _driver()
             self.context = _check(driver.cuCtxGetCurrent(), "cuCtxGetCurrent")
             self.address = ctypes.addressof(ctypes.c_ubyte.from_buffer(self.mapping))
-            _check(
-                driver.cuMemHostRegister(self.address, self.capacity, 0),
-                "cuMemHostRegister",
-            )
+            code = driver.cuMemHostRegister(self.address, self.capacity, 0)[0]
+            if code:
+                logger.warning("cuMemHostRegister failed (CUDA %s): H2D reads of this mapping stay pageable", code)
+                return
             self.registered = True
 
     def close(self):
