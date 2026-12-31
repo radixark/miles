@@ -147,7 +147,7 @@ class MilesRouterBackend(RouterBackend):
 
 class DynamoRouterBackend(RouterBackend):
     kind = RouterKind.DYNAMO
-    features = RouterFeatures(pd_disaggregation=False, routing_key_header=None)
+    features = RouterFeatures(pd_disaggregation=True, routing_key_header=None)
 
     def _router_routes_by_key(self, model_cfg: "ModelConfig | None") -> bool:
         return False
