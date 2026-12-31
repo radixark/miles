@@ -67,10 +67,9 @@ python scripts/run_qwen3_4b_dynamo.py --layout pd --num-rollout 5 \
   --extra-args="--rollout-max-response-len 2048"
 ```
 
-## Supported features
+## Current limitations
 
-* Use one model with Miles-managed SGLang engines and the standard
-  [single-turn or multi-turn generate function](/user-guide/generate-endpoint).
+* Each job supports one rollout model. Miles must launch the SGLang engines.
 * Colocation and PD require synchronous training. PD requires dedicated
   rollout GPUs.
 * Session servers, dedicated evaluation engines, and evaluation snapshots
