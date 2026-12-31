@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.ci.ci_policy import REGULAR_CADENCE, resolve_policy
+from tests.ci.ci_policy import NIGHTLY_CADENCE, REGULAR_CADENCE, WEEKLY_CADENCE, resolve_policy
 from tests.ci.ci_register import CIRegistry, HWBackend, register_cpu_ci
 from tests.ci.hardware import CUDA_STAGES
 from tests.ci.stage_selection import PR_GPU_STAGES, ChangedFile, read_changed_files, select_skipped_gpu_stages
@@ -66,13 +66,14 @@ def _select(
     registrations: list[CIRegistry],
     *,
     raw_labels: tuple[str, ...] = ("run-ci-precision",),
+    cadence: str = REGULAR_CADENCE,
     event_name: str = "pull_request",
 ) -> tuple[str, ...]:
     return select_skipped_gpu_stages(
         event_name=event_name,
         changed_files=changed_files,
         registrations=registrations,
-        run_policy=resolve_policy(REGULAR_CADENCE, set(raw_labels)),
+        run_policy=resolve_policy(cadence, set(raw_labels)),
         raw_labels=raw_labels,
     )
 
@@ -141,14 +142,22 @@ def test_domain_label_adds_only_stages_with_matching_tests():
     assert skipped == PR_GPU_STAGES - {"stage-c-8-gpu-h100"}
 
 
-def test_broad_scope_adds_every_runnable_stage():
+@pytest.mark.parametrize(
+    ("label", "cadence"),
+    [
+        ("run-ci-all", REGULAR_CADENCE),
+        ("run-mode-nightly", NIGHTLY_CADENCE),
+        ("run-mode-weekly", WEEKLY_CADENCE),
+    ],
+)
+def test_broad_scope_adds_every_runnable_stage(label, cadence):
     registrations = [
         _registration("tests/fast-gpu/test_precision.py", "stage-b-2-gpu-h200"),
         _registration("tests/e2e/test_megatron.py", "stage-c-8-gpu-h100", labels=["megatron"]),
     ]
     changed_files = (ChangedFile("M", ("docs/index.md",)),)
 
-    skipped = set(_select(changed_files, registrations, raw_labels=("run-ci-all",)))
+    skipped = set(_select(changed_files, registrations, raw_labels=(label,), cadence=cadence))
 
     assert skipped == PR_GPU_STAGES - {"stage-b-2-gpu-h200", "stage-c-8-gpu-h100"}
 

@@ -10,7 +10,7 @@ A label is a GitHub PR label that changes what CI runs or how it fails. Three ki
 | Dispatch label | `run-on-blackwell` | selects which GPU generation runs them |
 | Cluster-backend label | `run-on-kubernetes`, `run-on-ray` | picks the cluster backend of the stages that can run either: Kubernetes without one, both with both |
 | Scope label | `run-ci-image` | run every enabled tag except `long`, `ft-short`, and `ft-long` |
-| Mode label | `run-mode-nightly`, `run-mode-weekly` | run the PR as nightly or weekly does: that [cadence](#cadence-eligibility), its scope, and fast-fail disabled; without one the run is regular |
+| Mode label | `run-mode-nightly`, `run-mode-weekly` | run the PR as nightly or weekly does: that [cadence](#cadence-eligibility), its scope, fast-fail disabled, and [metric baselines written](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes); without one the run is regular |
 | Scope label | `run-ci-all` | run every enabled tag |
 | Behavior label | `bypass-fastfail` | opt out of CUDA cross-stage gating and within-suite stopping |
 | Behavior label | `rebuild-ci-image` | force a rebuild of an eligible PR image (one whose inputs differ from the base), also on a PR that selects no CUDA or ROCm tests; does not select tests; every run rebuilds until the label is removed (see [Docker build](/developer/ci/02-docker-build)) |
@@ -125,7 +125,7 @@ An explicit file request is the selection: domain labels and the test's `mode` d
 
 The dispatched workflow and its reusable workflows come from the reviewed default-branch commit. A trusted resolver reads the separately checked-out PR snapshot without importing it and maps the requested registration to a fixed CPU/CUDA/ROCm suite, runner, image, and timeout. Workflow orchestration and the resolver remain on the default branch; the execution job checks out that same exact SHA, so the test and the CUDA or ROCm harness come from the PR snapshot.
 
-CPU runs use bounded `pytest`. CUDA and ROCm runs use the snapshot's `run_suite.py --test-file` harness on the resolved suite, which applies the per-file timeout to the test as in stage runs; a snapshot whose `run_suite.py` predates `--test-file` must merge the default branch first. Both GPU backends use the existing `release` cadence to admit every label and nightly registration without writing baselines; `--test-file` restricts execution to the requested file.
+CPU runs use bounded `pytest`. CUDA and ROCm runs use the snapshot's `run_suite.py --test-file` harness on the resolved suite, which applies the per-file timeout to the test as in stage runs; a snapshot whose `run_suite.py` predates `--test-file` must merge the default branch first. Both GPU backends use the existing `release` cadence to admit every label and mode without writing baselines; `--test-file` restricts execution to the requested file.
 
 For ROCm, the reviewed workflow revision supplies the Spur launcher and the exact PR checkout supplies the code inside the container. Fork-head file runs withhold `HF_TOKEN` and `WANDB_API_KEY` before submission. The ROCm file timeout budget reserves 15 minutes of the 3-hour Spur job for setup. The resolver reports an over-budget file before runner allocation.
 
@@ -279,7 +279,7 @@ The `bypass-fastfail` PR label disables CUDA cross-stage gating and within-suite
 
 The ROCm workflow has no CPU cross-stage gate, so `bypass-fastfail` changes only its within-stage behavior.
 
-A resolved nightly, weekly, or release cadence applies the same bypass. For nightly this applies equally whether the cadence came from the `run-mode-nightly` label or the explicitly mapped nightly cron; release comes from the called workflow's explicit override. Local `--nightly` applies the same nightly selection and within-stage behavior; cross-stage gating does not exist in a local invocation.
+A resolved nightly, weekly, or release cadence applies the same bypass. For nightly and weekly this applies equally whether the cadence came from a `run-mode-*` label or an explicitly mapped cron; release comes from the called workflow's explicit override. Local `--nightly` applies the same nightly selection and within-stage behavior; cross-stage gating does not exist in a local invocation.
 
 These cross-stage exceptions apply to CUDA stages; [Stage B CPU still requires Stage A success](/developer/ci/platforms/cuda#gates).
 

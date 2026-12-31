@@ -1,10 +1,10 @@
 """A file's nightly ROCm registration asks for as many GPUs as its CUDA stage.
 
-A ``mode="nightly"`` or ``mode="weekly"`` ROCm registration names ``stage-c-<N>-gpu-mi350``, where
-``<N>`` is the GPU count the test needs, as in a CUDA stage name. When a file
-registered for both moves its CUDA registration to a stage with a different GPU
-count, ``<N>`` moves with it in the same commit, so the nightly gives the test
-the GPUs its CUDA stage does. A new test needs no ROCm registration, and regular
+A ``mode="nightly"`` or ``mode="weekly"`` ROCm registration names
+``stage-c-<N>-gpu-mi350``, where ``<N>`` is the GPU count the test needs, as in a
+CUDA stage name. When a file registered for both moves its CUDA registration to a
+stage with a different GPU count, ``<N>`` moves with it in the same commit, so the
+scheduled run gives the test the GPUs its CUDA stage does. A new test needs no ROCm registration, and regular
 ROCm PR-stage registrations are out of scope.
 """
 
