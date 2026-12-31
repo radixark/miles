@@ -374,12 +374,19 @@ def test_attention_runs_its_adapters_without_sequence_parallel():
     assert model.dense.lora_fc2_adapter.down_B._lora_grad_sum_group == "tp"
 
 
-def test_expert_grad_flags():
-    """EP-replicated partials are summed by reduce_marked_lora_grads; expert params skip the DP all-reduce."""
+@pytest.mark.parametrize("ep_rank", [0, 1])
+def test_expert_grad_flags(monkeypatch, ep_rank):
+    """EP-replicated partials are summed by reduce_marked_lora_grads and counted only on EP rank 0."""
+    from megatron.core import parallel_state
+
+    monkeypatch.setattr(parallel_state, "get_expert_model_parallel_rank", lambda: ep_rank)
     experts = _model().moe.experts
-    assert experts.lora_fc1_adapter.w1_A._lora_grad_sum_group == "ep"
-    assert experts.lora_fc2_adapter.w2_B._lora_grad_sum_group == "ep"
-    assert experts.lora_fc1_adapter.w1_B.allreduce is False
+    for param in (experts.lora_fc1_adapter.w1_A, experts.lora_fc1_adapter.w3_A, experts.lora_fc2_adapter.w2_B):
+        assert param._lora_grad_sum_group == "ep"
+        assert param.shared is (ep_rank != 0)
+    for param in (experts.lora_fc1_adapter.w1_B, experts.lora_fc1_adapter.w3_B, experts.lora_fc2_adapter.w2_A):
+        assert param.allreduce is False
+        assert not getattr(param, "shared", False)
 
 
 def test_mxfp4_uint8_expert_hosts_preserve_allreduce_flag():
@@ -453,13 +460,17 @@ def test_kda_o_proj_delta_stays_a_partial_sum(monkeypatch):
     torch.testing.assert_close(output, inputs @ (weight + scale * lora_b @ lora_a).t())
 
 
-def test_slots_wrap_every_dense_host_and_leave_the_grouped_experts_outside():
-    """The specs' own attach builds slot modules; the grouped experts have none, which a multi-LoRA attach refuses."""
+def test_slots_wrap_dense_shared_and_routed_expert_hosts(monkeypatch):
+    """The specs' own attach builds slot modules for dense, shared-expert, and grouped routed-expert hosts."""
+    from miles.backends.megatron_utils.lora.native.spec import moe as moe_spec
+
+    routed = []
+    monkeypatch.setattr(moe_spec, "install_expert_slot_routing", lambda mlp, ref: routed.append((mlp, ref)))
     model = _model(num_slots=3)
 
     multi_adapters = list(iter_multi_lora_adapters([model]))
     assert {len(multi_adapter.adapters) for multi_adapter in multi_adapters} == {3}
     blocks = {name.rsplit(".", 1)[0] for name, module in model.named_modules() if module in multi_adapters}
-    assert {"mla", "dense", "moe.shared_experts"} <= blocks, blocks
-    with pytest.raises(AssertionError, match="sit outside the slots"):
-        assert_every_adapter_slotted([model])
+    assert {"mla", "dense", "moe.shared_experts", "moe.experts"} <= blocks, blocks
+    assert routed == [(model.moe, model.moe.experts.lora_fc1_adapter)]
+    assert_every_adapter_slotted([model])

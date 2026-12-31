@@ -67,6 +67,8 @@ def _group_info(
 def create_titan_parallel_state(parallelism: "ParallelismContext", *, is_pp_last_stage: bool = True) -> ParallelState:
     alone = GroupInfo(rank=0, size=1, group=_singleton_group())
     dp = _group_info(parallelism, "dp", alone=alone, with_gloo=True)
+    cp_mesh = parallelism.get_optional_mesh("cp")
+    backend_cp_rank = 0 if cp_mesh is None else dist.get_rank(cp_mesh.get_group())
     state = ParallelState(
         intra_dp=dp,
         intra_dp_cp=dp,
@@ -78,6 +80,7 @@ def create_titan_parallel_state(parallelism: "ParallelismContext", *, is_pp_last
         indep_dp=alone,
         meshes={},
         is_pp_last_stage=is_pp_last_stage,
+        backend_cp_rank=backend_cp_rank,
         vpp_size=1,
     )
     logger.info(

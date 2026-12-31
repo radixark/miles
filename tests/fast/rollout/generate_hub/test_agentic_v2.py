@@ -379,3 +379,104 @@ async def test_collection_error_propagates(monkeypatch, error_type):
 
     with pytest.raises(error_type, match="samples unavailable"):
         await agentic_tool_call.generate(_generate_input())
+
+
+class TestClusterBaseUrlForwarding:
+    @staticmethod
+    def _dual_url_tracer() -> _Tracer:
+        tracer = _empty_tracer()
+        tracer.base_url = "http://10.0.0.2:30000/sessions/sid-1"
+        tracer.agent_base_url = "http://203.0.113.2:30000/sessions/sid-1"
+        return tracer
+
+    @pytest.mark.asyncio
+    async def test_forwards_cluster_base_url_to_agent_with_var_kwargs(self, monkeypatch):
+        received_calls: list[dict] = []
+
+        async def agent(base_url, prompt, request_kwargs, metadata, **kwargs):
+            received_calls.append({"base_url": base_url, "metadata": metadata, **kwargs})
+            return None
+
+        tracer = self._dual_url_tracer()
+        _patch_agent(monkeypatch, tracer)
+        monkeypatch.setattr(agentic_tool_call, "load_function", lambda path: agent)
+
+        await agentic_tool_call.generate(_generate_input())
+
+        assert received_calls == [
+            {
+                "base_url": tracer.agent_base_url,
+                "cluster_base_url": tracer.base_url,
+                "metadata": {"source": "test", "session_server_id": tracer.session_server_id},
+            }
+        ]
+        assert "cluster_base_url" not in received_calls[0]["metadata"]
+
+    @pytest.mark.asyncio
+    async def test_forwards_cluster_base_url_to_explicit_parameters_without_var_kwargs(self, monkeypatch):
+        received_urls: list[tuple[str, str]] = []
+
+        async def positional_or_kw(base_url, prompt, request_kwargs, metadata, cluster_base_url=None):
+            received_urls.append((base_url, cluster_base_url))
+            return None
+
+        async def kw_only(base_url, prompt, request_kwargs, metadata, *, cluster_base_url=None):
+            received_urls.append((base_url, cluster_base_url))
+            return None
+
+        class CallableAgent:
+            async def __call__(self, base_url, prompt, request_kwargs, metadata, *, cluster_base_url=None):
+                received_urls.append((base_url, cluster_base_url))
+                return None
+
+        async def with_extra(extra, base_url, prompt, request_kwargs, metadata, cluster_base_url=None):
+            assert extra == "bound"
+            received_urls.append((base_url, cluster_base_url))
+            return None
+
+        tracer = self._dual_url_tracer()
+        _patch_agent(monkeypatch, tracer)
+        for agent_fn in (positional_or_kw, kw_only, CallableAgent(), functools.partial(with_extra, "bound")):
+            monkeypatch.setattr(agentic_tool_call, "load_function", lambda path, _fn=agent_fn: _fn)
+            await agentic_tool_call.generate(_generate_input())
+
+        assert received_urls == [(tracer.agent_base_url, tracer.base_url)] * 4
+
+    @pytest.mark.asyncio
+    async def test_omits_cluster_base_url_for_legacy_agents_without_var_kwargs(self, monkeypatch):
+        """A custom agent that does not declare cluster_base_url or **kwargs must not fail with TypeError."""
+        received_calls: list[tuple[str, dict]] = []
+
+        async def legacy_agent(base_url, prompt, request_kwargs, metadata):
+            received_calls.append((base_url, metadata))
+            return None
+
+        async def positional_only_param(cluster_base_url=None, /, *, base_url, prompt, request_kwargs, metadata):
+            assert cluster_base_url is None
+            received_calls.append((base_url, metadata))
+            return None
+
+        tracer = self._dual_url_tracer()
+        _patch_agent(monkeypatch, tracer)
+        for agent_fn in (legacy_agent, positional_only_param):
+            monkeypatch.setattr(agentic_tool_call, "load_function", lambda path, _fn=agent_fn: _fn)
+            await agentic_tool_call.generate(_generate_input())
+
+        assert [url for url, _ in received_calls] == [tracer.agent_base_url, tracer.agent_base_url]
+        assert all("cluster_base_url" not in meta for _, meta in received_calls)
+
+    @pytest.mark.asyncio
+    async def test_cluster_base_url_matches_base_url_when_no_external_host_is_set(self, monkeypatch):
+        received_urls: list[tuple[str, str]] = []
+
+        async def agent(base_url, prompt, request_kwargs, metadata, cluster_base_url=None, **kwargs):
+            received_urls.append((base_url, cluster_base_url))
+            return None
+
+        tracer = _empty_tracer()
+        _patch_agent(monkeypatch, tracer)
+        monkeypatch.setattr(agentic_tool_call, "load_function", lambda path: agent)
+
+        await agentic_tool_call.generate(_generate_input())
+
+        assert received_urls == [(tracer.base_url, tracer.base_url)]

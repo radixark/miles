@@ -15,10 +15,13 @@ from miles.backends.training_utils.weight_update.protocol_registry import (
     CUSTOM_MODE,
     get_weight_transfer_protocol_path,
 )
-from miles.utils.args.custom_view import compute_custom_function_config
+from miles.utils.args.custom_function import CustomFunctionConfig
+from miles.utils.args.custom_view import ImmutableNamespace, compute_custom_function_config
+from miles.utils.args.runtime_base import BaseLeafConfig
 from miles.utils.function_registry import load_function
 
 if TYPE_CHECKING:
+    from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
     from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
     from miles.backends.training_utils.weight_update.weights_export import EngineWeightsWriter
 
@@ -48,6 +51,10 @@ class WeightTransferProtocol(ABC):
     # A sync that failed on one trainer cell can be sent again from another, whose protocol instance is new.
     # False for a protocol whose receivers cannot be brought back to a point a new sender knows.
     supports_sender_failover: ClassVar[bool] = True
+    # Whether the protocol supports returning control before background transfer completion.
+    supports_background_sync: ClassVar[bool] = False
+    # Whether the HF weight iterator yields each trainer rank's local routed experts instead of gathering them.
+    yields_rank_local_experts: ClassVar[bool] = False
     # --save-engine-weights-format values this protocol writes itself; "hf" (the update's own buckets) needs none.
     engine_weights_formats: ClassVar[tuple[str, ...]] = ()
     needs_base_resync_for_lora: bool = False
@@ -65,6 +72,46 @@ class WeightTransferProtocol(ABC):
         """Hook in argument validation: reject the argument combinations this protocol does not support.
         ``args`` is the parsed namespace; for a ``--custom-weight-transfer-protocol-path`` class it carries
         the flags of the class's ``config_class``."""
+
+    @classmethod  # noqa: B027 — optional hook
+    def before_distributed_init(cls, args: Namespace, *, job_rank: int, job_size: int) -> None:
+        """Optional hook run in TrainRayActor.__init__ before init_process_group or first device touch."""
+
+    @classmethod  # noqa: B027 — optional hook
+    def validate_model_config(cls, args: Namespace, model_config: object) -> None:
+        """Optional backend-specific model compatibility check run before training starts."""
+
+    @property
+    def has_pending_sync(self) -> bool:
+        return False
+
+    def wait_pending_sync(self) -> None:  # noqa: B027 — optional hook
+        """Wait for any background weight transfer started by this protocol."""
+
+    def iteration_options(self, iterator: "HfWeightIteratorBase", *, exporting: bool) -> dict[str, bool]:
+        """Extra HF iterator options for this round. By default every base tensor participates."""
+        return {}
+
+    def prepare_attempt(  # noqa: B027 — optional hook
+        self,
+        *,
+        published_receipt: object | None,
+        snapshot_cell_id_to_hashes: dict[str, str],
+    ) -> None:
+        """Inspect the framework's last published opaque receipt before the next sync attempt."""
+
+    def make_receipt(
+        self,
+        *,
+        attempt_id: str | None,
+        weight_version: int,
+        snapshot_cell_id_to_hashes: dict[str, str],
+    ) -> object | None:
+        """Return an opaque publication receipt to persist once the framework publishes ``weight_version``."""
+        return None
+
+    def record_candidate_receipt(self, receipt: object | None) -> None:  # noqa: B027 — optional hook
+        """Record the receipt whose local transfer completed (before publication is confirmed)."""
 
     @abstractmethod
     def connect(
@@ -120,9 +167,20 @@ def get_weight_transfer_protocol_class(args: Namespace) -> type[WeightTransferPr
     return protocol_class
 
 
+def resolve_weight_transfer_protocol_args(args: Namespace) -> Namespace:
+    """Return ``args`` with a custom protocol's resolved ``config_class`` fields merged back in."""
+    if args.update_weight_transfer_mode != CUSTOM_MODE:
+        return args
+    hook = args.custom_weight_transfer_protocol_path
+    if not isinstance(hook, CustomFunctionConfig):
+        return args
+    if isinstance(args, (BaseLeafConfig, ImmutableNamespace)):
+        return compute_custom_function_config(args, hook)
+    if hook.config is None:
+        return args
+    return Namespace(**(vars(args) | dict(hook.config)))
+
+
 def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
     protocol_class = get_weight_transfer_protocol_class(args)
-    if args.update_weight_transfer_mode == CUSTOM_MODE:
-        # Argument resolution moved the class's own flags off args, into the config of its path.
-        args = compute_custom_function_config(args, args.custom_weight_transfer_protocol_path)
-    return protocol_class(args)
+    return protocol_class(resolve_weight_transfer_protocol_args(args))

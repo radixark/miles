@@ -22,7 +22,10 @@ def _capture(monkeypatch) -> list[tuple[dict, str]]:
 
 @pytest.fixture()
 def source_rank(monkeypatch) -> None:
-    parallel_state = SimpleNamespace(effective_dp_cp=SimpleNamespace(rank=0, size=1, gloo_groups_inner_to_outer=[]))
+    parallel_state = SimpleNamespace(
+        effective_dp_cp=SimpleNamespace(rank=0, size=1, gloo_groups_inner_to_outer=[]),
+        is_metrics_rank=True,
+    )
     monkeypatch.setattr(log_utils, "get_parallel_state", lambda: parallel_state)
     monkeypatch.setattr(log_utils.MultiPGUtil, "gather_object", staticmethod(lambda obj, groups_inner_to_outer: [obj]))
 
@@ -147,6 +150,7 @@ def test_training_logging_does_not_overwrite_generation_reward(monkeypatch, trai
         cp=SimpleNamespace(size=1),
         is_pp_last_stage=True,
         effective_dp_cp=SimpleNamespace(rank=0, size=1, gloo_groups_inner_to_outer=[]),
+        is_metrics_rank=True,
     )
     monkeypatch.setattr(log_utils, "get_parallel_state", lambda: parallel_state)
     monkeypatch.setattr(log_utils.MultiPGUtil, "gather_object", staticmethod(lambda obj, groups_inner_to_outer: [obj]))
@@ -223,6 +227,7 @@ class TestLogRolloutData:
             intra_dp=SimpleNamespace(size=1),
             effective_dp_cp=SimpleNamespace(rank=0, size=1, gloo_groups_inner_to_outer=[]),
             is_pp_last_stage=True,
+            is_metrics_rank=True,
         )
         monkeypatch.setattr(parallel, "_parallel_state", parallel_state)
         monkeypatch.setattr(context_parallel, "get_parallel_state", lambda: parallel_state)
