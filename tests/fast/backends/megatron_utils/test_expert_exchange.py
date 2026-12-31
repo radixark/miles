@@ -23,12 +23,14 @@ def _exchange_by_plans(units_by_rank, route):
     plans = [plan_expert_exchange(layouts_by_rank, route, rank) for rank in range(len(units_by_rank))]
     send_segments_by_rank = []
     for units, plan in zip(units_by_rank, plans, strict=True):
-        payload = torch.empty(sum(plan.send_split_sizes), dtype=torch.uint8)
-        segments = payload.split(plan.send_split_sizes)
+        payload = torch.empty(sum(plan.send_segment_split_sizes), dtype=torch.uint8)
+        unique_segments = payload.split(plan.send_segment_split_sizes)
         for unit_indices, layout, segment in zip(
-            plan.unit_indices_by_dst_rank, plan.send_layouts_by_dst_rank, segments, strict=True
+            plan.send_unit_indices_by_segment, plan.send_layouts_by_segment, unique_segments, strict=True
         ):
             pack_units([units[index] for index in unit_indices], layout, segment)
+        empty = payload[:0]
+        segments = [empty if index is None else unique_segments[index] for index in plan.send_segment_by_dst_rank]
         send_segments_by_rank.append(segments)
     received_by_rank = []
     for rank, plan in enumerate(plans):
@@ -70,6 +72,25 @@ def test_each_rank_receives_exactly_the_units_its_route_names():
         for unit in received:
             for (name, tensor), (expected_name, expected) in zip(unit, all_units[unit[0][0]], strict=True):
                 assert name == expected_name and tensor.dtype == expected.dtype and torch.equal(tensor, expected)
+
+
+def test_destinations_needing_the_same_units_share_one_packed_send_segment():
+    """Replicated engine ranks ask a source for the same experts; sharing one read-only send segment avoids
+    packing duplicate copies into GPU memory."""
+    units_by_rank = [[_expert_unit(rank, expert) for expert in range(2)] for rank in range(4)]
+    rank0_names = frozenset(name for unit in units_by_rank[0] for name, _ in unit)
+    route = HfNameRoute(hf_names_by_rank=(rank0_names, rank0_names, rank0_names, frozenset()))
+    layouts_by_rank = [build_payload_layout(units) for units in units_by_rank]
+
+    plan = plan_expert_exchange(layouts_by_rank, route, rank=0)
+
+    assert len(plan.send_layouts_by_segment) == 1
+    assert plan.send_segment_by_dst_rank == (0, 0, 0, None)
+    assert sum(plan.send_segment_split_sizes) == plan.send_split_sizes[0]
+    received_by_rank = _exchange_by_plans(units_by_rank, route)
+    for rank in range(3):
+        assert {unit[0][0] for unit in received_by_rank[rank]} == {unit[0][0] for unit in units_by_rank[0]}
+    assert received_by_rank[3] == []
 
 
 def test_a_rank_needing_part_of_a_unit_is_refused():
