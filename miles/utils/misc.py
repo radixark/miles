@@ -11,7 +11,7 @@ from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.function_registry import load_function
 from miles.utils.http_utils import MILES_HOST_IP_ENV, is_port_available
-from miles.utils.port_range import service_port_range
+from miles.utils.port_range import reserve_port_block, service_port_range
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +163,8 @@ def get_free_port(start_port=10000, consecutive=1, *, port_range: tuple[int, int
 
     port = start_port
     for _ in range(highest_start - lowest_start + 1):
-        if all(is_port_available(port + i) for i in range(consecutive)):
+        # Reserving makes the block taken for every other probe on this host before anything binds it.
+        if all(is_port_available(port + i) for i in range(consecutive)) and reserve_port_block(port, consecutive):
             return port
         port = port + 1 if port < highest_start else lowest_start
 

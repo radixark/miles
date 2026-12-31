@@ -6,7 +6,10 @@ process binds it seconds or minutes later. A port inside the kernel's ephemeral 
 outgoing connection, and the bind then fails with "Address already in use".
 """
 
+import errno
 import logging
+import socket
+import sys
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -17,6 +20,8 @@ _MIN_UNPRIVILEGED_PORT = 1024
 _MAX_PORT = 65535
 # Ray hands its workers ports from this range unless `ray start` is given another one.
 _RAY_DEFAULT_WORKER_PORTS = (10002, 19999)
+# Lives as long as this process, so a port it was handed stays reserved until its server is gone too.
+_port_reservations: list[socket.socket] = []
 
 
 def ephemeral_port_range() -> tuple[int, int] | None:
@@ -42,6 +47,34 @@ def service_port_range() -> tuple[int, int]:
     if _SERVICE_PORT_START < ephemeral[0]:
         return _SERVICE_PORT_START, ephemeral[0] - 1
     return _widest_range_outside(ephemeral)
+
+
+def reserve_port_block(first_port: int, count: int) -> bool:
+    """Reserve ``count`` ports from ``first_port`` on this host for this process, all or none.
+
+    A probed port stays unbound until its server starts, so a second probe on the host, such
+    as one from another Ray cluster, would find it free and hand it out again. Each port is
+    reserved by binding an abstract unix socket named after it: the name is visible exactly
+    where the port is (the network namespace), and the kernel drops it when this process dies.
+    """
+    # Abstract unix sockets exist only on Linux, the only platform Miles deploys on.
+    if sys.platform != "linux":
+        return True
+    reservations: list[socket.socket] = []
+    for port in range(first_port, first_port + count):
+        reservation = socket.socket(socket.AF_UNIX)
+        try:
+            reservation.bind(f"\0miles-service-port-{port}")
+        except OSError as error:
+            reservation.close()
+            for held in reservations:
+                held.close()
+            if error.errno != errno.EADDRINUSE:
+                raise
+            return False
+        reservations.append(reservation)
+    _port_reservations.extend(reservations)
+    return True
 
 
 def ray_worker_port_args() -> str:

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from unittest.mock import MagicMock
 
 import pytest
 
 from tests.fast.ray.rollout.conftest import FAKE_SERVICE_PORT_START, fake_engine
 
+from miles.utils import port_range
+from miles.utils.misc import NodeProbeMixin
 from miles.utils.workers.addr_allocator import PortAllocator
 
 
@@ -25,6 +28,48 @@ def _make_probe_slow(engine: MagicMock, *, delay_seconds: float) -> None:
         return port
 
     engine._get_free_port_block.remote.side_effect = _slow
+
+
+def _actor_on_this_host() -> MagicMock:
+    """An actor whose probe is the real one, run on the host the test runs on."""
+    actor = MagicMock()
+
+    async def _probe(*, start_port: int | None, count: int) -> int:
+        return NodeProbeMixin._get_free_port_block(start_port=start_port, count=count)
+
+    actor._get_free_port_block.remote.side_effect = _probe
+    return actor
+
+
+@pytest.fixture
+def released_port_reservations(monkeypatch):
+    """Give back the ports a test was handed, which the process would otherwise hold until it exits."""
+    reservations: list = []
+    monkeypatch.setattr(port_range, "_port_reservations", reservations)
+    yield
+    for reservation in reservations:
+        reservation.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="ports are reserved through abstract unix sockets")
+class TestAllocatorsOfTwoClustersOnOneHost:
+    """Each Ray cluster has its own allocator, and two clusters can place workers on the same host.
+
+    Their cursors both start at the start of the host's service port range, and a port that was
+    handed out is bound only when its server starts, so the second cluster's probe finds it free.
+    """
+
+    async def test_two_allocators_never_hand_out_the_same_port(self, released_port_reservations):
+        """The second cluster's server would otherwise fail to bind with "Address already in use"."""
+        first_cluster, second_cluster = PortAllocator(), PortAllocator()
+        node_ip = "10.0.0.1"
+
+        handed_out: list[int] = []
+        for allocator in (first_cluster, second_cluster, first_cluster, second_cluster):
+            first_port = await allocator.alloc(_actor_on_this_host(), node_ip=node_ip, consecutive=3)
+            handed_out.extend(range(first_port, first_port + 3))
+
+        assert len(set(handed_out)) == len(handed_out)
 
 
 class TestPortAllocator:
