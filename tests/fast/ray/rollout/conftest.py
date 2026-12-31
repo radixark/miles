@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import textwrap
 from argparse import Namespace
 from collections.abc import AsyncIterator
@@ -153,6 +154,8 @@ def make_sglang_config_yaml(
         lines.append(f"        num_gpus: {g['num_gpus']}")
         if "num_gpus_per_engine" in g:
             lines.append(f"        num_gpus_per_engine: {g['num_gpus_per_engine']}")
+        if "overrides" in g:
+            lines.append(f"        overrides: {json.dumps(g['overrides'])}")
     return "\n".join(lines) + "\n"
 
 

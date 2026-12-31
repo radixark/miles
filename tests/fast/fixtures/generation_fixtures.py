@@ -20,7 +20,7 @@ from miles.rollout.session.types import SessionServerInstance
 from miles.utils.args.component_rollout import InferenceRuntimeMutState
 from miles.utils.args.custom_view import ImmutableNamespace
 from miles.utils.async_utils import run
-from miles.utils.http_utils import find_available_port, init_http_client
+from miles.utils.http_utils import close_rollout_clients, find_available_port, init_http_client
 from miles.utils.misc import SingletonMeta
 from miles.utils.test_utils.mock_sglang_server import ProcessResult, ProcessResultMetaInfo, with_mock_server
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
@@ -314,7 +314,10 @@ def generation_env(request, variant):
             if is_agentic:
                 mock_tools.AGENTIC_MAX_TURNS = args_kwargs.get("generate_max_turns")
                 mock_tools.AGENTIC_RETURN_METADATA = args_kwargs.get("agentic_return_metadata")
-            yield GenerateEnv(args=compute_generate_args(args), mock_server=mock_server)
+            try:
+                yield GenerateEnv(args=compute_generate_args(args), mock_server=mock_server)
+            finally:
+                run(close_rollout_clients())
 
     mock_tools.AGENTIC_MAX_TURNS = None
     mock_tools.AGENTIC_RETURN_METADATA = None
