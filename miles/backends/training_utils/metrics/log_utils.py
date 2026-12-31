@@ -250,6 +250,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                         "values",
                         "teacher_log_probs",
                         "opd_reverse_kl",
+                        "token_loss_weights",
                         "entropy",
                         "topk_logprob_abs_diff",
                         "topk_set_mismatch",
