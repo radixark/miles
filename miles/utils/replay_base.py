@@ -297,31 +297,56 @@ class BaseReplayManager:
         orig_top_indices = old_topk_fn(scores, topk, *args, **kwargs)
         self.check_replay_indices(orig_top_indices, top_indices)
 
-    def check_replay_indices(self, orig_top_indices, top_indices):
-        """Check the whole forward, including when selection was computed in chunks."""
+    def check_replay_indices(self, orig_top_indices, top_indices, padding_mask=None):
+        """Check the whole forward, including when selection was computed in chunks.
+
+        Args:
+            orig_top_indices: Recomputed top-k indices ``[*, topk]`` (or ``(probs, indices)`` tuple).
+            top_indices: Replayed top-k indices ``[*, topk]``.
+            padding_mask: Optional boolean mask ``[*]`` where ``True`` marks real padding tokens.
+                When omitted, rows with zero valid replayed entries (all ``-1``) are treated as
+                padding (legacy behavior). When supplied, active all-``-1`` rows are flagged as
+                mismatches rather than silently skipped as padding.
+        """
         if isinstance(orig_top_indices, tuple):
             _, orig_top_indices = orig_top_indices
 
         orig_flat = orig_top_indices.view(-1, orig_top_indices.shape[-1])  # [n_tokens, topk]
         replay_flat = top_indices.view(-1, top_indices.shape[-1])
+        if orig_flat.shape[0] == 0:
+            return
         valid_orig = orig_flat != -1
         valid_replay = replay_flat != -1
 
-        # token-wise set overlap via a membership mask, avoiding the O(n*topk^2)
-        # all-pairs tensor; -1 padding is routed to a sentinel column
+        # token-wise unique set overlap via a single membership mask, avoiding O(n*topk^2)
+        # all-pairs tensors and preventing duplicate IDs in replay_flat from double-counting
+        # without allocating a second [n_tokens, n_kv + 1] buffer (critical for large DSA n_kv);
+        # -1 padding is routed to a sentinel column.
         n_kv = int(torch.maximum(orig_flat.max(), replay_flat.max()).clamp_min(0)) + 1
         membership = orig_flat.new_zeros((orig_flat.shape[0], n_kv + 1), dtype=torch.bool)
         membership.scatter_(1, torch.where(valid_orig, orig_flat, n_kv).long(), True)
-        replay_idx = torch.where(valid_replay, replay_flat, n_kv).long()
-        hit = membership.gather(1, replay_idx) & valid_replay  # [n_tokens, topk]
+
+        replay_sorted = replay_flat.sort(dim=1).values
+        is_unique_replay = torch.ones_like(valid_replay)
+        if replay_flat.shape[1] > 1:
+            is_unique_replay[:, 1:] = replay_sorted[:, 1:] != replay_sorted[:, :-1]
+        valid_unique_replay = (replay_sorted != -1) & is_unique_replay
+        replay_idx = torch.where(valid_unique_replay, replay_sorted, n_kv).long()
+        hit = membership.gather(1, replay_idx) & valid_unique_replay  # [n_tokens, topk]
 
         overlap = hit.sum(dim=1)
         valid_count = valid_replay.sum(dim=1)
-        is_padding = valid_count == 0
+        if padding_mask is None:
+            is_padding = valid_count == 0
+        else:
+            is_padding = padding_mask.reshape(-1).to(device=valid_count.device, dtype=torch.bool)
+            if is_padding.shape[0] != orig_flat.shape[0]:
+                raise ValueError(f"padding_mask length ({is_padding.shape[0]}) != n_tokens ({orig_flat.shape[0]})")
         if self.replay_check_min_overlap_ratio == 0.0:
             required = torch.ones_like(overlap)  # legacy: mismatch only on zero overlap
         else:
-            required = (valid_count * self.replay_check_min_overlap_ratio).ceil().to(overlap.dtype)
+            effective_k = torch.where(valid_count > 0, valid_count, replay_flat.shape[-1])
+            required = (effective_k * self.replay_check_min_overlap_ratio).ceil().to(overlap.dtype)
         is_mismatch = (overlap < required) & ~is_padding
 
         mismatch_count = is_mismatch.sum().item()

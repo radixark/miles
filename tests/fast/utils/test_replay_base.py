@@ -392,3 +392,37 @@ def test_entries_without_a_backward_pop_live_until_clear_all(cpu_device):
 
     assert replay.top_indices_list == []
     assert (replay.forward_index, replay.backward_index) == (0, 0)
+
+
+def test_check_replay_indices_handles_empty_tensor():
+    manager = BaseReplayManager()
+    empty = torch.empty((0, 4), dtype=torch.int32)
+    manager.check_replay_indices(empty, empty)
+
+
+def test_check_replay_indices_does_not_double_count_duplicate_replayed_ids():
+    manager = BaseReplayManager()
+    manager.replay_check_min_overlap_ratio = 0.5
+    manager.replay_check_max_mismatch_fraction = 0.0
+    # True unique set intersection is {0} (1/4 = 0.25 < 0.5), NOT 4/4 from repeating expert 0.
+    orig = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32)
+    corrupted_replay = torch.tensor([[0, 0, 0, 0]], dtype=torch.int32)
+    with pytest.raises(AssertionError, match="R3 mismatch tokens"):
+        manager.check_replay_indices(orig, corrupted_replay)
+
+
+def test_check_replay_indices_explicit_padding_mask_catches_active_all_minus_one():
+    manager = BaseReplayManager()
+    manager.replay_check_min_overlap_ratio = 1.0
+    manager.replay_check_max_mismatch_fraction = 0.0
+    orig = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    # Row 0 is active but has all -1 (e.g., uncaptured cache prefix); Row 1 is real padding.
+    replay = torch.tensor([[-1, -1], [-1, -1]], dtype=torch.int32)
+    padding_mask = torch.tensor([False, True])
+
+    # Legacy call without padding_mask treats both all-(-1) rows as padding
+    manager.check_replay_indices(orig, replay)
+
+    # Explicit padding_mask catches active row 0 while still ignoring real padding row 1
+    with pytest.raises(AssertionError, match=r"R3 mismatch tokens \(1\)"):
+        manager.check_replay_indices(orig, replay, padding_mask=padding_mask)
