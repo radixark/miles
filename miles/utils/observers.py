@@ -122,7 +122,7 @@ class RolloutSample(TypedDict):
     prefill_weight_version_min: int | None
     prefill_lag: int | None  # largest lag between a call's prefill and its generation versions
     tool_calls: int | None  # tool messages in a chat prompt; None for a plain-string prompt
-    non_generation_time: float
+    non_generation_time: float | None
     spec_correct_drafts: int
     spec_proposed_drafts: int
     prefix_cached_tokens: int

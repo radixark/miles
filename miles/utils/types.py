@@ -235,7 +235,8 @@ class Sample:
 
     request_priority: int | None = None
 
-    non_generation_time: float = 0.0  # time spent in non-generation steps
+    # seconds spent outside policy generation (env/tool steps); None when the generate path does not measure it
+    non_generation_time: float | None = None
 
     @dataclass
     class SpecInfo:
@@ -480,7 +481,7 @@ class Sample:
         self.status = Sample.Status.ABORTED
         self.trainer_model_id = None
         self.kv_cache_namespace = None
-        self.non_generation_time = 0.0
+        self.non_generation_time = None
         self.spec_info = Sample.SpecInfo()
         self.prefix_cache_info = Sample.PrefixCacheInfo()
         self.remove_sample = False

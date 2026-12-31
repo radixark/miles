@@ -38,7 +38,7 @@ def expected_sample(*, group_index: int | None) -> Sample:
         status=Sample.Status.COMPLETED,
         metadata={},
         train_metadata=None,
-        non_generation_time=0.0,
+        non_generation_time=None,
         spec_info=Sample.SpecInfo(
             spec_num_correct_drafts=0, spec_num_proposed_drafts=0, spec_verify_ct=0, completion_tokens=0
         ),
