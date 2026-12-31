@@ -10,7 +10,7 @@ single-sample (``async_rm``) and batched (``--custom-rm-path``) call paths.
 from miles.utils.types import Sample
 
 
-async def reward_func(args, samples: Sample | list[Sample], **kwargs) -> float | list[float]:
+async def reward_func(args, samples: Sample | list[Sample], **kwargs) -> float | None | list[float | None]:
     if isinstance(samples, list):
-        return [s.metadata.get("reward", 0.0) for s in samples]
-    return samples.metadata.get("reward", 0.0)
+        return [(s.metadata or {}).get("reward") for s in samples]
+    return (samples.metadata or {}).get("reward")
