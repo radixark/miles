@@ -97,6 +97,7 @@ def test_token_loss_weights_roundtrips_convert_prepare_and_get_batch_for_megatro
     )
     train_data = convert_samples_to_train_data(args, [sample], {}, None, None)
     assert "token_loss_weights" in train_data
+    train_data["total_lengths"] = [len(sample.tokens)]
 
     monkeypatch.setattr("miles.backends.training_utils.data.rollout.current_platform.current_device", lambda: "cpu")
     prepared = prepare_rollout_data(args, train_data, sample_device="cpu")
