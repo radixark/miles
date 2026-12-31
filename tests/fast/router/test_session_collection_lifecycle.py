@@ -1,8 +1,10 @@
 """Collection must not block unrelated sessions or read a changing trajectory."""
 
 import asyncio
+import gc
 import json
 import threading
+import weakref
 
 import pytest
 from tests.fast.rollout.session.test_samples import _make_record
@@ -102,3 +104,41 @@ async def test_cancelled_collection_does_not_outlive_server_shutdown(collection,
             *(task for task in (running, queued, closing) if task is not None), return_exceptions=True
         )
     assert calls == [sid]
+
+
+async def test_v2_collect_and_delete_release_nodes_without_cyclic_gc(monkeypatch):
+    core = v2._build_core()
+    try:
+        sid = await v2._make_session(core, v2._two_turn_records(), v2._ACCUMULATED)
+        live_session = core.registry.get_session(sid)
+        assert any(node.children for node in live_session.tree.nodes)
+        # Without messages the mismatch check logs an exception, and pytest's log capture keeps its traceback alive.
+        live_session.tree.nodes[0].delta_messages.extend(
+            [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]
+        )
+        live_refs = [weakref.ref(node) for node in live_session.tree.nodes]
+        snapshot_refs: list[weakref.ReferenceType] = []
+        session_cls = type(live_session)
+        del live_session
+        take_snapshot = session_cls.snapshot
+
+        def tracking_snapshot(self):
+            snapshot = take_snapshot(self)
+            snapshot_refs.extend(weakref.ref(node) for node in snapshot.tree.nodes)
+            return snapshot
+
+        monkeypatch.setattr(session_cls, "snapshot", tracking_snapshot)
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            assert (await core.collect_samples(sid, max_seq_len=None)).status_code == 200
+            # The worker drops its work item, which holds the snapshot, only after publishing the result.
+            await asyncio.get_running_loop().run_in_executor(core._sample_executor, lambda: None)
+            assert snapshot_refs and all(ref() is None for ref in snapshot_refs)
+            assert (await core.delete_session(sid)).status_code == 204
+            assert all(ref() is None for ref in live_refs)
+        finally:
+            if was_enabled:
+                gc.enable()
+    finally:
+        await core.close()

@@ -19,7 +19,6 @@ import numpy as np
 import torch
 import triton
 import triton.language as tl
-
 from miles_gpu_delta.utils.gap import GapCompressor, _highest_nz_byte_in_u64, _word_nz_info
 from miles_gpu_delta.utils.memory import PinnedHostSlab
 from miles_gpu_delta.utils.nvcomp import NvcompCompressor
@@ -233,7 +232,8 @@ def _upload_spans_to_gpu(items, spans, device, stream, keepalive_list, alloc_pin
 
     gpu_buf = torch.empty(total, dtype=torch.uint8, device=device)
     dev_keep.append(gpu_buf)
-    if use_batch_memcpy_h2d(len(raw_lens), total):
+    # cuMemcpyBatchAsync rejects the legacy NULL stream.
+    if stream.cuda_stream != 0 and use_batch_memcpy_h2d(len(raw_lens), total):
         dst_ptrs = np.asarray(raw_dsts, dtype=np.uint64) + np.uint64(gpu_buf.data_ptr())
         src_ptrs = np.asarray(raw_srcs, dtype=np.uint64)
         sizes_arr = np.asarray(raw_lens, dtype=np.uint64)
@@ -525,10 +525,16 @@ class GpuBatchEncoder:
     actual encoded and decoded sizes against its codec/backend limit.
     """
 
-    def __init__(self, device: torch.device, codec: str, frame_bytes: int = FRAME_BYTES):
+    def __init__(
+        self,
+        device: torch.device,
+        codec: str,
+        frame_bytes: int = FRAME_BYTES,
+        stream: torch.cuda.Stream | None = None,
+    ):
         validate_frame_bytes(frame_bytes)
         self.device, self.codec, self.frame_bytes = torch.device(device), codec, frame_bytes
-        self.stream = torch.cuda.Stream(device=self.device)
+        self.stream = torch.cuda.Stream(device=self.device) if stream is None else stream
         self._event = torch.cuda.Event()
         dev_idx = self.device.index
         self._host_meta = PinnedInt64Buffer(dev_idx)

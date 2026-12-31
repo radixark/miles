@@ -5,7 +5,7 @@ import ray
 import torch
 
 from miles.backends.training_utils.weight_update.protocols.transports.remote_shard import RemoteShard
-from miles.utils.object_store_config import retry_on_mooncake_bind_conflict
+from miles.utils.object_store_config import apply_mooncake_handshake_defaults, retry_on_mooncake_bind_conflict
 
 
 class MooncakeTransport:
@@ -64,6 +64,7 @@ class MooncakeTransport:
 
 
 def _create_transfer_engine() -> Any:
+    apply_mooncake_handshake_defaults()
     # not in miles' requirements
     from mooncake.engine import TransferEngine
 

@@ -55,6 +55,7 @@ class TestBackendRolloutSizes:
             qkv_format="thd",
             use_dynamic_global_batch_size=dynamic is not None,
             use_dynamic_batch_size=False,
+            trie_packing=False,
             multimodal_token_space_processing=False,
         )
         data = {"total_lengths": list(range(8))}
@@ -82,6 +83,7 @@ class TestBackendRolloutSizes:
             multimodal_token_space_processing=False,
             use_dynamic_global_batch_size=False,
             use_dynamic_batch_size=False,
+            trie_packing=False,
         )
 
         with pytest.raises(ValueError, match="local_batch_size=4, micro_batch_size=3"):
@@ -97,6 +99,7 @@ class TestBackendRolloutSizes:
             qkv_format="thd",
             use_dynamic_global_batch_size=False,
             use_dynamic_batch_size=True,
+            trie_packing=False,
             max_tokens_per_gpu=10,
             multimodal_token_space_processing=False,
         )
@@ -128,6 +131,7 @@ class TestBackendRolloutSizes:
             qkv_format="thd",
             use_dynamic_global_batch_size=False,
             use_dynamic_batch_size=True,
+            trie_packing=False,
             max_tokens_per_gpu=100,
             multimodal_token_space_processing=False,
         )
