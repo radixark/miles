@@ -59,8 +59,6 @@ def test_token_loss_weights_roundtrips_convert_prepare_and_get_batch_for_megatro
     """token_loss_weights must survive convert_samples_to_train_data -> prepare_rollout_data -> get_batch."""
     import ast
     from pathlib import Path
-    from types import SimpleNamespace
-
     from miles.backends.training_utils.data.rollout import get_batch, prepare_rollout_data
     from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data
     from miles.utils.types import Sample
@@ -85,7 +83,6 @@ def test_token_loss_weights_roundtrips_convert_prepare_and_get_batch_for_megatro
         global_batch_size=1,
         n_samples_per_prompt=1,
         rollout_batch_size=1,
-        backend=SimpleNamespace(compress_ratios=[]),
     )
     sample = Sample(
         prompt="hi",
