@@ -34,6 +34,7 @@ def tree_metadata(state: SessionStateV2) -> dict:
             "num_tokens": len(node.token_ids),
             "response_id": node.response_id,
             "turn_args": filter_turn_args(node.turn_args),
+            **({"compaction": node.compaction.model_dump(mode="json")} if node.compaction is not None else {}),
         }
         for node in state.tree.nodes
     ]

@@ -50,7 +50,7 @@ from miles.rollout.session.request_args import (
 from miles.rollout.session.store_refs import SessionStoreRefs
 from miles.rollout.session.token_space import rebuild_placeholder_token_ids
 from miles.rollout.session.types import SessionRecord
-from miles.rollout.session.v2.tree_trajectory import AttachPoint, SessionTree, TrajectoryNode
+from miles.rollout.session.v2.tree_trajectory import AttachPoint, CompactionProvenance, SessionTree, TrajectoryNode
 from miles.utils.chat_template_utils.message_matcher_hub import SessionMessageMatcher
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer, extract_template_args
 
@@ -263,6 +263,7 @@ def commit_generation(
     response_id: str,
     finish_reason: str,
     turn_args: dict[str, Any] | None = None,
+    compaction: CompactionProvenance | None = None,
 ) -> TrajectoryNode:
     """Validate and append one generation under *parent* (the request's attach
     node). Prefix validation is byte-identical to the pre-tree checkpoint check.
@@ -288,6 +289,7 @@ def commit_generation(
         record=record,
         finish_reason=finish_reason,
         turn_args=turn_args,
+        compaction=compaction,
     )
     return node
 

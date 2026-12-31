@@ -72,6 +72,8 @@ def compute_advantages_and_returns(
             "rewards", "values", "response_lengths", "loss_masks",
             "total_lengths"). Modified in-place to add "advantages" and
             "returns" keys, each mapping to lists of tensors per sample.
+            Supply "bootstrap_values" alongside "truncated" for continuing
+            PPO rows, or "folia_credit" for counterfactual turn corrections.
         whiten_group: The data-parallel group `normalize_advantages` reduces
             over; None is the effective DP group. A trainer that keeps the
             per-sample tensors on the host passes its gloo group.
@@ -131,6 +133,9 @@ def compute_advantages_and_returns(
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
         values=values,
+        truncated=rollout_data.get("truncated"),
+        bootstrap_values=rollout_data.get("bootstrap_values"),
+        folia_credit=rollout_data.get("folia_credit"),
     )
 
     # Apply on-policy distillation KL penalty to advantages (orthogonal to advantage estimator)
