@@ -114,23 +114,28 @@ class SelectedTokenLogProbs:
         assert (
             args.qkv_format == "thd" and get_parallel_state().cp.size == 1 and not args.true_on_policy_mode
         ), "SelectedTokenLogProbs supports thd packing without context parallelism only"
-        assert not with_entropy or self.entropy is not None, "entropy was requested but the backend did not compute it"
+        need_stored_entropy = with_entropy and not args.use_sampling_support_replay
+        assert (
+            not need_stored_entropy or self.entropy is not None
+        ), "entropy was requested but the backend did not compute it"
         selected_parts, entropy_parts, end = [], [], 0
         for total_length, response_length in zip(total_lengths, response_lengths, strict=True):
             end += total_length
             start = end - response_length
             selected_parts.append(self.selected[0, start - 1 : end - 1])
-            if with_entropy:
+            if need_stored_entropy:
                 chunk = self.entropy[0, start - 1 : end - 1]
                 entropy_parts.append(chunk if entropy_requires_grad else chunk.detach())
         selected = torch.cat(selected_parts, dim=0)
         result: dict[str, torch.Tensor] = {}
         if args.use_kl_loss:
             result["kl_log_probs"] = selected[:, 0]
-        entropy = torch.cat(entropy_parts, dim=0) if with_entropy else None
+        entropy = torch.cat(entropy_parts, dim=0) if need_stored_entropy else None
         if args.use_sampling_support_replay:
             assert candidate_ids is not None, "sampling-support replay requires candidate_ids"
             selected, entropy = _renormalize_over_support(selected, candidate_ids >= 0, with_entropy=with_entropy)
+            if with_entropy and not entropy_requires_grad and entropy is not None:
+                entropy = entropy.detach()
         result["selected"] = selected
         if with_entropy:
             result["entropy"] = entropy

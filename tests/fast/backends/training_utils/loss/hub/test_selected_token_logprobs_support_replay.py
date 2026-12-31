@@ -183,3 +183,40 @@ def test_log_rollout_data_skips_rollout_topk_tensors(native_single_rank) -> None
     assert "rollout_topk_lengths" not in captured[0]
     assert "rollout_topk_log_probs" not in captured[0]
     assert "raw_reward_filtered" in captured[0]
+
+
+def test_support_replay_detaches_recomputed_entropy_when_grad_disabled_and_allows_none_stored_entropy(
+    native_single_rank,
+) -> None:
+    """With use_sampling_support_replay=True, entropy is recomputed from selected, so self.entropy may be None
+    and entropy_requires_grad=False must return a detached entropy tensor."""
+    selected = torch.tensor(
+        [[[-1.0, -0.5, -1.2], [-0.4, -0.4, -1.1], [-0.8, -0.6, -0.9], [-0.3, -0.3, -1.5]]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    candidate_ids = torch.tensor([[1, 2], [3, -1]], dtype=torch.int32)
+    packed = SelectedTokenLogProbs(selected=selected, entropy=None)
+    args = _make_args(use_support_replay=True)
+
+    out_no_grad = packed.response_slices(
+        args=args,
+        total_lengths=[4],
+        response_lengths=[2],
+        with_entropy=True,
+        entropy_requires_grad=False,
+        candidate_ids=candidate_ids,
+    )
+    assert out_no_grad["selected"].requires_grad
+    assert not out_no_grad["entropy"].requires_grad
+
+    out_with_grad = packed.response_slices(
+        args=args,
+        total_lengths=[4],
+        response_lengths=[2],
+        with_entropy=True,
+        entropy_requires_grad=True,
+        candidate_ids=candidate_ids,
+    )
+    assert out_with_grad["entropy"].requires_grad
+    torch.testing.assert_close(out_no_grad["entropy"], out_with_grad["entropy"].detach())

@@ -252,7 +252,6 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                         "values",
                         "teacher_log_probs",
                         "opd_reverse_kl",
-                        "token_advantages",
                         "entropy",
                         "topk_logprob_abs_diff",
                         "topk_set_mismatch",
@@ -560,7 +559,6 @@ def log_train_step(
     role: str = "actor",
     extra_metrics: dict[str, float] | None = None,
     should_log: bool | None = None,
-    rollout_metrics: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """Log training metrics for one step.
 
@@ -576,7 +574,6 @@ def log_train_step(
         role: Role name (e.g., "actor", "critic").
         extra_metrics: Optional extra metrics to log (e.g., learning rates, MTP loss).
         should_log: Optional override for logging condition. If None, uses rank == 0.
-        rollout_metrics: Optional metrics this step measures in place of the rollout's scoring pass.
 
     Returns:
         The formatted log_dict (for CI tests or other uses).
@@ -596,8 +593,6 @@ def log_train_step(
         for key, val in extra_metrics.items():
             log_dict_out[f"train/{role_tag}{key}"] = val
 
-    for key, val in (rollout_metrics or {}).items():
-        log_dict_out[f"rollout/{key}"] = val
     log_dict_out["rollout/step"] = compute_rollout_step(args, rollout_id)
     log_dict_out, step_key = namespace_metrics(
         log_dict_out,
