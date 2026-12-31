@@ -222,7 +222,7 @@ There are four CI cadences: `regular`, the ordinary one; `nightly`; `weekly`; an
 
 The registered cadence alone decides which of these runs include a test; its domain labels only decide which regular runs select it. A label such as `long` therefore does not keep a test out of nightly: a test too long for every night declares `cadence="weekly"`.
 
-A registered cadence does not create a separate suite inventory, and no `run-ci-<x>` label brings in a test the cadence does not admit. The tests labelled only `long` or `ft-long` are all `cadence="weekly"`, so `run-ci-long` and `run-ci-ft-long` do not run them on a PR. To run one such test on a PR, use [`/rerun-test`](#manage-ci-from-pr-comments), which ignores the registered cadence.
+A registered cadence does not create a separate suite inventory, and no `run-ci-<x>` label brings in a test the cadence does not admit. The tests labelled only `long` or `ft-long` are all `cadence="weekly"`, so on a PR `run-ci-long` and `run-ci-ft-long` run them only as [changed ROCm files](/developer/ci/platforms/rocm#stages-and-executors). To run one such test on a PR, use [`/rerun-test`](#manage-ci-from-pr-comments), which ignores the registered cadence.
 
 ## Broad CI scopes
 

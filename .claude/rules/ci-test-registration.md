@@ -143,9 +143,9 @@ is the measured whole-file runtime, rounded up as in step 4 but without the 1.25
 factor; this applies to CPU files too. `perf` selects nothing and is not a
 domain label.
 
-An enabled regular-cadence `register_cuda_ci` test without a `long` or `ft-long`
-label keeps `est_time` at or below 2400 s; cut its workload until it
-fits.
+An enabled regular-cadence `register_cuda_ci` test keeps `est_time` at or below
+2400 s, whatever its labels; cut its workload until it fits, or declare
+`cadence="nightly"` or `cadence="weekly"`.
 
 1. Before the first run, use an upper bound that safely exceeds the expected
    runtime, so the timeout does not kill it. Up to 1440 s the 1800 s floor

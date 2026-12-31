@@ -178,7 +178,7 @@ in `tests/ci/labels.py`, and a value outside it is a collection-time error.
 
 | Label | Effect |
 |---|---|
-| `run-ci-<x>` | Selects tests declaring `<x>` |
+| `run-ci-<x>` | Selects regular-cadence tests declaring `<x>` |
 | `run-ci-all` | Every enabled tag |
 | `run-cadence-nightly` | Run as nightly does: every enabled test except `cadence="weekly"` ones, fast-fail off |
 | `run-cadence-weekly` | Run as weekly does: every enabled test, fast-fail off |
