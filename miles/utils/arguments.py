@@ -2645,18 +2645,10 @@ def validate_trie_packing_args(args) -> None:
             f"{option} bounds each trie by --max-tokens-per-gpu: it requires --use-dynamic-batch-size and "
             "--max-tokens-per-gpu"
         )
-    incompatible_options = [
-        name
-        for name, enabled in (
-            ("--balance-by-flops", args.balance_by_flops),
-            ("--use-rollout-routing-replay", args.use_rollout_routing_replay),
-            ("--multimodal-keys", args.multimodal_keys is not None),
-        )
-        if enabled
-    ]
-    if incompatible_options:
-        raise ValueError(f"{option} is incompatible with: {', '.join(incompatible_options)}")
-
+    if args.balance_by_flops:
+        raise ValueError(f"{option} is incompatible with: --balance-by-flops")
+    if args.multimodal_keys is not None:
+        raise ValueError(f"{option} is incompatible with: --multimodal-keys")
 
 
 def validate_compile_warmup(args) -> None:
