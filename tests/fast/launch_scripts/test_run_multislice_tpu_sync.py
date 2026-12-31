@@ -62,7 +62,11 @@ def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.M
     assert "--rollout-num-gpus-per-engine 2" in submit
     assert "--sglang-ep-size 2" in submit
     assert "--rollout-external-engine-discovery-timeout 1800.0" in submit
-    assert "--update-weight-transfer-mode tpu-sync" in submit
+    assert "--update-weight-transfer-mode custom" in submit
+    assert (
+        "--custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync"
+        in submit
+    )
     assert "--update-weight-engine-request-timeout 600.0" in submit
     assert "--update-weights-timeout 1920.0" in submit
     assert "--tpu-sync-parallelism 8" in submit
@@ -294,3 +298,67 @@ def test_sglang_exits_nonzero_with_zero_launches_when_env_script_missing(
     proc_ok = subprocess.run(["bash", "-c", rec.commands[0]], env=env, capture_output=True, text=True, check=False)
     assert proc_ok.returncode == 0
     assert len(launch_log.read_text().splitlines()) >= 1
+
+
+def test_tpu_delta_protocol_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-admin-key")
+
+    with pytest.raises(ValueError, match="tpu-delta supports BF16-to-BF16"):
+        launcher.ScriptArgs(
+            model_name="Qwen3-4B",
+            weight_transfer_protocol="tpu-delta",
+            rollout_fp8=True,
+            train_fp8=True,
+        )
+    with pytest.raises(ValueError, match="tpu-delta supports BF16-to-BF16"):
+        launcher.ScriptArgs(
+            model_name="Qwen3-4B",
+            weight_transfer_protocol="tpu-delta",
+            rollout_fp8=True,
+        )
+    with pytest.raises(ValueError, match="tpu-delta supports BF16-to-BF16"):
+        launcher.ScriptArgs(
+            model_name="Qwen3.5-35B-A3B",
+            weight_transfer_protocol="tpu-delta",
+        )
+    with pytest.raises(ValueError, match="--tpu-sync-return-after-d2h"):
+        launcher.ScriptArgs(
+            model_name="Qwen3-4B",
+            weight_transfer_protocol="tpu-sync",
+            tpu_sync_return_after_d2h=True,
+        )
+    with pytest.raises(ValueError, match="--weight-transfer-protocol"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", weight_transfer_protocol="invalid")
+
+    launcher.train(
+        model_name="Qwen3-4B",
+        recipe="smoke",
+        weight_transfer_protocol="tpu-delta",
+        head_ip="10.0.0.1",
+        rollout_hosts="10.0.1.1",
+    )
+    submit = [c for c in rec.commands if "ray job submit" in c][0]
+    assert "--update-weight-transfer-mode custom" in submit
+    assert (
+        "--custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.delta.UpdateWeightTpuDelta"
+        in submit
+    )
+    assert "--tpu-sync-registration-timeout 120.0" in submit
+    assert "--no-tpu-sync-return-after-d2h" in submit
+    assert "--tpu-sync-parallelism" not in submit
+    assert "--tpu-sync-group-size" not in submit
+    assert "--tpu-sync-release-staging-hbm" not in submit
+
+    rec.commands.clear()
+    launcher.train(
+        model_name="Qwen3-4B",
+        recipe="smoke",
+        weight_transfer_protocol="tpu-delta",
+        tpu_sync_return_after_d2h=True,
+        head_ip="10.0.0.1",
+        rollout_hosts="10.0.1.1",
+    )
+    submit_overlap = [c for c in rec.commands if "ray job submit" in c][0]
+    assert "--tpu-sync-return-after-d2h" in submit_overlap
+    assert "--no-tpu-sync-return-after-d2h" not in submit_overlap

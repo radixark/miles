@@ -53,13 +53,24 @@ class TestPublishedWeightVersionResume:
         resumed = _make_actor(load=str(tmp_path))
         resumed._restore_published_weight_version(start_rollout_id=10)
         resumed.weight_updater = MagicMock()
+        resumed.weight_updater.has_pending_sync = False
         resumed.weight_updater.update_weights.return_value = True
         output = TorchNativeTrainRayActor.update_weights.__wrapped__(
-            resumed, SimpleNamespace(rollout_engines=[]), debug_weight_update_id="update-1", rollout_id=None
+            resumed,
+            SimpleNamespace(
+                rollout_engines=[],
+                kv_offloaded_cell_ids=frozenset({"cell-0"}),
+                snapshot_cell_id_to_hashes={},
+                published_protocol_receipt=None,
+            ),
+            debug_weight_update_id="update-1",
+            rollout_id=None,
         )
 
         assert output.weight_version == 11
-        resumed.weight_updater.update_weights.assert_called_once_with(weight_version=11, export_dir=None)
+        resumed.weight_updater.update_weights.assert_called_once_with(
+            weight_version=11, export_dir=None, kv_offloaded_cell_ids=frozenset({"cell-0"})
+        )
 
     @pytest.mark.parametrize("load_set,start_rollout_id", [(False, 10), (True, 0), (True, 10)])
     def test_fresh_start_or_unversioned_checkpoint_starts_at_zero(
