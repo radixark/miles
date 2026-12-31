@@ -7,6 +7,7 @@ from google.api_core import exceptions as api_exceptions
 
 from miles.utils.checkpoint_service.upload import gcs_store
 from miles.utils.checkpoint_service.upload.gcs_store import GcsObjectStore, gcs_lifecycle_errors
+from miles.utils.checkpoint_service.upload.object_store import open_object_store
 from miles.utils.checkpoint_service.upload.retry import (
     ExpiredCredentialsError,
     FatalStoreError,
@@ -102,3 +103,12 @@ def test_a_failed_credential_refresh_is_a_store_error_not_a_crash(store, monkeyp
 
     with pytest.raises(FatalStoreError, match="refresh"):
         store.gcs.put_if_absent("k", b"{}")
+
+
+def test_open_object_store_accepts_s3_use_accelerate_false_for_gcs(monkeypatch):
+    bucket = StubBucket()
+    monkeypatch.setattr(gcs_store.storage, "Client", lambda: SimpleNamespace(bucket=lambda name: bucket))
+
+    opened = open_object_store("gs://b/runs/a", retrier=Retrier(sleep=lambda _: None), s3_use_accelerate=False)
+
+    assert isinstance(opened, GcsObjectStore)

@@ -3,7 +3,7 @@
 GRPO training on one TPU v7x 2x2x1 host (4 chips, 2 TensorCores each, so 8 devices): the torchtitan trainer runs
 as 4 ranks on devices 0-3 (chips 0-1), and sglang-torchtpu serves rollouts on devices 4-7 (chips 2-3) as an external
 engine. The two jobs share the host's slice, so weights move from trainer to engine device to device over ICI
-(`--update-weight-transfer-mode ici`).
+(`--update-weight-transfer-mode custom --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.ici.UpdateWeightIci`).
 
 ## Environment
 
@@ -193,7 +193,7 @@ python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --score-centering --recipe 
 ## Multi-slice (`tpu-sync`)
 
 For runs spanning independent trainer and rollout TPU slices (weights transferred over DCN via
-`--update-weight-transfer-mode tpu-sync`), run `scripts/tpu/run_multislice_tpu_sync.py` with one
+`--update-weight-transfer-mode custom --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync`), run `scripts/tpu/run_multislice_tpu_sync.py` with one
 role command per host (`prepare`, `sglang`, `worker`, `train`):
 
 ```bash

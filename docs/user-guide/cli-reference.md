@@ -266,7 +266,7 @@ Sections mirror the launch-script argument groups.
 | `--use-tis` | flag | off | Truncated Importance Sampling. |
 | `--use-routing-replay` | flag | off | Forward/backward routing consistency. |
 | `--use-rollout-routing-replay` | flag | off | R3 — capture inference-side expert routing and replay it during training. |
-| `--use-rollout-routing-replay-forcing` | flag | off | Session R3 (v1): engines reuse first-computed routes on re-prefill; see [routing replay forcing](/advanced/miles-router#experimental-routing-replay-forcing). |
+| `--use-rollout-routing-replay-forcing` | flag | off | Session R3: engines reuse first-computed routes on re-prefill; see [routing replay forcing](/advanced/miles-router#experimental-routing-replay-forcing). |
 | `--calculate-per-token-loss` | flag | off | Per-token loss reduction. |
 | `--no-check-for-nan-in-loss-and-grad` | flag | off | Skip NaN/Inf guard (Megatron flag, debug only). |
 | `--true-on-policy-mode` | flag | off | Strict on-policy: reject samples from a prior policy. |
@@ -334,7 +334,7 @@ contract, session behavior, and model-family selection.
 |---|---|---|---|
 | `--custom-generate-function-path` | `<module>.<fn>` | – | Set to `miles.rollout.generate_hub.agentic_tool_call.generate` for the built-in agentic wrapper. |
 | `--custom-agent-function-path` | `<module>.<fn>` | – | Async agent-environment loop. Registered after selecting the built-in agentic wrapper. |
-| `--custom-agent-function-mode` | `subproc` / `inline` | `subproc` | Where each agent call runs: a child process of its own, or the rollout's event loop. See [Where the agent runs](/user-guide/agentic-rollout#where-the-agent-runs). |
+| `--custom-agent-function-mode` | `subproc` / `forkserver` / `inline` | `subproc` | Where each agent call runs: a child process of its own, started fresh or forked from a server that preloaded the agent's modules, or the rollout's event loop. See [Where the agent runs](/user-guide/agentic-rollout#where-the-agent-runs). |
 | `--use-session-server` | optional `v1` / `v2` | off | Bare flag (or `v1`) selects the linear append-only server; `v2` selects tree serving. Requires `--hf-checkpoint`. |
 | `--tito-model` | enum | `default` | TITO model family. Named families load their registered fixed template. On engines Miles launches, they also set the SGLang reasoning and tool-call parsers they register; `kimi25`, `inkling` and `default` register none, so pass `--sglang-reasoning-parser` and `--sglang-tool-call-parser` yourself. `default` is best-effort with a checkpoint-native or custom template. See [Pick your `--tito-model`](/user-guide/agentic-rollout). |
 | `--allow-stop-token-replace` / `--no-allow-stop-token-replace` | bool | family default | Whether the session server may replace the sampled stop token with the first token of the appended render (GLM stopping at `<\|observation\|>` before a non-tool message). Allowed replacements log a warning; otherwise the request gets HTTP 400. Allowed by default only for `glm47` and `glm53`. Allowing it cannot be combined with `--sglang-enable-streaming-session`. |

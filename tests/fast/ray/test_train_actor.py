@@ -61,7 +61,12 @@ class TestConstructorSignature:
             train_actor.observers, "start_process", lambda *a, gpus, **kw: observed_gpus.append(list(gpus()))
         )
 
-        args = SimpleNamespace(update_weight_transfer_mode="disk-delta", trainer_model_id="actor")
+        args = SimpleNamespace(
+            update_weight_transfer_mode="disk-delta",
+            custom_weight_transfer_protocol_path=None,
+            colocate=False,
+            trainer_model_id="actor",
+        )
 
         # gpu_ids is required (no silent fallback to global rank).
         with pytest.raises(TypeError):
@@ -82,6 +87,49 @@ class TestConstructorSignature:
         _ActorWithoutReloadSupport(args=args, world_size=16, rank=8, role="actor", cell_index=0, gpu_ids=[0])
         assert os.environ["LOCAL_RANK"] == "0"
         assert observed_gpus[-1] == [0]
+
+    def test_before_distributed_init_receives_resolved_custom_protocol_config(self, monkeypatch: pytest.MonkeyPatch):
+        from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
+        from miles.utils.args.custom_function import CustomFunctionConfig
+        from miles.utils.args.schema import A, Arg, BaseConfig
+        from miles.utils.function_registry import function_registry
+
+        seen: list[tuple[int, int, int]] = []
+
+        class _Cfg(BaseConfig):
+            custom_join_timeout: A[int, Arg()] = 42
+
+        class _Proto(WeightTransferProtocol):
+            config_class = _Cfg
+
+            @classmethod
+            def before_distributed_init(cls, args, *, job_rank: int, job_size: int) -> None:
+                seen.append((job_rank, job_size, args.custom_join_timeout))
+
+            def connect(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def send_bucket(self, bucket):
+                raise NotImplementedError
+
+        monkeypatch.setattr(train_actor, "configure_logger", lambda *a, **kw: None)
+        monkeypatch.setattr(train_actor.object_store, "init_instance", lambda *a, **kw: None)
+        monkeypatch.setattr(train_actor, "trainer_output_store", lambda *a, **kw: None)
+        monkeypatch.setattr(train_actor.observers, "start_process", lambda *a, **kw: None)
+        monkeypatch.delenv(CELL_INDEX_ENV_VAR, raising=False)
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+        args = SimpleNamespace(
+            update_weight_transfer_mode="custom",
+            custom_weight_transfer_protocol_path=CustomFunctionConfig(
+                path="test:before_init", config=_Cfg(custom_join_timeout=99)
+            ),
+            colocate=False,
+            trainer_model_id="actor",
+        )
+        with function_registry.temporary("test:before_init", _Proto):
+            _ActorWithoutReloadSupport(args=args, world_size=4, rank=2, role="actor", cell_index=0, gpu_ids=[2])
+        assert seen == [(2, 4, 99)]
 
 
 class TestProposeMasterAddrAndPort:
