@@ -15,7 +15,7 @@ register_cuda_ci(
     labels=["miles-plugin"],
     hardware=["hopper", "blackwell"],
     num_gpus=1,
-    nightly=True,
+    cadence="nightly",
 )
 
 pytest.importorskip("transformer_engine")

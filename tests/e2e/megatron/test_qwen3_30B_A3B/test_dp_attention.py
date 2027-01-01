@@ -16,10 +16,10 @@ register_cuda_ci(
     suite="stage-c-4-gpu-h200",
     labels=["megatron", "short"],
     hardware=["hopper", "blackwell"],
-    nightly=True,
+    cadence="nightly",
     num_gpus=4,
 )
-register_rocm_ci(est_time=800, suite="stage-c-4-gpu-mi350", labels=["megatron", "short"], nightly=True)
+register_rocm_ci(est_time=800, suite="stage-c-4-gpu-mi350", labels=["megatron", "short"], cadence="nightly")
 
 register_ci_gate(metric_key="train/grad_norm")
 register_ci_gate(metric_key="train/ppo_kl")

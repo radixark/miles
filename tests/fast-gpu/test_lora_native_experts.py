@@ -14,6 +14,7 @@ import torch.distributed as dist
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig, finalize_model_grads
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
+from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -53,17 +54,26 @@ _SLOT_RANKS = (8, 16, 32)
 _SHARED_OUTER_NAMES = ("w1_A", "w3_A", "w2_B")
 
 
+def _expected_unique_grad_norm(named_params, *, ep_size: int, gated: bool) -> float:
+    ep_rank = parallel_state.get_expert_model_parallel_rank()
+    edp_rank = parallel_state.get_expert_data_parallel_rank()
+    local_sq = torch.zeros((), device="cuda", dtype=torch.float64)
+    for name, parameter in named_params:
+        is_ep_replica = ep_size > 1 and gated and name in _SHARED_OUTER_NAMES
+        if edp_rank == 0 and (not is_ep_replica or ep_rank == 0):
+            local_sq += parameter.main_grad.double().pow(2).sum()
+    dist.all_reduce(local_sq, op=dist.ReduceOp.SUM)
+    return local_sq.sqrt().item()
+
+
 def _assert_equal_across_ranks(tensor: torch.Tensor, *, msg: str) -> None:
     gathered = [torch.empty_like(tensor) for _ in range(dist.get_world_size())]
     dist.all_gather(gathered, tensor.contiguous())
     torch.testing.assert_close(gathered[0], gathered[1], rtol=0, atol=0, msg=msg)
 
 
-def _case(*, ep_size: int, gated: bool) -> None:
-    torch.cuda.manual_seed(4321)
-    model_parallel_cuda_manual_seed(1234)
-    _marked_lora_grad_params_cache.clear()
-    config = TransformerConfig(
+def _moe_config(*, ep_size: int, gated: bool) -> TransformerConfig:
+    return TransformerConfig(
         num_layers=1,
         hidden_size=64,
         num_attention_heads=4,
@@ -90,6 +100,13 @@ def _case(*, ep_size: int, gated: bool) -> None:
         perform_initialization=True,
         use_cpu_initialization=False,
     )
+
+
+def _case(*, ep_size: int, gated: bool) -> None:
+    torch.cuda.manual_seed(4321)
+    model_parallel_cuda_manual_seed(1234)
+    _marked_lora_grad_params_cache.clear()
+    config = _moe_config(ep_size=ep_size, gated=gated)
     spec = get_moe_module_spec(use_te=True, num_experts=4, moe_grouped_gemm=True)
     mlp = spec(config=config, layer_number=1, pg_collection=ProcessGroupCollection.use_mpu_process_groups()).to(
         torch.bfloat16
@@ -201,10 +218,30 @@ def _case(*, ep_size: int, gated: bool) -> None:
                         msg=f"ep={ep_size} gated={gated} slot={slot} {name} main_grad mismatch across ranks",
                     )
 
+    expected_norms = {
+        slot: _expected_unique_grad_norm(
+            (
+                (name, parameter)
+                for wrapper in wrappers
+                for name, parameter in wrapper.adapters[slot].named_parameters()
+            ),
+            ep_size=ep_size,
+            gated=gated,
+        )
+        for slot in range(len(_SLOT_RANKS))
+    }
+
     outcomes = step_slot_optimizers(slot_optimizers, adam_params)
     torch.cuda.synchronize()
     for slot, outcome in outcomes.items():
         assert "grad_norm" in outcome and outcome["grad_norm"] > 0, (slot, outcome)
+        torch.testing.assert_close(
+            outcome["grad_norm"],
+            expected_norms[slot],
+            rtol=1e-4,
+            atol=1e-4,
+            msg=lambda m, s=slot: f"ep={ep_size} gated={gated} slot={s} grad_norm mismatch: {m}",
+        )
 
     for slot, slot_opt in slot_optimizers.items():
         for child in slot_opt.chained_optimizers:
@@ -267,6 +304,78 @@ def _case(*, ep_size: int, gated: bool) -> None:
     dist.barrier()
 
 
+def _check_single_lora_dist_opt_grad_norm(*, ep_size: int) -> None:
+    torch.cuda.manual_seed(4321)
+    model_parallel_cuda_manual_seed(1234)
+    _marked_lora_grad_params_cache.clear()
+    config = _moe_config(ep_size=ep_size, gated=True)
+    spec = get_moe_module_spec(use_te=True, num_experts=4, moe_grouped_gemm=True)
+    mlp = spec(config=config, layer_number=1, pg_collection=ProcessGroupCollection.use_mpu_process_groups()).to(
+        torch.bfloat16
+    )
+    for parameter in mlp.parameters():
+        parameter.requires_grad = False
+    context = AttachContext(
+        lora=LoRAConfig(rank=16, alpha=16, dropout=0, target_modules=None, num_slots=None, seed=7),
+        transformer_config=config,
+        tp_size=2,
+        tp_rank=parallel_state.get_tensor_model_parallel_rank(),
+        naming=FixedPrefixNaming("model.layers.0.mlp.experts."),
+    )
+    assert PackedGroupedExpertsSpec().attach(mlp, None, context) == 2
+    with torch.no_grad():
+        for adapter in (mlp.experts.lora_fc1_adapter, mlp.experts.lora_fc2_adapter):
+            for name, parameter in adapter.named_parameters():
+                if name.endswith("_B"):
+                    gen = torch.Generator(device="cuda").manual_seed(77)
+                    parameter.copy_(
+                        torch.randn(parameter.shape, device="cuda", generator=gen).to(parameter.dtype) * 0.05
+                    )
+
+    ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True, grad_reduce_in_fp32=True)
+    model = DistributedDataParallel(config, ddp_config, mlp)
+    freeze_router_expert_bias([model])
+    optimizer = get_megatron_optimizer(
+        OptimizerConfig(optimizer="adam", lr=1e-2, weight_decay=0.0, bf16=True, use_distributed_optimizer=True),
+        [model],
+        use_gloo_process_groups=False,
+    )
+    generator = torch.Generator(device="cuda").manual_seed(123 + context.tp_rank)
+    x = torch.randn(6, 1, 64, device="cuda", dtype=torch.bfloat16, generator=generator, requires_grad=True)
+
+    model.zero_grad_buffer()
+    output = model(x)[0]
+    output.float().square().sum().backward()
+    reduce_marked_lora_grads([model])
+    # Clone before DistOpt's reduce-scatter overwrites non-owned slices of main_grad when edp_size > 1.
+    ep_rank = parallel_state.get_expert_model_parallel_rank()
+    edp_group = parallel_state.get_expert_data_parallel_group()
+    edp_rank = parallel_state.get_expert_data_parallel_rank()
+    dp_cp_size = parallel_state.get_data_parallel_world_size(with_context_parallel=True)
+    local_sq = torch.zeros((), device="cuda", dtype=torch.float64)
+    for adapter in (mlp.experts.lora_fc1_adapter, mlp.experts.lora_fc2_adapter):
+        for name, parameter in adapter.named_parameters():
+            reduced = parameter.main_grad.detach().clone()
+            dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=edp_group)
+            reduced.div_(dp_cp_size)
+            is_ep_replica = ep_size > 1 and name in _SHARED_OUTER_NAMES
+            if edp_rank == 0 and (not is_ep_replica or ep_rank == 0):
+                local_sq += reduced.double().pow(2).sum()
+    dist.all_reduce(local_sq, op=dist.ReduceOp.SUM)
+    expected_norm = local_sq.sqrt().item()
+
+    finalize_model_grads([model])
+    _, grad_norm, _ = optimizer.step()
+    torch.testing.assert_close(
+        float(grad_norm),
+        expected_norm,
+        rtol=1e-4,
+        atol=1e-4,
+        msg=lambda m: f"single-LoRA DistributedOptimizer ep={ep_size} grad_norm mismatch: {m}",
+    )
+    dist.barrier()
+
+
 if __name__ == "__main__":
     if "LOCAL_RANK" not in os.environ:
         os.execvp("torchrun", ["torchrun", "--standalone", "--nproc_per_node=2", __file__])
@@ -280,6 +389,7 @@ if __name__ == "__main__":
         )
         for gated in (True, False):
             _case(ep_size=ep_size, gated=gated)
+        _check_single_lora_dist_opt_grad_norm(ep_size=ep_size)
         parallel_state.destroy_model_parallel()
     if dist.get_rank() == 0:
         print(

@@ -10,6 +10,7 @@ register_cuda_ci(
     est_time=9000,
     suite="stage-c-8-gpu-h200",
     labels=["ft-long"],
+    cadence="weekly",
     hardware=["hopper", "blackwell"],
     num_gpus=8,
     # Ray only: on Kubernetes, killing a trainer cell loses objects from the Mooncake object store

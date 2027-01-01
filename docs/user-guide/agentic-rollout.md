@@ -337,6 +337,7 @@ but treat it as best-effort until it passes the checks below.
 | MiniMax M2.5 / M2.7 | `minimax_m25` / `minimax_m27` |
 | DeepSeek-V3.2 / V4 / V4.1 | `deepseekv32` / `deepseekv4` / `deepseekv41` |
 | Inkling / Inkling-Small / Inkling2 | `inkling` |
+| Gemma 4 | `gemma4` |
 | Unregistered model or custom template (best-effort) | `default` |
 
 More model families and verification history live in
@@ -473,14 +474,13 @@ Requirements:
 - **A configured reasoning parser.** Ensure `--sglang-reasoning-parser` is set
   (either explicitly or bound by `--tito-model`) so reasoning is parsed into
   `reasoning_content` rather than left inside `content`.
-- **An append-only chat template** verified with `verify_chat_template.py`.
-  Gemma 4 is not a registered `--tito-model` family yet, and its native
-  HuggingFace template still strips non-tool-call assistant turns after a new
-  `user` message even with `preserve_thinking=True`; patch it to preserve
-  supplied `reasoning_content` unconditionally. Note that some fixed templates
-  (such as Qwen3/3.5/3.6/3.8 and Kimi K2.5) emit empty `<think>` tags when
+- **An append-only chat template** — either a registered `--tito-model` family
+  (such as `gemma4`, whose bundled fixed template preserves supplied
+  `reasoning_content` across turns) or a custom template verified with
+  `verify_chat_template.py`. Note that some fixed templates (such as
+  Qwen3/3.5/3.6/3.8 and Kimi K2.5) emit empty `<think>` tags when
   `reasoning_content` is omitted, while others (such as MiniMax, Inkling, Muse
-  Spark, or a patched Gemma 4 template) omit the block completely.
+  Spark, and Gemma 4) omit the block completely.
 
 Call a helper like this only when a new user message arrives; during a tool
 loop, append assistant messages and tool results unchanged:
