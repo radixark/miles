@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import time
 from functools import partial
@@ -224,6 +225,12 @@ def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None
     dist.barrier()
 
 
+def _prune_interrupted_checkpoints(base_dir: Path) -> None:
+    for old in base_dir.iterdir():
+        if re.fullmatch(r"\.iter_[0-9]{7,}\.interrupted-[0-9]+", old.name) and not old.is_symlink() and old.is_dir():
+            shutil.rmtree(old)
+
+
 def save(
     actor: Any,
     iteration: int,
@@ -263,8 +270,9 @@ def save(
 
     with agree_on_failure_context(context="creating FSDP checkpoint directories"):
         if dist.get_rank() == 0:
-            # A crash can leave shards ahead of the tracker. Keep them separate from the retry.
+            # Keep only the most recent interrupted save in this root, even across repeated crashes.
             if checkpoint_dir.is_dir() and step_id > (read_checkpoint_tracker_iteration(base_dir) or 0):
+                _prune_interrupted_checkpoints(base_dir)
                 stale = checkpoint_dir.rename(base_dir / f".{checkpoint_dir.name}.interrupted-{time.time_ns()}")
                 logger.warning(f"[FSDP] Moved unpublished checkpoint to {stale} before retrying")
             checkpoint_dir.mkdir(parents=True)

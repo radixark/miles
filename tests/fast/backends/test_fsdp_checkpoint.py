@@ -112,6 +112,33 @@ def test_save_retries_an_interrupted_step(tmp_path, monkeypatch, single_rank_glo
     assert (tmp_path / checkpoint.CHECKPOINT_TRACKER_FILENAME).read_text() == "3"
 
 
+def test_retries_keep_only_the_latest_interrupted_checkpoint(tmp_path, monkeypatch, single_rank_gloo):
+    actor = _actor(tmp_path)
+    _fake_dcp_save(monkeypatch)
+    checkpoint.save(actor, iteration=1, save_root=tmp_path)
+    published = tmp_path / "iter_0000002"
+    (tmp_path / ".iter_0000002.interrupted-1").mkdir()
+    link = tmp_path / ".iter_0000002.interrupted-2"
+    link.symlink_to(published, target_is_directory=True)
+    notes = tmp_path / ".iter_0000003.interrupted-notes"
+    notes.mkdir()
+
+    _fake_dcp_save(monkeypatch, OSError("disk full"))
+    step = tmp_path / "iter_0000003"
+    for attempt in ("first", "second"):
+        step.mkdir()
+        (step / "shard").write_text(attempt)
+        with pytest.raises(distributed_utils.RanksFailedError, match="disk full"):
+            checkpoint.save(actor, iteration=2, save_root=tmp_path)
+
+        (interrupted,) = (p for p in tmp_path.glob(".iter_*.interrupted-[0-9]*") if not p.is_symlink())
+        assert (interrupted / "shard").read_text() == attempt
+        assert (published / "model/.metadata").read_text() == "shards"
+        assert (tmp_path / checkpoint.CHECKPOINT_TRACKER_FILENAME).read_text() == "2"
+        assert link.is_symlink()
+        assert notes.is_dir()
+
+
 def test_load_skips_empty_optimizer_dirs_left_by_older_no_save_optim_saves(tmp_path, monkeypatch, single_rank_gloo):
     _without_cuda(monkeypatch)
     torch.manual_seed(0)
