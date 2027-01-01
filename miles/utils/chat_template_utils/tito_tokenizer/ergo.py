@@ -131,10 +131,13 @@ class ErgoTITOTokenizer(TITOTokenizer):
         choice = request_source.get("tool_choice")
         tools = request_source.get("tools")
         if turn_args is not None and tools and (choice == "none" or isinstance(choice, dict)):
-            # A client can repeat the original list and selection even when only a subset was rendered.
-            selected = _selected_tools(tools, choice)
-            if self._normalize_tools(selected) == self._normalize_tools(turn_args.get("tools")):
-                request_source = {**request_source, "tools": selected}
+            # A repeated list can include unused tools. Keep the prefix if it still contains every enabled
+            # tool and the client still supplies all definitions that were rendered.
+            offered = self._normalize_tools(tools)
+            recorded = self._normalize_tools(turn_args.get("tools")) or []
+            enabled = _selected_tools(tools, choice) or []
+            if all(tool in offered for tool in recorded) and all(tool in recorded for tool in enabled):
+                request_source = {**request_source, "tools": None}
         super().resolve_tools(request_args, request_source=request_source, turn_args=turn_args)
         if turn_args is None:
             request_args["tools"] = _selected_tools(request_args["tools"], choice)

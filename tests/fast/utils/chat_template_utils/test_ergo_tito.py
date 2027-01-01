@@ -211,7 +211,9 @@ def test_turn_cut_at_every_token_closes_and_continues(tito, engine_tokenizer, th
         kinds.append(tito.cut_kind(token_ids, start))
 
         parser = ErgoOutputParser(engine_tokenizer, starts_in_reasoning=thinking, parse_tool_calls=True)
-        parsed = parser.finish(closed[start:])
+        # The server parses sampled IDs before the closer is added to the next prompt.
+        parsed = parser.finish(sampled[:cut])
+        assert len(parsed.tool_calls) == sampled[:cut].count(ctrl.function_close_id)
         assert turn["reasoning_content"].startswith(parsed.reasoning)
         calls = turn["tool_calls"][: len(parsed.tool_calls)]
         old = prefix + [_assistant(parsed.content, parsed.reasoning, *calls)]
@@ -249,13 +251,15 @@ def test_root_tool_choice_selects_the_engine_prompt(tito, engine_tokenizer, choi
     messages = [{"role": "user", "content": "Read /tmp/x."}]
     prepared = _prepare(tito, messages, tool_choice=choice)
     assert prepared.body["input_ids"] == encode_messages(messages, tokenizer=engine_tokenizer, tools=expected)
-    continued = prepare_chat_request(
-        {"tools": _TOOLS, "tool_choice": choice},
-        tito,
-        config=make_session_server_config(tito_model="ergo"),
-        turn_args=prepared.body,
-    )
-    assert continued.template_args == prepared.template_args
+    for next_choice in (choice, "none"):
+        continued = prepare_chat_request(
+            {"tools": _TOOLS, "tool_choice": next_choice},
+            tito,
+            config=make_session_server_config(tito_model="ergo"),
+            turn_args=prepared.body,
+        )
+        assert continued.template_args == prepared.template_args
+        assert continued.body["tool_choice"] == next_choice
 
 
 def test_per_turn_tool_choice_keeps_the_stored_definitions(tito):
@@ -266,10 +270,14 @@ def test_per_turn_tool_choice_keeps_the_stored_definitions(tito):
     )
     assert continued.template_args == root.template_args
     assert continued.body["tool_choice"] == "none"
-    with pytest.raises(MessageValidationError, match="tools changed"):
-        prepare_chat_request(
-            {"tools": _TOOLS[:1]}, tito, config=make_session_server_config(tito_model="ergo"), turn_args=root.body
-        )
+    for choice in ("auto", "none"):
+        with pytest.raises(MessageValidationError, match="tools changed"):
+            prepare_chat_request(
+                {"tools": _TOOLS[:1], "tool_choice": choice},
+                tito,
+                config=make_session_server_config(tito_model="ergo"),
+                turn_args=root.body,
+            )
 
 
 @pytest.mark.parametrize(
