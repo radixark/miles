@@ -374,12 +374,19 @@ def test_attention_runs_its_adapters_without_sequence_parallel():
     assert model.dense.lora_fc2_adapter.down_B._lora_grad_sum_group == "tp"
 
 
-def test_expert_grad_flags():
-    """EP-replicated partials are summed by reduce_marked_lora_grads; expert params skip the DP all-reduce."""
+@pytest.mark.parametrize("ep_rank", [0, 1])
+def test_expert_grad_flags(monkeypatch, ep_rank):
+    """EP-replicated partials are summed by reduce_marked_lora_grads and counted only on EP rank 0."""
+    from megatron.core import parallel_state
+
+    monkeypatch.setattr(parallel_state, "get_expert_model_parallel_rank", lambda: ep_rank)
     experts = _model().moe.experts
-    assert experts.lora_fc1_adapter.w1_A._lora_grad_sum_group == "ep"
-    assert experts.lora_fc2_adapter.w2_B._lora_grad_sum_group == "ep"
-    assert experts.lora_fc1_adapter.w1_B.allreduce is False
+    for param in (experts.lora_fc1_adapter.w1_A, experts.lora_fc1_adapter.w3_A, experts.lora_fc2_adapter.w2_B):
+        assert param._lora_grad_sum_group == "ep"
+        assert param.shared is (ep_rank != 0)
+    for param in (experts.lora_fc1_adapter.w1_B, experts.lora_fc1_adapter.w3_B, experts.lora_fc2_adapter.w2_A):
+        assert param.allreduce is False
+        assert not getattr(param, "shared", False)
 
 
 def test_mxfp4_uint8_expert_hosts_preserve_allreduce_flag():
