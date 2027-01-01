@@ -140,6 +140,8 @@ class TITOTokenizer:
 
     max_trim_tokens: int = 0
     trailing_token_ids: frozenset[int] = frozenset()
+    # Special token that ends every message, from which the comparator finds where a message starts.
+    end_of_turn_id: int | None = None
     # Family default for ``--allow-stop-token-replace``: whether ``merge_tokens`` may replace
     # the sampled stop token with a different first token of the appended render.
     allow_stop_token_replace: bool = False
@@ -274,6 +276,7 @@ class TITOTokenizer:
             assistant_start_str=self._assistant_start_str,
             special_token_ids=self.special_token_ids,
             trim_trailing_ids=self.trailing_token_ids or None,
+            end_of_turn_id=self.end_of_turn_id,
         )
 
     def default_template_args(self, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:

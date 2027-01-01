@@ -77,6 +77,10 @@ class TokenSeqComparator:
         (see :func:`_trim_trailing`).  Stored as a default; callers of
         :meth:`compare_sequences` may supply additional IDs that are
         **unioned** with this set.
+    end_of_turn_id : int | None
+        Special token that ends every message, e.g. ``<|im_end|>`` (Qwen).
+        With it, a special token sampled inside a reply does not end the
+        assistant's content (see :meth:`_message_opener_idx`).
     """
 
     def __init__(
@@ -85,11 +89,13 @@ class TokenSeqComparator:
         assistant_start_str: str | tuple[str, ...] | None,
         special_token_ids: set[int] | None = None,
         trim_trailing_ids: set[int] | None = None,
+        end_of_turn_id: int | None = None,
     ):
         self.tokenizer = tokenizer
         self._special_ids = self.resolve_special_ids(tokenizer, special_token_ids)
         self._assistant_start_str = assistant_start_str
         self._trim_trailing_ids: set[int] | None = set(trim_trailing_ids) if trim_trailing_ids else None
+        self._end_of_turn_id = end_of_turn_id
 
     @staticmethod
     def collect_special_ids(tokenizer) -> set[int]:
@@ -254,8 +260,8 @@ class TokenSeqComparator:
     def _is_assistant_content(self, segments: list[Segment], idx: int) -> bool:
         """Check if the content segment at *idx* belongs to an assistant message.
 
-        Decodes the preceding special-token segment and the first few tokens of
-        the current segment *separately*, then concatenates the decoded strings.
+        Decodes the message's opening special token and the first few tokens
+        after it *separately*, then concatenates the decoded strings.
         If the result starts with ``assistant_start_str`` (e.g.
         ``"<|im_start|>assistant"``), this segment is classified as assistant
         content — mismatches there are expected and non-severe.
@@ -267,13 +273,31 @@ class TokenSeqComparator:
             return False
         if idx == 0:
             return False
-        prev = segments[idx - 1]
-        if not prev.is_special:
+        opener_idx = self._message_opener_idx(segments, idx)
+        if not segments[opener_idx].is_special:
             return False
-        special_text = self._decode(prev.token_ids)
+        special_text = self._decode(segments[opener_idx].token_ids)
         # Decode enough prefix tokens to capture the role label (e.g. "assistant\n").
-        content_prefix = self._decode(segments[idx].token_ids[:20])
+        content_prefix = self._decode(segments[opener_idx + 1].token_ids[:20])
         return (special_text + content_prefix).startswith(self._assistant_start_str)
+
+    def _message_opener_idx(self, segments: list[Segment], idx: int) -> int:
+        """Index of the special token that opens the message holding the content segment at *idx*.
+
+        With ``end_of_turn_id``, that is the first special token after the
+        previous end of turn: a later one is part of the message, such as a
+        ``<|im_start|>`` the model sampled inside its reply.  Without it, the
+        nearest preceding special token is taken as the opener.
+        """
+        opener_idx = idx - 1
+        if self._end_of_turn_id is None:
+            return opener_idx
+        for i in range(idx - 1, -1, -1):
+            if segments[i].token_ids == [self._end_of_turn_id]:
+                break
+            if segments[i].is_special:
+                opener_idx = i
+        return opener_idx
 
     def _decode(self, token_ids: list[int]) -> str:
         return self.tokenizer.decode(token_ids, skip_special_tokens=False)

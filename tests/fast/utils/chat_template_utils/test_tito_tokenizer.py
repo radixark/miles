@@ -8,6 +8,10 @@ TestConfig
     them to the comparator.  These are NOT behavioral tests — they guard
     against accidental config regressions when modifying __init__.
 
+TestQwenSampledSpecialTokens
+    A special token inside a message does not change whose text follows it, and
+    a reply that ends with ``<|endoftext|>`` stays a hard mismatch.
+
 TestCompletionPostprocess
     Verifies that the default completion hook is an identity operation.
 
@@ -681,6 +685,50 @@ class TestCompletionPostprocess:
             "finish_reason": "stop",
             "meta_info": {"existing": True},
         }
+
+
+class TestQwenSampledSpecialTokens:
+    _QUESTION = "<|im_start|>user\nWeather?<|im_end|>\n"
+
+    @staticmethod
+    def _compare(tito: TITOTokenizer, expected: str, actual: str) -> list[MismatchType]:
+        expected_ids, actual_ids = (
+            tito.tokenizer.encode(text, add_special_tokens=False) for text in (expected, actual)
+        )
+        return [mismatch.type for mismatch in tito.create_comparator().compare_sequences(expected_ids, actual_ids)]
+
+    @pytest.mark.parametrize("sampled", ["<|im_start|>", "<|im_start|>user\n", "<|vision_start|>"])
+    def test_reply_text_after_a_sampled_special_token_is_assistant_text(
+        self, qwen3_tito: Qwen3TITOTokenizer, sampled: str
+    ):
+        """The render closes the reasoning that the model left open after the special token."""
+        reply = f"{self._QUESTION}<|im_start|>assistant\n<think>\nCall {sampled}function_calls>"
+
+        assert self._compare(qwen3_tito, f"{reply}\n</think>\n\n<|im_end|>\n", f"{reply}<|im_end|>") == [
+            MismatchType.ASSISTANT_TEXT
+        ]
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            pytest.param("<|im_start|>user\n<tool_response>\n{}", id="next-message"),
+            pytest.param("<|im_start|>user\n<|vision_start|>{}", id="after-special-token"),
+            pytest.param("<|im_start|>user\n<|im_start|>assistant\n{}", id="after-quoted-assistant-start"),
+        ],
+    )
+    def test_user_text_after_such_a_reply_is_non_assistant_text(self, qwen3_tito: Qwen3TITOTokenizer, message: str):
+        history = f"{self._QUESTION}<|im_start|>assistant\nCall <|vision_start|>it<|im_end|>\n{message}<|im_end|>\n"
+
+        assert self._compare(qwen3_tito, history.format("15"), history.format("16")) == [
+            MismatchType.NON_ASSISTANT_TEXT
+        ]
+
+    def test_reply_ending_with_endoftext_is_a_special_token_mismatch(self, qwen3_tito: Qwen3TITOTokenizer):
+        reply = f"{self._QUESTION}<|im_start|>assistant\nCall <|vision_start|>it"
+
+        assert self._compare(qwen3_tito, f"{reply}<|im_end|>\n", f"{reply}<|endoftext|>") == [
+            MismatchType.SPECIAL_TOKEN_TYPE
+        ]
 
 
 class TestInklingComparatorBoundaries:
