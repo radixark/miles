@@ -191,15 +191,24 @@ class TruncationGrammar:
     def _decode_turn(
         self, tokenizer: Any, token_ids: list[int], completion_start: int, message_boundary_ids: set[int]
     ) -> tuple[str, str]:
-        """Decode the generation prompt (which may open reasoning) and the sampled text for marker matching."""
-        boundary = next(
-            (i for i in range(completion_start - 1, -1, -1) if token_ids[i] in message_boundary_ids),
-            0,
-        )
-        return (
-            tokenizer.decode(token_ids[boundary:completion_start]),
-            tokenizer.decode(token_ids[completion_start:]),
-        )
+        return _decode_turn(tokenizer, token_ids, completion_start, message_boundary_ids)
+
+
+def _decode_turn(
+    tokenizer: Any, token_ids: list[int], completion_start: int, message_boundary_ids: set[int]
+) -> tuple[str, str]:
+    """Decode the turn's prompt text after its last message boundary, and its sampled text.
+
+    The prompt text holds the generation prompt, which may open reasoning.
+    """
+    boundary = next(
+        (i for i in range(completion_start - 1, -1, -1) if token_ids[i] in message_boundary_ids),
+        0,
+    )
+    return (
+        tokenizer.decode(token_ids[boundary:completion_start]),
+        tokenizer.decode(token_ids[completion_start:]),
+    )
 
 
 def _started_marker(text: str, marker: str, openers: list[str]) -> int:
