@@ -6,9 +6,8 @@ message inside an unclosed structure.  A family declares a ``TruncationCloser``
 on its ``FixedTemplate``; the closer returns the tokens that close the turn
 after the sampled tokens, without changing any of them.
 
-``TruncationGrammar`` is the closer for families whose assistant turn is one
-message with paired text markers.  Its markers are matched in decoded text, the
-way SGLang's reasoning and tool-call parsers see them.
+``TruncationGrammar`` closes a single message with paired markers. By default
+it scans decoded text; token-level protocols can expose only their control tokens.
 """
 
 from __future__ import annotations
@@ -98,6 +97,11 @@ class TruncationGrammar:
     def reasoning_answer_delimiter(self) -> str:
         return self.think.close_marker
 
+    def _turn_text(
+        self, tokenizer: Any, token_ids: list[int], completion_start: int, message_boundary_ids: set[int]
+    ) -> tuple[str, str]:
+        return _decode_turn(tokenizer, token_ids, completion_start, message_boundary_ids)
+
     def close_truncated_turn(
         self, token_ids: list[int], completion_start: int, *, tokenizer: Any, message_boundary_ids: set[int]
     ) -> list[int]:
@@ -105,7 +109,7 @@ class TruncationGrammar:
 
         Partial tool-call arguments are left as sampled.
         """
-        prompt_text, completion_text = _decode_turn(tokenizer, token_ids, completion_start, message_boundary_ids)
+        prompt_text, completion_text = self._turn_text(tokenizer, token_ids, completion_start, message_boundary_ids)
         stack, _ = self.scan(completion_text, self.opened_by(prompt_text))
         # A closing marker written as several tokens can be cut partway; a single-token one cannot.
         marker_is_text = bool(stack) and len(tokenizer.encode(stack[-1].close_marker, add_special_tokens=False)) > 1
@@ -115,7 +119,7 @@ class TruncationGrammar:
     def cut_kind(
         self, token_ids: list[int], completion_start: int, *, tokenizer: Any, message_boundary_ids: set[int]
     ) -> str:
-        prompt_text, completion_text = _decode_turn(tokenizer, token_ids, completion_start, message_boundary_ids)
+        prompt_text, completion_text = self._turn_text(tokenizer, token_ids, completion_start, message_boundary_ids)
         stack, _ = self.scan(completion_text, self.opened_by(prompt_text))
         if any(pair in self.tool_blocks for pair in stack):
             return "tool_call"
@@ -128,7 +132,7 @@ class TruncationGrammar:
         end-of-turn token at ``turn_end - 1``; a family without one ends the turn at ``turn_end``.
         """
         start, end = span
-        prompt_text, turn_text = _decode_turn(tokenizer, token_ids[:end], start, message_boundary_ids)
+        prompt_text, turn_text = self._turn_text(tokenizer, token_ids[:end], start, message_boundary_ids)
         stack, problems = self.scan(turn_text, self.opened_by(prompt_text))
         if stack:
             problems.append("unclosed: " + ", ".join(repr(pair.close_marker) for pair in reversed(stack)))

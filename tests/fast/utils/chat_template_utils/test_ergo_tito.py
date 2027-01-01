@@ -157,6 +157,21 @@ def test_text_that_spells_a_control_piece_never_becomes_one(tito):
     )
 
 
+def test_truncation_ignores_literal_control_pieces(tito, engine_tokenizer):
+    ctrl = engine_tokenizer.control_protocol
+    prompt = _render(tito, [{"role": "user", "content": "Explain the markers."}], add_generation_prompt=True)
+    sampled = prompt + engine_tokenizer.encode("A literal <ctrl2>")
+    assert tito.cut_kind(sampled, len(prompt)) == "reasoning"
+    assert tito.close_truncated_turn(sampled, len(prompt)) == [ctrl.reasoning_close_id, ctrl.close_id]
+
+    sampled += [ctrl.reasoning_close_id, ctrl.function_open_id]
+    sampled += engine_tokenizer.encode('{"name":"cat","arguments":{"path":"<ctrl4>')
+    closer = tito.close_truncated_turn(sampled, len(prompt))
+    assert closer == [ctrl.function_close_id, ctrl.close_id]
+    closed = sampled + closer
+    assert tito.check_turn_structure(closed, (len(prompt), len(closed))) == []
+
+
 def test_decode_is_the_inverse_of_encode(tito):
     text = "\nAssistant<ctrl0><ctrl1>Use ls.<ctrl2>Ok<ctrl3>{}<ctrl4><ctrl100>"
     token_ids = tito.tokenizer.encode(text)

@@ -12,6 +12,17 @@ from miles.utils.reasoning import REASONING_DELIMITERS
 _OPEN, _CLOSE = "<ctrl0>", "<ctrl100>"
 
 
+class _ErgoTruncation(TruncationGrammar):
+    def _turn_text(
+        self, tokenizer: Any, token_ids: list[int], completion_start: int, message_boundary_ids: set[int]
+    ) -> tuple[str, str]:
+        # The generation prompt ends with the reasoning opener or closer. Only CONTROL IDs
+        # change the parser state; ordinary text can spell the same markers.
+        prompt = token_ids[completion_start - 1 : completion_start]
+        controls = [tid for tid in token_ids[completion_start:] if tid in tokenizer.control_token_ids]
+        return tokenizer.decode(prompt), tokenizer.decode(controls)
+
+
 class ErgoTITOTokenizer(TITOTokenizer):
     """Amazon Ergo: messages framed by CONTROL ids from SGLang's own encoder.
 
@@ -35,7 +46,7 @@ class ErgoTITOTokenizer(TITOTokenizer):
         # The encoder requires one result for each call directly after the calls.
         roles_after_tool_call=frozenset({"tool"}),
         roles_after_no_tool_call=frozenset({"user", "assistant"}),
-        truncation_closer=TruncationGrammar(
+        truncation_closer=_ErgoTruncation(
             think=MarkerPair(*REASONING_DELIMITERS["ergo"]),
             tool_blocks=(MarkerPair("<ctrl3>", "<ctrl4>"),),
             end_of_turn=_CLOSE,
