@@ -78,15 +78,37 @@ def test_failed_save_keeps_previous_tracker_and_removes_partial_checkpoint(
     assert (save_dir / "latest_checkpointed_iteration.txt").read_text() == "2"
 
 
-def test_save_refuses_to_overwrite_a_published_checkpoint(tmp_path, monkeypatch, single_rank_gloo):
+@pytest.mark.parametrize("latest", [3, 4])
+def test_save_refuses_to_overwrite_a_published_checkpoint(tmp_path, monkeypatch, single_rank_gloo, latest):
     actor = _actor(tmp_path)
     _fake_dcp_save(monkeypatch)
     checkpoint.save(actor, iteration=2, save_root=tmp_path)
+    if latest == 4:
+        checkpoint.save(actor, iteration=3, save_root=tmp_path)
 
     with pytest.raises(distributed_utils.RanksFailedError, match="FileExistsError"):
         checkpoint.save(actor, iteration=2, save_root=tmp_path)
 
     assert (tmp_path / "iter_0000003/model/.metadata").read_text() == "shards"
+    assert (tmp_path / checkpoint.CHECKPOINT_TRACKER_FILENAME).read_text() == str(latest)
+
+
+@pytest.mark.parametrize("latest", [None, 2])
+def test_save_retries_an_interrupted_step(tmp_path, monkeypatch, single_rank_gloo, latest):
+    actor = _actor(tmp_path)
+    _fake_dcp_save(monkeypatch)
+    if latest is not None:
+        checkpoint.save(actor, iteration=latest - 1, save_root=tmp_path)
+    step = tmp_path / "iter_0000003"
+    (step / "optimizer").mkdir(parents=True)
+    (step / "optimizer/.metadata").write_text("stale")
+
+    checkpoint.save(actor, iteration=2, save_root=tmp_path)
+
+    assert not (step / "optimizer").exists()
+    (interrupted,) = tmp_path.glob(".iter_0000003.interrupted-*")
+    assert (interrupted / "optimizer/.metadata").read_text() == "stale"
+    assert (step / "model/.metadata").read_text() == "shards"
     assert (tmp_path / checkpoint.CHECKPOINT_TRACKER_FILENAME).read_text() == "3"
 
 

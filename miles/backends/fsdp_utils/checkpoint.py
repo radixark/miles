@@ -15,7 +15,11 @@ from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_di
 from torch.distributed.checkpoint.stateful import Stateful
 
 from miles.backends.training_utils.checkpoint.pending_save import PendingSave
-from miles.backends.training_utils.checkpoint.tracker import CHECKPOINT_TRACKER_FILENAME, find_tracked_checkpoint
+from miles.backends.training_utils.checkpoint.tracker import (
+    CHECKPOINT_TRACKER_FILENAME,
+    find_tracked_checkpoint,
+    read_checkpoint_tracker_iteration,
+)
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.distributed_utils import RanksFailedError, agree_on_failure_context, raise_if_any_rank_failed
@@ -259,7 +263,10 @@ def save(
 
     with agree_on_failure_context(context="creating FSDP checkpoint directories"):
         if dist.get_rank() == 0:
-            # Failure cleanup may only remove a step created by this save.
+            # A crash can leave shards ahead of the tracker. Keep them separate from the retry.
+            if checkpoint_dir.is_dir() and step_id > (read_checkpoint_tracker_iteration(base_dir) or 0):
+                stale = checkpoint_dir.rename(base_dir / f".{checkpoint_dir.name}.interrupted-{time.time_ns()}")
+                logger.warning(f"[FSDP] Moved unpublished checkpoint to {stale} before retrying")
             checkpoint_dir.mkdir(parents=True)
             for dirname in dcp_states:
                 (checkpoint_dir / dirname).mkdir()
