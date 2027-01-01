@@ -138,6 +138,44 @@ def test_log_multi_turn_data_passes_explicit_extrema_reductions(monkeypatch):
     assert captured["reduction_by_key"] == log_utils._MULTI_TURN_REDUCTION_BY_KEY
 
 
+def test_multi_turn_metrics_weight_samples_across_uneven_shards(monkeypatch):
+    parallel_state = SimpleNamespace(tp=SimpleNamespace(rank=0), is_pp_last_stage=True)
+    monkeypatch.setattr(log_utils, "get_parallel_state", lambda: parallel_state)
+    gathered = []
+
+    def capture(metric_name, args, rollout_id, log_dict, reduction_by_key=None):
+        gathered.append(log_dict)
+
+    monkeypatch.setattr(log_utils, "gather_log_data", capture)
+    args = SimpleNamespace(rollout_max_response_len=8)
+    # One microbatch per rank, with three short responses on one rank and one clipped response on the other.
+    for masks, rounds in [
+        ([[1, 1, 0], [1, 1], [1]], [1, 3, 2]),
+        ([[1, 1, 1, 0, 0, 1, 1, 1]], [10]),
+    ]:
+        log_utils.log_multi_turn_data(
+            rollout_id=7,
+            args=args,
+            rollout_data={"loss_masks": [torch.tensor(mask) for mask in masks], "round_number": rounds},
+        )
+
+    reduced = log_utils.reduce_gathered_log_dict(
+        gathered, dp_size=2, reduction_by_key=log_utils._MULTI_TURN_REDUCTION_BY_KEY
+    )
+    assert reduced == {
+        "raw_response_length/response_length_mean": 14 / 4,
+        "raw_response_length/response_length_max": 8,
+        "raw_response_length/response_length_min": 1,
+        "raw_response_length/response_length_clip_ratio": 1 / 4,
+        "wo_obs_response_length/response_length_mean": 11 / 4,
+        "wo_obs_response_length/response_length_max": 6,
+        "wo_obs_response_length/response_length_min": 1,
+        "multi_turn_metric/round_number_mean": 16 / 4,
+        "multi_turn_metric/round_number_max": 10,
+        "multi_turn_metric/round_number_min": 1,
+    }
+
+
 class TestLogRolloutDataCountShare:
     def test_the_count_share_divides_by_the_effective_dp_size(self, monkeypatch):
         """Independent cells gather over effective_dp_cp, so the per-cell count must be the scored rollouts / live

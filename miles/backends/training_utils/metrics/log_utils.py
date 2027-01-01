@@ -416,26 +416,32 @@ def log_multi_turn_data(rollout_id: int, args: Namespace, rollout_data: RolloutB
                 if val:  # Check if val is not empty
                     device = val[0].device  # Get device from first tensor
 
-                    # Vectorized length calculation using torch
+                    # The rollout-side schedule balances microbatch counts, but ranks can have different
+                    # sample counts. Pass (sum, count) for means so each sample has equal weight.
+                    count = len(val)
                     raw_response_lengths = torch.tensor([v.shape[0] for v in val], dtype=torch.float32, device=device)
-                    log_dict["raw_response_length/response_length_mean"] = raw_response_lengths.mean().item()
+                    log_dict["raw_response_length/response_length_mean"] = (raw_response_lengths.sum().item(), count)
                     log_dict["raw_response_length/response_length_max"] = raw_response_lengths.max().item()
                     log_dict["raw_response_length/response_length_min"] = raw_response_lengths.min().item()
                     log_dict["raw_response_length/response_length_clip_ratio"] = (
-                        (raw_response_lengths >= args.rollout_max_response_len).float().mean().item()
+                        (raw_response_lengths >= args.rollout_max_response_len).sum().item(),
+                        count,
                     )
 
                     # Vectorized sum calculation using torch - stay on GPU
                     wo_obs_response_lengths = torch.tensor(
                         [v.sum().item() for v in val], dtype=torch.float32, device=device
                     )
-                    log_dict["wo_obs_response_length/response_length_mean"] = wo_obs_response_lengths.mean().item()
+                    log_dict["wo_obs_response_length/response_length_mean"] = (
+                        wo_obs_response_lengths.sum().item(),
+                        count,
+                    )
                     log_dict["wo_obs_response_length/response_length_max"] = wo_obs_response_lengths.max().item()
                     log_dict["wo_obs_response_length/response_length_min"] = wo_obs_response_lengths.min().item()
             if key == "round_number":
                 # Use numpy for vectorized round number statistics
                 round_number_array = np.array(val)
-                log_dict["multi_turn_metric/round_number_mean"] = np.mean(round_number_array)
+                log_dict["multi_turn_metric/round_number_mean"] = (round_number_array.sum().item(), len(val))
                 log_dict["multi_turn_metric/round_number_max"] = np.max(round_number_array)
                 log_dict["multi_turn_metric/round_number_min"] = np.min(round_number_array)
         gather_log_data(
