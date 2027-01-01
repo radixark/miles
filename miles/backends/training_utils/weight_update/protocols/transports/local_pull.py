@@ -40,6 +40,10 @@ class LocalPullTransport:
         self.socket_path = f"ipc://{tempfile.gettempdir()}/miles-colocated-pull-{uuid.uuid4().hex}.sock"
         self._sock.bind(self.socket_path)
 
+    @property
+    def is_session_open(self) -> bool:
+        return self._is_session_open
+
     def connect_peer(self, transfer_engine_info: dict | None) -> str:
         """The engine rank on this GPU reaches this process's own socket, whatever it published."""
         return self.socket_path

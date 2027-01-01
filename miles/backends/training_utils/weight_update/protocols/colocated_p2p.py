@@ -1,4 +1,5 @@
 import functools
+import logging
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
@@ -25,6 +26,8 @@ from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_
 from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.utils import async_utils
 from miles.utils.distributed_utils import get_gloo_group
+
+logger = logging.getLogger(__name__)
 
 
 class UpdateWeightFromColocatedP2P(UpdateWeightP2P):
@@ -119,15 +122,40 @@ class UpdateWeightFromColocatedP2P(UpdateWeightP2P):
                     check_weight_sync_results(async_utils.wait_futures(done_ops), is_lora=False)
                 raise
 
+    def send_bucket(self, converted_named_tensors: list[tuple[str, torch.Tensor]]) -> None:
+        try:
+            super().send_bucket(converted_named_tensors)
+        except BaseException:
+            self._close_local_pull_session_on_error()
+            raise
+
     def after_base_weights(self) -> None:
         """Wait for every write, tell the engine rank the stream ended, and on the driver surface every engine's
         result."""
-        super().after_base_weights()
+        try:
+            super().after_base_weights()
+        except BaseException:
+            self._close_local_pull_session_on_error()
+            raise
         if self.is_sender:
             self._local_pull_transport.end_session()
         if dist.get_rank() == 0:
             check_weight_sync_results(async_utils.wait_futures(self._pull_ops), is_lora=False)
             self._pull_ops = []
+
+    def _close_local_pull_session_on_error(self) -> None:
+        # keep the engine from hanging on timeout_s waiting for End when a write error aborts the sync early
+        if not self.is_sender or not self._local_pull_transport.is_session_open:
+            return
+        if self._transfer_buffers is not None:
+            try:
+                self._transfer_buffers.wait_for_all_writes()
+            except BaseException:
+                pass
+        try:
+            self._local_pull_transport.end_session()
+        except BaseException:
+            logger.warning("Failed to close colocated pull session after write error", exc_info=True)
 
     def after_engines_resumed(self) -> None:
         if self._transfer_buffers is not None:

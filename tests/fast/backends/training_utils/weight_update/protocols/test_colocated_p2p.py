@@ -1,3 +1,8 @@
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfNameRoute
 from miles.backends.training_utils.weight_update.protocols.colocated_p2p import (
     UpdateWeightFromColocatedP2P,
@@ -36,3 +41,25 @@ def test_iteration_options_passes_the_route_except_on_export_rounds():
 
     assert protocol.iteration_options(None, exporting=False) == {"route": route}
     assert protocol.iteration_options(None, exporting=True) == {}
+
+
+@pytest.mark.parametrize(("method", "args"), [("send_bucket", ([],)), ("after_base_weights", ())])
+def test_write_error_still_closes_the_open_local_pull_session(method, args):
+    """When an engine Ack(error) raises out of send_bucket or after_base_weights, the trainer must still send End
+    so the engine releases IPC handles immediately instead of waiting for timeout_s."""
+    events: list[str] = []
+    protocol = object.__new__(UpdateWeightFromColocatedP2P)
+    protocol.is_sender = True
+    protocol._transfer_buffers = SimpleNamespace(wait_for_all_writes=lambda: events.append("wait"))
+    protocol._local_pull_transport = SimpleNamespace(
+        is_session_open=True, end_session=lambda: events.append("end_session")
+    )
+    with (
+        patch(
+            f"miles.backends.training_utils.weight_update.protocols.p2p.UpdateWeightP2P.{method}",
+            side_effect=RuntimeError("b.weight: 30 bytes sent, 24 published"),
+        ),
+        pytest.raises(RuntimeError, match="b.weight: 30 bytes sent, 24 published"),
+    ):
+        getattr(protocol, method)(*args)
+    assert events == ["wait", "end_session"]
