@@ -6,6 +6,7 @@
             both paths: finish length → TRUNCATED; budget ≤ 0 → TRUNCATED
         [b] token space only: last turn → COMPLETED; budget − len(obs) ≤ 0 → TRUNCATED;
             otherwise checkpoint + append
+            legacy: observation larger than the remaining budget → TRUNCATED
         [c] legacy only (the processor expands the observation before the append, so the budget is exact):
             budget ≤ 0 → TRUNCATED; last turn → COMPLETED
 
@@ -28,6 +29,7 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pybase64
 import pytest
+import torch
 from examples.geo3k_vlm.multi_turn import rollout
 
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
@@ -203,6 +205,41 @@ async def test_generation_uses_caller_state_and_closes_environment_on_every_retu
     else:
         infer.assert_not_called()
         assert sample.tokens == [10]
+
+
+@pytest.mark.parametrize("observation", [[30, 31], [30, 31, 32]], ids=["exact-fit", "overflow"])
+async def test_legacy_observation_and_media_must_fit_together(monkeypatch, observation):
+    env = SimpleNamespace(reset=Mock(), close=Mock())
+    sample = Sample(prompt="question", tokens=[10], loss_mask=[], rollout_log_probs=[])
+    infer = AsyncMock(return_value=("answer", [20], [-0.2], "stop"))
+    media = {"images": ["image"]}
+    pixels = torch.ones(1, 2)
+
+    await _run(
+        monkeypatch,
+        env=env,
+        state=_state(max_seq_len=4),
+        sample=sample,
+        budget=3,
+        max_turns=2,
+        infer=infer,
+        env_step=Mock(return_value=(observation, ["image"], media, {"pixel_values": pixels}, False)),
+    )
+
+    infer.assert_awaited_once()
+    env.close.assert_called_once()
+    assert sample.status == Sample.Status.TRUNCATED
+    kept = [30, 31] if len(observation) == 2 else []
+    assert sample.tokens == [10, 20, *kept]
+    assert sample.response_length == 1 + len(kept)
+    assert sample.loss_mask == [1] + [0] * len(kept)
+    assert sample.rollout_log_probs == [-0.2] + [0.0] * len(kept)
+    if kept:
+        assert sample.multimodal_inputs == media
+        assert torch.equal(sample.multimodal_train_inputs["pixel_values"], pixels)
+    else:
+        assert sample.multimodal_inputs is None
+        assert sample.multimodal_train_inputs is None
 
 
 class TestObservationStaysOutOfAnEndingSample:
