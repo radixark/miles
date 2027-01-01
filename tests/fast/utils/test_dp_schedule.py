@@ -30,6 +30,7 @@ def make_args(
     balance_data=False,
     balance_by_flops=False,
     allow_partial_train_step=False,
+    data_pad_size_multiplier=1,
 ):
     return RolloutConfig.model_construct(
         micro_batch_size=micro_batch_size,
@@ -40,6 +41,7 @@ def make_args(
         hf_checkpoint="unused",
         allow_partial_train_step=allow_partial_train_step,
         train_backend="megatron",
+        data_pad_size_multiplier=data_pad_size_multiplier,
     )
 
 
@@ -619,3 +621,26 @@ def test_score_only_rows_that_cannot_fill_every_rank_stay_unscored():
     assert len(_rows_of(schedule, micro_batches=slice(None, num_trained))) == 6
     assert len(_rows_of(schedule, micro_batches=slice(num_trained, None))) == 2
     assert schedule.num_score_only_microbatches == 1
+
+
+def test_trie_dp_alignment_splits_between_shared_prompt_groups():
+    """Growing a single multi-prompt trie bin to dp_size must cut between prompt subtrees rather than
+    alternating samples from every prompt across both ranks."""
+    prompt_a = list(range(1, 201))
+    prompt_b = list(range(1001, 1201))
+    tokens = [prompt_a + [10 + i] * 40 for i in range(4)] + [prompt_b + [20 + i] * 40 for i in range(4)]
+    lengths = [len(seq) for seq in tokens]
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=1024, balance_data=True)
+    tp = make_tp(dp_size=2).model_copy(update={"share_prefix_min_tokens": 1})
+
+    schedule = build_dp_schedule(
+        args,
+        tp,
+        lengths,
+        global_batch_size=8,
+        rollout_indices=list(range(8)),
+        tokens=tokens,
+    )
+
+    assert schedule.num_microbatches == [1]
+    assert sorted(sorted(part) for part in schedule.partitions) == [[0, 1, 2, 3], [4, 5, 6, 7]]
