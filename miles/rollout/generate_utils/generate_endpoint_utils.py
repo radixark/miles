@@ -19,6 +19,7 @@ from miles.rollout.generate_utils.sampling_mask import (
     should_return_sampling_mask,
 )
 from miles.router.backend import make_router_backend
+from miles.utils.http_utils import split_output_token_logprobs
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, lora_rollout_enabled
 from miles.utils.media_refs import has_media, rollout_media_payload
 from miles.utils.output_store.plan import (
@@ -220,11 +221,7 @@ async def update_sample_from_response(
         sample.tokens = payload["input_ids"]
     adopt_expanded_prompt_ids(sample, payload, output)
 
-    if x := output["meta_info"].get("output_token_logprobs"):
-        new_response_tokens = [item[1] for item in x]
-        new_response_log_probs = [item[0] for item in x]
-    else:
-        new_response_tokens, new_response_log_probs = [], []
+    new_response_tokens, new_response_log_probs = split_output_token_logprobs(output["meta_info"])
 
     via_store = payload.get(OUTPUT_STORE_REQUEST_KEY, False)
     sampling_logprobs_mode = payload.get("sampling_logprobs_mode", "selected")

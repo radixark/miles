@@ -22,6 +22,7 @@ This lets us simulate 20 seconds of polling in <1ms of real time.
 """
 
 import asyncio
+import gc
 import inspect
 import json
 import multiprocessing
@@ -1015,25 +1016,126 @@ class TestDecodeResponseJson:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("size", [16, http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 64])
+    @pytest.mark.parametrize("split_logprobs", [False, True])
     async def test_post_retries_transient_non_utf8_reply_regardless_of_size(
-        self, size: int, monkeypatch: pytest.MonkeyPatch
+        self, size: int, split_logprobs: bool, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         calls = []
         valid_payload = {"text": "z" * size}
 
         def respond(request):
+            assert gc.isenabled()
             calls.append(request)
             if len(calls) == 1:
                 return httpx.Response(200, content=b'{"s": "' + b"\xff" * size + b'"}')
             return httpx.Response(200, content=json.dumps(valid_payload).encode("utf-8"))
 
         async def no_wait(_):
-            pass
+            assert gc.isenabled()
 
         monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            assert await http_utils._post(client, "http://engine/generate", {}) == valid_payload
+            result = await http_utils._post(client, "http://engine/generate", {}, split_logprobs=split_logprobs)
+            assert result == valid_payload
         assert len(calls) == 2
+
+
+class TestGenerateLogprobs:
+    @pytest.mark.parametrize("bom", [False, True])
+    @pytest.mark.parametrize("distributed", [False, True])
+    async def test_only_opted_in_posts_split_rows(self, bom, distributed, monkeypatch):
+        rows = [[-0.125, 42, None], [-1.25, 7, "text"]] * 2048
+        payload = {"text": "ok", "meta_info": {"output_token_logprobs": rows, "completion_tokens": len(rows)}}
+        body = (b"\xef\xbb\xbf" if bom else b"") + orjson.dumps(payload)
+        assert len(body) >= http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES
+
+        async def respond(request):
+            assert gc.isenabled()
+            await asyncio.sleep(0)
+            assert gc.isenabled()
+            return httpx.Response(200, content=body)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            assert await http_utils._post(client, "http://engine/generate", {}, max_retries=1) == payload
+            monkeypatch.setattr(http_utils, "_distributed_post_enabled", distributed)
+            if distributed:
+                actor = _run_init_ray_distributed_post(monkeypatch).actor_class(concurrency=1)
+                await actor._client.aclose()
+                actor._client = client
+                remote = SimpleNamespace(do_post=SimpleNamespace(remote=actor.do_post))
+                monkeypatch.setattr(http_utils, "_post_actors", [remote])
+                monkeypatch.setattr(http_utils, "_rollout_client", lambda: pytest.fail("unexpected local fallback"))
+            else:
+                monkeypatch.setattr(http_utils, "_rollout_client", lambda: client)
+            result = await http_utils.post("http://engine/generate", {}, max_retries=1, split_logprobs=True)
+        assert gc.isenabled()
+        meta = result["meta_info"]
+        assert isinstance(meta["output_token_logprobs"], http_utils._FlatTokenLogprobs)
+        assert len(meta["output_token_logprobs"]) == meta["completion_tokens"] == len(rows)
+        assert http_utils.split_output_token_logprobs(meta) == ([row[1] for row in rows], [row[0] for row in rows])
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_restore_gc_after_decode_and_split(self, enabled, monkeypatch):
+        original = gc.isenabled()
+        decode = http_utils._decode_response_json
+        split = http_utils.split_output_token_logprobs
+
+        def check_paused(response):
+            assert not gc.isenabled()
+            return decode(response)
+
+        def check_split_paused(meta):
+            assert not gc.isenabled()
+            return split(meta)
+
+        monkeypatch.setattr(http_utils, "_decode_response_json", check_paused)
+        monkeypatch.setattr(http_utils, "split_output_token_logprobs", check_split_paused)
+        padding = b" " * http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES
+
+        def decode_body(body):
+            return http_utils._decode_generate_response(httpx.Response(200, content=body + padding))
+
+        try:
+            (gc.enable if enabled else gc.disable)()
+            output = decode_body(b'{"meta_info":{"output_token_logprobs":[[-0.5,23,null]]}}')
+            assert split(output["meta_info"]) == ([23], [-0.5])
+            assert gc.isenabled() is enabled
+            assert decode_body(b"bad json") == "bad json" + padding.decode()
+            assert gc.isenabled() is enabled
+            with pytest.raises(UnicodeDecodeError):
+                decode_body(b'{"text":"\xff"}')
+            assert gc.isenabled() is enabled
+            with pytest.raises(http_utils.ResponseDecodeError, match="output_token_logprobs"):
+                decode_body(b'{"meta_info":{"output_token_logprobs":[[]]}}')
+            assert gc.isenabled() is enabled
+        finally:
+            (gc.enable if original else gc.disable)()
+
+    def test_split_discards_transient_rows_before_gc_resumes(self):
+        response = httpx.Response(
+            200, content=orjson.dumps({"meta_info": {"output_token_logprobs": [[-0.25, 42, None]] * 8192}})
+        )
+
+        def collections(decode):
+            count = 0
+
+            def on_gc(phase, info):
+                nonlocal count
+                count += phase == "start"
+
+            gc.collect(0)
+            gc.callbacks.append(on_gc)
+            try:
+                for _ in range(8):
+                    http_utils.split_output_token_logprobs(decode(response)["meta_info"])
+            finally:
+                gc.callbacks.remove(on_gc)
+            return count
+
+        baseline = collections(http_utils._decode_response_json)
+        optimized = collections(http_utils._decode_generate_response)
+        assert baseline >= 4
+        assert optimized <= baseline // 4
 
 
 class TestAiohttpRolloutClient:

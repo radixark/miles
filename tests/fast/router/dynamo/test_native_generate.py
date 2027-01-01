@@ -165,7 +165,10 @@ async def test_generation_wrapper_preserves_caller_inputs(monkeypatch, frontend_
         headers["Authorization"] = f"Bearer {frontend_key}"
     original_headers = dict(headers)
 
-    assert await post_generate(args, "http://frontend/generate", payload, headers=headers) == {"text": "complete"}
+    assert await post_generate(args, "http://frontend/generate", payload, headers=headers, split_logprobs=True) == {
+        "text": "complete"
+    }
+    assert "split_logprobs" not in send.call_args.kwargs
     assert send.call_args.args == (
         "http://frontend/generate",
         {"input_ids": [1], "stream": True, "return_logprob": True},
@@ -364,4 +367,4 @@ async def test_generation_wrapper_uses_existing_post_without_dynamo(monkeypatch)
     assert await post_generate(
         SimpleNamespace(dynamo_config=None), "http://engine/generate", payload, headers=headers
     ) == {"text": "complete"}
-    send.assert_awaited_once_with("http://engine/generate", payload, headers=headers)
+    send.assert_awaited_once_with("http://engine/generate", payload, headers=headers, split_logprobs=False)

@@ -56,7 +56,7 @@ async def generate(input: GenerateFnInput, url: str | None = None) -> GenerateFn
         return GenerateFnOutput(samples=sample)
 
     headers = compute_routing_headers(args, sample)
-    output = await post_generate(args, url, payload, headers=headers)
+    output = await post_generate(args, url, payload, headers=headers, split_logprobs=True)
     await update_sample_from_response(args, sample, payload=payload, output=output, tokenizer=input.state.tokenizer)
 
     return GenerateFnOutput(samples=sample)
