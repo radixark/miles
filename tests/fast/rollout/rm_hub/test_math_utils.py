@@ -74,6 +74,20 @@ class TestNormalize:
             (r"\$50", "50"),
             ("HELLO", "hello"),
             ("1,234,567", "1234567"),
+            ("9007199254740992", "9007199254740992"),
+            ("9007199254740993", "9007199254740993"),
+            ("-9007199254740993", "-9007199254740993"),
+            ("+0009007199254740993", "9007199254740993"),
+            ("- 9007199254740993", "-9007199254740993"),
+            ("9007199254740993.0", "9007199254740993"),
+            ("9007199254740,993", "9007199254740993"),
+            ("9,007,199,254,740,993", "9,007,199,254,740,993"),
+            ("-000", "0"),
+            ("1.00000001", "1"),
+            ("0.99999999", "1"),
+            ("1" + "0" * 308, "1" + "0" * 308),
+            ("1" + "0" * 307 + "1", "1" + "0" * 307 + "1"),
+            ("1" + "0" * 4500, "1" + "0" * 4500),
             (None, None),
         ],
     )
@@ -131,6 +145,32 @@ class TestGradeAnswerSympy:
     def test_huge_power_answer_is_graded_quickly(self):
         assert grade_answer_verl(r"\boxed{9**9**9}", r"\frac{1}{3}") is False
 
+    @pytest.mark.parametrize(
+        "given,ground_truth,expected",
+        [
+            (str(2**53 - 1), str(2**53), False),
+            (str(2**53 + 1), str(2**53), False),
+            (str(2**53 + 2), str(2**53 + 1), False),
+            (str(2**53 + 1), str(2**53 + 1), True),
+            (f"-{2**53 + 1}", f"-{2**53}", False),
+            (f"-{2**53 + 1}", f"-{2**53 + 1}", True),
+            (f"+00{2**53 + 1}", str(2**53 + 1), True),
+            (f"{2**53 + 1}.0", str(2**53), False),
+            (f"{2**53 + 1}.0", str(2**53 + 1), True),
+            ("9007199254740,993", "9007199254740992", False),
+            ("9007199254740,993", "9007199254740993", True),
+            ("9,007,199,254,740,993", "9,007,199,254,740,992", False),
+            ("1" + "0" * 307 + "1", "1" + "0" * 308, False),
+            ("1" + "0" * 308, "1" + "0" * 308, True),
+            ("1" + "0" * 309 + "+0", "1" + "0" * 309, True),
+            ("2/4", "1/2", False),
+            ("1.00000001", "1", True),
+            ("1.5", "1", False),
+        ],
+    )
+    def test_large_integers_keep_exact_precision(self, given, ground_truth, expected):
+        assert grade_answer_sympy(given, ground_truth) is expected
+
 
 class TestGradeAnswerVerl:
     @pytest.mark.parametrize(
@@ -147,6 +187,9 @@ class TestGradeAnswerVerl:
             ("", "42", False),
             (r"\boxed{42}", "", False),
             (r"\boxed{42}", None, False),
+            (r"\boxed{9007199254740993}", "9007199254740992", False),
+            (r"\boxed{9007199254740993}", "9007199254740993", True),
+            (r"\boxed{-9007199254740993}", "-9007199254740992", False),
         ],
     )
     def test_grade_answer_verl(self, solution, ground_truth, expected):

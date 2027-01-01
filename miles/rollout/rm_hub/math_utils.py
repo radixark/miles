@@ -212,6 +212,18 @@ def _is_frac(expr: str) -> bool:
     return bool(re.search(r"^-?[0-9]+.?/0*[1-9][0-9]*.?$", expr))
 
 
+_INT_LITERAL_RE = re.compile(r"^\s*([+-]?)([0-9]+)(?:\.0+)?\s*$")
+
+
+def _canonicalize_int_literal(x: str) -> str | None:
+    match = _INT_LITERAL_RE.match(x)
+    if match is None:
+        return None
+    sign, digits = match.groups()
+    digits = digits.lstrip("0") or "0"
+    return f"-{digits}" if sign == "-" and digits != "0" else digits
+
+
 def _str_is_int(x: str) -> bool:
     try:
         x = _strip_properly_formatted_commas(x)
@@ -294,7 +306,10 @@ def _normalize(expr: str) -> str:
         expr = expr[1:-1]
 
     expr = re.sub(",\\\\! *", "", expr)
-    if _is_float(expr) and _is_int(float(expr)):
+    exact_int = _canonicalize_int_literal(expr)
+    if exact_int is not None:
+        expr = exact_int
+    elif _is_float(expr) and _is_int(float(expr)):
         expr = str(int(round(float(expr))))
     if "\\" in expr:
         try:
@@ -315,7 +330,10 @@ def _normalize(expr: str) -> str:
     # don't be case sensitive for text answers
     expr = expr.lower()
 
-    if _str_is_int(expr):
+    exact_int = _canonicalize_int_literal(_strip_properly_formatted_commas(expr))
+    if exact_int is not None:
+        expr = exact_int
+    elif _str_is_int(expr):
         expr = str(_str_to_int(expr))
 
     return expr
