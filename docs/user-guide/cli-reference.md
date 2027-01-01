@@ -307,6 +307,8 @@ Sections mirror the launch-script argument groups.
 |---|---|---|---|
 | `--sglang-router-ip` | str | – | Must stay unset: external router mode was removed. Miles always starts its own router. |
 | `--sglang-router-port` | int | – | Pins the port of the router miles starts; model `i` gets `port + i`. Unset lets it move off a busy port. |
+| `--rollout-host-local-port` | int | – | Opt in to host-local rollout for the engines of `--rollout-external-engine-addrs` (`train.py` only): each training rollout sends every engine host one batch on this port, where a companion generates and grades it with that host's engines. See [Host-local rollout](/advanced/disaggregated-rollout#host-local-rollout). |
+| `--rollout-host-local-auth-token-file` | path | – | File readable on the rollout executor and on every engine host, holding the token that authenticates host-local rollout requests. Required with `--rollout-host-local-port`. |
 | `--sglang-*` | passthrough | | Any flag accepted by `python -m sglang.launch_server` works with this prefix. |
 | `--router-*` | passthrough | | Any flag accepted by the active router works with this prefix. |
 
