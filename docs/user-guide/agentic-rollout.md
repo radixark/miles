@@ -344,6 +344,14 @@ but treat it as best-effort until it passes the checks below.
 More model families and verification history live in
 [issue #712](https://github.com/radixark/miles/issues/712).
 
+For Ergo, the first request's `tool_choice` selects the tool definitions in the
+system prompt. Later turns keep those definitions; omit `tools` to inherit them.
+Return one result per call, with matching `tool_call_id` values if supplied.
+Ergo starts a new assistant turn on every request and relies on the model's
+message boundaries. The session returns HTTP 400 for `continue_final_message=true`,
+`ignore_eos=true`, custom `stop` or `stop_regex`, and `stop_token_ids` other
+than the model's message end or EOS.
+
 ### Know which turn may follow an assistant
 
 Each family's `FIXED_TEMPLATE` states which role may directly follow an
