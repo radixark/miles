@@ -32,10 +32,15 @@ async def run_eval_datasets(
     assert not args.group_rm, "Group RM is not supported for eval rollout"
 
     coros = []
-    for dataset_cfg in args.eval_datasets:
+    for dataset_index, dataset_cfg in enumerate(args.eval_datasets):
         coros.append(
             eval_rollout_single_dataset(
-                state, dataset_cfg, prompt_dataset_cache, kv_cache_namespace=kv_cache_namespace
+                state,
+                dataset_cfg,
+                prompt_dataset_cache,
+                kv_cache_namespace=kv_cache_namespace,
+                dataset_index=dataset_index,
+                num_datasets=len(args.eval_datasets),
             )
         )
     results_list = await asyncio.gather(*coros)
@@ -48,6 +53,8 @@ async def eval_rollout_single_dataset(
     prompt_dataset_cache: dict[Any, Dataset],
     *,
     kv_cache_namespace: str | None = None,
+    dataset_index: int = 0,
+    num_datasets: int = 1,
 ) -> dict[str, dict[str, list[Any]]]:
     args = state.args
     assert not args.group_rm, "Group RM is not supported for eval rollout"
@@ -91,12 +98,16 @@ async def eval_rollout_single_dataset(
     tasks = []
     # do multiple samples for eval prompts
     sample_index = 0
-    for _i, prompt_sample in enumerate(dataset.samples):
+    for prompt_index, prompt_sample in enumerate(dataset.samples):
         for j in range(dataset_cfg.n_samples_per_eval_prompt):
             # use the same prompt for multiple samples
             sample = copy.deepcopy(prompt_sample)
             sample.index = sample_index
             sample_index += 1
+            # Prompt-group identity, interleaved across datasets so ids stay
+            # unique when eval dumps flatten every dataset into one list.
+            # Without it, per-group metrics (zero_std) see one None group.
+            sample.group_index = prompt_index * num_datasets + dataset_index
             sample.metadata = dataset_cfg.inject_metadata(sample.metadata)
             sample.reward_spec = dataset_cfg.reward_spec
             sample.generate_function_path = x.path if (x := dataset_cfg.custom_generate_function_path) else None

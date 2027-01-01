@@ -594,8 +594,16 @@ async def eval_rollout(args: Namespace, rollout_id: int) -> tuple[dict[str, dict
     assert not args.group_rm, "Group RM is not supported for eval rollout"
 
     coros = []
-    for dataset_cfg in args.eval_datasets or []:
-        coros.append(eval_rollout_single_dataset(args, rollout_id, dataset_cfg))
+    for dataset_index, dataset_cfg in enumerate(args.eval_datasets or []):
+        coros.append(
+            eval_rollout_single_dataset(
+                args,
+                rollout_id,
+                dataset_cfg,
+                dataset_index=dataset_index,
+                num_datasets=len(args.eval_datasets or []),
+            )
+        )
     results_list = await asyncio.gather(*coros)
     results = {}
     for r in results_list:
@@ -604,7 +612,12 @@ async def eval_rollout(args: Namespace, rollout_id: int) -> tuple[dict[str, dict
 
 
 async def eval_rollout_single_dataset(
-    args: Namespace, rollout_id: int, dataset_cfg: EvalDatasetConfig
+    args: Namespace,
+    rollout_id: int,
+    dataset_cfg: EvalDatasetConfig,
+    *,
+    dataset_index: int = 0,
+    num_datasets: int = 1,
 ) -> dict[str, dict[str, list[Any]]]:
     """An example to implement the eval_rollout function for an rule based rm rollout generation.
 
@@ -660,12 +673,16 @@ async def eval_rollout_single_dataset(
     tasks = []
     # do multiple samples for eval prompts
     sample_index = 0
-    for _i, prompt_sample in enumerate(dataset.samples):
+    for prompt_index, prompt_sample in enumerate(dataset.samples):
         for j in range(dataset_cfg.n_samples_per_eval_prompt):
             # use the same prompt for multiple samples
             sample = copy.deepcopy(prompt_sample)
             sample.index = sample_index
             sample_index += 1
+            # Prompt-group identity, interleaved across datasets so ids stay
+            # unique when eval dumps flatten every dataset into one list.
+            # Without it, per-group metrics (zero_std) see one None group.
+            sample.group_index = prompt_index * num_datasets + dataset_index
             sample.metadata = dataset_cfg.inject_metadata(sample.metadata)
             sample.reward_spec = dataset_cfg.reward_spec
             sample.generate_function_path = x.path if (x := dataset_cfg.custom_generate_function_path) else None
