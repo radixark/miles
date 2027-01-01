@@ -20,7 +20,7 @@ ROCm installs the selected SGLang and Megatron-LM checkouts editable with `--no-
 
 ## Cadence coverage
 
-- **No schedule for now.** `pr-test-rocm.yml` has no cron, so Spur's two runners stay with PRs. The external nightly below runs the nightly scope every day. The `long` ROCm registrations are `nightly=True`, so they run only on a PR labelled both `nightly` and `run-ci-long`, which runs the full weekly-sized scope, or one file at a time with `/rerun-test <file> --hw rocm`. Restore the cron when Spur gains runners or the external nightly stops covering that scope.
+- **No schedule for now.** `pr-test-rocm.yml` has no cron, so Spur's two runners stay with PRs. The external nightly below runs the nightly scope every day. The suites run the `cadence="weekly"` ROCm registrations only on a PR or manual dispatch labelled `run-cadence-weekly`, which runs the full weekly scope. One file runs alone with `/rerun-test <file> --hw rocm`, or as a [changed-file job](#stages-and-executors) on a PR labelled `run-ci-amd` and `run-ci-long`. Restore the cron when Spur gains runners or the external nightly stops covering that scope.
 - **External nightly.** SGLang's [ROCm 10 nightly](https://github.com/sgl-project/sglang/blob/main/.github/workflows/nightly-test-amd-miles-rocm10.yml) runs the same MI350 suites with `--cadence nightly`, still under their former `nightly-` names, which `run_suite.py` maps to them until that workflow moves, on its own MI35X runners and the newest Miles image.
 - **Release.** ROCm is outside the `release-ci` gate.
 
@@ -32,7 +32,7 @@ Every stage depends on both resolvers (`resolve-ci-policy` and `resolve-ci-image
 
 `pr-test-rocm.yml` runs the three MI350 stages of the [stage roster](/developer/ci/00-stage#stage-roster) through the [spur](/developer/ci/executors/spur) executor (`_run-ci-rocm.yml`).
 
-**Changed-file jobs.** PRs with `run-ci-amd`, `run-ci-all`, or `nightly` also run eligible changed ROCm files not covered by the selected suites, using the [single-file plan](/developer/ci/01-label#manage-ci-from-pr-comments). `long` and `ft-long` require explicit `run-ci-long` and `run-ci-ft-long` labels. The planner reports skips and, if more than four files are eligible, lists them without launching file jobs. They use the suite's resolved image and share the ROCm `/rerun-test` queue. Without a usable diff, only suite selection applies.
+**Changed-file jobs.** PRs with `run-ci-amd`, `run-ci-all`, or a `run-cadence-*` label also run eligible changed ROCm files not covered by the selected suites, using the [single-file plan](/developer/ci/01-label#manage-ci-from-pr-comments), which ignores the test's cadence. `long` and `ft-long` require explicit `run-ci-long` and `run-ci-ft-long` labels. The planner reports skips and, if more than four files are eligible, lists them without launching file jobs. They use the suite's resolved image and share the ROCm `/rerun-test` queue. Without a usable diff, only suite selection applies.
 
 ## Secrets
 
@@ -40,4 +40,4 @@ ROCm explicitly passes `AMD_WANDB_API_KEY` and `AMD_NEON_DATABASE_URL`. The work
 
 ## Results and notifications
 
-ROCm stage runs apply the [metric-history gate](/developer/ci/03-metric-history-gate) in shadow mode (`enforce=False`: regressions and store errors do not fail the job). Only PRs with the `nightly` label write the ROCm [metric baseline](/developer/ci/03-metric-history-gate#rollout).
+ROCm stage runs apply the [metric-history gate](/developer/ci/03-metric-history-gate) in shadow mode (`enforce=False`: regressions and store errors do not fail the job). Only PRs and manual dispatches with a `run-cadence-*` label write the ROCm [metric baseline](/developer/ci/03-metric-history-gate#rollout).

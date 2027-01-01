@@ -28,7 +28,7 @@ register_cuda_ci(
     suite="stage-c-8-gpu-h100",
     labels=["multi-lora"],
     hardware=["hopper"],
-    nightly=True,
+    cadence="nightly",
     num_gpus=8,
 )
 

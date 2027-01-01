@@ -1,16 +1,17 @@
-"""A file's nightly ROCm registration asks for as many GPUs as its CUDA stage.
+"""A file's nightly or weekly ROCm registration asks for as many GPUs as its CUDA stage.
 
-A ``nightly=True`` ROCm registration names ``stage-c-<N>-gpu-mi350``, where
-``<N>`` is the GPU count the test needs, as in a CUDA stage name. When a file
-registered for both moves its CUDA registration to a stage with a different GPU
-count, ``<N>`` moves with it in the same commit, so the nightly gives the test
-the GPUs its CUDA stage does. A new test needs no ROCm registration, and regular
-ROCm PR-stage registrations are out of scope.
+A ``cadence="nightly"`` or ``cadence="weekly"`` ROCm registration names
+``stage-c-<N>-gpu-mi350``, where ``<N>`` is the GPU count the test needs, as in a
+CUDA stage name. When a file registered for both moves its CUDA registration to a
+stage with a different GPU count, ``<N>`` moves with it in the same commit, so the
+scheduled run gives the test the GPUs its CUDA stage does. A new test needs no
+ROCm registration, and regular ROCm PR-stage registrations are out of scope.
 """
 
 import re
 from pathlib import Path
 
+from tests.ci.ci_policy import REGULAR_CADENCE
 from tests.ci.ci_register import HWBackend, collect_tests, discover_ci_files, register_cpu_ci
 from tests.ci.hardware import CUDA_STAGES
 
@@ -30,12 +31,12 @@ def test_rocm_nightly_gpu_count_follows_the_cuda_stage(monkeypatch):
         (r.filename, r.suite, f"CUDA stage has {cuda_gpus[r.filename]} GPUs")
         for r in registrations
         if r.backend is HWBackend.ROCM
-        and r.nightly
+        and r.cadence != REGULAR_CADENCE
         and (match := _ROCM_STAGE.match(r.suite))
         and r.filename in cuda_gpus
         and int(match.group(1)) != cuda_gpus[r.filename]
     )
     assert mismatched == [], (
-        "a nightly stage-c-<N>-gpu-mi350 registration must use the GPU count of the file's CUDA stage; "
+        "a nightly or weekly stage-c-<N>-gpu-mi350 registration must use the GPU count of the file's CUDA stage; "
         f"update <N> together with the CUDA stage: {mismatched}"
     )

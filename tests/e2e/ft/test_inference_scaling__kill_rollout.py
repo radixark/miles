@@ -10,6 +10,7 @@ register_cuda_ci(
     est_time=800,
     suite="stage-c-8-gpu-h200",
     labels=["ft-long"],
+    cadence="weekly",
     hardware=["hopper"],
     # Kubernetes only: scaling exists only on the Kubernetes backend.
     cluster_backends=["kubernetes"],
