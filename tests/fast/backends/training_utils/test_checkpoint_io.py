@@ -71,15 +71,29 @@ def test_dcp_failure_removes_unpublished_shards(tmp_path):
     assert not (tmp_path / "ckpt").exists()
 
 
-def test_marker_error_reaches_a_non_writer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error", [OSError("marker failed"), RuntimeError("marker failed")])
+def test_marker_error_reaches_a_non_writer(tmp_path, monkeypatch, error):
+    def fail_touch(path):
+        raise error
+
+    broadcasts = []
+    monkeypatch.setattr(Path, "touch", fail_touch)
     monkeypatch.setattr(io.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(io.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(io.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(io.dist, "get_world_size", lambda: 2)
     monkeypatch.setattr(io, "get_gloo_group", lambda: None)
-    errors = iter([None, OSError("marker failed")])
+    monkeypatch.setattr(io.dist, "all_gather_object", lambda gathered, obj, group: None)
+    monkeypatch.setattr(io.dist, "broadcast_object_list", lambda values, src, group: broadcasts.append(values[0]))
+
+    with pytest.raises(type(error), match="marker failed"):
+        write_checkpoint_dir(tmp_path / "ckpt", lambda _: None, completion_marker="DONE")
+    assert not (tmp_path / "ckpt").exists()
+
+    # Replay the writer's actual broadcasts on rank 1.
+    monkeypatch.setattr(io.dist, "get_rank", lambda: 1)
+    errors = iter(broadcasts)
     monkeypatch.setattr(
         io.dist, "broadcast_object_list", lambda values, src, group: values.__setitem__(0, next(errors))
     )
-    monkeypatch.setattr(io.dist, "all_gather_object", lambda gathered, obj, group: None)
-    with pytest.raises(OSError, match="marker failed"):
+    with pytest.raises(type(error), match="marker failed"):
         write_checkpoint_dir(tmp_path / "ckpt", lambda _: None, completion_marker="DONE")

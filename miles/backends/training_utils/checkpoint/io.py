@@ -73,7 +73,7 @@ def write_checkpoint_dir(
             if is_rank0:
                 try:
                     (checkpoint_dir / completion_marker).touch()
-                except OSError as exc:
+                except Exception as exc:
                     marker_error[0] = exc
             if distributed:
                 dist.broadcast_object_list(marker_error, src=0, group=get_gloo_group())
