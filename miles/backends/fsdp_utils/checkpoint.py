@@ -15,6 +15,7 @@ from torch.distributed.checkpoint.stateful import Stateful
 
 from miles.backends.training_utils.checkpoint.pending_save import PendingSave
 from miles.backends.training_utils.checkpoint.tracker import CHECKPOINT_TRACKER_FILENAME, find_tracked_checkpoint
+from miles.platforms import current_platform
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.file_utils import atomic_torch_save, atomic_write_text
@@ -199,8 +200,10 @@ def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None
         rng_state = checkpoint_payload["rng"]
         if "torch" in rng_state:
             torch.set_rng_state(rng_state["torch"])
-        if torch.cuda.is_available() and "cuda" in rng_state:
-            torch.cuda.set_rng_state_all(rng_state["cuda"])
+        if current_platform.device_type in rng_state:
+            torch.get_device_module(current_platform.device_type).set_rng_state_all(
+                rng_state[current_platform.device_type]
+            )
 
     metadata = checkpoint_payload.get("metadata") or {}
     iteration = checkpoint_payload.get("iteration")
@@ -214,7 +217,7 @@ def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None
         if actor.args.start_rollout_id is None:
             actor.args.start_rollout_id = iteration
 
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     dist.barrier()
 
 
@@ -233,7 +236,7 @@ def save(
     own thread), the DCP state is staged to host memory and written in the background; the returned ``PendingSave``
     writes the RNG states, ``meta.json`` and the tracker once those writes finish.
     """
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     base_dir = Path(save_root).expanduser()
     step_id = iteration + 1
@@ -266,7 +269,10 @@ def save(
         base_dir=base_dir,
         checkpoint_dir=checkpoint_dir,
         # rng state differs per rank
-        rng_state={"torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all()},
+        rng_state={
+            "torch": torch.get_rng_state(),
+            current_platform.device_type: torch.get_device_module(current_platform.device_type).get_rng_state_all(),
+        },
         metadata={
             "iteration": step_id,
             "rollout_id": iteration,
