@@ -222,8 +222,12 @@ def format_recording(recording: Recording, sandbox: Path) -> str:
     """The generated config files are the training recipe, so a snapshot that omits them proves little."""
     lines = []
     for index, command in enumerate(recording.commands):
+        command = sanitize(command, sandbox=sandbox)
+        # sys.executable is machine-specific (for example a Conda path); normalize the interpreter so a
+        # recording matches from any virtualenv while everything after it stays compared verbatim.
+        command = re.sub(r"^\S*/python(?:\d+(?:\.\d+)?)?(?= )", "<PYTHON>", command)
         lines.append(f"### {index}")
-        lines.append(re.sub(r" (?=--)", "\n  ", sanitize(command, sandbox=sandbox)))
+        lines.append(re.sub(r" (?=--)", "\n  ", command))
         lines.append("")
     for index, content in enumerate(recording.pseudo_files, start=1):
         lines.append(f"### pseudo file {index}")
