@@ -102,6 +102,59 @@ compatible with the rollout configuration. Because miles retains individual
 engine handles, attaching external engines does not hand off weight-update ownership:
 miles still runs the selected weight-update lifecycle.
 
+### Host-local rollout
+
+By default every generation request of a rollout leaves the rollout executor,
+passes the router, and comes back to the executor, which also grades the
+sample. With attached engines and `train.py`, `--rollout-host-local-port`
+moves that work next to the engines. For each training rollout the executor
+takes `--rollout-batch-size` prompt groups, deals whole groups to the hosts in
+`--rollout-external-engine-addrs` in proportion to their engines, and sends
+each host one request. A companion on that host generates the samples of its
+groups on its own engines, picking the least busy one for each request,
+grades them with the run's reward function, and returns them. Eval keeps the
+central path.
+
+Start one companion on every engine host before the job, from the same miles
+installation and with the run's own arguments after `--`:
+
+```bash
+python -m miles.rollout.inference_rollout.host_local_companion --host 10.0.1.10 -- <train.py arguments>
+```
+
+and add to the run:
+
+```bash
+--rollout-host-local-port 31500 \
+--rollout-host-local-auth-token-file /secrets/host-local-token
+```
+
+The token file must be readable on the rollout executor and on every engine
+host. A companion listens on its host at that port without TLS, so keep the
+port on a network private to the job.
+
+A companion runs the generate calls of its samples on one event loop. Pass
+`--workers N` before `--` to run them in N worker processes instead: each
+worker owns a share of the host's engines and does prompt tokenization, the
+`/generate` exchange and response parsing for the samples sent to its engines,
+while engine choice and grading stay in the companion. Each worker is a full
+Python process with the run's imports and its own tokenizer, and a worker
+that exits fails the requests of its engines.
+
+The executor still owns the data cursor, the weight version and checkpoints.
+It fails the rollout, and neither retries nor falls back to the central path,
+when a companion cannot be reached, when a sample comes back missing, twice,
+without a reward, or generated under another weight version than the rollout
+asked for, or when a companion runs with other generation or reward settings
+than the job. A generate or reward call that raises (after the generate call's
+own retries, which go to the same local engine rather than through the router)
+also fails the rollout; with `train.py` that ends the run, where the central
+path would log the group, drop it and draw another from the data source. The
+mode covers the built-in single-turn generate path on text
+prompts; argument validation lists what it refuses, such as custom generate
+or agent functions, oversampling and sample filters, replay side outputs,
+`--fully-async`, and engines that require `--sglang-api-key`.
+
 ## Weight synchronization
 
 Once training and rollout use different GPUs, updated weights have to cross the
