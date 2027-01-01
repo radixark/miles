@@ -10,6 +10,8 @@ import sympy
 from pylatexenc import latex2text
 from sympy.parsing import sympy_parser
 
+from miles.rollout.rm_hub.latex_arithmetic import UnsupportedLatexError, parse_latex_arithmetic
+
 
 # Dan Hendrycks' code
 def mathd_normalize_answer(answer: str | None) -> str | None:
@@ -439,7 +441,35 @@ def extract_boxed_answer(solution: str) -> str:
     return solution
 
 
+def _grade_compound_fractions(given_answer: str, ground_truth: str) -> bool | None:
+    """Compare two expressions with their fraction grouping kept, which `_normalize` drops.
+
+    None leaves the decision to the normalized comparison: neither side has a fraction that
+    `_normalize` would regroup, or a side cannot be read or evaluated exactly.
+    """
+    try:
+        given = parse_latex_arithmetic(given_answer)
+        truth = parse_latex_arithmetic(ground_truth)
+    except (UnsupportedLatexError, RecursionError):
+        return None
+    if not (given.has_compound_fraction or truth.has_compound_fraction):
+        return None
+    letters = given.letters | truth.letters
+    if len({letter.lower() for letter in letters}) < len(letters):
+        return None  # `x` and `X` can be different variables
+    if _str_is_int(given.text) or _str_is_int(truth.text):
+        return None  # an integer label needs an integer answer
+    if not should_allow_eval(f"({truth.text})-({given.text})"):
+        return None
+    return are_equal_under_sympy(truth.text, given.text)
+
+
 def grade_answer_sympy(given_answer: str, ground_truth: str) -> bool:
+    if given_answer is not None and ground_truth is not None:
+        is_equal = _grade_compound_fractions(given_answer, ground_truth)
+        if is_equal is not None:
+            return is_equal
+
     ground_truth_normalized = _normalize(ground_truth)
     given_normalized = _normalize(given_answer)
 
