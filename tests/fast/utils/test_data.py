@@ -339,6 +339,17 @@ def _shards_of_every_rank(
     ]
 
 
+class _CountedRows(list):
+    """A batch column that counts the rows read from it by index."""
+
+    reads = 0
+
+    def __getitem__(self, index):
+        if isinstance(index, int):
+            self.reads += 1
+        return super().__getitem__(index)
+
+
 @pytest.mark.usefixtures("fake_store")
 class TestProcessRolloutData:
     def test_dp_size_only_backend_keeps_the_strided_split_with_delayed_split(self) -> None:
@@ -353,6 +364,26 @@ class TestProcessRolloutData:
             assert "micro_batch_indices" not in shard
             assert "num_rollouts" not in shard
             assert shard["sample_indices"] == list(range(dp_rank, 256, 3))
+
+    @pytest.mark.parametrize(
+        "train_parallel_config",
+        [_TRAIN_PARALLEL_CONFIG, make_train_parallel_config(dp_size=_DP_SIZE)],
+        ids=["rollout_side_schedule", "training_side_split"],
+    )
+    def test_a_rank_packages_only_its_own_rows(self, train_parallel_config: TrainParallelConfig) -> None:
+        """Each rank plans the split of the whole batch, but must not build the shards of the other ranks."""
+        raw = _raw_batch()
+        raw["tokens"] = rows = _CountedRows(raw["tokens"])
+        ref = object_store.get_instance().put(value=raw)
+        args = _delay_split_args(allow_partial_train_step=True)
+
+        for dp_rank in range(_DP_SIZE):
+            rows.reads = 0
+            shard, _ = process_rollout_data(
+                args, ref, dp_rank=dp_rank, train_parallel_config=train_parallel_config, witness_info=None
+            )
+
+            assert rows.reads == len(shard["tokens"]) < _NUM_SAMPLES
 
     @pytest.mark.parametrize("balance_data", [False, True])
     def test_three_live_cells_partition_a_batch_none_of_them_divides(self, balance_data: bool) -> None:

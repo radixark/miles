@@ -1,5 +1,5 @@
 import logging
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 
@@ -408,6 +408,19 @@ def _post_process_rewards(
     return raw_rewards, rewards
 
 
+class DpSplit(NamedTuple):
+    """The rows of every DP rank, chosen once for the whole batch. ``package_dp_shard`` builds one rank's shard."""
+
+    partitions: list[list[int]]  # (dp_size, num_local_rows): global row indices
+    # (dp_size,): the fields each rank's shard carries besides its rows, sharing the batch-wide values
+    shard_fields: list[dict[str, Any]]
+
+    @property
+    def num_rows(self) -> int:
+        """Rows that land in some rank's shard."""
+        return sum(len(partition) for partition in self.partitions)
+
+
 def split_train_data_by_dp(
     args: Any, data: dict[str, Any], train_parallel_config: TrainParallelConfig | None
 ) -> list[dict[str, Any]]:
@@ -416,29 +429,46 @@ def split_train_data_by_dp(
     When the training backend can consume a rollout-side schedule, the shards
     also carry the precomputed micro-batch layout; otherwise this falls back to
     the legacy split (the training side schedules locally)."""
+    return _package_dp_shards(args, data, plan_dp_split(args, data, train_parallel_config))
+
+
+def plan_dp_split(args: Any, data: dict[str, Any], train_parallel_config: TrainParallelConfig | None) -> DpSplit:
+    """Choose the rows of every DP rank as ``split_train_data_by_dp`` does, without packaging any shard.
+
+    A trainer that splits the whole batch itself (``--delay-split-train-data-by-dp``) needs every rank's rows to
+    know its own, but only its own shard."""
     if can_precompute_dp_schedule(args, data, train_parallel_config):
-        shards = split_train_data_by_dp_scheduled_raw(args, data, train_parallel_config=train_parallel_config)
-    else:
-        if args.trie_packing:
-            raise ValueError(
-                "--trie-packing requires a precomputed DP schedule with a full batch of text or token-space rollouts"
-            )
-        rollout_ids = data.get("rollout_ids", [])
-        if "dynamic_global_batch_size" in data and (
-            len(set(rollout_ids)) < len(rollout_ids)
-            or data["dynamic_global_batch_size"] % train_parallel_config.dp_size != 0
-        ):
-            raise ValueError(
-                "--use-dynamic-global-batch-size counts a compact batch in rollouts, which only the rollout-side "
-                "DP schedule trains; this batch is scheduled on the training side"
-            )
-        shards = split_train_data_by_dp_raw(
-            args,
-            data,
-            dp_size=train_parallel_config.dp_size,
-            rows_multiple_of=train_parallel_config.micro_batch_alignment,
+        return _plan_scheduled_dp_split(args, data, train_parallel_config=train_parallel_config)
+    if args.trie_packing:
+        raise ValueError(
+            "--trie-packing requires a precomputed DP schedule with a full batch of text or token-space rollouts"
         )
-    return shards
+    rollout_ids = data.get("rollout_ids", [])
+    if "dynamic_global_batch_size" in data and (
+        len(set(rollout_ids)) < len(rollout_ids)
+        or data["dynamic_global_batch_size"] % train_parallel_config.dp_size != 0
+    ):
+        raise ValueError(
+            "--use-dynamic-global-batch-size counts a compact batch in rollouts, which only the rollout-side "
+            "DP schedule trains; this batch is scheduled on the training side"
+        )
+    return _plan_training_side_dp_split(
+        args,
+        data,
+        dp_size=train_parallel_config.dp_size,
+        rows_multiple_of=train_parallel_config.micro_batch_alignment,
+    )
+
+
+def package_dp_shard(args: Any, data: dict[str, Any], split: DpSplit, *, dp_rank: int) -> dict[str, Any]:
+    """Build DP rank ``dp_rank``'s rollout_data shard of ``data``, as planned by ``split``."""
+    shard = _package_shard(args, data, split.partitions[dp_rank])
+    shard.update(split.shard_fields[dp_rank])
+    return shard
+
+
+def _package_dp_shards(args: Any, data: dict[str, Any], split: DpSplit) -> list[dict[str, Any]]:
+    return [package_dp_shard(args, data, split, dp_rank=dp_rank) for dp_rank in range(len(split.partitions))]
 
 
 def can_precompute_dp_schedule(
@@ -463,6 +493,14 @@ def split_train_data_by_dp_scheduled_raw(
     args: Any, data: dict[str, Any], *, train_parallel_config: TrainParallelConfig
 ) -> list[dict[str, Any]]:
     """DP split with the micro-batch schedule precomputed on the rollout side."""
+    return _package_dp_shards(
+        args, data, _plan_scheduled_dp_split(args, data, train_parallel_config=train_parallel_config)
+    )
+
+
+def _plan_scheduled_dp_split(
+    args: Any, data: dict[str, Any], *, train_parallel_config: TrainParallelConfig
+) -> DpSplit:
     total_lengths = [len(t) for t in data["tokens"]]
     data["total_lengths"] = total_lengths
 
@@ -503,17 +541,23 @@ def split_train_data_by_dp_scheduled_raw(
         f"num_score_only_rows={num_scheduled_rows - num_trained_rows}"
     )
 
-    shards = _package_shards(args, data, partitions)
-    for rank, shard in enumerate(shards):
-        shard["num_microbatches"] = schedule.num_microbatches
-        shard["micro_batch_indices"] = schedule.micro_batch_indices[rank]
-        shard["num_rollouts"] = schedule.num_rollouts
-        shard["num_trained_rollouts"] = schedule.num_trained_rollouts
-        shard["num_score_only_microbatches"] = schedule.num_score_only_microbatches
-        shard["num_scored_rollouts"] = schedule.num_scored_rollouts
-        if num_trained_rows < len(total_lengths):
-            shard["trained_seq_lens"] = [total_lengths[row] for partition in trained_partitions for row in partition]
-    return shards
+    trained_seq_lens = None
+    if num_trained_rows < len(total_lengths):
+        trained_seq_lens = [total_lengths[row] for partition in trained_partitions for row in partition]
+    shard_fields = []
+    for rank_micro_batches in schedule.micro_batch_indices:
+        fields = {
+            "num_microbatches": schedule.num_microbatches,
+            "micro_batch_indices": rank_micro_batches,
+            "num_rollouts": schedule.num_rollouts,
+            "num_trained_rollouts": schedule.num_trained_rollouts,
+            "num_score_only_microbatches": schedule.num_score_only_microbatches,
+            "num_scored_rollouts": schedule.num_scored_rollouts,
+        }
+        if trained_seq_lens is not None:
+            fields["trained_seq_lens"] = trained_seq_lens
+        shard_fields.append(fields)
+    return DpSplit(partitions=partitions, shard_fields=shard_fields)
 
 
 def _rows_without_gradient(args: Any, data: dict[str, Any]) -> frozenset[int]:
@@ -551,6 +595,14 @@ def split_train_data_by_dp_raw(
 ) -> list[dict[str, Any]]:
     """Split the train data by data parallel size. ``rows_multiple_of`` (default ``dp_size``) is the multiple the
     trained row count keeps, so every rank still fills its micro-batch groups."""
+    return _package_dp_shards(
+        args, data, _plan_training_side_dp_split(args, data, dp_size=dp_size, rows_multiple_of=rows_multiple_of)
+    )
+
+
+def _plan_training_side_dp_split(
+    args: Any, data: dict[str, Any], *, dp_size: int, rows_multiple_of: int | None
+) -> DpSplit:
     total_lengths = [len(t) for t in data["tokens"]]
     data["total_lengths"] = total_lengths
 
@@ -567,19 +619,20 @@ def split_train_data_by_dp_raw(
     if adapter_slots is not None:
         partitions = [sorted(p, key=lambda i: adapter_slots[i]) for p in partitions]
 
-    shards = _package_shards(args, data, partitions)
-    if len(rows) < len(total_lengths):
-        _log_dp_schedule_trim(args=args, data=data, partitions=partitions)
-        logger.info(
-            f"Training-side DP schedule: num_samples={len(total_lengths)}, num_trained_rows={len(rows)}, "
-            f"rows_left_out={len(total_lengths) - len(rows)} "
-            f"({sum(total_lengths) - sum(total_lengths[row] for row in rows)} tokens)"
-        )
-        for shard in shards:
-            shard["num_local_rows_per_step"] = len(rows) // dp_size
-            shard["num_trained_rollouts"] = [len(rows)]
-            shard["trained_seq_lens"] = [total_lengths[row] for row in rows]
-    return shards
+    if len(rows) == len(total_lengths):
+        return DpSplit(partitions=partitions, shard_fields=[{}] * dp_size)
+    _log_dp_schedule_trim(args=args, data=data, partitions=partitions)
+    logger.info(
+        f"Training-side DP schedule: num_samples={len(total_lengths)}, num_trained_rows={len(rows)}, "
+        f"rows_left_out={len(total_lengths) - len(rows)} "
+        f"({sum(total_lengths) - sum(total_lengths[row] for row in rows)} tokens)"
+    )
+    shard_fields = {
+        "num_local_rows_per_step": len(rows) // dp_size,
+        "num_trained_rollouts": [len(rows)],
+        "trained_seq_lens": [total_lengths[row] for row in rows],
+    }
+    return DpSplit(partitions=partitions, shard_fields=[shard_fields] * dp_size)
 
 
 def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, multiple_of: int) -> list[int]:
@@ -610,68 +663,63 @@ def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, multiple
     return [row for row in every_row if row not in left_out]
 
 
-def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, Any]]:
-    """Package one rollout_data shard per DP rank from precomputed partitions."""
-    shards = []
-
-    for i in range(len(partitions)):
-        rollout_data = {}
-        partition = partitions[i]
-        rollout_data["partition"] = partition
-        for key in [
-            "tokens",
-            "multimodal_train_inputs",
-            "multimodal_inputs",
-            "response_lengths",
-            "rewards",
-            "truncated",
-            "loss_masks",
-            "round_number",
-            "sample_indices",
-            "lineage_source_sample_indices",
-            "lineage_output_indices",
-            "lineage_output_counts",
-            "rollout_ids",
-            "rollout_mask_sums",
-            "rollout_log_probs",
-            "rollout_topk_token_ids",
-            "rollout_topk_lengths",
-            "rollout_topk_log_probs",
-            "rollout_sampling_mask_ids",
-            "rollout_sampling_mask_offsets",
-            "rollout_routed_experts",
-            "rollout_indexer_topk",
-            "rollout_store_plan",
-            "prompt",
-            "teacher_log_probs",
-            "opd_reverse_kl",
-            "seq_witness_ids",
-            "weight_versions",
-            "adapter_slots",
-            "loss_weights",
-            "advantages",
-            "target_tokens",
-        ]:
-            if key not in data:
-                continue
-            val = [data[key][j] for j in partition]
-            rollout_data[key] = val
-        # keys that need to be splited at train side
-        for key in [
-            "raw_reward",
-            "total_lengths",
-            "dynamic_global_batch_size",
-            "prompt_group_sizes",
-            "loss_fn",
-            "loss_fn_config",
-        ]:
-            if key not in data:
-                continue
-            rollout_data[key] = data[key]
-        if "adapter_slots" in rollout_data:
-            rollout_data["n_adapters"] = args.multi_lora_n_adapters
-        shards.append(rollout_data)
-    return shards
+def _package_shard(args, data: dict[str, Any], partition: list[int]) -> dict[str, Any]:
+    """Package the rollout_data shard of one DP rank from its precomputed partition."""
+    rollout_data = {}
+    rollout_data["partition"] = partition
+    for key in [
+        "tokens",
+        "multimodal_train_inputs",
+        "multimodal_inputs",
+        "response_lengths",
+        "rewards",
+        "truncated",
+        "loss_masks",
+        "round_number",
+        "sample_indices",
+        "lineage_source_sample_indices",
+        "lineage_output_indices",
+        "lineage_output_counts",
+        "rollout_ids",
+        "rollout_mask_sums",
+        "rollout_log_probs",
+        "rollout_topk_token_ids",
+        "rollout_topk_lengths",
+        "rollout_topk_log_probs",
+        "rollout_sampling_mask_ids",
+        "rollout_sampling_mask_offsets",
+        "rollout_routed_experts",
+        "rollout_indexer_topk",
+        "rollout_store_plan",
+        "prompt",
+        "teacher_log_probs",
+        "opd_reverse_kl",
+        "seq_witness_ids",
+        "weight_versions",
+        "adapter_slots",
+        "loss_weights",
+        "advantages",
+        "target_tokens",
+    ]:
+        if key not in data:
+            continue
+        val = [data[key][j] for j in partition]
+        rollout_data[key] = val
+    # keys that need to be splited at train side
+    for key in [
+        "raw_reward",
+        "total_lengths",
+        "dynamic_global_batch_size",
+        "prompt_group_sizes",
+        "loss_fn",
+        "loss_fn_config",
+    ]:
+        if key not in data:
+            continue
+        rollout_data[key] = data[key]
+    if "adapter_slots" in rollout_data:
+        rollout_data["n_adapters"] = args.multi_lora_n_adapters
+    return rollout_data
 
 
 def process_rollout_data_shard(args, rollout_data):
