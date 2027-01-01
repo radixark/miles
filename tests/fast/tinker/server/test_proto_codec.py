@@ -4,6 +4,7 @@ import pytest
 
 tinker = pytest.importorskip("tinker")
 
+from miles.tinker.core.types import UserInputError  # noqa: E402
 from miles.tinker.server.encoding import decode_command  # noqa: E402
 from miles.tinker.server.proto_codec import (  # noqa: E402
     decode_forward_backward_request,
@@ -129,3 +130,12 @@ def test_content_errors_preserve_the_model_queue_envelope(forward_only, invalid)
     assert op == ("forward_only" if forward_only else "forward_backward")
     assert decoded["model_id"] == "model-x" and decoded["seq_id"] == 7
     assert decoded["validation_error"]
+
+
+def test_a_zstd_body_declaring_an_oversized_output_is_rejected():
+    zstandard = pytest.importorskip("zstandard")
+    frame = zstandard.ZstdCompressor().compressobj(size=1 << 40)
+    body = frame.compress(b"x") + frame.flush(zstandard.COMPRESSOBJ_FLUSH_BLOCK)
+
+    with pytest.raises(UserInputError, match="decompressed size"):
+        maybe_decompress(body, "zstd")

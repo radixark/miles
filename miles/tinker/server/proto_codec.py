@@ -7,6 +7,8 @@ from miles.tinker.server.encoding import build_datum
 from tinker.proto import tinker_public_pb2 as public_pb
 
 PROTO_CONTENT_TYPE = "application/x-protobuf"
+# The SDK splits forward_backward requests at 5 MB; only a single long datum makes a larger one.
+MAX_DECOMPRESSED_BYTES = 128 << 20
 
 _PROTO_DTYPE_TO_NUMPY = {
     public_pb.DTYPE_FLOAT32: np.dtype(np.float32),
@@ -23,6 +25,11 @@ def maybe_decompress(body: bytes, content_encoding: str | None) -> bytes:
     if content_encoding == "zstd":
         import zstandard
 
+        # decompress() allocates whatever size the frame declares, even with max_output_size set
+        if zstandard.get_frame_parameters(body).content_size > MAX_DECOMPRESSED_BYTES:
+            raise UserInputError(
+                f"a zstd body must declare a decompressed size of at most {MAX_DECOMPRESSED_BYTES} bytes"
+            )
         return zstandard.ZstdDecompressor().decompress(body)
     return body
 
