@@ -44,6 +44,8 @@ MODEL = TitanTpuModel(
     titan_model_name="qwen3",
     titan_model_flavor="30B-A3B",
     sglang_args="--ep-size 4 ",
+    opd_eval_rm_type="math",
+    opd_requires_external_teacher=True,
     # ICI sends each engine rank its own experts, so the trainer must know the engine runs one EP rank per device
     train_args="--optimizer-cpu-offload --titan-params-on-device --sglang-ep-size 4 ",
 )

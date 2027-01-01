@@ -60,7 +60,10 @@ _PASS_PARAMS = [
     pytest.param(TITOTokenizerType.GLM47, "zai-org/GLM-4.7-Flash", id="glm47"),
     pytest.param(TITOTokenizerType.GLM53, "zai-org/GLM-5.3", id="glm53"),
     pytest.param(TITOTokenizerType.GLM53, "zai-org/GLM-5.3-Flash", id="glm53_flash"),
+    pytest.param(TITOTokenizerType.GEMMA4, "google/gemma-4-26B-A4B-it", id="gemma4"),
 ]
+
+_THINKING_ON_ONLY_FAMILIES = frozenset({TITOTokenizerType.GLM53, TITOTokenizerType.GEMMA4})
 
 
 @pytest.mark.parametrize("family,model_id", _PASS_PARAMS)
@@ -70,7 +73,7 @@ def test_via_tito_pass_on_registered_families(family, model_id):
     results = run_all_checks_via_tito(
         tokenizer,
         family,
-        thinking="on" if family == TITOTokenizerType.GLM53 else "both",
+        thinking="on" if family in _THINKING_ON_ONLY_FAMILIES else "both",
         extra_template_kwargs=extra_kwargs,
     )
     failures = [r for r in results if not r.passed]

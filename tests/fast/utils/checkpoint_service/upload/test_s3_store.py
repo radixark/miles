@@ -8,13 +8,14 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from types import SimpleNamespace
 
 import boto3
+import botocore.session
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
 from botocore.response import StreamingBody
 from botocore.validate import ParamValidator
 
 from miles.utils.checkpoint_service.upload import s3_store
-from miles.utils.checkpoint_service.upload.object_store import open_object_store
+from miles.utils.checkpoint_service.upload.object_store import open_object_store, transfer_read_timeout_s
 from miles.utils.checkpoint_service.upload.retry import FatalStoreError, Retrier, RetryableStoreError, StoreError
 from miles.utils.checkpoint_service.upload.s3_store import S3ObjectStore, s3_lifecycle_problems
 
@@ -104,7 +105,11 @@ def _stub_session(monkeypatch):
 
     def session():
         sessions.append(1)
-        return SimpleNamespace(client=make_client, get_credentials=lambda: credentials)
+        return SimpleNamespace(
+            client=make_client,
+            get_credentials=lambda: credentials,
+            _session=botocore.session.Session(),
+        )
 
     monkeypatch.setattr(s3_store.boto3, "Session", session)
     return SimpleNamespace(client=client, credentials=credentials, sessions=sessions, client_configs=client_configs)
@@ -525,3 +530,163 @@ class TestDownloadRangeConcurrency:
             open_object_store(
                 "gs://bucket/runs/a", retrier=Retrier(sleep=lambda _: None), download_range_concurrency=64
             )
+
+
+class TestS3Accelerate:
+    @pytest.fixture(autouse=True)
+    def _clear_custom_endpoint_env(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
+        monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+        monkeypatch.delenv("AWS_PROFILE", raising=False)
+        monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
+        monkeypatch.delenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", raising=False)
+        monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "missing_aws_config"))
+
+    def test_s3_use_accelerate_enables_accelerate_endpoint_and_preserves_client_config(self, monkeypatch):
+        s3_session = _stub_session(monkeypatch)
+
+        S3ObjectStore(
+            bucket="bucket",
+            prefix="runs/a",
+            retrier=Retrier(sleep=lambda _: None),
+            s3_use_accelerate=True,
+        )
+
+        config = s3_session.client_configs[-1]
+        assert config.s3 == {"use_accelerate_endpoint": True}
+        assert config.retries == {"total_max_attempts": 1}
+        assert config.connect_timeout == 10
+        assert config.read_timeout == transfer_read_timeout_s(s3_store._MIN_PART_BYTES)
+        assert config.max_pool_connections == 48
+
+    def test_empty_custom_endpoint_env_vars_do_not_disable_accelerate(self, monkeypatch):
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "")
+        monkeypatch.setenv("AWS_ENDPOINT_URL", "")
+        s3_session = _stub_session(monkeypatch)
+
+        S3ObjectStore(
+            bucket="bucket",
+            prefix="runs/a",
+            retrier=Retrier(sleep=lambda _: None),
+            s3_use_accelerate=True,
+        )
+
+        assert s3_session.client_configs[-1].s3 == {"use_accelerate_endpoint": True}
+
+    @pytest.mark.parametrize("kwargs", [{}, {"s3_use_accelerate": False}], ids=["default", "false"])
+    def test_s3_use_accelerate_off_leaves_s3_config_unset(self, monkeypatch, kwargs):
+        s3_session = _stub_session(monkeypatch)
+
+        S3ObjectStore(bucket="bucket", prefix="runs/a", retrier=Retrier(sleep=lambda _: None), **kwargs)
+
+        assert s3_session.client_configs[-1].s3 is None
+
+    @pytest.mark.parametrize("env_var", ["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"])
+    def test_custom_endpoint_env_var_disables_accelerate(self, monkeypatch, env_var):
+        """botocore refuses to combine a custom S3 endpoint with use_accelerate_endpoint."""
+        monkeypatch.setenv(env_var, "http://localhost:9000")
+        s3_session = _stub_session(monkeypatch)
+
+        S3ObjectStore(
+            bucket="bucket",
+            prefix="runs/a",
+            retrier=Retrier(sleep=lambda _: None),
+            s3_use_accelerate=True,
+        )
+
+        config = s3_session.client_configs[-1]
+        assert config.s3 is None
+        assert config.retries == {"total_max_attempts": 1}
+        assert config.connect_timeout == 10
+        assert config.read_timeout == transfer_read_timeout_s(s3_store._MIN_PART_BYTES)
+        assert config.max_pool_connections == 48
+
+    @pytest.mark.parametrize(
+        "aws_config, expected_s3",
+        [
+            ("[default]\nendpoint_url = http://localhost:9000\n", None),
+            (
+                "[default]\nservices = custom\n\n[services custom]\ns3 =\n  endpoint_url = http://localhost:9000\n",
+                None,
+            ),
+            (
+                "[default]\nservices = custom\n\n[services custom]\ndynamodb =\n  endpoint_url = http://localhost:8000\n",
+                {"use_accelerate_endpoint": True},
+            ),
+        ],
+        ids=["profile-endpoint-url", "services-s3-endpoint-url", "services-non-s3-endpoint-url"],
+    )
+    def test_aws_config_file_custom_s3_endpoint_disables_accelerate(
+        self, monkeypatch, tmp_path, aws_config, expected_s3
+    ):
+        """A custom S3 endpoint from AWS_CONFIG_FILE also conflicts with use_accelerate_endpoint in botocore."""
+        config_file = tmp_path / "aws_config"
+        config_file.write_text(aws_config)
+        monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
+        s3_session = _stub_session(monkeypatch)
+
+        S3ObjectStore(
+            bucket="bucket",
+            prefix="runs/a",
+            retrier=Retrier(sleep=lambda _: None),
+            s3_use_accelerate=True,
+        )
+
+        assert s3_session.client_configs[-1].s3 == expected_s3
+
+    def test_ignore_configured_endpoint_urls_re_enables_accelerate(self, monkeypatch, tmp_path):
+        config_file = tmp_path / "aws_config"
+        config_file.write_text("[default]\nendpoint_url = http://localhost:9000\n")
+        monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
+        monkeypatch.setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true")
+        s3_session = _stub_session(monkeypatch)
+
+        S3ObjectStore(
+            bucket="bucket",
+            prefix="runs/a",
+            retrier=Retrier(sleep=lambda _: None),
+            s3_use_accelerate=True,
+        )
+
+        assert s3_session.client_configs[-1].s3 == {"use_accelerate_endpoint": True}
+
+    def test_credential_refresh_preserves_s3_accelerate(self, monkeypatch):
+        s3_session = _stub_session(monkeypatch)
+        store = S3ObjectStore(
+            bucket="bucket",
+            prefix="runs/a",
+            retrier=Retrier(sleep=lambda _: None),
+            s3_use_accelerate=True,
+        )
+        s3_session.client.faults["HeadObject"] = [_client_error("ExpiredToken", 400, "HeadObject")]
+
+        assert store.head("k") is None
+        assert [config.s3 for config in s3_session.client_configs] == [
+            {"use_accelerate_endpoint": True},
+            {"use_accelerate_endpoint": True},
+        ]
+
+    @pytest.mark.parametrize("invalid_accelerate", [1, 0, "true", None], ids=["int-1", "int-0", "str", "none"])
+    def test_invalid_s3_use_accelerate_is_rejected_before_opening_session(self, monkeypatch, invalid_accelerate):
+        s3_session = _stub_session(monkeypatch)
+
+        with pytest.raises(ValueError, match="s3_use_accelerate must be a bool"):
+            S3ObjectStore(
+                bucket="bucket",
+                prefix="runs/a",
+                retrier=Retrier(sleep=lambda _: None),
+                s3_use_accelerate=invalid_accelerate,
+            )
+
+        assert s3_session.sessions == []
+
+    def test_open_object_store_forwards_s3_use_accelerate_and_refuses_true_for_gcs(self, monkeypatch):
+        s3_session = _stub_session(monkeypatch)
+
+        open_object_store("s3://bucket/runs/a", retrier=Retrier(sleep=lambda _: None))
+        open_object_store("s3://bucket/runs/a", retrier=Retrier(sleep=lambda _: None), s3_use_accelerate=True)
+
+        assert [config.s3 for config in s3_session.client_configs] == [None, {"use_accelerate_endpoint": True}]
+
+        with pytest.raises(ValueError, match="s3_use_accelerate is only supported for s3://"):
+            open_object_store("gs://bucket/runs/a", retrier=Retrier(sleep=lambda _: None), s3_use_accelerate=True)

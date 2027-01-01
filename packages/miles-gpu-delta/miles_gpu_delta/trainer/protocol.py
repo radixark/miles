@@ -17,6 +17,7 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
@@ -64,6 +65,7 @@ _SAFETENSORS_DTYPE_BY_TORCH_DTYPE = {
         ): safetensors_dtype  # config-access-exempt: attribute selected at runtime from torch_dtype_name
         for torch_dtype_name, safetensors_dtype in (
             ("float8_e4m3fn", "F8_E4M3"),
+            ("float8_e8m0fnu", "F8_E8M0"),
             ("float8_e4m3fnuz", "F8_E4M3FNUZ"),
             ("float8_e5m2", "F8_E5M2"),
             ("float8_e5m2fnuz", "F8_E5M2FNUZ"),
@@ -162,6 +164,9 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             args_dict.get("save_engine_weights_interval")
         )
         self._keep_hf_base = wants_delta_exports if configured_keep_hf_base is None else configured_keep_hf_base
+        self._inplace_snapshot = gpu_delta_publication.configured_inplace_snapshot()
+        if self._inplace_snapshot and self._keep_hf_base:
+            raise ValueError("GPU_DELTA_INPLACE_SNAPSHOT=1 requires GPU_DELTA_KEEP_HF_BASE=0")
         self._checkpoint_locations = None
         if (
             configured_keep_hf_base is False
@@ -199,11 +204,14 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._reserved_step = None
         self._uncommitted = False
         self._staging_stream = None
+        self._inplace_d2h_stream = None
         self._gpu_encoder = None
         self._gpu_encoders = {}
         self._cached_catalog = None
         self._catalog_cached = False
         self._direct_gpu = {}
+        self._ephemeral_staging = {}
+        self._ephemeral_staging_bytes = 0
         self._reset_sync()
         self._post_write_hook = None
         if args.custom_update_weight_post_write_path:
@@ -260,6 +268,8 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._encoding_started = None
         self._direct_gpu.clear()
         self._direct_gpu_bytes = 0
+        self._ephemeral_staging.clear()
+        self._ephemeral_staging_bytes = 0
         self._batch_remaining = [len(names) for names in self._gpu_batch_names]
 
     def connect(
@@ -390,6 +400,8 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         try:
             if self._staging_stream is None:
                 self._staging_stream = torch.cuda.Stream(device=torch.cuda.current_device())
+            if self._inplace_snapshot and self._inplace_d2h_stream is None:
+                self._inplace_d2h_stream = torch.cuda.Stream(device=torch.cuda.current_device())
             self._writer = gpu_delta_publication.PublicationWriter(
                 self._version_dir,
                 stream_id=self._stream_id,
@@ -406,7 +418,8 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 self._encoder_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-encode")
             if self._gpu_batch_names and isinstance(self._gpu_encoder, gpu_delta_encoder.GpuBatchEncoder):
                 self._streaming_publisher = self._gpu_encoder.open_streaming_publisher(self._writer, self._plan)
-            self._ensure_next_snapshot()
+            if not self._inplace_snapshot:
+                self._ensure_next_snapshot()
         except Exception as error:
             self._error = error
         try:
@@ -557,6 +570,9 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         emitted = _safetensors_dtype(tensor.dtype)
         if emitted == target_dtype:
             return tensor
+        if target_dtype == "U8" and emitted == spec.get("checkpoint_dtype") and tensor.element_size() == 1:
+            # the plan relabels these 1-byte checkpoint dtypes to U8 without changing a byte
+            return tensor.view(torch.uint8)
         if (
             emitted in _PLAIN_FLOAT_DTYPE_BY_SAFETENSORS_DTYPE
             and target_dtype in _PLAIN_FLOAT_DTYPE_BY_SAFETENSORS_DTYPE
@@ -570,8 +586,30 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
     def record_export_error(self, error):
         self._error = self._error or error
 
+    def _flush_host_copies(self, host_copies):
+        if not host_copies:
+            return
+        # All casts in this bucket were enqueued on the caller stream.
+        # One dependency covers the whole batch of copies; no per-tensor event.
+        self._staging_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self._staging_stream):
+            for name, flat, destination in host_copies:
+                if self._kimi_k3_linear_num_heads is not None and flat.numel() < destination.numel():
+                    # _match_layout permits a shorter export only for Kimi K3 A_log.
+                    # This raw vector's unused HF tail can stay entirely on the host.
+                    end = flat.numel()
+                    baseline = (self._hf_snapshot or {}).get(name, self._snapshot[name])
+                    destination[end:].copy_(baseline[end:])
+                    self._host_tail_bytes += destination.numel() - end
+                    destination = destination[:end]
+                destination.copy_(flat, non_blocking=True)
+                # Keep each source allocation alive through its D2H read.
+                flat.record_stream(self._staging_stream)
+        host_copies.clear()
+
     def send_bucket(self, bucket):
         staged = {}
+        host_copies = []
         for name, tensor in bucket:
             if self._error is not None:
                 return
@@ -586,50 +624,75 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 if name not in self._snapshot:
                     raise ValueError(f"Canonical ownership changed for {name!r}")
                 flat = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
-                if name not in self._next_snapshot:
-                    dev_idx = flat.device.index if flat.device.type == "cuda" else None
-                    self._ensure_next_snapshot(device_index=dev_idx)
-                staged[name] = flat
+                if self._inplace_snapshot and name in self._batch_by_name:
+                    index = self._batch_by_name[name]
+                    batch_names = self._gpu_batch_names[index]
+                    single_ready = len(batch_names) == 1
+                    batch_bytes = sum(self._snapshot[n].numel() for n in batch_names)
+                    staging_limit = max(self.args.update_weight_buffer_size, batch_bytes)
+                    if not single_ready and (
+                        self._direct_gpu_bytes + self._ephemeral_staging_bytes + flat.nbytes > staging_limit
+                    ):
+                        raise ValueError(
+                            f"GPU_DELTA_INPLACE_SNAPSHOT=1 incomplete staging exceeded {staging_limit} bytes "
+                            f"at {name!r}; export tensors grouped by encoder batch"
+                        )
+                    if flat.device.type == "cuda" and (
+                        single_ready or self._direct_gpu_bytes + flat.nbytes <= self.args.update_weight_buffer_size
+                    ):
+                        self._direct_gpu[name] = flat
+                        self._direct_gpu_bytes += flat.nbytes
+                    else:
+                        dst = torch.empty(
+                            self._snapshot[name].numel(), dtype=torch.uint8, device="cpu", pin_memory=True
+                        )
+                        self._ephemeral_staging[name] = dst
+                        self._ephemeral_staging_bytes += dst.nbytes
+                        host_copies.append((name, flat, dst))
+                    staged[name] = flat
+                    if all(n in self._direct_gpu or n in self._ephemeral_staging for n in batch_names):
+                        # Enqueue completed batches immediately so their staging bytes are released
+                        # before subsequent tensors in the same bucket are charged against the limit.
+                        self._flush_host_copies(host_copies)
+                        self._enqueue_ready_batches(staged)
+                        staged.clear()
+                else:
+                    if name not in self._next_snapshot:
+                        if self._inplace_snapshot:
+                            self._next_snapshot[name] = torch.empty(
+                                self._snapshot[name].numel(), dtype=torch.uint8, device="cpu", pin_memory=True
+                            )
+                        else:
+                            dev_idx = flat.device.index if flat.device.type == "cuda" else None
+                            self._ensure_next_snapshot(device_index=dev_idx)
+                    host_copies.append((name, flat, self._next_snapshot[name]))
+                    staged[name] = flat
             except Exception as error:
                 self._error = error
                 return
-        if staged:
+        if staged or host_copies:
             try:
-                # All casts in this bucket were enqueued on the caller stream.
-                # One dependency covers the whole bucket; no per-tensor event.
-                self._staging_stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(self._staging_stream):
-                    for name, flat in staged.items():
-                        destination = self._next_snapshot[name]
-                        if self._kimi_k3_linear_num_heads is not None and flat.numel() < destination.numel():
-                            # _match_layout permits a shorter export only for Kimi K3 A_log.
-                            # This raw vector's unused HF tail can stay entirely on the host.
-                            end = flat.numel()
-                            baseline = (self._hf_snapshot or {}).get(name, self._snapshot[name])
-                            destination[end:].copy_(baseline[end:])
-                            self._host_tail_bytes += destination.numel() - end
-                            destination = destination[:end]
-                        destination.copy_(flat, non_blocking=True)
-                        # Keep each source allocation alive through its D2H read.
-                        flat.record_stream(self._staging_stream)
-                self._enqueue_ready_batches(staged)
+                self._flush_host_copies(host_copies)
+                if staged:
+                    self._enqueue_ready_batches(staged)
             except Exception as error:
                 self._error = error
 
     def _enqueue_ready_batches(self, current_tensors):
         if not self._batch_by_name:
             return
-        worker_busy = bool(self._encoding_jobs) and not self._encoding_jobs[-1][1].done()
-        if worker_busy:
-            self._direct_gpu.clear()
-            self._direct_gpu_bytes = 0
-        else:
-            limit = self.args.update_weight_buffer_size
-            for name, flat in current_tensors.items():
-                if name in self._batch_by_name and flat.device.type == "cuda":
-                    if self._direct_gpu_bytes + flat.nbytes <= limit and name not in self._direct_gpu:
-                        self._direct_gpu[name] = flat
-                        self._direct_gpu_bytes += flat.nbytes
+        if not self._inplace_snapshot:
+            worker_busy = bool(self._encoding_jobs) and not self._encoding_jobs[-1][1].done()
+            if worker_busy:
+                self._direct_gpu.clear()
+                self._direct_gpu_bytes = 0
+            else:
+                limit = self.args.update_weight_buffer_size
+                for name, flat in current_tensors.items():
+                    if name in self._batch_by_name and flat.device.type == "cuda":
+                        if self._direct_gpu_bytes + flat.nbytes <= limit and name not in self._direct_gpu:
+                            self._direct_gpu[name] = flat
+                            self._direct_gpu_bytes += flat.nbytes
         complete = []
         for name in current_tensors:
             index = self._batch_by_name.get(name)
@@ -644,28 +707,51 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             export_ready = None
             for index in complete:
                 batch_names = self._gpu_batch_names[index]
-                # Only the idle worker may retain current-bucket GPU inputs.
-                # Queued/earlier buckets use pinned snapshots, bounding live
-                # exporter storage to one batch without blocking export.
-                idle = not self._encoding_jobs or self._encoding_jobs[-1][1].done()
-                if not idle:
-                    self._direct_gpu.clear()
-                    self._direct_gpu_bytes = 0
-                tensors = []
-                all_cuda_direct = idle
-                for name in batch_names:
-                    if idle:
+                if self._inplace_snapshot:
+                    # Bound queued GPU/ephemeral batches to at most 2 in-flight jobs so
+                    # neither GPU HBM nor temporary host staging grows unboundedly.
+                    if len(self._encoding_jobs) >= 2 and not self._encoding_jobs[-2][1].done():
+                        futures_wait([self._encoding_jobs[-2][1]])
+                    tensors = []
+                    all_cuda_direct = True
+                    any_cuda_direct = False
+                    for name in batch_names:
                         direct_tensor = self._direct_gpu.pop(name, None)
                         if direct_tensor is not None:
                             self._direct_gpu_bytes -= direct_tensor.nbytes
                             current = direct_tensor
+                            any_cuda_direct = True
                         else:
-                            current = current_tensors.get(name, self._next_snapshot[name])
-                            if current.device.type != "cuda":
-                                all_cuda_direct = False
-                    else:
-                        current = self._next_snapshot[name]
-                    tensors.append((self._snapshot[name], current))
+                            current = self._ephemeral_staging.pop(name)
+                            self._ephemeral_staging_bytes -= current.nbytes
+                            all_cuda_direct = False
+                        tensors.append((self._snapshot[name], current))
+                    if not all_cuda_direct and any_cuda_direct:
+                        self._staging_stream.wait_stream(torch.cuda.current_stream())
+                        staging_ready = None
+                else:
+                    # Only the idle worker may retain current-bucket GPU inputs.
+                    # Queued/earlier buckets use pinned snapshots, bounding live
+                    # exporter storage to one batch without blocking export.
+                    idle = not self._encoding_jobs or self._encoding_jobs[-1][1].done()
+                    if not idle:
+                        self._direct_gpu.clear()
+                        self._direct_gpu_bytes = 0
+                    tensors = []
+                    all_cuda_direct = idle
+                    for name in batch_names:
+                        if idle:
+                            direct_tensor = self._direct_gpu.pop(name, None)
+                            if direct_tensor is not None:
+                                self._direct_gpu_bytes -= direct_tensor.nbytes
+                                current = direct_tensor
+                            else:
+                                current = current_tensors.get(name, self._next_snapshot[name])
+                                if current.device.type != "cuda":
+                                    all_cuda_direct = False
+                        else:
+                            current = self._next_snapshot[name]
+                        tensors.append((self._snapshot[name], current))
                 if all_cuda_direct:
                     if export_ready is None:
                         export_ready = torch.cuda.Event()
@@ -684,10 +770,27 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         # orders direct GPU reads and queued H2D after export preparation.
         self._gpu_encoder.stream.wait_event(ready)
         encoded = self._gpu_encoder.encode_device(tensors)
+        if self._inplace_snapshot:
+            self._commit_batch_inplace(tensors)
         if self._streaming_publisher is not None:
             self._streaming_publisher.submit(batch_names, encoded)
             return None
         return encoded
+
+    def _commit_batch_inplace(self, tensors):
+        # encode_device synchronizes its metadata event after uploading baselines and
+        # running XOR, so old pinned buffers are no longer read by any GPU stream.
+        cuda_pairs = [(old, cur) for old, cur in tensors if cur.device.type == "cuda"]
+        if cuda_pairs:
+            if self._inplace_d2h_stream is None:
+                self._inplace_d2h_stream = torch.cuda.Stream(device=cuda_pairs[0][1].device)
+            with torch.cuda.stream(self._inplace_d2h_stream):
+                for old, cur in cuda_pairs:
+                    old.copy_(cur, non_blocking=True)
+                    cur.record_stream(self._inplace_d2h_stream)
+        for old, cur in tensors:
+            if cur.device.type != "cuda":
+                old.copy_(cur)
 
     def _finish_encoding(self):
         """Drain inner batches, optionally wrap with Zstd, then publish final bytes."""
@@ -729,6 +832,8 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                     ((name, result, self._plan[name]) for name, result in zip(names, finalized, strict=True)),
                     self._gpu_encoder.take_last_slab(),
                 )
+            if self._inplace_snapshot and hasattr(self._gpu_encoder, "clear_host_slab"):
+                self._gpu_encoder.clear_host_slab()
         finally:
             if raw_job is not None:
                 # Always drain the one raw writer before closing payloads or
@@ -744,7 +849,10 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         for name in self._raw_names:
             current = self._next_snapshot[name].numpy()
             spec = self._plan[name]
-            if spec.get("format") == "fp8-block128-ue8m0" and current.max(initial=0) == 255:
+            if (
+                spec.get("format") in ("fp8-block128-ue8m0", "fp8-block32-ue8m0")
+                or spec.get("checkpoint_dtype") == "F8_E8M0"
+            ) and current.max(initial=0) == 255:
                 raise ValueError(f"Exported scale {name!r} is not exact positive finite UE8M0")
             self._writer.add_raw_xor_tensor(name, np.bitwise_xor(self._snapshot[name].numpy(), current), spec)
         self._raw_cpu_write_s = time.monotonic() - started
@@ -831,6 +939,15 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             except Exception as error:
                 self.record_export_error(error)
         self._encoding_jobs.clear()  # Futures own compact inner-codec arenas until the final GPU drain.
+        if self._inplace_d2h_stream is not None:
+            try:
+                self._inplace_d2h_stream.synchronize()
+            except Exception as error:
+                self.record_export_error(error)
+        self._ephemeral_staging.clear()
+        self._ephemeral_staging_bytes = 0
+        if self._inplace_snapshot:
+            _release_host_pin_cache()
         try:
             _collective_check(self._error, "encoding")
         except Exception:
@@ -847,15 +964,19 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
 
     def _commit_baseline(self, active=None):
         """Advance the baseline only after receiver activation succeeds."""
-        if self._snapshot is self._hf_snapshot:
-            if self._hf_snapshot_slab is not None:
-                # Retained HF base is only needed for rare exports/recovery; unpin in place without copying.
-                self._hf_snapshot_slab.unpin()
-            reusable, reusable_slab = {}, None
+        if self._inplace_snapshot:
+            for name in self._raw_names:
+                self._snapshot[name], self._next_snapshot[name] = self._next_snapshot[name], self._snapshot[name]
         else:
-            reusable, reusable_slab = self._snapshot, self._snapshot_slab
-        self._snapshot, self._next_snapshot = self._next_snapshot, reusable
-        self._snapshot_slab, self._next_snapshot_slab = self._next_snapshot_slab, reusable_slab
+            if self._snapshot is self._hf_snapshot:
+                if self._hf_snapshot_slab is not None:
+                    # Retained HF base is only needed for rare exports/recovery; unpin in place without copying.
+                    self._hf_snapshot_slab.unpin()
+                reusable, reusable_slab = {}, None
+            else:
+                reusable, reusable_slab = self._snapshot, self._snapshot_slab
+            self._snapshot, self._next_snapshot = self._next_snapshot, reusable
+            self._snapshot_slab, self._next_snapshot_slab = self._next_snapshot_slab, reusable_slab
         if self._publication_version == 0 and self._initial_sync_codec != self._update_codec:
             initial_encoder = self._gpu_encoders.get(self._initial_sync_codec)
             if initial_encoder is not None:
@@ -868,6 +989,8 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         if self._recovery_step != self._snapshot_step:
             # Step keys repeat after a load_state rollback; keep only the committed target's payload.
             self._recovery_payload = self._recovery_publication = self._recovery_step = None
+        if self._inplace_snapshot:
+            _release_host_pin_cache()
         if active is None:
             active = _on_root(self._active_engine_ids)
         self._committed_incarnations = {
@@ -885,7 +1008,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             started = time.monotonic()
             if self._keep_hf_base:
                 base_ctx = nullcontext(self._hf_snapshot)
-            elif self._snapshot_step is None and self._publication_version == 0:
+            elif self._snapshot_step is None and self._publication_version == 0 and not self._inplace_snapshot:
                 # Before the first commit, _snapshot still holds the pinned startup HF base.
                 base_ctx = nullcontext(self._snapshot)
             else:
@@ -1122,7 +1245,8 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             # retain the canonical target; checkpoints request their own cache.
             # Recovery compression still overlaps healthy engines' activation.
             if fresh:
-                self._cache_recovery_payload(self._next_snapshot, self._source_step)
+                target = {**self._snapshot, **self._next_snapshot} if self._inplace_snapshot else self._next_snapshot
+                self._cache_recovery_payload(target, self._source_step)
         except Exception as caught:
             error = caught
 
@@ -1189,6 +1313,12 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 "perf/gpu_delta/trainer_logging_rank_blocked_s": time.monotonic() - self._started,
             }
         )
+
+
+def _release_host_pin_cache():
+    """Return freed pinned allocations from PyTorch's CachingHostAllocator to the OS."""
+    if torch.cuda.is_available() and hasattr(torch._C, "_host_emptyCache"):
+        torch._C._host_emptyCache()
 
 
 def _gather_on_root(value):

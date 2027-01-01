@@ -25,14 +25,14 @@ PYTHONPATH=. python3 .claude/skills/pr-ci-targeted/affected_tests.py --base orig
 
 It prints:
 - every registered test the diff reaches, with backend, suite, labels, hardware,
-  whether it is nightly, `est_time`, disabled reason, and the first file it was
+  cadence, `est_time`, disabled reason, and the first file it was
   reached from (one of possibly several; see step 4);
-- one ready-to-post `/rerun-test <file>` line per enabled CUDA test and per
-  labeled CPU test;
+- one ready-to-post `/rerun-test <file>` line per enabled CUDA test and per CPU
+  test that is labeled, nightly or weekly;
 - the domain labels that select those tests on a PR, as "reached / all tests
-  the label selects". A PR label runs at regular cadence, so it never selects a
-  nightly registration; nightly-only targets are listed apart and keep their
-  `/rerun-test` lines, which bypass the cadence gate.
+  the label selects". A domain label runs at regular cadence, so it never selects a
+  `cadence="nightly"` or `cadence="weekly"` registration; those targets are listed
+  apart and keep their `/rerun-test` lines, which ignore the cadence.
 - hubs: files whose dependents reach more than `--hub-limit` (40) enabled CUDA
   tests within `--depth` (3) hops, such as shared arguments or launcher utils,
   each with where the trace met it ("changed", or the hop and file it came
@@ -82,8 +82,8 @@ built from it (`-5layer`, `_lora`). Read the list before acting.
   and the trace only sees this repo. A changed module the fork imports needs the
   e2e tests of the models that use it, even when the script reports nothing.
 
-CPU tests without labels (`stage-a-cpu`, `stage-b-cpu`) run on every PR; they
-need no action. A labeled CPU registration (`register_cpu_ci(labels=[...])`,
+Regular CPU tests without labels (`stage-a-cpu`, `stage-b-cpu`) run on every PR;
+they need no action. A labeled CPU registration (`register_cpu_ci(labels=[...])`,
 e.g. `rollout`, `k8s`, `agentic`) is gated on `run-ci-<label>` like a GPU test,
 so it is listed with the `/rerun-test` lines.
 
@@ -98,11 +98,13 @@ so it is listed with the `/rerun-test` lines.
   set of domain labels that covers them. A nearby hub does not count when CI
   never takes the path to it (the Helm launcher; see step 1). Prefer a label
   whose "reached / all" ratio is high. Labels cover regular registrations only:
-  keep `/rerun-test` for the nightly-only targets.
+  keep `/rerun-test` for the nightly and weekly targets.
 - **Blackwell-specific code changed** → `/rerun-test` runs only on a test's home
   suite, which is Hopper for most tests that also list `blackwell` in
   `hardware`, so a file run reports green without executing the changed path.
-  Use the reached tests' domain labels plus `run-on-blackwell`.
+  Use the reached tests' domain labels plus `run-on-blackwell`. A nightly or
+  weekly target also needs its `run-cadence-*` label, which runs that cadence's
+  whole scope and writes metric baselines.
 - **Don't add labels that are not needed.** Skip `bypass-fastfail` unless you
   need every failure from one run.
 
@@ -120,7 +122,7 @@ gh pr comment <N> -R radixark/miles --body "/rerun-test tests/fast-gpu/test_x.py
 
 How the run behaves:
 - It runs on the test's home suite, at the PR head SHA at dispatch time.
-- Domain labels and the nightly gate do not apply.
+- Domain labels and the test's cadence do not apply.
 - A disabled, unregistered or ROCm-only file fails the resolve job.
 
 The workflow reacts with 👍, then posts a status comment. It edits that comment

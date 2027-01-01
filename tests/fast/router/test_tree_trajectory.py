@@ -159,7 +159,7 @@ class TestModel:
         tree, n0, _, _ = linear_tree
         s1 = _commit(tree, n0, [{"role": "user", "content": "sub A"}, A2])
         s2 = _commit(tree, n0, [{"role": "user", "content": "sub B"}, A3])
-        assert s1 in n0.children and s2 in n0.children
+        assert s1.seq in n0.children and s2.seq in n0.children
         assert s1.parent is n0 and s2.parent is n0
 
     def test_full_snapshot_and_path_helpers(self, linear_tree):

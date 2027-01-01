@@ -10,6 +10,7 @@ register_cuda_ci(
     est_time=4800,
     suite="stage-c-8-gpu-h200",
     labels=["ft-long"],
+    cadence="weekly",
     hardware=["hopper", "blackwell"],
     num_gpus=8,
     # Ray only: conftest_ft/scenario_random_crash.py gives the trainer heartbeat no first wait and runs the
