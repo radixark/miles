@@ -317,6 +317,7 @@ def test_foreach_all_gather_fast_cast_cats_and_casts_once(cpu_align_installed, s
     assert torch.equal(result.all_gather_output[:2048], expected_local)
 
 
+@_REQUIRES_AG_HOOK
 @pytest.mark.parametrize(
     "reason", ["no_param_dtype", "mixed_param_dtype", "offload", "pre_hook", "uint8", "unsharded", "compiling"]
 )
