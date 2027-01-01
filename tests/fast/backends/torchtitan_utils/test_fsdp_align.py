@@ -145,6 +145,8 @@ class _FakeFSDPParam:
                 *full_shape[shard_dim + 1 :],
             )
         self.sharded_size = torch.Size(sharded_shape)
+        # torch 2.16 copy-out reads one layout per all-gather output.
+        self.all_gather_output_layouts = (SimpleNamespace(outer_size=self.sharded_size[:shard_dim].numel()),)
         self.contiguous_sharded_stride = torch.empty(sharded_shape).stride()
         self.sharded_param = SimpleNamespace(grad=None)
         self.padded_sharded_param_size = self.sharded_size
@@ -315,6 +317,33 @@ def test_foreach_all_gather_fast_cast_cats_and_casts_once(cpu_align_installed, s
     assert result.param_all_gather_input_numels == [[17], [1020]]
     assert result.all_gather_input_split_sizes == [17, 1020]
     assert torch.equal(result.all_gather_output[:2048], expected_local)
+
+
+def test_pack_all_gather_input_preserves_uneven_shard1_row_padding():
+    # Shard(1) of [512, 5] on two ranks. Without per-row padding, the short rank would send only 1024 elements.
+    weight = torch.arange(512 * 5, dtype=torch.float32).view(512, 5)
+    for shard in weight.chunk(2, dim=1):
+        local = shard.contiguous()
+        needs_padding = local.size(1) < 3
+        param = SimpleNamespace(
+            param_dtype=torch.bfloat16,
+            offload_to_cpu=False,
+            sharded_state=ShardedState.SHARDED,
+            _sharded_local_tensor=local,
+            _sharded_param_data=local.flatten(),
+            needs_nonzero_dim_padding=needs_padding,
+        )
+        expected = torch.zeros(512, 3, dtype=torch.bfloat16)
+        expected[:, : local.size(1)].copy_(local)
+        # Simulate torch 2.16's FSDPParam.all_gather_inputs on older torch versions too.
+        inputs = [[expected.flatten()]]
+        with patch.object(_fsdp_collectives, "_get_param_all_gather_inputs", return_value=inputs) as get_inputs:
+            packed, numel, _, _, _, splits = fsdp_align._pack_all_gather_input([param], torch.device("cpu"))
+        assert get_inputs.called == needs_padding
+        assert numel == packed.numel() == 2048
+        assert splits == [1536]
+        assert torch.equal(packed[:1536], expected.flatten())
+        assert torch.count_nonzero(packed[1536:]) == 0
 
 
 @_REQUIRES_AG_HOOK

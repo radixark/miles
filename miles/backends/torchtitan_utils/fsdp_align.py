@@ -187,9 +187,11 @@ def _can_fast_cast_all_gather(fsdp_params: list[FSDPParam]) -> bool:
     first_dtype = fsdp_params[0].param_dtype
     if first_dtype is None or first_dtype == torch.uint8:
         return False
+    # FSDP pads uneven nonzero-dim shards between rows, before the flat buffer's alignment padding.
     return all(
         p.param_dtype == first_dtype
         and not p.offload_to_cpu
+        and not getattr(p, "needs_nonzero_dim_padding", False)  # config-access-exempt: added in torch 2.16
         and p.sharded_state in (ShardedState.SHARDED, ShardedState.SHARDED_POST_FORWARD)
         and not hasattr(
             p._sharded_local_tensor, "fsdp_pre_all_gather"
