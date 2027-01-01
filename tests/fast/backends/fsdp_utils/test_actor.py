@@ -184,14 +184,15 @@ class TestFSDPTrainParallelConfigWiring:
         assert not fsdp_debug_actor.train_parallel_config.supports_precomputed_schedule
 
     @pytest.mark.parametrize(
-        ("use_dynamic", "balance_by_flops", "trie_packing", "sequence_cap", "pp_size", "expected"),
+        ("use_dynamic", "balance_by_flops", "trie_packing", "log_correct", "sequence_cap", "pp_size", "expected"),
         [
-            (True, False, False, None, 1, True),
-            (False, False, False, None, 1, False),
-            (True, True, False, None, 1, False),
-            (True, False, True, None, 1, False),
-            (True, False, False, 8, 1, False),
-            (True, False, False, None, 2, False),
+            (True, False, False, False, None, 1, True),
+            (False, False, False, False, None, 1, False),
+            (True, True, False, False, None, 1, False),
+            (True, False, True, False, None, 1, False),
+            (True, False, False, True, None, 1, False),
+            (True, False, False, False, 8, 1, False),
+            (True, False, False, False, None, 2, False),
         ],
     )
     def test_fixed_shape_precomputed_schedule_gating(
@@ -202,6 +203,7 @@ class TestFSDPTrainParallelConfigWiring:
         use_dynamic,
         balance_by_flops,
         trie_packing,
+        log_correct,
         sequence_cap,
         pp_size,
         expected,
@@ -214,6 +216,7 @@ class TestFSDPTrainParallelConfigWiring:
             use_dynamic_batch_size=use_dynamic,
             balance_by_flops=balance_by_flops,
             trie_packing=trie_packing,
+            log_correct_samples=log_correct,
         )
         fsdp_debug_actor.max_samples_per_microbatch = sequence_cap
         assert fsdp_debug_actor.train_parallel_config.supports_precomputed_schedule is expected

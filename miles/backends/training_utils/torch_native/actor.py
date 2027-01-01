@@ -122,12 +122,16 @@ class TorchNativeTrainRayActor(TrainRayActor):
         balance_by_flops = getattr(
             args, "balance_by_flops", False
         )  # config-access-exempt: minimal test namespaces omit it
+        log_correct_samples = getattr(
+            args, "log_correct_samples", False
+        )  # config-access-exempt: minimal test namespaces omit it
         # Under --use-dynamic-batch-size, rollout packing uses first-fit decreasing, which respects max_tokens_per_gpu
-        # so a fixed-shape trainer can pad each bin to --seq-length. --balance-by-flops ignores the token cap, and
-        # static --micro-batch-size requires exact divisibility by dp_size * micro_batch_size, so fixed-shape
+        # so a fixed-shape trainer can pad each bin to --seq-length. --balance-by-flops ignores the token cap,
+        # static --micro-batch-size requires exact divisibility by dp_size * micro_batch_size, and
+        # --log-correct-samples indexes uneven local shards with the unpartitioned global raw_reward, so fixed-shape
         # platforms keep training-side packing outside plain dynamic batching.
         allows_precomputed = platforms.current_platform.dynamic_shapes or (
-            use_dynamic_batch_size and not balance_by_flops and not trie_packing
+            use_dynamic_batch_size and not balance_by_flops and not trie_packing and not log_correct_samples
         )
         return state.train_parallel_config(
             supports_precomputed_schedule=(
