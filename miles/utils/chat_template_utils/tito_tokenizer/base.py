@@ -161,7 +161,7 @@ class TITOTokenizer:
         self,
         tokenizer: Any,
         chat_template_kwargs: dict[str, Any] | None = None,
-        assistant_start_str: str | None = None,
+        assistant_start_str: str | tuple[str, ...] | None = None,
         special_token_ids: set[int] | None = None,
     ):
         self.tokenizer = tokenizer

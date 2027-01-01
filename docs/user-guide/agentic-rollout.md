@@ -81,6 +81,13 @@ async def run_agent(base_url, prompt, request_kwargs, metadata, **kwargs):
 ```
 
 - `base_url` already includes `/sessions/<id>`; do not append the session path.
+  When an external session-server address is configured
+  (`--session-server-external-host` or `MILES_NODE_EXTERNAL_IP`), `base_url`
+  carries that external address for agents running outside the cluster.
+- `cluster_base_url` (passed when your function accepts it or `**kwargs`)
+  carries the in-cluster session URL. Agents that run inside the rollout worker
+  process should dial it rather than another node's external address; it equals
+  `base_url` when no external address is configured.
 - `prompt` is the input sample's OpenAI `messages` list.
 - `request_kwargs` contains the rollout sampling settings in
   `ChatCompletionRequest`-compatible form. For example, Miles maps
@@ -115,6 +122,44 @@ for their sandbox requests to time out. The contract changes in three ways:
 
 Cancelling a call cancels the agent inside its process, so cleanup such as closing
 a sandbox still runs; an agent still running two minutes later is stopped.
+
+`--custom-agent-function-mode forkserver` keeps that contract and changes only
+how the process starts. Under `subproc` each call's fresh interpreter imports the
+agent's stack again, and a step starts all its calls at once, so the imports run
+once per sample on the same CPUs before any request reaches the engines. Under
+`forkserver` the rollout process starts a server that imports the agent
+function's module once, then forks a process per call from it. The agent function
+may also name what its server imports beyond its own module, and the answer can
+differ from call to call: a `preload_modules` attribute takes each call's keyword
+arguments and returns the modules to preload:
+
+```python
+async def run_agent(base_url, prompt, request_kwargs, metadata, **kwargs):
+    ...  # the agent function above
+
+
+def _preload(*, metadata, **kwargs) -> list[str]:
+    # a module, or an entry point within one, such as "my_harness.Agent.from_config"
+    return [metadata["harness"]]
+
+
+run_agent.preload_modules = _preload
+```
+
+Each set of modules gets a server of its own, kept for the run, so a run that
+mixes agents forks each from its own server; the same modules in another order
+are another set. Forking a process that runs threads can deadlock it, so if a
+preloaded module starts a Python thread at import, the calls for that set fall
+back to `subproc`,
+with a warning naming the module. Every fork also shares whatever else the
+imports left open, such as a connection, a file or a process pool's queues, so a
+preloaded module should open those on first use rather than at import. Forks inherit the environment the
+server started with, at the first call for its modules, rather than the rollout
+process's at the time of the call. Only Python's threads are checked: a native
+pool that is not safe to fork, such as an OpenMP pool, started at import can hang
+a fork that uses it. A server that dies is replaced on
+the next call; a module that fails to import, or an entry point it does not
+define, fails every call that preloads it for the rest of the run.
 
 `--custom-agent-function-mode inline` runs the agent on the rollout's event loop,
 as before; use it for debugging and for agents that keep state across calls.
@@ -163,8 +208,8 @@ for an implementation that flushes the Harbor agent server.
 
 ### Leave token ownership to Miles
 
-Send the full `messages` history on every turn. On the first request, the
-session server renders the selected template into `input_ids`. After a
+Send the full history the model should see in each request's `messages`.
+On the first request, the server renders the template into `input_ids`. After a
 successful completion, it checkpoints those prompt IDs together with the output
 token IDs and logprobs returned by SGLang.
 
@@ -228,7 +273,7 @@ replay, every pause mode requests only additional R3 rows, so earlier turns keep
 the routes they were decoded with even when a `retract` weight sync makes a later
 turn re-prefill them. A turn retracted while it is decoding still re-prefills with
 recomputed routes, and R3 replays those for the tokens it decoded before the retract,
-unless v1 runs with
+unless the run uses
 [routing replay forcing](/advanced/miles-router#experimental-routing-replay-forcing),
 which makes the engine reuse the first-computed routes.
 
@@ -256,8 +301,21 @@ its episode at the limit instead of looping on replies SGLang auto-truncated.
 There is no auto-detection. Pick the family matching your model. Each named
 family resolves a maintainer-verified `FIXED_TEMPLATE` registration from
 `--tito-model` alone. The registration owns the bundled Jinja or
-HuggingFace-native template, fixed template arguments, and the bundled SGLang
-reasoning and tool-call parsers.
+HuggingFace-native template and the fixed template arguments.
+
+Most named families also register their SGLang reasoning and tool-call parsers.
+On the engines it launches, Miles then sets `--sglang-reasoning-parser` and
+`--sglang-tool-call-parser` for you: you can omit the flags, and a value that
+disagrees with the registered one is an error. In these cases Miles sets nothing
+and checks nothing, so set the parsers yourself. Without them the agent receives
+no `tool_calls`, and its episode can end after the first reply:
+
+| Case | What to set |
+|---|---|
+| `kimi25` | `--sglang-reasoning-parser kimi_k2 --sglang-tool-call-parser kimi_k2_raw_id` |
+| `inkling` | `--sglang-reasoning-parser inkling --sglang-tool-call-parser inkling` |
+| `default` | Both flags, with the parsers your model needs |
+| Engines Miles does not launch, such as `--rollout-external-engine-addrs` | `--reasoning-parser` and `--tool-call-parser` where you start the engines |
 
 A named family rejects `--chat-template-path` overrides and conflicting fixed
 arguments. Use `--tito-model default` for a custom or checkpoint-native renderer,
@@ -280,6 +338,7 @@ but treat it as best-effort until it passes the checks below.
 | DeepSeek-V3.2 / V4 / V4.1 | `deepseekv32` / `deepseekv4` / `deepseekv41` |
 | Inkling / Inkling-Small / Inkling2 | `inkling` |
 | Ergo | `ergo` |
+| Gemma 4 | `gemma4` |
 | Unregistered model or custom template (best-effort) | `default` |
 
 More model families and verification history live in
@@ -354,7 +413,7 @@ without the spec and truncate rollouts.
 
 ### Choose replay matching
 
-Some agent harnesses do not replay model messages verbatim: they may reserialize tool-call arguments, replace empty `arguments` with `"{}"`, or omit `reasoning_content` on the next request. Under the default matcher those replays count as divergence — v1 rolls back (or rejects), v2 branches a new lineage.
+Some agent harnesses do not replay model messages verbatim: they may reserialize tool-call arguments, replace empty `arguments` with `"{}"`, or omit `reasoning_content` on the next request. Under the default matcher those replays count as divergence — v1 rolls back (or rejects), v2 branches a new lineage. If your harness deliberately strips `reasoning_content` to remove earlier thinking from context, keep comparing `reasoning_content` instead; see [Drop thinking between user turns](#drop-thinking-between-user-turns).
 
 `--session-message-matcher` is process-wide and defaults to `strict`. It accepts a built-in selector or a trusted dotted import path.
 
@@ -377,3 +436,65 @@ Miles does not reconcile tool-call IDs across that boundary: deployments choosin
 [`examples/swe-agent-harbor-docker`](https://github.com/radixark/miles/tree/main/examples/swe-agent-harbor-docker)
 wires a multi-turn SWE agent, TITO session server, model-family registration,
 reward, length limit, and environment teardown into production launchers.
+
+## Drop thinking between user turns
+
+TITO preserves sampled tokens **along each path** and matches messages **before**
+rendering the prompt. To omit earlier reasoning on the next user turn — for
+example, following
+[Gemma 4's guidance](https://gemma.ai/get-started/prompt-formatting/#managing-thought-context-between-turns)
+to keep reasoning across tool calls and drop it on a new user turn — you need
+**both** an append-only template and harness-side stripping. Keeping a
+cut-thinking template is not an equivalent alternative in TITO:
+
+| Setup | What happens on the next user turn | Result |
+|---|---|---|
+| Cut-thinking template, harness keeps `reasoning_content` | Matcher hits the prior checkpoint, so Miles runs incremental suffix diff (`_tokenize_rendered_suffix`) with a dummy assistant that carries reasoning. Adding a `user` turn drops that reasoning, failing the prefix check with HTTP 500 (and even without suffix diff, the reused checkpoint still contains the old reasoning tokens). | Fails / keeps old thinking |
+| Cut-thinking template, harness strips `reasoning_content` | Fails with the same HTTP 500 whenever the request attaches to a non-root checkpoint (for example, when an earlier turn had empty reasoning) and appends a `user` message. | Unsafe, need users' double check |
+| **Append-only template, harness strips `reasoning_content`** | Tool continuations hit the prior checkpoint and reuse tokens; stripping nonempty `reasoning_content` on a new user turn forces v2 to branch or start a new root and render from scratch. Empty-reasoning continuations also remain valid. | Supported |
+
+Requirements:
+
+- **Session server v2 (`--use-session-server v2`).** v1 is linear with a
+  one-step rollback limit: stripping reasoning after one assistant turn rolls
+  back and discards that turn's training data, and stripping across a multi-step
+  tool loop fails with HTTP 400.
+- **A matcher that compares `reasoning_content`.** Use the default `strict` or
+  `loose_tool_call`. Avoid `role_content_only` or any custom matcher that
+  ignores `reasoning_content`, because it can reuse the old checkpoint even
+  after the harness removes reasoning.
+- **A configured reasoning parser.** Ensure `--sglang-reasoning-parser` is set
+  (either explicitly or bound by `--tito-model`) so reasoning is parsed into
+  `reasoning_content` rather than left inside `content`.
+- **An append-only chat template** — either a registered `--tito-model` family
+  (such as `gemma4`, whose bundled fixed template preserves supplied
+  `reasoning_content` across turns) or a custom template verified with
+  `verify_chat_template.py`. Note that some fixed templates (such as
+  Qwen3/3.5/3.6/3.8 and Kimi K2.5) emit empty `<think>` tags when
+  `reasoning_content` is omitted, while others (such as MiniMax, Inkling, Muse
+  Spark, and Gemma 4) omit the block completely.
+
+Call a helper like this only when a new user message arrives; during a tool
+loop, append assistant messages and tool results unchanged:
+
+```python
+def start_user_turn(history, text):
+    messages = [message.copy() for message in history]
+    for message in messages:
+        if message["role"] == "assistant":
+            message.pop("reasoning_content", None)
+    messages.append({"role": "user", "content": text})
+    return messages
+```
+
+Each stripped user turn branches from the deepest matching checkpoint or opens a
+new root, so one episode produces multiple leaf `Sample`s (up to one per user
+turn). The default picker (`drop_same_prompt_retries`) keeps all of them; avoid
+`drop_rolled_back_leaves`, which trims the earlier sibling leaf if the new turn
+branches from an intermediate checkpoint. The default postprocessor
+(`default_postprocess`) sets `loss_mask = 0` on shared ancestor completions in
+later leaves so they are not trained twice, and assigns the episode reward to
+every kept leaf. Because those leaves still share common prefixes, on the FSDP
+backend you can pass `--trie-packing` (with `--qkv-format thd`,
+`--use-dynamic-batch-size`, and `--max-tokens-per-gpu`) so the trainer computes
+shared token prefixes once per micro-batch instead of once per leaf.

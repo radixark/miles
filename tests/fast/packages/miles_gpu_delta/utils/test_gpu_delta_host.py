@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -157,11 +158,13 @@ class FakeHostMapping:
 
     def __init__(self, mapping):
         self.registered = False
+        self.pin_attempted = False
         self.mapping = mapping
         self.capacity = len(mapping)
         self.view = memoryview(mapping)
 
     def pin(self):
+        self.pin_attempted = True
         self.registered = True
 
     def close(self):
@@ -318,6 +321,148 @@ class TestHostSnapshot(unittest.TestCase):
                 json.loads((arena.directory / "state.json").read_bytes())["state"],
                 "REUSABLE",
             )
+
+    def test_first_nonempty_after_empty_in_place_growth_statvfs_clamp_and_hysteresis_shrink(self):
+        expert = b"snappy-bytes" * 50
+
+        def make_pub(name, version, dense_bytes):
+            if not dense_bytes:
+                owners = [
+                    {
+                        "dense": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=1 << 20),
+                        "expert": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=len(expert)),
+                        "raw": b"",
+                    },
+                    {"foreign": dict(frames=[], payload=b"", outer=None, changed_bytes=0, nbytes=len(FOREIGN))},
+                ]
+            else:
+                owners = [
+                    {"dense": matrix(dense_bytes, nbytes=1 << 20), "expert": matrix(expert), "raw": b""},
+                    {"foreign": matrix(FOREIGN)},
+                ]
+            path, digest = write_publication(self.root / name, owners, version, codec="bitcomp-zstd")
+            return path, digest
+
+        empty_path, empty_digest = make_pub("p-empty", 1, b"")
+        # Cold ~64 KiB prepared payload, then +6% drift (reused in place), then overflow (extended in place).
+        cold_dense = b"a" * (64 << 10)
+        drift_dense = b"b" * (68 << 10)
+        grown_dense = b"c" * (160 << 10)
+        small_dense = b"s" * (8 << 10)
+        cold_path, cold_digest = make_pub("p-cold", 2, cold_dense)
+        drift_path, drift_digest = make_pub("p-drift", 3, drift_dense)
+        grown_path, grown_digest = make_pub("p-grow", 4, grown_dense)
+
+        for engine, hardware in (("shared-policy", False), ("private-policy", True)):
+            arena = self.arena(engine)
+            ids = [TENSOR_IDS["dense"], TENSOR_IDS["raw"]]
+
+            # Step 1: empty publication creates 0-capacity allocation (gen 1).
+            t1 = {}
+            pub1 = arena.prepare_publication(
+                metadata(1, engine) | dict(manifest_path=str(empty_path), manifest_sha256=empty_digest), t1
+            )
+            snap1 = arena.prepare_local(pub1, ids, t1, hardware=hardware)
+            self.assertEqual(t1["host_prepared_cache_capacity_bytes"], 0)
+            self.assertEqual(t1["host_prepared_cache_capacity_generation"], 1)
+            snap1.close(True)
+
+            # Step 2: first non-empty after empty uses cold 1/8 headroom (gen 2), not 2x.
+            t2 = {}
+            pub2 = arena.prepare_publication(
+                metadata(2, engine) | dict(manifest_path=str(cold_path), manifest_sha256=cold_digest), t2
+            )
+            snap2 = arena.prepare_local(pub2, ids, t2, hardware=hardware)
+            self.assertEqual(bytes(snap2.get(TENSOR_IDS["dense"])), cold_dense)
+            expected_cold, _ = worker.grown_capacity(None, t2["host_prepared_cache_arena_bytes"])
+            self.assertEqual(t2["host_prepared_cache_capacity_bytes"], expected_cold)
+            self.assertEqual(t2["host_prepared_cache_capacity_generation"], 2)
+            cold_file = pub2.index["prepared"]["file"]
+            cold_ino = pub2.index["prepared"]["identity"][1]
+            snap2.close(True)
+
+            # Step 3: <12.5% drift reuses the cold arena without reallocating.
+            t3 = {}
+            pub3 = arena.prepare_publication(
+                metadata(3, engine) | dict(manifest_path=str(drift_path), manifest_sha256=drift_digest), t3
+            )
+            snap3 = arena.prepare_local(pub3, ids, t3, hardware=hardware)
+            self.assertEqual(bytes(snap3.get(TENSOR_IDS["dense"])), drift_dense)
+            self.assertEqual(t3["host_prepared_cache_capacity_generation"], 2)
+            self.assertEqual(t3["host_prepared_cache_allocation_calls"], 0)
+            self.assertEqual(t3["host_rank_mapping_reused"], 1)
+            snap3.close(True)
+
+            # Step 4: overflow extends the existing tmpfs inode in place (only allocating incremental delta).
+            t4 = {}
+            pub4 = arena.prepare_publication(
+                metadata(4, engine) | dict(manifest_path=str(grown_path), manifest_sha256=grown_digest), t4
+            )
+            snap4 = arena.prepare_local(pub4, ids, t4, hardware=hardware)
+            self.assertEqual(bytes(snap4.get(TENSOR_IDS["dense"])), grown_dense)
+            self.assertEqual(t4["host_prepared_cache_capacity_generation"], 3)
+            self.assertEqual(pub4.index["prepared"]["file"], cold_file)
+            self.assertEqual(pub4.index["prepared"]["identity"][1], cold_ino)
+            expected_grow, _ = worker.grown_capacity(
+                {"capacity": expected_cold, "generation": 2}, t4["host_prepared_cache_arena_bytes"]
+            )
+            self.assertEqual(t4["host_prepared_cache_capacity_bytes"], expected_grow)
+            self.assertEqual(t4["host_prepared_cache_allocation_bytes"], expected_grow - expected_cold)
+            snap4.close(True)
+
+            # Steps 5..8: 4 consecutive small publications (<= capacity // 4) shrink to a fresh inode on the 4th.
+            for idx in range(worker._SHRINK_HYSTERESIS):
+                ver = 5 + idx
+                sp, sd = make_pub(f"p-small-{engine}-{ver}", ver, small_dense)
+                ts = {}
+                pubs = arena.prepare_publication(
+                    metadata(ver, engine) | dict(manifest_path=str(sp), manifest_sha256=sd), ts
+                )
+                snaps = arena.prepare_local(pubs, ids, ts, hardware=hardware)
+                self.assertEqual(bytes(snaps.get(TENSOR_IDS["dense"])), small_dense)
+                if idx < worker._SHRINK_HYSTERESIS - 1:
+                    self.assertEqual(ts["host_prepared_cache_capacity_generation"], 3)
+                    self.assertEqual(ts["host_prepared_cache_capacity_bytes"], expected_grow)
+                else:
+                    self.assertEqual(ts["host_prepared_cache_capacity_generation"], 4)
+                    self.assertLess(ts["host_prepared_cache_capacity_bytes"], expected_grow)
+                    self.assertNotEqual(pubs.index["prepared"]["file"], cold_file)
+                    self.assertFalse((arena.directory / cold_file).exists())
+                    if hardware:
+                        self.assertEqual(ts["host_rank_capacity_generation"], 4)
+                        self.assertLess(ts["host_rank_private_capacity_bytes"], expected_grow)
+                snaps.close(True)
+
+    def test_reserve_cache_clamps_to_available_tmpfs_and_rolls_back_failed_extend(self):
+        cache_dir = self.root / "clamp-cache"
+        cache_dir.mkdir()
+        metrics = worker.new_metrics()
+        # Speculative 12.5% headroom would be 10240, but only 9216 bytes are available: clamp instead of ENOSPC.
+        with patch.object(worker, "_available_cache_bytes", return_value=9216):
+            first, streak = worker._reserve_cache(cache_dir, None, 8192, metrics, "prepared", 0)
+        self.assertEqual((first["capacity"], first["generation"], streak), (9216, 1, 0))
+        self.assertEqual((cache_dir / first["file"]).stat().st_size, 9216)
+
+        # Failed in-place extension must roll back file size to previous capacity.
+        def fail_enospc(fd, offset, length):
+            os.ftruncate(fd, offset + length // 2)
+            raise OSError(errno.ENOSPC, "no space left on device")
+
+        with (
+            patch.object(worker, "_available_cache_bytes", return_value=1 << 20),
+            patch.object(os, "posix_fallocate", side_effect=fail_enospc, create=True),
+            self.assertRaises(OSError),
+        ):
+            worker._reserve_cache(cache_dir, first, 12288, metrics, "prepared", 0)
+        self.assertEqual((cache_dir / first["file"]).stat().st_size, 9216)
+
+        # Optional shrink must be skipped rather than failing when available space cannot fit the target file.
+        with patch.object(worker, "_available_cache_bytes", return_value=512):
+            kept, kept_streak = worker._reserve_cache(
+                cache_dir, first, 1024, metrics, "prepared", worker._SHRINK_HYSTERESIS - 1
+            )
+        self.assertEqual(kept, first)
+        self.assertEqual(kept_streak, worker._SHRINK_HYSTERESIS)
 
     def test_verified_cache_precedes_shared_decode_and_failures_never_release(self):
         path, digest, expected = fixture(self.root / "verified")
@@ -882,6 +1027,32 @@ class TestHostSnapshot(unittest.TestCase):
             fcntl.flock(probe, fcntl.LOCK_UN)
 
 
+@pytest.mark.parametrize(
+    "fstype,admitted",
+    [("tmpfs", True), ("ext4", True), ("xfs", True), ("nfs4", False), ("fuse.sshfs", False), ("cifs", False)],
+)
+def test_host_cache_admits_tmpfs_or_local_disk_and_rejects_emulated_flock(tmp_path, monkeypatch, fstype, admitted):
+    # The innermost mount decides; NFS, CIFS and FUSE emulate flock with POSIX locks cohort reclamation cannot use.
+    root = tmp_path / "cache"
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "22 1 0:21 / / rw - overlay overlay rw\n"
+        f"23 22 0:22 / {str(tmp_path.resolve()).replace(' ', chr(92) + '040')} rw - {fstype} {fstype} rw\n"
+    )
+    real_open = open
+
+    def fake_open(path, *args, **kwargs):
+        return real_open(mountinfo if path == "/proc/self/mountinfo" else path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    monkeypatch.setenv("GPU_DELTA_HOST_CACHE_DIR", str(root))
+    if admitted:
+        assert host._cache_base() == root.resolve()
+    else:
+        with pytest.raises(ValueError, match="tmpfs or a local ext4/xfs disk"):
+            host._cache_base()
+
+
 @pytest.mark.parametrize("pause", ["after-mkdir", "before-live-lock"])
 def test_owner_reclaims_only_unlocked_cohorts_under_the_root_lock(tmp_path, pause):
     live = host._attach_namespace(tmp_path, tmp_path / "live", reclaim=False)
@@ -934,15 +1105,16 @@ def test_a_failed_reclaim_leaks_the_dead_cohort_and_never_fails_the_attach(tmp_p
     assert sorted(path.name for path in tmp_path.iterdir() if path.is_dir()) == ["dead", "own"]
 
 
-@pytest.mark.parametrize("codec", ["snappy-zstd", "lz4-zstd", "lz4"])
+@pytest.mark.parametrize("codec", ["snappy-zstd", "lz4-zstd", "lz4", "gap", "gap-zstd"])
 def test_bounded_jobs_decode_raw_and_compressed_bytes_exactly(codec, tmp_path):
     expected = {f"t{i}": bytes([i % 251]) * (31 + i * 31) for i in range(97)}
     # Both owners get a two-chunk tensor, with and without a Zstd content size.
     expected["t33"] = bytes(range(256)) * 4096 + bytes(range(19))
     expected["t34"] = expected["t33"][::-1]
+    wrapped = codec.endswith("-zstd")
     owners = [{}, {}]
     for i, (name, value) in enumerate(expected.items()):
-        owners[int(i % 3 == 0)][name] = matrix(value, wrapped=codec != "lz4", write_content_size=i != 33)
+        owners[int(i % 3 == 0)][name] = matrix(value, wrapped=wrapped, write_content_size=i != 33)
     expected |= {"raw": b"raw-target-value", "raw-large": bytes(range(256)) * 256}
     owners[0]["raw"], owners[1]["raw-large"] = expected["raw"], expected["raw-large"]
     path, _ = write_publication(tmp_path / "publication", owners, codec=codec)
@@ -967,9 +1139,9 @@ def test_bounded_jobs_decode_raw_and_compressed_bytes_exactly(codec, tmp_path):
                 memoryview(destination), tensors, jobs, encoded, file_spans, columns, pool, metrics, codec
             )
         assert submit.call_count == 4 * pool.workers
-        assert metrics["host_rank_outer_zstd_tensors"] == (0 if codec == "lz4" else 97)
-        assert metrics["host_rank_encoded_copy_tensors"] == (97 if codec == "lz4" else 0)
-        if codec == "lz4":
+        assert metrics["host_rank_outer_zstd_tensors"] == (97 if wrapped else 0)
+        assert metrics["host_rank_encoded_copy_tensors"] == (0 if wrapped else 97)
+        if not wrapped:
             decode.assert_not_called()
             assert metrics["host_rank_encoded_copy_bytes"] == sum(
                 len(v) for k, v in expected.items() if not k.startswith("raw")
@@ -1474,5 +1646,252 @@ def test_numa_interleave_saves_and_restores_previous_policy(monkeypatch):
     ]
 
 
+def test_grown_and_shrunk_capacity_are_scale_invariant_and_bounded():
+    align = worker._CAPACITY_ALIGNMENT
+
+    def align_up(n):
+        return (n + align - 1) // align * align
+
+    assert worker.grown_capacity(None, 0) == (0, 1)
+    assert worker.grown_capacity({"capacity": 0, "generation": 1}, 0) is None
+
+    # Cold allocation (including from zero capacity) reserves 1/8 (12.5%) headroom without size breakpoints.
+    step0 = 118 << 30
+    expected_cold = align_up(step0 + (step0 >> 3))
+    assert worker.grown_capacity(None, step0) == (expected_cold, 1)
+    assert worker.grown_capacity({"capacity": 0, "generation": 1}, step0) == (expected_cold, 2)
+    # Small cumulative drift (< 12.5%) reuses cold capacity in place.
+    step20 = 127_689_053_872  # 118.92 GiB
+    assert worker.grown_capacity({"capacity": expected_cold, "generation": 1}, step20) is None
+
+    # Slow overflow on a large arena adapts to the 1/4 headroom floor instead of doubling (2x).
+    slow_prev = {"capacity": step0, "generation": 1}
+    assert worker.grown_capacity(slow_prev, step20) == (align_up(step20 + (step20 >> 2)), 2)
+
+    # Moderate step jump adapts to the observed delta inside [1/4, 1/2] of size.
+    jump_prev = {"capacity": 10 << 30, "generation": 1}
+    jump_size = 15 << 30
+    assert worker.grown_capacity(jump_prev, jump_size) == (align_up(jump_size + (jump_size - (10 << 30))), 2)
+
+    # Rapid ramp-up caps growth headroom at 1/2 (1.5x total, never 2x).
+    ramp_prev = {"capacity": align, "generation": 1}
+    ramp_size = 8 * align
+    assert worker.grown_capacity(ramp_prev, ramp_size) == (align_up(ramp_size + (ramp_size >> 1)), 2)
+
+    # Small arenas get generous relative headroom purely from _CAPACITY_ALIGNMENT, with no 256 MiB cliff.
+    assert worker.grown_capacity({"capacity": align, "generation": 1}, align + 1) == (2 * align, 2)
+    assert worker.grown_capacity({"capacity": 2 * align, "generation": 1}, 2 * align + 1) == (3 * align, 2)
+
+    # Live max_capacity clamps speculative headroom down so a fitting publication avoids ENOSPC.
+    tight_max = step20 + (2 << 30)
+    clamped, gen = worker.grown_capacity(slow_prev, step20, max_capacity=tight_max)
+    assert step20 <= clamped <= tight_max and gen == 2
+    exact_clamped, _ = worker.grown_capacity(slow_prev, step20, max_capacity=step20 + 4096)
+    assert step20 <= exact_clamped <= step20 + 4096
+
+    # Hysteresis shrink requires _SHRINK_HYSTERESIS consecutive updates <= capacity // 4.
+    big_prev = {"capacity": 64 * align, "generation": 3}
+    small_size = 4 * align
+    assert worker.shrunk_capacity(big_prev, small_size, worker._SHRINK_HYSTERESIS - 1) is None
+    assert worker.shrunk_capacity(big_prev, small_size, worker._SHRINK_HYSTERESIS) == (
+        align_up(small_size + (small_size >> 3)),
+        4,
+    )
+    assert worker.shrunk_capacity(big_prev, small_size, worker._SHRINK_HYSTERESIS, max_capacity=align) is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_failed_pin_releases_lease_for_peers_and_does_not_retry_on_reattach(tmp_path, monkeypatch):
+    """A failed cuMemHostRegister must neither hold the shared pin lease nor retry when reattaching."""
+    import torch
+    from miles_gpu_delta.utils import host_worker, memory
+
+    backing = tmp_path / "prepared-1.bin"
+    backing.write_bytes(b"\x00" * 4096)
+    prepared = {
+        "generation": 1,
+        "capacity": 4096,
+        "file": "prepared-1.bin",
+        "identity": host_worker._identity(os.stat(backing)),
+    }
+    pin_calls = []
+
+    class FakeDriver:
+        def cuCtxGetCurrent(self):
+            return (0, 11)
+
+        def cuMemHostRegister(self, address, size, flags):
+            pin_calls.append((address, size, flags))
+            return (1,)  # CUDA_ERROR_INVALID_VALUE
+
+    monkeypatch.setattr(memory, "_driver", lambda: FakeDriver())
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
+
+    def make_cache():
+        cache = host.HostArena.__new__(host.HostArena)
+        cache.directory = tmp_path
+        cache.device = 0
+        cache.shared_allocation = None
+        cache.shared_capacity = None
+        cache._pin_lease = None
+        cache.hardware = None
+        return cache
+
+    rank0 = make_cache()
+    rank1 = make_cache()
+    try:
+        m0 = {"host_rank_allocation_s": 0.0}
+        rank0._attach_shared_arena(prepared, m0, hardware=False)
+        assert not rank0.shared_allocation.registered
+        assert rank0.shared_allocation.pin_attempted
+        assert rank0._pin_lease is None
+        assert len(pin_calls) == 1
+
+        # Reattaching the same generation on rank0 reuses the pageable mapping without retrying registration.
+        m0_again = {"host_rank_allocation_s": 0.0}
+        rank0._attach_shared_arena(prepared, m0_again, hardware=False)
+        assert m0_again["host_rank_mapping_reused"] == 1
+        assert len(pin_calls) == 1
+
+        # A peer must still be able to take LOCK_EX on .pinned-1 (i.e. migration serialization is not skipped).
+        lease_probe = (tmp_path / ".pinned-1").open("a+b")
+        try:
+            fcntl.flock(lease_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lease_probe, fcntl.LOCK_UN)
+        finally:
+            lease_probe.close()
+
+        m1 = {"host_rank_allocation_s": 0.0}
+        rank1._attach_shared_arena(prepared, m1, hardware=False)
+        assert not rank1.shared_allocation.registered
+        assert rank1._pin_lease is None
+        assert len(pin_calls) == 2
+    finally:
+        rank0._close_shared()
+        rank1._close_shared()
+
+
+def test_failed_pin_releases_lease_inside_pin_lock_serializing_peers(tmp_path, monkeypatch):
+    """After a failed cuMemHostRegister, .pinned-<gen> must be unlocked before .pin.lock is released."""
+    import contextlib
+
+    import torch
+    from miles_gpu_delta.utils import host_worker, memory
+
+    backing = tmp_path / "prepared-1.bin"
+    backing.write_bytes(b"\x00" * 4096)
+    prepared = {
+        "generation": 1,
+        "capacity": 4096,
+        "file": "prepared-1.bin",
+        "identity": host_worker._identity(os.stat(backing)),
+    }
+
+    rank_a_paused = threading.Event()
+    resume_rank_a = threading.Event()
+    rank_b_in_pin = threading.Event()
+    release_rank_b = threading.Event()
+    rank_c_started = threading.Event()
+    state_lock = threading.Lock()
+    active_pins = [0]
+    max_concurrent_pins = [0]
+    call_order = []
+
+    rank_tag = threading.local()
+
+    class FakeDriver:
+        def cuCtxGetCurrent(self):
+            return (0, 11)
+
+        def cuMemHostRegister(self, address, size, flags):
+            tag = getattr(rank_tag, "name", "?")
+            with state_lock:
+                active_pins[0] += 1
+                max_concurrent_pins[0] = max(max_concurrent_pins[0], active_pins[0])
+                call_order.append(("enter", tag))
+            try:
+                if tag == "B":
+                    rank_b_in_pin.set()
+                    assert release_rank_b.wait(5)
+                return (1,)  # CUDA_ERROR_INVALID_VALUE
+            finally:
+                with state_lock:
+                    call_order.append(("exit", tag))
+                    active_pins[0] -= 1
+
+    orig_exclusive_lock = host._exclusive_lock
+
+    @contextlib.contextmanager
+    def paused_exclusive_lock(path, cancelled=None):
+        with orig_exclusive_lock(path, cancelled):
+            yield
+        if getattr(rank_tag, "name", None) == "A":
+            # Pause rank A immediately after releasing .pin.lock, before outer finally runs.
+            rank_a_paused.set()
+            assert resume_rank_a.wait(5)
+
+    monkeypatch.setattr(memory, "_driver", lambda: FakeDriver())
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
+    monkeypatch.setattr(host, "_exclusive_lock", paused_exclusive_lock)
+
+    def make_cache():
+        cache = host.HostArena.__new__(host.HostArena)
+        cache.directory = tmp_path
+        cache.device = 0
+        cache.shared_allocation = None
+        cache.shared_capacity = None
+        cache._pin_lease = None
+        cache.hardware = None
+        return cache
+
+    caches = {name: make_cache() for name in ("A", "B", "C")}
+    errors = []
+
+    def run_rank(name):
+        rank_tag.name = name
+        try:
+            if name == "C":
+                rank_c_started.set()
+            caches[name]._attach_shared_arena(prepared, {"host_rank_allocation_s": 0.0}, hardware=False)
+        except BaseException as exc:
+            errors.append((name, exc))
+
+    t_a = threading.Thread(target=run_rank, args=("A",))
+    t_b = threading.Thread(target=run_rank, args=("B",))
+    t_c = threading.Thread(target=run_rank, args=("C",))
+    try:
+        t_a.start()
+        assert rank_a_paused.wait(5)
+        # While A is paused after releasing .pin.lock, B must still serialize under .pin.lock.
+        t_b.start()
+        assert rank_b_in_pin.wait(5)
+        t_c.start()
+        assert rank_c_started.wait(5)
+        # Give C time to reach .pin.lock and verify it does not enter registration concurrently with B.
+        time.sleep(0.05)
+        assert max_concurrent_pins[0] == 1
+        resume_rank_a.set()
+        time.sleep(0.05)
+        assert max_concurrent_pins[0] == 1
+        release_rank_b.set()
+        for t in (t_a, t_b, t_c):
+            t.join(5)
+            assert not t.is_alive()
+        assert not errors
+        assert max_concurrent_pins[0] == 1
+        assert call_order == [
+            ("enter", "A"),
+            ("exit", "A"),
+            ("enter", "B"),
+            ("exit", "B"),
+            ("enter", "C"),
+            ("exit", "C"),
+        ]
+    finally:
+        resume_rank_a.set()
+        release_rank_b.set()
+        for cache in caches.values():
+            cache._close_shared()

@@ -17,6 +17,7 @@ from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.args.runtime import InferenceControllerConfig
 from miles.utils.function_registry import load_function
+from miles.utils.object_store_config import compute_mooncake_handshake_env_vars
 from miles.utils.workers.argv_utils import config_to_argv, python_argv_prefix
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.launch_gate import GATE_PORT_NAME
@@ -341,6 +342,9 @@ class InferenceEngineSpec(BaseCommandSpec):
                 )
                 | envs
             )
+        if _inference_engine_uses_mooncake(ctx.args, self.server_group_config):
+            # Lowest priority: --dynamo-config may set these variables too.
+            envs = compute_mooncake_handshake_env_vars() | envs
         return envs
 
     def launch_command(self, ctx: LaunchCommandContext) -> str:
@@ -455,11 +459,12 @@ def _compute_spec_inference_engine(
             PortInfo(name="nccl", static_port=10000, allow_dynamic=True),
             *(
                 [PortInfo(name="disaggregation_bootstrap", static_port=11000, allow_dynamic=True)]
-                if server_group_config.worker_type == WorkerType.PREFILL
+                if server_group_config.worker_type == WorkerType.PREFILL and args.dynamo_config is None
                 else []
             ),
             PortInfo(name="engine_info_bootstrap", static_port=12000, mode="master", allow_dynamic=True),
-            PortInfo(name=GATE_PORT_NAME, static_port=13000, mode="master", allow_dynamic=True),
+            # 18000 stays above Mooncake's auto-selected port pools (12300-14300 RealClient, 15000-17000 TransferEngine).
+            PortInfo(name=GATE_PORT_NAME, static_port=18000, mode="master", allow_dynamic=True),
             *(dynamo_launch.sidecar_ports(dp_size=num_dp_ranks) if args.dynamo_config is not None else []),
         ],
         # TODO: reduce complexity around passing around configs later during arguments refactor
@@ -475,6 +480,18 @@ def _compute_spec_inference_engine(
                 health_check_timeout_seconds=compute_health_check_timeout_seconds(pp_size=server_group_config.pp_size),
             ),
         ),
+    )
+
+
+def _inference_engine_uses_mooncake(args, server_group_config: ServerGroupConfig) -> bool:
+    engine_args = args.sglang.base_args | server_group_config.overrides
+    # SGLang names mooncake as the transfer backend of every engine, but only PD engines start it.
+    is_pd = server_group_config.worker_type in (WorkerType.PREFILL, WorkerType.DECODE)
+    return (
+        args.use_output_store
+        or engine_args["remote_instance_weight_loader_start_seed_via_transfer_engine"]
+        or engine_args["moe_a2a_backend"] == "mooncake"
+        or (is_pd and engine_args["disaggregation_transfer_backend"] in ("mooncake", "mooncake_tcp"))
     )
 
 

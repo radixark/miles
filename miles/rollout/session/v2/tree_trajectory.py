@@ -29,7 +29,8 @@ class TrajectoryNode:
     # Full resolved request for this generation, held by reference: read-only once committed.
     turn_args: dict[str, Any] = field(default_factory=dict)
     parent: "TrajectoryNode | None" = None
-    children: list["TrajectoryNode"] = field(default_factory=list, repr=False)
+    # seqs, not nodes: a parent <-> child reference cycle would keep a deleted session until cyclic GC.
+    children: list[int] = field(default_factory=list, repr=False)
 
     @property
     def truncated(self) -> bool:
@@ -72,12 +73,10 @@ class SessionTree:
         tree = SessionTree()
         for node in self.nodes:
             parent = tree.nodes[node.parent.seq] if node.parent is not None else None
-            copied = replace(node, parent=parent, children=[])
+            copied = replace(node, parent=parent, children=list(node.children))
             tree.nodes.append(copied)
             if parent is None:
                 tree.roots.append(copied)
-            else:
-                parent.children.append(copied)
         return tree
 
     def create_node(
@@ -115,7 +114,7 @@ class SessionTree:
         if parent is None:
             self.roots.append(node)
         else:
-            parent.children.append(node)
+            parent.children.append(node.seq)
         return node
 
     def find_attach_point(
@@ -153,7 +152,7 @@ class SessionTree:
             matched = offset + len(delta)
             if matched > best_matched or (matched == best_matched and best is not None and node.seq > best.seq):
                 best, best_matched = node, matched
-            stack.extend((child, matched) for child in reversed(node.children))
+            stack.extend((self.nodes[seq], matched) for seq in reversed(node.children))
 
         if best is None:
             return AttachPoint(node=None, matched_messages=0, best_overlap=best_overlap)

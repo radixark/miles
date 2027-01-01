@@ -73,13 +73,13 @@ Every new CUDA test must declare `num_gpus` explicitly. Never lower it by
 introducing skips or reducing the parallel topology that the test covers.
 
 A new test needs no ROCm registration. A file has at most one ROCm registration.
-A nightly-only one is
-`register_rocm_ci(..., suite="stage-c-<N>-gpu-mi350", labels=[...], nightly=True)`
-and keeps `<N>` equal to its CUDA stage's GPU count: a change that moves the CUDA
-registration to a stage with a different GPU count updates `<N>` in the same
-commit. ROCm has only `stage-c` suites, so `stage-b-2-gpu-h200` pairs with
-`stage-c-2-gpu-mi350`. `tests/ci/test/test_ci_rocm_nightly_gpu_count.py` rejects
-a mismatch.
+A nightly or weekly one is
+`register_rocm_ci(..., suite="stage-c-<N>-gpu-mi350", labels=[...], cadence="nightly")`
+(or `cadence="weekly"`) and keeps `<N>` equal to its CUDA stage's GPU count: a change
+that moves the CUDA registration to a stage with a different GPU count updates
+`<N>` in the same commit. ROCm has only `stage-c` suites, so `stage-b-2-gpu-h200`
+pairs with `stage-c-2-gpu-mi350`. `tests/ci/test/test_ci_rocm_nightly_gpu_count.py`
+rejects a mismatch.
 
 ## Declaration
 
@@ -121,8 +121,11 @@ register_cuda_ci(
   `labels=["megatron"]` runs only when the PR carries `run-ci-megatron`. If a
   gated test does not run, add the matching `run-ci-<label>`; a maintainer can
   add `run-ci-all` to select every label.
-- Cadence is separate: `nightly=True` keeps a registration out of regular runs,
-  while nightly, weekly, and release runs include both kinds.
+- `cadence` is separate: it names the narrowest cadence that runs the test.
+  `cadence="nightly"` keeps it out of regular runs, `cadence="weekly"` out of
+  nightly runs too; weekly and release runs leave none out. No domain label
+  overrides it, but `/rerun-test` does. Labels never decide it either: a test
+  too long for every night declares `cadence="weekly"`, not only `long`.
 - Until a contributor's first PR merges, GitHub holds every CI run of a fork PR
   for a maintainer's "Approve and run", after every push. Any `run-ci-*` label
   a maintainer adds also approves the held runs, for that push and later ones.
@@ -140,9 +143,9 @@ is the measured whole-file runtime, rounded up as in step 4 but without the 1.25
 factor; this applies to CPU files too. `perf` selects nothing and is not a
 domain label.
 
-An enabled `register_cuda_ci` test with neither `nightly=True` nor a `long` or
-`ft-long` label keeps `est_time` at or below 2400 s; cut its workload until it
-fits.
+An enabled regular-cadence `register_cuda_ci` test keeps `est_time` at or below
+2400 s, whatever its labels; cut its workload until it fits, or declare
+`cadence="nightly"` or `cadence="weekly"`.
 
 1. Before the first run, use an upper bound that safely exceeds the expected
    runtime, so the timeout does not kill it. Up to 1440 s the 1800 s floor
@@ -172,8 +175,8 @@ fits.
 
 Repeat steps 2–5 when a test moves to another stage or its runtime clearly
 changes. A new `register_ci_gate(...)` fails CI at once on a missing or invalid
-metric, but on numerical drift only after nightly runs seed enough trusted
-history ("Rollout" in `docs/developer/ci/03-metric-history-gate.md`);
+metric, but on numerical drift only after nightly and weekly runs seed enough
+trusted history ("Rollout" in `docs/developer/ci/03-metric-history-gate.md`);
 `/rerun-test` never writes it.
 
 ## `disabled=`

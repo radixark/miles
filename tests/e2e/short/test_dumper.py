@@ -37,7 +37,7 @@ register_cuda_ci(
     suite="stage-c-8-gpu-h200",
     labels=["short"],
     hardware=["hopper", "blackwell"],
-    nightly=True,
+    cadence="nightly",
     num_gpus=8,
 )
 register_rocm_ci(est_time=1800, suite="stage-c-8-gpu-mi350", labels=["short"])

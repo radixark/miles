@@ -6,6 +6,7 @@ disk users never import them.
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
 import time
@@ -17,6 +18,8 @@ from miles_gpu_delta.receiver import io as delta_io
 from miles_gpu_delta.receiver.session import DeltaSession
 from sglang.srt.managers.io_struct import ContinueGenerationReqInput, PauseGenerationReqInput
 from torch.distributed import ReduceOp, gather_object
+
+logger = logging.getLogger(__name__)
 
 # Every receipt state, classified explicitly: an unknown state is an error, never a success.
 _FAILED_STATES = frozenset({"FAILED", "POISONED"})
@@ -111,7 +114,11 @@ def _admit_receiver(parallel, moe, spec, scheduler) -> None:
     runner = scheduler.tp_worker.model_runner
     # Reuse the ordinary updater's exclusions: shared IPC weights may belong
     # to other engines, and untracked derived caches would retain old values.
-    runner.weight_updater._assert_weight_cache_inactive("apply_gpu_delta")
+    try:  # sglang-miles on v1.0.1 moved this check out of WeightUpdater
+        from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
+    except ImportError:
+        assert_weight_cache_inactive = runner.weight_updater._assert_weight_cache_inactive
+    assert_weight_cache_inactive("apply_gpu_delta")
     error = _unsupported_derived_weight_cache_error(runner.model)
     if error is not None:
         raise ValueError(error)
@@ -313,6 +320,7 @@ class GpuDeltaSchedulerControl:
             if receipt["state"] == "POISONED":
                 self.scheduler.pause_state.pause()
             success, message = False, f"{type(exc).__name__}: {exc}"
+            logger.warning("GPU delta control %s rejected: %s", type(request).__name__, message)
         if isinstance(request, delta_io.PrepareGpuDeltaReqInput):
             self._reply_prepare(request, receipt, success, message)
             return None

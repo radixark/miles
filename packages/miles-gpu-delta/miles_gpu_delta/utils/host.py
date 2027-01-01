@@ -34,7 +34,9 @@ from miles_gpu_delta.utils.host_worker import (
     copy_bytes,
     grown_capacity,
     new_metrics,
+    next_low_streak,
     publication_token,
+    shrunk_capacity,
 )
 from miles_gpu_delta.utils.memory import HostAllocation, HostMapping
 
@@ -58,8 +60,8 @@ def _cache_base():
                 mounts.append((len(mount.parts), right.split()[0]))
     # Also load-bearing for cohort reclamation: _is_live needs native per-description flock, which NFS,
     # CIFS and FUSE emulate with POSIX locks that an owner's own probe would take and drop.
-    if not mounts or max(mounts)[1] != "tmpfs":
-        raise ValueError("GPU_DELTA_HOST_CACHE_DIR must be on host-shared tmpfs")
+    if not mounts or max(mounts)[1] not in ("tmpfs", "ext4", "xfs"):
+        raise ValueError("GPU_DELTA_HOST_CACHE_DIR must be on host-shared tmpfs or a local ext4/xfs disk")
     return root
 
 
@@ -266,6 +268,7 @@ class HostArena(_MetadataMapping):
         self.identity = identity
         self.allocation = self.mapping = self.tensor = None
         self.capacity = None
+        self._rank_low_streak = 0
         self.hardware = None
         self.shared_allocation = self.shared_capacity = None
         self._pin_lease = None
@@ -280,16 +283,20 @@ class HostArena(_MetadataMapping):
         return _cache_root(self.engine_id)
 
     def _reserve_rank_arena(self, size, metrics):
-        grown = grown_capacity(self.capacity if self.hardware else None, size)
+        previous = self.capacity if self.hardware else None
+        grown = grown_capacity(previous, size)
         if grown is None:
-            metrics["host_rank_mapping_reused"] = 1
-            return
+            self._rank_low_streak = next_low_streak(previous, size, self._rank_low_streak)
+            grown = shrunk_capacity(previous, size, self._rank_low_streak)
+            if grown is None:
+                metrics["host_rank_mapping_reused"] = 1
+                return
         capacity, generation = grown
         started = time.perf_counter()
-        allocation = None
-        if capacity:
-            allocation = HostAllocation(capacity, self.device)
+        # Release the previous rank-private pinned VMM mapping before reserving its replacement
+        # so growth never peaks at old_capacity + new_capacity.
         self._close_private()
+        allocation = HostAllocation(capacity, self.device) if capacity else None
         self.allocation = allocation
         self.hardware = True
         self.mapping = allocation.view if allocation is not None else None
@@ -325,7 +332,9 @@ class HostArena(_MetadataMapping):
                     )
                 self.shared_capacity = prepared
             return
-        if not replace and (self.shared_allocation is None or self.shared_allocation.registered):
+        if not replace and (
+            self.shared_allocation is None or self.shared_allocation.registered or self.shared_allocation.pin_attempted
+        ):
             metrics["host_rank_mapping_reused"] = 1
             return
         if replace:
@@ -355,15 +364,23 @@ class HostArena(_MetadataMapping):
                 except BlockingIOError:
                     migrated = True
                 else:
-                    self._map_and_pin_shared(prepared, replace)
+                    try:
+                        self._map_and_pin_shared(prepared, replace)
+                    finally:
+                        if self.shared_allocation is not None and self.shared_allocation.registered:
+                            fcntl.flock(lease, fcntl.LOCK_SH)
+                            self._pin_lease = lease
+                            lease = None
+                        else:
+                            fcntl.flock(lease, fcntl.LOCK_UN)
+                            lease.close()
+                            lease = None
+            if migrated:
+                self._map_and_pin_shared(prepared, replace)
+                if self.shared_allocation.registered:
                     fcntl.flock(lease, fcntl.LOCK_SH)
                     self._pin_lease = lease
                     lease = None
-            if migrated:
-                self._map_and_pin_shared(prepared, replace)
-                fcntl.flock(lease, fcntl.LOCK_SH)
-                self._pin_lease = lease
-                lease = None
         finally:
             if lease is not None:
                 fcntl.flock(lease, fcntl.LOCK_UN)
@@ -529,6 +546,7 @@ class HostArena(_MetadataMapping):
     def _close_private(self):
         if self.hardware:
             self.tensor = self.mapping = self.capacity = None
+        self._rank_low_streak = 0
         if self.allocation is not None:
             self.allocation.close()
             self.allocation = None
@@ -552,6 +570,9 @@ class HostArena(_MetadataMapping):
             self._worker.close()
         self._close_private()
         self._close_shared()
+        if isinstance(self._metadata_mapping, mmap.mmap):
+            with contextlib.suppress(BufferError):
+                self._metadata_mapping.close()
         self._metadata_mapping = self._metadata_capacity = None
         if self._live is not None:
             # Only after the CPU child is reaped: the owner of a later cohort may now reclaim it.

@@ -10,13 +10,13 @@ A label is a GitHub PR label that changes what CI runs or how it fails. Three ki
 | Dispatch label | `run-on-blackwell` | selects which GPU generation runs them |
 | Cluster-backend label | `run-on-kubernetes`, `run-on-ray` | picks the cluster backend of the stages that can run either: Kubernetes without one, both with both |
 | Scope label | `run-ci-image` | run every enabled tag except `long`, `ft-short`, and `ft-long` |
-| Cadence/scope label | `nightly` | select nightly cadence and every enabled tag except `long` and `ft-long`, with fast-fail disabled |
+| Cadence label | `run-cadence-nightly`, `run-cadence-weekly` | run the PR as nightly or weekly does: that [cadence](#cadence-eligibility), every domain label, fast-fail disabled, and [metric baselines written](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes); without one the run is regular |
 | Scope label | `run-ci-all` | run every enabled tag |
 | Behavior label | `bypass-fastfail` | opt out of CUDA cross-stage gating and within-suite stopping |
 | Behavior label | `rebuild-ci-image` | force a rebuild of an eligible PR image (one whose inputs differ from the base), also on a PR that selects no CUDA or ROCm tests; does not select tests; every run rebuilds until the label is removed (see [Docker build](/developer/ci/02-docker-build)) |
 | Opt-in label | `run-ci` (or any `run-ci*` label) | lets a PR whose base is not the default branch run `PR Test` (see [below](#labels-opt-non-main-prs-into-ci)) |
 
-Registrations declare domain labels and optionally the non-selecting `perf` marker in `labels=[...]`; scope and behavior labels are workflow inputs resolved by `tests/ci/ci_policy.py`. The separate `nightly=True` registration field is a cadence gate described below. A performance benchmark adds `perf`: its file time limit is `1.25 × est_time` without the usual 1800 s minimum, and a CPU stage runs it alone in its own `pytest`.
+Registrations declare domain labels and optionally the non-selecting `perf` marker in `labels=[...]`; scope and behavior labels are workflow inputs resolved by `tests/ci/ci_policy.py`. The separate `cadence` registration field names the narrowest cadence that runs the test, as described [below](#cadence-eligibility). A performance benchmark adds `perf`: its file time limit is `1.25 × est_time` without the usual 1800 s minimum, and a CPU stage runs it alone in its own `pytest`.
 
 ## Domain labels: `register_*_ci(labels=...)` ↔ `run-ci-<x>`
 
@@ -29,7 +29,7 @@ A test declares its labels: `register_cuda_ci(..., labels=["megatron"])`. The PR
 | `labels=["sglang"]` | PR has `run-ci-sglang` |
 | `labels=["fsdp", "lora"]` | PR has `run-ci-fsdp` or `run-ci-lora` |
 
-Bare domain labels without the `run-ci-` prefix do not select domains. The workflow-only `nightly` and `bypass-fastfail` labels are handled separately as cadence and behavior inputs.
+Bare domain labels without the `run-ci-` prefix do not select domains. The workflow-only `run-cadence-*` and `bypass-fastfail` labels are handled separately as cadence and behavior inputs.
 
 CUDA and ROCm registrations must declare at least one domain label. GPU runners are scarce and expensive, so an always-on GPU test would defeat the purpose of selecting only the GPU coverage a PR requests.
 
@@ -77,9 +77,9 @@ Who may run each command — the identity bindings, the access groups in `.githu
 
 Unrecognized comments exit after trusted parsing with capability `none`; they do not load the access policy, call the GitHub API, or mint an App token. A malformed comment containing one of the recognized command markers still fails instead of being treated as an unrelated comment.
 
-The gateway controls only the delegated comment path; it does not restrict users' existing GitHub UI/API label permissions and does not offer commands that add `run-ci-all`, `nightly`, or an arbitrary label absent from the policy.
+The gateway controls only the delegated comment path; it does not restrict users' existing GitHub UI/API label permissions and does not offer commands that add `run-ci-all`, a `run-cadence-*` label, or an arbitrary label absent from the policy.
 
-Post `/clear-labels` as the entire comment to remove every current label whose name starts with `run-ci` or `run-on-`, plus `nightly` and `bypass-fastfail`. All other PR labels are preserved. Each removal triggers the [PR workflow restart](#workflow-events) with the remaining labels. On a PR based on the default branch, ordinary CI remains enabled; on a PR based on another branch, removing the last `run-ci*` label stops `PR Test` from starting jobs.
+Post `/clear-labels` as the entire comment to remove every current label whose name starts with `run-ci`, `run-on-` or `run-cadence-`, plus `bypass-fastfail`. All other PR labels are preserved. Each removal triggers the [PR workflow restart](#workflow-events) with the remaining labels. On a PR based on the default branch, ordinary CI remains enabled; on a PR based on another branch, removing the last `run-ci*` label stops `PR Test` from starting jobs.
 
 Post `/rerun-failed-ci` as the entire comment to request failed-job reruns for the current open PR head. The handler considers only the latest run of each allowlisted PR workflow: `pre-commit.yml`, `pr-test.yml`, and `pr-test-rocm.yml`. A latest run is rerun only when it belongs to this PR and exact head SHA and has completed with conclusion `failure`.
 
@@ -121,11 +121,11 @@ The reaction acknowledges that the request was accepted. When execution finishes
 
 A B200 file rerun joins the same `b200-oma` whole-host queue as PR, scheduled, and release CI, so it cannot overlap either B200 stage. ROCm file reruns share a repository-wide queue that admits one at a time, leaving a runner available for ROCm PR CI.
 
-An explicit file request is the selection: domain labels and the nightly cadence gate do not apply, while a symlinked or `disabled` test, an unregistered path, a ROCm-only registration without the ROCm selector, or a file with more than one registration eligible for the requested backend fails the resolve job instead of silently running nothing.
+An explicit file request is the selection: domain labels and the test's `cadence` do not apply, while a symlinked or `disabled` test, an unregistered path, a ROCm-only registration without the ROCm selector, or a file with more than one registration eligible for the requested backend fails the resolve job instead of silently running nothing.
 
 The dispatched workflow and its reusable workflows come from the reviewed default-branch commit. A trusted resolver reads the separately checked-out PR snapshot without importing it and maps the requested registration to a fixed CPU/CUDA/ROCm suite, runner, image, and timeout. Workflow orchestration and the resolver remain on the default branch; the execution job checks out that same exact SHA, so the test and the CUDA or ROCm harness come from the PR snapshot.
 
-CPU runs use bounded `pytest`. CUDA and ROCm runs use the snapshot's `run_suite.py --test-file` harness on the resolved suite, which applies the per-file timeout to the test as in stage runs; a snapshot whose `run_suite.py` predates `--test-file` must merge the default branch first. Both GPU backends use the existing `release` cadence to admit every label and nightly registration without writing baselines; `--test-file` restricts execution to the requested file.
+CPU runs use bounded `pytest`. CUDA and ROCm runs use the snapshot's `run_suite.py --test-file` harness on the resolved suite, which applies the per-file timeout to the test as in stage runs; a snapshot whose `run_suite.py` predates `--test-file` must merge the default branch first. Both GPU backends use the existing `release` cadence to admit every label and registered cadence without writing baselines; `--test-file` restricts execution to the requested file.
 
 For ROCm, the reviewed workflow revision supplies the Spur launcher and the exact PR checkout supplies the code inside the container. Fork-head file runs withhold `HF_TOKEN` and `WANDB_API_KEY` before submission. The ROCm file timeout budget reserves 15 minutes of the 3-hour Spur job for setup. The resolver reports an over-budget file before runner allocation.
 
@@ -203,16 +203,26 @@ Each of these workflows starts with a `resolve-ci-policy` job:
 - `pull_request`, `schedule`, and `workflow_dispatch` only say how the workflow started; none itself implies a cadence or domain scope.
 - The job passes trigger facts and, for PRs, the diff to `tests/ci/ci_policy.py`, which publishes the resolved policy and `skipped_stages` for `run_suite.py` and GPU job gates.
 - A scheduled run maps its exact UTC `github.event.schedule` cron to a cadence; an unknown cron fails.
-- A manual dispatch of `pr-test.yml` or `pr-test-rocm.yml` requires a `labels` input (PR labels, e.g. `nightly run-on-ray`) and resolves cadence, scope, and cluster backend as a PR carrying those labels; `run-ci-all` is how to run every label, and nothing widens implicitly. The `pr-test.yml` `stages` input names the CUDA stages to run and skips the others; ROCm takes `labels` but no `stages`. CPU selection is unchanged. The policy job fails an empty `labels`, a label that selects nothing (not a workflow, scope, or registered domain label), labels that together choose no test domain (such as `run-on-ray` alone), and a `stages` name that is not a CUDA stage.
+- A manual dispatch of `pr-test.yml` or `pr-test-rocm.yml` requires a `labels` input (PR labels, e.g. `run-cadence-nightly run-on-ray`) and resolves cadence, scope, and cluster backend as a PR carrying those labels; `run-ci-all` is how to run every label, and nothing widens implicitly. The `pr-test.yml` `stages` input names the CUDA stages to run and skips the others; ROCm takes `labels` but no `stages`. CPU selection is unchanged. The policy job fails an empty `labels`, a label that selects nothing (not a workflow, scope, or registered domain label), labels that together choose no test domain (such as `run-on-ray` alone), and a `stages` name that is not a CUDA stage.
 - A reusable `workflow_call` supplies an explicit cadence override because the called workflow inherits the caller's event name. Policy resolution deliberately runs the caller commit's `ci_policy.py`; only suite jobs check out the requested release ref.
 
 [Cadence eligibility](#cadence-eligibility) and [Broad CI scopes](#broad-ci-scopes) specify what each cadence and scope label selects, the cron and label that map to each, and their precedence. The resolved cadence and raw/synthetic labels are passed to `run_suite.py`, which computes one run policy.
 
 ## Cadence eligibility
 
-There are four CI cadences: `regular`, the ordinary mode; `nightly`, which admits `nightly=True` tests and broadens scope; `weekly`, which admits those tests and selects every enabled tag; and `release`, an explicit called-workflow cadence with weekly's selection but no rolling performance-baseline writes. Nightly, weekly, and release all bypass fast-fail.
+There are four CI cadences: `regular`, the ordinary one; `nightly`; `weekly`; and `release`, an explicit called-workflow cadence with weekly's selection but no rolling performance-baseline writes. Nightly, weekly, and release all select every domain label and bypass fast-fail. A schedule sets the cadence by its cron, a PR or a manual dispatch by a `run-cadence-nightly` or `run-cadence-weekly` label (weekly wins when both are present).
 
-`register_*_ci(nightly=True)` means the test is eligible under nightly, weekly, and release cadence, but not regular cadence. It does not create a separate suite inventory and does not replace domain-label filtering. A regular run selects regular registrations only; nightly, weekly, and release select regular plus `nightly=True` registrations, then apply their own domain-label scopes. For example, a `nightly=True` test carrying only `ft-long` remains outside the nightly scope unless `run-ci-ft-long` or `run-ci-all` explicitly includes it, while weekly and release include it automatically.
+`register_*_ci(cadence=...)` names the narrowest cadence that runs the test:
+
+| Test declares | regular | nightly | weekly, release |
+|---|---|---|---|
+| nothing, or `cadence="regular"` | yes | yes | yes |
+| `cadence="nightly"` | — | yes | yes |
+| `cadence="weekly"` | — | — | yes |
+
+The registered cadence alone decides which of these runs include a test; its domain labels only decide which regular runs select it. A label such as `long` therefore does not keep a test out of nightly: a test too long for every night declares `cadence="weekly"`.
+
+A registered cadence does not create a separate suite inventory, and no `run-ci-<x>` label brings in a test the cadence does not admit. The tests labelled only `long` or `ft-long` are all `cadence="weekly"`, so on a PR `run-ci-long` and `run-ci-ft-long` run them only as [changed ROCm files](/developer/ci/platforms/rocm#stages-and-executors). To run one such test on a PR, use [`/rerun-test`](#manage-ci-from-pr-comments), which ignores the registered cadence.
 
 ## Broad CI scopes
 
@@ -221,14 +231,14 @@ The workflow's `resolve-ci-policy` job forwards trigger-specific facts or a call
 | Scope | Explicit source | Runs | Subtracts | Fast-fail |
 |---|---|---|---|---|
 | all | `run-ci-all` label | every enabled tag | — | determined by cadence |
-| weekly | exact weekly cron | every enabled tag | — | disabled on both levels |
+| nightly | `run-cadence-nightly` label, exact nightly cron, or local `--nightly` | every enabled tag | — | disabled on both levels (within-stage only for local runs) |
+| weekly | `run-cadence-weekly` label or exact weekly cron | every enabled tag | — | disabled on both levels |
 | release | `release-branch-cut.yml` calling with `cadence=release` | every enabled tag | — | disabled on both levels |
-| nightly | resolved nightly cadence from the PR label, exact nightly cron, or local `--nightly` | every enabled tag except `long` and `ft-long`, incl. `ft-short` | `long`, `ft-long` | disabled on both levels (within-stage only for local runs) |
 | image | `run-ci-image` label | every enabled tag except `long` and FT tags | `long`, `ft-short`, `ft-long` | determined by cadence |
 
-Release and weekly have the same scope and fast-fail policy; release carries no labels, so it asks for the [cluster backend](/developer/ci/00-stage#cluster-backend) Kubernetes, as `run-on-kubernetes` would. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
+Nightly, weekly, and release have the same scope and differ in the [registered cadences](#cadence-eligibility) they admit. Release admits the same tests as weekly and carries no labels, so it asks for the [cluster backend](/developer/ci/00-stage#cluster-backend) Kubernetes, as `run-on-kubernetes` would. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
 
-Rows are in precedence order: when scope signals overlap, the higher row wins (`run-ci-all` > weekly/release full scope > nightly > `run-ci-image`, the branch order of `resolve_policy`). `run-ci-all` widens only the domain scope; regular cadence still does not admit `nightly=True` registrations.
+When scope signals overlap, the widest wins: `run-ci-image` narrows none of the other rows. `run-ci-all` widens only the domain scope; regular cadence still does not admit `cadence="nightly"` or `cadence="weekly"` registrations.
 
 The generic triggers carry no policy. All scheduled runs use UTC, and `tests/ci/ci_policy.py::SCHEDULE_POLICIES` maps each exact cron to a cadence and a [cluster-backend label](#cluster-backend-labels):
 
@@ -239,11 +249,11 @@ The generic triggers carry no policy. All scheduled runs use UTC, and `tests/ci/
 | `0 15 * * 6` | Saturday | weekly | `run-on-ray` | all |
 | `0 15 * * 0` | Sunday | weekly | `run-on-kubernetes` | CPU stages, and the CUDA stages that can run Kubernetes |
 
-Each weekend day runs weekly scope asking for one backend, so a long test that supports both runs on each every week; one that supports a single backend runs on it both days. Sunday's run exists only for that: it skips every stage that runs Ray in every run, which runs weekly scope once, on Saturday. A manual dispatch has no cadence of its own: it takes the one its required `labels` select (regular without `nightly`), so it runs only what those labels select ([Policy resolution](#policy-resolution)). A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
+Each weekend day runs weekly scope asking for one backend, so a long test that supports both runs on each every week; one that supports a single backend runs on it both days. Sunday's run exists only for that: it skips every stage that runs Ray in every run, which runs weekly scope once, on Saturday. A manual dispatch has no cadence of its own: it takes the one its required `labels` select (regular without a `run-cadence-*` label), so it runs only what those labels select ([Policy resolution](#policy-resolution)). A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
 
-A subtraction is not a per-test veto — it only stops that label from granting inclusion. A test carrying a subtracted label still runs when another of its labels is in the set, so a test that must stay outside the standard nightly scope must carry only labels that nightly subtracts.
+A subtraction is not a per-test veto — it only stops that label from granting inclusion. A test carrying a subtracted label still runs when another of its labels is in the set.
 
-A domain label explicitly requested on the PR wins over a scope subtraction: `run-ci-image` plus `run-ci-long` or `run-ci-ft-short`, and nightly plus `run-ci-long`, add the explicitly requested tests back rather than silently dropping the request.
+A domain label explicitly requested on the PR wins over a scope subtraction: `run-ci-image` plus `run-ci-ft-short` adds the explicitly requested tests back rather than silently dropping the request.
 
 ## Registration and scan scope
 
@@ -271,7 +281,7 @@ The `bypass-fastfail` PR label disables CUDA cross-stage gating and within-suite
 
 The ROCm workflow has no CPU cross-stage gate, so `bypass-fastfail` changes only its within-stage behavior.
 
-A resolved nightly, weekly, or release cadence applies the same bypass. For nightly this applies equally whether the cadence came from the PR `nightly` label or the explicitly mapped nightly cron; release comes from the called workflow's explicit override. Local `--nightly` applies the same nightly selection and within-stage behavior; cross-stage gating does not exist in a local invocation.
+A resolved nightly, weekly, or release cadence applies the same bypass. For nightly and weekly this applies equally whether the cadence came from a `run-cadence-*` label or an explicitly mapped cron; release comes from the called workflow's explicit override. Local `--nightly` applies the same nightly selection and within-stage behavior; cross-stage gating does not exist in a local invocation.
 
 These cross-stage exceptions apply to CUDA stages; [Stage B CPU still requires Stage A success](/developer/ci/platforms/cuda#gates).
 

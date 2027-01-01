@@ -45,12 +45,15 @@ in a format their kernel backend admits (`kernel_backends/`, below) and their mo
 mapping routes; every other mutable tensor is high precision (BF16 or F32) and served
 unquantized. A shared expert that SGLang fuses into the routed `FusedMoE` counts as one
 of its routed experts. Generic dense binding admits only `UnquantizedLinearMethod`,
-`UnquantizedEmbeddingMethod` or a plain module without a quantization method; every
-quantized dense method is rejected at admission, and F8_E8M0 is not a canonical dtype.
+`UnquantizedEmbeddingMethod` or a plain module without a quantization method, with one
+exception: a checkpoint declaring block-32 UE8M0 FP8 (`weight_block_size` [32, 32],
+`scale_fmt` ue8m0; DeepSeek-V4.1's release) also admits `Fp8LinearMethod` projections
+that serve its FP8 bytes and FP32 scale values unchanged, or FlashInfer CUTLASS/CuTe DSL's
+MXFP8 view of them, whose swizzled scale is a computed image. The canonical plan of
+such a checkpoint relabels its F8_E8M0 scales and I8 packed MXFP4 bytes as U8 without
+changing a byte; F8_E8M0 itself is not a canonical dtype.
 GPU delta never binds static drafts or frozen modules (below), so it places no
-constraint on their format; SGLang must still load them. Checkpoints that quantize
-dense layers, such as DeepSeek-V4.1's released block-FP8 projections, are out of
-scope; RL runs convert them first. The primary recipe is NVFP4 W4A16 routed experts
+constraint on their format; SGLang must still load them. The primary recipe is NVFP4 W4A16 routed experts
 on FlashInfer's CuTe DSL or MegaMoE runner, with every other tensor high precision; the
 receiver tests cover it in depth, and the E2E test serves it on CuTe DSL. The other
 admitted formats and runners are implemented for completeness and future extension,
@@ -63,7 +66,7 @@ qualification (see the E2E test in the development guide).
 | Module | Served architectures | Mapping-specific contract |
 | --- | --- | --- |
 | `deepseek_v2.py` | `DeepseekV2ForCausalLM`, `DeepseekV3ForCausalLM`, `DeepseekV32ForCausalLM`, `GlmMoeDsaForCausalLM` | The DeepSeek-V2 runtime that DeepSeek and GLM DSA checkpoints share: canonical name mutation, unequal Q/KV-A fusion, indexer fusion and MLA consumer views; its MLA helpers also serve mappings of other `DeepseekV2AttentionMLA` subclasses |
-| `deepseek_v4.py` | `DeepseekV4ForCausalLM`, model type `deepseek_v41` only | DeepSeek-V4.1's BF16 dense projections, with fused rows bound as aliases, and ModelOpt NVFP4 routed experts |
+| `deepseek_v4.py` | `DeepseekV4ForCausalLM`, model type `deepseek_v41` only | DeepSeek-V4.1's BF16 or block-32 FP8 dense projections, with fused rows bound as aliases and the loader-dequantized `wo_a` as a computed image of canonical shadows, and ModelOpt NVFP4 or release MXFP4 routed experts |
 | `kimi_k3.py` | `KimiK3ForConditionalGeneration` (`kimi_k3`), `KimiK31ForConditionalGeneration` (`kimi_k31`) | Kimi-K3/K3.1 KDA and MLA layers, K3.1 DSA lightning indexer (with merged `_wk_gate_weight` views and lossless BF16->FP32 `k_norm`), F32 `o_norm` and attention-residual scores as computed images, and compressed-tensors MXFP4 or ModelOpt NVFP4 routed experts |
 
 Kimi-K3 NVFP4 W4A16 (with frozen DSPARK drafting) is exercised end-to-end by
@@ -289,11 +292,25 @@ The receiver takes the codec and frame size (a positive integer of at most 4 MiB
 environment variable or default (the user guide lists the codecs). Frames for the
 decompression engine (DE) must fit the device's compressed and decoded limits, and all
 paths validate geometry, alignment and capacity. Streams can change codec
-without changing their canonical plan; native decoders are cached by inner codec.
+without changing their canonical plan; decoders are cached by inner codec (and gap byte
+width for `gap` / `gap-zstd`).
+
+Gap frames run on CUDA SMs through Triton kernels in `codec.GapDecoder`, never on DE. The
+number of gap byte planes (`1` for `<= 256 B`, `2` for `<= 64 KiB`, `3` for `<= 4 MiB`) is
+derived from the authenticated manifest's `frame_bytes`. Preparation refuses a gap frame that
+is not whole `(gap_bytes + 1)`-byte changes, holds more changes than decoded bytes, exceeds
+the width's frame limit, or (for dense fallback) decodes to an output that is not 16-byte
+aligned. Eligible CUDA targets (1D contiguous, 2D row-strided, or arbitrary ND strictly
+nested strided canonical slices mapped to 1D/2D/ND affine CUDA destinations, including
+interleaved and block-scaled MoE weights) filter to overlapping frames before H2D transfer,
+validate them in place during the decode step, check the batch status kernel, and
+scatter-XOR only changed bytes directly into live weights behind the sticky error gate
+without allocating a dense decoded mask; non-eligible or CPU targets fall back per batch
+to dense decoding into the decoded slot. A change past the frame, a repeated position or a
+zero value sets that frame's status before any weight in the batch is modified.
 
 Wrapped matrix frames use independent GPU-compressed outer Zstd chunks with at
-most 1 MiB output. CPU workers unwrap them into shared host storage. Plain
-LZ4/Bitcomp has an empty outer `frames` list and equal encoded/decoded extents;
+most 1 MiB output. CPU workers unwrap them into shared host storage. Plain LZ4/Bitcomp/gap has an empty outer `frames` list and equal encoded/decoded extents;
 workers copy the inner compressed bytes. DE reads its host arena directly;
 CUDA decoders receive batch-sized H2D copies through two GPU slots.
 There is no full-publication HBM copy.
@@ -355,10 +372,16 @@ DE ranks own private CUDA 13 `HOST_NUMA`/`PINNED` allocations with
 `CU_MEM_CREATE_USAGE_HW_DECOMPRESS`; these are never exported/imported. Each DE rank
 maps the shared prepared image without registration and copies only its required
 tensor spans into its private arena, without another file read, hash or
-outer decode. All arenas and caches fit the initial extent, rounded to allocation
-granularity. Growth reserves twice the required extent; fitting
-updates reuse storage and CUDA registrations. Shared prepared capacity is counted
-once per engine-host, while DE rank-private capacity is counted per rank.
+outer decode. Cold allocations (including replacing a zero-capacity allocation)
+reserve 1/8 (12.5%) headroom rounded to allocation granularity; growth adapts
+headroom to the observed step delta clamped to `[1/4, 1/2]` of the new extent
+(clamped to live tmpfs available space so speculative headroom never causes
+`ENOSPC`), extends retained tmpfs inodes in place via `posix_fallocate` to
+avoid an `old + new` transient peak, and shrinks oversized arenas to a fresh
+inode after sustained low utilization (`size <= capacity // 4` for 4
+consecutive updates). Fitting updates reuse storage and CUDA registrations.
+Shared prepared capacity is counted once per engine-host, while DE rank-private
+capacity is counted per rank.
 
 Successful all-rank apply precedes resume. The owner queues the release of that
 publication token after its resume, and ordered release/view cleanup on the same
@@ -428,7 +451,7 @@ creation, worker count when its pool is first needed, and sorting by each decode
 | `GPU_DELTA_LAYERS_PER_BATCH` | `1` | Positive count of active adjacent model layers per batch |
 | `GPU_DELTA_CPU_WORKERS` | `min(128, max(32, cpus // 2))` | Reusable workers on one owner per engine-host, for every codec; range 1–128 |
 | `GPU_DELTA_SORT_BEFORE_HW_DECOMPRESS` | `0` | `0`/`1`, native sorting on the paused DE call |
-| `GPU_DELTA_HOST_CACHE_DIR` | `/dev/shm/sglang-gpu-delta-<uid>` | Private user-owned tmpfs visible to the engine's host-local cohort |
+| `GPU_DELTA_HOST_CACHE_DIR` | `/dev/shm/sglang-gpu-delta-<uid>` | Private user-owned tmpfs visible to the engine's host-local cohort, or a local ext4/xfs directory where `/dev/shm` is too small (the prepared image holds the full canonical bytes of each rank's tensors); a mapping the kernel will not pin is then read pageable. NFS, CIFS and FUSE are rejected |
 | `SGLANG_ENABLE_NVTX_OPERATIONS` | `0` | Standard SGLang detailed operation annotations, including GPU delta |
 
 Profiling the CPU child requires the optional NVIDIA `nvtx` Python package:

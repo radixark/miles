@@ -112,7 +112,7 @@ Verify that:
 Run the registry's list-only command for affected suites and partitions, for example:
 
 ```bash
-PYTHONPATH=. python tests/ci/run_suite.py --hw cuda --suite <suite> --match-all-labels --auto-partition-id <id> --auto-partition-size <size> --list-only
+PYTHONPATH=. python tests/ci/run_suite.py --hw cuda --suite <suite> --cadence weekly --match-all-labels --auto-partition-id <id> --auto-partition-size <size> --list-only
 ```
 
 Confirm the new estimates appear and partition totals remain sensible. Do not run GPU E2E tests solely to verify timing metadata unless the user explicitly asks.

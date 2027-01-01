@@ -76,7 +76,8 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --rollout-external-engine-addrs http://localhost:30000
   --rollout-num-gpus 4
   --rollout-num-gpus-per-engine 4
-  --update-weight-transfer-mode ici 
+  --update-weight-transfer-mode custom
+  --custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.ici.UpdateWeightIci 
   --train-backend torchtitan
   --titan-model-name qwen3_5
   --titan-model-flavor 4B

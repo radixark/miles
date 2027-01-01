@@ -16,7 +16,9 @@ from miles_gpu_delta.utils.checkpoint_digest import checkpoint_content_digest
 from miles_gpu_delta.utils.publication import (
     ADMITTED_LOAD_FORMATS,
     StaticPolicy,
+    is_block32_ue8m0,
     read_safetensors_headers,
+    relabel_block32_ue8m0,
     static_policy,
 )
 
@@ -87,7 +89,8 @@ def read_canonical_checkpoint(model_runner):
     folder = Path(model_config.model_path)
     if not folder.is_dir():
         raise ValueError("GPU delta requires the original immutable local checkpoint")
-    policy = static_policy(orjson.loads((folder / "config.json").read_bytes()))
+    config_json = orjson.loads((folder / "config.json").read_bytes())
+    policy = static_policy(config_json)
     # Match the default loader's primary source (empty prefix, no draft remap).
     # Reuse its index filtering and bundled-MTP rules without invoking downloads,
     # tensor loading or checkpoint page-cache prefetch.
@@ -103,6 +106,10 @@ def read_canonical_checkpoint(model_runner):
     files = maybe_add_mtp_safetensors(base_files, str(folder), "model.safetensors.index.json", model_config.hf_config)
     locations = read_safetensors_headers(files)
     inventory = {name: {"shape": shape, "dtype": dtype} for name, (_, _, _, dtype, shape) in locations.items()}
+    if is_block32_ue8m0(config_json):
+        # the trainer's plan relabels the same tensors
+        for name, meta in inventory.items():
+            relabel_block32_ue8m0(meta, name, meta["dtype"], locations)
     if not inventory:
         raise ValueError("canonical checkpoint metadata is empty")
     return CanonicalCheckpoint(inventory, policy, locations, checkpoint_content_digest(folder, base_files))

@@ -129,22 +129,166 @@ def test_framed_publication_preserves_payload_ranges_and_final_file_hash(tmp_pat
     assert unhashed == hashed
 
 
-def test_overlapped_write_and_hash_matches_direct_sha256(tmp_path):
-    writer = _writer(tmp_path)
+def test_configured_codec_and_frame_bytes_read_env(monkeypatch):
+    monkeypatch.delenv("GPU_DELTA_CODEC", raising=False)
+    monkeypatch.delenv("GPU_DELTA_INITIAL_SYNC_CODEC", raising=False)
+    monkeypatch.delenv("GPU_DELTA_FRAME_BYTES", raising=False)
+    assert publication.configured_codec() == "gap-zstd"
+    assert publication.configured_codec(initial_sync=True) == "gap-zstd"
+    assert publication.configured_frame_bytes() == publication.FRAME_BYTES
+    monkeypatch.setenv("GPU_DELTA_CODEC", "bitcomp-zstd")
+    monkeypatch.setenv("GPU_DELTA_INITIAL_SYNC_CODEC", "gap")
+    monkeypatch.setenv("GPU_DELTA_FRAME_BYTES", str(1 << 16))
+    assert publication.configured_codec() == "bitcomp-zstd"
+    assert publication.configured_codec(initial_sync=True) == "gap"
+    assert publication.configured_frame_bytes() == 1 << 16
+    for variable, initial_sync in (("GPU_DELTA_CODEC", False), ("GPU_DELTA_INITIAL_SYNC_CODEC", True)):
+        monkeypatch.setenv(variable, "unknown-codec")
+        with pytest.raises(ValueError, match=variable):
+            publication.configured_codec(initial_sync=initial_sync)
+        monkeypatch.delenv(variable)
+    for bad in ("0", "-1", str((4 << 20) + 1), "abc"):
+        monkeypatch.setenv("GPU_DELTA_FRAME_BYTES", bad)
+        with pytest.raises(ValueError, match="frame_bytes|GPU_DELTA_FRAME_BYTES"):
+            publication.configured_frame_bytes()
+    monkeypatch.delenv("GPU_DELTA_FRAME_BYTES")
+
+
+def test_frame_table_and_contiguous_run_merge_match_dict_and_gather_paths(tmp_path):
+    # Verify FrameTable sequence semantics, gap calculation (0/1/multi frames with & without gaps),
+    # and contiguous-run _merge_columns + streaming metadata.safetensors exactness across 3 shards.
+    frame_bytes = publication.FRAME_BYTES
+    n_per_owner = 40
+    writers_ft = [_writer(tmp_path / "ft", i) for i in range(3)]
+    writers_dict = [_writer(tmp_path / "dict", i) for i in range(3)]
+    for owner in range(3):
+        for j in range(n_per_owner):
+            name = f"model.layers.{owner * n_per_owner + j:03d}.weight"
+            shape = [1, 3 * frame_bytes + 17]
+            spec = {"dtype": "U8", "shape": shape}
+            if j % 5 == 0:
+                # Unchanged matrix (0 frames -> single full gap)
+                writers_ft[owner].add_encoded_tensor(name, [], b"", None, 0, spec)
+                writers_dict[owner].add_encoded_tensor(name, [], b"", None, 0, spec)
+            elif j % 5 == 1:
+                # Single middle frame (leading + trailing gap)
+                ft = publication.FrameTable(
+                    np.asarray([0], dtype="<i8"),
+                    np.asarray([12], dtype="<i8"),
+                    np.asarray([frame_bytes], dtype="<i8"),
+                    np.asarray([frame_bytes], dtype="<i8"),
+                )
+                oft = publication.FrameTable(
+                    np.asarray([0], dtype="<i8"),
+                    np.asarray([10], dtype="<i8"),
+                    np.asarray([0], dtype="<i8"),
+                    np.asarray([12], dtype="<i8"),
+                )
+                assert len(ft) == 1 and ft[0] == ft[-1] == list(ft)[0] and ft == list(ft)
+                writers_ft[owner].add_encoded_tensor(
+                    name, ft, b"0123456789", {"decoded_bytes": 12, "encoded_bytes": 10, "frames": oft}, 3, spec
+                )
+                writers_dict[owner].add_encoded_tensor(
+                    name,
+                    list(ft),
+                    b"0123456789",
+                    {"decoded_bytes": 12, "encoded_bytes": 10, "frames": list(oft)},
+                    3,
+                    spec,
+                )
+            elif j % 5 == 2:
+                # Full coverage (4 contiguous frames -> zero gaps fast path)
+                ft = publication.FrameTable(
+                    np.asarray([0, 16, 32, 48], dtype="<i8"),
+                    np.asarray([12, 12, 12, 8], dtype="<i8"),
+                    np.asarray([0, frame_bytes, 2 * frame_bytes, 3 * frame_bytes], dtype="<i8"),
+                    np.asarray([frame_bytes, frame_bytes, frame_bytes, 17], dtype="<i8"),
+                )
+                writers_ft[owner].add_encoded_tensor(
+                    name, ft, b"a" * 56, {"decoded_bytes": 56, "encoded_bytes": 56, "frames": []}, 11, spec
+                )
+                writers_dict[owner].add_encoded_tensor(
+                    name, list(ft), b"a" * 56, {"decoded_bytes": 56, "encoded_bytes": 56, "frames": []}, 11, spec
+                )
+            else:
+                # Sparse multi-frame with internal + trailing gaps
+                ft = publication.FrameTable(
+                    np.asarray([0, 16], dtype="<i8"),
+                    np.asarray([8, 8], dtype="<i8"),
+                    np.asarray([0, 2 * frame_bytes], dtype="<i8"),
+                    np.asarray([frame_bytes, frame_bytes], dtype="<i8"),
+                )
+                writers_ft[owner].add_encoded_tensor(
+                    name, ft, b"b" * 24, {"decoded_bytes": 24, "encoded_bytes": 24, "frames": []}, 4, spec
+                )
+                writers_dict[owner].add_encoded_tensor(
+                    name, list(ft), b"b" * 24, {"decoded_bytes": 24, "encoded_bytes": 24, "frames": []}, 4, spec
+                )
+    shards_ft = [w.finish_shard() for w in writers_ft]
+    shards_dict = [w.finish_shard() for w in writers_dict]
+    # Deliberately pass shards out of order so contiguous-run merge reorders runs across owners.
+    order_shards_ft = [shards_ft[2], shards_ft[0], shards_ft[1]]
+    order_shards_dict = [shards_dict[2], shards_dict[0], shards_dict[1]]
+    cached = publication.build_cached_catalog(shards_ft[0]["metadata"]["plan_digest"], order_shards_ft)
+    assert cached.owner_runs is not None and len(cached.owner_runs) == 3
+    publication.seal_publication(tmp_path / "ft", order_shards_ft, cached_catalog=cached)
+    publication.seal_publication(tmp_path / "dict", order_shards_dict)
+    cols_ft = safetensors.numpy.load_file(tmp_path / "ft" / "metadata.safetensors")
+    cols_dict = safetensors.numpy.load_file(tmp_path / "dict" / "metadata.safetensors")
+    assert set(cols_ft) == set(cols_dict)
+    for key in cols_ft:
+        np.testing.assert_array_equal(cols_ft[key], cols_dict[key])
+    assert publication.read_publication_metadata(tmp_path / "ft" / "manifest.json") == (
+        publication.read_publication_metadata(tmp_path / "dict" / "manifest.json")
+    )
+
+
+def test_overlapped_write_and_hash_matches_direct_sha256(tmp_path, monkeypatch):
+    fsync_calls = []
+    real_fsync = os.fsync
+
+    def count_fsync(fd):
+        fsync_calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(publication.os, "fsync", count_fsync)
     payload = bytes(range(251)) * ((5 << 20) // 251)
     size = publication.FRAME_BYTES
     frame = dict(decoded_offset=0, decoded_bytes=size, encoded_offset=0, encoded_bytes=len(payload))
     outer = dict(decoded_bytes=len(payload), encoded_bytes=len(payload), frames=[])
+    slab_dir = tmp_path / "slab"
+    slab_dir.mkdir()
+    writer = _writer(slab_dir)
     try:
         writer.add_encoded_slab(
             [("big", [frame], 0, outer, 1, {"dtype": "U8", "shape": [1, size]})],
             memoryview(payload),
         )
+        assert len(fsync_calls) == 1
         shard = writer.finish_shard()
+        # Final slab already fsynced at EOF; finish_shard skips a duplicate fsync.
+        assert len(fsync_calls) == 1
     finally:
         writer.close()
     assert shard["files"][0]["sha256"] == publication.sha256(payload)
-    assert (tmp_path / shard["files"][0]["name"]).read_bytes() == payload
+    assert (slab_dir / shard["files"][0]["name"]).read_bytes() == payload
+
+    # Per-tensor add_raw_xor_tensor / add_encoded_tensor >= 4 MiB defer fsync to finish_shard().
+    fsync_calls.clear()
+    tensor_dir = tmp_path / "per_tensor"
+    tensor_dir.mkdir()
+    raw_payload = bytes([1]) * (4 << 20)
+    t_writer = _writer(tensor_dir)
+    try:
+        t_writer.add_raw_xor_tensor("raw_big", raw_payload, {"dtype": "U8", "shape": [len(raw_payload)]})
+        t_writer.add_encoded_tensor("enc_big", [frame], payload, outer, 1, {"dtype": "U8", "shape": [1, size]})
+        assert len(fsync_calls) == 0
+        t_shard = t_writer.finish_shard()
+        assert len(fsync_calls) == 1
+    finally:
+        t_writer.close()
+    blob = (tensor_dir / t_shard["files"][0]["name"]).read_bytes()
+    assert t_shard["files"][0]["sha256"] == publication.sha256(blob)
 
 
 def test_concurrent_shards_merge_interleaved_tensor_and_frame_rows(tmp_path):
@@ -490,6 +634,54 @@ def test_block128_plan_publishes_ue8m0_scales_that_writers_keep(tmp_path):
     assert {key: entry[key] for key in scale} == scale
 
 
+def test_block32_plan_relabels_release_scales_and_fp4_bytes_without_changing_them(tmp_path):
+    # DeepSeek-V4.1's release: block-32 FP8 dense, MXFP4 routed experts, UE8M0 scales named .scale.
+    dense, expert = "layers.0.attn.wq_a", "layers.0.ffn.experts.0.w1"
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "num_hidden_layers": 1,
+                "quantization_config": {"quant_method": "fp8", "weight_block_size": [32, 32], "scale_fmt": "ue8m0"},
+            }
+        )
+    )
+    codes = torch.arange(120, 124, dtype=torch.uint8)
+    tensors = {
+        dense + ".weight": torch.zeros((64, 64), dtype=torch.float8_e4m3fn),
+        dense + ".scale": codes.clone().view(2, 2).view(torch.float8_e8m0fnu),
+        expert + ".weight": torch.arange(-64, 64, dtype=torch.int8).view(4, 32),
+        expert + ".scale": codes.view(4, 1).view(torch.float8_e8m0fnu),
+        "layers.0.attn_norm.weight": torch.ones(64, dtype=torch.bfloat16),
+    }
+    save_file(tensors, tmp_path / "model.safetensors")
+    by_name = {spec["name"]: spec for spec in publication.read_checkpoint_plan(tmp_path)}
+    assert by_name["layers.0.attn_norm.weight"] == {
+        "name": "layers.0.attn_norm.weight",
+        "dtype": "BF16",
+        "shape": [64],
+        "encoding": "xor_raw_bytes",
+    }
+    assert by_name[dense + ".weight"]["format"] == "fp8-block32-ue8m0"
+    # SGLang serves dense scales as their FP32 values, so they travel as raw UE8M0 masks.
+    assert by_name[dense + ".scale"] == {
+        "name": dense + ".scale",
+        "dtype": "U8",
+        "shape": [2, 2],
+        "encoding": "xor_raw_bytes",
+        "format": "fp8-block32-ue8m0",
+        "checkpoint_dtype": "F8_E8M0",
+    }
+    for name in (expert + ".weight", expert + ".scale"):
+        assert by_name[name]["dtype"] == "U8"
+        assert by_name[name]["encoding"] == "xor_bytes"
+        assert by_name[name]["format"] == "mxfp4"
+    reader = publication.make_checkpoint_reader(str(tmp_path))
+    for name, spec in by_name.items():
+        expected = tensors[name].contiguous().view(torch.uint8).reshape(-1).numpy()
+        np.testing.assert_array_equal(publication.read_canonical_tensor(reader, name, spec), expected)
+
+
 def test_ue8m0_canonical_baseline_losslessly_reads_every_finite_exponent(tmp_path):
     exponents = np.arange(255, dtype=np.uint8)
     scales = np.exp2(exponents.astype(np.float64) - 127).astype(np.float32)
@@ -579,6 +771,16 @@ def test_unsupported_launch_configuration_fails_before_startup(tmp_path, monkeyp
     with pytest.raises(ValueError, match="SKIP_PAYLOAD_HASH"):
         validate_gpu_delta_args(_admission_args(tmp_path))
     monkeypatch.setenv("GPU_DELTA_SKIP_PAYLOAD_HASH", "1")
+    monkeypatch.setenv("GPU_DELTA_KEEP_HF_BASE", "no")
+    with pytest.raises(ValueError, match="KEEP_HF_BASE"):
+        validate_gpu_delta_args(_admission_args(tmp_path))
+    monkeypatch.delenv("GPU_DELTA_KEEP_HF_BASE", raising=False)
+    assert publication.configured_keep_hf_base() is None
+    for env_val, expected in (("auto", None), ("0", False), ("1", True)):
+        monkeypatch.setenv("GPU_DELTA_KEEP_HF_BASE", env_val)
+        assert publication.configured_keep_hf_base() is expected
+        validate_gpu_delta_args(_admission_args(tmp_path))
+    monkeypatch.setenv("GPU_DELTA_KEEP_HF_BASE", "0")
     for variable in ("GPU_DELTA_CODEC", "GPU_DELTA_INITIAL_SYNC_CODEC"):
         monkeypatch.setenv(variable, "unknown-codec")
         with pytest.raises(ValueError, match=variable):
@@ -588,3 +790,36 @@ def test_unsupported_launch_configuration_fails_before_startup(tmp_path, monkeyp
         monkeypatch.setenv("GPU_DELTA_FRAME_BYTES", bad)
         with pytest.raises(ValueError, match="frame_bytes|GPU_DELTA_FRAME_BYTES"):
             validate_gpu_delta_args(_admission_args(tmp_path))
+
+
+def test_block32_rejects_ue8m0_nan_scales_while_preserving_i8_0xff_bytes(tmp_path):
+    """0xff must be rejected on block-32 UE8M0 scales, while packed I8 0xff (-1) bytes stay intact."""
+    dense, expert = "layers.0.attn.wq_a", "layers.0.ffn.experts.0.w1"
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "num_hidden_layers": 1,
+                "quantization_config": {"quant_method": "fp8", "weight_block_size": [32, 32], "scale_fmt": "ue8m0"},
+            }
+        )
+    )
+    nan_scale = torch.tensor([[127, 255]], dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    all_ff_i8 = torch.full((4, 32), -1, dtype=torch.int8)
+    save_file(
+        {
+            dense + ".weight": torch.zeros((32, 64), dtype=torch.float8_e4m3fn),
+            dense + ".scale": nan_scale,
+            expert + ".weight": all_ff_i8,
+            expert + ".scale": torch.full((4, 1), 255, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+        },
+        tmp_path / "model.safetensors",
+    )
+    by_name = {spec["name"]: spec for spec in publication.read_checkpoint_plan(tmp_path)}
+    reader = publication.make_checkpoint_reader(str(tmp_path))
+    with pytest.raises(ValueError, match="UE8M0 NaN"):
+        publication.read_canonical_tensor(reader, dense + ".scale", by_name[dense + ".scale"])
+    with pytest.raises(ValueError, match="UE8M0 NaN"):
+        publication.read_canonical_tensor(reader, expert + ".scale", by_name[expert + ".scale"])
+    raw_i8 = publication.read_canonical_tensor(reader, expert + ".weight", by_name[expert + ".weight"])
+    assert raw_i8.dtype == np.uint8 and np.all(raw_i8 == 0xFF)

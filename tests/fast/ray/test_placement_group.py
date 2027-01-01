@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from argparse import Namespace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -293,6 +294,8 @@ class TestTakeOverInference:
         controller.args = SimpleNamespace(colocate=False)
         controller.servers = {}
         controller.context_lock = ContextLock("InferenceController")
+        controller._published_protocol_receipts = {}
+        controller._active_weight_update_key = None
         await controller.start_update_weights()
 
         handle = fake_components.controller_handle
@@ -736,24 +739,24 @@ class TestNonGpuPlacementGroups:
         assert pgs["rollout"].pg_reordered_bundle_indices == [1] * 8 + [2] * 8
         assert pgs["rollout"].pg_reordered_gpu_ids == list(range(8)) + list(range(8))
 
-        # Native TPU cluster rejects --update-weight-transfer-mode ici before allocating STRICT_SPREAD bundles.
+        # Native TPU cluster rejects non-disk-delta modes before allocating STRICT_SPREAD bundles.
         non_gpu_calls.clear()
-        ici_args = self._tpu_args(
-            update_weight_transfer_mode="ici",
+        custom_args = self._tpu_args(
+            update_weight_transfer_mode="custom",
             actor_num_nodes=1,
             actor_num_gpus_per_node=8,
             rollout_num_gpus=8,
             rollout_num_gpus_per_engine=8,
             num_gpus_per_node=8,
         )
-        with pytest.raises(ValueError, match=r"requires --update-weight-transfer-mode disk-delta, got 'ici'"):
-            placement_group_module.create_placement_groups(ici_args)
+        with pytest.raises(ValueError, match=r"requires --update-weight-transfer-mode disk-delta, got 'custom'"):
+            placement_group_module.create_placement_groups(custom_args)
         assert non_gpu_calls == []
         assert gpu_calls == []
 
         self._patch_tpu_ray(monkeypatch, nodes=[{"Alive": True, "Resources": {"GPU": 4}}])
         legacy_args = self._tpu_args(
-            update_weight_transfer_mode="ici",
+            update_weight_transfer_mode="custom",
             rollout_external=True,
             actor_num_nodes=1,
             actor_num_gpus_per_node=4,
@@ -785,10 +788,10 @@ class TestNonGpuPlacementGroups:
     @pytest.mark.parametrize(
         ("overrides", "layout_override", "error_match"),
         [
-            # Shared-slice ICI cannot run on STRICT_SPREAD whole-slice bundles.
+            # Custom weight-transfer plugins cannot run on STRICT_SPREAD whole-slice bundles.
             (
                 dict(
-                    update_weight_transfer_mode="ici",
+                    update_weight_transfer_mode="custom",
                     actor_num_nodes=1,
                     actor_num_gpus_per_node=8,
                     rollout_num_gpus=8,
@@ -796,7 +799,7 @@ class TestNonGpuPlacementGroups:
                     num_gpus_per_node=8,
                 ),
                 None,
-                r"requires --update-weight-transfer-mode disk-delta, got 'ici'",
+                r"requires --update-weight-transfer-mode disk-delta, got 'custom'",
             ),
             # Other non-disk-delta weight transfer modes are rejected on whole-slice placement.
             (
@@ -1237,6 +1240,252 @@ class TestUpdateWeights:
         inference_controller.abort_update_weights.assert_awaited_once_with()
         inference_controller.end_update_weights.assert_not_awaited()
         rollout_executor.set_weight_version.assert_not_awaited()
+
+    async def test_pending_update_settles_in_order_and_forwards_receipt(self):
+        from miles.ray.placement_group import PendingWeightUpdate, start_update_weights
+
+        order: list[str] = []
+        receipt = {"attempt": "a1", "version": 7}
+        end_receipts: list[object | None] = []
+
+        async def _actor_update(info, rollout_id, export_dir):
+            order.append("update_weights")
+            return WeightUpdateOutput(
+                weight_version=7,
+                failed_cell_ids=(),
+                published_receipt=receipt,
+                pending_weight_update=True,
+            )
+
+        async def _wait_pending():
+            order.append("wait_pending_weight_update")
+
+        async def _end_update(**kwargs):
+            end_receipts.append(kwargs["published_protocol_receipt"])
+            order.append("end_update_weights")
+            return []
+
+        async def _set_version(weight_version, trainer_model_id=None):
+            order.append(f"set_weight_version:{weight_version}")
+
+        info = UpdatableEngines(
+            rollout_engines=[],
+            engine_gpu_counts=[],
+            engine_gpu_offsets=[],
+            engine_cell_ids=[],
+            snapshot_cell_id_to_hashes={},
+        )
+        controller = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(side_effect=_end_update),
+            abort_update_weights=AsyncMock(),
+        )
+        actor_model = MagicMock(
+            update_weights=AsyncMock(side_effect=_actor_update),
+            wait_pending_weight_update=AsyncMock(side_effect=_wait_pending),
+        )
+        rollout_executor = MagicMock(set_weight_version=AsyncMock(side_effect=_set_version))
+        args = self._args()
+
+        pending = await start_update_weights(args, actor_model, rollout_executor, controller, rollout_id=1)
+        assert isinstance(pending, PendingWeightUpdate)
+        assert order == ["update_weights"]
+
+        await pending.settle()
+        assert order == ["update_weights", "wait_pending_weight_update", "end_update_weights", "set_weight_version:7"]
+        assert end_receipts == [receipt]
+
+    async def test_replay_drains_pending_update_before_export_hf(self, tmp_path):
+        from miles.ray.placement_group import start_update_weights
+
+        order: list[str] = []
+        replay_root = tmp_path / "replay"
+
+        async def _wait_pending():
+            order.append("wait_pending_weight_update")
+
+        async def _export_hf(_rollout_id, path):
+            order.append("export_hf")
+            Path(path).mkdir(parents=True, exist_ok=True)
+
+        async def _end_update(**kwargs):
+            order.append("end_update_weights")
+            return []
+
+        info = UpdatableEngines(
+            rollout_engines=[],
+            engine_gpu_counts=[],
+            engine_gpu_offsets=[],
+            engine_cell_ids=[],
+            snapshot_cell_id_to_hashes={},
+        )
+        controller = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(side_effect=_end_update),
+            abort_update_weights=AsyncMock(),
+        )
+        actor_model = MagicMock(
+            update_weights=AsyncMock(
+                return_value=WeightUpdateOutput(
+                    weight_version=7, failed_cell_ids=(), published_receipt={"a": 1}, pending_weight_update=True
+                )
+            ),
+            wait_pending_weight_update=AsyncMock(side_effect=_wait_pending),
+            export_hf=AsyncMock(side_effect=_export_hf),
+        )
+        rollout_executor = MagicMock(set_weight_version=AsyncMock())
+        args = resolve_parse_boundary_configs(
+            Namespace(
+                **{
+                    **parser_defaults(),
+                    "debug_train_only": True,
+                    "debug_rollout_only": False,
+                    "check_weight_update_replay_dir": str(replay_root),
+                }
+            )
+        )
+
+        assert await start_update_weights(args, actor_model, rollout_executor, controller, rollout_id=1) is None
+        assert order == ["wait_pending_weight_update", "export_hf", "end_update_weights"]
+
+    async def test_pending_update_failure_aborts_and_drains_export_failure(self, tmp_path):
+        from miles.ray.placement_group import start_update_weights
+
+        replay_root = tmp_path / "replay"
+        replay_dir = replay_root / "weight_v7"
+        receipt = {"attempt": "a1"}
+
+        async def _export_hf(_rollout_id, path):
+            replay_dir.mkdir(parents=True, exist_ok=True)
+            assert path == str(replay_dir)
+
+        info = UpdatableEngines(
+            rollout_engines=[],
+            engine_gpu_counts=[],
+            engine_gpu_offsets=[],
+            engine_cell_ids=[],
+            snapshot_cell_id_to_hashes={},
+        )
+        controller = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(return_value=[]),
+            abort_update_weights=AsyncMock(),
+        )
+        actor_model = MagicMock(
+            update_weights=AsyncMock(
+                return_value=WeightUpdateOutput(
+                    weight_version=7, failed_cell_ids=(), published_receipt=receipt, pending_weight_update=True
+                )
+            ),
+            export_hf=AsyncMock(side_effect=_export_hf),
+            wait_pending_weight_update=AsyncMock(side_effect=RuntimeError("bg failed")),
+        )
+        rollout_executor = MagicMock(set_weight_version=AsyncMock())
+        args = self._args()
+
+        pending = await start_update_weights(args, actor_model, rollout_executor, controller, rollout_id=1)
+        assert pending is not None
+        with pytest.raises(RuntimeError, match="bg failed"):
+            await pending.settle()
+        controller.abort_update_weights.assert_awaited_once_with()
+
+        controller.abort_update_weights.reset_mock()
+        replay_args = resolve_parse_boundary_configs(
+            Namespace(
+                **{
+                    **parser_defaults(),
+                    "debug_train_only": True,
+                    "debug_rollout_only": False,
+                    "check_weight_update_replay_dir": str(replay_root),
+                }
+            )
+        )
+        actor_model.wait_pending_weight_update = AsyncMock()
+        actor_model.export_hf = AsyncMock(side_effect=RuntimeError("export boom"))
+        with pytest.raises(RuntimeError, match="export boom"):
+            await start_update_weights(replay_args, actor_model, rollout_executor, controller, rollout_id=1)
+        actor_model.wait_pending_weight_update.assert_awaited_once_with()
+        controller.abort_update_weights.assert_awaited_once_with()
+        assert not replay_dir.exists()
+
+    async def test_synchronous_update_weights_drains_aborts_and_rejects_pending_output(self):
+        from miles.ray.placement_group import update_weights
+
+        order: list[str] = []
+
+        async def _wait_pending():
+            order.append("wait_pending_weight_update")
+
+        async def _abort():
+            order.append("abort_update_weights")
+
+        info = UpdatableEngines(
+            rollout_engines=[],
+            engine_gpu_counts=[],
+            engine_gpu_offsets=[],
+            engine_cell_ids=[],
+            snapshot_cell_id_to_hashes={},
+        )
+        controller = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(return_value=[]),
+            abort_update_weights=AsyncMock(side_effect=_abort),
+        )
+        actor_model = MagicMock(
+            update_weights=AsyncMock(
+                return_value=WeightUpdateOutput(
+                    weight_version=7, failed_cell_ids=(), published_receipt={"a": 1}, pending_weight_update=True
+                )
+            ),
+            wait_pending_weight_update=AsyncMock(side_effect=_wait_pending),
+        )
+        rollout_executor = MagicMock(set_weight_version=AsyncMock())
+
+        with pytest.raises(RuntimeError, match="only supported by train_async.py"):
+            await update_weights(self._args(), actor_model, rollout_executor, controller, rollout_id=1)
+
+        assert order == ["wait_pending_weight_update", "abort_update_weights"]
+        controller.end_update_weights.assert_not_awaited()
+
+        # Cancellation (BaseException) during drain must still abort the update window.
+        controller.abort_update_weights.reset_mock()
+        actor_model.wait_pending_weight_update = AsyncMock(side_effect=asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
+            await update_weights(self._args(), actor_model, rollout_executor, controller, rollout_id=1)
+        controller.abort_update_weights.assert_awaited_once_with()
+
+    async def test_receipt_is_forwarded_to_end_update_weights_even_when_cell_fails(self):
+        from miles.ray.placement_group import start_update_weights
+
+        info = UpdatableEngines(
+            rollout_engines=[],
+            engine_gpu_counts=[],
+            engine_gpu_offsets=[],
+            engine_cell_ids=[],
+            snapshot_cell_id_to_hashes={},
+        )
+        controller = MagicMock(
+            start_update_weights=AsyncMock(return_value=info),
+            end_update_weights=AsyncMock(return_value=[]),
+            abort_update_weights=AsyncMock(),
+        )
+        actor_model = MagicMock(
+            update_weights=AsyncMock(
+                return_value=WeightUpdateOutput(
+                    weight_version=7,
+                    failed_cell_ids=("cell-1",),
+                    published_receipt={"a": 1},
+                    pending_weight_update=False,
+                )
+            )
+        )
+        rollout_executor = MagicMock(set_weight_version=AsyncMock())
+
+        assert (
+            await start_update_weights(self._args(), actor_model, rollout_executor, controller, rollout_id=1) is None
+        )
+        assert controller.end_update_weights.await_args.kwargs["published_protocol_receipt"] == {"a": 1}
+        assert controller.end_update_weights.await_args.kwargs["failed_cell_ids"] == ("cell-1",)
 
 
 def _make_trainer_handle(

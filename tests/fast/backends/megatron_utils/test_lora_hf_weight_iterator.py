@@ -92,7 +92,9 @@ class TestHfWeightIteratorFactory:
 
         captured = {}
 
-        def _capture_init(self, args, model, *, placement, model_name, quantization_config):
+        def _capture_init(
+            self, args, model, *, placement, model_name, quantization_config, yields_rank_local_experts=False
+        ):
             captured["placement"] = placement
 
         with patch.object(HfWeightIteratorBridge, "__init__", _capture_init):

@@ -11,10 +11,11 @@ Adding a new label:
    The workflow does not need editing -- the generic stage job filters tests
    by labels at runtime.
 
-The workflow-only scope labels (`run-ci-all`, `run-ci-image`, `nightly`) are
+The workflow-only labels (`run-ci-all`, `run-ci-image`, `run-cadence-<cadence>`) are
 intentionally NOT listed here: they select a broad scope or cadence, which
 `tests/ci/ci_policy.py` `resolve_policy` maps to an include-label set drawn
-from the registry below.
+from the registry below. No label decides whether a test runs nightly or weekly;
+its registered `cadence` does.
 """
 
 KNOWN_LABELS: dict[str, str] = {
@@ -36,6 +37,7 @@ KNOWN_LABELS: dict[str, str] = {
     "k8s": "Kubernetes apiserver and kind integration tests",
     "deploy": "Split deployment tests (a run installed as one helm release per deployment)",
     "weight-update": "Weight update tests",
+    "pd": "Prefill-decode disaggregation tests",
     "rollout": "Rollout CPU integration tests and performance benchmarks",
     "fully-async": "Fully-async rollout tests",
     "multi-policy": "Multi policy training tests (several policy models in one run)",

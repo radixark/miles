@@ -18,7 +18,9 @@ register_ci_gate(metric_key="train/grad_norm")
 register_ci_gate(metric_key="train/ppo_kl")
 register_ci_gate(metric_key="train/train_rollout_logprob_abs_diff")
 register_ci_gate(metric_key="train/train_rollout_kl")
-register_ci_gate(metric_key="rollout/raw_reward")
+# 32 samples per step (4x8) with enable_thinking capped at 1024 tokens are 50-81% truncated;
+# use a wide lower band so step-4 reward collapse still fails without binomial false positives.
+register_ci_gate(metric_key="rollout/raw_reward", constraint={"rel_down": 0.6, "abs_floor_down": 0.2})
 register_ci_gate(metric_key="perf/actor_train_mfu")
 
 

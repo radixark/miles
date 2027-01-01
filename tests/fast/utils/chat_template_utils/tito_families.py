@@ -33,6 +33,7 @@ FAMILY_CHECKPOINTS = {
     TITOTokenizerType.INKLING: "thinkingmachines/Inkling-Small",
     TITOTokenizerType.MUSE_SPARK: "RadixArk/Muse-Spark-Open-last4-partial",
     TITOTokenizerType.ERGO: "Amazon-FMR/Ergo",
+    TITOTokenizerType.GEMMA4: "google/gemma-4-26B-A4B-it",
 }
 _TOKENIZER_FILES = [
     "config.json",
