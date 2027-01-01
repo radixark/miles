@@ -118,6 +118,9 @@ def batch_memcpy_h2d_async(
     count = len(sizes)
     if not count:
         return
+    stream_handle = stream if isinstance(stream, int) else int(stream.cuda_stream)
+    if not stream_handle:
+        raise ValueError("cuMemcpyBatchAsync_v2 does not accept the legacy NULL stream")
     loaded = _batch_memcpy_loader()
     if loaded is None:
         raise RuntimeError("cuMemcpyBatchAsync_v2 is unavailable on this driver")
@@ -126,7 +129,6 @@ def batch_memcpy_h2d_async(
     src_arr = np.ascontiguousarray(src_ptrs, dtype=np.uint64)
     len_arr = np.ascontiguousarray(sizes, dtype=np.uint64)
     attrs = _h2d_batch_attrs(device_index)
-    stream_handle = stream if isinstance(stream, int) else int(stream.cuda_stream)
     status = fn(
         dst_arr.ctypes.data,
         src_arr.ctypes.data,

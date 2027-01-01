@@ -51,8 +51,10 @@ def _engine_context(args, spec):
     )
 
 
-def test_dynamo_pd_launch_leaves_bootstrap_to_sglang(config, tmp_path):
-    config = config.model_copy(update={"sidecar": SidecarConfig(env={"SGLANG_RUST_SERVER": "1"})})
+def test_dynamo_pd_launch_leaves_bootstrap_to_sglang(config, tmp_path, monkeypatch):
+    monkeypatch.setenv("MC_HANDSHAKE_LISTEN_BACKLOG", "1024")
+    env = {"SGLANG_RUST_SERVER": "1", "MC_HANDSHAKE_LISTEN_BACKLOG": "8192"}
+    config = config.model_copy(update={"sidecar": SidecarConfig(env=env)})
     path = tmp_path / "dynamo.json"
     (tmp_path / "config.json").write_text('{"model_type":"qwen3"}')
     path.write_text(config.model_dump_json())
@@ -84,7 +86,7 @@ def test_dynamo_pd_launch_leaves_bootstrap_to_sglang(config, tmp_path):
     for spec, role in [(prefill, "prefill"), (decode, "decode")]:
         engine_ctx = _engine_context(args, spec)
         command = shlex.split(spec.launch_command(engine_ctx))
-        assert spec.env_var(engine_ctx)["SGLANG_RUST_SERVER"] == "1"
+        assert env.items() <= spec.env_var(engine_ctx).items()
         assert command[command.index("--disaggregation-mode") + 1] == role
         assert "--disaggregation-bootstrap-port" not in command
 

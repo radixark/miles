@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ''
+      tpu_weight_sync_ref:
+        description: 'Optional radixark/tpu-weight-sync commit or branch to install over the image pin (empty uses dev-tpu pin)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -45,6 +50,7 @@ jobs:
       compile_cache_bucket: ${{ steps.plan.outputs.compile_cache_bucket }}
       image: ${{ steps.image.outputs.image }}
       build_image: ${{ steps.image.outputs.build }}
+      tpu_weight_sync_ref: ${{ steps.plan.outputs.tpu_weight_sync_ref }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,6 +84,7 @@ jobs:
           HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'run-ci-tpu') }}
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           INPUT_LAUNCHERS: ${{ github.event.inputs.launchers || '' }}
+          TWS_REF: ${{ github.event.inputs.tpu_weight_sync_ref || '' }}
           # the PR head rather than the merge commit, which lags a force-push
           REF: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -180,6 +187,7 @@ jobs:
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
           echo "recipe=${recipe}" >> "$GITHUB_OUTPUT"
           echo "compile_cache_bucket=${compile_cache_bucket}" >> "$GITHUB_OUTPUT"
+          echo "tpu_weight_sync_ref=${TWS_REF}" >> "$GITHUB_OUTPUT"
 
   # the PR's own image, built and pushed the way _build-pr-ci-image.yml builds pr-<number>
   image-build:
@@ -288,6 +296,7 @@ jobs:
           TIMEOUT_MINUTES: ${{ matrix.timeout_minutes }}
           RECIPE: ${{ matrix.recipe }}
           COMPILE_CACHE_BUCKET: ${{ needs.plan.outputs.compile_cache_bucket }}
+          TWS_REF: ${{ needs.plan.outputs.tpu_weight_sync_ref }}
         run: |
           set -euo pipefail
           deadline_s=$((TIMEOUT_MINUTES * 60))
@@ -315,6 +324,7 @@ jobs:
               --admin-api-key "$ADMIN_KEY" \
               --recipe "$RECIPE" \
               --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
+              --tpu-weight-sync-ref "$TWS_REF" \
               --deadline-s "$rollout_deadline_s" \
               --run-label "$RUN_LABEL" > "$RUNNER_TEMP/rollout-jobset.json"
             python3 .github/tpu-ci/render_jobset.py \
@@ -338,6 +348,7 @@ jobs:
               --admin-api-key "$ADMIN_KEY" \
               --recipe "$RECIPE" \
               --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
+              --tpu-weight-sync-ref "$TWS_REF" \
               --deadline-s "$deadline_s" \
               --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
             export COMPANION_JOBSET_FILE="$RUNNER_TEMP/rollout-jobset.json"
@@ -362,6 +373,7 @@ jobs:
               --queue "$queue" \
               --recipe "$RECIPE" \
               --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
+              --tpu-weight-sync-ref "$TWS_REF" \
               --deadline-s "$deadline_s" \
               --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
           fi

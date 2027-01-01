@@ -18,6 +18,18 @@ if ! git fetch -q --depth 1 origin "$MILES_SHA" || ! git checkout -q FETCH_HEAD;
 fi
 # the image installed miles' dependencies; only the source changes here
 pip install -q --no-deps -e . || { echo "FAIL: pip install miles"; exit 1; }
+if [ -n "${TWS_REF:-}" ]; then
+  tws_dir=/tmp/tpu-weight-sync
+  rm -rf "$tws_dir"
+  git init -q "$tws_dir"
+  git -C "$tws_dir" remote add origin https://github.com/radixark/tpu-weight-sync.git
+  if ! git -C "$tws_dir" fetch -q --depth 1 origin "$TWS_REF" || ! git -C "$tws_dir" checkout -q FETCH_HEAD; then
+    echo "FAIL: cannot check out tpu-weight-sync ${TWS_REF}"
+    exit 1
+  fi
+  pip install -q --no-build-isolation --no-deps -e "$tws_dir" || { echo "FAIL: pip install tpu-weight-sync@${TWS_REF}"; exit 1; }
+  echo "== overridden tpu-weight-sync $(git -C "$tws_dir" rev-parse HEAD) =="
+fi
 echo "== miles $(git rev-parse HEAD) launcher=${LAUNCHER} model=${MODEL_NAME:-default} true_on_policy=${TRUE_ON_POLICY} fp8=${FP8} ep=${EP} opd=${OPD:-false} metric_gate=${ENABLE_METRIC_GATE:-false} fully_async=${FULLY_ASYNC:-false} eval_check=${EVAL_CHECK:-false} recipe=${RECIPE} =="
 
 # the launchers import `scripts.tpu`, which only the repo root on the path provides

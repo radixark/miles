@@ -14,7 +14,7 @@ register_cuda_ci(
     suite="stage-c-8-gpu-h200",
     labels=["megatron", "model-scripts"],
     hardware=["hopper"],
-    nightly=True,
+    cadence="nightly",
     num_gpus=8,
 )
 

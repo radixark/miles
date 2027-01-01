@@ -1051,8 +1051,9 @@ async def test_proxy_turn_stops_retrying_when_session_closes_during_sleep():
     [("other", 502, 1, "false"), ("connect", 200, 2, None)],
     ids=["post_dispatch_not_retried", "connect_error_retried"],
 )
-async def test_store_backed_turn_retries_only_connect_errors(
-    transport_error, expected_status, expected_calls, expected_no_retry
+@pytest.mark.parametrize("request_body", [{OUTPUT_STORE_REQUEST_KEY: True}, {"routed_experts_session_key": "s"}])
+async def test_stateful_turn_retries_only_connect_errors(
+    transport_error, expected_status, expected_calls, expected_no_retry, request_body
 ):
     calls = 0
 
@@ -1072,7 +1073,7 @@ async def test_store_backed_turn_retries_only_connect_errors(
                 query="",
                 body=b"{}",
                 headers={},
-                request_body={OUTPUT_STORE_REQUEST_KEY: True},
+                request_body=request_body,
             )
     finally:
         await core.close()

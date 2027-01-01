@@ -10,6 +10,7 @@ register_cuda_ci(
     est_time=3600,
     suite="stage-c-8-gpu-h200",
     labels=["ft-long"],
+    cadence="weekly",
     hardware=["hopper", "blackwell"],
     disabled="FT soak tests pending CI infra support",
     num_gpus=8,

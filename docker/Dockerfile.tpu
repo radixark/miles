@@ -15,8 +15,8 @@ ARG SGLANG_TPU_REPO=sgl-project/sglang-torchtpu
 # sglang-torchtpu main (2026-12-30, with sgl-project/sglang-torchtpu#3214 entry-point discovery for tpu-weight-sync)
 ARG SGLANG_TPU_COMMIT=9f14796ee8525e0593cc9ff14c92929b5613e026
 ARG TPU_WEIGHT_SYNC_REPO=radixark/tpu-weight-sync
-# tpu-weight-sync main (2026-12-30, after radixark/tpu-weight-sync#4)
-ARG TPU_WEIGHT_SYNC_COMMIT=e5ca55c7167edc9ef918643a16aae1b221f8e435
+# tpu-weight-sync fix/ici-use-pack (radixark/tpu-weight-sync#22; update to main SHA after merge)
+ARG TPU_WEIGHT_SYNC_COMMIT=152ffcedbed33941001350f87c147fdae6ef91bc
 ARG TORCH_VERSION=2.14.1
 ARG TORCHVISION_VERSION=0.29.1
 # the triton torch 2.14 pairs with; torchtitan imports triton unconditionally
