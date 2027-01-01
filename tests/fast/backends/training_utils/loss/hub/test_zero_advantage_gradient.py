@@ -7,7 +7,9 @@ from tests.fast.backends.training_utils.backend_owner_fixtures import native_bac
 
 from miles.backends.training_utils.loss.hub.advantages import normalize_advantages
 from miles.backends.training_utils.loss.objective import count_loss_tokens, loss_function
+from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils import distributed_utils
+from miles.utils.ft_utils.process_group_utils import GroupInfo
 
 __all__ = ["native_backend_owner_state", "policy_backend_args"]
 
@@ -177,3 +179,26 @@ def test_normalize_advantages_empty_local_mask_joins_collective(
     expected_r0 = torch.tensor([-1.0, 1.0]) * torch.rsqrt(torch.tensor(2.0 + 1e-8))
     torch.testing.assert_close(outputs[0][0], expected_r0, rtol=1e-6, atol=1e-6)
     assert len(outputs[1]) == 1 and outputs[1][0].numel() == 0
+
+
+def test_normalize_advantages_prompt_only_cp_slice_joins_empty_dp_group(
+    native_backend_owner_state: None, policy_backend_args: Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # THD splits 16 tokens into four chunks. CP1 owns the middle two, before both responses.
+    state = get_parallel_state()
+    monkeypatch.setattr(state, "cp", GroupInfo(rank=1, size=2, group=None))
+    calls = []
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, op, group: calls.append(group))
+    advantages = [torch.empty(0), torch.empty(0)]
+    result = normalize_advantages(policy_backend_args, advantages, [torch.ones(2), torch.ones(1)], [16, 16], [2, 1])
+    assert calls == [state.effective_dp.group]
+    torch.testing.assert_close(result, advantages)
+
+
+def test_normalize_advantages_rejects_nonempty_fully_masked_group(
+    native_backend_owner_state: None, policy_backend_args: Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    with pytest.raises(ValueError, match="global mask sum"):
+        normalize_advantages(policy_backend_args, [torch.ones(2)], [torch.zeros(2)], [4], [2])
