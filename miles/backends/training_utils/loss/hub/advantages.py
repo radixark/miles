@@ -118,9 +118,10 @@ def normalize_advantages(
 ) -> list[torch.Tensor]:
     """Whiten advantages across the DP group using `loss_masks` for weighting.
 
-    Under CP > 1 the mask is sliced to this rank's tokens; when the local
-    mask is empty the inputs pass through unchanged. Output shapes match
-    `advantages`. `whiten_group` is the data-parallel group the statistics
+    Under CP > 1 the mask is sliced to this rank's tokens; a rank whose local
+    mask is empty still joins the collective with zero contribution so peer
+    ranks do not deadlock, returning empty tensors matching `advantages`. Output
+    shapes match `advantages`. `whiten_group` is the data-parallel group the statistics
     reduce over; None is the effective DP group, whose backend reduces device
     tensors (a caller with host-resident advantages passes its gloo group).
     """
@@ -169,17 +170,16 @@ def normalize_advantages(
 
         all_masks = torch.cat(mask_chunks)
 
-    if all_masks.numel() > 0:
-        assert (
-            all_advs.size() == all_masks.size()
-        ), f"Shape mismatch before whitening: advantages {all_advs.size()}, masks {all_masks.size()}"
-        whitened_advs_flat = distributed_masked_whiten(
-            all_advs,
-            all_masks,
-            process_group=parallel_state.effective_dp.group if whiten_group is None else whiten_group,
-            shift_mean=True,
-        )
-        chunk_lengths = [chunk.size(0) for chunk in advantages]
-        advantages = list(torch.split(whitened_advs_flat, chunk_lengths))
-
-    return advantages
+    assert (
+        all_advs.size() == all_masks.size()
+    ), f"Shape mismatch before whitening: advantages {all_advs.size()}, masks {all_masks.size()}"
+    # Every rank must join the all-reduce even when its local mask is empty (e.g. a rank left with only
+    # empty-response rows after trimming, or a CP rank holding only prompt tokens); skipping it deadlocks peers.
+    whitened_advs_flat = distributed_masked_whiten(
+        all_advs,
+        all_masks,
+        process_group=parallel_state.effective_dp.group if whiten_group is None else whiten_group,
+        shift_mean=True,
+    )
+    chunk_lengths = [chunk.size(0) for chunk in advantages]
+    return list(torch.split(whitened_advs_flat, chunk_lengths))

@@ -1,9 +1,13 @@
+import threading
 from argparse import Namespace
 
+import pytest
 import torch
 from tests.fast.backends.training_utils.backend_owner_fixtures import native_backend_owner_state, policy_backend_args
 
+from miles.backends.training_utils.loss.hub.advantages import normalize_advantages
 from miles.backends.training_utils.loss.objective import count_loss_tokens, loss_function
+from miles.utils import distributed_utils
 
 __all__ = ["native_backend_owner_state", "policy_backend_args"]
 
@@ -112,3 +116,64 @@ class TestZeroAdvantageGradient:
 
         assert with_every_row.abs().sum() > 0
         assert torch.equal(with_every_row, kept_only)
+
+
+def test_normalize_advantages_empty_local_mask_joins_collective(
+    native_backend_owner_state: None,
+    policy_backend_args: Namespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When row trimming leaves one DP rank with only empty-response rows, it must still join the whitening
+    all-reduce with zero contribution so peer ranks do not deadlock."""
+    barrier = threading.Barrier(2, timeout=5.0)
+    lock = threading.Lock()
+    received: list[torch.Tensor] = []
+    call_counts = [0, 0]
+
+    class _TwoRankPGUtil:
+        def all_reduce(self, tensor: torch.Tensor, group: int, op: object) -> None:
+            with lock:
+                call_counts[group] += 1
+                received.append(tensor.clone())
+            barrier.wait()
+            with lock:
+                total = sum(received)
+            tensor.copy_(total)
+
+    monkeypatch.setattr(distributed_utils.GeneralPGUtil, "create", staticmethod(lambda _group: _TwoRankPGUtil()))
+
+    rank_inputs = [
+        ([torch.tensor([1.0, 3.0])], [torch.tensor([1, 1])], [4], [2]),
+        ([torch.empty(0, dtype=torch.float32)], [torch.empty(0, dtype=torch.int64)], [2], [0]),
+    ]
+    outputs: list[list[torch.Tensor] | None] = [None, None]
+    errors: list[BaseException] = []
+
+    def _worker(rank: int) -> None:
+        try:
+            advs, masks, total_lens, resp_lens = rank_inputs[rank]
+            outputs[rank] = normalize_advantages(
+                policy_backend_args,
+                advs,
+                masks,
+                total_lens,
+                resp_lens,
+                whiten_group=rank,
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(rank,)) for rank in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=6.0)
+        assert not thread.is_alive(), "normalize_advantages deadlocked waiting on an empty-mask rank"
+
+    assert not errors, f"worker raised: {errors}"
+    assert call_counts == [1, 1]
+    assert outputs[0] is not None and outputs[1] is not None
+    # Mean 2.0, Bessel-corrected variance 2.0 -> ([-1, 1]) / sqrt(2 + 1e-8).
+    expected_r0 = torch.tensor([-1.0, 1.0]) * torch.rsqrt(torch.tensor(2.0 + 1e-8))
+    torch.testing.assert_close(outputs[0][0], expected_r0, rtol=1e-6, atol=1e-6)
+    assert len(outputs[1]) == 1 and outputs[1][0].numel() == 0
