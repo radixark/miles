@@ -384,6 +384,21 @@ class TestEnvironmentVariables:
             env_vars["NVTE_FP8_BLOCK_SCALING_FP32_SCALES"],
         ) == ("1", "0", "1")
 
+    def test_the_trainer_uses_sglangs_nccl_backend_by_default(self, monkeypatch):
+        """SGLang's workers default to TORCH_DIST_USE_NCCL2=0, and the weight-sync group needs both sides on one backend."""
+        monkeypatch.delenv("TORCH_DIST_USE_NCCL2", raising=False)
+        args = _make_args()
+        (spec,) = specs_trainer(args)
+        assert spec.env_var(_make_context(spec, args))["TORCH_DIST_USE_NCCL2"] == "0"
+
+        monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "1")
+        assert spec.env_var(_make_context(spec, args))["TORCH_DIST_USE_NCCL2"] == "1"
+
+        monkeypatch.delenv("TORCH_DIST_USE_NCCL2")
+        args = _make_args(train_env_vars={"TORCH_DIST_USE_NCCL2": "1"})
+        (spec,) = specs_trainer(args)
+        assert spec.env_var(_make_context(spec, args))["TORCH_DIST_USE_NCCL2"] == "1"
+
     def test_the_fp8_scaling_default_is_captured_when_the_spec_is_built(self, monkeypatch):
         """The environment is rendered later inside the gpu-less worker manager, which would decide the wrong default."""
         monkeypatch.delenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", raising=False)

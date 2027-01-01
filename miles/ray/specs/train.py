@@ -216,6 +216,10 @@ def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str)
         # because sglang will always set NCCL_CUMEM_ENABLE to 0
         # we need also set it to 0 to prevent nccl error.
         "NCCL_CUMEM_ENABLE": os.environ.get("NCCL_CUMEM_ENABLE", "0"),
+        # SGLang's workers default to torch's classic NCCL backend, and torch >= 2.15 to NCCL2 otherwise. The
+        # weight-sync group spans the trainer and the engines, so both sides need the same one: with NCCL2 the
+        # trainer's first broadcast waits forever for engines on the classic backend.
+        "TORCH_DIST_USE_NCCL2": os.environ.get("TORCH_DIST_USE_NCCL2", "0"),
         # DeepEP/NVSHMEM's internal NCCL conflicts with our NCCL and hangs under CUDA graphs.
         "NVSHMEM_DISABLE_NCCL": os.environ.get("NVSHMEM_DISABLE_NCCL", "1"),
         "NVTE_FP8_BLOCK_SCALING_FP32_SCALES": fp8_scales,
