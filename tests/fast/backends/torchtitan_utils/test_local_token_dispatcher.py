@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import sys
 import types
 from dataclasses import dataclass
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -14,9 +16,25 @@ import torch
 from miles.platforms import Platform
 
 
+def _has_module_spec(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
+def _load_isolated_module(module_alias: str, rel_path: str):
+    path = Path(__file__).resolve().parents[4] / rel_path
+    spec = importlib.util.spec_from_file_location(module_alias, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _import_dispatcher(monkeypatch):
-    """Import local_token_dispatcher with minimal stubs when torchtitan is absent in CPU CI."""
-    if "torchtitan" in sys.modules and importlib.util.find_spec("torchtitan.models.common.moe.token_dispatcher"):
+    """Import local_token_dispatcher with isolated stubs when torchtitan is absent in CPU CI."""
+    if _has_module_spec("torchtitan.models.common.moe.token_dispatcher"):
         return importlib.import_module("miles.backends.torchtitan_utils.local_token_dispatcher")
 
     spmd = types.ModuleType("spmd_types")
@@ -68,8 +86,11 @@ def _import_dispatcher(monkeypatch):
     monkeypatch.setitem(sys.modules, "torchtitan.models.common.moe.token_dispatcher", td)
     monkeypatch.setitem(sys.modules, "spmd_types", spmd)
     monkeypatch.setitem(sys.modules, "torch_remat", remat)
-    sys.modules.pop("miles.backends.torchtitan_utils.local_token_dispatcher", None)
-    return importlib.import_module("miles.backends.torchtitan_utils.local_token_dispatcher")
+    # Load outside sys.modules (matching conftest.py) so stub-backed classes never leak past monkeypatch teardown.
+    return _load_isolated_module(
+        "_test_local_token_dispatcher",
+        "miles/backends/torchtitan_utils/local_token_dispatcher.py",
+    )
 
 
 def _reference_moe(x_td, scores_tk, ids_tk, weight_edd):
@@ -96,10 +117,11 @@ def test_config_owns_subclass(monkeypatch):
 
 def test_platform_flag_defaults(monkeypatch):
     assert Platform.permute_local_moe_dispatcher is False
-    if importlib.util.find_spec("torch_tpu") is None:
+    if _has_module_spec("torch_tpu"):
+        tpu_mod = importlib.import_module("miles.platforms.tpu")
+    else:
         monkeypatch.setitem(sys.modules, "torch_tpu", types.ModuleType("torch_tpu"))
-        monkeypatch.delitem(sys.modules, "miles.platforms.tpu", raising=False)
-    tpu_mod = importlib.import_module("miles.platforms.tpu")
+        tpu_mod = _load_isolated_module("_test_tpu_platform", "miles/platforms/tpu.py")
     assert tpu_mod.TpuPlatform.permute_local_moe_dispatcher is True
 
 
@@ -174,6 +196,43 @@ def test_bf16_preserves_dtype_and_uses_no_scatter_add(monkeypatch):
     assert out.dtype == torch.bfloat16
     assert x.grad is not None and x.grad.dtype == torch.bfloat16
     assert scores.grad is not None and scores.grad.dtype == torch.float32
+
+
+def test_bf16_topk8_parity_against_fp32_accumulation(monkeypatch):
+    mod = _import_dispatcher(monkeypatch)
+    gen = torch.Generator().manual_seed(42)
+    num_tokens, dim, num_experts, top_k = 10, 32, 16, 8
+    x = torch.randn(num_tokens, dim, generator=gen, dtype=torch.bfloat16)
+    scores = torch.rand(num_tokens, top_k, generator=gen, dtype=torch.float32)
+    ids = torch.rand(num_tokens, num_experts, generator=gen).argsort(dim=-1)[:, :top_k].contiguous()
+    counts = torch.bincount(ids.view(-1), minlength=num_experts)
+    expert_scale = torch.randn(num_experts, 1, generator=gen, dtype=torch.bfloat16)
+    grad_out = torch.randn(num_tokens, dim, generator=gen, dtype=torch.bfloat16)
+
+    disp = mod.PermuteLocalTokenDispatcher(
+        mod.PermuteLocalTokenDispatcher.Config(num_experts=num_experts, top_k=top_k)
+    )
+    x_d = x.clone().requires_grad_(True)
+    s_d = scores.clone().requires_grad_(True)
+    routed, _, meta = disp.dispatch(x_d, s_d, ids, counts)
+    expert_out = torch.empty_like(routed)
+    offset = 0
+    for expert_id, count in enumerate(counts.tolist()):
+        if count:
+            expert_out[offset : offset + count] = routed[offset : offset + count] * expert_scale[expert_id]
+            offset += count
+    out = disp.combine(expert_out, meta, x_d)
+    gx, gs = torch.autograd.grad((out.float() * grad_out.float()).sum(), (x_d, s_d))
+
+    x_r = x.clone().requires_grad_(True)
+    s_r = scores.clone().requires_grad_(True)
+    ref_terms = (x_r[:, None, :] * expert_scale[ids]).float() * s_r[..., None]
+    ref_out = ref_terms.to(torch.bfloat16).sum(dim=1, dtype=torch.float32).to(torch.bfloat16)
+    ref_gx, ref_gs = torch.autograd.grad((ref_out.float() * grad_out.float()).sum(), (x_r, s_r))
+
+    torch.testing.assert_close(out, ref_out, atol=0, rtol=0)
+    torch.testing.assert_close(gx, ref_gx, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(gs, ref_gs, atol=2e-2, rtol=2e-2)
 
 
 def test_empty_tokens(monkeypatch):
