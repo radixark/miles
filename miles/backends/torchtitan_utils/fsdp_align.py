@@ -19,6 +19,7 @@ The hooks wrap ``foreach_all_gather`` and ``foreach_reduce`` without duplicating
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 from collections.abc import Callable, Sequence
@@ -44,6 +45,33 @@ REDUCE_SCATTER_TAIL_MIN_ELEMENTS = 16384
 # Minor dimension for the 2D reduce-scatter view.
 REDUCE_SCATTER_MINOR_DIM = 128
 
+_EXPECTED_FOREACH_ALL_GATHER_PARAMS = (
+    "fsdp_params",
+    "group",
+    "async_op",
+    "all_gather_copy_in_stream",
+    "all_gather_stream",
+    "device",
+    "all_gather_comm",
+)
+_EXPECTED_FOREACH_REDUCE_PARAMS = (
+    "fsdp_params",
+    "unsharded_grads",
+    "reduce_scatter_group",
+    "reduce_scatter_stream",
+    "reduce_scatter_comm",
+    "orig_dtype",
+    "reduce_dtype",
+    "device",
+    "gradient_divide_factor",
+    "all_reduce_group",
+    "all_reduce_stream",
+    "all_reduce_grads",
+    "partial_reduce_output",
+    "all_reduce_hook",
+    "force_sum_reduction_for_comms",
+)
+
 _orig_foreach_all_gather: Callable[..., Any] | None = None
 _orig_foreach_reduce: Callable[..., Any] | None = None
 _installed_device: str | None = None
@@ -53,6 +81,16 @@ _fsdp_impl_lib: torch.library.Library | None = None
 
 def _align_up(value: int, align: int) -> int:
     return math.ceil(value / align) * align
+
+
+def _positional_or_keyword_params(fn: Callable[..., Any]) -> tuple[str, ...] | None:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return None
+    if not all(param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for param in params.values()):
+        return None
+    return tuple(params)
 
 
 def _prepad_grad(grad: torch.Tensor, world_size: int, orig_chunk: int, aligned_chunk: int) -> torch.Tensor:
@@ -285,9 +323,11 @@ def _make_foreach_reduce(orig: Callable[..., Any], target_device: str) -> Callab
         if device.type == target_device and world_size > 1 and all_reduce_hook is None:
             aligned = _prepare_aligned_grads(fsdp_params, unsharded_grads, world_size, device)
             if aligned is not None:
-                # Replace in place so PyTorch's ``unsharded_grads.clear()`` frees the padded copies immediately.
+                # Replace in place and drop the local list so PyTorch's ``unsharded_grads.clear()`` frees the padded
+                # copies immediately.
                 unsharded_grads[:] = aligned
                 comm = _View2DReduceScatter(reduce_scatter_comm)
+            del aligned
         return orig(
             fsdp_params,
             unsharded_grads,
@@ -318,27 +358,53 @@ def _install_for_device(*, device_type: str, dispatch_key: str) -> None:
             f"fsdp_align is already installed for {_installed_device!r}, cannot switch to {device_type!r}"
         )
 
-    _orig_foreach_all_gather = _fsdp_collectives.foreach_all_gather
-    _orig_foreach_reduce = _fsdp_collectives.foreach_reduce
-    wrapped_ag = _make_foreach_all_gather(_orig_foreach_all_gather, device_type)
-    wrapped_rs = _make_foreach_reduce(_orig_foreach_reduce, device_type)
+    orig_ag = _fsdp_collectives.foreach_all_gather
+    orig_rs = _fsdp_collectives.foreach_reduce
+    patched_ag = False
+    patched_rs = False
 
-    lib = torch.library.Library("fsdp", "IMPL", dispatch_key)
-    lib.impl("split_with_sizes_copy", _split_with_sizes_copy_strip_tail, allow_override=True)
-    _fsdp_impl_lib = lib
+    ag_params = _positional_or_keyword_params(orig_ag)
+    if ag_params == _EXPECTED_FOREACH_ALL_GATHER_PARAMS:
+        _orig_foreach_all_gather = orig_ag
+        wrapped_ag = _make_foreach_all_gather(orig_ag, device_type)
+        lib = torch.library.Library("fsdp", "IMPL", dispatch_key)
+        lib.impl("split_with_sizes_copy", _split_with_sizes_copy_strip_tail, allow_override=True)
+        _fsdp_impl_lib = lib
+        _fsdp_collectives.foreach_all_gather = wrapped_ag
+        _fsdp_param_group.foreach_all_gather = wrapped_ag
+        patched_ag = True
+    else:
+        logger.warning(
+            "Skipping FSDP2 foreach_all_gather alignment on torch %s: unexpected signature %s",
+            torch.__version__,
+            ag_params,
+        )
 
-    _fsdp_collectives.foreach_all_gather = wrapped_ag
-    _fsdp_param_group.foreach_all_gather = wrapped_ag
-    _fsdp_collectives.foreach_reduce = wrapped_rs
-    _fsdp_param_group.foreach_reduce = wrapped_rs
+    rs_params = _positional_or_keyword_params(orig_rs)
+    if rs_params == _EXPECTED_FOREACH_REDUCE_PARAMS:
+        _orig_foreach_reduce = orig_rs
+        wrapped_rs = _make_foreach_reduce(orig_rs, device_type)
+        _fsdp_collectives.foreach_reduce = wrapped_rs
+        _fsdp_param_group.foreach_reduce = wrapped_rs
+        patched_rs = True
+    else:
+        logger.warning(
+            "Skipping FSDP2 foreach_reduce alignment on torch %s: unexpected signature %s",
+            torch.__version__,
+            rs_params,
+        )
+
     _installed_device = device_type
-    logger.info(
-        "Installed FSDP2 collective alignment for %s (per_rank=%d, rs_tail=%d, rs_minor=%d)",
-        device_type,
-        PER_RANK_ALIGN,
-        REDUCE_SCATTER_TAIL_ALIGN,
-        REDUCE_SCATTER_MINOR_DIM,
-    )
+    if patched_ag or patched_rs:
+        logger.info(
+            "Installed FSDP2 collective alignment for %s (all_gather=%s, reduce=%s, per_rank=%d, rs_tail=%d, rs_minor=%d)",
+            device_type,
+            patched_ag,
+            patched_rs,
+            PER_RANK_ALIGN,
+            REDUCE_SCATTER_TAIL_ALIGN,
+            REDUCE_SCATTER_MINOR_DIM,
+        )
 
 
 def install() -> None:

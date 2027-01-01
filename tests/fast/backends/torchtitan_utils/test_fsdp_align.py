@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gc
+import logging
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,6 +17,17 @@ from torch.distributed.tensor import Shard
 
 from miles import platforms
 from miles.backends.torchtitan_utils import compat, fsdp_align
+
+_REQUIRES_AG_HOOK = pytest.mark.skipif(
+    fsdp_align._positional_or_keyword_params(_fsdp_collectives.foreach_all_gather)
+    != fsdp_align._EXPECTED_FOREACH_ALL_GATHER_PARAMS,
+    reason="installed torch foreach_all_gather signature is outside the patched hook contract",
+)
+_REQUIRES_RS_HOOK = pytest.mark.skipif(
+    fsdp_align._positional_or_keyword_params(_fsdp_collectives.foreach_reduce)
+    != fsdp_align._EXPECTED_FOREACH_REDUCE_PARAMS,
+    reason="installed torch foreach_reduce signature is outside the patched hook contract",
+)
 
 
 class _FakeEvent:
@@ -217,6 +230,7 @@ def test_split_with_sizes_copy_strip_tail_and_errors():
         fsdp_align._split_with_sizes_copy_strip_tail(x, [6, 6], dim=1, out=[torch.empty(4, 6), torch.empty(4, 6)])
 
 
+@_REQUIRES_AG_HOOK
 def test_foreach_all_gather_pads_and_copy_out_strips_tail(cpu_align_installed):
     world_size = 4
     sizes = [13, 1029, 7]  # sum = 1049 -> padded to 2048
@@ -248,6 +262,7 @@ def test_foreach_all_gather_pads_and_copy_out_strips_tail(cpu_align_installed):
             assert torch.equal(p.all_gather_outputs[0], expected)
 
 
+@_REQUIRES_AG_HOOK
 def test_foreach_all_gather_skips_padding_when_aligned_or_uint8(cpu_align_installed):
     world_size = 2
     p_aligned = _FakeFSDPParam((2048,), 0, world_size)
@@ -267,6 +282,7 @@ def test_foreach_all_gather_skips_padding_when_aligned_or_uint8(cpu_align_instal
     assert comm_u8.calls == [((20,), (10,))]
 
 
+@_REQUIRES_RS_HOOK
 @pytest.mark.parametrize(
     ("shapes", "expected_tail_align"),
     [
@@ -406,6 +422,7 @@ def test_foreach_reduce_parity_and_alignment_shapes(cpu_align_installed, shapes,
         assert in_shape[0] * in_shape[1] == per_rank * world_size
 
 
+@_REQUIRES_RS_HOOK
 def test_foreach_reduce_already_aligned_still_uses_2d_view(cpu_align_installed):
     world_size = 2
     shapes = [(64, 1536)]  # 49,152 elems/rank (already aligned)
@@ -431,6 +448,7 @@ def test_foreach_reduce_already_aligned_still_uses_2d_view(cpu_align_installed):
     assert comm.calls == [((49152 // 128, 128), ((2 * 49152) // 128, 128))]
 
 
+@_REQUIRES_RS_HOOK
 def test_foreach_reduce_accumulation_and_shard_dim_nonzero(cpu_align_installed):
     world_size = 4
     shapes = [(1024, 8)]  # Shard(1): chunk = 2048 (% 1024 == 0)
@@ -539,6 +557,113 @@ def test_foreach_reduce_fallbacks_preserve_inputs_and_return_tuple(case):
     assert seen["comm"] is comm
     assert [tuple(t.shape) for t in seen["grads"]] == [tuple(t.shape) for t in grads]
     assert len(ret) == (7 if case == "hook" else 6)
+
+
+def test_foreach_reduce_drops_aligned_list_before_orig_clears():
+    ref_alive_after_clear: list[bool] = []
+
+    def fake_orig(fsdp_params, unsharded_grads, *_rest):
+        ref = weakref.ref(unsharded_grads[0])
+        unsharded_grads.clear()
+        gc.collect()
+        ref_alive_after_clear.append(ref() is not None)
+        return ("ok",)
+
+    wrapped = fsdp_align._make_foreach_reduce(fake_orig, "cpu")
+    params = [_FakeFSDPParam((16,), 0, 2)]
+    grads = [torch.ones(16)]
+    wrapped(
+        params,
+        grads,
+        _FakeGroup(0, 2),
+        _FakeStream(),
+        _FakeReduceScatter(),
+        None,
+        None,
+        torch.device("cpu"),
+        None,
+        None,
+        _FakeStream(),
+        False,
+        None,
+        None,
+    )
+    assert ref_alive_after_clear == [False]
+
+
+def test_install_skips_incompatible_signatures_with_warning(monkeypatch, caplog):
+    def torch215_foreach_reduce(
+        fsdp_params,
+        unsharded_grads,
+        reduce_scatter_group,
+        reduce_scatter_stream,
+        reduce_scatter_comm,
+        reduce_dtype,
+        device,
+        gradient_divide_factor,
+        all_reduce_group,
+        all_reduce_stream,
+        all_reduce_grads,
+        partial_reduce_output,
+        all_reduce_hook,
+        force_sum_reduction_for_comms=False,
+        prepare_reduce_scatter_inputs=None,
+    ):
+        return None
+
+    def changed_foreach_all_gather(fsdp_params, group, async_op):
+        return None
+
+    orig_ag = _fsdp_collectives.foreach_all_gather
+    orig_rs = _fsdp_collectives.foreach_reduce
+    orig_pg_ag = _fsdp_param_group.foreach_all_gather
+    orig_pg_rs = _fsdp_param_group.foreach_reduce
+
+    def _reset():
+        _fsdp_collectives.foreach_all_gather = orig_ag
+        _fsdp_collectives.foreach_reduce = orig_rs
+        _fsdp_param_group.foreach_all_gather = orig_pg_ag
+        _fsdp_param_group.foreach_reduce = orig_pg_rs
+        fsdp_align._orig_foreach_all_gather = None
+        fsdp_align._orig_foreach_reduce = None
+        fsdp_align._installed_device = None
+        fsdp_align._fsdp_impl_lib = None
+        gc.collect()
+
+    try:
+        # Incompatible foreach_reduce (e.g. torch 2.15) leaves reduce unpatched while still patching all_gather.
+        monkeypatch.setattr(_fsdp_collectives, "foreach_reduce", torch215_foreach_reduce)
+        monkeypatch.setattr(_fsdp_param_group, "foreach_reduce", torch215_foreach_reduce)
+        with caplog.at_level(logging.WARNING, logger=fsdp_align.__name__):
+            fsdp_align._install_for_device(device_type="cpu", dispatch_key="CPU")
+        assert _fsdp_collectives.foreach_reduce is torch215_foreach_reduce
+        assert _fsdp_param_group.foreach_reduce is torch215_foreach_reduce
+        assert "Skipping FSDP2 foreach_reduce alignment" in caplog.text
+        if fsdp_align._positional_or_keyword_params(orig_ag) == fsdp_align._EXPECTED_FOREACH_ALL_GATHER_PARAMS:
+            assert _fsdp_collectives.foreach_all_gather is not orig_ag
+            assert fsdp_align._fsdp_impl_lib is not None
+    finally:
+        _reset()
+
+    caplog.clear()
+    try:
+        # Incompatible foreach_all_gather also skips registering the split_with_sizes_copy override.
+        monkeypatch.setattr(_fsdp_collectives, "foreach_all_gather", changed_foreach_all_gather)
+        monkeypatch.setattr(_fsdp_param_group, "foreach_all_gather", changed_foreach_all_gather)
+        monkeypatch.setattr(_fsdp_collectives, "foreach_reduce", torch215_foreach_reduce)
+        monkeypatch.setattr(_fsdp_param_group, "foreach_reduce", torch215_foreach_reduce)
+        with caplog.at_level(logging.WARNING, logger=fsdp_align.__name__):
+            fsdp_align._install_for_device(device_type="cpu", dispatch_key="CPU")
+        assert _fsdp_collectives.foreach_all_gather is changed_foreach_all_gather
+        assert _fsdp_param_group.foreach_all_gather is changed_foreach_all_gather
+        assert fsdp_align._fsdp_impl_lib is None
+        assert "Skipping FSDP2 foreach_all_gather alignment" in caplog.text
+        # Subsequent install() for the same device remains an idempotent no-op.
+        caplog.clear()
+        fsdp_align._install_for_device(device_type="cpu", dispatch_key="CPU")
+        assert caplog.text == ""
+    finally:
+        _reset()
 
 
 def test_install_idempotent_and_compat_gated(cpu_align_installed, monkeypatch):
