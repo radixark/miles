@@ -8,10 +8,10 @@ import sys
 import types
 from dataclasses import dataclass
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from miles.platforms import Platform
 
@@ -170,7 +170,37 @@ def test_forward_and_backward_parity_float64(monkeypatch, skewed, top_k):
     torch.testing.assert_close(gw, ref_gw, atol=1e-12, rtol=1e-12)
 
 
-def test_bf16_preserves_dtype_and_uses_no_scatter_add(monkeypatch):
+class _ForbidHiddenStateScatter(TorchDispatchMode):
+    """Inspect ATen, including autograd kernels. The 1D router-score backward may still use index_add_."""
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        aten = torch.ops.aten
+        if (
+            func.overloadpacket
+            in (
+                aten.scatter_add,
+                aten.scatter_add_,
+                aten.index_add,
+                aten.index_add_,
+                aten.index_put,
+                aten.index_put_,
+                aten.gather,
+            )
+            and args[0].ndim >= 2
+        ):
+            raise AssertionError(f"Unexpected hidden-state op {func} on {tuple(args[0].shape)}")
+        return func(*args, **(kwargs or {}))
+
+
+def test_hidden_state_guard_detects_native_index_select_backward():
+    # Plain index_select looks cheap in forward but scatters a [T*K, D] gradient back into [T, D].
+    x = torch.ones(2, 4, requires_grad=True)
+    loss = x.index_select(0, torch.tensor([0, 0, 1, 1])).sum()
+    with pytest.raises(AssertionError, match="Unexpected hidden-state op"), _ForbidHiddenStateScatter():
+        loss.backward()
+
+
+def test_bf16_preserves_dtype_without_hidden_state_scatter_or_gather(monkeypatch):
     mod = _import_dispatcher(monkeypatch)
     num_tokens, dim, num_experts, top_k = 8, 32, 4, 2
     x = torch.randn(num_tokens, dim, dtype=torch.bfloat16, requires_grad=True)
@@ -181,14 +211,7 @@ def test_bf16_preserves_dtype_and_uses_no_scatter_add(monkeypatch):
         mod.PermuteLocalTokenDispatcher.Config(num_experts=num_experts, top_k=top_k)
     )
 
-    def _forbid(*_args, **_kwargs):
-        raise AssertionError("scatter_add / index_add / gather must not be called")
-
-    with (
-        patch.object(torch.Tensor, "scatter_add_", _forbid),
-        patch.object(torch.Tensor, "index_add_", _forbid),
-        patch.object(torch, "gather", _forbid),
-    ):
+    with _ForbidHiddenStateScatter():
         routed, _, meta = disp.dispatch(x, scores, ids, counts)
         out = disp.combine(routed * 0.5, meta, x)
         out.sum().backward()
