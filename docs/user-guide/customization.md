@@ -161,6 +161,8 @@ from the response before grading.
 
 Hook to normalize rewards differently from the default GRPO normalization.
 
+See [handling read-only sample arrays](#handling-read-only-sample-arrays) when editing NumPy fields.
+
 ---
 
 ## Filtering
@@ -271,6 +273,13 @@ def convert_samples_to_train_data(args, samples) -> dict:
         "teacher_log_probs":       [...],
     }
 ```
+
+#### Handling read-only sample arrays
+
+Reward post-processing and training-data conversion hooks can receive read-only NumPy arrays on a `Sample`,
+including `rollout_routed_experts` during checkpoint replay. To edit the values, first replace the field with
+a writable copy, for example `sample.rollout_routed_experts = sample.rollout_routed_experts.copy()`.
+This also applies before in-place updates through `torch.from_numpy()` or `torch.as_tensor()`.
 
 ---
 

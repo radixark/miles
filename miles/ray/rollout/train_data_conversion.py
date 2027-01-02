@@ -84,8 +84,10 @@ def convert_samples_to_train_data(
     custom_convert_samples_to_train_data_func,
     custom_reward_post_process_func,
 ):
-    """
-    Convert inference generated samples to training data.
+    """Convert inference generated samples to training data.
+
+    Hooks can receive read-only NumPy arrays, including during checkpoint replay. To edit a field, assign
+    a writable copy to the sample first (e.g. ``sample.x = sample.x.copy()``).
     """
     if (f := custom_convert_samples_to_train_data_func) is not None:
         fn_args = compute_custom_function_config(args, args.custom_convert_samples_to_train_data_path)
@@ -389,6 +391,10 @@ def _post_process_rewards(
     custom_reward_post_process_func,
     prompt_group_sizes: list[int] | None = None,
 ):
+    """Post-process sample rewards.
+
+    The same read-only array handling as in :func:`convert_samples_to_train_data` applies to reward hooks.
+    """
     if (f := custom_reward_post_process_func) is not None:
         fn_args = compute_custom_function_config(args, args.custom_reward_post_process_path)
         return f(fn_args, samples)

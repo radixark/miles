@@ -6,6 +6,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import numpy as np
+
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.output_store.dropped import record_dropped_samples, regenerated_on_restore, store_refs_of
 from miles.utils.simple_checkpointer import load_simple_checkpoint, save_simple_checkpoint
@@ -13,6 +15,56 @@ from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
 _MAX_RETAINED_OUTPUTS = 3
+_SCALAR_LIST_FIELDS = frozenset(
+    {
+        "tokens",
+        "loss_mask",
+        "rollout_log_probs",
+        "teacher_log_probs",
+        "opd_reverse_kl",
+    }
+)
+_IMMUTABLE_SCALAR_TYPES = (bool, int, float, str, bytes)
+
+
+def _clone_ndarray(array: np.ndarray) -> np.ndarray:
+    """Share only immutable bytes, with a separate ndarray for shape and dtype changes."""
+    base = array
+    while type(base) is np.ndarray and not base.flags.writeable:
+        base = base.base
+    if type(base) is bytes:
+        return array.view()
+
+    # Even a read-only owner can have writable views created before its flag changed.
+    copied = array.copy()
+    copied.setflags(write=False)
+    return copied
+
+
+def _clone_sample(sample: Any, memo: dict[int, Any]) -> Any:
+    if type(sample) is not Sample:
+        return copy.deepcopy(sample, memo)
+    cloned = copy.copy(sample)
+    for name, value in cloned.__dict__.items():
+        if value is None or type(value) in _IMMUTABLE_SCALAR_TYPES or isinstance(value, enum.Enum):
+            continue
+        if name in _SCALAR_LIST_FIELDS and type(value) is list:
+            cloned.__dict__[name] = value.copy()
+        elif type(value) is np.ndarray and not value.dtype.hasobject:
+            cloned.__dict__[name] = _clone_ndarray(value)
+        else:
+            cloned.__dict__[name] = copy.deepcopy(value, memo)
+    return cloned
+
+
+def _clone_entry(entry: "_OutputSnapshotEntry") -> "_OutputSnapshotEntry":
+    """Isolate a snapshot entry without walking individual scalar list elements or copying immutable buffers."""
+    memo: dict[int, Any] = {}
+    if type(entry.data) is list:
+        data = [_clone_sample(item, memo) for item in entry.data]
+    else:
+        data = copy.deepcopy(entry.data, memo)
+    return _OutputSnapshotEntry(data=data, metadata=copy.deepcopy(entry.metadata, memo), phase=entry.phase)
 
 
 class _RolloutExecutorOutputSnapshotter:
@@ -23,13 +75,14 @@ class _RolloutExecutorOutputSnapshotter:
     def capture(
         self, *, trainer_model_id: str | None, rollout_id: int, data: list[Sample], metadata: dict[str, Any]
     ) -> None:
+        """Capture an isolated batch for checkpoint replay without changing the caller's array flags."""
         key = _OutputSnapshotKey(trainer_model_id=trainer_model_id, rollout_id=rollout_id)
         assert key not in self._snapshots, (
             f"rollout {rollout_id} of trainer model {trainer_model_id} was captured before; "
             "a replayed batch must not be captured again"
         )
 
-        self._snapshots[key] = copy.deepcopy(
+        self._snapshots[key] = _clone_entry(
             _OutputSnapshotEntry(data=data, metadata=metadata, phase=_OutputSnapshotPhase.CAPTURED)
         )
         captured = [one for one, entry in self._snapshots.items() if entry.phase is _OutputSnapshotPhase.CAPTURED]
@@ -37,6 +90,10 @@ class _RolloutExecutorOutputSnapshotter:
             del self._snapshots[stale]
 
     def get(self, *, trainer_model_id: str | None, rollout_id: int) -> "_OutputSnapshotEntry | None":
+        """Return an isolated clone of a restored batch for single-use replay, or ``None`` if absent.
+
+        Numeric arrays on replayed ``Sample`` instances are read-only. Hooks that edit them must first make a copy.
+        """
         if self._args.ci_inject_missing_prefetched_batch_bug:
             assert self._args.ci_test
             logger.info(
@@ -57,7 +114,7 @@ class _RolloutExecutorOutputSnapshotter:
         ), f"rollout {rollout_id} of trainer model {trainer_model_id} was already replayed"
 
         self._snapshots[key] = replace(entry, phase=_OutputSnapshotPhase.REPLAYED)
-        return copy.deepcopy(entry)
+        return _clone_entry(entry)
 
     def discard_completed(self, *, completed_rollout_ids: dict[str | None, int]) -> None:
         self._snapshots = {
