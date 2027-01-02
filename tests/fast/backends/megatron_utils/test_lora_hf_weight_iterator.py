@@ -64,6 +64,7 @@ class TestHfWeightIteratorFactory:
 
         iterator = object.__new__(HfWeightIteratorBridge)
         iterator.model_name = "deepseekv4"
+        iterator.placement = WeightUpdatePlacement(gather_pp=True)
         iterator.args = Namespace(backend=Namespace(q_lora_rank=None))
 
         groups = {group.key: group.suffixes for group in iterator._hf_atomic_update_groups()}
