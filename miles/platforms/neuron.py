@@ -28,8 +28,9 @@ class NeuronPlatform(Platform):
     grouped_mm = False
     # a compiled, rematerialized block under TP fails in dynamo (it traces a tensor with a grad_fn)
     tensor_parallel = False
-    # sglang-neuron reloads a checkpoint from disk into its compiled graphs; it takes no tensor or NCCL updates
-    weight_transfer_modes = frozenset({"disk-delta"})
+    # sglang-neuron reloads a checkpoint from disk into its compiled graphs; it takes no tensor or NCCL updates.
+    # custom: a protocol class from outside miles brings its own transport
+    weight_transfer_modes = frozenset({"disk-delta", "custom"})
     # upstream SGLang, which sglang-neuron plugs into, has no --enable-prefill-weight-versions
     prefill_weight_versions = False
 

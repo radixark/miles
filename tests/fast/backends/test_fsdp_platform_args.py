@@ -5,7 +5,10 @@ from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
 
 from miles import platforms
 from miles.backends.fsdp_utils.arguments import validate_platform_args
+from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
+from miles.platforms.neuron import NeuronPlatform
 from miles.platforms.xpu import XpuPlatform
+from miles.utils.function_registry import function_registry
 
 
 @pytest.fixture
@@ -13,6 +16,13 @@ def on_xpu(monkeypatch):
     """The process platform takes the XpuPlatform facts the startup check reads."""
     for fact in ("triton_kernels", "weight_transfer_modes"):
         monkeypatch.setattr(platforms.current_platform, fact, getattr(XpuPlatform, fact))
+
+
+@pytest.fixture
+def on_neuron(monkeypatch):
+    """The process platform takes the NeuronPlatform facts the startup check reads."""
+    for fact in ("triton_kernels", "weight_transfer_modes"):
+        monkeypatch.setattr(platforms.current_platform, fact, getattr(NeuronPlatform, fact))
 
 
 def _args(**overrides) -> Namespace:
@@ -56,3 +66,23 @@ def test_an_xpu_fsdp_launch_is_refused_while_its_arguments_are_parsed(on_xpu):
     with pytest.raises(ValueError, match="on .* use --log-probs-backend torch"):
         parse_fsdp_test_config("--log-probs-backend", "fused")
     parse_fsdp_test_config()
+
+
+@pytest.mark.parametrize("mode", ["disk-delta", "custom"])
+def test_neuron_takes_disk_delta_and_a_custom_protocol_class(on_neuron, mode):
+    validate_platform_args(_args(update_weight_transfer_mode=mode))
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [dict(update_weight_transfer_mode="broadcast"), dict(update_weight_transfer_mode="custom", colocate=True)],
+)
+def test_neuron_refuses_a_built_in_mode_outside_its_list_and_colocate(on_neuron, unsupported):
+    with pytest.raises(ValueError, match="update-weight-transfer-mode custom or disk-delta"):
+        validate_platform_args(_args(**unsupported))
+
+
+def test_a_neuron_fsdp_launch_with_a_custom_protocol_class_parses(on_neuron):
+    custom = ["--update-weight-transfer-mode", "custom", "--custom-weight-transfer-protocol-path", "test:protocol"]
+    with function_registry.temporary("test:protocol", WeightTransferProtocol):
+        parse_fsdp_test_config(*custom)

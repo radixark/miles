@@ -23,6 +23,7 @@ from miles.backends.torchtitan_utils import parallel as tp
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement, checkpoint_towers
+from miles.platforms.neuron import NeuronPlatform
 from miles.platforms.xpu import XpuPlatform
 from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
@@ -265,6 +266,22 @@ def test_tpu_weights_reach_disaggregated_engines_over_supported_modes(monkeypatc
         with pytest.raises(ValueError, match="update-weight-transfer-mode custom or disk-delta"):
             validate_torchtitan_args(_args(**{"update_weight_transfer_mode": "disk-delta", **unsupported}))
     validate_torchtitan_args(_tpu_args())
+    validate_torchtitan_args(_args(update_weight_transfer_mode="custom"))
+
+
+@pytest.fixture
+def on_neuron(monkeypatch):
+    """The process platform takes NeuronPlatform's facts."""
+    for fact in _PLATFORM_FACTS:
+        monkeypatch.setattr(platforms.current_platform, fact, getattr(NeuronPlatform, fact))
+
+
+def test_neuron_weights_reach_disaggregated_engines_over_supported_modes(monkeypatch, on_neuron):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    for unsupported in (dict(update_weight_transfer_mode="broadcast"), dict(colocate=True)):
+        with pytest.raises(ValueError, match="update-weight-transfer-mode custom or disk-delta"):
+            validate_torchtitan_args(_args(**{"update_weight_transfer_mode": "disk-delta", **unsupported}))
+    validate_torchtitan_args(_args(update_weight_transfer_mode="disk-delta"))
     validate_torchtitan_args(_args(update_weight_transfer_mode="custom"))
 
 
