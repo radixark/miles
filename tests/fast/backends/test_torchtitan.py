@@ -2102,3 +2102,308 @@ def test_titan_iterator_gather_fsdp_false_gathers_split_experts(tmp_path, rank_1
         assert not isinstance(expert_weight, DTensor)
         assert expert_weight.dtype == torch.bfloat16
         assert torch.equal(expert_weight, gathered_full[e].to(torch.bfloat16))
+
+
+def _install_fake_simple_fsdp_deps(monkeypatch):
+    from contextlib import contextmanager
+
+    import torch.distributed.checkpoint as dcp_pkg
+
+    calls = []
+    disable_entered = []
+
+    class _FakeParam:
+        def __init__(self, fqn):
+            self.param_fqn = fqn
+
+        def __call__(self, tensor):
+            return tensor + 1
+
+    class _FakeLayer:
+        def __init__(self, value, extra=0):
+            self._parameters = {"weight": value, "bias": extra}
+            self.inplace_wgrad_accum = True
+
+        def modules(self):
+            return [self]
+
+    class _FakeDecoder:
+        _apply_fsdp = None
+
+        def init_states(self, *, buffer_device=None):
+            calls.append(("init_states", buffer_device, list(disable_entered)))
+
+    class _FakeReader:
+        thread_count = 8
+
+        def read_data(self, plan, planner):
+            calls.append(("read_data", self.thread_count, plan, planner))
+            if plan == "fail":
+                raise RuntimeError("read boom")
+            return "ok"
+
+    class _FakeEngine:
+        def __init__(self, model_parts=()):
+            self.model_parts = list(model_parts)
+
+        def _initialize_model(self):
+            return None
+
+        def load_checkpoint(self, path, *, fail=False):
+            calls.append(("load_checkpoint", path, list(disable_entered)))
+            if fail:
+                raise RuntimeError("boom")
+            return "loaded"
+
+    @contextmanager
+    def _disable():
+        disable_entered.append(True)
+        try:
+            yield
+        finally:
+            disable_entered.pop()
+
+    sfsdp_mod = ModuleType("torchtitan.experiments.graph_trainer.simple_fsdp")
+    sfsdp_mod._register_parametrization = None
+    sfsdp_mod.disable_active_parametrization = _disable
+
+    common_utils_mod = ModuleType("torchtitan.experiments.graph_trainer.common_utils")
+    common_utils_mod.apply_simple_fsdp = lambda mod, *, parallelism_context, training: calls.append(
+        ("apply_simple_fsdp", mod.inplace_wgrad_accum, parallelism_context, training)
+    )
+
+    decoder_mod = ModuleType("torchtitan.models.common.decoder")
+    decoder_mod.Decoder = _FakeDecoder
+
+    engine_mod = ModuleType("torchtitan.training_engine")
+    engine_mod.TrainingEngine = _FakeEngine
+
+    hf_storage_mod = ModuleType("torch.distributed.checkpoint.hf_storage")
+    hf_storage_mod.HuggingFaceStorageReader = _FakeReader
+
+    tt_mod = ModuleType("torchtitan")
+    exp_mod = ModuleType("torchtitan.experiments")
+    gt_mod = ModuleType("torchtitan.experiments.graph_trainer")
+    models_mod = ModuleType("torchtitan.models")
+    common_mod = ModuleType("torchtitan.models.common")
+    tt_mod.experiments = exp_mod
+    exp_mod.graph_trainer = gt_mod
+    gt_mod.simple_fsdp = sfsdp_mod
+    gt_mod.common_utils = common_utils_mod
+    tt_mod.models = models_mod
+    models_mod.common = common_mod
+    common_mod.decoder = decoder_mod
+    tt_mod.training_engine = engine_mod
+
+    for name, mod in {
+        "torchtitan": tt_mod,
+        "torchtitan.experiments": exp_mod,
+        "torchtitan.experiments.graph_trainer": gt_mod,
+        "torchtitan.experiments.graph_trainer.simple_fsdp": sfsdp_mod,
+        "torchtitan.experiments.graph_trainer.common_utils": common_utils_mod,
+        "torchtitan.models": models_mod,
+        "torchtitan.models.common": common_mod,
+        "torchtitan.models.common.decoder": decoder_mod,
+        "torchtitan.training_engine": engine_mod,
+        "torch.distributed.checkpoint.hf_storage": hf_storage_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    # Parent attribute must also be patched so `import torch.distributed.checkpoint.hf_storage`
+    # does not resolve the already-imported real submodule.
+    monkeypatch.setattr(dcp_pkg, "hf_storage", hf_storage_mod, raising=False)
+
+    return SimpleNamespace(
+        calls=calls,
+        disable_entered=disable_entered,
+        FakeParam=_FakeParam,
+        FakeLayer=_FakeLayer,
+        FakeDecoder=_FakeDecoder,
+        FakeReader=_FakeReader,
+        FakeEngine=_FakeEngine,
+        sfsdp_mod=sfsdp_mod,
+    )
+
+
+def test_install_simple_fsdp_patches_and_caches_subclasses(monkeypatch, caplog):
+    from miles.backends.torchtitan_utils import compat
+
+    env = _install_fake_simple_fsdp_deps(monkeypatch)
+    monkeypatch.setattr(compat, "_SIMPLE_FSDP_INSTALLED", False)
+    compat.install_simple_fsdp()
+    first_reg = env.sfsdp_mod._register_parametrization
+    # Idempotent: second call must not double-wrap.
+    compat.install_simple_fsdp()
+    assert env.sfsdp_mod._register_parametrization is first_reg
+
+    layer_empty = env.FakeLayer(5, 6)
+    orig_empty_cls = type(layer_empty)
+    env.sfsdp_mod._register_parametrization(layer_empty, [], lambda pn: env.FakeParam(pn))
+    assert type(layer_empty) is orig_empty_cls
+
+    layer_a, layer_b = env.FakeLayer(10, 1), env.FakeLayer(20, 2)
+    layer_no_bias = env.FakeLayer(30, 3)
+    created_classes = []
+    try:
+        env.sfsdp_mod._register_parametrization(
+            layer_a, ["weight", "bias"], lambda pn: env.FakeParam(f"layers.0.{pn}")
+        )
+        created_classes.append(type(layer_a))
+        env.sfsdp_mod._register_parametrization(
+            layer_b, ["bias", "weight"], lambda pn: env.FakeParam(f"layers.1.{pn}")
+        )
+        env.sfsdp_mod._register_parametrization(layer_no_bias, ["weight"], lambda pn: env.FakeParam(f"layers.2.{pn}"))
+        created_classes.append(type(layer_no_bias))
+        assert type(layer_a) is type(layer_b)
+        assert type(layer_no_bias) is not type(layer_a)
+        for cls in created_classes:
+            assert sys.modules[cls.__module__].__dict__[cls.__name__] is cls
+        assert layer_a._sfsdp_params["weight"].param_fqn == "weight"
+        assert layer_b._sfsdp_params["weight"].param_fqn == "weight"
+        assert layer_a.weight == 11 and layer_b.weight == 21
+        assert layer_a.bias == 2 and layer_b.bias == 3
+        assert layer_no_bias.weight == 31 and not hasattr(layer_no_bias, "bias")
+        assert layer_no_bias._parameters["bias"] == 3
+    finally:
+        for cls in created_classes:
+            sys.modules[cls.__module__].__dict__.pop(cls.__name__, None)
+
+    pc = SimpleNamespace(pp_enabled=False)
+    tr = SimpleNamespace(
+        enable_cpu_offload=False,
+        mixed_precision_param="bfloat16",
+        mixed_precision_reduce="float32",
+    )
+    par = SimpleNamespace(
+        fsdp_defer_gradient_reduction=False,
+        fsdp_reshard_after_forward="default",
+        fsdp_symm_mem_scope=None,
+    )
+    with caplog.at_level("WARNING", logger=compat.logger.name):
+        env.FakeDecoder._apply_fsdp(layer_a, parallelism_context=pc, training=tr, parallelism=par)
+    assert "mixed_precision_reduce=float32 != mixed_precision_param=bfloat16" in caplog.text
+    assert layer_a.inplace_wgrad_accum is False
+    assert ("apply_simple_fsdp", False, pc, tr) in env.calls
+
+    reader = env.FakeReader()
+    assert reader.read_data("p", "pl") == "ok"
+    assert reader.thread_count == 8
+    assert ("read_data", 1, "p", "pl") in env.calls
+    with pytest.raises(RuntimeError, match="read boom"):
+        reader.read_data("fail", "pl")
+    assert reader.thread_count == 8
+
+    engine = env.FakeEngine()
+    assert engine.load_checkpoint("/ckpt") == "loaded"
+    assert ("load_checkpoint", "/ckpt", [True]) in env.calls
+    with pytest.raises(RuntimeError, match="boom"):
+        engine.load_checkpoint("/ckpt", fail=True)
+    assert env.disable_entered == []
+
+    decoder = env.FakeDecoder()
+    decoder.init_states(buffer_device="cpu")
+    assert ("init_states", "cpu", [True]) in env.calls
+
+
+def test_install_simple_fsdp_gating_and_unsupported_configs(monkeypatch):
+    from miles.backends.torchtitan_utils import compat
+
+    env = _install_fake_simple_fsdp_deps(monkeypatch)
+    monkeypatch.setattr(compat, "_SIMPLE_FSDP_INSTALLED", False)
+    monkeypatch.setattr(compat, "_patch_fsdp2_grad_accumulation_attr_error", lambda: None)
+
+    monkeypatch.delenv("MILES_TPU_SIMPLE_FSDP", raising=False)
+    compat.install()
+    assert compat._SIMPLE_FSDP_INSTALLED is False
+
+    monkeypatch.setenv("MILES_TPU_SIMPLE_FSDP", "0")
+    compat.install()
+    assert compat._SIMPLE_FSDP_INSTALLED is False
+
+    monkeypatch.setenv("MILES_TPU_SIMPLE_FSDP", "true")
+    with pytest.raises(ValueError, match="must be '0', '1', or unset"):
+        compat.install()
+    assert compat._SIMPLE_FSDP_INSTALLED is False
+
+    monkeypatch.setenv("MILES_TPU_SIMPLE_FSDP", "1")
+    monkeypatch.setattr(platforms, "current_platform", SimpleNamespace(device_type="cuda"))
+    with pytest.raises(ValueError, match="only supported on TPU"):
+        compat.install()
+    assert compat._SIMPLE_FSDP_INSTALLED is False
+
+    monkeypatch.setattr(platforms, "current_platform", SimpleNamespace(device_type="tpu"))
+    compat.install()
+    assert compat._SIMPLE_FSDP_INSTALLED is True
+
+    layer = env.FakeLayer(1)
+    ok_pc = SimpleNamespace(pp_enabled=False)
+    ok_tr = SimpleNamespace(
+        enable_cpu_offload=False,
+        mixed_precision_param="bfloat16",
+        mixed_precision_reduce="bfloat16",
+    )
+    ok_par = SimpleNamespace(
+        fsdp_defer_gradient_reduction=False,
+        fsdp_reshard_after_forward="default",
+        fsdp_symm_mem_scope=None,
+    )
+    for bad_pc, bad_tr, bad_par, pattern in [
+        (ok_pc, SimpleNamespace(enable_cpu_offload=True), ok_par, "enable_cpu_offload"),
+        (SimpleNamespace(pp_enabled=True), ok_tr, ok_par, "pipeline parallelism"),
+        (
+            ok_pc,
+            ok_tr,
+            SimpleNamespace(
+                fsdp_defer_gradient_reduction=True,
+                fsdp_reshard_after_forward="default",
+                fsdp_symm_mem_scope=None,
+            ),
+            "titan-fsdp-gather-once",
+        ),
+        (
+            ok_pc,
+            ok_tr,
+            SimpleNamespace(
+                fsdp_defer_gradient_reduction=False,
+                fsdp_reshard_after_forward="never",
+                fsdp_symm_mem_scope=None,
+            ),
+            "fsdp_reshard_after_forward",
+        ),
+        (
+            ok_pc,
+            ok_tr,
+            SimpleNamespace(
+                fsdp_defer_gradient_reduction=False,
+                fsdp_reshard_after_forward="default",
+                fsdp_symm_mem_scope="all",
+            ),
+            "fsdp_symm_mem_scope",
+        ),
+    ]:
+        with pytest.raises(ValueError, match=pattern):
+            env.FakeDecoder._apply_fsdp(layer, parallelism_context=bad_pc, training=bad_tr, parallelism=bad_par)
+
+    from torch.distributed.fsdp import FSDPModule
+
+    class _FakeFSDPModule(FSDPModule):
+        pass
+
+    class _MixedLayer(env.FakeLayer):
+        def modules(self):
+            return [self, fsdp_child]
+
+    # Use object.__new__ because FSDPModule.__new__ delegates to the next base class.
+    fsdp_child = object.__new__(_FakeFSDPModule)
+    assert isinstance(fsdp_child, FSDPModule)
+
+    with pytest.raises(ValueError, match="already FSDP2-sharded"):
+        env.FakeDecoder._apply_fsdp(_MixedLayer(1), parallelism_context=ok_pc, training=ok_tr, parallelism=ok_par)
+
+    class _BypassModel(env.FakeLayer):
+        def modules(self):
+            return [self, fsdp_child]
+
+    with pytest.raises(ValueError, match="applied FSDP2 instead of SimpleFSDP"):
+        env.FakeEngine(model_parts=[_BypassModel(1)])._initialize_model()
+
+    assert env.FakeEngine(model_parts=[layer])._initialize_model() is None
