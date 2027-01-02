@@ -26,6 +26,7 @@ on:
           - rubin
           - tpu
           - ppu
+          - xpu
           - rocm724-mi35x
           - rocm10-mi35x
           - rocm10-mi30x

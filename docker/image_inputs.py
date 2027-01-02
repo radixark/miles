@@ -67,6 +67,10 @@ INPUT_GLOBS_BY_HARDWARE = {
         "miles/kernels/quant/int4_fake/*",
         "examples/experimental/verifiers/requirements.txt",
     ),
+    "xpu": (
+        "docker/Dockerfile.xpu",
+        "docker/Dockerfile.xpu.dockerignore",
+    ),
 }
 
 HARDWARE_BY_VARIANT = {
@@ -74,6 +78,7 @@ HARDWARE_BY_VARIANT = {
     **dict.fromkeys(("rocm724-mi35x", "rocm10-mi35x", "rocm10-mi30x", "rocm10-mi35x-pr"), "rocm"),
     "tpu": "tpu",
     "ppu": "ppu",
+    "xpu": "xpu",
 }
 
 LABEL_KEY = "miles.image-inputs"

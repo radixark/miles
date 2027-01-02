@@ -13,6 +13,7 @@ GPU CI runs inside `radixark/miles`. This doc maps which Dockerfiles exist, the 
 | `docker/Dockerfile.rubin` | Vera Rubin (aarch64/SM107) | `docker-build.yml` (`rubin` manual variant) |
 | `docker/Dockerfile.tpu` | TPU v7x through torch_tpu (x86_64) | `docker-build.yml` (`tpu` variant, rolling `dev-tpu`) |
 | `docker/Dockerfile.ppu` | PPU platform (Zhenwu M890, x86_64) | `docker-build.yml` (`ppu` manual variant) |
+| `docker/Dockerfile.xpu` | Intel XPU (Arc Pro B60) through torch-xpu (x86_64) | `docker-build.yml` (`xpu` manual variant) |
 | `docker/Dockerfile.rocm` | AMD ROCm (MI35x, MI30x) | `docker-build.yml` (`rocm*-mi35x`, `rocm10-mi30x` variants) |
 | `docker/Dockerfile.cu12` | Deprecated CUDA 12.9 (x86_64), unmaintained | Manual builds only |
 
@@ -58,6 +59,7 @@ The CUDA 13 defaults use `lmsysorg/sglang:v0.5.22` and the stable branch `sglang
 | `rubin` | `radixark/miles:dev-rubin` | `linux/arm64` | Vera Rubin — `docker/Dockerfile.rubin` |
 | `tpu` | `radixark/miles:dev-tpu` | `linux/amd64` | TPU v7x (torch_tpu) — `docker/Dockerfile.tpu` |
 | `ppu` | `radixark/miles:dev-ppu` | `linux/amd64` | PPU platform (Zhenwu M890) — `docker/Dockerfile.ppu` |
+| `xpu` | `radixark/miles:dev-xpu` | `linux/amd64` | Intel XPU (torch-xpu) — `docker/Dockerfile.xpu` |
 | `rocm724-mi35x` | `rocm/sgl-dev:miles-rocm724-mi35x` | native                       | AMD MI35x (`gfx950`, ROCm 7.2.4) — `docker/Dockerfile.rocm` |
 | `rocm10-mi35x`  | `rocm/sgl-dev:miles-rocm10-mi35x`  | native                       | AMD MI35x (`gfx950`, ROCm 10, ROCm SDK as pip wheels) — `docker/Dockerfile.rocm` |
 | `rocm10-mi35x-pr` | PR CI custom tag: `radixark/miles:pr-<number>-rocm10-mi35x` | `linux/amd64` | Same ROCm recipe; PR CI passes the full tag from `image_inputs.pr_image` as `--custom-tag` |
@@ -75,6 +77,8 @@ The `rubin` variant uses the existing `docker-build` runner and targets `linux/a
 The `tpu` variant builds from sglang-torchtpu's release image (`SGLANG_TPU_IMAGE_TAG`): it swaps in sglang-torchtpu at `SGLANG_TPU_COMMIT` (with the dependencies its `python/pyproject_tpu.toml` lists, except the TPU stack, so libtpu stays the release's), replaces torch_tpu with the wheel from the `TORCH_TPU_WHEELS_TAG` release of `WHEELS_REPO` (the torch_tpu commit, `docker/tpu_patch/` patches and upstream commits that the comment above `TORCH_TPU_WHEELS_TAG` in `docker/Dockerfile.tpu` lists), moves the one Python environment to `TORCH_VERSION` (the CUDA image's torch; the torchtitan backend needs >= 2.14), replaces tpu-sync-torch with the torch 2.14 build from the `TPU_SYNC_WHEELS_TAG` release of `WHEELS_REPO`, and adds torchtitan at `TORCHTITAN_COMMIT` with `docker/tpu_patch/torchtitan_torch_tpu.patch` and miles. `docker/tpu_patch/` belongs only to the TPU input group in `docker/image_inputs.py`. The automatic `docker-build.yml` runs build it next to `cu13` as `radixark/miles:dev-tpu` (see Rolling Docker build); it has no versioned release. A PR that changes its inputs gets `radixark/miles:pr-<number>-tpu` from `pr-test-tpu.yml` ([`.github/tpu-ci/README.md`](https://github.com/radixark/miles/blob/main/.github/tpu-ci/README.md)), deleted with `pr-<number>` when the PR closes. `scripts/tpu/README.md` runs it.
 
 The `ppu` variant pins its base image by digest and uses `--image-repo` for the output image. By default, it follows the SGLang and Megatron-LM branches configured in `docker/Dockerfile.ppu`. Pass `--build-arg SGLANG_COMMIT=<sha>` and `--build-arg MEGATRON_COMMIT=<sha>` to reproduce a specific build.
+
+The `xpu` variant builds from SGLang's XPU release image (`SGLANG_IMAGE_TAG`), which contains the Intel GPU runtime, oneAPI and torch-xpu. It swaps in sglang-miles at `SGLANG_COMMIT`, installed without dependencies so it runs on the image's torch and XPU packages, and adds miles without the CUDA-only and Megatron-only requirements, plus miles' router build from the CUDA image's wheels release. It targets the FSDP backend only. Like `rubin`, it is manual only.
 
 ## Image selection
 
@@ -126,6 +130,7 @@ So a rerun, or a push that touches only source files, reuses the image the PR al
 | ROCm | `docker/Dockerfile.rocm`, its `.dockerignore` file, `docker/amd_patch/*`, `docker/amd/*` | `rocm724-mi35x`, `rocm10-mi35x`, `rocm10-mi30x`, `rocm10-mi35x-pr` |
 | TPU | `docker/Dockerfile.tpu`, its `.dockerignore` file, `docker/tpu_patch/*` | `tpu` |
 | PPU | `docker/Dockerfile.ppu`, `docker/ppu_patch/*`, `docker/patch/fla_kda_hoist_next_power_of_2.patch`, `miles/kernels/quant/int4_fake/*`, `examples/experimental/verifiers/requirements.txt` | `ppu` |
+| XPU | `docker/Dockerfile.xpu`, its `.dockerignore` file | `xpu` |
 
 Paths and contents both enter the hash, so additions, deletions, renames, and content edits count. The `fnmatch` patterns above match nested paths too. Hardware-specific changes affect only their group; common files affect all groups. `docker/build.py` is hashed as a whole file, including every variant's pins. CUDA and Rubin share the CUDA group. Ordinary training code, test files, and docs are excluded; upstream repository and wheel changes remain separate polling inputs for rolling builds.
 
@@ -198,6 +203,7 @@ All images push to **Docker Hub**. CUDA and Rubin use `--image-repo` (`$GITHUB_R
 | `rubin` | `radixark/miles:dev-rubin` (+ timestamped sibling) | `radixark/miles:latest-rubin` |
 | `tpu` | `radixark/miles:dev-tpu` + `radixark/miles:dev-tpu-<YYYYMMDDHHMM>` | `radixark/miles:latest-tpu` |
 | `ppu` | `radixark/miles:dev-ppu` + `radixark/miles:dev-ppu-<YYYYMMDDHHMM>` | `radixark/miles:latest-ppu` |
+| `xpu` | `radixark/miles:dev-xpu` + `radixark/miles:dev-xpu-<YYYYMMDDHHMM>` | `radixark/miles:latest-xpu` |
 | `rocm724-mi35x` / `rocm10-mi35x` | `rocm/sgl-dev:miles-rocm*-mi35x` (+ timestamped sibling) | `rocm/sgl-dev:latest-rocm*-mi35x` |
 | `rocm10-mi30x` | `rocm/sgl-dev:miles-rocm10-mi30x` (+ timestamped sibling) | `rocm/sgl-dev:latest-rocm10-mi30x` |
 
@@ -218,7 +224,7 @@ gh workflow run docker-build.yml -f variant=cu13-x86 -f image_tag=custom -f cust
 
 | input | required | values / default |
 | ----- | -------- | ---------------- |
-| `variant` | yes | `cu13` / `cu13-x86` / `cu13-aarch64` / `rubin` / `tpu` / `ppu` / `rocm724-mi35x` / `rocm10-mi35x` / `rocm10-mi30x` |
+| `variant` | yes | `cu13` / `cu13-x86` / `cu13-aarch64` / `rubin` / `tpu` / `ppu` / `xpu` / `rocm724-mi35x` / `rocm10-mi35x` / `rocm10-mi30x` |
 | `image_tag` | yes | `dev` / `latest` / `custom` |
 | `custom_tag` | no | tag name; required when `image_tag=custom` |
 | `dockerfile` | no | path to Dockerfile (default `docker/Dockerfile`) |
