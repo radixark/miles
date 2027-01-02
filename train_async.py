@@ -1,11 +1,14 @@
 import asyncio
 import logging
+import time
 
+from miles.backends.training_utils.weight_update.protocol import create_weight_update_coordinator
 from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
 from miles.ray.placement_group import (
     PendingWeightUpdate,
     create_components,
     create_trainer_handles,
+    log_weight_update_metrics,
     maybe_start_api_server,
     start_update_weights,
 )
@@ -23,6 +26,45 @@ from miles.utils.orchestration_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _log_background_weight_update_metrics(
+    args,
+    *,
+    pending_rollout_id: int,
+    start_s: float,
+    try_get_s: float,
+    settle_wait_s: float,
+    try_get_hit: bool | None,
+    try_get_hits: int,
+    try_get_attempts: int,
+    transfer_metrics: dict[str, float] | None,
+) -> None:
+    exposed_s = start_s + try_get_s + settle_wait_s
+    metrics: dict[str, float] = {
+        **(transfer_metrics or {}),
+        "perf/background_weight_update_start_time": start_s,
+        "perf/background_weight_update_settle_wait_time": settle_wait_s,
+        "perf/background_weight_update_exposed_time": exposed_s,
+    }
+    suffix = ""
+    if try_get_hit is not None:
+        metrics["perf/pending_try_get_time"] = try_get_s
+        metrics["rollout/fully_async/pending_try_get_hit"] = 1.0 if try_get_hit else 0.0
+        metrics["rollout/fully_async/pending_try_get_hit_rate"] = try_get_hits / try_get_attempts
+        suffix = (
+            f" try_get={'hit' if try_get_hit else 'miss'} "
+            f"try_get_time={try_get_s:.3f}s hit_rate={try_get_hits}/{try_get_attempts}"
+        )
+    logger.info(
+        "Settled background weight update for rollout_id=%d (start=%.3fs settle_wait=%.3fs exposed=%.3fs%s)",
+        pending_rollout_id,
+        start_s,
+        settle_wait_s,
+        exposed_s,
+        suffix,
+    )
+    log_weight_update_metrics(args, metrics, rollout_id=pending_rollout_id)
 
 
 # The framework supports other asynchronous approaches such as fully async (see miles/rollout/fully_async_rollout.py).
@@ -50,11 +92,16 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         )
     )
     disposer.add(rollout_executor)
+    weight_update_coordinator = create_weight_update_coordinator(args)
+    if weight_update_coordinator is not None:
+        # A publish cut off by a cancel or its deadline keeps the engine lock, which dispose() below waits for.
+        disposer.add(inference_controller.abort_update_weights, weight_update_coordinator.close)
+    coordinator_kwargs = {"coordinator": weight_update_coordinator} if weight_update_coordinator is not None else {}
     maybe_start_mini_ft_controller(args)
 
     # always update weight first so that sglang has the loaded weights from training.
     pending_weight_update: PendingWeightUpdate | None = await start_update_weights(
-        args, actor_model, rollout_executor, inference_controller
+        args, actor_model, rollout_executor, inference_controller, **coordinator_kwargs
     )
     if pending_weight_update is not None:
         await pending_weight_update.settle()
@@ -99,15 +146,60 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     # on every exit path the outstanding release lands before the executor's final audit and disposal
     disposer.add(settle_release)
 
-    async def settle_weight_update() -> None:
-        nonlocal pending_weight_update
-        if pending_weight_update is not None:
-            pending = pending_weight_update
-            try:
-                await pending.settle()
-            finally:
-                if pending_weight_update is pending and pending.done:
-                    pending_weight_update = None
+    pending_start_s = 0.0
+    pending_try_get_s = 0.0
+    pending_try_get_hit: bool | None = None
+    deferred_prepare_rollout_id: int | None = None
+    try_get_attempts = 0
+    try_get_hits = 0
+
+    async def settle_weight_update(*, resume_rollout: bool = True) -> None:
+        nonlocal pending_weight_update, pending_start_s, pending_try_get_s
+        nonlocal pending_try_get_hit, deferred_prepare_rollout_id
+        if pending_weight_update is None:
+            if deferred_prepare_rollout_id is not None:
+                prepare_id, deferred_prepare_rollout_id = deferred_prepare_rollout_id, None
+                if resume_rollout:
+                    await inference_controller.prepare_rollout(prepare_id)
+            return
+        pending = pending_weight_update
+        start_s = pending_start_s
+        try_get_s = pending_try_get_s
+        try_get_hit = pending_try_get_hit
+        t_settle0 = time.perf_counter()
+        try:
+            transfer_metrics = await pending.settle()
+        except BaseException:
+            if pending_weight_update is pending and pending.done:
+                pending_weight_update = None
+                pending_start_s = 0.0
+                pending_try_get_s = 0.0
+                pending_try_get_hit = None
+                deferred_prepare_rollout_id = None
+            raise
+        settle_wait_s = time.perf_counter() - t_settle0
+        settled_here = pending_weight_update is pending and pending.done
+        if settled_here:
+            pending_weight_update = None
+            pending_start_s = 0.0
+            pending_try_get_s = 0.0
+            pending_try_get_hit = None
+        if settled_here and pending.rollout_id is not None:
+            _log_background_weight_update_metrics(
+                args,
+                pending_rollout_id=pending.rollout_id,
+                start_s=start_s,
+                try_get_s=try_get_s,
+                settle_wait_s=settle_wait_s,
+                try_get_hit=try_get_hit,
+                try_get_hits=try_get_hits,
+                try_get_attempts=try_get_attempts,
+                transfer_metrics=transfer_metrics,
+            )
+        if settled_here and deferred_prepare_rollout_id is not None:
+            prepare_id, deferred_prepare_rollout_id = deferred_prepare_rollout_id, None
+            if resume_rollout:
+                await inference_controller.prepare_rollout(prepare_id)
 
     async def save_training_model(model, rollout_id, force_sync, save_subdir):
         if args.use_critic and args.offload_train:
@@ -142,7 +234,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
     async def settle_weight_update_on_exit(succeeded: bool) -> None:
         try:
-            await settle_weight_update()
+            await settle_weight_update(resume_rollout=False)
         except Exception:
             if succeeded:
                 raise
@@ -177,6 +269,11 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         on_update_cadence = (rollout_id + 1) % args.update_weights_interval == 0
         # the last rollout can export engine weights off the update cadence
         weight_update_due = on_update_cadence or checkpointer.exports_engine_weights(rollout_id)
+        eval_due = should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout)
+        debug_exit_due = (
+            args.debug_exit_after_rollout is not None
+            and (rollout_id - args.start_rollout_id + 1) >= args.debug_exit_after_rollout
+        )
 
         # A fully-async producer keeps generating without a pending get(). When
         # weights will change, defer the next drain so it uses the new version.
@@ -185,8 +282,10 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         # step N saves cleanly without waiting on or failing inside N+1.
         defer_next_for_save = not args.fully_async and has_next_rollout and checkpointer.scheduled_save_due(rollout_id)
         # Never settle a pending background weight update concurrently with actor_model.train().
+        # Guard with ``not defer_next_drain`` so a fully-async step due to update weights does not
+        # launch prepare_and_generate(rollout_id + 1) both after train and after start_update_weights.
         defer_next_for_pending_weight_update = (
-            not args.fully_async and has_next_rollout and pending_weight_update is not None
+            has_next_rollout and pending_weight_update is not None and not defer_next_drain
         )
         if args.colocate:
             await inference_controller.pause_generation(mode=args.pause_generation_mode)
@@ -243,6 +342,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_data_next_future = None
             await settle_weight_update()
             export_dir = await checkpointer.engine_weights_export_dir(rollout_id)
+            allow_overlap = not args.colocate and export_dir is None and args.custom_checkpointer_path is None
+            t_start0 = time.perf_counter()
             pending_weight_update = await start_update_weights(
                 args,
                 actor_model,
@@ -250,11 +351,39 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 inference_controller,
                 rollout_id=rollout_id,
                 export_dir=export_dir,
+                **(coordinator_kwargs | {"allow_overlap": allow_overlap} if coordinator_kwargs else {}),
             )
+            if pending_weight_update is not None:
+                pending_start_s = time.perf_counter() - t_start0
+                pending_try_get_s = 0.0
+                pending_try_get_hit = None
             if args.colocate or export_dir is not None or args.custom_checkpointer_path is not None:
                 await settle_weight_update()
             if defer_next_drain and not args.colocate:
-                rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
+                next_rollout_id = rollout_id + 1
+                prefetched_pack = None
+                if pending_weight_update is not None and not eval_due and not debug_exit_due:
+                    try_get_attempts += 1
+                    t_try_get0 = time.perf_counter()
+                    prefetched_pack = await rollout_executor.try_get(
+                        next_rollout_id,
+                        weight_version=pending_weight_update.weight_version,
+                    )
+                    pending_try_get_s = time.perf_counter() - t_try_get0
+                    hit = prefetched_pack is not None
+                    pending_try_get_hit = hit
+                    if hit:
+                        try_get_hits += 1
+                if prefetched_pack is not None:
+                    # prepare_rollout acquires inference_controller's context_lock, so restore it right
+                    # after this pending update settles.
+                    deferred_prepare_rollout_id = next_rollout_id
+                    rollout_data_curr_ref = prefetched_pack
+                    rollout_data_next_future = None
+                else:
+                    if pending_weight_update is not None:
+                        await settle_weight_update()
+                    rollout_data_next_future = await eager_create_task(prepare_and_generate(next_rollout_id))
         if args.colocate:
             if args.offload_rollout:
                 await inference_controller.onload_kv()
@@ -264,15 +393,12 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         if weight_update_due:
             await checkpointer.after_update_weights(rollout_id)
 
-        if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout):
+        if eval_due:
             await settle_weight_update()
             await inference_controller.prepare_eval()
             await eval_dispatcher.dispatch(rollout_id, force=rollout_id == args.num_rollout - 1)
 
-        if (
-            args.debug_exit_after_rollout is not None
-            and (rollout_id - args.start_rollout_id + 1) >= args.debug_exit_after_rollout
-        ):
+        if debug_exit_due:
             logger.info(
                 "debug_exit_after_rollout=%d reached at rollout_id=%d, exiting",
                 args.debug_exit_after_rollout,

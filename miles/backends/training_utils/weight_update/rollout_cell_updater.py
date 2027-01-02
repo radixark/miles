@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from argparse import Namespace
 from collections.abc import Coroutine, Sequence
 from concurrent.futures import Future
@@ -12,10 +13,13 @@ logger = logging.getLogger(__name__)
 
 
 class _RolloutCellUpdater:
-    def __init__(self, args: Namespace, cell_id: str, api_client: SGLangApiClient) -> None:
+    def __init__(
+        self, args: Namespace, cell_id: str, api_client: SGLangApiClient, *, deadline: float | None = None
+    ) -> None:
         self._args = args
         self.cell_id = cell_id
         self._api_client = api_client
+        self._deadline = deadline
         self._error: BaseException | None = None
 
     @property
@@ -42,17 +46,35 @@ class _RolloutCellUpdater:
         )  # config-access-exempt: attribute selected at runtime from name
 
     async def _run_guarded(self, request: Coroutine[Any, Any, Any]) -> object | None:
+        timeout = self._args.update_weight_engine_request_timeout
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                request.close()
+                raise TimeoutError(
+                    f"weight-update deadline exceeded before calling RPC on rollout cell {self.cell_id}"
+                )
+            timeout = min(timeout, remaining)
         try:
-            return await asyncio.wait_for(request, timeout=self._args.update_weight_engine_request_timeout)
+            return await asyncio.wait_for(request, timeout=timeout)
+        except TimeoutError as error:
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                raise
+            self.mark_errored(error)
+            return None
         except Exception as error:
             self.mark_errored(error)
             return None
 
 
 def create_rollout_cell_updaters(
-    args: Namespace, rollout_engines: Sequence[SGLangApiClient], engine_cell_ids: Sequence[str]
+    args: Namespace,
+    rollout_engines: Sequence[SGLangApiClient],
+    engine_cell_ids: Sequence[str],
+    *,
+    deadline: float | None = None,
 ) -> dict[str, _RolloutCellUpdater]:
     return {
-        cell_id: _RolloutCellUpdater(args=args, cell_id=cell_id, api_client=api_client)
+        cell_id: _RolloutCellUpdater(args=args, cell_id=cell_id, api_client=api_client, deadline=deadline)
         for api_client, cell_id in zip(rollout_engines, engine_cell_ids, strict=True)
     }

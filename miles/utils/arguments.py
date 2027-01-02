@@ -2102,6 +2102,18 @@ def miles_validate_args(args):
             f"{protocol_class.__name__} overrides validate_model_config, which is only called by "
             f"the torchtitan backend, not {args.train_backend!r}."
         )
+    if protocol_class.create_coordinator.__func__ is not WeightTransferProtocol.create_coordinator.__func__:
+        assert args.train_backend in {"fsdp", "torchtitan"}, (
+            f"{protocol_class.__name__} overrides create_coordinator, which is only supported by "
+            f"torch_native backends (fsdp, torchtitan), not {args.train_backend!r}."
+        )
+        assert not protocol_class.supports_partial_target, (
+            f"{protocol_class.__name__} cannot combine create_coordinator with supports_partial_target: "
+            "coordinated weight updates cannot be merged across trainer cells."
+        )
+        assert (
+            not protocol_class.supports_receiver_pools
+        ), f"{protocol_class.__name__} cannot combine create_coordinator with supports_receiver_pools."
 
     if args.colocate:
         if args.offload_train is None:

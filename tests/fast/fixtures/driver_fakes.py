@@ -53,7 +53,10 @@ class FakeRolloutExecutor:
         self.generation_gates: dict[int, asyncio.Event] = {}
         self.generation_errors: list[BaseException | None] = []
         self.generation_packs: list[RolloutDataPack] = []
+        self.try_get_results: list[RolloutDataPack | None] = []
+        self.try_get_calls: list[tuple[int, int | None]] = []
         self.get = FakeRemoteMethod(self._get)
+        self.try_get = FakeRemoteMethod(self._try_get)
         self.eval = FakeRemoteMethod(self._eval)
         self.save = FakeRemoteMethod(self._save)
         self.report_eval_skip = FakeRemoteMethod(self._report_eval_skip)
@@ -69,6 +72,15 @@ class FakeRolloutExecutor:
             raise error
         pack = self.generation_packs.pop(0) if self.generation_packs else RolloutDataPack()
         self.events.append(f"generate_done:{rollout_id}")
+        return pack
+
+    async def _try_get(
+        self, rollout_id: int, trainer_model_id: str | None = None, *, weight_version: int | None = None
+    ) -> RolloutDataPack | None:
+        del trainer_model_id
+        self.try_get_calls.append((rollout_id, weight_version))
+        pack = self.try_get_results.pop(0) if self.try_get_results else None
+        self.events.append(f"try_get_hit:{rollout_id}" if pack is not None else f"try_get_miss:{rollout_id}")
         return pack
 
     async def _eval(self, rollout_id: int, **_kwargs: Any) -> None:
@@ -103,6 +115,9 @@ class FakeInferenceController:
 
     async def prepare_eval(self) -> None:
         self.events.append("prepare_eval")
+
+    async def abort_update_weights(self) -> None:
+        self.events.append("abort_update_weights")
 
     async def check_weights(self, **kwargs: Any) -> None:
         self.check_weights_calls.append(kwargs)

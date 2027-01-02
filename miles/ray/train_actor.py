@@ -20,6 +20,7 @@ from miles.backends.training_utils.data.token_space_media_process import (
 )
 from miles.backends.training_utils.types import TrainStepOutput
 from miles.backends.training_utils.weight_update.protocol import (
+    WeightUpdatePublishResult,
     get_weight_transfer_protocol_class,
     resolve_weight_transfer_protocol_args,
 )
@@ -70,6 +71,7 @@ class WeightUpdateOutput:
     debug_weight_update_id: str | None = None
     published_receipt: object | None = None
     pending_weight_update: bool = False
+    pending_publish_payload: object | None = None
 
     @classmethod
     def merge(cls, outputs: list["WeightUpdateOutput"]) -> "WeightUpdateOutput":
@@ -82,7 +84,7 @@ class WeightUpdateOutput:
             set(failed_cell_ids)
         ), f"a cell failed under more than one trainer cell: {failed_cell_ids}"
         assert not any(
-            output.pending_weight_update for output in outputs
+            output.pending_weight_update or output.pending_publish_payload is not None for output in outputs
         ), "cannot merge pending background weight updates across trainer cells"
         [weight_version] = weight_versions or {None}
         published_receipt = (
@@ -394,10 +396,15 @@ class TrainRayActor(NodeProbeMixin):
             return None
         return self.weight_updater.finalize_weights_export(export_dir, wait=wait)
 
-    def wait_pending_weight_update(self) -> None:
+    def wait_pending_weight_update(
+        self, publish_result: WeightUpdatePublishResult | None = None
+    ) -> dict[str, float] | None:
         """Block until any background weight transfer settles and surface its errors."""
-        if self.weight_updater is not None:
-            self.weight_updater.wait_pending_sync()
+        if self.weight_updater is None:
+            return
+        if publish_result is not None:
+            raise NotImplementedError(f"{type(self).__name__} does not support coordinated weight updates")
+        self.weight_updater.wait_pending_sync()
 
     @abc.abstractmethod
     def _get_parallel_config(self):

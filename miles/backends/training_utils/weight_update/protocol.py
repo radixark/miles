@@ -3,6 +3,8 @@
 from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
@@ -24,6 +26,62 @@ if TYPE_CHECKING:
     from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
     from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
     from miles.backends.training_utils.weight_update.weights_export import EngineWeightsWriter
+    from miles.ray.rollout.inference_controller import UpdatableEngines
+
+
+class WeightUpdatePublishStatus(str, Enum):
+    """Outcome reported by an orchestrator-owned ``WeightUpdateCoordinator`` to trainer ranks."""
+
+    SUCCEEDED = "succeeded"
+    # Publication failed and no in-flight transfer still reads staged buffers; trainer may unbind without committing.
+    FAILED = "failed"
+    # Publication timed out or was cancelled with unknown in-flight transfer state; trainer must keep buffers/poison.
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class WeightUpdatePublishResult:
+    """Result of an orchestrator-coordinated publish passed back via ``wait_pending_weight_update``."""
+
+    status: WeightUpdatePublishStatus = WeightUpdatePublishStatus.SUCCEEDED
+    failed_cell_ids: tuple[str, ...] = ()
+    metrics: tuple[tuple[str, float], ...] = ()
+    # Seconds the trainers waited for a foreground publish, which perf/update_weights_time must still include.
+    trainer_wait_s: float = field(default=0.0, compare=False)
+
+
+class WeightUpdateCoordinator(ABC):
+    """Optional orchestrator-owned control plane paired with a ``WeightTransferProtocol``."""
+
+    @abstractmethod
+    def prepare_attempt_context(self, info: "UpdatableEngines", *, allow_overlap: bool) -> object:
+        """Return an opaque, wire-serializable context forwarded to trainer ranks for the upcoming sync."""
+
+    def can_publish_in_background(self, staged_payload: object) -> bool:
+        """Return whether the orchestrator may return before ``publish`` finishes for ``staged_payload``."""
+        return False
+
+    @abstractmethod
+    async def publish(
+        self,
+        info: "UpdatableEngines",
+        staged_payload: object,
+        *,
+        weight_version: int,
+        timeout_s: float | None = None,
+    ) -> WeightUpdatePublishResult:
+        """Publish weights staged by trainer ranks to ``info`` and return the per-cell outcome."""
+
+    @property
+    def in_flight(self) -> bool:
+        return False
+
+    @property
+    def poisoned(self) -> bool:
+        return False
+
+    def close(self) -> None:  # noqa: B027 — optional hook
+        """Release any resources owned by this coordinator (idempotent)."""
 
 
 class WeightTransferProtocol(ABC):
@@ -81,12 +139,28 @@ class WeightTransferProtocol(ABC):
     def validate_model_config(cls, args: Namespace, model_config: object) -> None:
         """Optional backend-specific model compatibility check run before training starts."""
 
+    @classmethod
+    def create_coordinator(cls, args: Namespace) -> WeightUpdateCoordinator | None:
+        """Return an orchestrator-owned coordinator for this protocol, or ``None`` if trainer-driven."""
+        return None
+
     @property
     def has_pending_sync(self) -> bool:
         return False
 
+    def set_attempt_context(self, context: object) -> None:  # noqa: B027 — optional hook
+        """Receive the opaque context produced by ``WeightUpdateCoordinator.prepare_attempt_context``."""
+
+    def pop_pending_publish_payload(self) -> object | None:
+        """Return and clear the opaque, wire-serializable payload for ``WeightUpdateCoordinator.publish``."""
+        return None
+
     def wait_pending_sync(self) -> None:  # noqa: B027 — optional hook
         """Wait for any background weight transfer started by this protocol."""
+
+    def complete_coordinated_sync(self, publish_result: WeightUpdatePublishResult) -> dict[str, float] | None:
+        """Finalize staging. Rank 0 may return timings to log with this background publish."""
+        self.wait_pending_sync()
 
     def iteration_options(self, iterator: "HfWeightIteratorBase", *, exporting: bool) -> dict[str, bool]:
         """Extra HF iterator options for this round. By default every base tensor participates."""
@@ -181,3 +255,11 @@ def resolve_weight_transfer_protocol_args(args: Namespace) -> Namespace:
 def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
     protocol_class = get_weight_transfer_protocol_class(args)
     return protocol_class(resolve_weight_transfer_protocol_args(args))
+
+
+def create_weight_update_coordinator(args: Namespace) -> WeightUpdateCoordinator | None:
+    """Instantiate the protocol's orchestrator coordinator when both training and rollout are active."""
+    if args.debug_train_only or args.debug_rollout_only:
+        return None
+    protocol_class = get_weight_transfer_protocol_class(args)
+    return protocol_class.create_coordinator(resolve_weight_transfer_protocol_args(args))

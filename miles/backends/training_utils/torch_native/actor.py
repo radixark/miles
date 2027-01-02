@@ -42,6 +42,7 @@ from miles.backends.training_utils.replay import routing_replay
 from miles.backends.training_utils.torch_native.offload import move_train_state
 from miles.backends.training_utils.torch_native.step_runner import StepRunner
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
+from miles.backends.training_utils.weight_update.protocol import WeightUpdatePublishResult, WeightUpdatePublishStatus
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.rollout.train_data_conversion import process_rollout_data_shard
@@ -94,7 +95,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
     # the most samples one microbatch may pack; a backend whose step holds a fixed number of sequences sets it
     max_samples_per_microbatch: int | None = None
     _pending_save: PendingSave | None = None
-    _pending_verify_version: tuple[Sequence, int] | None = None
+    _pending_verify_version: tuple[Sequence, Sequence[str], int] | None = None
     _pending_update: tuple[int, object | None] | None = None
     _pending_update_error: BaseException | None = None
 
@@ -196,7 +197,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
         pending.publish()
         return True
 
-    def wait_pending_weight_update(self) -> None:
+    def wait_pending_weight_update(
+        self, publish_result: WeightUpdatePublishResult | None = None
+    ) -> dict[str, float] | None:
         if self.weight_updater is None:
             return
         if self._pending_update_error is not None:
@@ -204,14 +207,30 @@ class TorchNativeTrainRayActor(TrainRayActor):
             raise error
         pending_verify, self._pending_verify_version = self._pending_verify_version, None
         pending_update, self._pending_update = self._pending_update, None
-        self.weight_updater.wait_pending_sync()
+        stage_metrics = None
+        if publish_result is None:
+            self.weight_updater.wait_pending_sync()
+        else:
+            stage_metrics = self.weight_updater.complete_coordinated_sync(publish_result)
+            if publish_result.trainer_wait_s:
+                Timer().add("update_weights", publish_result.trainer_wait_s)
+            if publish_result.status is not WeightUpdatePublishStatus.SUCCEEDED:
+                return
         if pending_verify is not None and self.args.ci_test:
-            rollout_engines, weight_version = pending_verify
+            rollout_engines, engine_cell_ids, weight_version = pending_verify
+            if publish_result is not None and publish_result.failed_cell_ids:
+                failed = set(publish_result.failed_cell_ids)
+                rollout_engines = [
+                    engine
+                    for engine, cell_id in zip(rollout_engines, engine_cell_ids, strict=True)
+                    if cell_id not in failed
+                ]
             self.weight_updater.verify_engine_version(rollout_engines, weight_version=weight_version)
         if pending_update is not None:
             pending_version, pending_receipt = pending_update
             self._published_weight_version = pending_version
             self.weight_updater.protocol.record_candidate_receipt(pending_receipt)
+        return stage_metrics
 
     @timer
     def sleep(self) -> None:
@@ -484,7 +503,10 @@ class TorchNativeTrainRayActor(TrainRayActor):
             return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
         self.wait_pending_weight_update()
         self.weight_updater.reconnect_if_needed(info)
-        self.weight_updater.protocol.prepare_attempt(
+        protocol = self.weight_updater.protocol
+        if info.attempt_context is not None:
+            protocol.set_attempt_context(info.attempt_context)
+        protocol.prepare_attempt(
             published_receipt=info.published_protocol_receipt,
             snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
         )
@@ -495,15 +517,19 @@ class TorchNativeTrainRayActor(TrainRayActor):
             weight_version=version + 1, export_dir=export_dir, kv_offloaded_cell_ids=info.kv_offloaded_cell_ids
         )
         has_pending_sync = self.weight_updater.has_pending_sync
+        pending_publish_payload = protocol.pop_pending_publish_payload()
+        if pending_publish_payload is not None:
+            assert (
+                has_pending_sync
+            ), f"{type(protocol).__name__} returned pending_publish_payload without has_pending_sync=True."
         if has_pending_sync:
-            protocol = self.weight_updater.protocol
             assert protocol.supports_background_sync, (
                 f"{type(protocol).__name__} returned has_pending_sync=True without declaring "
                 "supports_background_sync=True."
             )
         if updated:
             version += 1
-            published_receipt = self.weight_updater.protocol.make_receipt(
+            published_receipt = protocol.make_receipt(
                 attempt_id=debug_weight_update_id,
                 weight_version=version,
                 snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
@@ -515,12 +541,12 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
         if self.args.ci_test and version > 0:
             if has_pending_sync:
-                self._pending_verify_version = (info.rollout_engines, version)
+                self._pending_verify_version = (info.rollout_engines, info.engine_cell_ids, version)
             else:
                 self.weight_updater.verify_engine_version(info.rollout_engines, weight_version=version)
         if updated and not has_pending_sync:
             self._published_weight_version = version
-            self.weight_updater.protocol.record_candidate_receipt(published_receipt)
+            protocol.record_candidate_receipt(published_receipt)
         # only a colocated engine, which onloads its KV cache next, needs the memory the sync left cached
         if self.args.colocate:
             clear_memory()
@@ -529,6 +555,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             failed_cell_ids=(),
             published_receipt=published_receipt,
             pending_weight_update=has_pending_sync,
+            pending_publish_payload=pending_publish_payload,
         )
 
 

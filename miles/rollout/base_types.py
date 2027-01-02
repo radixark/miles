@@ -102,6 +102,10 @@ class BaseRolloutFn(abc.ABC):
     def __call__(self, input: RolloutFnInput) -> RolloutFnOutput:
         raise NotImplementedError
 
+    async def try_get(self, input: RolloutFnTrainInput) -> RolloutFnTrainOutput | None:
+        """Return a ready training batch without waiting or mutating state on a miss."""
+        return None
+
     def save(self, directory: Path) -> None:
         return None
 

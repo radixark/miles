@@ -54,14 +54,17 @@ class TestPublishedWeightVersionResume:
         resumed._restore_published_weight_version(start_rollout_id=10)
         resumed.weight_updater = MagicMock()
         resumed.weight_updater.has_pending_sync = False
+        resumed.weight_updater.protocol.pop_pending_publish_payload.return_value = None
         resumed.weight_updater.update_weights.return_value = True
         output = TorchNativeTrainRayActor.update_weights.__wrapped__(
             resumed,
             SimpleNamespace(
                 rollout_engines=[],
+                engine_cell_ids=[],
                 kv_offloaded_cell_ids=frozenset({"cell-0"}),
                 snapshot_cell_id_to_hashes={},
                 published_protocol_receipt=None,
+                attempt_context=None,
             ),
             debug_weight_update_id="update-1",
             rollout_id=None,

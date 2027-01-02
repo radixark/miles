@@ -4,6 +4,7 @@ from argparse import Namespace
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -930,3 +931,185 @@ class TestRolloutCheckpointDir:
     def test_every_rollout_gets_its_own_directory(self, tmp_path: Path) -> None:
         """The rollout id names the directory, so two checkpoints never share one."""
         assert compute_rollout_checkpoint_dir(tmp_path, rollout_id=3) == tmp_path / "rollout" / "3"
+
+
+class TestRolloutExecutorTryGet:
+    @staticmethod
+    def _configure(executor: RolloutExecutor, *, args: Namespace, rollout_fn: BaseRolloutFn) -> None:
+        executor.args = args
+        executor.use_legacy_rollout_v1 = False
+        executor.generate_rollout = rollout_fn
+        executor.eval_generate_rollout = rollout_fn
+        executor._rollouts_since_publish_of_model_id = defaultdict(int)
+        executor._weight_versions_of_model_id = {None: 3}
+        executor._metric_checker = None
+        executor.custom_convert_samples_to_train_data_func = None
+        executor.custom_reward_post_process_func = None
+        executor._train_parallel_configs_of_model_id = {None: None}
+
+    @pytest.mark.parametrize("get_batch", [RolloutExecutor.get, RolloutExecutor.try_get])
+    async def test_rollout_time_includes_sample_reporting_and_debug_dump(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, get_batch
+    ) -> None:
+        now = 100.0
+
+        class _ReadyRolloutFn(BaseRolloutFn):
+            async def __call__(self, input: RolloutFnTrainInput) -> RolloutFnTrainOutput:
+                nonlocal now
+                now += 5.0
+                return RolloutFnTrainOutput(samples=[[Sample(index=9)]])
+
+            try_get = __call__
+
+        def spend_one_second(*args, **kwargs) -> None:
+            nonlocal now
+            now += 1.0
+
+        executor = _make_executor(tmp_path, _CountingRolloutFn())
+        args = _make_runtime_args(starts_inference_engines=False, debug_skip_weight_update=True)
+        self._configure(
+            executor, args=args, rollout_fn=_ReadyRolloutFn(RolloutFnConstructorInput(args, executor.data_source))
+        )
+        log = Mock()
+        monkeypatch.setattr(rollout_executor_module, "time", Namespace(time=lambda: now))
+        monkeypatch.setattr(rollout_executor_module, "report_rollout_samples", spend_one_second)
+        monkeypatch.setattr(rollout_executor_module, "save_debug_rollout_data", spend_one_second)
+        monkeypatch.setattr(rollout_executor_module, "log_rollout_data", log)
+        monkeypatch.setattr(executor, "_pack_rollout_data", AsyncMock())
+
+        await get_batch(executor, rollout_id=5)
+
+        log.assert_called_once()
+        assert log.call_args.args[4] == 7.0  # 5s generating, 1s reporting, 1s dumping
+
+    async def test_miss_skips_controller_refresh_and_leaves_state_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _MissRolloutFn(BaseRolloutFn):
+            def __call__(self, input):
+                raise AssertionError("try_get must not call __call__")
+
+            async def try_get(self, input: RolloutFnTrainInput) -> RolloutFnTrainOutput | None:
+                return None
+
+        executor = _make_executor(tmp_path, _CountingRolloutFn())
+        args = _make_runtime_args(load=str(tmp_path), save=str(tmp_path), starts_inference_engines=True)
+        self._configure(
+            executor, args=args, rollout_fn=_MissRolloutFn(RolloutFnConstructorInput(args, executor.data_source))
+        )
+        executor.last_get_rollout_id_of_model_id = {None: 4}
+        executor._unreleased_store_refs = {4: {}}
+        executor._rollouts_since_publish_of_model_id[None] = 1
+
+        async def fail_refresh() -> None:
+            raise AssertionError("try_get must not acquire inference_controller lock via refresh")
+
+        ownership_checks = 0
+
+        def count_ownership(*, args: Any) -> None:
+            nonlocal ownership_checks
+            ownership_checks += 1
+
+        monkeypatch.setattr(executor, "_refresh_inference_runtime_mut_state", fail_refresh)
+        monkeypatch.setattr(rollout_executor_module.event_analyzer, "run_sample_ownership_analysis", count_ownership)
+
+        assert await executor.try_get(rollout_id=5, weight_version=4) is None
+        assert executor.last_get_rollout_id_of_model_id == {None: 4}
+        assert executor._unreleased_store_refs == {4: {}}
+        assert executor._rollouts_since_publish_of_model_id[None] == 1
+        assert executor._weight_versions_of_model_id == {None: 3}
+        assert ownership_checks == 0
+
+    async def test_hit_uses_target_weight_version_without_mutating_committed_version(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen_inputs: list[RolloutFnTrainInput] = []
+
+        class _HitRolloutFn(BaseRolloutFn):
+            def __call__(self, input):
+                raise AssertionError("try_get must not call __call__")
+
+            async def try_get(self, input: RolloutFnTrainInput) -> RolloutFnTrainOutput | None:
+                seen_inputs.append(input)
+                return RolloutFnTrainOutput(samples=[[Sample(index=9, response="ok", response_length=1)]], metrics={})
+
+        executor = _make_executor(tmp_path, _CountingRolloutFn())
+        args = _make_runtime_args(
+            load=str(tmp_path),
+            save=str(tmp_path),
+            starts_inference_engines=True,
+            debug_skip_weight_update=True,
+        )
+        self._configure(
+            executor, args=args, rollout_fn=_HitRolloutFn(RolloutFnConstructorInput(args, executor.data_source))
+        )
+
+        async def fail_refresh() -> None:
+            raise AssertionError("try_get must not refresh inference state")
+
+        monkeypatch.setattr(executor, "_refresh_inference_runtime_mut_state", fail_refresh)
+        monkeypatch.setattr(
+            rollout_executor_module.event_analyzer, "run_sample_ownership_analysis", lambda *, args: None
+        )
+        monkeypatch.setattr(
+            rollout_executor_module, "postprocess_rollout_data", lambda _a, groups, **_kw: ([groups[0][0]], {"m": 1})
+        )
+        monkeypatch.setattr(rollout_executor_module, "log_rollout_data", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            rollout_executor_module,
+            "convert_samples_to_train_data",
+            lambda _a, data, **_kw: {"sample_indices": [s.index for s in data]},
+        )
+        monkeypatch.setattr(rollout_executor_module, "split_train_data_by_dp", lambda *_a: [])
+        monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", _FakeObjectStore)
+
+        pack = await executor.try_get(rollout_id=5, weight_version=4)
+        assert pack is not None and pack.sample_indices == [9]
+        assert [(inp.rollout_id, inp.weight_version) for inp in seen_inputs] == [(5, 4)]
+        assert executor._weight_versions_of_model_id == {None: 3}
+        assert executor.last_get_rollout_id_of_model_id == {None: 5}
+        assert executor._rollouts_since_publish_of_model_id[None] == 1
+        assert 5 in executor._unreleased_store_refs
+
+    async def test_reuses_restored_snapshot_directly_and_returns_none_for_legacy_or_debug_data(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        saved = _make_executor(tmp_path, _CountingRolloutFn())
+        saved._output_snapshotter.capture(trainer_model_id=None, rollout_id=6, data=[Sample(index=12)], metadata={})
+        await saved.save(5)
+
+        restored = _make_executor(tmp_path, _CountingRolloutFn())
+        await restored.load(5, load=str(tmp_path))
+
+        class _NeverRolloutFn(BaseRolloutFn):
+            def __call__(self, input):
+                raise AssertionError("must not call __call__")
+
+            async def try_get(self, input: RolloutFnTrainInput) -> RolloutFnTrainOutput | None:
+                raise AssertionError("must not call rollout_fn.try_get on snapshot replay")
+
+        self._configure(
+            restored,
+            args=restored.args,
+            rollout_fn=_NeverRolloutFn(RolloutFnConstructorInput(restored.args, restored.data_source)),
+        )
+        monkeypatch.setattr(
+            rollout_executor_module.event_analyzer, "run_sample_ownership_analysis", lambda *, args: None
+        )
+        monkeypatch.setattr(
+            rollout_executor_module,
+            "convert_samples_to_train_data",
+            lambda _a, data, **_kw: {"sample_indices": [s.index for s in data]},
+        )
+        monkeypatch.setattr(rollout_executor_module, "split_train_data_by_dp", lambda *_a: [])
+        monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", _FakeObjectStore)
+
+        pack = await restored.try_get(rollout_id=6, weight_version=2)
+        assert pack is not None and pack.sample_indices == [12]
+        assert restored._rollouts_since_publish_of_model_id[None] == 0
+
+        restored.use_legacy_rollout_v1 = True
+        assert await restored.try_get(rollout_id=7, weight_version=2) is None
+        restored.use_legacy_rollout_v1 = False
+        restored.args = Namespace(**{**vars(restored.args), "load_debug_rollout_data": str(tmp_path)})
+        assert await restored.try_get(rollout_id=7, weight_version=2) is None
