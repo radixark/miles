@@ -2,16 +2,18 @@
 """CLI: run the multi-role TITO session-server verifier against a real model.
 
 Boots the miles rollout pipeline (sglang + miles-router) under
-``--debug-rollout-only`` and runs three rollout steps (see
+``--debug-rollout-only`` and runs four rollout steps (see
 ``miles.utils.test_utils.session_verify_agent``): the spec rollout probes every
 continuation the selected family's ``FixedTemplate`` continuation roles accept
-or refuse, the truncate rollout continues a reply cut by ``max_tokens``, and
-the normal rollout answers tool calls with tool messages and answers with user
-questions.  PASS iff no sample hits an HTTP error from the server-side prefix
-check, every probe gets the status the family declares, continued cut turns
-are closed by the family's closer, the per-sample mismatch gates hold, and few
-enough spec and truncate samples stop early because the model did not do what
-a step needs (``UNFINISHED_RATIO_THRESHOLD``).
+or refuse, the truncate rollout continues a reply cut by ``max_tokens``, the
+compaction rollout (session server v2 only) continues from a summary of the
+conversation, and the normal rollout answers tool calls with tool messages and
+answers with user questions.  PASS iff no sample hits an HTTP error from the
+server-side prefix check, every probe gets the status the family declares,
+continued cut turns are closed by the family's closer, every reply of a
+compaction session sits under the right tree node and is trained exactly once,
+the per-sample mismatch gates hold, and few enough sessions stop early because
+the model did not do what a step needs (``UNFINISHED_RATIO_THRESHOLD``).
 
 This script is a thin entrypoint over miles' canonical ``parse_args``: all
 flags are miles' canonical flags (``--rollout-num-gpus-per-engine`` instead of
@@ -171,10 +173,12 @@ def _runner_namespace(
     )
 
 
-def _print_rollout_table(tito_model: str, *, spec_trajectory: bool, allow_truncated_continuation: bool) -> None:
+def _print_rollout_table(
+    tito_model: str, *, spec_trajectory: bool, use_session_server: bool | str, allow_truncated_continuation: bool
+) -> None:
     fixed = fixed_template(tito_model)
     print("Rollout steps:")
-    for step, kind in enumerate(session_verify_kinds(spec_trajectory)):
+    for step, kind in enumerate(session_verify_kinds(spec_trajectory, use_session_server=use_session_server)):
         print(f"  {step}. {kind}")
     print()
     print(f"Roles after a tool call:     {sorted(fixed.roles_after_tool_call)}")
@@ -219,6 +223,7 @@ def main() -> int:
     _print_rollout_table(
         args.tito_model,
         spec_trajectory=args.session_verify_spec_trajectory,
+        use_session_server=args.use_session_server,
         allow_truncated_continuation=args.allow_truncated_continuation,
     )
 

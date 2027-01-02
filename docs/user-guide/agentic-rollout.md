@@ -393,7 +393,7 @@ python scripts/tools/verify_session_tito_tokenizer.py \
     --rollout-num-gpus-per-engine 1
 ```
 
-The GPU check runs three rollout steps:
+The GPU check runs four rollout steps, or three on session server v1:
 
 - **Spec rollout.** After a tool call, it appends each role the family can
   append; after a reply to a prompt that asks for no tool (sent with
@@ -403,7 +403,7 @@ The GPU check runs three rollout steps:
   accepts them. Accepted turns must show no special-token or non-assistant
   mismatch; assistant text is not checked. Some steps need the model to call
   the tool or to stop calling it; a sample whose model does not stops there,
-  and the run fails when too many spec samples stop early
+  and the run fails when too many spec sessions stop early
   (`UNFINISHED_RATIO_THRESHOLD`).
 - **Truncate rollout.** It generates one reply in full, regenerates it with
   `max_tokens` so that it stops inside its reasoning, a tool call or its
@@ -412,12 +412,21 @@ The GPU check runs three rollout steps:
   the family's closer, and every one of the three places must be covered;
   otherwise the continuation must get HTTP 409. A sample whose reply has
   nothing to cut there stops early and counts toward the same ratio.
+- **Compaction rollout.** Session server v2 only, because v1 refuses to go back
+  more than one turn. It summarizes the conversation and continues from the
+  summary, twice, with the sequence of requests Harbor's Terminus 2 sends: a
+  summary, questions from an empty context, answers in the old conversation, and
+  a new conversation that starts from them. The first time it replays the summary
+  without its reasoning, as Terminus 2 does. The second time it replays the
+  summary in full and first drops the last turn, as a harness does after a
+  context overflow. The server must put every reply under the right tree node,
+  and the session's samples must train each reply exactly once. A model that
+  replies without text where a step needs it counts toward the same ratio.
 - **Normal rollout.** It answers a tool call with `tool` messages and an answer
   with the next `user` question, the two continuations agents send most. Its
   mismatch rates are the ones CI tracks across runs.
 
-Pass `--no-session-verify-spec-trajectory` to run the normal rollout alone,
-without the spec and truncate rollouts.
+Pass `--no-session-verify-spec-trajectory` to run the normal rollout alone.
 
 ### Choose replay matching
 

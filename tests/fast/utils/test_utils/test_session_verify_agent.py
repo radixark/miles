@@ -692,6 +692,27 @@ def test_generate_journals_a_sample_whose_agent_raised(monkeypatch, tmp_path, ki
     assert "carries no agent metadata" in error_record["verification_error"]["message"]
 
 
+def test_generate_journals_a_normal_session_that_split_into_two_samples(monkeypatch, tmp_path):
+    metrics_path = tmp_path / "metrics.jsonl"
+    monkeypatch.setenv("MILES_SESSION_VERIFY_METRICS_PATH", str(metrics_path))
+
+    samples = [_verified_sample([]), _verified_sample([])]
+    samples[0].reward, samples[1].reward = 0.0, 1.0
+
+    async def fake_base_generate(input):
+        return GenerateFnOutput(samples=samples)
+
+    monkeypatch.setattr(session_verify_agent, "_base_generate", fake_base_generate)
+
+    asyncio.run(session_verify_agent.generate(_generate_input(SessionVerifyKind.NORMAL)))
+
+    # Different rewards would stop the run before the gate that reports the split.
+    assert [sample.reward for sample in samples] == [0.0, 0.0]
+    records = [json.loads(line) for line in metrics_path.read_text().splitlines()]
+    [error] = [r["verification_error"]["message"] for r in records if "verification_error" in r]
+    assert "a normal session split into 2 samples" in error
+
+
 def test_generate_raises_for_a_sample_without_agent_metadata_without_metrics_sidecar(monkeypatch):
     monkeypatch.delenv("MILES_SESSION_VERIFY_METRICS_PATH", raising=False)
 

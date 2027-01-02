@@ -3,7 +3,7 @@ from tests.ci.metric_history import register_ci_gate
 from tests.e2e.sglang.test_session_server_multi_role._common import ModelConfig, run_both_versions
 
 register_cuda_ci(
-    est_time=1500,
+    est_time=1600,
     suite="stage-c-2-gpu-h200",
     labels=["sglang"],
     hardware=["hopper", "blackwell"],
