@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+from miles.utils.chat_template_utils.tito_tokenizer.base import TITOTokenizer
 from miles.utils.chat_template_utils.tito_tokenizer.qwen import Qwen38SmallTITOTokenizer
 from miles.utils.chat_template_utils.token_seq_comparator import Mismatch, MismatchType, Segment, TokenSeqComparator
 from miles.utils.chat_template_utils.truncation import MarkerPair, TruncationGrammar
@@ -146,25 +147,5 @@ class Qwen4TITOTokenizer(Qwen38SmallTITOTokenizer):
         if effort is not None:
             request_args["chat_template_kwargs"].update(reasoning_effort=effort, enable_thinking=effort != "off")
 
-    def _tokenize_rendered_suffix(
-        self,
-        base_messages: list[dict[str, Any]],
-        appended_messages: list[dict[str, Any]],
-        *,
-        template_args: dict[str, Any] | None = None,
-        add_generation_prompt: bool = False,
-    ) -> list[int]:
-        # Diff the native encoder's IDs. Re-encoding a rendered string promotes
-        # literal tags in user and tool text to control IDs.
-        prefix = self.apply_chat_template(
-            base_messages, add_generation_prompt=False, tokenize=True, template_args=template_args
-        )
-        full = self.apply_chat_template(
-            base_messages + appended_messages,
-            add_generation_prompt=add_generation_prompt,
-            tokenize=True,
-            template_args=template_args,
-        )
-        if full[: len(prefix)] != prefix:
-            raise ValueError("Qwen4 rendered token suffix is not append-only")
-        return full[len(prefix) :]
+    # Re-encoding a rendered string promotes literal tags in user and tool text to control IDs.
+    _tokenize_rendered_suffix = TITOTokenizer._token_id_suffix
