@@ -315,12 +315,15 @@ def policy_loss_function(
 
     pg_loss = pg_loss_reducer(pg_loss)
     pg_clipfrac = sum_of_sample_mean(pg_clipfrac)
+    # Per-token values of the metrics that rejection thins out, to report over every token as well.
+    per_token_metrics = {"ppo_kl": ppo_kl}
     ppo_kl = sum_of_sample_mean(ppo_kl)
 
     entropy_loss = pg_loss.new_zeros(())
     loss = pg_loss
     if calculate_entropy:
-        entropy_loss = sum_of_sample_mean(torch.where(active_tokens, entropy, 0.0))
+        per_token_metrics["entropy_loss"] = torch.where(active_tokens, entropy, 0.0)
+        entropy_loss = sum_of_sample_mean(per_token_metrics["entropy_loss"])
         if args.entropy_coef != 0:
             loss = pg_loss - args.entropy_coef * entropy_loss
         else:
@@ -342,6 +345,7 @@ def policy_loss_function(
             torch.nan_to_num(kl, nan=0.0, posinf=0.0, neginf=0.0),
             kl.new_zeros(()),
         )
+        per_token_metrics["kl_loss"] = kl
         kl_loss = sum_of_sample_mean(kl)
 
         if args.kl_loss_coef != 0:
@@ -365,6 +369,7 @@ def policy_loss_function(
             torch.nan_to_num(abs_diff, nan=0.0, posinf=0.0, neginf=0.0),
             abs_diff.new_zeros(()),
         )
+        per_token_metrics["train_rollout_logprob_abs_diff"] = abs_diff
         train_rollout_logprob_abs_diff = sum_of_sample_mean(abs_diff)
 
         # KL(rollout || train) at sampled tokens via Schulman k3 with per-token clamp [-10, 10]
@@ -397,6 +402,10 @@ def policy_loss_function(
         # Aggregate mismatch/TIS/RS related metrics with the *pre-RS* masks.
         # See comment above where `sum_of_sample_mean_for_mismatch_metrics` is defined.
         reported_loss["ois"] = sum_of_sample_mean_for_mismatch_metrics(ois).clone().detach()
+        if args.custom_tis_function_path is not None:
+            # Only a custom function rejects tokens. The rejected ones hold the difference to the metric itself.
+            for name, per_token in per_token_metrics.items():
+                reported_loss[f"{name}/pre_rejection"] = sum_of_sample_mean_for_mismatch_metrics(per_token.detach())
         # Assume all metrics are already cloned and detached
         for metric_key, metric_value in tis_metrics.items():
             key_name = f"{metric_key}"

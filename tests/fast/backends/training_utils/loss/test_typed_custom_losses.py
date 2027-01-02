@@ -12,6 +12,7 @@ from tests.fast.backends.training_utils.loss.loss_test_utils import (
 from tests.fast.backends.training_utils.loss.test_training_logprob_reuse import process_group
 from tests.fast.fixtures.hook_consumer_fixtures import _hook
 
+from miles.backends.training_utils.data.context_parallel import get_sum_of_sample_mean
 from miles.backends.training_utils.loss import objective
 from miles.backends.training_utils.loss.hub.losses import policy_loss_function
 from miles.utils.args.custom_view import ImmutableNamespace
@@ -92,3 +93,30 @@ class TestTypedCustomLoss:
 
         with function_registry.temporary(hook.path, custom_tis), pytest.raises(HookReached):
             policy_loss_function(args, batch, inputs["policy_logits"], lambda tensor: tensor.mean())
+
+    def test_metrics_cover_the_tokens_that_a_custom_tis_function_rejects(self, process_group: None) -> None:
+        """A rejected token leaves the metric itself, which then falls with the rejection rate."""
+        make_parallel_state()
+        hook = _hook()
+        args = make_args(custom_tis_function_path=hook, use_tis=True, true_on_policy_mode=False, use_kl_loss=True)
+        inputs = make_inputs(seed=29, batch_size=1, prompt_lens=[3], response_lens=[4], vocab_size=8, args=args)
+        names = ("ppo_kl", "entropy_loss", "kl_loss", "train_rollout_logprob_abs_diff")
+
+        def run(rejected: int) -> dict[str, torch.Tensor]:
+            batch = make_batch(inputs, "policy_loss")
+            layout_mean = get_sum_of_sample_mean([7], [4], batch["loss_masks"], denominators=torch.tensor([4.0]))
+            batch["rollout_mask_sums"] = torch.tensor([4.0])
+
+            def custom_tis(*, pg_loss: torch.Tensor, loss_masks: list[torch.Tensor], **_kwargs: Any) -> Any:
+                mask = loss_masks[0].clone()
+                mask[:rejected] = 0
+                return pg_loss, [mask], {}
+
+            with function_registry.temporary(hook.path, custom_tis):
+                return policy_loss_function(args, batch, inputs["policy_logits"], layout_mean)[1]
+
+        kept, partly = run(rejected=0), run(rejected=2)
+
+        for name in names:
+            torch.testing.assert_close(partly[f"{name}/pre_rejection"], kept[name], msg=name)
+            assert not torch.allclose(partly[name], kept[name]), name

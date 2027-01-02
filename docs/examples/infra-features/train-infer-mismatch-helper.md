@@ -229,6 +229,7 @@ When using `--custom-tis-function-path` pointing to MIS implementation (e.g., `m
 | Metric Name | Description | Emitted when |
 |------------|-------------|--------------|
 | `ois` (miles, unprefixed) | On-policy importance sampling ratio: $\exp(\log \pi_{\text{train}} - \log \pi_{\text{old}})$ | `--use-tis` (Algorithm 2 only) |
+| `ppo_kl/pre_rejection`, `entropy_loss/pre_rejection`, `kl_loss/pre_rejection`, `train_rollout_logprob_abs_diff/pre_rejection` (miles, unprefixed) | The metric over every trained token. The metric itself leaves out rejected tokens, so it also falls when more tokens are rejected | `--custom-tis-function-path` is set |
 | `mis_tis_weight_before_bound` | Raw IS weights before any bounding: $\exp(\text{log-ratio})$ | `use_tis` |
 | `mis_tis_weight_after_bound` | IS weights after the `tis_mode` bounding | `use_tis` |
 | `mis_tis_truncate_fraction` | Fraction of weights truncated | `tis_mode: truncate` |
