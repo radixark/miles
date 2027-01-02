@@ -215,8 +215,26 @@ Useful for logging or analysis.
 
 ### `--rollout-data-postprocess-path`
 
-Runs after log probabilities have been computed but before training. Useful for
-updating loss masks based on per-token logprobs.
+Runs after log probabilities, advantages and returns have been computed but before
+training. Useful for updating loss masks based on per-token logprobs. Only the Megatron
+actor calls it; FSDP, TorchTitan and multi-LoRA training do not.
+
+```python
+def postprocess(args, rollout_id: int, rollout_data: dict) -> None:
+    ...
+```
+
+Every actor rank calls the hook with its own shard of the batch. Edit `rollout_data`
+in place; the return value is ignored. A hook that takes only `args` still works, but
+does not receive the batch.
+
+- `log_probs`, `advantages` and `returns` exist only on the last pipeline stage, and only
+  when the run computes them: `--disable-compute-advantages-and-returns` omits all three,
+  `--skip-actor-forward-only` omits `log_probs`.
+- Under context parallelism, `log_probs` holds the rank's local part of each response,
+  while `loss_masks` covers the whole response.
+- Changing `loss_masks` does not change what is already computed: the advantages, the
+  returns, and `rollout_mask_sums`, the denominators of the default per-rollout loss mean.
 
 ---
 

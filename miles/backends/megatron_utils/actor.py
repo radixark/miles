@@ -1,8 +1,10 @@
 import atexit
 import gc
+import inspect
 import logging
 import os
 import shutil
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 
 import torch
@@ -60,7 +62,7 @@ from miles.ray.specs.train import compute_trainer_pool_id
 from miles.ray.train_actor import TrainRayActor, WeightUpdateOutput
 from miles.utils import object_store
 from miles.utils.argparse_utils import inplace_modify_args
-from miles.utils.args.custom_view import compute_custom_function_config
+from miles.utils.args.custom_view import ImmutableNamespace, compute_custom_function_config
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.event_logger.logger import event_logger_context
@@ -939,7 +941,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
             if self.rollout_data_postprocess is not None:
                 fn_args = compute_custom_function_config(self.args, self.args.rollout_data_postprocess_path)
-                self.rollout_data_postprocess(fn_args)
+                _call_rollout_data_postprocess(self.rollout_data_postprocess, fn_args, rollout_id, rollout_data)
 
             log_rollout_data(rollout_id, self.args, rollout_data)
 
@@ -1260,6 +1262,18 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         if self.weight_updater is not None:
             self.weight_updater.mark_trainer_stale()
+
+
+def _call_rollout_data_postprocess(
+    hook: Callable[..., None], fn_args: ImmutableNamespace, rollout_id: int, rollout_data: RolloutBatch
+) -> None:
+    hook_args = (fn_args, rollout_id, rollout_data)
+    try:
+        inspect.signature(hook).bind(*hook_args)
+    except TypeError:
+        # Hooks written when the call passed only `args` must keep working.
+        hook_args = (fn_args,)
+    hook(*hook_args)
 
 
 def _materialize_critic_values(

@@ -221,8 +221,9 @@ class RolloutRelatedConfig(BaseConfig):
         CustomFunctionConfig | None,
         Arg(
             help=(
-                "The called after we have all the rollout data including log_probs. "
-                "It may be helpful for updating loss mask."
+                "Path to a function called before training, after any log-probs, advantages and returns are computed: "
+                "`def postprocess(args, rollout_id, rollout_data) -> None`. "
+                "It edits `rollout_data` in place, for example to update the loss masks. Megatron backend only."
             ),
         ),
     ] = None
