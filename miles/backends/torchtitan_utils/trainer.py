@@ -76,6 +76,8 @@ class TitanTrainer(Configurable):
         # --titan-params-on-device: fp32 params and grads stay on the device; the AdamW update runs on the host
         # (host_adamw.py)
         params_on_device: bool = False
+        # --titan-host-adamw-threads: intra-op threads for the host AdamW step; 0 keeps the process's own count
+        host_adamw_threads: int = 0
 
         def __post_init__(self) -> None:
             TrainingEngine.Config.__post_init__(self)
@@ -118,7 +120,7 @@ class TitanTrainer(Configurable):
             _compile_blocks(self.model_parts, backend=config.compile_backend)
         self.optimizers = self.engine.optim.optimizers
         if config.params_on_device:
-            install_host_adamw(self.engine.optim)
+            install_host_adamw(self.engine.optim, threads=config.host_adamw_threads)
         self.device = self.engine.device
         self.loss_fn = self.engine.loss_fn
 

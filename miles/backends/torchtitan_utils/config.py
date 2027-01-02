@@ -687,6 +687,7 @@ def build_trainer_config(
         compile_backend=compile_backend,
         true_on_policy=args.true_on_policy_mode,
         params_on_device=params_on_device,
+        host_adamw_threads=args.backend.titan_host_adamw_threads,
         output_dir=os.path.join(
             args.backend.save or tempfile.mkdtemp(prefix="miles-torchtitan-"), "torchtitan", dump_subdir
         ),

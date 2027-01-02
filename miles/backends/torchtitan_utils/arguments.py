@@ -45,6 +45,9 @@ class TorchtitanArgs(FSDPArgs):
     # with --optimizer-cpu-offload: fp32 params and grads stay on the device and only the AdamW update runs on the host,
     # one grad copy down and one param copy up per step (host_adamw.py); without it they live on the host too
     titan_params_on_device: bool = False
+    # with --titan-params-on-device: torch intra-op threads for the host AdamW step (set for the step, restored after);
+    # 0 keeps the trainer process's own count, which is 1 when Ray starts the actor with a fractional num_cpus
+    titan_host_adamw_threads: int = 0
 
 
 def build_torchtitan_parser(extra_args_provider=None):
@@ -135,6 +138,13 @@ def validate_torchtitan_args(args) -> None:
         )
     if args.titan_params_on_device:
         _validate_params_on_device(args)
+    if args.titan_host_adamw_threads < 0:
+        raise ValueError(f"--titan-host-adamw-threads {args.titan_host_adamw_threads}: expected 0 or more")
+    if args.titan_host_adamw_threads and not args.titan_params_on_device:
+        raise ValueError(
+            "--titan-host-adamw-threads sets the threads of the host AdamW step, which runs under "
+            "--titan-params-on-device only"
+        )
     if args.stream_optimizer_state_to_disk:
         if not args.optimizer_cpu_offload:
             raise ValueError(
