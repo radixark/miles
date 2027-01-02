@@ -41,11 +41,12 @@ def _qsa_fwd_kernel(
     kv_head = pid_h // GROUP
 
     offs_q = pid_t * BQ + tl.arange(0, BQ)
-    offs_d = tl.arange(0, D)
+    offs_q64 = offs_q.to(tl.int64)
+    offs_d = tl.arange(0, D).to(tl.int64)
     q_mask = offs_q < T
 
     q = tl.load(
-        Q + offs_q[:, None] * stride_qt + pid_h * stride_qh + offs_d[None, :],
+        Q + offs_q64[:, None] * stride_qt + pid_h.to(tl.int64) * stride_qh + offs_d[None, :],
         mask=q_mask[:, None],
         other=0.0,
     ).to(tl.float32)
@@ -54,19 +55,21 @@ def _qsa_fwd_kernel(
     l_i = tl.zeros((BQ,), tl.float32)
     acc = tl.zeros((BQ, D), tl.float32)
 
+    kv_k_off = kv_head.to(tl.int64) * stride_kh
+    kv_v_off = kv_head.to(tl.int64) * stride_vh
     for start in range(0, TOPK, BK):
         offs_k = start + tl.arange(0, BK)
         k_mask = offs_k < TOPK
         idx = tl.load(
-            IDX + offs_q[:, None] * stride_it + offs_k[None, :],
+            IDX + offs_q64[:, None] * stride_it + offs_k[None, :].to(tl.int64),
             mask=q_mask[:, None] & k_mask[None, :],
             other=-1,
         )
         valid = idx >= 0
-        idx_safe = tl.where(valid, idx, 0)
+        idx_safe64 = tl.where(valid, idx, 0).to(tl.int64)
 
         k_tile = tl.load(
-            K + idx_safe[:, :, None] * stride_kt + kv_head * stride_kh + offs_d[None, None, :],
+            K + idx_safe64[:, :, None] * stride_kt + kv_k_off + offs_d[None, None, :],
             mask=valid[:, :, None],
             other=0.0,
         ).to(tl.float32)
@@ -82,7 +85,7 @@ def _qsa_fwd_kernel(
         acc = acc * alpha[:, None]
 
         v_tile = tl.load(
-            V + idx_safe[:, :, None] * stride_vt + kv_head * stride_vh + offs_d[None, None, :],
+            V + idx_safe64[:, :, None] * stride_vt + kv_v_off + offs_d[None, None, :],
             mask=valid[:, :, None],
             other=0.0,
         ).to(tl.float32)
@@ -92,12 +95,12 @@ def _qsa_fwd_kernel(
     l_safe = tl.where(l_i == 0.0, 1.0, l_i)
     out = acc / l_safe[:, None]
     tl.store(
-        OUT + offs_q[:, None] * stride_ot + pid_h * stride_oh + offs_d[None, :],
+        OUT + offs_q64[:, None] * stride_ot + pid_h.to(tl.int64) * stride_oh + offs_d[None, :],
         out,
         mask=q_mask[:, None],
     )
     lse = tl.where(m_i == float("-inf"), float("-inf"), m_i + tl.log(l_safe))
-    tl.store(LSE + pid_h * T + offs_q, lse, mask=q_mask)
+    tl.store(LSE + pid_h.to(tl.int64) * T + offs_q64, lse, mask=q_mask)
 
 
 @triton.jit(do_not_specialize=["T", "TOPK"])
@@ -134,46 +137,57 @@ def _qsa_bwd_kernel(
     kv_head = pid_h // GROUP
 
     offs_q = pid_t * BQ + tl.arange(0, BQ)
-    offs_d = tl.arange(0, D)
+    offs_q64 = offs_q.to(tl.int64)
+    offs_d = tl.arange(0, D).to(tl.int64)
     q_mask = offs_q < T
 
     q = tl.load(
-        Q + offs_q[:, None] * stride_qt + pid_h * stride_qh + offs_d[None, :], mask=q_mask[:, None], other=0.0
+        Q + offs_q64[:, None] * stride_qt + pid_h.to(tl.int64) * stride_qh + offs_d[None, :],
+        mask=q_mask[:, None],
+        other=0.0,
     ).to(tl.float32)
     do = tl.load(
-        DO + offs_q[:, None] * stride_ot + pid_h * stride_oh + offs_d[None, :], mask=q_mask[:, None], other=0.0
+        DO + offs_q64[:, None] * stride_ot + pid_h.to(tl.int64) * stride_oh + offs_d[None, :],
+        mask=q_mask[:, None],
+        other=0.0,
     ).to(tl.float32)
     o = tl.load(
-        OUT + offs_q[:, None] * stride_ot + pid_h * stride_oh + offs_d[None, :], mask=q_mask[:, None], other=0.0
+        OUT + offs_q64[:, None] * stride_ot + pid_h.to(tl.int64) * stride_oh + offs_d[None, :],
+        mask=q_mask[:, None],
+        other=0.0,
     ).to(tl.float32)
-    lse = tl.load(LSE + pid_h * T + offs_q, mask=q_mask, other=0.0)
+    lse = tl.load(LSE + pid_h.to(tl.int64) * T + offs_q64, mask=q_mask, other=0.0)
     delta = tl.sum(do * o, axis=1)
 
     dq = tl.zeros((BQ, D), tl.float32)
+    kv_k_off = kv_head.to(tl.int64) * stride_kh
+    kv_v_off = kv_head.to(tl.int64) * stride_vh
     for start in range(0, TOPK, BK):
         offs_k = start + tl.arange(0, BK)
         k_mask = offs_k < TOPK
         idx = tl.load(
-            IDX + offs_q[:, None] * stride_it + offs_k[None, :], mask=q_mask[:, None] & k_mask[None, :], other=-1
+            IDX + offs_q64[:, None] * stride_it + offs_k[None, :].to(tl.int64),
+            mask=q_mask[:, None] & k_mask[None, :],
+            other=-1,
         )
         valid = idx >= 0
-        idx_safe = tl.where(valid, idx, 0)
+        idx_safe64 = tl.where(valid, idx, 0).to(tl.int64)
 
         k_tile = tl.load(
-            K + idx_safe[:, :, None] * stride_kt + kv_head * stride_kh + offs_d[None, None, :],
+            K + idx_safe64[:, :, None] * stride_kt + kv_k_off + offs_d[None, None, :],
             mask=valid[:, :, None],
             other=0.0,
         ).to(tl.float32)
         v_tile = tl.load(
-            V + idx_safe[:, :, None] * stride_vt + kv_head * stride_vh + offs_d[None, None, :],
+            V + idx_safe64[:, :, None] * stride_vt + kv_v_off + offs_d[None, None, :],
             mask=valid[:, :, None],
             other=0.0,
         ).to(tl.float32)
 
         scores = tl.sum(q[:, None, :] * k_tile, axis=2) * scale
         lse_safe = tl.where(lse == float("-inf"), 0.0, lse)
-        p = tl.exp(scores - lse_safe[:, None])
-        p = tl.where(valid & (lse[:, None] != float("-inf")), p, 0.0)
+        scores = tl.where(valid & (lse[:, None] != float("-inf")), scores - lse_safe[:, None], float("-inf"))
+        p = tl.exp(scores)
 
         dp = tl.sum(do[:, None, :] * v_tile, axis=2)
         ds = p * (dp - delta[:, None]) * scale
@@ -182,12 +196,14 @@ def _qsa_bwd_kernel(
 
         dk_c = ds[:, :, None] * q[:, None, :]
         dv_c = p[:, :, None] * do[:, None, :]
-        ptrs_k = DK + idx_safe[:, :, None] * stride_kt + kv_head * stride_kh + offs_d[None, None, :]
-        ptrs_v = DV + idx_safe[:, :, None] * stride_vt + kv_head * stride_vh + offs_d[None, None, :]
+        ptrs_k = DK + idx_safe64[:, :, None] * stride_kt + kv_k_off + offs_d[None, None, :]
+        ptrs_v = DV + idx_safe64[:, :, None] * stride_vt + kv_v_off + offs_d[None, None, :]
         tl.atomic_add(ptrs_k, dk_c, mask=valid[:, :, None])
         tl.atomic_add(ptrs_v, dv_c, mask=valid[:, :, None])
 
-    tl.store(DQ + offs_q[:, None] * stride_qt + pid_h * stride_qh + offs_d[None, :], dq, mask=q_mask[:, None])
+    tl.store(
+        DQ + offs_q64[:, None] * stride_qt + pid_h.to(tl.int64) * stride_qh + offs_d[None, :], dq, mask=q_mask[:, None]
+    )
 
 
 class _QSASparseAttn(torch.autograd.Function):
