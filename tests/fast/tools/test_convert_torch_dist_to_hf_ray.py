@@ -71,6 +71,85 @@ def test_ray_conversion_uses_saved_hf_config_and_copies_explicit_assets(
         assert (output_dir / "config.json").read_bytes() == (assets_hf / "config.json").read_bytes()
 
 
+_HC_SITES = ("decoder.layers.0.self_attention_hyper_connection", "decoder.layers.0.mlp_hyper_connection")
+_HC_ALPHAS = ("pre", "post", "res")
+
+
+def test_plan_keeps_the_pieces_of_one_hf_tensor_in_one_task(local_ray_converter: ModuleType) -> None:
+    """Without task grouping every key is its own task, except the keys one worker has to convert together."""
+    alphas = [tuple(f"{site}.alpha_{name}" for name in sorted(_HC_ALPHAS)) for site in _HC_SITES]
+    gate = ("decoder.layers.1.mlp.router.shared_gate", "decoder.layers.1.mlp.router.weight")
+    single = ["decoder.layers.0.mlp_hyper_connection.bias", "embedding.word_embeddings.weight"]
+    keys = [key for task in [*alphas, gate] for key in task] + single
+    tensor_metadata = {key: (torch.Size([1]), torch.float32) for key in keys}
+
+    tasks = local_ray_converter.plan_whole_source_tasks(tensor_metadata, None, 0)
+
+    assert sorted(task.keys for task in tasks) == sorted([*alphas, gate, *[(key,) for key in single]])
+
+
+def _hc_alpha_conversion_args(converter: ModuleType, tmp_path: Path, source_key_regex: str | None):
+    """A checkpoint with the alphas of two hyper-connection sites, converted with the default task plan."""
+    input_dir = tmp_path / "checkpoint"
+    saved_hf = tmp_path / "saved-hf"
+    saved_hf.mkdir()
+    (saved_hf / "config.json").write_text(json.dumps({"model_type": "llama", "vocab_size": 8}))
+    alphas = {
+        f"{site}.alpha_{name}": torch.tensor([float(3 * site_idx + alpha_idx)])
+        for site_idx, site in enumerate(_HC_SITES)
+        for alpha_idx, name in enumerate(_HC_ALPHAS)
+    }
+    dist_cp.save(alphas, checkpoint_id=str(input_dir))
+    torch.save({"args": argparse.Namespace(num_layers=1, hf_checkpoint=str(saved_hf))}, input_dir / "common.pt")
+    return converter.Args(
+        input_dir=str(input_dir),
+        output_dir=str(tmp_path / "output"),
+        origin_hf_dir=None,
+        model_name="glm5_next",
+        force=False,
+        max_file_bytes=1024,
+        concurrency=2,
+        task_group_bytes=0,
+        source_key_regex=source_key_regex,
+        dry_run_plan=False,
+        progress=False,
+        progress_interval_seconds=1,
+    )
+
+
+def test_ray_conversion_packs_hyper_connection_alphas_with_default_task_plan(
+    local_ray_converter: ModuleType, tmp_path: Path
+) -> None:
+    """Each site's three alphas reach one worker, which writes them as the site's scale tensor."""
+    args = _hc_alpha_conversion_args(local_ray_converter, tmp_path, source_key_regex=None)
+
+    output_dir = Path(local_ray_converter.convert_torch_dist_to_hf_ray(args))
+
+    index = json.loads((output_dir / "model.safetensors.index.json").read_text())
+    tensors = {}
+    for shard in sorted(set(index["weight_map"].values())):
+        tensors.update(safetensors.torch.load_file(output_dir / shard))
+    assert set(tensors) == {
+        "model.language_model.layers.0.hc_attn_scale",
+        "model.language_model.layers.0.hc_ffn_scale",
+    }
+    torch.testing.assert_close(tensors["model.language_model.layers.0.hc_attn_scale"], torch.tensor([0.0, 1.0, 2.0]))
+    torch.testing.assert_close(tensors["model.language_model.layers.0.hc_ffn_scale"], torch.tensor([3.0, 4.0, 5.0]))
+
+
+def test_ray_conversion_fails_when_a_piece_never_becomes_a_tensor(
+    local_ray_converter: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task that leaves a converter holding pieces fails, instead of an export that misses their tensor."""
+    from miles.backends.megatron_utils.megatron_to_hf import glm5_next
+
+    monkeypatch.setattr(glm5_next, "_hc_scale_buffers", {})  # the failing task leaves its pieces behind
+    args = _hc_alpha_conversion_args(local_ray_converter, tmp_path, source_key_regex=r"alpha_pre$")
+
+    with pytest.raises(AssertionError, match="without their tensor"):
+        local_ray_converter.convert_torch_dist_to_hf_ray(args)
+
+
 class TestExportExpertScaleSelection:
     @pytest.mark.parametrize(
         ("legacy", "flags", "expected"),
