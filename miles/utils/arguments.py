@@ -866,7 +866,7 @@ def _validate_deploy_component(args: argparse.Namespace) -> None:
 
     if component is not DeployComponent.INFERENCE:
         _validate_shared_object_store(args, component=component)
-    _validate_watched_cells_deployed_locally(args, component=component)
+    _validate_watched_cells_deployed_locally(args, component=component, cluster_backend=cluster_backend)
 
 
 def _validate_deploy_instance_id(args: argparse.Namespace, *, component: DeployComponent) -> None:
@@ -968,13 +968,24 @@ def _validate_single_engine_source(args: argparse.Namespace, *, component: Deplo
     )
 
 
-def _validate_watched_cells_deployed_locally(args: argparse.Namespace, *, component: DeployComponent) -> None:
+def _validate_watched_cells_deployed_locally(
+    args: argparse.Namespace, *, component: DeployComponent, cluster_backend: ClusterBackend
+) -> None:
     if not component.deploys_orchestration_script():
+        if component is DeployComponent.TRAINER and cluster_backend is ClusterBackend.KUBERNETES:
+            assert "train" not in args.ft_components, (
+                "--ft-components train is currently unsupported on Kubernetes split trainer deployments (#5751). "
+                "They run no orchestrator, API server, or mini FT controller."
+            )
+            hint = "omit --use-fault-tolerance"
+        else:
+            hint = "pass --ft-components train"
+
         unservable = sorted(set(args.ft_components) - {"train", "weight_update"})
         assert not unservable, (
             f"--deploy-component {component.value} installs no inference engines, and {unservable} cells are "
             f"suspended and resumed through the controller of the deployment that owns them, so this launch cannot "
-            f"answer for them; pass --ft-components train"
+            f"answer for them; {hint}"
         )
         return
 

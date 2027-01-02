@@ -1534,6 +1534,8 @@ _SHARED_STORE_ARGS = [
 
 _PRIMARY_ARGS = ["--deploy-component", "primary", "--trainer-controller-addrs", "actor=10.0.0.1:8000"]
 
+_TRAINER_ARGS = ["--deploy-component", "trainer", *_SHARED_STORE_ARGS]
+
 _SPLIT_RUN_UUID_ARGS = ["--run-uuid", "0123456789abcdef"]
 
 _RAY_RPC_ARGS = ["--cluster-backend", "ray", "--worker-comm-backend", "rpc"]
@@ -1691,27 +1693,40 @@ class TestDeployComponent:
         assert args.api_server_port == 0
         _validate_deploy_component(args)
 
-    def test_a_trainer_deployment_keeps_the_fault_tolerance_of_its_own_cells(self):
-        """Its controller watches its own ranks, and it serves them from an api server of its own."""
-        _validate_deploy_component(
-            self._parse_validated(
-                [
-                    "--deploy-component",
-                    "trainer",
-                    "--use-fault-tolerance",
-                    "--ft-components",
-                    "train",
-                    *_SHARED_STORE_ARGS,
-                ]
-            )
-        )
+    @pytest.mark.parametrize(
+        "ft_args", [["train"], ["train", "--api-server-port", "0"], ["weight_update", "train", *_P2P_ARGS]]
+    )
+    def test_refuses_train_fault_tolerance_on_a_split_kubernetes_trainer(self, ft_args):
+        """Changing the port cannot start the missing controller in a trainer release."""
+        args = self._parse_validated([*_TRAINER_ARGS, "--use-fault-tolerance", "--ft-components", *ft_args])
+
+        with pytest.raises(AssertionError, match="--ft-components train.*Kubernetes.*mini FT controller"):
+            _validate_deploy_component(args)
+
+    @pytest.mark.parametrize(
+        ("deployment", "controller_enabled"),
+        [
+            (["--deploy-component", "all"], True),
+            ([*_PRIMARY_ARGS, *_SHARED_STORE_ARGS, "--api-server-port", "0"], False),
+            ([*_RAY_RPC_ARGS, *_TRAINER_ARGS], True),
+        ],
+    )
+    def test_train_fault_tolerance_on_other_deployments(self, deployment, controller_enabled):
+        """The training script or Ray's deployment entrypoint can serve cells where they are deployed."""
+        args = self._parse_validated([*deployment, "--use-fault-tolerance", "--ft-components", "train"])
+
+        _validate_deploy_component(args)
+
+        assert args.mini_ft_controller_enable is controller_enabled
+
+    @pytest.mark.parametrize("extra", [[], ["--use-fault-tolerance", "--ft-components", "weight_update", *_P2P_ARGS]])
+    def test_a_split_kubernetes_trainer_without_train_fault_tolerance_validates(self, extra):
+        _validate_deploy_component(self._parse_validated([*_TRAINER_ARGS, *extra]))
 
     def test_refuses_a_trainer_deployment_asked_to_answer_for_cells_it_does_not_deploy(self):
         """rollout defaults on, and its engines live in another release, which this launch cannot suspend."""
-        with pytest.raises(AssertionError, match="--ft-components train"):
-            _validate_deploy_component(
-                self._parse_validated(["--deploy-component", "trainer", "--use-fault-tolerance", *_SHARED_STORE_ARGS])
-            )
+        with pytest.raises(AssertionError, match="omit --use-fault-tolerance"):
+            _validate_deploy_component(self._parse_validated([*_TRAINER_ARGS, "--use-fault-tolerance"]))
 
     def test_refuses_to_split_a_colocated_run(self):
         """Colocated trainers and engines share gpus, so they can only be installed as one unit."""
