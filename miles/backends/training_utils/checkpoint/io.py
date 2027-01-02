@@ -60,6 +60,7 @@ def write_checkpoint_dir(
             f"{type(write_error).__name__}: {write_error}" if write_error is not None else None,
             group=get_gloo_group(),
         )
+    marker_written = False
     try:
         if write_error is not None:
             raise write_error
@@ -73,6 +74,7 @@ def write_checkpoint_dir(
             if is_rank0:
                 try:
                     (checkpoint_dir / completion_marker).touch()
+                    marker_written = True
                 except Exception as exc:
                     marker_error[0] = exc
             if distributed:
@@ -80,7 +82,7 @@ def write_checkpoint_dir(
             if marker_error[0] is not None:
                 raise marker_error[0]
     except (Exception, CheckpointException):
-        if is_rank0:
+        if is_rank0 and not marker_written:
             try:
                 shutil.rmtree(checkpoint_dir)
             except OSError:
