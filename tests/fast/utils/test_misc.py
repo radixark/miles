@@ -21,6 +21,7 @@ from miles.utils.misc import (
     merge_asserting_consistency,
     partition,
     split_evenly,
+    visible_devices,
 )
 
 
@@ -332,6 +333,33 @@ class TestNodeProbeMixin:
 
 async def _append(calls: list[int]) -> None:
     calls.append(1)
+
+
+class TestVisibleDevices:
+    @pytest.mark.parametrize(
+        ("cuda", "hip", "visible"),
+        [
+            (None, None, None),
+            (None, "", None),
+            ("", None, None),
+            ("", "", None),
+            ("6,7", None, "6,7"),
+            ("6,7", "", "6,7"),
+            (None, "4,5", "4,5"),
+            ("6,7", "4,5", "6,7"),
+            ("", "4,5", "4,5"),
+        ],
+    )
+    def test_the_first_variable_that_names_a_gpu_wins(self, monkeypatch, cuda, hip, visible):
+        """to_local_gpu_id has always read the masks this way, CUDA's first and an empty one as unset, so every other
+        reader of the mask has to agree with it."""
+        for name, value in (("CUDA_VISIBLE_DEVICES", cuda), ("HIP_VISIBLE_DEVICES", hip)):
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
+
+        assert visible_devices() == visible
 
 
 class TestSimpleTicker:
