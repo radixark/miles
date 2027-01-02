@@ -421,6 +421,21 @@ class TestSaving:
         assert not sentinel.exists()
         assert [call.args[0] for call in trainers["a"].save_model.await_args_list] == [0]
 
+    async def test_a_sentinel_removed_during_the_save_does_not_fail_the_run(self, tmp_path):
+        """A save takes minutes, in which an operator or a second run watching the path may remove the sentinel."""
+        sentinel = tmp_path / "save-now"
+        sentinel.write_text("")
+        rollout_executor = AsyncMock()
+        rollout_executor.save.side_effect = lambda *args, **kwargs: sentinel.unlink()
+
+        await _run(
+            _make_args(num_rollout=1, save=None, save_trigger_sentinel=str(sentinel)),
+            rollout_executor=rollout_executor,
+        )
+
+        rollout_executor.save.assert_awaited_once()
+        assert not sentinel.exists()
+
     async def test_a_sentinel_triggered_save_is_synchronous_for_the_leader(self, tmp_path):
         """Whoever wrote the sentinel is waiting for the files, so the leader may not defer its own write."""
         sentinel = tmp_path / "save-now"
