@@ -180,6 +180,8 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         if not args.ref_load:
             raise ValueError("--ref-load is required to build a torchtitan reference model")
         ref_config = build_trainer_config(args, hf_assets_path=args.ref_load, lr_total_steps=1, dump_subdir="ref")
+        # the ref model shares device HBM with the actor during ref passes; never pin its unsharded layers
+        ref_config.fsdp_pin_layers = 0
         ref_trainer = TitanTrainer(ref_config, parallelism=self.trainer.parallelism)
         ref_trainer.configure_loss_reduction(gather_cp_logits=self._gather_cp_logits)
         ref_trainer.engine.load_checkpoint()
