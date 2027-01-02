@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.lora import _require_grad_on_first_activation
@@ -15,6 +16,8 @@ from miles.backends.megatron_utils.lora.native.modules import moe as moe_modules
 from miles.backends.megatron_utils.lora.native.modules.linear import (
     LoRADraw,
     LoRALinear,
+    LoRASplitFC1,
+    _GateUpSum,
     attach_adapter_forward,
     build_qkv_permutation,
     derive_lora_seed,
@@ -349,3 +352,89 @@ def test_a_column_adapter_reads_its_fused_norm_hosts_own_norm_output():
     expected = host.normed(x) @ (host.weight + context.lora.scale * adapter.up_B @ adapter.up_A).t()
     torch.testing.assert_close(out, expected)
     assert host.return_layernorm_output and not host.return_layernorm_output_gathered
+
+
+def _split_fc1(dtype, active=("gate", "up")):
+    host = _TELayerNormLinear(10, 8).to(dtype).requires_grad_(False)
+    context = AttachContext(
+        lora=LoRAConfig(rank=3, alpha=4.875, dropout=0.0, target_modules=None),
+        transformer_config=SimpleNamespace(hidden_size=8, sequence_parallel=False),
+        tp_size=1,
+        tp_rank=0,
+        naming=None,
+    )
+    adapter = LoRASplitFC1(
+        hf_prefix="model.layers.0.mlp.",
+        reference=host.weight,
+        context=context,
+        projections=tuple(ProjectionSpec(f"{name}_proj", name, ShardLayout.COLUMN) for name in active),
+        inter_local=5,
+    )
+    with torch.no_grad():
+        for parameter in adapter.parameters():
+            parameter.normal_()
+    attach_adapter_forward(host, adapter)
+    return host, adapter
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(8,), (0, 1, 8), (2, 8), (7, 2, 8)])
+@pytest.mark.parametrize("recompute", [False, True])
+def test_split_fc1_adds_both_projections_without_materializing_the_delta(dtype, shape, recompute, monkeypatch):
+    host, adapter = _split_fc1(dtype)
+    x = torch.randn(*shape, dtype=dtype, requires_grad=True)
+    normed = host.normed(x)
+    expected = adapter.add_delta(normed @ host.weight.t(), adapter(normed, host))
+    grad = torch.randn(*expected.shape, 2, dtype=dtype)[..., 0]
+    params = (x, *adapter.parameters())
+    expected_grads = torch.autograd.grad(expected, params, grad)
+
+    # Catch accidentally routing the attached adapter through the full-width concatenate again.
+    monkeypatch.setattr(adapter, "project_up", lambda _: pytest.fail("materialized the delta"))
+    actual, bias = checkpoint(host, x, use_reentrant=True) if recompute else host(x)
+    assert bias is None
+    actual.backward(grad)
+    assert torch.equal(actual, expected)
+    for param, reference in zip(params, expected_grads, strict=True):
+        assert torch.equal(param.grad, reference)
+
+
+@pytest.mark.parametrize("active", [("gate",), ("up",), ("gate", "up")])
+def test_split_fc1_keeps_partial_projections_and_autocast_on_the_standard_path(active, monkeypatch):
+    host, adapter = _split_fc1(torch.float32, active)
+    monkeypatch.setattr(_GateUpSum, "apply", lambda *args: pytest.fail("unexpected fused sum"))
+    x = torch.randn(4, 8)
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=len(active) == 2):
+        normed = host.normed(x)
+        expected = adapter.add_delta(normed @ host.weight.t(), adapter(normed, host))
+        actual, _ = host(x)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_split_fc1_preserves_hooks_registered_after_attachment():
+    host, adapter = _split_fc1(torch.float32)
+    x = torch.randn(4, 8, requires_grad=True)
+    seen = []
+    adapter.register_forward_hook(lambda module, inputs, delta: delta * 0)
+    adapter.register_full_backward_hook(lambda module, grad_in, grad_out: seen.append(grad_out[0]))
+    out, _ = host(x)
+    torch.testing.assert_close(out, host.normed(x) @ host.weight.t())
+    out.sum().backward()
+    assert len(seen) == 1
+    torch.testing.assert_close(seen[0], torch.full_like(out, adapter.context.lora.scale))
+
+
+def test_global_module_hooks_see_the_split_fc1_adapter():
+    host, adapter = _split_fc1(torch.float32)
+    seen = []
+    with nn.modules.module.register_module_forward_hook(lambda module, inputs, output: seen.append(module)):
+        host(torch.randn(4, 8))
+    assert adapter in seen
+
+
+def test_gate_up_sum_gradients():
+    inputs = [
+        torch.randn(*shape, dtype=torch.double, requires_grad=True) for shape in [(3, 8), (3, 4), (4, 2), (4, 2)]
+    ]
+    assert torch.autograd.gradcheck(_GateUpSum.apply, (*inputs, 1.625))
+    assert torch.autograd.gradgradcheck(_GateUpSum.apply, (*inputs, 1.625))
