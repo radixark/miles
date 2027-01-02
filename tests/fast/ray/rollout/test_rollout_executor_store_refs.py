@@ -36,6 +36,7 @@ def make_executor(batches: dict[int, list[Sample]], *, during_get=None) -> tuple
     executor.custom_reward_post_process_func = None
     executor._output_snapshotter = _RolloutExecutorOutputSnapshotter(args=executor.args)
     executor._unreleased_store_refs = {}
+    executor._conversions = {}
     executor._delete_store_refs = lambda refs: deleted.append(sorted(ref.key for ref in refs))
 
     async def generate(*, rollout_id, trainer_model_id):

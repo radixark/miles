@@ -59,6 +59,7 @@ class CheckpointWorker(RolloutExecutor):
         self.use_legacy_rollout_v1 = True
         self.data_source = _BlockingDataSource()
         self._output_snapshotter = _RolloutExecutorOutputSnapshotter(args=self.args)
+        self._conversions = {}
         self.produced = threading.Event()
         self.cancelled = threading.Event()
         self.loop: asyncio.AbstractEventLoop | None = None

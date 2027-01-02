@@ -125,6 +125,7 @@ class TestDispose:
         executor._metric_checker = None
         executor._delete_store_refs = None
         executor._output_snapshotter = _RolloutExecutorOutputSnapshotter(args=_make_runtime_args())
+        executor._conversions = {}
         executor._output_snapshotter.capture(trainer_model_id=None, rollout_id=6, data=[Sample(index=10)], metadata={})
         event_logger = EventLogger(log_dir=tmp_path, source=SimpleProcessIdentity(component="rollout_executor"))
         event_logger.log(
@@ -204,6 +205,7 @@ class TestDispose:
         executor._metric_checker = None
         executor._delete_store_refs = lambda refs: None
         executor._unreleased_store_refs = {}
+        executor._conversions = {}
         monkeypatch.setattr(rollout_executor_module, "CheckpointEvalFn", _SynchronousDisposable)
         monkeypatch.setattr(rollout_executor_module.event_analyzer, "run_analysis_from_args", lambda _args: None)
         monkeypatch.setattr(
@@ -428,9 +430,11 @@ def _make_executor(tmp_path: Path, rollout_fn: _CountingRolloutFn) -> RolloutExe
     executor._weight_versions_of_model_id = {}
     executor.last_get_rollout_id_of_model_id = {}
     executor._unreleased_store_refs = {}
+    executor._conversions = {}
     executor.custom_convert_samples_to_train_data_func = None
     executor.custom_reward_post_process_func = None
     executor._output_snapshotter = _RolloutExecutorOutputSnapshotter(args=executor.args)
+    executor._conversions = {}
     return executor
 
 
@@ -543,10 +547,10 @@ class TestOutputSnapshotReplay:
         restored = _make_executor(tmp_path, _CountingRolloutFn())
         await restored.load(2, load=str(tmp_path))
 
-        caller_loop = asyncio.get_running_loop()
+        loop_thread = threading.current_thread()
 
         def convert(_args, data, **kwargs):
-            assert asyncio.get_running_loop() is caller_loop
+            assert threading.current_thread() is not loop_thread
             return {"sample_indices": [sample.index for sample in data]}
 
         monkeypatch.setattr(rollout_executor_module, "convert_samples_to_train_data", convert)

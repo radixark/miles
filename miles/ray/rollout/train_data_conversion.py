@@ -1,4 +1,6 @@
 import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import torch
@@ -281,33 +283,59 @@ def compact_score_centering_candidates(args, data: dict) -> None:
         _compact_candidate_ids(data)
 
 
+def _compact_one_sample(dense: Any, logps: Any, support: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor | None:
+    """Validate one sample against support order and return its row counts, or None."""
+    dense, logps = torch.as_tensor(dense), torch.as_tensor(logps)
+    if dense.ndim != 2 or dense.shape != logps.shape or dense.size(0) != offsets.numel() - 1:
+        return None
+    if dense.size(0) == 0:
+        return torch.empty(0, dtype=torch.int32)
+    valid = dense >= 0
+    if dense.size(1) > 1 and bool((valid[:, 1:] & ~valid[:, :-1]).any()):
+        return None
+    if not torch.is_floating_point(dense):
+        if dense.numel() > 0 and int(dense.min()) < -1:
+            return None
+    elif not bool((dense[~valid] == -1).all()):
+        return None
+    count = valid.sum(-1, dtype=torch.int32)
+    row_lens = offsets.diff()
+    non_zero = count > 0
+    if bool(non_zero.all()):
+        if not bool((count == row_lens).all()):
+            return None
+        expected_support = support
+    else:
+        if not bool((count[non_zero] == row_lens[non_zero]).all()):
+            return None
+        if not bool(torch.isneginf(logps[~non_zero]).all()):
+            return None
+        expected_support = support[torch.repeat_interleave(non_zero, row_lens)]
+    if not torch.equal(dense[valid], expected_support):
+        return None
+    return count
+
+
 def _compact_candidate_ids(data: dict) -> None:
     """Share ordered support IDs in training batches; preserve other producer layouts."""
-    lengths = []
-    for dense, logps, support, offsets in zip(
-        data["rollout_topk_token_ids"],
-        data["rollout_topk_log_probs"],
-        data["rollout_sampling_mask_ids"],
-        data["rollout_sampling_mask_offsets"],
-        strict=True,
-    ):
-        dense, logps = torch.as_tensor(dense), torch.as_tensor(logps)
-        if dense.ndim != 2 or dense.shape != logps.shape or dense.size(0) != offsets.numel() - 1:
-            return
-        valid = dense >= 0
-        count = valid.sum(-1, dtype=torch.int32)
-        columns = torch.arange(dense.size(1))
-        prefix = columns < count[:, None]
-        if not torch.equal(valid, prefix) or not (dense[~prefix] == -1).all():
-            return
-        if not (count[count > 0] == offsets.diff()[count > 0]).all():
-            return
-        positions = offsets[:-1, None] + columns
-        if not torch.equal(dense[prefix], support[positions[prefix]]):
-            return
-        if not torch.isneginf(logps[count == 0]).all():
-            return
-        lengths.append(count)
+    items = list(
+        zip(
+            data["rollout_topk_token_ids"],
+            data["rollout_topk_log_probs"],
+            data["rollout_sampling_mask_ids"],
+            data["rollout_sampling_mask_offsets"],
+            strict=True,
+        )
+    )
+    # Bound thread count so ThreadPool x OpenMP never oversubscribes the host.
+    workers = max(1, min(8, len(items), (os.cpu_count() or 1) // max(1, torch.get_num_threads())))
+    if workers <= 1:
+        lengths = [_compact_one_sample(*item) for item in items]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            lengths = list(pool.map(lambda item: _compact_one_sample(*item), items))
+    if any(count is None for count in lengths):
+        return
     data["rollout_topk_lengths"] = lengths
     del data["rollout_topk_token_ids"]
 
