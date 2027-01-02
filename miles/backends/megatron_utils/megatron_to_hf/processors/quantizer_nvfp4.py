@@ -50,6 +50,11 @@ def _is_ignored(name: str, ignore_rules: list[str], literal_rules: frozenset[str
     return False
 
 
+def is_ignored_by_nvfp4(name: str, quantization_config: dict) -> bool:
+    """Whether the checkpoint's exclusions keep this HF weight out of NVFP4."""
+    return _is_ignored(name, _get_ignore_rules(quantization_config))
+
+
 def quantize_params_nvfp4(args, megatron_name, converted_named_params, quantization_config):
     assert quantization_config is not None
     assert quantization_config.get("quant_algo") == "NVFP4" or quantization_config.get("quant_method") == "nvfp4"
