@@ -286,18 +286,18 @@ def test_the_triton_log_prob_kernel_is_refused_on_xpu(monkeypatch, on_xpu):
 @pytest.mark.parametrize(
     "unsupported",
     [
-        dict(update_weight_transfer_mode="p2p"),
         dict(update_weight_transfer_mode="disk-delta"),
         dict(colocate=True),
     ],
 )
-def test_xpu_weights_reach_disaggregated_engines_by_broadcast_or_http_lora_only(monkeypatch, on_xpu, unsupported):
-    """Every other mode has a CUDA call on its path: a CUDA replica, a CUDA stream, CUDA IPC."""
+def test_xpu_weights_reach_disaggregated_engines_by_broadcast_http_lora_or_p2p_only(monkeypatch, on_xpu, unsupported):
+    """Every other mode has a CUDA call on its path: a CUDA stream, CUDA IPC."""
     monkeypatch.setattr(torch, "__version__", "2.14.0")
-    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or http-lora"):
+    with pytest.raises(ValueError, match="update-weight-transfer-mode broadcast or http-lora or p2p"):
         validate_torchtitan_args(_args(**unsupported))
     validate_torchtitan_args(_args(update_weight_transfer_mode="broadcast"))
     validate_torchtitan_args(_args(update_weight_transfer_mode="http-lora"))
+    validate_torchtitan_args(_args(update_weight_transfer_mode="p2p"))
 
 
 def test_xpu_validation_ignores_the_static_shape_limits(monkeypatch, on_xpu):

@@ -27,6 +27,7 @@ from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_
     RolloutEngineRankAssignment,
 )
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
+from miles.platforms import current_platform
 from miles.utils.workers.argv_utils import _record_field_names
 
 logger = logging.getLogger(__name__)
@@ -554,7 +555,7 @@ def build_model_replica(
             model,
             built_shapes_by_name,
             config,
-            postprocess_device=torch.device("cuda", torch.cuda.current_device()),
+            postprocess_device=current_platform.current_device(),
             transfer_buffer_device=transfer_buffer_device,
         )
 
