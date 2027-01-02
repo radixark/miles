@@ -11,6 +11,7 @@ from megatron.core.transformer.utils import is_layer_window_attention
 from megatron.training.arguments import core_transformer_config_from_args
 
 from miles.backends.megatron_utils.fp32_param_utils import mark_param_dtype
+from miles.utils.mxfp4_fake_qat import validate_moe_expert_fake_quant_config
 from miles_plugins.models.ergo.layers import ErgoMoELayer, ErgoTransformerLayer
 from miles_plugins.models.ergo.ops import ErgoCastRMSNorm, ErgoRMSNorm
 
@@ -75,8 +76,13 @@ def build_ergo_model(config, *, vocab_size: int, max_sequence_length: int, rotar
 
 
 def ergo_model_provider(pre_process=True, post_process=True, vp_stage=None, *, args) -> GPTModel:
+    config = core_transformer_config_from_args(args.backend)
+    if args.routed_expert_qat is not None:
+        # TEGroupedLinear rounds the routed-expert weights onto this format's grid once per forward-backward pass.
+        config.moe_expert_fake_quant = args.routed_expert_qat
+        validate_moe_expert_fake_quant_config(config)
     return build_ergo_model(
-        core_transformer_config_from_args(args.backend),
+        config,
         vocab_size=args.backend.padded_vocab_size,
         max_sequence_length=args.backend.max_position_embeddings,
         rotary_base=args.backend.rotary_base,
