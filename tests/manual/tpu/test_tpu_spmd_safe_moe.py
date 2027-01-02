@@ -19,41 +19,8 @@ import torch_tpu  # noqa: F401
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
+from miles.backends.torchtitan_utils.allgather_token_dispatcher import _GatherCopies, _SumCopies
 from miles.platforms import current_platform
-
-
-def _gather_copies(tokens_MD: torch.Tensor, token_indices_C: torch.Tensor) -> torch.Tensor:
-    return tokens_MD.index_select(0, token_indices_C)
-
-
-def _sum_copies(rows_CD: torch.Tensor, token_indices_C: torch.Tensor, num_tokens: int) -> torch.Tensor:
-    sum_MD = rows_CD.new_zeros(num_tokens, rows_CD.shape[-1], dtype=torch.promote_types(rows_CD.dtype, torch.float32))
-    return sum_MD.index_add_(0, token_indices_C, rows_CD.to(sum_MD.dtype)).to(rows_CD.dtype)
-
-
-class _GatherCopies(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, tokens_MD, token_indices_C):
-        ctx.save_for_backward(token_indices_C)
-        ctx.num_tokens = tokens_MD.shape[0]
-        return _gather_copies(tokens_MD, token_indices_C)
-
-    @staticmethod
-    def backward(ctx, grad_CD):
-        (token_indices_C,) = ctx.saved_tensors
-        return _sum_copies(grad_CD, token_indices_C, ctx.num_tokens), None
-
-
-class _SumCopies(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, rows_CD, token_indices_C, num_tokens):
-        ctx.save_for_backward(token_indices_C)
-        return _sum_copies(rows_CD, token_indices_C, num_tokens)
-
-    @staticmethod
-    def backward(ctx, grad_MD):
-        (token_indices_C,) = ctx.saved_tensors
-        return _gather_copies(grad_MD, token_indices_C), None, None
 
 
 class _MoEBlock(nn.Module):
@@ -105,7 +72,7 @@ class _MoEBlock(nn.Module):
 
         token_indices_C = order_C // self.top_k
         is_local_C = is_local_unsorted_N[order_C].unsqueeze(1)
-        copies_CD = _GatherCopies.apply(x_all_TD, token_indices_C)
+        copies_CD = _GatherCopies.apply(x_all_TD, token_indices_C, order_C.shape[0] == expert_ids_all_N.shape[0])
         routed_input_CD = torch.where(is_local_C, copies_CD, 0)
         return (
             routed_input_CD,
@@ -118,7 +85,8 @@ class _MoEBlock(nn.Module):
     def _combine(self, routed_output_CD, scores_C, token_indices_C, is_local_C, num_tokens: int):
         routed_output_CD = torch.where(is_local_C, routed_output_CD, 0)
         weighted_CD = (routed_output_CD * scores_C.reshape(-1, 1).to(torch.float32)).to(routed_output_CD.dtype)
-        out_all_TD = _SumCopies.apply(weighted_CD, token_indices_C, num_tokens)
+        covers_every_token = token_indices_C.shape[0] == num_tokens * self.top_k
+        out_all_TD = _SumCopies.apply(weighted_CD, token_indices_C, num_tokens, covers_every_token)
         return funcol.reduce_scatter_tensor_autograd(out_all_TD, "sum", 0, self.ep_mesh)
 
     def forward(self, x_TD):

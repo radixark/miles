@@ -32,9 +32,19 @@ def _gather_copies(tokens_MD: torch.Tensor, token_indices_C: torch.Tensor) -> to
     return tokens_MD.index_select(0, token_indices_C)
 
 
-def _sum_copies(rows_CD: torch.Tensor, token_indices_C: torch.Tensor, num_tokens: int) -> torch.Tensor:
-    sum_MD = rows_CD.new_zeros(num_tokens, rows_CD.shape[-1], dtype=torch.promote_types(rows_CD.dtype, torch.float32))
-    return sum_MD.index_add_(0, token_indices_C, rows_CD.to(sum_MD.dtype)).to(rows_CD.dtype)
+def _sum_copies(
+    rows_CD: torch.Tensor, token_indices_C: torch.Tensor, num_tokens: int, *, covers_every_token: bool
+) -> torch.Tensor:
+    """The buffer rows summed per token, in fp32; a token without a buffer row sums to zero."""
+    out_dtype = rows_CD.dtype
+    rows_CD = rows_CD.to(torch.promote_types(out_dtype, torch.float32))
+    if not covers_every_token:
+        # a capped buffer misses most tokens: one zero row each, so the scatter-add writes every row of the sum
+        every_token_M = torch.arange(num_tokens, dtype=token_indices_C.dtype, device=token_indices_C.device)
+        token_indices_C = torch.cat([token_indices_C, every_token_M])
+        rows_CD = torch.cat([rows_CD, rows_CD.new_zeros(num_tokens, rows_CD.shape[-1])])
+    sum_MD = rows_CD.new_zeros(num_tokens, rows_CD.shape[-1])
+    return sum_MD.index_add_(0, token_indices_C, rows_CD).to(out_dtype)
 
 
 class _GatherCopies(torch.autograd.Function):
@@ -42,29 +52,31 @@ class _GatherCopies(torch.autograd.Function):
     index_select backward (an index_add in the grad's dtype, bf16) would not."""
 
     @staticmethod
-    def forward(ctx, tokens_MD, token_indices_C):
+    def forward(ctx, tokens_MD, token_indices_C, covers_every_token):
         ctx.save_for_backward(token_indices_C)
         ctx.num_tokens = tokens_MD.shape[0]
+        ctx.covers_every_token = covers_every_token
         return _gather_copies(tokens_MD, token_indices_C)
 
     @staticmethod
     def backward(ctx, grad_CD):
         (token_indices_C,) = ctx.saved_tensors
-        return _sum_copies(grad_CD, token_indices_C, ctx.num_tokens), None
+        summed = _sum_copies(grad_CD, token_indices_C, ctx.num_tokens, covers_every_token=ctx.covers_every_token)
+        return summed, None, None
 
 
 class _SumCopies(torch.autograd.Function):
     """The adjoint of _GatherCopies: the buffer rows summed per token, and each row's grad gathered from its token."""
 
     @staticmethod
-    def forward(ctx, rows_CD, token_indices_C, num_tokens):
+    def forward(ctx, rows_CD, token_indices_C, num_tokens, covers_every_token):
         ctx.save_for_backward(token_indices_C)
-        return _sum_copies(rows_CD, token_indices_C, num_tokens)
+        return _sum_copies(rows_CD, token_indices_C, num_tokens, covers_every_token=covers_every_token)
 
     @staticmethod
     def backward(ctx, grad_MD):
         (token_indices_C,) = ctx.saved_tensors
-        return _gather_copies(grad_MD, token_indices_C), None, None
+        return _gather_copies(grad_MD, token_indices_C), None, None, None
 
 
 class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
@@ -138,7 +150,8 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
 
         token_indices_C = order_C // self.top_k
         is_local_C = is_local_unsorted_N[order_C].unsqueeze(1)
-        copies_CD = _GatherCopies.apply(x_all_TD, token_indices_C)
+        # an uncapped buffer holds every routed row, so every token has a row in it
+        copies_CD = _GatherCopies.apply(x_all_TD, token_indices_C, order_C.shape[0] == expert_ids_all_N.shape[0])
         # torch_tpu's grouped GEMM leaves the rows past the last offset (and their input grads) unmasked
         routed_input_CD = torch.where(is_local_C, copies_CD, 0)
         return (
@@ -207,5 +220,6 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
         # masked before the scores multiply, so the rows' unmasked NaNs reach no score gradient
         routed_output_CD = torch.where(is_local_C, routed_output_CD, 0)
         weighted_CD = (routed_output_CD * scores_C.reshape(-1, 1).to(torch.float32)).to(routed_output_CD.dtype)
-        out_all_TD = _SumCopies.apply(weighted_CD, token_indices_C, num_tokens)
+        covers_every_token = token_indices_C.shape[0] == num_tokens * self.top_k
+        out_all_TD = _SumCopies.apply(weighted_CD, token_indices_C, num_tokens, covers_every_token)
         return funcol.reduce_scatter_tensor_autograd(out_all_TD, "sum", 0, self.ep_mesh)
