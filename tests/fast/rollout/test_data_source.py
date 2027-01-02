@@ -11,7 +11,7 @@ from miles.rollout.data_source import (
     RolloutDataResumeMismatch,
     RolloutDataSource,
 )
-from miles.utils.simple_checkpointer import save_simple_checkpoint
+from miles.utils.simple_checkpointer import load_simple_checkpoint, save_simple_checkpoint
 from miles.utils.types import Sample
 
 
@@ -98,6 +98,27 @@ class _ReadOnlyDataSource(DataSource):
 def test_legacy_source_rejects_checkpoint_loading(tmp_path: Path) -> None:
     """Legacy buffered sources explicitly refuse checkpoint loading."""
     source = LegacyRolloutDataSourceWithBuffer.__new__(LegacyRolloutDataSourceWithBuffer)
+    with pytest.raises(NotImplementedError, match="does not support checkpoint loading"):
+        source.load(tmp_path)
+
+
+def test_legacy_source_cannot_load_the_state_it_saves(tmp_path: Path) -> None:
+    """The save is the plain source's, without the recycled groups, so argument validation warns a run that saves."""
+    source = LegacyRolloutDataSourceWithBuffer.__new__(LegacyRolloutDataSourceWithBuffer)
+    source.args = _make_args(rollout_global_dataset=True)
+    source.sample_offset, source.epoch_id, source.sample_group_index, source.sample_index = 7, 1, 9, 18
+    source.metadata = {}
+    source.buffer = [[Sample(prompt="recycled")]]
+
+    source.save(tmp_path)
+
+    assert set(load_simple_checkpoint(directory=tmp_path)) == {
+        "sample_offset",
+        "epoch_id",
+        "sample_group_index",
+        "sample_index",
+        "metadata",
+    }
     with pytest.raises(NotImplementedError, match="does not support checkpoint loading"):
         source.load(tmp_path)
 
