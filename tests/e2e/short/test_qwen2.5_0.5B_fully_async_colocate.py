@@ -75,7 +75,9 @@ def execute():
 
     sglang_args = "--rollout-num-gpus-per-engine 1 " "--sglang-mem-fraction-static 0.65 " "--sglang-enable-metrics "
 
-    ci_args = "--ci-test --sample-ownership-grace-steps 3 "
+    # Match test_qwen2.5_0.5B_fully_async_eval.py: a 1024-token straggler issued at the tail of rollout 0
+    # can stay in flight across the ~3s of active generation in rollouts 1-3.
+    ci_args = "--ci-test --sample-ownership-grace-steps 4 "
 
     misc_args = (
         "--attention-dropout 0.0 "
