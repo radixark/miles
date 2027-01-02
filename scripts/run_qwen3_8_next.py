@@ -4,8 +4,10 @@ python scripts/run_qwen3_8_next.py train --num-nodes 8 --num-gpus-per-node 4
 python scripts/run_qwen3_8_next.py train --model-name Qwen3.8-Flash-Next-4layer --num-nodes 1 --num-gpus-per-node 8
 python scripts/run_qwen3_8_next.py train --model-name Qwen4-35B-A3B --num-nodes 1 --num-gpus-per-node 4
 python scripts/run_qwen3_8_next.py train --model-name Qwen4-35B-A3B --train-mode lora --num-nodes 1 --num-gpus-per-node 4
+python scripts/run_qwen3_8_next.py train --model-name Qwen4-35B-A3B --hf-checkpoint /root/models/Qwen4-35B-A3B-FP8 --num-nodes 1 --num-gpus-per-node 8
 """
 
+import json
 import os
 import sys
 from dataclasses import dataclass
@@ -22,6 +24,15 @@ _MODEL_REGISTRY = {
     "Qwen3.8-Flash-Next-4layer": "qwen3.8-flash-next-4layer",
     "Qwen4-35B-A3B": "qwen4-35B-A3B",
 }
+
+
+def _is_fp8_checkpoint(hf_checkpoint: str) -> bool:
+    config_path = os.path.join(hf_checkpoint, "config.json")
+    if not os.path.isfile(config_path):
+        return False
+    with open(config_path, encoding="utf-8") as f:
+        quant_cfg = json.load(f).get("quantization_config") or {}
+    return quant_cfg.get("quant_method") == "fp8"
 
 
 @dataclass
@@ -44,6 +55,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     num_rollout: int = 5
     rollout_max_response_len: int = 4096
     check_weight_update_equal: bool = True
+    sglang_moe_runner_backend: str | None = None
     enable_r3: bool = False
     skip_saving: bool = True
     extra_args: str = ""
@@ -109,8 +121,8 @@ def _train(args: ScriptArgs):
         assert num_gpus == 32, f"the full-model layout is validated on 32 GPUs, got {num_gpus}"
         pipeline_parallel_size, engine_gpus = 8, 8
     elif args.model_name == "Qwen4-35B-A3B":
-        assert num_gpus == 4, f"the Qwen4-35B-A3B layout is validated on 4 GPUs, got {num_gpus}"
-        pipeline_parallel_size, engine_gpus = 1, 2
+        assert num_gpus in (4, 8), f"the Qwen4-35B-A3B layout is validated on 4 or 8 GPUs, got {num_gpus}"
+        pipeline_parallel_size, engine_gpus = (1, 2) if num_gpus == 4 else (2, 4)
     else:
         assert num_gpus in (4, 8), f"the 4-layer layout is validated on 4 or 8 GPUs, got {num_gpus}"
         pipeline_parallel_size, engine_gpus = 2, 4
@@ -154,10 +166,13 @@ def _train(args: ScriptArgs):
         "--adam-beta2 0.98 "
     )
 
+    moe_runner_backend = args.sglang_moe_runner_backend or (
+        "deep_gemm" if _is_fp8_checkpoint(args.hf_checkpoint) else "triton"
+    )
     sglang_args = (
         f"{engine_args}"
         "--sglang-linear-attn-prefill-backend flashinfer "
-        "--sglang-moe-runner-backend triton "
+        f"--sglang-moe-runner-backend {moe_runner_backend} "
         "--sglang-chunked-prefill-size 8192 "
         "--sglang-disable-radix-cache "
         "--router-health-success-threshold 1 "
