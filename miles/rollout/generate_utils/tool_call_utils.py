@@ -59,7 +59,8 @@ async def _execute_tool_call(
 
 
 def update_sample_with_tool_responses(sample: Sample, tool_messages: list[dict[str, Any]], tokenizer):
-    append_observation_tokens(sample, tokenize_tool_responses(tool_messages, tokenizer=tokenizer), tokenizer=tokenizer)
+    token_ids = tokenize_tool_responses(tool_messages, tokenizer=tokenizer, last_token_id=sample.tokens[-1])
+    append_observation_tokens(sample, token_ids, tokenizer=tokenizer)
 
 
 def append_observation_tokens(sample: Sample, token_ids: list[int], *, tokenizer) -> None:
@@ -87,13 +88,23 @@ def append_observation_tokens(sample: Sample, token_ids: list[int], *, tokenizer
 def tokenize_tool_responses(
     tool_messages: list[dict[str, Any]],
     tokenizer,
+    *,
+    last_token_id: int | None = None,
 ) -> list[int]:
-    return _tokenize_postfix_messages(tool_messages, tokenizer)
+    """Tokens the chat template appends after an assistant tool-call turn.
+
+    The engine stops on the token that closes an assistant turn (Qwen: ``<|im_end|>``), so a
+    sampled turn lacks what the template writes after it (Qwen: ``\\n``). When ``last_token_id``
+    is that closing token, the result starts with those template tokens.
+    """
+    return _tokenize_postfix_messages(tool_messages, tokenizer, last_token_id=last_token_id)
 
 
 def _tokenize_postfix_messages(
     postfix_messages: list[dict[str, Any]],
     tokenizer,
+    *,
+    last_token_id: int | None = None,
 ) -> list[int]:
     dummy_assistant = _build_dummy_assistant(postfix_messages)
     base_messages = [_DUMMY_USER, dummy_assistant]
@@ -116,7 +127,15 @@ def _tokenize_postfix_messages(
         f"{tokens_with=} {tokens_without=} "
         f"{tokenizer.decode(tokens_with)=} {tokenizer.decode(tokens_without)=} "
     )
+    turn_close = _last_special_token_index(tokens_without, tokenizer)
+    if turn_close is not None and tokens_without[turn_close] == last_token_id:
+        return tokens_with[turn_close + 1 :]
     return tokens_with[len(tokens_without) :]
+
+
+def _last_special_token_index(token_ids: list[int], tokenizer) -> int | None:
+    special_ids = set(tokenizer.all_special_ids)
+    return next((i for i in reversed(range(len(token_ids))) if token_ids[i] in special_ids), None)
 
 
 def _build_dummy_assistant(tool_responses: list[dict[str, Any]]) -> dict[str, Any]:

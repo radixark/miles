@@ -43,7 +43,7 @@ DP_SIZE = 2
 
 @pytest.fixture(autouse=True)
 def fakes(monkeypatch):
-    monkeypatch.setattr(tool_call_utils, "tokenize_tool_responses", lambda messages, tokenizer: list(messages))
+    monkeypatch.setattr(tool_call_utils, "tokenize_tool_responses", lambda messages, tokenizer, **_: list(messages))
     fake_store_refs(monkeypatch)
     stashes = types.ModuleType("radix_transfer_plugins.stashes.token_output")
     stashes.TokenOutputStash = object
