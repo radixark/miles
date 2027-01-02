@@ -1,0 +1,12 @@
+{
+  "namespace": "miles-grpo-sidecar",
+  "discovery": {"backend": "etcd", "endpoints": [{"host": "127.0.0.1", "port": 2379}]},
+  "nats_server": "nats://127.0.0.1:4222",
+  "pins": {
+    "dynamo": "95bfd880b233c11a228df490ac2aee13b225b1b2",
+    "sglang": "bda122ece59b9bb93e8b999b8a3fabbadef1a059",
+    "sglang_branch": "sglang-miles"
+  },
+  "sidecar": {"env": {"SGLANG_RUST_SERVER": "1"}},
+  "frontend": {"router_mode": "kv"}
+}
