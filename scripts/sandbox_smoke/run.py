@@ -109,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--backend",
         required=True,
-        help="sandbox platform, passed through to the connector (e2b, daytona, modal, novita, ...)",
+        help="sandbox platform, passed through to the connector (ate-env, e2b, daytona, modal, novita, ...)",
     )
     parser.add_argument(
         "--agent",
@@ -143,7 +143,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"sandbox-smoke: result={result}", flush=True)
 
-    reward = float(result.get("reward", 0.0))
+    raw_reward = result.get("reward")
+    reward = float(raw_reward) if raw_reward is not None else None
     exit_status = result.get("exit_status", "")
     if reward == 1.0 and exit_status == "Submitted":
         print("sandbox-smoke: PASS", flush=True)

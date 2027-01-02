@@ -5,9 +5,8 @@ credential from their own environment or from a key file; the launcher
 forwards only the file PATH (never the value, which would ride ray's
 runtime_env in plaintext) and address-like variables by value.
 
-PROVIDER_CREDENTIALS holds one entry per backend in
-openenv_sandbox_common.AGENT_MODULES; a provider is added there, not by
-growing a branch:
+PROVIDER_CREDENTIALS holds one entry per supported sandbox backend; a provider
+is added there, not by growing a branch:
 
   key_env_vars   what a worker must ALL have for the env-supply path to work
                  (Modal's credential is a token PAIR, not one key)
@@ -19,6 +18,10 @@ growing a branch:
                    enforced by preflight_sdk
   env_defaults     optional; provider runtime selectors forwarded with a safe
                    default while still allowing an explicit environment value
+  harbor_import_path  optional; external Harbor BaseEnvironment class
+                      (``module:Class``) passed via ``EnvironmentConfig.import_path``
+  sdk_reads_key_file  optional; True when the provider SDK reads ``file_env_var``
+                      natively and workers must not copy the secret into ``key_env_vars``
 """
 
 import importlib
@@ -27,6 +30,27 @@ import os
 from pathlib import Path
 
 PROVIDER_CREDENTIALS = {
+    "ate-env": {
+        "provider": "Agent Substrate (ate-env)",
+        "key_env_vars": ("SUBSTRATE_ENV_AUTH_TOKEN",),
+        "file_env_var": "SUBSTRATE_ENV_AUTH_TOKEN_FILE",
+        "arg_attr": "ate_env_auth_token_file",
+        "default_path": "~/.config/ate-env/token",
+        "provision_hint": "mkdir -p ~/.config/ate-env && echo <token> > ~/.config/ate-env/token",
+        "sdk": "ate_env_harbor",
+        "sdk_hint": "uv pip install -e '<env-rl>/clients/python' && uv pip install --no-deps -e '<env-rl>/integrations/harbor'",
+        # ate-env-rl reads SUBSTRATE_ENV_AUTH_TOKEN_FILE natively (with token
+        # reload) and raises if both token and token-file env vars are set.
+        "sdk_reads_key_file": True,
+        "harbor_import_path": "ate_env_harbor:AteEnvEnvironment",
+        "forward": (
+            "SUBSTRATE_ENV_API",
+            "SUBSTRATE_ENV_TLS_CA_FILE",
+            "SUBSTRATE_ENV_TLS_SERVER_NAME",
+            "SUBSTRATE_ENV_HARBOR_REGISTRY",
+        ),
+        "target": ("SUBSTRATE_ENV_API", "endpoint", "127.0.0.1:7777 (default)"),
+    },
     "daytona": {
         "provider": "Daytona",
         "key_env_vars": ("DAYTONA_API_KEY",),

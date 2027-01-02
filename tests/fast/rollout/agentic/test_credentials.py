@@ -27,7 +27,7 @@ _SPEC_KEYS = {
     "target",
 }
 # Per-backend extras a spec may carry; the launchers read them with .get().
-_OPTIONAL_SPEC_KEYS = {"env_defaults", "sdk_min_version"}
+_OPTIONAL_SPEC_KEYS = {"env_defaults", "sdk_min_version", "harbor_import_path", "sdk_reads_key_file"}
 
 
 # --- the credential table ----------------------------------------------------
@@ -311,3 +311,28 @@ def test_credential_available_needs_every_var_of_a_multi_var_provider(monkeypatc
 
     monkeypatch.setenv("MODAL_TOKEN_SECRET", "secret")
     assert credential_available(PROVIDER_CREDENTIALS["modal"], arg_path=absent)
+
+
+def test_ate_env_provisioning_forwards_token_path_and_endpoint_vars(monkeypatch, tmp_path):
+    """ate-env forwards the token file PATH and address/TLS vars, never the token value."""
+    token_file = tmp_path / "token"
+    token_file.write_text("sub_secret_token\n")
+    monkeypatch.setenv("SUBSTRATE_ENV_API", "https://ate-env-api.internal:7777")
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", "/etc/ssl/ate-ca.pem")
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME", raising=False)
+    monkeypatch.delenv("SUBSTRATE_ENV_HARBOR_REGISTRY", raising=False)
+    monkeypatch.setitem(sys.modules, "ate_env_harbor", types.ModuleType("ate_env_harbor"))
+
+    env: dict[str, str] = {}
+    provision_provider(env, PROVIDER_CREDENTIALS["ate-env"], arg_path=str(token_file))
+
+    assert env == {
+        "SUBSTRATE_ENV_AUTH_TOKEN_FILE": str(token_file),
+        "SUBSTRATE_ENV_API": "https://ate-env-api.internal:7777",
+        "SUBSTRATE_ENV_TLS_CA_FILE": "/etc/ssl/ate-ca.pem",
+    }
+    assert "sub_secret_token" not in str(env)
+
+    monkeypatch.setenv("SUBSTRATE_ENV_API", "https://user:tok@ate-env-api.internal:7777")
+    with pytest.raises(ValueError, match="embeds credentials"):
+        provision_provider({}, PROVIDER_CREDENTIALS["ate-env"], arg_path=str(token_file))

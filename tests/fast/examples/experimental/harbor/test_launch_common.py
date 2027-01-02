@@ -18,6 +18,7 @@ def _args(**overrides):
         harbor_trials_dir="/trials",
         agent_model_name="model",
         agent_timeout=5400,
+        ate_env_auth_token_file="",
         daytona_api_key_file="",
         e2b_api_key_file="",
         modal_config_file="",
@@ -30,7 +31,7 @@ def _args(**overrides):
 @pytest.fixture(autouse=True)
 def fake_harbor_and_sdk(monkeypatch):
     """harbor and the provider SDKs only need to be importable for the preflight."""
-    for name in ("harbor", "e2b", "daytona", "modal", "novita_sandbox"):
+    for name in ("harbor", "ate_env_harbor", "e2b", "daytona", "modal", "novita_sandbox"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
 
 
@@ -99,6 +100,23 @@ def test_env_kwargs_and_server_knobs_are_forwarded_when_set(monkeypatch):
     assert env["HARBOR_OVERRIDE_CPUS"] == "2"
     assert env["HARBOR_CPU_ENFORCEMENT_POLICY"] == "request"
     assert "HARBOR_MAX_SEQ_LEN" not in env
+
+
+def test_ate_env_provider_provisions_token_file_and_forwards_warm_knobs(monkeypatch, tmp_path):
+    token_file = tmp_path / "token"
+    token_file.write_text("sub_secret\n")
+    monkeypatch.setenv("SUBSTRATE_ENV_API", "10.0.0.5:7777")
+    monkeypatch.setenv("HARBOR_ATE_ENV_WARM", "1")
+    monkeypatch.setenv("HARBOR_ATE_ENV_WARM_NODES", "4")
+
+    env = launch_common.harbor_env_vars(_args(harbor_env_type="ate-env", ate_env_auth_token_file=str(token_file)))
+
+    assert env["HARBOR_ENV_TYPE"] == "ate-env"
+    assert env["SUBSTRATE_ENV_AUTH_TOKEN_FILE"] == str(token_file)
+    assert env["SUBSTRATE_ENV_API"] == "10.0.0.5:7777"
+    assert env["HARBOR_ATE_ENV_WARM"] == "1"
+    assert env["HARBOR_ATE_ENV_WARM_NODES"] == "4"
+    assert "sub_secret" not in str(env)
 
 
 def test_agentic_wiring_is_the_shipped_wiring():

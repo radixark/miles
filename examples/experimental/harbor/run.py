@@ -65,6 +65,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     agent_model_name: str = os.environ.get("AGENT_MODEL_NAME", "model")
     agent_timeout: int = int(os.environ.get("AGENT_TIMEOUT", "5400"))
     # provider key files; the launcher forwards the PATH, workers read the file
+    ate_env_auth_token_file: str = os.environ.get("SUBSTRATE_ENV_AUTH_TOKEN_FILE", "")
     daytona_api_key_file: str = os.environ.get("DAYTONA_API_KEY_FILE", "")
     e2b_api_key_file: str = os.environ.get("E2B_API_KEY_FILE", "")
     modal_config_file: str = os.environ.get("MODAL_CONFIG_PATH", "")
