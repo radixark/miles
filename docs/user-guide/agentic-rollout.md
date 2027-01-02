@@ -341,6 +341,8 @@ but treat it as best-effort until it passes the checks below.
 | Gemma 4 | `gemma4` |
 | Unregistered model or custom template (best-effort) | `default` |
 
+A training run that passes `qwen4exp` with a Qwen4 checkpoint is switched to `qwen4`, with a warning.
+
 More model families and verification history live in
 [issue #712](https://github.com/radixark/miles/issues/712).
 
