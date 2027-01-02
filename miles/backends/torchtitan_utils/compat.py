@@ -22,6 +22,12 @@ def backport_torch_apis() -> None:
 
 def install() -> None:
     _patch_fsdp2_grad_accumulation_attr_error()
+    from miles.platforms import current_platform
+
+    if current_platform.fsdp_comm_align:
+        from miles.backends.torchtitan_utils import fsdp_align
+
+        fsdp_align.install()
 
 
 def _stub_dist_moe_pipelining_apis() -> None:
