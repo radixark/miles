@@ -13,6 +13,7 @@ and the default it replaces.
 | **Rollout** | `--rollout-function-path` | The whole rollout loop |
 | | `--custom-agent-function-path` | The agent-environment loop inside a TITO session |
 | | `--custom-generate-function-path` | A single sample's generation |
+| | `--custom-sample-context-path` | A context around a single sample's generation and reward |
 | | `--data-source-path` | How prompts are loaded |
 | | `--eval-function-path` | The eval rollout |
 | **Session** | `--session-message-matcher` | Prefix-replay equivalence |
@@ -77,6 +78,48 @@ signatures load through the same adapter. See
 
 **Reference:** [`examples/experimental/search-r1/generate_with_search.py`](https://github.com/radixark/miles/blob/main/examples/experimental/search-r1/generate_with_search.py).
 
+
+### `--custom-sample-context-path`
+
+```python
+def sample_context(state, sample, evaluation) -> AbstractAsyncContextManager[None]: ...
+```
+
+Entered once per sample, for training and evaluation, around its generation and its reward. Use it when
+something must outlive the generation and end once the sample is graded, such as a working directory that
+the reward function reads:
+
+```python
+@asynccontextmanager
+async def sample_context(state, sample, evaluation):
+    with tempfile.TemporaryDirectory() as directory:
+        sample.metadata["directory"] = directory
+        yield
+```
+
+The context is entered outside the generation semaphore, so it does not hold a generation slot while the
+reward is computed. It exits when the sample is graded, fails or is cancelled. The fields of the
+function's `config_class` are in `state.args`. Under `--group-rm` the rewards are computed after every
+sample of the group has left its context.
+
+A training rollout aborts once it has its groups, and then only waits for the samples still pending,
+which it drops. A context whose sample would hold something expensive until then, such as a sandbox
+running a verifier, can end the sample at the abort by yielding inside `state.cancel_on_abort()`:
+
+```python
+@asynccontextmanager
+async def sample_context(state, sample, evaluation):
+    async with state.cancel_on_abort():
+        yield
+```
+
+Once the rollout aborts, the scope cancels the sample's task and ends it with `SampleAborted`, and miles
+returns the sample with `Sample.Status.ABORTED`, like one whose generation the engines aborted. Any other
+cancellation of the task stays a `CancelledError`, as without the scope. `await state.wait_aborted()`
+returns at the abort, for code that needs only the signal.
+
+**Default:** none. The legacy rollout (`MILES_USE_LEGACY_ROLLOUT_V1=1`) does not enter this context, and
+miles refuses the two together.
 
 ### `--custom-agent-function-path`
 

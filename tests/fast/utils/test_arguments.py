@@ -7,6 +7,7 @@ import re
 import sys
 import tempfile
 from collections.abc import Callable
+from contextlib import nullcontext
 from fnmatch import fnmatchcase
 from pathlib import Path
 from types import SimpleNamespace
@@ -886,6 +887,7 @@ def _fully_async_candidate_args(**overrides) -> SimpleNamespace:
         colocate=False,
         partial_rollout=False,
         mask_offpolicy_in_partial_rollout=False,
+        custom_sample_context_path=None,
         pause_generation_mode="retract",
         recompute_logprobs_via_prefill=False,
         rollout_all_samples_process_path=None,
@@ -895,6 +897,14 @@ def _fully_async_candidate_args(**overrides) -> SimpleNamespace:
         ft_components=[],
     )
     return SimpleNamespace(**(defaults | overrides))
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_the_legacy_rollout_refuses_a_sample_context_it_would_not_enter(monkeypatch, legacy):
+    monkeypatch.setenv("MILES_USE_LEGACY_ROLLOUT_V1", str(int(legacy)))
+    args = _fully_async_candidate_args(custom_sample_context_path="pkg.sample_context")
+    with pytest.raises(AssertionError, match="--custom-sample-context-path") if legacy else nullcontext():
+        _resolve_rollout_functions(args)
 
 
 def test_naming_the_fully_async_class_enables_the_mode():
@@ -967,6 +977,7 @@ def _make_fully_async_args(**overrides) -> SimpleNamespace:
         offload_rollout_level=["kv_cache", "weight"],
         update_weights_interval=1,
         partial_rollout=False,
+        custom_sample_context_path=None,
         pause_generation_mode="retract",
         namespaced_radix_cache=False,
         recompute_logprobs_via_prefill=False,

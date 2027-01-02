@@ -65,6 +65,7 @@ class FakeGenerateState:
     def __init__(self, args: Namespace):
         self.args = args
         self.sampling_params = {}
+        self.sample_context = None
         self.aborted = False
         self.reset_count = 0
 
