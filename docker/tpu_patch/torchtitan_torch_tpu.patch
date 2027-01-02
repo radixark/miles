@@ -62,7 +62,7 @@ index 0f6dd9e..bff9777 100644
      # set up explicit prefetching when EP is enabled for backward
      # pyrefly: ignore [no-matching-overload]
 diff --git a/torchtitan/distributed/utils.py b/torchtitan/distributed/utils.py
-index 9de899f..dcf7850 100644
+index 9de899f..5396f88 100644
 --- a/torchtitan/distributed/utils.py
 +++ b/torchtitan/distributed/utils.py
 @@ -6,11 +6,12 @@
@@ -145,7 +145,7 @@ index 9de899f..dcf7850 100644
 +    # Split only the scaling pass. Every batch uses the same reduced norm.
      for params in params_by_mesh.values():
 -        torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach)
-+        if not foreach:
++        if foreach is False:
 +            torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach)
 +            continue
 +        start = batch_bytes = 0

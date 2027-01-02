@@ -29,7 +29,7 @@ def test_clip_batches_share_one_norm(monkeypatch, foreach, dtype):
         norm = utils.clip_grad_norm_(iter(params), 1.0, foreach=foreach)
 
     batches = [[p.numel() for p in call.args[0]] for call in clip.call_args_list]
-    assert batches == ([[3, 1], [5], [2]] if foreach else [[3, 1, 5, 2]])
+    assert batches == ([[3, 1], [5], [2]] if foreach is not False else [[3, 1, 5, 2]])
     torch.testing.assert_close(norm, reference, rtol=0, atol=0)
     for p, ref in zip(params, expected, strict=True):
         torch.testing.assert_close(p.grad, ref.grad, rtol=0, atol=0)
