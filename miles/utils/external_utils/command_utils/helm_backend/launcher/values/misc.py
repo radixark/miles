@@ -42,6 +42,13 @@ class MooncakePlan(FrozenStrictBaseModel):
     port: int
 
 
+def pod_environment(
+    *, env: dict[str, str], infra_env: dict[str, str], values_run_env: dict[str, str]
+) -> dict[str, str]:
+    # Generated values overlay run.env from the values files. The chart then gives infra.env priority.
+    return values_run_env | env | infra_env
+
+
 class LaunchPlan(FrozenStrictBaseModel):
     run_id: str
     release: str
@@ -53,6 +60,7 @@ class LaunchPlan(FrozenStrictBaseModel):
     extra_python_paths: tuple[str, ...] = ()
     # infra.env of the values files, which the chart gives every pod below the pool's own env
     infra_env: dict[str, str] = {}
+    values_run_env: dict[str, str] = {}
     launch_record: str | None = None
     # None unless the run colocates
     colocate_mode: KubernetesColocateMode | None = None
@@ -106,7 +114,12 @@ class MooncakeInfo:
 class InfraInfo:
     @staticmethod
     def load(chart: str | Path, helm_values_files: list[str]) -> InfraValues:
-        return InfraValues.model_validate(_load_helm_values(chart, helm_values_files).get(_INFRA_KEY))
+        return InfraInfo.load_with_run_env(chart, helm_values_files)[0]
+
+    @staticmethod
+    def load_with_run_env(chart: str | Path, helm_values_files: list[str]) -> tuple[InfraValues, dict[str, str]]:
+        values = _load_helm_values(chart, helm_values_files)
+        return InfraValues.model_validate(values.get(_INFRA_KEY)), (values.get("run") or {}).get("env") or {}
 
     @staticmethod
     def shared_root(infra: InfraValues, *, namespace: str) -> str:

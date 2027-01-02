@@ -241,8 +241,9 @@ variables. Use data-network addresses in multi-node jobs; loopback addresses wor
 only when all clients run on one node.
 
 Not every client contributes a segment: the rollout manager never does, and among
-training actors one per node does. Size `global_segment_size` for that per-node
-contribution rather than for the total client count.
+training actors only `LOCAL_RANK == 0` processes with a positive `global_segment_size`
+contribute (one per Kubernetes pod or qualifying Ray node). Size `global_segment_size`
+for that per-pod or per-node contribution rather than for the total client count.
 
 Mooncake stores one replica by default. Request additional replicas with:
 
@@ -250,9 +251,26 @@ Mooncake stores one replica by default. Request additional replicas with:
 --mooncake-replica-num 2
 ```
 
-Additional replicas require additional Store capacity. Trainer fault tolerance
-(`--ft-components train`) needs at least two: a lost trainer takes its segment, and
-with it the only copy of every object stored there, so Miles refuses fewer.
+Additional replicas require additional Store capacity. For trainer fault tolerance
+(`--ft-components train`), Mooncake spreads replicas across distinct segments without
+cell awareness, so Miles requires `--mooncake-replica-num` strictly greater than the
+segments one cell can hold (`2` for single-pod/single-node cells, `3` for
+two-pod/two-node cells, and so on), and total segments strictly greater than any single
+cell's segments. Kubernetes validates this from pod scheduling at launch; Ray validates
+the `>= 2` floor at launch and checks exact segment counts from the realized placement
+group (counting trainer slots whose `LOCAL_RANK == 0`). In split deployments, every
+trainer reports `--mooncake-replica-num` (and, under `--ft-components train`, its
+segment bounds) in its deployment identity, and the primary launch verifies that primary
+passes at least as many replicas as every trainer and that the combined segments across
+all trainer deployments leave a segment outside any lost cell. Kubernetes counts only the
+cells each trainer waits for at startup (`--trainer-init-expected-num-cells`). A split trainer
+reports this count times the contributing pods per cell. Keeping the startup count fixed
+lets the pool scale without changing the controller template.
+A zero-capacity trainer reports zero segments and can rely on other trainers for storage.
+The deployment identity is an RPC wire contract, so readers ignore unknown fields from
+newer revisions. Upgrading to the revision that introduced replica and segment reporting
+still requires restarting the primary and every trainer deployment together; an earlier
+primary rejects these fields, while the new primary rejects trainers that do not report them.
 
 ## Replay data through the output store
 

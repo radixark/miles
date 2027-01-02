@@ -194,7 +194,7 @@ def _stub_launch_inputs(monkeypatch, *, specs, colocate: bool = False, on_comput
     monkeypatch.setattr(
         entrypoint,
         "parse_args",
-        lambda: parse_megatron_test_config(
+        lambda *, trainer_pod_env: parse_megatron_test_config(
             *sys.argv[1:], "--sglang-device", "cuda", *(["--colocate"] if colocate else [])
         ),
     )

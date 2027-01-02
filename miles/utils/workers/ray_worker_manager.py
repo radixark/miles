@@ -9,12 +9,13 @@ from typing import TYPE_CHECKING, Any
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
+from miles.utils.object_store_config import mooncake_trainer_segment_env
 from miles.utils.ray_utils import compute_ray_pin_head_options
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.backend_capability.ray import RayBackendCapability
 from miles.utils.workers.ray_worker_handle import RayWorkerHandle
 from miles.utils.workers.rpc.common.metadata import declared_concurrency_groups
-from miles.utils.workers.types import WorkerCommBackend
+from miles.utils.workers.types import DeployComponent, WorkerCommBackend
 from miles.utils.workers.worker_manager.core import WorkerManager
 from miles.utils.workers.worker_manager.runtime import GpuSlotRef, WorkerLaunchRequest, WorkerProcess, WorkerRuntime
 from miles.utils.workers.worker_spec import BaseSpec
@@ -201,10 +202,19 @@ def launch_ray_worker_manager(
     args: Any, specs: list[BaseSpec], *, worker_env: dict[str, str] | None = None, report_process_ends: bool = False
 ) -> ray.actor.ActorHandle:
     # placement_group reaches the capability through this module, so a top-level import back would deadlock both
-    from miles.ray.placement_group import create_placement_groups
+    from miles.ray.placement_group import create_placement_groups, validate_ray_mooncake_store_layout
 
     # TODO: pass in specs instead of args
     pgs = create_placement_groups(args)
+    segment_bounds = validate_ray_mooncake_store_layout(args, specs=specs, pgs=pgs, worker_env=worker_env)
+    if segment_bounds is not None and DeployComponent(args.deploy_component) is DeployComponent.TRAINER:
+        worker_env = {
+            **(worker_env or {}),
+            **mooncake_trainer_segment_env(
+                total_segments=segment_bounds[0],
+                max_segments_per_cell=segment_bounds[1],
+            ),
+        }
     return RayWorkerManager.launch(
         args,
         specs,

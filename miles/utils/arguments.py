@@ -4,7 +4,7 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -16,6 +16,7 @@ from miles.backends.megatron_utils.megatron_config import (
     ACTOR_ROLE,
     CRITIC_ROLE,
     MegatronTrainerConfig,
+    compute_trainer_args,
     compute_trainer_checkpoint_dir,
     resolve_megatron_config,
     resolve_mtp_num_layers,
@@ -34,7 +35,7 @@ from miles.backends.training_utils.weight_update.protocol_registry import valida
 from miles.backends.training_utils.weight_update.weights_export import validate_engine_weights_export_args
 from miles.platforms import current_platform
 from miles.ray.placement_group_layout import get_placement_group_layout, resolve_non_gpu_bundle_size
-from miles.ray.specs.train import external_trainer_controller_addrs
+from miles.ray.specs.train import compute_trainer_scheduling, external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
 from miles.router.backend import RouterKind
@@ -69,8 +70,10 @@ from miles.utils.msc_utils import reject_msc_checkpoint_args, storage_path
 from miles.utils.object_store_config import (
     MOONCAKE_MASTER_ADDRESS_KEY,
     ObjectStoreBackend,
+    assert_mooncake_segments_survive_cell_loss,
     compute_mooncake_init_kwargs_from_env,
     compute_mooncake_init_kwargs_vanilla,
+    mooncake_has_segment_capacity,
 )
 from miles.utils.output_store.config import check_output_store_args
 from miles.utils.rollout_data_config import RolloutDatasetConfig, check_dataset_length_limits, load_rollout_data_config
@@ -294,9 +297,14 @@ def parse_args(
     add_custom_arguments: Callable[[argparse.ArgumentParser], argparse.ArgumentParser] | None = None,
     entry: str = "train",
     preprocess_args: Callable[[argparse.Namespace], None] | None = None,
+    *,
+    trainer_pod_env: Mapping[str, str] = os.environ,
 ) -> AllConfig:
     args, _ = parse_args_and_get_parser(
-        add_custom_arguments=add_custom_arguments, entry=entry, preprocess_args=preprocess_args
+        add_custom_arguments=add_custom_arguments,
+        entry=entry,
+        preprocess_args=preprocess_args,
+        trainer_pod_env=trainer_pod_env,
     )
     return args
 
@@ -338,6 +346,8 @@ def parse_args_and_get_parser(
     add_custom_arguments: Callable[[argparse.ArgumentParser], argparse.ArgumentParser] | None = None,
     entry: str = "train",
     preprocess_args: Callable[[argparse.Namespace], None] | None = None,
+    *,
+    trainer_pod_env: Mapping[str, str] = os.environ,
 ) -> tuple[AllConfig, argparse.ArgumentParser]:
     assert entry in ("train", "serve"), f"unknown entry {entry!r}"
     # Users may call `parse_args` very early, thus we ensure logger is configured here
@@ -413,7 +423,7 @@ def parse_args_and_get_parser(
     args.entry = entry
     if preprocess_args is not None:
         preprocess_args(args)
-    miles_validate_args(args)
+    miles_validate_args(args, trainer_pod_env=trainer_pod_env)
 
     if backend == "megatron":
         previous_arg_names = set(vars(args))
@@ -1002,12 +1012,54 @@ def _validate_shared_object_store(args: argparse.Namespace, *, component: Deploy
     )
 
 
-def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
+def _kubernetes_mooncake_segment_bounds(
+    args: argparse.Namespace, *, trainer_pod_env: Mapping[str, str]
+) -> tuple[int, int]:
+    """Return `(total_segments, max_segments_per_cell)` for Kubernetes trainers this launch deploys.
+
+    On Kubernetes each nonzero-capacity trainer pod contributes one segment from LOCAL_RANK=0.
+    """
+    total_segments = max_segments_per_cell = 0
+    for trainer in resolve_megatron_config(args, base_args={}).trainers:
+        config = compute_trainer_args(args, trainer)
+        if not mooncake_has_segment_capacity(
+            config.mooncake_store_init_kwargs, environ={**trainer_pod_env, **config.train_env_vars}
+        ):
+            continue
+        segments = compute_trainer_scheduling(config, args).pods_per_cell()
+        # Pending cells beyond the controller's startup gate cannot guarantee a replica.
+        total_segments += config.trainer_init_expected_num_cells * segments
+        max_segments_per_cell = max(max_segments_per_cell, segments)
+    return total_segments, max_segments_per_cell
+
+
+def _validate_store_survives_a_lost_trainer(args: argparse.Namespace, *, trainer_pod_env: Mapping[str, str]) -> None:
     if (
         "train" not in args.ft_components
-        or ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE
+        or ObjectStoreBackend(args.object_store_backend) is not ObjectStoreBackend.MOONCAKE
     ):
         return
+    component = DeployComponent(args.deploy_component)
+    if ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES and component.selects(
+        DeployComponent.TRAINER
+    ):
+        total_segments, max_segments_per_cell = _kubernetes_mooncake_segment_bounds(
+            args, trainer_pod_env=trainer_pod_env
+        )
+        assert_mooncake_segments_survive_cell_loss(
+            mooncake_replica_num=args.mooncake_replica_num,
+            total_segments=total_segments if component is DeployComponent.ALL else None,
+            max_segments_per_cell=max_segments_per_cell,
+            context=(
+                f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} "
+                f"(which --cluster-backend {ClusterBackend.KUBERNETES.value} always uses)"
+            ),
+            hint="add trainer cells so at least one segment sits outside any lost cell",
+        )
+        return
+
+    # On Ray the realized node/GPU placement is only known after placement group creation
+    # (checked in validate_ray_mooncake_store_layout); non-trainer components also enforce >= 2 here.
     assert args.mooncake_replica_num >= 2, (
         f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} (which a cluster "
         f"backend without a Ray cluster always uses) needs --mooncake-replica-num 2 or more: "
@@ -1469,7 +1521,7 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
         )
 
 
-def miles_validate_args(args):
+def miles_validate_args(args, *, trainer_pod_env: Mapping[str, str] = os.environ):
     from miles.backends.training_utils.weight_update.protocol import (
         WeightTransferProtocol,
         get_weight_transfer_protocol_class,
@@ -2483,7 +2535,7 @@ def miles_validate_args(args):
     elif args.response_only_logits:
         validate_response_only_logits_args(args)
     _maybe_apply_dumper_overrides(args)
-    _validate_store_survives_a_lost_trainer(args)
+    _validate_store_survives_a_lost_trainer(args, trainer_pod_env=trainer_pod_env)
 
     args.api_server_port = _resolve_api_server_port(args)
     args.mini_ft_controller_enable = _resolve_mini_ft_controller_enable(args)

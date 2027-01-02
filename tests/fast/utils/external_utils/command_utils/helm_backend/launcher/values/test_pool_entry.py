@@ -257,3 +257,119 @@ class TestTheAccountAPoolRunsUnder:
 
         with pytest.raises(AssertionError, match="renders a service account"):
             build_values_as_launched([spec], LAYOUT, scaling=SCALING).as_values()
+
+
+class TestSplitTrainerMooncakeSegmentEnv:
+    def test_split_ft_trainer_controller_receives_kubernetes_segment_bounds_in_env(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ):
+        """A split K8s FT trainer controller reports its pod segment bounds to primary via env."""
+        from megatron.training import arguments as megatron_arguments
+        from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
+        from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.test_misc import (
+            RUN_CHART_DIR,
+            _written,
+        )
+
+        from miles.ray.specs.train import TrainerControllerSpec, TrainerSpec
+        from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import (
+            InfraInfo,
+            pod_environment,
+        )
+        from miles.utils.object_store_config import (
+            MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV,
+            MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV,
+            mooncake_trainer_segment_env,
+        )
+
+        monkeypatch.setattr(megatron_arguments, "get_device_arch_version", lambda: 10)
+        args = parse_megatron_test_config(
+            "--cluster-backend",
+            "kubernetes",
+            "--deploy-component",
+            "trainer",
+            "--run-uuid",
+            "0123456789abcdef",
+            "--object-store-backend",
+            "mooncake",
+            "--mooncake-store-init-kwargs",
+            '{"master_server_address": "master:50051"}',
+            "--use-fault-tolerance",
+            "--ft-components",
+            "train",
+            "--use-dynamic-batch-size",
+            "--max-tokens-per-gpu",
+            "1024",
+            "--trainer-init-expected-num-cells",
+            "2",
+            "--actor-num-nodes",
+            "4",
+            "--actor-num-gpus-per-node",
+            "8",
+            "--tensor-model-parallel-size",
+            "8",
+            "--pipeline-model-parallel-size",
+            "2",
+            "--num-layers",
+            "2",
+            "--num-attention-heads",
+            "8",
+            "--mooncake-replica-num",
+            "3",
+        )
+        [spec] = [TrainerControllerSpec.create(cfg) for cfg in TrainerControllerSpec.slice_configs(args)]
+        trainer_spec = TrainerSpec.create(spec.args)
+        plan = LAYOUT.model_copy(update={"orchestrator_command": [], "state_file": ""})
+        scaling = ScalingConfig.slice_from(args)
+        initial = build_values_as_launched([spec, trainer_spec], plan, scaling=scaling).run
+        expanded = build_values_as_launched(
+            [spec, trainer_spec], plan, scaling=scaling.model_copy(update={"actor_num_nodes": 6})
+        ).run
+
+        assert initial.trainer_engines[0].replicas == 2
+        assert expanded.trainer_engines[0].replicas == 3
+        assert initial.static_workers == expanded.static_workers
+        [entry] = initial.static_workers
+        for key, expected in mooncake_trainer_segment_env(total_segments=4, max_segments_per_cell=2).items():
+            assert entry.env is not None and entry.env[key] == expected
+
+        # Helm's infra.env wins over run.env. Neither inherits a launcher-only variable.
+        key = "MOONCAKE_GLOBAL_SEGMENT_SIZE"
+        monkeypatch.setenv(key, "0")
+        assert build_values_as_launched([spec], plan, scaling=scaling).run.static_workers == [entry]
+        zero_plan = plan.model_copy(update={"infra_env": {key: "0"}, "env": {key: "1gb"}})
+        monkeypatch.delenv(key)
+        [zero_entry] = build_values_as_launched([spec], zero_plan, scaling=scaling).run.static_workers
+        assert zero_entry.env[MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV] == "0"
+        assert zero_entry.env[MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV] == "0"
+
+        values = _written(tmp_path, {"run": {"env": {key: "0"}}})
+        infra, run_env = InfraInfo.load_with_run_env(RUN_CHART_DIR, [values])
+        from_file = plan.model_copy(update={"values_run_env": run_env, "infra_env": infra.env or {}})
+        [file_entry] = build_values_as_launched([spec], from_file, scaling=scaling).run.static_workers
+        assert file_entry.env[MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV] == "0"
+        assert pod_environment(env={key: "1gb"}, infra_env={}, values_run_env=run_env)[key] == "1gb"
+
+        client = TrainerControllerSpec.create(
+            spec.args.model_copy(
+                update={
+                    "mooncake_store_init_kwargs": {"master_server_address": "master:50051", "global_segment_size": 0}
+                }
+            )
+        )
+        [client_entry] = build_values_as_launched([client], plan, scaling=scaling).run.static_workers
+        assert client_entry.env[MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV] == "0"
+        assert client_entry.env[MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV] == "0"
+
+        unsplit = parse_megatron_test_config("--cluster-backend", "kubernetes")
+        [unsplit_spec] = [TrainerControllerSpec.create(cfg) for cfg in TrainerControllerSpec.slice_configs(unsplit)]
+        unsplit_entry = pool_entry.build_entry(
+            unsplit_spec,
+            plan=LAYOUT,
+            addresses={},
+            placement=ColocatePlacement(),
+            static_connections=StaticConnConfig(),
+            scaling=ScalingConfig.slice_from(unsplit),
+        )
+        assert MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV not in (unsplit_entry.env or {})
+        assert MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV not in (unsplit_entry.env or {})
