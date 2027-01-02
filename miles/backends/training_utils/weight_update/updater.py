@@ -6,10 +6,12 @@ buckets (senders transmit, other ranks join the gathers), and orchestrates
 LoRA adapter pushes.
 """
 
+import gc
 import logging
 import random
 from argparse import Namespace
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -209,7 +211,8 @@ class WeightUpdater:
                 if writer is not None:
                     writer.close(failed=RuntimeError("the weight update skipped this round"))
                 return False
-            self._sync(weight_version, writer, kv_offloaded_cell_ids, exporting=export_dir is not None)
+            with _garbage_collection_paused():
+                self._sync(weight_version, writer, kv_offloaded_cell_ids, exporting=export_dir is not None)
         except BaseException as error:
             if writer is not None:
                 writer.close(failed=error)
@@ -341,6 +344,21 @@ class WeightUpdater:
                 pinned=sglang_attention_dp_enabled(attn_dp_size=self.args.sglang.base_args["attn_dp_size"]),
             )
             self._registered_adapters.add(lora_name)
+
+
+@contextmanager
+def _garbage_collection_paused() -> Iterator[None]:
+    """Keep a collection from unloading a GPU kernel on the thread that sends the engines' requests.
+
+    The unload waits for the GPU, the GPU for the engines to join the broadcast, and the engines for that thread.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def _gather_lora_checksums(checksums: dict[str, dict[str, str]]) -> dict[str, dict[str, str]] | None:
