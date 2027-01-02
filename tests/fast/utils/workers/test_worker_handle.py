@@ -195,6 +195,20 @@ class TestRayWorkerHandleWaitReady:
 
         assert inner.__ray_ready__.call_count == 1
 
+    async def test_worker_takeover_reprobes_after_transient_actor_unavailability(self, monkeypatch):
+        from miles.utils import hot_restart
+
+        monkeypatch.setattr(hot_restart, "_WORKER_POLL_INTERVAL_SECONDS", 0.001)
+        handle, inner = _make_handle(
+            __ray_ready__=_FakeRemoteMethod([_raise_factory(_ray_actor_unavailable_error()), _return_factory(None)]),
+            get_init_state=_FakeRemoteMethod([_return_factory(hot_restart.InitState.NOT_INITED.value)]),
+        )
+
+        await hot_restart.wait_until_worker_not_initialized(handle, timeout=1.0)
+
+        assert inner.__ray_ready__.call_count == 2
+        assert inner.get_init_state.call_count == 1
+
     async def test_actor_death_is_reported_as_unreachable(self):
         """A worker that died during startup can never become ready."""
         handle, _inner = _make_handle(__ray_ready__=_FakeRemoteMethod([_raise_factory(_ray_actor_error())]))
