@@ -14,6 +14,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.hosted import HostedEngines
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import (
     SECTION_OF_CATEGORY,
+    STATIC_WORKERS_SECTION,
     TRAINER_ENGINES_SECTION,
     LaunchPlan,
 )
@@ -34,6 +35,7 @@ from miles.utils.workers.naming import compute_port_name
 from miles.utils.workers.serving.worker_config import ServeWorkerConfig
 from miles.utils.workers.types import PlatformAccess
 from miles.utils.workers.worker_provider.kubernetes.helm import env
+from miles.utils.workers.worker_provider.kubernetes.helm.naming import leaderworkerset_component_name
 from miles.utils.workers.worker_spec import (
     BaseCommandSpec,
     BaseServeSpec,
@@ -78,9 +80,15 @@ def build_entry(
     pods_per_cell = scheduling.pods_per_cell()
     gpus_per_pod = scheduling.gpus_per_pod()
 
+    object_name = (
+        naming.component_name(plan.release, spec.name)
+        if SECTION_OF_CATEGORY[spec.category] == STATIC_WORKERS_SECTION
+        else leaderworkerset_component_name(plan.release, spec.name)
+    )
+
     return PoolEntry(
         name=spec.name,
-        object_name=naming.component_name(plan.release, spec.name),
+        object_name=object_name,
         pool_id=spec.name,
         command=_pod_command(
             spec,

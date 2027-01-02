@@ -37,7 +37,7 @@ from tests.utils.soak.ft.types import POOL_TARGET_KIND, ResizeStep
 from miles.utils.external_utils import command_utils
 from miles.utils.test_utils.comparisons.metrics import assert_gradients_nonzero
 from miles.utils.workers.types import ClusterBackend
-from miles.utils.workers.worker_provider.kubernetes.helm.naming import component_name
+from miles.utils.workers.worker_provider.kubernetes.helm.naming import leaderworkerset_component_name
 
 SCALING_NUM_ROLLOUTS: int = 12
 
@@ -117,7 +117,7 @@ def run_scaling_scenario(
                 POOL_TARGET_KIND: [
                     ResizePoolForm(
                         namespace=config.namespace,
-                        workload=component_name(compute_release_of_config(config), pool_id),
+                        workload=leaderworkerset_component_name(compute_release_of_config(config), pool_id),
                         cell_type=cell_type,
                         schedule=SCALING_SCHEDULE,
                         relaunch_at_size=partial(
