@@ -52,6 +52,7 @@ class FakeGenerateState(GenerateState):
         self.generate_fn_semaphore = asyncio.Semaphore(2)
         self.generate_function = None
         self.sample_generate_functions = {}
+        self.sample_context = None
 
 
 class FakeDataSource:

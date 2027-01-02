@@ -15,6 +15,7 @@ def _args(*, dataset_hook: CustomFunctionConfig | None) -> ImmutableNamespace:
     return ImmutableNamespace(
         custom_generate_function_path=_hook("generate", generate_limit=2),
         custom_agent_function_path=_hook("agent", agent_limit=3),
+        custom_sample_context_path=None,
         custom_rm_path=_hook("reward", reward_limit=4),
         eval_datasets=[EvalDatasetConfig(name="eval", path="eval.jsonl", custom_generate_function_path=dataset_hook)],
         rollout_dataset_functions={},

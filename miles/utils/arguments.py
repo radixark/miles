@@ -168,6 +168,10 @@ def _resolve_rollout_functions(args) -> None:
             "--mask-offpolicy-in-partial-rollout does not re-extend the loss mask on the "
             "class-based rollout path yet; set MILES_USE_LEGACY_ROLLOUT_V1=1"
         )
+    if args.custom_sample_context_path is not None:
+        assert (
+            not use_legacy_rollout_v1()
+        ), "--custom-sample-context-path is not entered by the legacy rollout; unset MILES_USE_LEGACY_ROLLOUT_V1"
     if args.fully_async:
         assert (
             not use_legacy_rollout_v1()

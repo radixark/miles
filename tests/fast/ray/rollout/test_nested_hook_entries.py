@@ -43,6 +43,7 @@ class TestNestedHookEntries:
             eval_function_path=eval_hook,
             custom_generate_function_path=_hook("test-generate", generate_setting=3),
             custom_agent_function_path=_hook("test-agent", agent_setting=4),
+            custom_sample_context_path=None,
             custom_rm_path=_hook("test-reward", reward_setting=5),
         ).model_copy(
             update={
@@ -113,6 +114,7 @@ class TestNestedHookEntries:
             eval_function_path=_hook("eval", eval_setting=2),
             custom_generate_function_path=None,
             custom_agent_function_path=None,
+            custom_sample_context_path=None,
             custom_rm_path=None,
             eval_datasets=[
                 EvalDatasetConfig(
