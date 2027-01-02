@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import torch.distributed as dist
+from torch.distributed.checkpoint.api import CheckpointException
 
 from miles.utils.distributed_utils import get_gloo_group
 
@@ -48,7 +49,7 @@ def write_checkpoint_dir(
         # ranks may not share rank 0's view of the path (node-local disks); no-op on a shared one
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
         write_shards(checkpoint_dir)
-    except Exception as exc:
+    except (Exception, CheckpointException) as exc:
         write_error = exc
     errors = []
     if distributed:
@@ -59,6 +60,7 @@ def write_checkpoint_dir(
             f"{type(write_error).__name__}: {write_error}" if write_error is not None else None,
             group=get_gloo_group(),
         )
+    marker_written = False
     try:
         if write_error is not None:
             raise write_error
@@ -67,11 +69,20 @@ def write_checkpoint_dir(
                 "Checkpoint write failed: "
                 + "; ".join(f"rank {rank}: {error}" for rank, error in enumerate(errors) if error is not None)
             )
-        if is_rank0:
-            if completion_marker is not None:
-                (checkpoint_dir / completion_marker).touch()
-    except Exception:
-        if is_rank0:
+        if completion_marker is not None:
+            marker_error = [None]
+            if is_rank0:
+                try:
+                    (checkpoint_dir / completion_marker).touch()
+                    marker_written = True
+                except Exception as exc:
+                    marker_error[0] = exc
+            if distributed:
+                dist.broadcast_object_list(marker_error, src=0, group=get_gloo_group())
+            if marker_error[0] is not None:
+                raise marker_error[0]
+    except (Exception, CheckpointException):
+        if is_rank0 and not marker_written:
             try:
                 shutil.rmtree(checkpoint_dir)
             except OSError:

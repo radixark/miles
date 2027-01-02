@@ -58,3 +58,62 @@ def test_a_rank_that_does_not_see_rank_0s_directory_creates_its_own(tmp_path, mo
     write_checkpoint_dir(checkpoint, lambda directory: (directory / "shard_1").write_text("rank 1"))
 
     assert (checkpoint / "shard_1").read_text() == "rank 1"
+
+
+def test_dcp_failure_removes_unpublished_shards(tmp_path):
+    from torch.distributed.checkpoint.api import CheckpointException
+
+    def fail(directory):
+        raise CheckpointException("shard failed", {})
+
+    with pytest.raises(CheckpointException):
+        write_checkpoint_dir(tmp_path / "ckpt", fail)
+    assert not (tmp_path / "ckpt").exists()
+
+
+@pytest.fixture
+def marker_writer(monkeypatch):
+    monkeypatch.setattr(io.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(io.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(io.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(io, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(io.dist, "all_gather_object", lambda gathered, obj, group: None)
+
+
+@pytest.mark.parametrize("error", [OSError("marker failed"), RuntimeError("marker failed")])
+def test_marker_error_reaches_a_non_writer(tmp_path, monkeypatch, marker_writer, error):
+    def fail_touch(path):
+        raise error
+
+    broadcasts = []
+    monkeypatch.setattr(Path, "touch", fail_touch)
+    monkeypatch.setattr(io.dist, "broadcast_object_list", lambda values, src, group: broadcasts.append(values[0]))
+
+    with pytest.raises(type(error), match="marker failed"):
+        write_checkpoint_dir(tmp_path / "ckpt", lambda _: None, completion_marker="DONE")
+    assert not (tmp_path / "ckpt").exists()
+
+    # Replay the writer's actual broadcasts on rank 1.
+    monkeypatch.setattr(io.dist, "get_rank", lambda: 1)
+    errors = iter(broadcasts)
+    monkeypatch.setattr(
+        io.dist, "broadcast_object_list", lambda values, src, group: values.__setitem__(0, next(errors))
+    )
+    with pytest.raises(type(error), match="marker failed"):
+        write_checkpoint_dir(tmp_path / "ckpt", lambda _: None, completion_marker="DONE")
+
+
+def test_marker_broadcast_failure_preserves_published_checkpoint(tmp_path, monkeypatch, marker_writer):
+    step = tmp_path / "ckpt"
+
+    def broadcast(values, src, group):
+        if (step / "DONE").exists():
+            raise RuntimeError("broadcast failed")
+
+    monkeypatch.setattr(io.dist, "broadcast_object_list", broadcast)
+
+    with pytest.raises(RuntimeError, match="broadcast failed"):
+        write_checkpoint_dir(step, lambda path: (path / "shard").write_text("weights"), completion_marker="DONE")
+
+    assert (step / "DONE").exists()
+    assert (step / "shard").read_text() == "weights"

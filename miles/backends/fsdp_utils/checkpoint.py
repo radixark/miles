@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import shutil
 import time
 from functools import partial
 from pathlib import Path
@@ -14,15 +16,27 @@ from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_di
 from torch.distributed.checkpoint.stateful import Stateful
 
 from miles.backends.training_utils.checkpoint.pending_save import PendingSave
-from miles.backends.training_utils.checkpoint.tracker import CHECKPOINT_TRACKER_FILENAME, find_tracked_checkpoint
+from miles.backends.training_utils.checkpoint.tracker import (
+    CHECKPOINT_TRACKER_FILENAME,
+    find_tracked_checkpoint,
+    read_checkpoint_tracker_iteration,
+)
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
+from miles.utils.distributed_utils import RanksFailedError, agree_on_failure_context, raise_if_any_rank_failed
 from miles.utils.file_utils import atomic_torch_save, atomic_write_text
 
 logger = logging.getLogger(__name__)
 
 # keys of dcp_states in save(); one async gloo group each
 DCP_DIRNAMES = ("model", "optimizer", "lr_scheduler")
+
+_STEP_PREFIX = "iter_"
+_STEP_DIGITS = 7
+_INTERRUPTED_SUFFIX = ".interrupted-"
+_INTERRUPTED_RE = re.compile(
+    rf"\.{re.escape(_STEP_PREFIX)}[0-9]{{{_STEP_DIGITS},}}{re.escape(_INTERRUPTED_SUFFIX)}[0-9]+"
+)
 
 
 class ModelState(Stateful):
@@ -218,6 +232,21 @@ def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None
     dist.barrier()
 
 
+def _prune_interrupted_checkpoints(base_dir: Path) -> None:
+    try:
+        entries = list(base_dir.iterdir())
+    except OSError as exc:
+        logger.warning(f"[FSDP] Could not list checkpoints in {base_dir}: {exc}")
+        return
+
+    for old in entries:
+        try:
+            if _INTERRUPTED_RE.fullmatch(old.name) and not old.is_symlink() and old.is_dir():
+                shutil.rmtree(old)
+        except OSError as exc:
+            logger.warning(f"[FSDP] Could not prune interrupted checkpoint {old}: {exc}")
+
+
 def save(
     actor: Any,
     iteration: int,
@@ -237,7 +266,7 @@ def save(
 
     base_dir = Path(save_root).expanduser()
     step_id = iteration + 1
-    checkpoint_dir = base_dir / f"iter_{step_id:07d}"
+    checkpoint_dir = base_dir / f"{_STEP_PREFIX}{step_id:0{_STEP_DIGITS}d}"
 
     save_optim_and_scheduler = not actor.args.backend.no_save_optim
     save_optimizer = (
@@ -255,10 +284,18 @@ def save(
     # a state missing from DCP_DIRNAMES has no async group: fail on every save, not only async ones
     assert set(dcp_states) <= set(DCP_DIRNAMES), f"add {set(dcp_states) - set(DCP_DIRNAMES)} to DCP_DIRNAMES"
 
-    if dist.get_rank() == 0:
-        for dirname in dcp_states:
-            (checkpoint_dir / dirname).mkdir(parents=True, exist_ok=True)
-    dist.barrier()
+    with agree_on_failure_context(context="creating FSDP checkpoint directories"):
+        if dist.get_rank() == 0:
+            # Pruning is best-effort, but the retry must start with a clean directory.
+            if checkpoint_dir.is_dir() and step_id > (read_checkpoint_tracker_iteration(base_dir) or 0):
+                _prune_interrupted_checkpoints(base_dir)
+                stale = checkpoint_dir.rename(
+                    base_dir / f".{checkpoint_dir.name}{_INTERRUPTED_SUFFIX}{time.time_ns()}"
+                )
+                logger.warning(f"[FSDP] Moved unpublished checkpoint to {stale} before retrying")
+            checkpoint_dir.mkdir(parents=True)
+            for dirname in dcp_states:
+                (checkpoint_dir / dirname).mkdir()
 
     # read now: training goes on while an async save is written
     publish = partial(
@@ -278,8 +315,19 @@ def save(
         },
     )
     if async_save_groups is None:
-        for dirname, state in dcp_states.items():
-            dcp.save(state, checkpoint_id=str(checkpoint_dir / dirname))
+        try:
+            for dirname, state in dcp_states.items():
+                error = None
+                try:
+                    dcp.save(state, checkpoint_id=str(checkpoint_dir / dirname))
+                except (Exception, dcp.CheckpointException) as exc:
+                    error = exc
+                raise_if_any_rank_failed(error, context=f"saving FSDP {dirname}")
+        except RanksFailedError:
+            # Only clean up after all writers agreed to stop.
+            if dist.get_rank() == 0:
+                shutil.rmtree(checkpoint_dir, ignore_errors=True)
+            raise
         publish()
         return None
     futures = [
@@ -292,13 +340,11 @@ def save(
 def _publish_step(
     *, base_dir: Path, checkpoint_dir: Path, rng_state: dict[str, Any], metadata: dict[str, Any]
 ) -> None:
-    atomic_torch_save(_rng_path(checkpoint_dir, dist.get_rank()), rng_state)
-    # every rank's files land before rank 0 writes the tracker
-    dist.barrier()
+    with agree_on_failure_context(context="writing FSDP RNG states"):
+        atomic_torch_save(_rng_path(checkpoint_dir, dist.get_rank()), rng_state)
 
-    if dist.get_rank() == 0:
-        _write_checkpoint_metadata(checkpoint_dir / "meta.json", metadata)
-        atomic_write_text(base_dir / CHECKPOINT_TRACKER_FILENAME, str(metadata["iteration"]))
-        logger.info(f"[FSDP] Saved checkpoint to {checkpoint_dir}")
-
-    dist.barrier()
+    with agree_on_failure_context(context="publishing FSDP checkpoint"):
+        if dist.get_rank() == 0:
+            _write_checkpoint_metadata(checkpoint_dir / "meta.json", metadata)
+            atomic_write_text(base_dir / CHECKPOINT_TRACKER_FILENAME, str(metadata["iteration"]))
+            logger.info(f"[FSDP] Saved checkpoint to {checkpoint_dir}")
