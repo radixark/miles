@@ -631,6 +631,7 @@ Fault recovery must not cost end-to-end learning, which the comparison scenarios
 ### `scenario_random_crash_fully_async` and `scenario_realistic_gsm8k_fully_async`
 
 - **Random-crash Ray final evaluation**: the fully-async soak uses the normal `train_async.py` entry and evaluates the prepared GSM8K test split after the final weight update, with no pre-training eval, one sample per prompt and a 200-token response limit. Normal eval preparation resumes rollout health checks; the original final-state and fault-coverage assertions remain unchanged.
+- **Why the random-crash soak sets `--rollout-health-check-interval 1`**: a weight update pauses rollout health checks, and after the final eval resumes them a cell reads Unknown until its checker wakes, up to one interval later. The eval can finish in under 10 seconds, so the default 30-second interval can end the run before any cell is ready again.
 - **Random-crash Ray probe grace**: the fully-async eager soak sets `--trainer-heartbeat-checker-first-wait 0`; a 300-second wait after each recovery otherwise consumes its 60-rollout injection window before every enabled fault form can run. Health probes, quiescence, recovery witnesses and coverage assertions remain mandatory.
 
 ```

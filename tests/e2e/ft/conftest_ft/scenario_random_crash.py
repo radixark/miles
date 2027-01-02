@@ -16,6 +16,7 @@ from tests.e2e.ft.conftest_ft.cli_options import (
     TrainerCrashIntervalSecondsOption,
 )
 from tests.e2e.ft.conftest_ft.execution import (
+    ROLLOUT_HEALTH_CHECK_INTERVAL_SECONDS,
     get_common_train_args,
     get_ft_args,
     materialize_cyclic_debug_rollout_data,
@@ -156,6 +157,7 @@ def _build_train_args(
     if ft_mode.has_real_rollout:
         train_args += "--update-weight-transfer-mode p2p "
         train_args += "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine "
+        train_args += f"--rollout-health-check-interval {ROLLOUT_HEALTH_CHECK_INTERVAL_SECONDS} "
     assert_fresh_dump_dir(Path(dump_dir))
     return train_args
 
