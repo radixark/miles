@@ -214,6 +214,7 @@ Staleness control decides which of those groups training is allowed to see:
 | Flag | Effect |
 |---|---|
 | `--max-weight-staleness` | Maximum gap between a group's oldest weight version and the current engine version. Unset by default, which disables the filter |
+| `--max-weight-version-span` | Switches the `--max-weight-staleness S` filter to a version window, the admission rule of Tunix's `off_policy_steps` / `max_version_span`. Unset by default |
 | `--async-unused-samples-handler` | What happens to a group training does not use, either aborted or too stale. The default `drop` discards it; `retry` recycles its prompts into the data source for regeneration. Dynamic-filter rejects are always dropped |
 | `--async-submit-within-staleness` | Also applies `--max-weight-staleness N` when the worker submits a group, instead of only when the trainer takes it. Off by default |
 
@@ -230,6 +231,19 @@ hands out groups in completion order:
 
 The flag counts staleness in training steps, so it requires `--update-weights-interval 1`
 and one optimizer step per rollout.
+
+With `--max-weight-version-span M`, a group is kept only if:
+
+- every sample's generated-token versions never decrease in generation order (a decrease
+  means the weights were rolled back mid-sample);
+- the group's newest version minus its oldest version is at most `M`;
+- the group's newest version is between `current - S` and `current`.
+
+The oldest-version rule judges a multi-turn episode by its first turn, so an episode that
+lives through more than `S` weight updates is always recycled, and training leans toward
+short episodes. The window judges the episode by its last turn and bounds how many versions
+it spans, so its first turn may be up to `S + M` versions old. Only generated-token versions
+count, as for the default rule.
 
 When those knobs are not enough, `--custom-async-data-buffer-path` replaces the buffer
 itself. This is a larger step than setting any flag above: your `DataBuffer` subclass
@@ -366,6 +380,8 @@ rollout/fully_async/avg_generation_version_span, rollout/fully_async/max_generat
 rollout/fully_async/token_weighted_staleness
 rollout/fully_async/weight_version_sample_coverage
 rollout/fully_async/buffer_avg_staleness, rollout/fully_async/buffer_max_staleness
+rollout/fully_async/stale_groups_filtered_{version_regression,version_span,newest_lag}
+rollout/fully_async/version_window_kept_beyond_staleness
 rollout/dynamic_filter/drop_<reason>
 ```
 
@@ -383,6 +399,10 @@ otherwise it does not. The metrics separate three parts of policy provenance:
 - `token_weighted_staleness` averages `current_version - span.version`, weighting each
   numeric version span by its number of generated tokens. It therefore describes the
   typical version gap of stamped generation tokens rather than the oldest token only.
+- With `--max-weight-version-span`, `stale_groups_filtered_<reason>` splits
+  `stale_groups_filtered` by the condition a group failed, and
+  `version_window_kept_beyond_staleness` counts selected groups whose oldest version is
+  more than `--max-weight-staleness` behind, which the default rule would have recycled.
 
 `weight_version_sample_coverage` is the fraction of selected samples with at least one
 numeric version span. Missing provenance is excluded from lag averages, not treated as

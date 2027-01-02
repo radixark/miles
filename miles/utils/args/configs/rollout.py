@@ -580,6 +580,19 @@ class RolloutRelatedRolloutOnlyConfig(BaseConfig):
             )
         ),
     ] = None
+    max_weight_version_span: A[
+        int | None,
+        Arg(
+            help=(
+                "Switch the --max-weight-staleness S filter of the default fully async data buffer to a version "
+                "window: a group is kept only if each sample's generated-token weight versions never decrease, the "
+                "group's newest minus oldest version is at most this span, and its newest version is at most S "
+                "behind the current engine version and not newer than it. Long multi-turn samples can then start "
+                "up to S + span versions back. None (default) keeps the oldest-version rule. Requires "
+                "--fully-async and --max-weight-staleness."
+            )
+        ),
+    ] = None
     async_submit_within_staleness: A[
         bool,
         Arg(

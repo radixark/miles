@@ -57,6 +57,7 @@ from miles.utils.arguments import (
     _resolve_skip_actor_forward_only,
     _validate_deploy_component,
     _validate_fused_lm_head_lora_targets,
+    _validate_max_weight_version_span,
     _validate_rematerialize_param_from_master_weight,
     check_pd_weight_update,
     get_miles_extra_args_provider,
@@ -874,6 +875,50 @@ def test_fully_async_eval_resolves_to_the_producer_itself():
     override = SimpleNamespace(rollout_function_path=None, eval_function_path="pkg.CustomEval", fully_async=True)
     resolve_rollout_function_paths(override)
     assert (override.rollout_function_path, override.eval_function_path) == (path, "pkg.CustomEval")
+
+
+class TestMaxWeightVersionSpan:
+    @staticmethod
+    def _args(**overrides) -> SimpleNamespace:
+        return SimpleNamespace(
+            **(dict(fully_async=True, max_weight_staleness=3, max_weight_version_span=4) | overrides)
+        )
+
+    @pytest.mark.parametrize("span", [None, 0, 4])
+    def test_a_valid_setting_passes(self, span):
+        _validate_max_weight_version_span(self._args(max_weight_version_span=span))
+
+    def test_unset_needs_nothing_else(self):
+        """Default off: a run without fully async or a staleness limit is not affected."""
+        _validate_max_weight_version_span(
+            self._args(fully_async=False, max_weight_staleness=None, max_weight_version_span=None)
+        )
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            pytest.param(dict(fully_async=False), id="not_fully_async"),
+            pytest.param(dict(max_weight_staleness=None), id="no_staleness_limit"),
+            pytest.param(dict(max_weight_staleness=-1), id="negative_staleness_limit"),
+        ],
+    )
+    def test_the_span_without_the_staleness_filter_it_changes_is_refused(self, overrides):
+        """The span only reshapes the --max-weight-staleness filter, so alone it would be a silent no-op."""
+        with pytest.raises(AssertionError, match="requires --fully-async and --max-weight-staleness >= 0"):
+            _validate_max_weight_version_span(self._args(**overrides))
+
+    def test_a_negative_span_is_refused(self):
+        with pytest.raises(AssertionError, match="must be >= 0"):
+            _validate_max_weight_version_span(self._args(max_weight_version_span=-1))
+
+    def test_the_parsed_flag_reaches_the_validation(self):
+        args = get_megatron_arg_parser().parse_args(
+            ["--num-rollout", "1", "--max-weight-version-span", "4"] + REQUIRED_ARGS
+        )
+
+        assert args.max_weight_version_span == 4
+        with pytest.raises(AssertionError, match="max-weight-version-span"):
+            miles_validate_args(args)
 
 
 def _fully_async_candidate_args(**overrides) -> SimpleNamespace:

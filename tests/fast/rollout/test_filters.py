@@ -10,12 +10,14 @@ import pytest
 from miles.rollout.filter_hub import dynamic_sampling_filters
 from miles.rollout.filter_hub.base_types import DynamicFilterOutput, FilterOutput, MetricGatherer, iter_samples
 from miles.rollout.filter_hub.common_filters import (
+    VersionWindowRejection,
     apply_aborted_filter,
     apply_missing_reward_filter,
     apply_preput_filters,
     apply_reward_nonzero_std_filter,
     group_staleness,
     group_weight_version_stats,
+    version_window_rejection,
 )
 from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.utils.function_registry import load_function
@@ -309,6 +311,83 @@ def test_group_staleness_uses_oldest_version_across_nested_samples():
     assert group_staleness(group, current_version=None) is None
     assert group_staleness([make_sample()], current_version=10) is None
     assert group_staleness([make_sample(weight_versions=("12",))], current_version=10) == -2
+
+
+def _turns(*versions: str | tuple[str, ...]) -> Sample:
+    """One sample, one generation call per argument; a tuple is a call whose weights changed mid-decode."""
+    sample, pos = Sample(reward=1.0, status=Sample.Status.COMPLETED), 0
+    for call in versions:
+        spans = []
+        for version in (call,) if isinstance(call, str) else call:
+            spans.append(WeightVersionSpan(version=version, abs_start=pos, abs_end=pos + 1))
+            pos += 1
+        sample.weight_versions.append(WeightVersionsPerCall(spans=spans))
+    return sample
+
+
+class TestVersionWindowRejection:
+    """Off-policy steps S = 3 and span 4, the setting of the Tunix reference this rule matches."""
+
+    @pytest.mark.parametrize(
+        "group, expected",
+        [
+            pytest.param([_turns("3", "7"), _turns("7")], None, id="oldest_lag_7_newest_fresh"),
+            pytest.param([_turns("6", "10"), _turns("10")], None, id="span_exactly_at_the_limit"),
+            pytest.param([_turns("7"), _turns("7")], None, id="newest_lag_exactly_s"),
+            pytest.param([_turns("7", "7"), _turns("7")], None, id="same_version_in_consecutive_turns"),
+            pytest.param([_turns(("8", "9")), _turns("9")], None, id="weights_changed_inside_one_turn"),
+            pytest.param([_turns("2", "7"), _turns("7")], VersionWindowRejection.VERSION_SPAN, id="span_5"),
+            pytest.param([_turns("7"), [_turns("2")]], VersionWindowRejection.VERSION_SPAN, id="span_across_nested"),
+            pytest.param([_turns("6"), _turns("6")], VersionWindowRejection.NEWEST_LAG, id="newest_lag_4"),
+            pytest.param([_turns("11"), _turns("11")], VersionWindowRejection.NEWEST_LAG, id="newer_than_current"),
+            pytest.param(
+                [_turns("8", "7"), _turns("8")],
+                VersionWindowRejection.VERSION_REGRESSION,
+                id="regression_across_turns",
+            ),
+            pytest.param(
+                [_turns(("9", "8")), _turns("9")], VersionWindowRejection.VERSION_REGRESSION, id="regression_in_turn"
+            ),
+        ],
+    )
+    def test_the_span_rule(self, group, expected):
+        """Every trajectory non-decreasing, group max - min <= span, group max in [current - S, current]."""
+        assert version_window_rejection(group, current_version=10, max_staleness=3, max_version_span=4) == expected
+
+    def test_two_samples_out_of_order_with_each_other_are_not_a_regression(self):
+        """Monotonicity is per trajectory: a sibling that started later may carry newer versions."""
+        group = [_turns("9"), _turns("7", "8")]
+
+        assert version_window_rejection(group, current_version=10, max_staleness=3, max_version_span=4) is None
+
+    @pytest.mark.parametrize(
+        "group, expected",
+        [
+            pytest.param([_turns("7"), _turns("10")], None, id="oldest_lag_at_the_limit"),
+            pytest.param([_turns("3", "7"), _turns("7")], VersionWindowRejection.STALENESS, id="oldest_lag_7"),
+            pytest.param([_turns("8", "7"), _turns("8")], None, id="regression_is_not_judged"),
+            pytest.param([_turns("11")], None, id="newer_than_current_is_kept"),
+        ],
+    )
+    def test_without_a_span_the_oldest_version_rule_is_unchanged(self, group, expected):
+        assert version_window_rejection(group, current_version=10, max_staleness=3, max_version_span=None) == expected
+
+    @pytest.mark.parametrize("max_version_span", [None, 4])
+    def test_nothing_to_judge_keeps_the_group(self, max_version_span):
+        """No staleness limit, no current version, or no numeric version: the default buffer keeps the group."""
+        old = [_turns("1"), _turns("1")]
+        unversioned = [make_sample(), make_sample(weight_versions=("default",))]
+
+        for group, current_version, max_staleness in ((old, 10, None), (old, None, 3), (unversioned, 10, 0)):
+            assert (
+                version_window_rejection(
+                    group,
+                    current_version=current_version,
+                    max_staleness=max_staleness,
+                    max_version_span=max_version_span,
+                )
+                is None
+            )
 
 
 def test_group_weight_version_stats_preserve_sample_and_token_populations():

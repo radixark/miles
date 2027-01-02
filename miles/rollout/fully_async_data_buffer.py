@@ -13,6 +13,7 @@ import random
 import time
 from abc import ABC, abstractmethod
 from argparse import ArgumentParser, Namespace
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
@@ -21,10 +22,12 @@ from typing import Any
 from miles.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter, iter_samples
 from miles.rollout.filter_hub.common_filters import (
     GroupWeightVersionStats,
+    VersionWindowRejection,
     apply_aborted_filter,
     apply_missing_reward_filter,
     group_staleness,
     group_weight_version_stats,
+    version_window_rejection,
 )
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.function_registry import load_function
@@ -40,6 +43,13 @@ Group = list[Sample | list[Sample]]
 DATA_BUFFER_PATH_PER_MODEL_FLAG = "--custom-async-data-buffer-path-per-model"
 
 NO_PROGRESS_WARN_SECS = 30.0
+
+# What --max-weight-version-span can reject a group for, each reported as its own counter.
+_SPAN_REJECTIONS = (
+    VersionWindowRejection.VERSION_REGRESSION,
+    VersionWindowRejection.VERSION_SPAN,
+    VersionWindowRejection.NEWEST_LAG,
+)
 
 
 class UnusedReason(str, Enum):
@@ -150,7 +160,8 @@ class DefaultDataBuffer(DataBuffer):
 
     Rejected on get, because staleness depends on when the group is consumed:
 
-    - groups beyond ``--max-weight-staleness``
+    - groups beyond ``--max-weight-staleness``, or outside the version window
+      when ``--max-weight-version-span`` is set
 
     Dataflow control options:
 
@@ -187,6 +198,8 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_gatherer = MetricGatherer()
         self._metric_aborted_groups = 0
         self._metric_stale_groups = 0
+        self._metric_stale_groups_by_rejection: Counter[VersionWindowRejection] = Counter()
+        self._metric_kept_beyond_staleness = 0
         self._metric_consumed_staleness: list[int] = []
         self._metric_selected_newest_lag: list[int] = []
         self._metric_selected_version_span: list[int] = []
@@ -273,19 +286,30 @@ class DefaultDataBuffer(DataBuffer):
                 version_stats = group_weight_version_stats(entry.group)
                 if (staleness := version_stats.oldest_lag(current_version)) is not None:
                     self._metric_consumed_staleness.append(staleness)
+                    if self._args.max_weight_version_span is not None:
+                        # kept by the version window although its oldest token is beyond --max-weight-staleness
+                        self._metric_kept_beyond_staleness += int(staleness > self._args.max_weight_staleness)
                 self._record_selected_version_stats(version_stats, current_version)
             return entries
 
     def _drop_stale(self, current_version: int | None) -> None:
         limit = self._args.max_weight_staleness
+        span = self._args.max_weight_version_span
         kept: list[DataBufferInput] = []
         for entry in self._buffer:
-            staleness = group_staleness(entry.group, current_version)
-            if limit is None or staleness is None or staleness <= limit:
+            rejection = version_window_rejection(
+                entry.group, current_version=current_version, max_staleness=limit, max_version_span=span
+            )
+            if rejection is None:
                 kept.append(entry)
             else:
-                logger.info(f"Filtered stale group ({staleness=} > max={limit})")
+                stats = group_weight_version_stats(entry.group)
+                logger.info(
+                    f"Filtered stale group ({rejection.value}: oldest={stats.oldest_version} "
+                    f"newest={stats.newest_version} {current_version=} max_staleness={limit} max_version_span={span})"
+                )
                 self._metric_stale_groups += 1
+                self._metric_stale_groups_by_rejection[rejection] += 1
                 record_dropped_samples([entry.prompt_group, entry.group])
                 self._unused_handler_fn(entry.prompt_group, UnusedReason.STALE)
 
@@ -347,6 +371,12 @@ class DefaultDataBuffer(DataBuffer):
             f"{prefix}stale_groups_filtered": self._metric_stale_groups,
             **self._metric_gatherer.collect(),
         }
+        if self._args.max_weight_version_span is not None:
+            metrics[f"{prefix}version_window_kept_beyond_staleness"] = self._metric_kept_beyond_staleness
+            for rejection in _SPAN_REJECTIONS:
+                metrics[f"{prefix}stale_groups_filtered_{rejection.value}"] = self._metric_stale_groups_by_rejection[
+                    rejection
+                ]
         if consumed := self._metric_consumed_staleness:
             metrics[f"{prefix}avg_staleness"] = sum(consumed) / len(consumed)
             metrics[f"{prefix}max_staleness"] = max(consumed)
@@ -380,6 +410,8 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_samples = 0
         self._metric_selected_versioned_samples = 0
         self._metric_aborted_groups = self._metric_stale_groups = 0
+        self._metric_stale_groups_by_rejection = Counter()
+        self._metric_kept_beyond_staleness = 0
         return metrics
 
 

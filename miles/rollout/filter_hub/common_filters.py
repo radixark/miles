@@ -1,11 +1,13 @@
 from argparse import Namespace
 from dataclasses import dataclass
+from enum import Enum
+from itertools import pairwise
 
 import torch
 
 from miles.rollout.filter_hub.base_types import FilterOutput, MetricGatherer, call_dynamic_filter, iter_samples
 from miles.rollout.reward_shaping import apply_length_penalty, is_correct_reward
-from miles.utils.types import Sample
+from miles.utils.types import Sample, compute_numeric_versions_of_spans
 
 Group = list[Sample | list[Sample]]
 
@@ -120,3 +122,45 @@ def apply_reward_nonzero_std_filter(args, samples: list[Sample | list[Sample]], 
 
 def group_staleness(group: Group, current_version: int | None) -> int | None:
     return group_weight_version_stats(group).oldest_lag(current_version)
+
+
+class VersionWindowRejection(str, Enum):
+    STALENESS = "staleness"
+    VERSION_REGRESSION = "version_regression"
+    VERSION_SPAN = "version_span"
+    NEWEST_LAG = "newest_lag"
+
+
+def version_window_rejection(
+    group: Group, *, current_version: int | None, max_staleness: int | None, max_version_span: int | None
+) -> VersionWindowRejection | None:
+    """Why training may not use ``group`` at ``current_version``, or None when it may.
+
+    Only numeric generated-token versions are judged; a group without any is kept.
+
+    - ``max_version_span`` None: the oldest version is at most ``max_staleness`` behind ``current_version``.
+    - ``max_version_span`` set: each sample's versions never decrease in generation order, the group's newest
+      minus oldest version is at most ``max_version_span``, and the newest version is in
+      ``[current_version - max_staleness, current_version]``. This is Tunix's ``off_policy_steps`` /
+      ``max_version_span`` admission rule.
+    """
+    if max_staleness is None or current_version is None:
+        return None
+    stats = group_weight_version_stats(group)
+    if stats.oldest_version is None:
+        return None
+    if max_version_span is None:
+        return VersionWindowRejection.STALENESS if stats.oldest_lag(current_version) > max_staleness else None
+    if any(_versions_decrease(sample) for sample in iter_samples(group)):
+        return VersionWindowRejection.VERSION_REGRESSION
+    if stats.newest_version - stats.oldest_version > max_version_span:
+        return VersionWindowRejection.VERSION_SPAN
+    if not 0 <= stats.newest_lag(current_version) <= max_staleness:
+        return VersionWindowRejection.NEWEST_LAG
+    return None
+
+
+def _versions_decrease(sample: Sample) -> bool:
+    """Whether a version is older than one generated before it, e.g. after weights were rolled back mid-sample."""
+    versions = compute_numeric_versions_of_spans(sample.all_weight_version_spans)
+    return any(earlier > later for earlier, later in pairwise(versions))
