@@ -325,33 +325,35 @@ def process_rollout_data(
 
     store = object_store.get_instance()
 
-    if args.delay_split_train_data_by_dp:
-        get_result = store.get(rollout_data_ref)
-        raw = get_result.value
-        if (x := witness_info) is not None:
-            raw = {**raw, "seq_witness_ids": x.witness_ids}
-        with SampleOwnershipRecorder.suppress_drop_logging():
-            raw = split_train_data_by_dp(args, raw, train_parallel_config=train_parallel_config)
-        if args.enable_sample_ownership_checker:
-            assert sum(len(shard["tokens"]) for shard in raw) == len(
-                get_result.value["tokens"]
-            ), "Dropping samples during delayed DP splitting is not supported with the sample ownership checker."
-        if witness_info is not None:
-            _assert_witness_rows(total_rows=len(get_result.value["tokens"]), shards=raw)
-        rollout_data = raw[dp_rank]
-    else:
-        assert len(rollout_data_ref) == train_parallel_config.dp_size
-        assert witness_info is None
-        get_result = store.get(rollout_data_ref[dp_rank])
-        rollout_data = dict(get_result.value)
-
+    get_result: object_store.ObjectStoreGetResult | None = None
     try:
+        if args.delay_split_train_data_by_dp:
+            get_result = store.get(rollout_data_ref)
+            raw = get_result.value
+            if (x := witness_info) is not None:
+                raw = {**raw, "seq_witness_ids": x.witness_ids}
+            with SampleOwnershipRecorder.suppress_drop_logging():
+                raw = split_train_data_by_dp(args, raw, train_parallel_config=train_parallel_config)
+            if args.enable_sample_ownership_checker:
+                assert sum(len(shard["tokens"]) for shard in raw) == len(
+                    get_result.value["tokens"]
+                ), "Dropping samples during delayed DP splitting is not supported with the sample ownership checker."
+            if witness_info is not None:
+                _assert_witness_rows(total_rows=len(get_result.value["tokens"]), shards=raw)
+            rollout_data = raw[dp_rank]
+        else:
+            assert len(rollout_data_ref) == train_parallel_config.dp_size
+            assert witness_info is None
+            get_result = store.get(rollout_data_ref[dp_rank])
+            rollout_data = dict(get_result.value)
+
         # In place on this shard's own dict: get_result.value stays as stored.
         maybe_materialize_store_plans(args, rollout_data, store=output_store)
         return process_rollout_data_shard(args, rollout_data), get_result
     except BaseException as e:
         # The caller releases get_result only once it is returned: an FT retry would leak a buffer per attempt.
-        get_result.__exit__(type(e), e, e.__traceback__)
+        if get_result is not None:  # None: nothing was read, so there is nothing to release
+            get_result.__exit__(type(e), e, e.__traceback__)
         raise
 
 
