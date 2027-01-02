@@ -167,7 +167,7 @@ def loss_function(
 ) -> tuple[torch.Tensor, int | torch.Tensor, dict]:
     """Dispatch to the configured loss and rescale for Megatron integration.
 
-    Selects "policy_loss", "score_centering", "value_loss", "sft_loss", or a custom loss
+    Selects "policy_loss", "fipo_loss", "score_centering", "value_loss", "sft_loss", or a custom loss
     function based on `args.loss_type`, or the Tinker loss specified by
     `batch["loss_fn"]`. Computes the loss and metrics, then
     rescales the loss by micro-batch and parallelism factors to integrate with
@@ -231,10 +231,9 @@ def loss_function(
     else:
         loss, log = func(fn_args, batch, logits, sum_of_sample_mean)
 
-    # Forces autograd to traverse the full graph on every rank to avoid hang.
-    # fp32 sum: an fp16 logits sum can overflow to inf, and 0 * inf is nan.
+    # Keep every rank in backward without multiplying a potentially infinite logit by zero.
     if parallel_state.cp.size > 1 and args.allgather_cp:
-        loss = loss + 0 * logits.sum(dtype=torch.float32)
+        loss = loss + logits[:0].sum(dtype=torch.float32)
 
     # Here we need to divide by cp_size because to cancel the multiply in Megatron.
     if num_rollouts is not None:
@@ -265,7 +264,7 @@ def loss_function(
     per_datum = log.pop("per_datum", None) if batch.get("loss_fn") is not None else None
     return (
         loss,
-        torch.tensor(num_tokens if args.backend.calculate_per_token_loss else 1, device=logits.device),
+        torch.as_tensor(num_tokens if args.backend.calculate_per_token_loss else 1, device=logits.device),
         {
             **({"per_datum": per_datum} if per_datum is not None else {}),
             "keys": list(log.keys()),
