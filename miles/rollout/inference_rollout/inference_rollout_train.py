@@ -115,6 +115,17 @@ def submit_generate_tasks(
     ]
 
 
+def _keep_lowest_index_groups(
+    args: Namespace, data: list[list[Sample]], *, target_data_size: int
+) -> list[list[Sample]]:
+    """The `target_data_size` passing groups with the lowest sample indices; the rest are over-sampling drops."""
+    data = sorted(data, key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index)
+    for group in data[target_data_size:]:
+        record_dropped_samples(group)
+        SampleOwnershipRecorder.log_dropped_groups(args=args, before=group, after=[], reason="oversampling")
+    return data[:target_data_size]
+
+
 async def generate_rollout_async(
     state: GenerateState,
     rollout_id: int,
@@ -138,6 +149,13 @@ async def generate_rollout_async(
     # default to group level submission for sync/one-step async rollout
     scheduler = make_submission_scheduler(args, default="group")
 
+    # With deterministic inference every sample is a pure function of (weights, prompt, seed), but with over-sampling
+    # the *set* of kept groups would still depend on completion order (first passing groups win). Under deterministic
+    # inference, wait for every submitted group and keep the passing groups with the lowest indices instead, so the kept
+    # set depends only on the data. This trades the early stop of over-sampling for reproducibility; with --partial-rollout
+    # it also leaves nothing to abort and resume, since the resumed samples would depend on when the abort happened.
+    deterministic_selection = bool(args.sglang.common_value("enable_deterministic_inference"))
+
     pendings = set()
     data = []
     all_data = []
@@ -153,7 +171,11 @@ async def generate_rollout_async(
 
         # wait for the generation to finish
         logger.debug(f"[rollout] Waiting on {len(pendings)} pending tasks, data={len(data)}/{target_data_size}")
-        done, pendings = await scheduler.wait_for_progress(pendings)
+        if deterministic_selection:
+            # every submitted group, so the next submission depends only on the data
+            done, pendings = await asyncio.wait(pendings)
+        else:
+            done, pendings = await scheduler.wait_for_progress(pendings)
         logger.debug(f"[rollout] asyncio.wait returned: {len(done)} done, {len(pendings)} pending")
         for task in done:
             try:
@@ -186,12 +208,22 @@ async def generate_rollout_async(
 
             # add the samples to the data
             # NOTE: here we have not stored all the unused samples back to the data buffer.
-            if len(data) < target_data_size:
+            if deterministic_selection or len(data) < target_data_size:
                 data.append(group)
                 pbar.update(args.n_samples_per_prompt)
             else:
                 record_dropped_samples(group)
                 SampleOwnershipRecorder.log_dropped_groups(args=args, before=group, after=[], reason="oversampling")
+
+    if deterministic_selection:
+        if args.partial_rollout and len(data) > target_data_size:
+            # Every submitted group ran to the end, so nothing is left to abort and resume: reproducibility wins over
+            # partial rollout, whose resumed samples would depend on when the abort happened.
+            logger.info(
+                f"[rollout] Deterministic inference: {len(data) - target_data_size} over-sampled group(s) ran to the "
+                "end and are dropped; --partial-rollout has nothing to resume"
+            )
+        data = _keep_lowest_index_groups(args, data, target_data_size=target_data_size)
 
     pbar.close()
     sample = data[-1][0][0] if isinstance(data[-1][0], list) else data[-1][0]
