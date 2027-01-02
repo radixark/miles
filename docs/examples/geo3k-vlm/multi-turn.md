@@ -94,10 +94,23 @@ Over 50 steps on 8× B300, `rollout/raw_reward` rises from 0.842 to 0.929 (5-ste
 
 ![DeepSeek-V4.1 geo3k multi-turn reward and trainer-vs-rollout policy mismatch over 50 steps](https://raw.githubusercontent.com/radixark/miles/main/examples/geo3k_vlm/multi_turn/geo3k_deepseek_v4_1_reward.png)
 
+### Qwen4-35B-A3B
+
+[`run_geo3k_qwen4_multi_turn.py`](https://github.com/radixark/miles/blob/main/examples/geo3k_vlm/multi_turn/run_geo3k_qwen4_multi_turn.py) runs packed GRPO with a frozen vision tower on one eight-GPU node. Four GPUs train the language model with two sequences per THD microbatch and four GPUs serve rollouts. Use Miles with native `--tito-model qwen4` support, FlashQLA and an SGLang build with the Qwen4 reasoning and tool parsers.
+
+```bash
+python examples/geo3k_vlm/multi_turn/run_geo3k_qwen4_multi_turn.py --num-rollout 10
+```
+
+The launcher downloads Qwen4 and Geo3K, converts the model to Megatron format and starts training. Use `--skip-prepare` to reuse the data and both checkpoints, or `--dry-run` to inspect the training flags without starting Ray. Keep `--output-dir` visible to both trainers and rollout engines for session media.
+
+In a 10-step run on 8× B300, all 160 sessions (265 turns) passed the TITO comparison. Mean `rollout/raw_reward` was 0.81875, mean `train/train_rollout_logprob_abs_diff` was 0.02269 and mean `train/train_rollout_kl` was 0.00407.
+
 ## What each file does
 - `examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn.py`: downloads model, sets training/rollout args, and launches the run.
 - `examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn_token_space.py`: the same run for Qwen3.5-35B-A3B in token space.
 - `examples/geo3k_vlm/multi_turn/run_geo3k_deepseek_v4_1_multi_turn.py`: launches DeepSeek-V4.1 multi-turn geo3k LoRA RL in token space through Miles Session Server v2 (`--tito-model deepseekv41`).
+- `examples/geo3k_vlm/multi_turn/run_geo3k_qwen4_multi_turn.py`: launches the [Qwen4-35B-A3B recipe](#qwen4-35b-a3b).
 - `examples/geo3k_vlm/multi_turn/geo3k_vlm_multi_turn_config.yaml`: specifies `max_turns` and `rollout_interaction_env_path` for the multi-turn rollout.
 - `examples/geo3k_vlm/multi_turn/session_rollout.py`: TITO session-server generate wrapper and OpenAI chat agent bridging `env_geo3k` onto `/v1/chat/completions` in token space.
 - `examples/geo3k_vlm/multi_turn/rollout.py`: custom multi-turn rollout that calls SGLang for token generation, builds loss masks/log_probs, enforces max_turns, and early-stops on max_new_tokens.

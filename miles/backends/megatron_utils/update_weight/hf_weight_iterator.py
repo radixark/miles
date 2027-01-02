@@ -163,6 +163,7 @@ def _broadcast_chunk(meta, local, *, src_rank: int, group, device) -> list[tuple
 _FROZEN_TOWER_PROVIDERS = (
     "inkling_mm_model_provider",
     "qwen3_5_mm_model_provider",
+    "qwen4_mm_model_provider",
     "deepseek_v4_1_mm_model_provider",
 )
 

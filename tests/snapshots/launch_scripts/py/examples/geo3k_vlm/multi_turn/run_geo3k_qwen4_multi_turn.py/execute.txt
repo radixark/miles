@@ -1,0 +1,135 @@
+### 0
+ray stop
+  --grace-period 60
+
+### 1
+export PYTHONUNBUFFERED=1 && ray start
+  --head
+  --node-ip-address 127.0.0.1
+  --num-gpus 8
+  --disable-usage-stats
+
+### 2
+nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
+
+### 3
+export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
+  --address="http://127.0.0.1:8265"
+  --runtime-env-json='{"env_vars": {"PYTHONUNBUFFERED": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0", "no_proxy": "127.0.0.1,127.0.0.1", "MASTER_ADDR": "127.0.0.1", "SGLANG_DISABLE_MULTIMEM_AG": "1", "TORCHINDUCTOR_COMPILE_THREADS": "1", "PYTHONPATH": "<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath"}}'
+  -- python3 <REPO_ROOT>/train.py
+  --spec miles_plugins.models.qwen3_8_next.qwen3_8_next get_qwen3_8_next_spec
+  --disable-bias-linear
+  --qk-layernorm
+  --group-query-attention
+  --num-attention-heads 16
+  --num-query-groups 2
+  --kv-channels 256
+  --num-layers 40
+  --hidden-size 2048
+  --ffn-hidden-size 512
+  --normalization RMSNorm
+  --apply-layernorm-1p
+  --position-embedding-type rope
+  --norm-epsilon 1e-6
+  --rotary-percent 0.25
+  --swiglu
+  --untie-embeddings-and-output-weights
+  --vocab-size 248320
+  --rotary-base 10000000
+  --moe-ffn-hidden-size 512
+  --moe-shared-expert-intermediate-size 512
+  --moe-router-score-function softmax
+  --moe-token-dispatcher-type alltoall
+  --moe-router-topk 8
+  --moe-layer-freq '[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]'
+  --num-experts 256
+  --moe-grouped-gemm
+  --moe-token-drop-policy probs
+  --moe-router-dtype fp32
+  --moe-permute-fusion
+  --moe-aux-loss-coeff 0
+  --attention-output-gate
+  --moe-shared-expert-gate
+  --hf-checkpoint <SANDBOX>/models/Qwen4-35B-A3B
+  --ref-load <SANDBOX>/models/Qwen4-35B-A3B_torch_dist
+  --load /root/shared_data/260101-000000-000/checkpoints
+  --megatron-to-hf-mode raw
+  --custom-model-provider-path miles_plugins.models.qwen3_8_next.mm_towers.qwen4_mm_model_provider
+  --model-name qwen4_exp
+  --qkv-format thd
+  --no-rope-fusion
+  --linear-attention-backend flashqla
+  --prompt-data /root/datasets/geo3k_imgurl_processed/train.parquet
+  --input-key problem
+  --label-key answer
+  --multimodal-keys '{"image":"images"}'
+  --shared-media-dir /root/shared_data/260101-000000-000/media
+  --rm-type math
+  --apply-chat-template-kwargs '{"enable_thinking":false}'
+  --use-session-server v2
+  --session-fit-max-seq-len
+  --tito-model qwen4
+  --custom-generate-function-path examples.geo3k_vlm.multi_turn.session_rollout.generate
+  --custom-agent-function-path examples.geo3k_vlm.multi_turn.session_rollout.run_agent
+  --custom-agent-function-mode inline
+  --max-turns 3
+  --rollout-interaction-env-path examples.geo3k_vlm.multi_turn.env_geo3k
+  --num-rollout 10
+  --rollout-batch-size 4
+  --n-samples-per-prompt 4
+  --num-steps-per-rollout 1
+  --rollout-shuffle
+  --balance-data
+  --rollout-temperature 0.8
+  --rollout-max-response-len 4096
+  --max-seq-len 6144
+  --multimodal-token-space-processing
+  --num-gpus-per-node 8
+  --actor-num-nodes 1
+  --actor-num-gpus-per-node 4
+  --tensor-model-parallel-size 1
+  --pipeline-model-parallel-size 1
+  --context-parallel-size 1
+  --expert-model-parallel-size 4
+  --expert-tensor-parallel-size 1
+  --micro-batch-size 2
+  --recompute-granularity full
+  --recompute-method uniform
+  --recompute-num-layers 1
+  --attention-dropout 0.0
+  --hidden-dropout 0.0
+  --attention-softmax-in-fp32
+  --attention-backend flash
+  --grad-reduce-in-bf16
+  --use-rollout-routing-replay
+  --log-probs-backend fused_lm_head
+  --advantage-estimator grpo
+  --kl-loss-coef 0
+  --entropy-coef 0
+  --eps-clip 0.2
+  --eps-clip-high 0.28
+  --optimizer adam
+  --lr 1e-6
+  --lr-decay-style constant
+  --weight-decay 0.1
+  --adam-beta1 0.9
+  --adam-beta2 0.98
+  --optimizer-cpu-offload
+  --overlap-cpu-optimizer-d2h-h2d
+  --use-precision-aware-optimizer
+  --rollout-num-gpus 4
+  --rollout-num-gpus-per-engine 1
+  --sglang-enable-token-space-processor
+  --sglang-mem-fraction-static 0.7
+  --sglang-context-length 6144
+  --sglang-moe-runner-backend triton
+  --sglang-linear-attn-prefill-backend flashinfer
+  --sglang-chunked-prefill-size 8192
+  --sglang-mamba-radix-cache-strategy extra_buffer
+  --router miles
+  --use-wandb
+  --wandb-project miles-run_geo3k_qwen4_multi_turn
+  --wandb-group 260101-000000-000
+  --wandb-key 'frozen-wandb-api-key'
+  --disable-wandb-random-suffix
+  --deploy-component all
