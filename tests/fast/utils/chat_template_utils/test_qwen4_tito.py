@@ -104,8 +104,19 @@ def test_checkpoint_encoder_keeps_appended_tags_as_text(role):
     [
         ({}, {"reasoning_effort": "off"}, "off", False),
         ({}, {"reasoning_effort": "low"}, "low", True),
-        ({}, {"reasoning_effort": "medium"}, "high", True),
-        ({}, {"chat_template_kwargs": {"reasoning_effort": "medium"}}, "high", True),
+        ({"reasoning_effort": "low"}, {"reasoning_effort": "medium"}, "high", True),
+        ({"reasoning_effort": "low"}, {"chat_template_kwargs": {"reasoning_effort": "medium"}}, "high", True),
+        ({}, {"reasoning_effort": "MAX"}, "xhigh", True),
+        ({}, {"reasoning_effort": 0}, "off", False),
+        ({}, {"reasoning_effort": 0.2}, "low", True),
+        ({"reasoning_effort": 0.9}, {}, "xhigh", True),
+        ({}, {"reasoning_effort": "off", "chat_template_kwargs": {"enable_thinking": True}}, "high", True),
+        (
+            {"reasoning_effort": "low"},
+            {"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": True}},
+            "low",
+            True,
+        ),
         ({}, {"reasoning_effort": "xhigh", "chat_template_kwargs": {"reasoning_effort": "low"}}, "low", True),
         ({}, {"reasoning_effort": "xhigh", "chat_template_kwargs": {"enable_thinking": False}}, "off", False),
         ({"enable_thinking": True}, {"chat_template_kwargs": {"reasoning_effort": "off"}}, "off", False),
@@ -127,16 +138,35 @@ def test_requested_thinking_reaches_the_prompt(launch, request_args, effort, thi
     assert "reasoning_effort" not in resolved
 
 
-def test_continued_turn_keeps_its_thinking(tito):
-    first = tito.resolve_request_args({"reasoning_effort": "low"}, turn_args=None)
-    continued = tito.resolve_request_args({"reasoning_effort": "off"}, turn_args=first)
+@pytest.mark.parametrize(
+    "launch, first_args, effort",
+    [
+        ({}, {"reasoning_effort": "low"}, "low"),
+        ({"enable_thinking": True}, {"reasoning_effort": "off"}, "off"),
+        ({"enable_thinking": False}, {"reasoning_effort": "low"}, "low"),
+        ({"reasoning_effort": "off"}, {"chat_template_kwargs": {"enable_thinking": True}}, "high"),
+        ({"reasoning_effort": "xhigh"}, {"chat_template_kwargs": {"enable_thinking": False}}, "off"),
+    ],
+)
+@pytest.mark.parametrize("next_args", [{}, {"reasoning_effort": "xhigh"}])
+def test_continued_turn_keeps_its_thinking(tito, launch, first_args, effort, next_args):
+    tito = get_tito_tokenizer(tito.tokenizer, "qwen4", chat_template_kwargs=launch)
+    first = tito.resolve_request_args(dict(first_args), turn_args=None)
+    continued = tito.resolve_request_args(dict(next_args), turn_args=first)
+    assert first["chat_template_kwargs"]["reasoning_effort"] == effort
     assert continued["chat_template_kwargs"] == first["chat_template_kwargs"]
+    assert "reasoning_effort" not in continued
 
 
 @pytest.mark.parametrize(
     "request_args",
     [
         {"reasoning_effort": "extreme"},
+        {"reasoning_effort": True},
+        {"reasoning_effort": ["low"]},
+        {"reasoning_effort": "extreme", "chat_template_kwargs": {"enable_thinking": False}},
+        {"reasoning_effort": "extreme", "chat_template_kwargs": {"reasoning_effort": "low"}},
+        {"chat_template_kwargs": {"enable_thinking": "yes"}},
         {"chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "off"}},
         {"chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "low"}},
     ],

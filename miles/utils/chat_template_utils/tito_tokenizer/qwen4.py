@@ -13,9 +13,39 @@ from miles.utils.reasoning import REASONING_DELIMITERS
 _THINK_OPEN, _THINK_CLOSE = REASONING_DELIMITERS["think"]
 _QWEN38 = Qwen38SmallTITOTokenizer.FIXED_TEMPLATE
 _TOOL = _QWEN38.truncation_closer.tool_blocks[0]
-_EFFORTS = ("off", "low", "high", "xhigh")
-# Names SGLang's Qwen4 endpoint accepts and the checkpoint encoder does not.
-_EFFORT_ALIASES = {"none": "off", "minimal": "low", "medium": "high", "ultra": "xhigh", "max": "xhigh"}
+# The names SGLang's Qwen4 endpoint accepts, mapped to the checkpoint encoder's own.
+_EFFORTS = {
+    "none": "off",
+    "off": "off",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "ultra": "xhigh",
+    "max": "xhigh",
+}
+
+
+def _canonical_effort(effort: Any) -> str | None:
+    if effort is None:
+        return None
+    if isinstance(effort, str) and effort.lower() in _EFFORTS:
+        return _EFFORTS[effort.lower()]
+    if isinstance(effort, int | float) and not isinstance(effort, bool) and 0 <= effort <= 0.99:
+        if effort == 0:
+            return "off"
+        return "low" if effort < 1 / 3 else "high" if effort < 2 / 3 else "xhigh"
+    raise ValueError(f"Qwen4 reasoning_effort must be one of {[*_EFFORTS]} or in [0, 0.99], got {effort!r}")
+
+
+def _thinking_controls(kwargs: dict[str, Any]) -> tuple[bool | None, str | None]:
+    enable, effort = kwargs.get("enable_thinking"), _canonical_effort(kwargs.get("reasoning_effort"))
+    if enable is not None and not isinstance(enable, bool):
+        raise ValueError(f"Qwen4 enable_thinking must be true or false, got {enable!r}")
+    if enable is not None and effort is not None and enable != (effort != "off"):
+        raise ValueError(f"Qwen4 enable_thinking={enable!r} contradicts reasoning_effort={effort!r}")
+    return enable, effort
 
 
 class _Qwen4Truncation(TruncationGrammar):
@@ -94,36 +124,27 @@ class Qwen4TITOTokenizer(Qwen38SmallTITOTokenizer):
         request_source: dict[str, Any],
         turn_args: dict[str, Any] | None,
     ) -> None:
+        """Resolve the thinking controls as SGLang does: chat_template_kwargs, top-level effort, launch defaults."""
         super().resolve_template_kwargs(request_args, request_source=request_source, turn_args=turn_args)
-        kwargs = request_args["chat_template_kwargs"]
-        requested = request_source.get("chat_template_kwargs") or {}
-        enable, effort = requested.get("enable_thinking"), requested.get("reasoning_effort")
         top_level = request_args.pop("reasoning_effort", None)
-        # As in SGLang, chat_template_kwargs wins over the top-level field.
-        if effort is None and enable is not False:
-            effort = top_level
-        # Both keys are one setting: a request that sets one replaces an inherited value that contradicts it.
-        if effort is not None:
-            kwargs["reasoning_effort"] = effort
-            if enable is None:
-                kwargs.pop("enable_thinking", None)
-        elif enable is not None and (kwargs.get("reasoning_effort") in ("off", "none")) == enable:
-            kwargs.pop("reasoning_effort", None)
-        self._check_thinking(kwargs)
-
-    @staticmethod
-    def _check_thinking(kwargs: dict[str, Any]) -> None:
-        """Canonicalize the effort in place; raise here, where the session server answers 400."""
-        effort = kwargs.get("reasoning_effort")
+        if turn_args is not None:
+            return  # resolve_history_args restores the recorded controls
+        top_level = _canonical_effort(top_level)
+        enable, effort = _thinking_controls(request_source.get("chat_template_kwargs") or {})
         if effort is None:
-            return
-        effort = _EFFORT_ALIASES.get(effort, effort)
-        if effort not in _EFFORTS:
-            raise ValueError(f"Qwen4 reasoning_effort must be one of {[*_EFFORTS, *_EFFORT_ALIASES]}, got {effort!r}")
-        enable = kwargs.get("enable_thinking")
-        if enable is not None and enable != (effort != "off"):
-            raise ValueError(f"Qwen4 enable_thinking={enable!r} contradicts reasoning_effort={effort!r}")
-        kwargs["reasoning_effort"] = effort
+            effort = top_level
+            if enable is False:
+                effort = "off"
+            elif enable and effort == "off":
+                effort = None
+        if effort is None:
+            launch_enable, effort = _thinking_controls(self.chat_template_kwargs)
+            if effort is None and launch_enable is False:
+                effort = "off"
+            if enable and effort in (None, "off"):
+                effort = "high"
+        if effort is not None:
+            request_args["chat_template_kwargs"].update(reasoning_effort=effort, enable_thinking=effort != "off")
 
     def _tokenize_rendered_suffix(
         self,
