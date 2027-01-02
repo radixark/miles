@@ -1,6 +1,7 @@
 """Snapshot/restore the event directory alongside the rollout-side checkpoint state."""
 
 import logging
+import os
 import shutil
 import time
 import uuid
@@ -14,6 +15,9 @@ logger = logging.getLogger(__name__)
 
 SNAPSHOT_DIRNAME = "debug_events"
 
+# The kernel's own "not supported": errno has no name for it, and shutil does not pass over it
+_ENOTSUPP = 524
+
 
 def snapshot(args: Namespace, directory: Path) -> None:
     if args.save_debug_event_data is None:
@@ -22,7 +26,7 @@ def snapshot(args: Namespace, directory: Path) -> None:
     src = Path(args.save_debug_event_data)
     assert src.is_dir(), f"--save-debug-event-data names {src}, and a checkpoint cannot copy a log that is not there"
 
-    shutil.copytree(src, directory)
+    _copy_log(src, directory)
     logger.info("Snapshotted event dir %s -> %s", src, directory)
 
 
@@ -39,7 +43,7 @@ def restore(args: Namespace) -> None:
     if src is None:
         return
 
-    shutil.copytree(src, dst)
+    _copy_log(src, dst)
     logger.info("Restored event dir %s <- %s", dst, src)
 
 
@@ -83,6 +87,36 @@ def _read_checkpoint_iteration(args: Namespace) -> int | None:
         else args.requested_load
     )
     return read_checkpoint_tracker_iteration(load_dir)
+
+
+def _copy_log(src: os.DirEntry | Path, dst: Path) -> None:
+    """``shutil.copytree(src, dst)`` for a mount that refuses the metadata of a copy.
+
+    ``copytree`` copies the bytes of a file or folder and then its metadata with ``shutil.copystat``. An NFS mount
+    that an object store backs fails the set of an extended attribute with errno 524, and ``copytree`` fails with
+    every byte copied. Here a file or folder that gets this error keeps its permission bits, and the copy goes on.
+    """
+    with os.scandir(src) as scan:
+        entries = list(scan)
+    dst.mkdir(parents=True)  # as copytree: after the listing, and a destination that exists is refused
+    try:
+        for entry in entries:
+            if entry.is_dir():
+                _copy_log(entry, dst / entry.name)
+            else:
+                shutil.copyfile(entry, dst / entry.name)
+                _copy_metadata(entry, dst / entry.name)
+    finally:
+        _copy_metadata(src, dst)  # as copytree: also when a file failed
+
+
+def _copy_metadata(src: os.DirEntry | Path, dst: Path) -> None:
+    try:
+        shutil.copystat(src, dst)
+    except OSError as error:
+        shutil.copymode(src, dst)  # the permission bits in every case, also for a copy that fails
+        if error.errno != _ENOTSUPP:
+            raise
 
 
 def _move_aside(dst: Path) -> Path:
