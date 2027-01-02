@@ -40,6 +40,7 @@ def _actor(titan_actor_module: ModuleType, save: Path, *, async_save: bool):
         debug_rollout_only=False,
         lora_rank=0,
         lora_adapter_path=None,
+        save_hf=None,
         backend=SimpleNamespace(save=str(save), async_save=async_save),
     )
     checkpointer = _Checkpointer(str(save / "torchtitan" / "actor" / "checkpoint"), async_save=async_save)
@@ -142,3 +143,16 @@ def test_latest_torchtitan_step_dir_picks_highest_completed_numeric_step(tmp_pat
     monkeypatch.chdir(tmp_path)
     assert latest_torchtitan_step_dir("") is None
     assert latest_torchtitan_step_dir(tmp_path, dump_subdir="ref") is None
+
+
+def test_hf_export_also_saves_a_resumable_checkpoint(titan_actor_module, tmp_path, monkeypatch):
+    actor, checkpointer = _actor(titan_actor_module, tmp_path, async_save=False)
+    actor.args.hf_checkpoint = str(tmp_path / "source")
+    actor.args.save_hf = str(tmp_path / "hf-{rollout_id}")
+    exports = []
+    monkeypatch.setattr(titan_actor_module, "save_hf_checkpoint", lambda trainer, **kwargs: exports.append(kwargs))
+
+    actor._save_checkpoint(7, save_root=str(tmp_path))
+
+    assert exports == [{"hf_checkpoint": actor.args.hf_checkpoint, "path": str(tmp_path / "hf-7")}]
+    assert checkpointer.saves == [(checkpointer.folder, True)]

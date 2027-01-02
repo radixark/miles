@@ -35,6 +35,10 @@ class TorchtitanArgs(FSDPArgs):
     titan_fsdp_gather_once: bool = False
     # FSDP's gradient reduce dtype: bfloat16 halves the reduce-scatter buffers and bytes
     titan_fsdp_reduce_dtype: str = "float32"
+    # --optimizer muon: DistMuon on the model's matrix parameters, AdamW on the rest
+    muon_momentum: float = 0.95
+    # keep each weight row at its pretrained norm after every optimizer step (models trained on a hypersphere)
+    titan_row_norm_projection: bool = False
     # static-shape EP dispatch (AllGatherTokenDispatcher): each rank's expert buffer holds this many times its own
     # routed rows (tokens x top-k) and drops the rows past it; unset: the worst case, every routed row, nothing dropped
     titan_moe_capacity_factor: float | None = None
@@ -62,6 +66,8 @@ def validate_torchtitan_args(args) -> None:
     torch_version = tuple(int(part) for part in torch.__version__.split(".")[:2])
     if torch_version < (2, 14):
         raise ValueError(f"the torchtitan backend needs torch>=2.14; this environment runs {torch.__version__}")
+    if args.titan_row_norm_projection and args.titan_model_name != "inkling2":
+        raise ValueError("--titan-row-norm-projection requires --titan-model-name inkling2")
     if args.context_parallel_size != 1 and args.titan_model_name == "qwen3_5":
         raise ValueError("torchtitan does not support context parallelism for qwen3_5")
 
