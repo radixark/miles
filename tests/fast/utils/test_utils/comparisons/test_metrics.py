@@ -13,6 +13,7 @@ from miles.utils.test_utils.comparisons.metrics import (
     _check_step_metrics,
     _keep_only_final_attempt,
     assert_gradients_nonzero,
+    assert_metric_finite,
     assert_metric_finite_and_nonzero,
     assert_metrics_classified,
     read_metric_events,
@@ -381,6 +382,22 @@ class TestAssertEveryMetricIsClassified:
         )
 
         assert_metrics_classified(dump_dir, compared=("train/",), ignored=("perf/",))
+
+
+class TestAssertMetricWasFinite:
+    def test_exact_zero_values_still_count_as_finite_rollouts(self, dump_dir) -> None:
+        """Single-step on-policy GRPO with zero KL/entropy coefs legitimately reports exact 0.0 scalar loss."""
+        _write_metrics(dump_dir, [(0, 0.0), (1, 7.450580596923828e-09), (2, 0.0)])
+
+        assert_metric_finite(side="solver", dump_dir=dump_dir, key=_KEY, min_rollouts=2)
+
+    @pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+    def test_nonfinite_values_do_not_count_as_valid_rollouts(self, dump_dir: str, bad_value: float) -> None:
+        """NaN or infinite values must still fail the finiteness gate."""
+        _write_metrics(dump_dir, [(0, 0.0), (1, bad_value)])
+
+        with pytest.raises(AssertionError, match="is finite in only 1 of 2 rollout"):
+            assert_metric_finite(side="solver", dump_dir=dump_dir, key=_KEY, min_rollouts=2)
 
 
 class TestAssertMetricWasFiniteAndNonzero:
