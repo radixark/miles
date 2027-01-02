@@ -78,67 +78,60 @@ def test_appended_text_cannot_inject_controls(tito, role):
     )
 
 
-@pytest.mark.parametrize("body", [" ok\n", "\n", "x</think>y", "a<tool_call>b</tool_call>"])
-def test_assistant_data_round_trip(tito, body):
+def _types(tito, expected, actual):
+    return [m.type for m in tito.create_comparator().compare_sequences(expected, actual)]
+
+
+_CALL = "<tool_call>\n<function=f>\n<parameter=x>\n[1, 2]\n</parameter>\n</function>\n</tool_call>"
+
+
+@pytest.mark.parametrize("body", ["x</think>y", "a<tool_call>b</tool_call>", "a<think>b"])
+def test_sampled_tag_rendered_as_text_is_not_a_mismatch(tito, body):
     prompt = encode(_HEADER + "</think>")
-    expected = prompt + literal(body.strip()) + encode(_END + "\n")
-    actual = prompt + encode(body + _END)
-    before = actual.copy()
-    assert tito.create_comparator().compare_sequences(expected, actual) == []
-    assert actual == before
+    assert _types(tito, prompt + literal(body) + encode(_END), prompt + encode(body + _END)) == []
 
 
-@pytest.mark.parametrize("suffix", ["", "<tool_call>example"])
-def test_literal_think_split_by_text_parser(tito, suffix):
-    text = "example <think> in text"
-    expected = encode(_HEADER) + literal(text) + encode("</think>") + literal(suffix) + encode(_END)
-    actual = encode(_HEADER + "</think>") + literal(text + "\n" + suffix) + encode(_END)
-    compare = tito.create_comparator().compare_sequences
-    assert compare(expected, actual) == []
-    assert compare(expected, actual[:-1] + literal("changed") + encode(_END))
+@pytest.mark.parametrize(
+    "rendered, sampled",
+    [
+        ("r</think>ok", "\nr\n</think>\n\nok\n"),
+        (f"r</think>{_CALL}", f"r</think>\n{_CALL}"),
+        (f"r</think>{_CALL}{_CALL}", f"r</think>{_CALL}\n{_CALL}"),
+        (f"r</think>{_CALL}", f"r</think>{_CALL.replace('[1, 2]', '[1,2]')}"),
+        # The parser drops a call the length limit cut; the closed turn keeps it.
+        ("r</think>", f"r</think>{_CALL}"),
+        # A parser that moved the answer into the reasoning.
+        ("example</think>", "</think>example"),
+    ],
+)
+def test_difference_inside_an_assistant_turn_is_assistant_text(tito, rendered, sampled):
+    turns = (encode(_HEADER + body + _END) for body in (rendered, sampled))
+    assert _types(tito, *turns) == [MismatchType.ASSISTANT_TEXT]
 
 
 @pytest.mark.parametrize("role", ["user", "tool", "system"])
-def test_benign_assistant_delta_cannot_mask_other_roles(tito, role):
-    prefix = "<|im_start|>" + role + "\n"
-    expected = encode(_HEADER + "</think>ok" + _END + "\n" + prefix + "data" + _END)
-    actual = encode(_HEADER + "</think>ok\n" + _END + "\n" + prefix + "data\n" + _END)
-    diffs = tito.create_comparator().compare_sequences(expected, actual)
-    assert [m.type for m in diffs] == [MismatchType.NON_ASSISTANT_TEXT]
+def test_assistant_difference_does_not_mask_other_roles(tito, role):
+    prefix = _END + "\n<|im_start|>" + role + "\n"
+    expected = encode(_HEADER + "</think>ok" + prefix + "data" + _END)
+    actual = encode(_HEADER + "</think>ok\n" + prefix + "data\n" + _END)
+    assert _types(tito, expected, actual) == [MismatchType.ASSISTANT_TEXT, MismatchType.NON_ASSISTANT_TEXT]
 
 
-def test_preserve_assistant_diagnostics(tito):
-    expected = encode(_HEADER + "reason</think>a b" + _END)
-    actual = encode(_HEADER + "changed</think>a  b" + _END)
-    diffs = tito.create_comparator().compare_sequences(expected, actual)
-    assert [m.type for m in diffs] == [MismatchType.ASSISTANT_TEXT, MismatchType.ASSISTANT_TEXT]
+@pytest.mark.parametrize("role", ["user", "tool", "system"])
+@pytest.mark.parametrize("tag", ["<think>", "</think>", "<tool_call>", "</tool_call>"])
+def test_text_outside_assistant_turns_must_not_become_a_control_token(tito, role, tag):
+    prefix = encode("<|im_start|>" + role + "\n")
+    expected, actual = (prefix + ids + encode(_END) for ids in (literal(tag), encode(tag)))
+    assert _types(tito, expected, actual) == [MismatchType.NON_ASSISTANT_TEXT]
+    assert _types(tito, expected, expected) == []
 
 
-def test_literal_control_equivalence_does_not_allow_a_different_payload(tito):
-    prompt = encode(_HEADER + "</think>")
-    expected = prompt + literal("a<tool_call>x</tool_call>") + encode(_END)
-    actual = prompt + encode("a<tool_call>y</tool_call>" + _END)
-    diffs = tito.create_comparator().compare_sequences(expected, actual)
-    assert [m.type for m in diffs] == [MismatchType.SPECIAL_TOKEN_COUNT]
-
-
-def test_multiple_assistants_keep_tool_result_strict(tito):
-    prefix = encode(_HEADER + "</think>")
-    tool = encode(_END + "\n<|im_start|>tool\nOK" + _END + "\n")
-    expected = prefix + literal("x</think>") + tool + prefix + encode("y" + _END)
-    actual = prefix + encode("x</think>") + tool + prefix + encode("y\n" + _END)
-    assert not tito.create_comparator().compare_sequences(expected, actual)
-    damaged = prefix + encode("x</think>") + tool[:-3] + prefix + encode("y\n" + _END)
-    assert tito.create_comparator().compare_sequences(expected, damaged)[0].type == MismatchType.SPECIAL_TOKEN_COUNT
-
-
-@pytest.mark.parametrize("tag", ["<|image_pad|>", "<|im_end|>", "<think>", "<tool_call>"])
-def test_required_controls_cannot_be_replaced_by_literal_text(tito, tag):
+@pytest.mark.parametrize("tag", ["<|image_pad|>", _END])
+def test_media_and_message_boundaries_stay_strict(tito, tag):
     prompt = encode(_HEADER + "</think>")
     expected = prompt + encode("a" + tag + "b" + _END)
     actual = prompt + literal("a" + tag + "b") + encode(_END)
-    diffs = tito.create_comparator().compare_sequences(expected, actual)
-    assert [m.type for m in diffs] == [MismatchType.SPECIAL_TOKEN_COUNT]
+    assert _types(tito, expected, actual) == [MismatchType.SPECIAL_TOKEN_COUNT]
 
 
 def test_truncation_uses_token_ids(tito):

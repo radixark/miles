@@ -32,12 +32,7 @@ import pytest
 from tests.ci.ci_register import register_cpu_ci
 from tests.fast.utils.chat_template_utils.tito_families import load_family_tito
 
-from miles.utils.chat_template_utils.tito_tokenizer import (
-    Qwen4TITOTokenizer,
-    TITOTokenizer,
-    TITOTokenizerType,
-    extract_template_args,
-)
+from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer, TITOTokenizerType, extract_template_args
 from miles.utils.chat_template_utils.token_seq_comparator import MismatchType
 from miles.utils.chat_template_utils.truncation import MarkerPair, TruncationGrammar
 from miles.utils.reasoning import REASONING_DELIMITERS, extract_after_reasoning
@@ -346,22 +341,6 @@ def _close_every_cut(tito: TITOTokenizer, case: _Case, sampled: list[int]) -> li
 def _check_appended_turn(tito: TITOTokenizer, case: _Case, closed_turns: list[list[int]], appended) -> None:
     old_messages = case.messages + [case.assistant]
     new_messages = old_messages + appended
-    if isinstance(tito, Qwen4TITOTokenizer):
-        # A cut can remove whole Qwen4 control IDs from the uncut assistant (e.g. the
-        # second tool call). Check the exact suffix against the native token render
-        # independently of which controls survived. The prefix and closer are checked above.
-        prefix = tito.apply_chat_template(
-            old_messages, tokenize=True, add_generation_prompt=False, template_args=case.template_args
-        )
-        full = tito.apply_chat_template(
-            new_messages, tokenize=True, add_generation_prompt=True, template_args=case.template_args
-        )
-        assert full[: len(prefix)] == prefix
-        assert prefix[-1] in tito.trailing_token_ids
-        for closed in closed_turns:
-            merged = tito.merge_tokens(old_messages, new_messages, closed, template_args=case.template_args)
-            assert merged == closed + full[len(prefix) - 1 :]
-        return
     expected = _encode(tito, _render(tito, new_messages, add_generation_prompt=True, template_args=case.template_args))
     comparator = tito.create_comparator()
     # The appended messages are the same at every cut, so render their tokens once.
