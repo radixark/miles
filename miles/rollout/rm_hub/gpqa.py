@@ -19,24 +19,44 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
 
-# Keywords match case-insensitively, but the option itself must be a standalone capital
-# letter, so words such as "definitely" or the article "A" are never read as options. At most one
-# lowercase filler word may sit between keyword and letter, and never a negation ("is not A").
+# Match keywords case-insensitively, but require a standalone capital for the choice.
 _LETTER = r"\(?([A-Z])\)?(?![A-Za-z0-9])"
-_FILLER = r"(?:(?!(?:not|never|no)\b)[a-z]+\s+)?"
+_FILLER = r"(?:(?!(?:not|never|no|neither)\b)[a-z]+\s+)?"
+# "Answer A is wrong" mentions an option. "The answer is A" and "I choose A"
+# commit to one, and either can correct the other later in the response.
+_ANSWER_PREFIX = r"(?i:answer(?=\s+is\b|\s*[:\-]|[ \t]*\n)|my choice|correct option)\b\s*(?i:is\b)?\s*[:\-]?\s*"
+_CHOICE_PREFIX = r"(?i:I\s+(?:would\s+)?(?:choose|pick|select)\s+(?:(?:option|choice)\s+)?)"
 _LETTER_PATTERNS = [
-    r"(?i:final\s*(?:answer|option))\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
-    r"(?i:answer|option|choice)\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
-    r"\b([A-Z])\)?\s*(?i:is\s*(?:the\s*)?correct)",
+    r"\b(?i:final\s*(?:answer|option|choice))\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
+    rf"\b(?:{_ANSWER_PREFIX}{_FILLER}|{_CHOICE_PREFIX})" + _LETTER,
+    r"\b([A-Z])\)?\s+(?i:is\s+(?:the\s+)?(?:correct|best|right)\b)",
+    r"\b(?i:option|choice)\s*(?i:is\b|:)\s*" + _LETTER,
+    r"\b(?i:matches|matching|corresponds to|is|only)\s+(?i:option|choice)\s+" + _LETTER,
+    r"^(?i:option|choice|answer)\s+" + _LETTER + r"(?=[.!]\s|\s+(?i:because|since)\b)",
+    r"(?:[,:]\s*|\b(?i:therefore|thus|so)\s+)(?i:option|choice|answer)\s+" + _LETTER + r"[.!]?$",
 ]
+_CHOICE = r"(?:(?i:option|choice)\s+)?" + _LETTER
+_STANDALONE_CHOICE = _CHOICE + r"[.!]?"
+_ANSWER_HEADING = r"(?i:(?:the\s+)?(?:final\s+)?answer\b(?:\s+is\b)?)\s*[:\-]?\s*"
+_ANSWER_LINE = _ANSWER_HEADING + _STANDALONE_CHOICE
+# Require a complete list. In "Answer: A, A = 1, B = 2" the assignments explain a single choice.
+_LIST_SEPARATOR = r"(?:\s*[,/]\s*(?:(?i:or|and)\s+)?|\s+(?i:or|and|nor)\s+)"
+_CHOICE_LIST = rf"(?:{_ANSWER_HEADING})?{_CHOICE}(?:{_LIST_SEPARATOR}{_CHOICE})+[.!]?"
+# Read the label before stripping markup. A value can itself contain nested
+# LaTeX or assignments such as \boxed{\text{D: A = 1, B = 2}}.
+_BOXED_LABEL = r"(?:\${1,2}|\\\[)?\s*\\boxed\{(?:\\text\{)?\(?([A-Z])\)?:\s+\S.*\}"
+_ALTERNATIVE = re.compile(r"(?:\s+(?i:or|and|nor)\s+|\s*/\s*)" + _CHOICE)
 # An option label at the start of the answer, e.g. "C. 42 eV" or "(C) 42 eV" inside a box.
 # The text after it must not be another option label, so "(A) (B) (C) (D)" is not a commitment.
 _LEADING_LABEL = r"\s*\(?([A-Z])(?:[.:]|\))\s+(?!\(?[A-Z](?:[.:)\s]|$))\S.*"
 # A letter that ends the answer, e.g. "I pick B", "Therefore, B." or a bare "(B)".
 _TRAILING_LETTER = r"(?:^|[^\w(])\(?([A-Z])\)?[.!]?\s*$"
-# Text right before that trailing letter that makes it a hedge or a rejection rather than a
-# commitment: one item of a list ("A B C D", "A or B") or a negated option ("not C").
-_NOT_COMMITTED_TAIL = r"(?:\b[A-Z]\)?\s*(?:[,./;]|\bor\b|\band\b)?|(?i:\b(?:not|never|no)))\s*\(?$"
+# Exclude lists, negations and incidental option mentions from the trailing-letter fallback.
+_NOT_COMMITTED_TAIL = (
+    r"(?:\b[A-Z]\)?\s*(?:[,./;]|\b(?i:or|and|nor)\b)?"
+    r"|(?i:\b(?:not|never|no|neither|nor|option|choice|answer|except"
+    r"|rule[ds]?\s+out|reject(?:ed|s)?|eliminate[ds]?|exclude[ds]?|not\s+(?:choose|pick|select))))\s*\(?$"
+)
 
 
 def _unwrap_markup(text: str) -> str:
@@ -55,17 +75,43 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
     if not response:
         return None
 
-    text = _unwrap_markup(_strip_chain_of_thought(response)).strip()
+    visible = _strip_chain_of_thought(response)
+    text = _unwrap_markup(visible).strip()
     valid_letters = {letter.upper() for letter in valid_letters}
-    for pattern in _LETTER_PATTERNS:
-        match = re.search(pattern, text)
-        if match and match.group(1) in valid_letters:
-            return match.group(1)
+    # A final line such as "The answer is: D" settles earlier prose like "Final answer: A thorough check ...".
+    last_line = text.rsplit("\n", 1)[-1].strip()
+    match = re.fullmatch(_STANDALONE_CHOICE, last_line) or re.fullmatch(_ANSWER_LINE, last_line)
+    if match and match.group(1) in valid_letters:
+        return match.group(1)
+    if re.fullmatch(_CHOICE_LIST, last_line):
+        return None
 
-    last_line = text.splitlines()[-1] if text else ""
+    final_line = visible.rstrip(" \t\r\n$").rsplit("\n", 1)[-1].strip()
+    match = re.fullmatch(_BOXED_LABEL, final_line)
+    if match and match.group(1) in valid_letters:
+        return match.group(1)
+
+    for pattern in _LETTER_PATTERNS:
+        # A later explicit correction can supersede an earlier answer.
+        selected = None
+        for match in re.finditer(pattern, text):
+            if match.group(1) in valid_letters and not _ALTERNATIVE.match(text, match.end()):
+                selected = match.group(1)
+        if selected:
+            return selected
+
     match = re.search(_TRAILING_LETTER, last_line)
     if match and match.group(1) in valid_letters and not re.search(_NOT_COMMITTED_TAIL, last_line[: match.start(1)]):
         return match.group(1)
+
+    # A single displayed choice may precede an explanation. Never take an
+    # inline comparison or a list of boxes as an answer.
+    if visible.count(r"\boxed{") == 1:
+        line = next(line for line in visible.splitlines() if r"\boxed{" in line)
+        choice = _unwrap_markup(line).strip()
+        match = re.fullmatch(_STANDALONE_CHOICE, choice) or re.fullmatch(_LEADING_LABEL, choice)
+        if match and match.group(1) in valid_letters:
+            return match.group(1)
 
     # Only a single-line answer may be read by its leading label; a multi-line walkthrough that
     # opens with "A. Incorrect because ..." has not chosen A.
