@@ -70,6 +70,10 @@ class HfWeightIteratorBase(ABC):
     # True when each rank yields only its own experts for an engine that takes them from it, whatever the
     # placement says: the ranks then stream different buckets.
     yields_rank_local_experts: bool = False
+    # True when the protocol takes an expert weight that the trainer shards by rows as one whole expert per rank,
+    # reading which expert from the iterator's ``regrouped_expert_blocks`` (torchtitan only); False refuses such
+    # weights instead of yielding them.
+    accepts_regrouped_experts: bool = False
     checkpoint_tower_names: frozenset[str] = frozenset()
 
     def __init__(
@@ -81,6 +85,7 @@ class HfWeightIteratorBase(ABC):
         model_name: str,
         quantization_config: dict | None,
         yields_rank_local_experts: bool = False,
+        accepts_regrouped_experts: bool = False,
     ) -> None:
         self.args = args
         self.model = model
@@ -88,6 +93,7 @@ class HfWeightIteratorBase(ABC):
         self.model_name = model_name
         self.quantization_config = quantization_config
         self.yields_rank_local_experts = yields_rank_local_experts
+        self.accepts_regrouped_experts = accepts_regrouped_experts
 
     @classmethod
     def build(
@@ -99,6 +105,7 @@ class HfWeightIteratorBase(ABC):
         model_name: str,
         quantization_config: dict | None,
         yields_rank_local_experts: bool = False,
+        accepts_regrouped_experts: bool = False,
     ) -> "HfWeightIteratorBase":
         return cls(
             args,
@@ -107,6 +114,7 @@ class HfWeightIteratorBase(ABC):
             model_name=model_name,
             quantization_config=quantization_config,
             yields_rank_local_experts=yields_rank_local_experts,
+            accepts_regrouped_experts=accepts_regrouped_experts,
         )
 
     def iter_hf_weights(

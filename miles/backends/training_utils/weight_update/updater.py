@@ -82,6 +82,7 @@ class WeightUpdater:
             model_name=model_name,
             quantization_config=quantization_config,
             **({"yields_rank_local_experts": True} if self.protocol.yields_rank_local_experts else {}),
+            **({"accepts_regrouped_experts": True} if self.protocol.accepts_regrouped_experts else {}),
         )
         if args.save_engine_weights_interval is not None and args.save_engine_weights_format == HF_FORMAT:
             # the placement is resolved only now, so this is the first point the check can be made
