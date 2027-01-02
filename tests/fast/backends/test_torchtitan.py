@@ -38,6 +38,7 @@ def _args(**overrides) -> Namespace:
         micro_batch_size=1,
         use_dynamic_batch_size=False,
         max_tokens_per_gpu=None,
+        data_pad_size_multiplier=128,
         log_probs_backend="torch",
         colocate=False,
         update_weight_transfer_mode="broadcast",
@@ -163,6 +164,50 @@ def test_a_tpu_microbatch_cannot_outgrow_the_largest_length_bucket(monkeypatch, 
     with pytest.raises(ValueError, match="micro-batch-size 2"):
         validate_torchtitan_args(_tpu_args(micro_batch_size=2))
     validate_torchtitan_args(_tpu_args(micro_batch_size=1))
+
+
+@pytest.mark.parametrize(
+    ("budget", "max_seq_len", "tp", "expected"),
+    [
+        (3072, 2048, 1, "--max-tokens-per-gpu 3072 pads to 4096"),
+        (3072, 2048, 2, "--max-tokens-per-gpu 3072 pads to 4096"),
+        (2048, 2500, 1, "--max-seq-len 2500 pads to 4096"),
+        (2048, None, 1, "--seq-length 3072 pads to 4096"),
+    ],
+)
+def test_fixed_shape_dynamic_packing_checks_padding_before_training(
+    monkeypatch, on_tpu, budget, max_seq_len, tp, expected
+):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    args = _tpu_args(
+        use_dynamic_batch_size=True,
+        seq_length=3072,
+        max_seq_len=max_seq_len,
+        rollout_max_response_len=1024,
+        max_tokens_per_gpu=budget,
+        tensor_model_parallel_size=tp,
+        data_pad_size_multiplier=2048 // tp,
+    )
+    with pytest.raises(ValueError, match=expected):
+        validate_torchtitan_args(args)
+    args.data_pad_size_multiplier = 128
+    validate_torchtitan_args(args)
+
+
+def test_fixed_shape_dynamic_packing_allows_safe_nondivisible_bucket(monkeypatch, on_tpu):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    args = _tpu_args(
+        use_dynamic_batch_size=True,
+        seq_length=3072,
+        max_seq_len=2048,
+        rollout_max_response_len=1024,
+        max_tokens_per_gpu=2000,
+        data_pad_size_multiplier=2048,
+    )
+    validate_torchtitan_args(args)
+    args.data_pad_size_multiplier = 0
+    with pytest.raises(ValueError, match="--data-pad-size-multiplier"):
+        validate_torchtitan_args(args)
 
 
 def test_tpu_sequence_length_is_a_whole_number_of_attention_blocks(monkeypatch, on_tpu):

@@ -114,14 +114,30 @@ class TorchNativeTrainRayActor(TrainRayActor):
     @property
     def train_parallel_config(self) -> TrainParallelConfig:
         state = get_parallel_state()
-        # Uninitialized actors and minimal debug test namespaces may omit args or trie_packing.
+        # Uninitialized actors and minimal debug test namespaces may omit args or schedule flags.
         args = getattr(self, "args", None)  # config-access-exempt: tests may query before init()
         trie_packing = getattr(args, "trie_packing", False)  # config-access-exempt: minimal test namespaces omit it
-        # Rollout packing cannot enforce fixed shapes, a fixed PP microbatch count or a sequence cap.
+        use_dynamic_batch_size = getattr(
+            args, "use_dynamic_batch_size", False
+        )  # config-access-exempt: minimal test namespaces omit it
+        balance_by_flops = getattr(
+            args, "balance_by_flops", False
+        )  # config-access-exempt: minimal test namespaces omit it
+        log_correct_samples = getattr(
+            args, "log_correct_samples", False
+        )  # config-access-exempt: minimal test namespaces omit it
+        # Under --use-dynamic-batch-size, rollout packing uses first-fit decreasing, which respects max_tokens_per_gpu
+        # so a fixed-shape trainer can pad each bin to --seq-length. --balance-by-flops ignores the token cap,
+        # static --micro-batch-size requires exact divisibility by dp_size * micro_batch_size, and
+        # --log-correct-samples indexes uneven local shards with the unpartitioned global raw_reward, so fixed-shape
+        # platforms keep training-side packing outside plain dynamic batching.
+        allows_precomputed = platforms.current_platform.dynamic_shapes or (
+            use_dynamic_batch_size and not balance_by_flops and not trie_packing and not log_correct_samples
+        )
         return state.train_parallel_config(
-            supports_precomputed_schedule=platforms.current_platform.dynamic_shapes
-            and state.pp.size == 1
-            and self.max_samples_per_microbatch is None,
+            supports_precomputed_schedule=(
+                allows_precomputed and state.pp.size == 1 and self.max_samples_per_microbatch is None
+            ),
             share_prefix_min_tokens=1 if trie_packing else 0,
         )
 
@@ -547,6 +563,13 @@ def _write_published_weight_version(directory: str, *, rollout_id: int, weight_v
 
 def _count_step_loss_tokens(data_iterator: DataIterator, num_microbatches: list[int]) -> torch.Tensor:
     """Each step's loss-token count summed over DP, needed before backward to normalize the per-token loss."""
+    if "num_step_tokens" in data_iterator.rollout_data:
+        precomputed = data_iterator.rollout_data["num_step_tokens"]
+        if len(precomputed) != len(num_microbatches):
+            raise ValueError(
+                f"num_step_tokens length ({len(precomputed)}) != num_microbatches length ({len(num_microbatches)})"
+            )
+        return torch.tensor(precomputed, dtype=torch.int64, device=platforms.current_platform.current_device())
     data_iterator.reset()
     local_counts = []
     for microbatches in num_microbatches:

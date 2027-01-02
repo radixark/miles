@@ -31,6 +31,7 @@ from miles.utils.args.runtime import TrainerConfig
 from miles.utils.context_utils import with_defer
 from miles.utils.disk_backed_tensor import optimizer_state_dir_root
 from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.lora.utils import is_lora_enabled
 from miles.utils.memory_utils import clear_memory, print_memory
@@ -48,6 +49,17 @@ def _steps_per_rollout(args: TrainerConfig) -> int:
 
 class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
     backend_name = "torchtitan"
+
+    @property
+    def train_parallel_config(self) -> TrainParallelConfig:
+        cfg = super().train_parallel_config
+        if cfg.supports_precomputed_schedule and not current_platform.dynamic_shapes:
+            # AllGatherTokenDispatcher keeps the earliest local positions per EP rank up to the capacity cap, so
+            # reordering samples with FFD changes which routed tokens survive (mirrors _sample_without_loss_has_no_gradient).
+            capacity_factor = self.args.backend.titan_moe_capacity_factor
+            if capacity_factor is not None and capacity_factor < self.args.backend.expert_model_parallel_size:
+                return cfg.model_copy(update={"supports_precomputed_schedule": False})
+        return cfg
 
     @with_defer(lambda: Timer().start("train_wait"))
     def init(

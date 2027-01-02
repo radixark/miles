@@ -199,7 +199,7 @@ def distributed_masked_whiten(
     local_mask_sum = mask.sum()
 
     stats_tensor = torch.tensor(
-        [local_sum, local_sum_sq, local_mask_sum],
+        [local_sum, local_sum_sq, local_mask_sum, values.numel()],
         device=values.device,
         dtype=torch.float32,
     )
@@ -208,9 +208,13 @@ def distributed_masked_whiten(
     GeneralPGUtil.create(process_group).all_reduce(stats_tensor, process_group, op=dist.ReduceOp.SUM)
 
     # Calculate global stats from aggregated results
-    global_sum, global_sum_sq, global_mask_sum = stats_tensor
+    global_sum, global_sum_sq, global_mask_sum, global_numel = stats_tensor
 
     if global_mask_sum.item() == 0:
+        # A prompt-only CP slice can leave every DP peer with an empty response.
+        # Decide after the collective so a locally empty rank still participates.
+        if global_numel.item() == 0:
+            return values
         raise ValueError("The global mask sum across all participating GPUs is zero.")
 
     global_mean = global_sum / global_mask_sum

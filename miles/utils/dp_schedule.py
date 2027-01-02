@@ -51,6 +51,8 @@ class DPSchedule(NamedTuple):
     num_score_only_microbatches: int
     # rollouts with at least one row in any micro-batch, which the per-rollout rollout/* means average over
     num_scored_rollouts: int
+    # (num_steps,): pre-drop loss-token counts per step when row_loss_tokens was supplied
+    num_step_tokens: list[int] | None = None
 
 
 class DynamicGlobalBatch(NamedTuple):
@@ -165,6 +167,7 @@ def build_dp_schedule(
     tokens: Sequence[Sequence[int]] | None = None,
     rows_without_gradient: Collection[int] = (),
     score_rows_without_gradient: bool = False,
+    row_loss_tokens: Sequence[int] | None = None,
 ) -> DPSchedule:
     """Compute ``DPSchedule``;
     ``global_batch_size`` counts rollouts, not training samples.
@@ -172,6 +175,11 @@ def build_dp_schedule(
     ``rows_without_gradient`` are samples whose loss cannot change the gradient. They stay in their step's
     rollout count, which normalizes the loss, and are left out of its micro-batches; with
     ``score_rows_without_gradient`` they come back as forward-only micro-batches after the last step."""
+    if row_loss_tokens is not None and len(row_loss_tokens) != len(total_lengths):
+        raise ValueError(
+            f"row_loss_tokens length ({len(row_loss_tokens)}) != total_lengths length ({len(total_lengths)})"
+        )
+
     dp_size = train_parallel_config.dp_size
     cp_size = train_parallel_config.cp_size
     vpp_size = train_parallel_config.vpp_size or 1
@@ -220,6 +228,7 @@ def build_dp_schedule(
     micro_batch_indices: list[list[list[int]]] = [[] for _ in range(dp_size)]
     num_microbatches: list[int] = []
     num_trained_rollouts: list[int] = []
+    num_step_tokens: list[int] | None = [] if row_loss_tokens is not None else None
     untrained_indices: list[int] = []
 
     step_start = 0
@@ -227,6 +236,9 @@ def build_dp_schedule(
         picked_rollouts = rollout_ids[step_start : step_start + step_num_rollouts]
         step_start += step_num_rollouts
         sample_indices = [pos for rid in picked_rollouts for pos in rollout_id_to_sample_index[rid]]
+        if num_step_tokens is not None:
+            assert row_loss_tokens is not None
+            num_step_tokens.append(sum(row_loss_tokens[pos] for pos in sample_indices))
         # The token cap is what lets a step be repacked after rows leave it. Rows that each fill a micro-batch
         # can only be split into as many micro-batches as there are rows, so the count stays a multiple of align_to.
         if args.use_dynamic_batch_size:
@@ -304,4 +316,5 @@ def build_dp_schedule(
         num_trained_rollouts=num_trained_rollouts,
         num_score_only_microbatches=num_score_only_microbatches,
         num_scored_rollouts=len({rollout_indices[pos] for partition in partitions for pos in partition}),
+        num_step_tokens=num_step_tokens,
     )
