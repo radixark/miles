@@ -75,33 +75,54 @@ class ErgoExpertOutputNorm(nn.Module):
         self, expert_output: torch.Tensor, tokens_per_expert: list[int], local_expert_indices: list[int]
     ) -> torch.Tensor:
         weights = self.weight.view(self.num_experts, -1)[local_expert_indices]
-        normed = [
-            _UpcastRMSNorm.apply(rows, weight, self.eps)
-            for rows, weight in zip(expert_output.split(tokens_per_expert), weights, strict=True)
-        ]
         # rounded per expert as the rollout engine does; ErgoMoELayer upcasts them after the combine all-to-all
-        return torch.cat(normed)
+        return _ChunkedExpertRMSNorm.apply(expert_output, weights, tokens_per_expert, self.eps)
 
 
-class _UpcastRMSNorm(torch.autograd.Function):
-    """F.rms_norm(rows.float(), ...).to(rows.dtype), saving the rows rather than their fp32 copy; the backward
-    rebuilds that copy exactly and runs the same norm and backward on it."""
+# fp32 rows per chunk of the expert norm; the busiest expert sets the peak without it
+EXPERT_NORM_CHUNK_ROWS = 16384
+
+
+def _expert_row_chunks(tokens_per_expert):
+    """(expert, start, end) of each chunk of the concatenated rows; a chunk never spans two experts."""
+    offset = 0
+    for expert, count in enumerate(tokens_per_expert):
+        for start, end in _row_chunks(count, EXPERT_NORM_CHUNK_ROWS):
+            yield expert, offset + start, offset + end
+        offset += count
+
+
+class _ChunkedExpertRMSNorm(torch.autograd.Function):
+    """F.rms_norm(rows.float(), ...).to(rows.dtype) per expert, in chunks. It saves the rows rather than their fp32
+    copy; the backward rebuilds that copy chunk by chunk and runs the same norm and backward on it."""
 
     @staticmethod
-    def forward(ctx, rows: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-        ctx.save_for_backward(rows, weight)
-        ctx.eps = eps
-        return F.rms_norm(rows.float(), weight.shape, weight, eps).to(rows.dtype)
+    def forward(ctx, rows: torch.Tensor, weights: torch.Tensor, tokens_per_expert: list[int], eps: float):
+        assert len(tokens_per_expert) == len(weights) and sum(tokens_per_expert) == len(rows)
+        ctx.save_for_backward(rows, weights)
+        ctx.tokens_per_expert, ctx.eps = tuple(tokens_per_expert), eps
+        output = torch.empty_like(rows)
+        for expert, start, end in _expert_row_chunks(tokens_per_expert):
+            weight = weights[expert]
+            output[start:end] = F.rms_norm(rows[start:end].float(), weight.shape, weight, eps)
+        return output
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        rows, weight = ctx.saved_tensors
-        with torch.enable_grad():
-            upcast, weight_leaf = rows.detach().float().requires_grad_(), weight.detach().requires_grad_()
-            normed = F.rms_norm(upcast, weight_leaf.shape, weight_leaf, ctx.eps)
-        # .to(rows.dtype)'s backward casts the gradient up; .float()'s casts it back down
-        grad_upcast, grad_weight = torch.autograd.grad(normed, (upcast, weight_leaf), grad_output.float())
-        return grad_upcast.to(rows.dtype), grad_weight, None
+        rows, weights = ctx.saved_tensors
+        grad_rows = torch.empty_like(rows)
+        grad_weights = torch.zeros_like(weights)
+        for expert, start, end in _expert_row_chunks(ctx.tokens_per_expert):
+            with torch.enable_grad():
+                upcast = rows[start:end].detach().float().requires_grad_()
+                weight = weights[expert].detach().requires_grad_()
+                normed = F.rms_norm(upcast, weight.shape, weight, ctx.eps)
+            # .to(rows.dtype)'s backward casts the gradient up; .float()'s casts it back down
+            grad_upcast, grad_weight = torch.autograd.grad(normed, (upcast, weight), grad_output[start:end].float())
+            grad_rows[start:end] = grad_upcast
+            grad_weights[expert] += grad_weight
+            del upcast, normed, grad_upcast  # before the next chunk allocates its own
+        return grad_rows, grad_weights, None, None
 
 
 # backward rows per chunk; every chunk keeps >= 600 rows, so CUDA's per-row sums keep the full-size launch shape
