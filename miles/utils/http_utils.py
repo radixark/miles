@@ -9,6 +9,7 @@ import multiprocessing
 import os
 import random
 import socket
+import threading
 import subprocess
 import time
 import urllib.parse
@@ -673,6 +674,9 @@ async def post_buffer_no_retry(
     if not parsed.hostname:
         raise ValueError(f"post_buffer_no_retry requires a host, got {url}")
 
+    abort_state = _AbortState()
+    deadline = time.monotonic() + timeout
+
     async def _run() -> np.ndarray:
         try:
             addrinfos = await asyncio.get_running_loop().getaddrinfo(
@@ -683,17 +687,68 @@ async def post_buffer_no_retry(
         if not addrinfos:
             raise httpx.ConnectError(f"no addresses resolved for {parsed.hostname}")
         return await asyncio.to_thread(
-            _post_buffer_sync, url, parsed, addrinfos, payload, timeout=timeout, headers=headers
+            _post_buffer_sync,
+            url,
+            parsed,
+            addrinfos,
+            payload,
+            timeout=timeout,
+            deadline=deadline,
+            abort_state=abort_state,
+            headers=headers,
         )
 
-    return await asyncio.wait_for(_run(), timeout=timeout)
+    try:
+        return await asyncio.wait_for(_run(), timeout=timeout)
+    except BaseException:
+        abort_state.abort()
+        raise
 
 
-def _connect_first_available(addrinfos, timeout: float) -> socket.socket:
+def _abort_socket(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+class _AbortState:
+    """Thread-safe socket handle so cancellation or total timeout interrupts in-flight blocking I/O."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._aborted = False
+        self._sock: socket.socket | None = None
+
+    def attach(self, sock: socket.socket) -> None:
+        with self._lock:
+            if self._aborted:
+                _abort_socket(sock)
+                raise httpx.ReadError("request aborted")
+            self._sock = sock
+
+    def abort(self) -> None:
+        with self._lock:
+            self._aborted = True
+            sock = self._sock
+            self._sock = None
+        if sock is not None:
+            _abort_socket(sock)
+
+
+def _connect_first_available(addrinfos, deadline: float, abort_state: _AbortState) -> socket.socket:
     last_exc: OSError | None = None
     for family, socktype, proto, _canonname, sockaddr in addrinfos:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
         sock = socket.socket(family, socktype, proto)
-        sock.settimeout(timeout)
+        sock.settimeout(remaining)
+        abort_state.attach(sock)
         try:
             sock.connect(sockaddr)
             return sock
@@ -710,6 +765,8 @@ def _post_buffer_sync(
     payload: dict,
     *,
     timeout: float,
+    deadline: float,
+    abort_state: _AbortState,
     headers: dict[str, str] | None = None,
 ) -> np.ndarray:
     body_bytes = json.dumps(payload).encode("utf-8")
@@ -724,7 +781,7 @@ def _post_buffer_sync(
         target = f"{target}?{parsed.query}"
     conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=timeout)
     try:
-        conn.sock = _connect_first_available(addrinfos, timeout)
+        conn.sock = _connect_first_available(addrinfos, deadline, abort_state)
         conn.request("POST", target, body=body_bytes, headers=request_headers)
         response = conn.getresponse()
         if not (200 <= response.status < 300):
@@ -757,6 +814,11 @@ def _post_buffer_sync(
         view = memoryview(reply)
         filled = 0
         while filled < length:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            if conn.sock is not None:
+                conn.sock.settimeout(remaining)
             n = response.readinto(view[filled:])
             if not n:
                 break
