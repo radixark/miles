@@ -823,3 +823,64 @@ async def test_create_selects_wire_fields_by_session_server_version(monkeypatch)
             args(True, 0.95, 32), evaluation=True, sampling_params=sampling_params(0.95, 32)
         )
     ).samples_wire_fields == COMPUTED_FIELDS
+
+
+@pytest.mark.asyncio
+async def test_post_buffer_no_retry_cancel_interrupts_inflight_read_promptly():
+    started = asyncio.Event()
+    eof_seen = asyncio.Event()
+
+    async def handle(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            await reader.readexactly(2)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\nx")
+            await writer.drain()
+            started.set()
+            await reader.read(1)
+            eof_seen.set()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(handle, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        task = asyncio.create_task(post_buffer_no_retry(f"http://127.0.0.1:{port}/samples", {}, timeout=5.0))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        t0 = asyncio.get_running_loop().time()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(eof_seen.wait(), timeout=0.5)
+        assert asyncio.get_running_loop().time() - t0 < 0.5
+
+
+@pytest.mark.asyncio
+async def test_post_buffer_no_retry_total_deadline_interrupts_trickling_response_promptly():
+    eof_seen = asyncio.Event()
+
+    async def handle(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            await reader.readexactly(2)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            for _ in range(100):
+                writer.write(b"x")
+                try:
+                    await writer.drain()
+                except ConnectionError:
+                    break
+                await asyncio.sleep(0.05)
+            eof_seen.set()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(handle, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        t0 = asyncio.get_running_loop().time()
+        with pytest.raises(TimeoutError):
+            await post_buffer_no_retry(f"http://127.0.0.1:{port}/samples", {}, timeout=0.25)
+        await asyncio.wait_for(eof_seen.wait(), timeout=0.5)
+        assert asyncio.get_running_loop().time() - t0 < 0.75
