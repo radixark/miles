@@ -19,24 +19,24 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
 
-# Keywords match case-insensitively, but the option itself must be a standalone capital
-# letter, so words such as "definitely" or the article "A" are never read as options. At most one
-# lowercase filler word may sit between keyword and letter, and never a negation ("is not A").
+# Match keywords case-insensitively, but require a standalone capital for the choice.
 _LETTER = r"\(?([A-Z])\)?(?![A-Za-z0-9])"
 _FILLER = r"(?:(?!(?:not|never|no)\b)[a-z]+\s+)?"
-# A bare mention of "option A" in a comparison or elimination is not a decision.
-# Require a commitment, in priority order. A standalone final letter is handled below.
+# "Answer A is wrong" mentions an option. "The answer is A" and "I choose A"
+# commit to one, and either can correct the other later in the response.
+_ANSWER_PREFIX = r"(?i:answer(?=\s+is\b|\s*[:\-]|[ \t]*\n)|my choice|correct option)\b\s*(?i:is\b)?\s*[:\-]?\s*"
+_CHOICE_PREFIX = r"(?i:I\s+(?:would\s+)?(?:choose|pick|select)\s+(?:(?:option|choice)\s+)?)"
 _LETTER_PATTERNS = [
     r"\b(?i:final\s*(?:answer|option|choice))\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
-    r"\b(?i:answer|my choice|correct option)\b\s*(?i:is)?\s*[:\-]?\s*" + _FILLER + _LETTER,
-    r"\b(?i:I\s+(?:would\s+)?(?:choose|pick|select)\s+(?:(?:option|choice)\s+)?)" + _LETTER,
+    rf"\b(?:{_ANSWER_PREFIX}{_FILLER}|{_CHOICE_PREFIX})" + _LETTER,
     r"\b([A-Z])\)?\s+(?i:is\s+(?:the\s+)?(?:correct|best|right)\b)",
     r"\b(?i:option|choice)\s*(?i:is\b|:)\s*" + _LETTER,
     r"\b(?i:matches|matching|corresponds to|is|only)\s+(?i:option|choice)\s+" + _LETTER,
-    r"^(?i:option|choice)\s+" + _LETTER + r"(?=[.!]\s|\s+(?i:because|since)\b)",
-    r"(?:[,:]\s*|\b(?i:therefore|thus|so)\s+)(?i:option|choice)\s+" + _LETTER + r"[.!]?$",
+    r"^(?i:option|choice|answer)\s+" + _LETTER + r"(?=[.!]\s|\s+(?i:because|since)\b)",
+    r"(?:[,:]\s*|\b(?i:therefore|thus|so)\s+)(?i:option|choice|answer)\s+" + _LETTER + r"[.!]?$",
 ]
 _STANDALONE_CHOICE = r"(?:(?i:option|choice)\s+)?" + _LETTER + r"[.!]?"
+_ANSWER_LINE = r"(?i:(?:the\s+)?(?:final\s+)?answer\b(?:\s+is\b)?)\s*[:\-]?\s*" + _STANDALONE_CHOICE
 # Read the label before stripping markup. A value can itself contain nested
 # LaTeX or assignments such as \boxed{\text{D: A = 1, B = 2}}.
 _BOXED_LABEL = r"(?:\${1,2}|\\\[)?\s*\\boxed\{(?:\\text\{)?\(?([A-Z])\)?:\s+\S.*\}"
@@ -47,7 +47,9 @@ _LEADING_LABEL = r"\s*\(?([A-Z])(?:[.:]|\))\s+(?!\(?[A-Z](?:[.:)\s]|$))\S.*"
 # A letter that ends the answer, e.g. "I pick B", "Therefore, B." or a bare "(B)".
 _TRAILING_LETTER = r"(?:^|[^\w(])\(?([A-Z])\)?[.!]?\s*$"
 # Exclude lists, negations and incidental option mentions from the trailing-letter fallback.
-_NOT_COMMITTED_TAIL = r"(?:\b[A-Z]\)?\s*(?:[,./;]|\bor\b|\band\b)?|(?i:\b(?:not|never|no|option|choice)))\s*\(?$"
+_NOT_COMMITTED_TAIL = (
+    r"(?:\b[A-Z]\)?\s*(?:[,./;]|\bor\b|\band\b)?|(?i:\b(?:not|never|no|option|choice|answer)))\s*\(?$"
+)
 
 
 def _unwrap_markup(text: str) -> str:
@@ -69,9 +71,9 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
     visible = _strip_chain_of_thought(response)
     text = _unwrap_markup(visible).strip()
     valid_letters = {letter.upper() for letter in valid_letters}
-    # A final line containing only the choice (often a boxed letter) resolves earlier discussion.
+    # A final line such as "The answer is: D" settles earlier prose like "Final answer: A thorough check ...".
     last_line = text.rsplit("\n", 1)[-1].strip()
-    match = re.fullmatch(_STANDALONE_CHOICE, last_line)
+    match = re.fullmatch(_STANDALONE_CHOICE, last_line) or re.fullmatch(_ANSWER_LINE, last_line)
     if match and match.group(1) in valid_letters:
         return match.group(1)
 
