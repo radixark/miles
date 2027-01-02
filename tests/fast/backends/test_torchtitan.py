@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import logging
 import re
 import sys
 from argparse import Namespace
@@ -71,7 +72,7 @@ def _args(**overrides) -> Namespace:
         lora_adapter_path=None,
         lora_train_only=False,
         colocate_memory_peak_device="cpu",
-        titan_fsdp_reduce_dtype="float32",
+        titan_fsdp_reduce_dtype=None,
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
         titan_params_on_device=False,
@@ -134,6 +135,7 @@ _PLATFORM_FACTS = (
     "titan_fp8_rowwise",
     "titan_params_on_device",
     "titan_auto_skip_actor_forward_only",
+    "fsdp_reduce_dtype",
 )
 
 
@@ -1716,6 +1718,53 @@ def test_the_fsdp_reduce_dtype_reaches_torchtitans_training_config(monkeypatch, 
         dump_subdir="x",
     )
     assert config.training.mixed_precision_reduce == "bfloat16"
+
+
+def test_torchtitan_parser_leaves_the_fsdp_reduce_dtype_unset():
+    parser = arguments.build_torchtitan_parser()
+    assert parser.parse_args([]).titan_fsdp_reduce_dtype is None
+    assert parser.parse_args(["--titan-fsdp-reduce-dtype", "bfloat16"]).titan_fsdp_reduce_dtype == "bfloat16"
+
+
+def test_an_unset_fsdp_reduce_dtype_takes_the_platform_default(monkeypatch, request, caplog):
+    """float32 on the base platform, bfloat16 on TPU; an explicit value wins on both; the choice is logged."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    assert platforms.Platform.fsdp_reduce_dtype == "float32"
+    with caplog.at_level(logging.INFO, logger=arguments.__name__):
+        args = _args()
+        validate_torchtitan_args(args)
+    assert args.titan_fsdp_reduce_dtype == "float32"
+    assert "--titan-fsdp-reduce-dtype unset: float32 (the cuda default)" in caplog.text
+    args = _args(titan_fsdp_reduce_dtype="bfloat16")
+    validate_torchtitan_args(args)
+    assert args.titan_fsdp_reduce_dtype == "bfloat16"
+
+    request.getfixturevalue("on_tpu")
+    assert platforms.current_platform.fsdp_reduce_dtype == "bfloat16"
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=arguments.__name__):
+        args = _tpu_args()
+        validate_torchtitan_args(args)
+    assert args.titan_fsdp_reduce_dtype == "bfloat16"
+    assert "--titan-fsdp-reduce-dtype unset: bfloat16 (the " in caplog.text
+    args = _tpu_args(titan_fsdp_reduce_dtype="float32")
+    validate_torchtitan_args(args)
+    assert args.titan_fsdp_reduce_dtype == "float32"
+
+
+def test_gather_once_resolves_an_unset_fsdp_reduce_dtype_to_float32_and_still_refuses_bfloat16(
+    monkeypatch, on_tpu, caplog
+):
+    """The TPU scripts pass --titan-fsdp-gather-once alone; it accumulates microbatch gradients in the reduce
+    dtype, so the unset dtype resolves to float32 there instead of the platform's bfloat16."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with caplog.at_level(logging.INFO, logger=arguments.__name__):
+        args = _tpu_args(titan_fsdp_gather_once=True)
+        validate_torchtitan_args(args)
+    assert args.titan_fsdp_reduce_dtype == "float32"
+    assert "--titan-fsdp-reduce-dtype unset: float32 (--titan-fsdp-gather-once" in caplog.text
+    with pytest.raises(ValueError, match="accumulate microbatch gradients"):
+        validate_torchtitan_args(_tpu_args(titan_fsdp_gather_once=True, titan_fsdp_reduce_dtype="bfloat16"))
 
 
 def test_titan_fp8_recipe_validates_choices_and_platform(monkeypatch, request):

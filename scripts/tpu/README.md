@@ -141,10 +141,11 @@ weight-update endpoints (`/init_weights_update_group`, `/update_weights_from_dis
 CI runs each launcher this way on a v7x host (`.github/workflows/pr-test-tpu.yml`, label `run-ci-tpu`;
 `.github/tpu-ci/README.md` has the recipe each trigger runs).
 
-`--extra-args "--titan-fsdp-reduce-dtype bfloat16 --no-titan-fsdp-gather-once"` reduce-scatters FSDP's
-gradients in bfloat16, halving the reduce buffers and the bytes over ICI. The Qwen3-4B launcher passes
-`--titan-fsdp-gather-once`, which reduces once per step and would accumulate microbatch gradients in the
-reduce dtype, so the two are refused together.
+On TPU an unset `--titan-fsdp-reduce-dtype` is bfloat16 (`TpuPlatform.fsdp_reduce_dtype`): FSDP reduce-scatters
+its gradients in bfloat16, halving the reduce buffers and the bytes over ICI; `--titan-fsdp-reduce-dtype float32`
+restores the f32 reduce. The Qwen3-4B launcher passes `--titan-fsdp-gather-once`, which reduces once per step and
+accumulates microbatch gradients in the reduce dtype, so with it an unset dtype resolves to float32 and an explicit
+bfloat16 is refused. The resolved value is logged at startup.
 
 ## FP8 rollout and training
 
