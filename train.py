@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     args = startup_info.args
     assert not args.fully_async, "--fully-async requires the async driver: run train_async.py"
+    assert args.update_weights_interval == 1, (
+        "--update-weights-interval must be 1 here, this driver updates weights after every rollout: "
+        "run train_async.py for a longer interval"
+    )
     capability = init_orchestration_script(startup_info, disposer=disposer)
     trainer_handles = create_trainer_handles(
         args, trainer_configs=compute_trainer_configs(args), capability=capability
