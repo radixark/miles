@@ -31,6 +31,13 @@ logger = logging.getLogger(__name__)
 # keys of dcp_states in save(); one async gloo group each
 DCP_DIRNAMES = ("model", "optimizer", "lr_scheduler")
 
+_STEP_PREFIX = "iter_"
+_STEP_DIGITS = 7
+_INTERRUPTED_SUFFIX = ".interrupted-"
+_INTERRUPTED_RE = re.compile(
+    rf"\.{re.escape(_STEP_PREFIX)}[0-9]{{{_STEP_DIGITS},}}{re.escape(_INTERRUPTED_SUFFIX)}[0-9]+"
+)
+
 
 class ModelState(Stateful):
     """Wrapper for model state only."""
@@ -234,11 +241,7 @@ def _prune_interrupted_checkpoints(base_dir: Path) -> None:
 
     for old in entries:
         try:
-            if (
-                re.fullmatch(r"\.iter_[0-9]{7,}\.interrupted-[0-9]+", old.name)
-                and not old.is_symlink()
-                and old.is_dir()
-            ):
+            if _INTERRUPTED_RE.fullmatch(old.name) and not old.is_symlink() and old.is_dir():
                 shutil.rmtree(old)
         except OSError as exc:
             logger.warning(f"[FSDP] Could not prune interrupted checkpoint {old}: {exc}")
@@ -263,7 +266,7 @@ def save(
 
     base_dir = Path(save_root).expanduser()
     step_id = iteration + 1
-    checkpoint_dir = base_dir / f"iter_{step_id:07d}"
+    checkpoint_dir = base_dir / f"{_STEP_PREFIX}{step_id:0{_STEP_DIGITS}d}"
 
     save_optim_and_scheduler = not actor.args.backend.no_save_optim
     save_optimizer = (
@@ -286,7 +289,9 @@ def save(
             # Pruning is best-effort, but the retry must start with a clean directory.
             if checkpoint_dir.is_dir() and step_id > (read_checkpoint_tracker_iteration(base_dir) or 0):
                 _prune_interrupted_checkpoints(base_dir)
-                stale = checkpoint_dir.rename(base_dir / f".{checkpoint_dir.name}.interrupted-{time.time_ns()}")
+                stale = checkpoint_dir.rename(
+                    base_dir / f".{checkpoint_dir.name}{_INTERRUPTED_SUFFIX}{time.time_ns()}"
+                )
                 logger.warning(f"[FSDP] Moved unpublished checkpoint to {stale} before retrying")
             checkpoint_dir.mkdir(parents=True)
             for dirname in dcp_states:
