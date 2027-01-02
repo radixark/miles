@@ -209,15 +209,16 @@ async def _maybe_save_globally(
         return
 
     async with parker.with_all_parked():
+        # Persist the rollout state and the record before the trainer saves publish the checkpoint.
+        await rollout_executor.save(rollout_id, completed_rollout_ids=dict(rollout_ids))
+        if args.save is not None:
+            MultiPolicyCheckpointState(leader_model_id=model_id, rollout_ids=dict(rollout_ids)).save(Path(args.save))
         await asyncio.gather(
             *(
                 trainer.handle.save_model(rollout_ids[trainer_model_id], force_sync=True)
                 for trainer_model_id, trainer in trainers.items()
             )
         )
-        await rollout_executor.save(rollout_id, completed_rollout_ids=dict(rollout_ids))
-        if args.save is not None:
-            MultiPolicyCheckpointState(leader_model_id=model_id, rollout_ids=dict(rollout_ids)).save(Path(args.save))
 
     if external_save:
         os.remove(args.save_trigger_sentinel)

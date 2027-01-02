@@ -368,14 +368,53 @@ class TestSaving:
         [(saved_at, reached)] = saves
         assert saved_at == reached
 
-    async def test_every_policy_is_on_disk_before_the_record_claims_the_checkpoint_exists(self):
-        """An asynchronous follower save still running would leave the record pointing at files nobody wrote."""
+    async def test_every_policy_is_on_disk_before_the_run_moves_on(self):
+        """An asynchronous follower save would let training go on while the record names files nobody wrote yet."""
         trainers = {"a": AsyncMock(), "b": AsyncMock()}
 
         await _run(_make_args(num_rollout=1, save=None, save_interval=1), trainers=trainers)
 
         for trainer in trainers.values():
             assert [call.kwargs["force_sync"] for call in trainer.save_model.await_args_list] == [True]
+
+    async def test_a_failed_rollout_save_publishes_no_model_checkpoint(self, tmp_path):
+        """A trainer save publishes its checkpoint, and a resume from it needs the rollout state beside it."""
+        trainers = {"a": AsyncMock(), "b": AsyncMock()}
+        rollout_executor = AsyncMock()
+        rollout_executor.save.side_effect = OSError("rollout state write failed")
+
+        with pytest.raises(OSError, match="rollout state write failed"):
+            await _run(
+                _make_args(num_rollout=1, save=str(tmp_path), save_interval=1),
+                trainers=trainers,
+                rollout_executor=rollout_executor,
+            )
+
+        trainers["a"].save_model.assert_not_awaited()
+        trainers["b"].save_model.assert_not_awaited()
+        assert MultiPolicyCheckpointState.load(tmp_path, leader_rollout_id=0) is None
+
+    async def test_the_rollout_state_and_the_record_exist_before_any_policy_is_saved(self, tmp_path):
+        """A run killed once the trainers have published can only resume if both are already on disk."""
+        trainers = {"a": AsyncMock(), "b": AsyncMock()}
+        rollout_executor = AsyncMock()
+        seen: dict[str, tuple[list[int], bool]] = {}
+
+        def _note_what_exists(model_id: str) -> None:
+            saved_rollouts = [call.args[0] for call in rollout_executor.save.await_args_list]
+            record = MultiPolicyCheckpointState.load(tmp_path, leader_rollout_id=0)
+            seen[model_id] = (saved_rollouts, record is not None)
+
+        for model_id, trainer in trainers.items():
+            trainer.save_model.side_effect = lambda *args, model_id=model_id, **kwargs: _note_what_exists(model_id)
+
+        await _run(
+            _make_args(num_rollout=1, save=str(tmp_path), save_interval=1),
+            trainers=trainers,
+            rollout_executor=rollout_executor,
+        )
+
+        assert seen == {"a": ([0], True), "b": ([0], True)}
 
     async def test_only_the_leader_snapshots_the_rollout_executor(self):
         """One buffer serves every policy, so a second policy saving it would snapshot it twice per round."""
@@ -384,7 +423,7 @@ class TestSaving:
         assert [call.args[0] for call in kwargs["rollout_executor"].save.await_args_list] == [0, 1]
 
     async def test_every_checkpoint_of_the_leader_is_saved_synchronously(self):
-        """An asynchronous save would let the run publish a record of files that are still being written."""
+        """An asynchronous save would let the run move on while the recorded files are still being written."""
         trainers = {"a": AsyncMock(), "b": AsyncMock()}
 
         await _run(_make_args(num_rollout=2, save=None, save_interval=1), trainers=trainers)
