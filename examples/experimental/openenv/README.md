@@ -16,12 +16,9 @@ This guide targets a **single H200 node with 8 GPUs**. The run is colocated
   host for the shared env server.
 - miles is installed and GLM-4.7-Flash weights are reachable (the launcher pulls
   `zai-org/GLM-4.7-Flash` from HF and converts it to `torch_dist` on first run).
-- Install the OpenEnv tbench2 env client (isolate it if its deps clash with the
-  miles image):
-
-  ```bash
-  pip install -e <OpenEnv>/envs/tbench2_env
-  ```
+- The rollout worker imports `tbench2_env` even when the server runs elsewhere.
+  [Install the client](#2-provision-the-task-environment) in the same Python
+  environment as the miles trainer on every rollout node.
 
 ## 1. Build the prompt data
 
@@ -54,10 +51,22 @@ bakes the installed source into each task image, so that install must carry
 the `>=` #1025 server contract. The launcher preflights the installed source
 and fails fast on an older one.
 
+Use a worker image that already has the client dependencies installed. For
+example, `openenv==0.14.0` uses `fastmcp>=3,<4`, which requires the
+[MCP 1.x range in miles](../../../requirements.txt). On older images with
+MCP 2, install that requirement first. `--no-deps` skips dependency resolution
+and cannot fix an incompatible MCP installation.
+
 ```bash
 git clone https://github.com/huggingface/OpenEnv.git   # >= the #1025 merge (38b2a3135: canonical contract for both modes, and a missing verdict is an error rather than reward 0); pin that sha if you need frozen reward semantics across a long run
-pip install -e OpenEnv/envs/tbench2_env
+pip install --no-deps -e OpenEnv/envs/tbench2_env
+python -c "from tbench2_env import Tbench2Action, Tbench2Env"
 ```
+
+Without `--no-deps`, checkouts that depend on `camel-ai` can downgrade the
+trainer's packages to satisfy `pydantic<=2.12.0`, `psutil<6` and
+`websockets<15.1`. OpenEnv's `openai>=2.7.2` requirement can also upgrade
+the image's OpenAI SDK.
 
 Then set two things: `OPENENV_TB2_TASKS_DIR`, the checkout to build task images
 from, and `OPENENV_SANDBOX_BACKEND`, the provider to build them on. Neither has
