@@ -1057,6 +1057,10 @@ class TestParseExtraEnvVars:
         [
             ('{"A": "1", "B": "2"}', {"A": "1", "B": "2"}),
             ("A=1 B=2", {"A": "1", "B": "2"}),
+            ("XLA_FLAGS=--xla_dump_to=/tmp/x", {"XLA_FLAGS": "--xla_dump_to=/tmp/x"}),
+            ("NCCL_IB_HCA==mlx5_0", {"NCCL_IB_HCA": "=mlx5_0"}),
+            ("A=b=c=d= B=2", {"A": "b=c=d=", "B": "2"}),
+            ("A= B=2", {"A": "", "B": "2"}),
             ("", {}),
             ("   ", {}),
         ],
@@ -1064,6 +1068,37 @@ class TestParseExtraEnvVars:
     def test_accepts_json_and_shell_style(self, text, expected):
         """Operators pass either a JSON object or plain KEY=VALUE pairs."""
         assert common._parse_extra_env_vars(text) == expected
+
+    @pytest.mark.parametrize(
+        "text, position",
+        [
+            ("FOO", 1),
+            ("A=x y", 2),
+            ("  A=1   B=x y", 3),
+        ],
+    )
+    def test_item_without_equals_is_rejected_by_position(self, text, position):
+        """The error says which item is wrong and that a value with a space needs the JSON form."""
+        with pytest.raises(ValueError, match=rf"--extra-env-vars.* item {position} .*space.*JSON"):
+            common._parse_extra_env_vars(text)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "hunter2",
+            "API_TOKEN=abc hunter2",
+            '{"API_TOKEN": "hunter2",}',
+        ],
+    )
+    def test_error_does_not_leak_the_input(self, text):
+        """Env vars hold tokens, and a chained JSONDecodeError would carry the whole text in its doc."""
+        with pytest.raises(ValueError) as exc_info:
+            common._parse_extra_env_vars(text)
+
+        assert "hunter2" not in str(exc_info.value)
+        assert "API_TOKEN" not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
 
 
 class TestCheckHasNvlink:
