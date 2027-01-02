@@ -162,6 +162,8 @@ class TestFinalEval:
         await with_disposer(train_driver.train, _startup_info(args))
 
         final = events[events.index("actor_train:2") : events.index("eval:2")]
+        assert events.count("drain_for_offload") == events.count("resume_after_offload") == 3
+        assert final.index("onload_kv") < final.index("resume_after_offload")
         assert final.index("onload_weights") < final.index("update_weights:2") < final.index("onload_kv")
 
     async def test_the_last_rollout_skips_the_handoff_without_an_eval(self, monkeypatch: pytest.MonkeyPatch):
