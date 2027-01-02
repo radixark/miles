@@ -452,3 +452,12 @@ class TestOutputStoreRelease:
         await with_disposer(train_driver.train, _startup_info(args))
 
         assert trained_at_release == [(0, [0]), (1, [0, 1]), (2, [0, 1, 2])]
+
+
+class TestSyncDriverFlags:
+    async def test_sync_train_rejects_keep_old_actor(self) -> None:
+        """Synchronous training updates weights before every rollout, so --keep-old-actor is async-only."""
+        args = _make_args(keep_old_actor=True)
+
+        with pytest.raises(AssertionError, match="--keep-old-actor requires the async driver"):
+            await with_disposer(train_driver.train, _startup_info(args))

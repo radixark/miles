@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     args = startup_info.args
     assert not args.fully_async, "--fully-async requires the async driver: run train_async.py"
+    assert not args.keep_old_actor, "--keep-old-actor requires the async driver: run train_async.py"
     capability = init_orchestration_script(startup_info, disposer=disposer)
     trainer_handles = create_trainer_handles(
         args, trainer_configs=compute_trainer_configs(args), capability=capability
