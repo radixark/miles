@@ -51,6 +51,7 @@ _EXPECTED_FIXED_TEMPLATES = {
     TITOTokenizerType.DEEPSEEKV41: (None, {}),
     TITOTokenizerType.INKLING: ("inkling_fixed.jinja", {}),
     TITOTokenizerType.MUSE_SPARK: ("muse_spark_fixed.jinja", {}),
+    TITOTokenizerType.ERGO: (None, {}),
     TITOTokenizerType.GEMMA4: ("gemma4_fixed.jinja", {"preserve_thinking": True, "enable_thinking": True}),
 }
 

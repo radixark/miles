@@ -338,6 +338,7 @@ but treat it as best-effort until it passes the checks below.
 | MiniMax M2.5 / M2.7 | `minimax_m25` / `minimax_m27` |
 | DeepSeek-V3.2 / V4 / V4.1 | `deepseekv32` / `deepseekv4` / `deepseekv41` |
 | Inkling / Inkling-Small / Inkling2 | `inkling` |
+| Ergo | `ergo` |
 | Gemma 4 | `gemma4` |
 | Unregistered model or custom template (best-effort) | `default` |
 
@@ -345,6 +346,14 @@ A training run that passes `qwen4exp` with a Qwen4 checkpoint is switched to `qw
 
 More model families and verification history live in
 [issue #712](https://github.com/radixark/miles/issues/712).
+
+For Ergo, the first request's `tool_choice` selects the tool definitions in the
+system prompt. Later turns keep those definitions; omit `tools` to inherit them.
+Return one result per call, with matching `tool_call_id` values if supplied.
+Ergo starts a new assistant turn on every request and relies on the model's
+message boundaries. The session returns HTTP 400 for `continue_final_message=true`,
+`ignore_eos=true`, custom `stop` or `stop_regex`, and `stop_token_ids` other
+than the model's message end or EOS.
 
 ### Know which turn may follow an assistant
 
