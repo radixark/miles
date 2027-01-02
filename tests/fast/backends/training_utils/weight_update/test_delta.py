@@ -173,6 +173,7 @@ class TestDeltaPublicationLifecycle:
         baseline = {
             "weight": torch.tensor([0, 1, 2, 3], dtype=torch.uint8),
             "scale": torch.tensor(0.0, dtype=torch.float32),
+            "bias": torch.zeros(1, dtype=torch.float32),
         }
         checkpoint = tmp_path / "hf"
         checkpoint.mkdir()
@@ -191,6 +192,7 @@ class TestDeltaPublicationLifecycle:
                 weights = [
                     ("weight", torch.tensor([weight_version, 1, 2, 3], dtype=torch.uint8)),
                     ("scale", torch.tensor(float(weight_version), dtype=torch.float32)),
+                    ("bias", torch.tensor([0.0, float(weight_version), -1.0])[1::2]),
                 ]
                 assert protocol.begin_sync(
                     weight_version=weight_version, iter_buckets=lambda weights=weights, **kwargs: [weights]
@@ -199,7 +201,7 @@ class TestDeltaPublicationLifecycle:
                 protocol.after_base_weights()
                 protocol.finalize(weight_version=weight_version)
                 for name, tensor in weights:
-                    assert receiver.weights[name] == tensor.reshape(-1).view(torch.uint8).numpy().tobytes()
+                    assert receiver.weights[name] == tensor.numpy().tobytes()
 
         assert receiver.transport_version == 4
         assert receiver.served_versions == ["8", "8", "15", "2"]

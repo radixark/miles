@@ -20,6 +20,7 @@ import zstandard
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
+from miles.backends.training_utils.weight_update.checksum_utils import flat_tensor_bytes
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.backends.training_utils.weight_update.protocols.utils.data_replica import get_data_replica_rank_and_size
@@ -171,8 +172,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
             except ValueError as error:
                 self._encode_error = error  # defer until iterator collectives finish
                 return
-            # reshape first: 0-D scalar tensors cannot view as uint8
-            flat = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
+            flat = flat_tensor_bytes(tensor)
             nbytes = int(flat.numel())
             if self._use_pinned and nbytes <= self._max_bytes:
                 buf = self._free_q.get()  # blocks when all buffers are in flight -> backpressures the gather
