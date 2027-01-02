@@ -13,7 +13,9 @@ logger = logging.getLogger(__name__)
 
 _WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
 _WORKSPACE_PARENT = _WORKSPACE_ROOT.parent
-_LOCAL_IFBENCH_REQUIREMENTS = _WORKSPACE_ROOT / "examples" / "eval_multi_task" / "requirements_ifbench.txt"
+_LOCAL_IFBENCH_REQUIREMENTS = (
+    _WORKSPACE_ROOT / "examples" / "experimental" / "eval_multi_task" / "requirements_ifbench.txt"
+)
 
 
 def _ensure_ifbench_repo() -> Path:
@@ -50,7 +52,7 @@ def _ensure_ifbench_dependencies(repo_path: Path) -> None:
     requirements_file = _LOCAL_IFBENCH_REQUIREMENTS
 
     if not requirements_file.exists():
-        logger.debug("Local IFBench requirements file not found at %s; skipping install.", requirements_file)
+        logger.warning("Local IFBench requirements file not found at %s; skipping install.", requirements_file)
         return
 
     sentinel = repo_path / ".deps_installed"
