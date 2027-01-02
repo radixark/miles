@@ -6,11 +6,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-trainer_module = pytest.importorskip("miles.backends.torchtitan_utils.trainer")
-
 
 @pytest.mark.parametrize("flex_attention", [True, False], ids=["cuda", "tpu"])
 def test_the_log_prob_forward_takes_the_platforms_grad_mode_and_detaches(monkeypatch, flex_attention):
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils import trainer as trainer_module
+
     grad_enabled, preds = [], []
     weight = torch.nn.Parameter(torch.ones(2))
 
