@@ -11,11 +11,11 @@ from tests.ci.ci_register import register_cuda_ci
 from tests.ci.metric_history import register_ci_gate
 
 register_cuda_ci(
-    est_time=1000,
-    suite="stage-c-8-gpu-h200",
+    est_time=1300,
+    suite="stage-c-4-gpu-h200",
     labels=["megatron", "model-scripts", "lora"],
     hardware=["hopper"],
-    num_gpus=8,
+    num_gpus=4,
 )
 
 register_ci_gate(metric_key="train/grad_norm")
@@ -39,7 +39,7 @@ def _args() -> ScriptArgs:
         reward_model="deterministic_random",
         hardware="H200",
         num_nodes=1,
-        num_gpus_per_node=8,
+        num_gpus_per_node=4,
         lora_rank=32,
         lora_alpha=64,
         num_rollout=2,
@@ -52,8 +52,7 @@ def _args() -> ScriptArgs:
         check_lora_weight_equal=True,
         skip_saving=True,
         rollout_bf16=True,
-        # SGLang sizes its top-k capture host buffers by KV capacity, which the 4-layer model's tiny KV puts
-        # near 200 GB per rank; cap it so eight ranks fit in host memory
+        # SGLang sizes its host-side indexer replay buffer by KV capacity; cap it for the small 4-layer KV cache.
         sglang_max_total_tokens=131072,
         # SGLang's FP8 indexer and the trainer's BF16 one share 99.4% of the top-k past 2048 keys, but in some
         # micro-batches up to 6% of tokens fall below the check's 80% per-token overlap; a broken capture fails ~36%
