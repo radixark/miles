@@ -40,6 +40,14 @@ class WeightUpdatePlacement:
         return self.gather_pp and self.gather_tp and self.gather_ep and self.gather_fsdp
 
 
+@dataclasses.dataclass(frozen=True)
+class HfNameRoute:
+    """The HF names each training rank needs, indexed by global rank: what the rollout engine rank it sends to
+    loads. An iterator may then deliver a converted tensor only to the ranks that need it."""
+
+    hf_names_by_rank: tuple[frozenset[str], ...]
+
+
 def resolve_placement(required: WeightUpdatePlacement, forced: WeightUpdatePlacement | None) -> WeightUpdatePlacement:
     """Join of the protocol's required placement and the iterator's forced one:
     a dim is gathered if either side gathers it, and the gathered tensors are
@@ -116,6 +124,7 @@ class HfWeightIteratorBase(ABC):
         include_base: bool = True,
         adapters: Sequence[tuple[str, object]] = (),
         materialize: bool = True,
+        route: HfNameRoute | None = None,
         include_checkpoint_towers: bool = True,
     ) -> Iterator[list[tuple[str, torch.Tensor]]]:
         """Model weights as size-bounded buckets of HF-named GPU tensors;
@@ -127,6 +136,8 @@ class HfWeightIteratorBase(ABC):
         ``materialize=False`` joins every collective but yields no gathered tensor;
         a rank still yields the tensors of a non-gathered dim, which only it holds.
         Under ``spread_across_replicas`` every rank materializes and yields its share.
+        ``route``: with it, a rank may receive only the tensors its route names;
+        None gives every rank every tensor.
         """
 
         def prefixed_units(lora_name, adapter):
@@ -137,7 +148,9 @@ class HfWeightIteratorBase(ABC):
             raise NotImplementedError(f"{type(self).__name__} does not support include_checkpoint_towers=False")
         param_kwargs = {} if include_checkpoint_towers else {"include_checkpoint_towers": False}
         hf_param_units = (
-            self._iter_hf_param_units(weights, materialize=materialize, **param_kwargs) if include_base else iter(())
+            self._iter_hf_param_units(weights, materialize=materialize, route=route, **param_kwargs)
+            if include_base
+            else iter(())
         )
         assert not (adapters and self.placement.spread_across_replicas), "adapter tensors are not spread"
         for lora_name, adapter in adapters:
@@ -155,12 +168,14 @@ class HfWeightIteratorBase(ABC):
         weights: Mapping[str, torch.Tensor] | None,
         *,
         materialize: bool,
+        route: HfNameRoute | None = None,
     ) -> Iterator[list[tuple[str, torch.Tensor]]]:
         """Backend hook: one unit per training-side parameter, holding every HF
         tensor it converted into (a weight, or weight + quant scales), honoring
         ``self.placement``. Collectives must run lockstep on every rank;
         ``materialize=False`` joins them and yields only this rank's own shard of
-        a non-gathered dim."""
+        a non-gathered dim. An implementation may ignore ``route`` and deliver
+        every unit."""
 
     def _hf_atomic_update_groups(self) -> list[AtomicUpdateGroup]:
         """Backend hook: HF-namespace atomic groups for this model. Default none."""

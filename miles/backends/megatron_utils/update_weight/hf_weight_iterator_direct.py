@@ -21,13 +21,14 @@ from miles.backends.megatron_utils.megatron_to_hf import (
 )
 from miles.backends.megatron_utils.named_weights import named_params_and_buffers
 from miles.backends.megatron_utils.sglang import monkey_patch_torch_reductions
+from miles.backends.megatron_utils.update_weight.expert_exchange import ExpertExchange, InFlightExchange
 from miles.backends.megatron_utils.update_weight.expert_gather import ExpertGather
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator import (
     MegatronHfWeightIteratorBase,
     _iter_mm_tower_units,
 )
 from miles.backends.training_utils.parallel import get_parallel_state
-from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
+from miles.backends.training_utils.weight_update.hf_weight_iterator import HfNameRoute, WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.hf_weight_iterator.bucketing import ReplicaSpread
 from miles.backends.training_utils.weight_update.protocols.utils.data_replica import get_data_replica_rank_and_size
 from miles.utils.distributed_utils import get_gloo_group
@@ -93,6 +94,8 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             self.args, self.model, gather_pp=self.placement.gather_pp
         )
         ep_size = parallel.ep.size
+        self._exchanges_route: HfNameRoute | None = None
+        self._exchanges: list[ExpertExchange] = []
         self._non_expert_batches = _pack_param_infos_by_size(self.args, non_expert_infos)
         self._expert_batches = []
         if not self._convert_experts_before_gather:
@@ -137,7 +140,7 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
                 for batches in itertools.zip_longest(*owner_batches, fillvalue=())
             ]
 
-    def _iter_hf_param_units(self, weights, *, materialize):
+    def _iter_hf_param_units(self, weights, *, materialize, route=None):
         rank = dist.get_rank()
 
         pbar = tqdm(
@@ -166,28 +169,37 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
                     yield from self._convert_to_hf_param_units(named_params)
             del named_params
             pbar.update(1)
-        for batch in self._expert_batches:
-            if self._convert_experts_before_gather:
-                units = self._convert_and_gather_expert_batch(batch, weights)
-                if not self.placement.gather_ep:
-                    # the experts only this rank holds: it yields them whether or not it takes the gathered tensors
-                    yield from units
-                elif self.placement.spread_across_replicas:
-                    yield from self._gathered_units_of_this_replica(units)
-                elif materialize:
-                    yield from units
-                del units
-            else:
-                # ETP shards must form complete experts before conversion/quantization.
-                named_params = _gather_megatron_expert_batch(
-                    self.args, batch.param_infos, weights, gather_pp=self.placement.gather_pp
-                )
-                if self.placement.spread_across_replicas:
-                    yield from self._convert_to_hf_param_units_of_this_replica(named_params)
-                elif materialize:
-                    yield from self._convert_to_hf_param_units(named_params)
-                del named_params
-            pbar.update(1)
+        if route is not None and self._convert_experts_before_gather:
+            assert (
+                not self.placement.spread_across_replicas
+            ), "route and spread_across_replicas cannot both govern experts"
+            assert (
+                self.placement.gather_pp and self.placement.gather_ep
+            ), "route replaces the PP and EP gathers; it requires gather_pp=True and gather_ep=True"
+            yield from self._iter_exchanged_expert_units(weights, route, materialize=materialize, pbar=pbar)
+        else:
+            for batch in self._expert_batches:
+                if self._convert_experts_before_gather:
+                    units = self._convert_and_gather_expert_batch(batch, weights)
+                    if not self.placement.gather_ep:
+                        # the experts only this rank holds: it yields them whether or not it takes the gathered tensors
+                        yield from units
+                    elif self.placement.spread_across_replicas:
+                        yield from self._gathered_units_of_this_replica(units)
+                    elif materialize:
+                        yield from units
+                    del units
+                else:
+                    # ETP shards must form complete experts before conversion/quantization.
+                    named_params = _gather_megatron_expert_batch(
+                        self.args, batch.param_infos, weights, gather_pp=self.placement.gather_pp
+                    )
+                    if self.placement.spread_across_replicas:
+                        yield from self._convert_to_hf_param_units_of_this_replica(named_params)
+                    elif materialize:
+                        yield from self._convert_to_hf_param_units(named_params)
+                    del named_params
+                pbar.update(1)
         pbar.close()
         # a piece left over means its tensor was never built, and so never sent
         assert not (pending := pending_conversion_pieces()), f"converted pieces of {pending} without their tensor"
@@ -197,8 +209,44 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             materialize=materialize and (not self.placement.spread_across_replicas or self._replica_rank == 0),
         )
 
+    def _iter_exchanged_expert_units(self, weights, route: HfNameRoute, *, materialize: bool, pbar):
+        """Starts each batch's transfers before handing out the previous batch's units, so a batch travels while
+        the consumer works on the one before it and this rank converts the one after it."""
+        device = torch.device("cuda", torch.cuda.current_device())
+        # (exchange, in_flight) of the batch started last
+        previous_batch = None
+        for batch, exchange in zip(self._expert_batches, self._expert_exchanges(route), strict=True):
+            in_flight = exchange.start(self._convert_local_expert_units(batch, weights), device=device)
+            if previous_batch is not None:
+                yield from self._finish_exchanged_batch(*previous_batch, materialize=materialize, pbar=pbar)
+            previous_batch = (exchange, in_flight)
+        if previous_batch is not None:
+            yield from self._finish_exchanged_batch(*previous_batch, materialize=materialize, pbar=pbar)
+
+    def _finish_exchanged_batch(
+        self, exchange: ExpertExchange, in_flight: InFlightExchange, *, materialize: bool, pbar
+    ):
+        units = exchange.finish(in_flight)
+        if materialize:
+            yield from units
+        pbar.update(1)
+
+    def _expert_exchanges(self, route: HfNameRoute) -> list[ExpertExchange]:
+        # a route names ranks globally, so one exchange over the whole world delivers each unit
+        if self._exchanges_route is not route:
+            self._exchanges = [ExpertExchange(group=dist.group.WORLD, route=route) for _ in self._expert_batches]
+            self._exchanges_route = route
+        return self._exchanges
+
     def _convert_and_gather_expert_batch(self, batch: _ExpertBatch, weights):
         """Convert once per expert across EP/EDP, then gather HF weights and scales."""
+        device = torch.device("cuda", torch.cuda.current_device())
+        units = self._convert_local_expert_units(batch, weights)
+        for gather in batch.gathers:
+            units = gather(units, device=device)
+        return units
+
+    def _convert_local_expert_units(self, batch: _ExpertBatch, weights):
         device = torch.device("cuda", torch.cuda.current_device())
         rank = dist.get_rank()
         # Sender placement is independent of ownership: non-senders also
@@ -208,10 +256,7 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             for info in batch.param_infos
             if info.src_rank == rank
         )
-        units = list(self._convert_to_hf_param_units(local_params))
-        for gather in batch.gathers:
-            units = gather(units, device=device)
-        return units
+        return list(self._convert_to_hf_param_units(local_params))
 
     def _iter_pp_local_lora(self, adapter):
         modules = iter_adapters(self.model) if adapter is None else iter_slot_adapters(self.model, adapter.slot)

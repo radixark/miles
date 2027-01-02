@@ -53,7 +53,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
         ), "checkpoint_tower_names requires at least one base-weight iteration to identify trainer-owned towers"
         return checkpoint_tower_names(self.args.hf_checkpoint, skip=self._owned_towers)
 
-    def _iter_hf_param_units(self, weights, *, materialize, include_checkpoint_towers: bool = True):
+    def _iter_hf_param_units(self, weights, *, materialize, route=None, include_checkpoint_towers: bool = True):
         owned_towers: set[str] | None = set() if self._owned_towers is None else None
         engine_size = self.args.rollout_num_gpus_per_engine if self.yields_rank_local_experts else None
         for name, tensor in hf_weights(
