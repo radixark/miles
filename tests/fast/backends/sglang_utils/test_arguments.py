@@ -91,6 +91,24 @@ def test_score_centering_enables_fp32_lm_head(loss_type: str | None, explicit_fp
     assert args.sglang_enable_fp32_lm_head is (explicit_fp32 or loss_type == "score_centering")
 
 
+@pytest.mark.parametrize("true_on_policy_mode", [False, True])
+def test_true_on_policy_rejects_speculative_decoding(true_on_policy_mode: bool) -> None:
+    args = _parse_sglang_args(["--sglang-speculative-algorithm", "EAGLE"])
+    args.loss_type = None
+    args.rollout_num_gpus_per_engine = 1
+    args.true_on_policy_mode = true_on_policy_mode
+    args.recompute_logprobs_via_prefill = False
+    args.use_session_server = False
+    args.sglang_router_policy = None
+    args.sglang_router_ip = None
+
+    if true_on_policy_mode:
+        with pytest.raises(ValueError, match="does not support speculative decoding"):
+            validate_args(args)
+    else:
+        validate_args(args)
+
+
 class TestParserMethodRestoration:
     def test_later_parser_extensions_use_class_method_lookup(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Registering SGLang flags must not hide later parser extensions behind a saved bound method."""
