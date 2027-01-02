@@ -64,7 +64,11 @@ from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
 from miles.utils.lora.utils import is_lora_enabled, is_multi_lora_enabled, lora_sync_sends_base
-from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp, pp_layer_splits
+from miles.utils.megatron_args_utils import (
+    compute_megatron_world_size_except_dp,
+    compute_trainer_num_cells,
+    pp_layer_splits,
+)
 from miles.utils.msc_utils import reject_msc_checkpoint_args, storage_path
 from miles.utils.object_store_config import (
     MOONCAKE_MASTER_ADDRESS_KEY,
@@ -1990,7 +1994,9 @@ def miles_validate_args(args):
     ):
         args.check_weight_update_equal = True
     if args.check_weight_transfer_checksum is None:
-        args.check_weight_transfer_checksum = args.ci_test
+        args.check_weight_transfer_checksum = args.ci_test and not (
+            args.colocate and args.update_weight_transfer_mode == "p2p"
+        )
 
     if args.check_weight_update_selector is None:
         # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites
@@ -2027,11 +2033,29 @@ def miles_validate_args(args):
         args.update_weights_timeout > 0
     ), f"--update-weights-timeout must be positive, got {args.update_weights_timeout!r}"
     if args.update_weight_transfer_mode == "p2p":
-        assert not args.colocate, (
-            "P2P weight transfer mode is not compatible with --colocate. "
-            "Please use broadcast mode or disable colocate."
-        )
-        assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p (RDMA) weight transfer."
+        if args.colocate:
+            # each engine rank publishes its weight locations and parallelism to the bootstrap server at startup
+            args.sglang_enable_engine_info_bootstrap = True
+            assert args.eval_num_gpus == 0, (
+                "colocated p2p pulls from the trainer rank on the engine's own GPU; "
+                "eval engines on extra GPUs have none"
+            )
+            assert not args.check_weight_transfer_checksum, (
+                "--check-weight-transfer-checksum is not supported with colocated p2p (its buffers live on GPU "
+                "and the engine stays in the pull loop for the whole stream); use --check-weight-update-equal instead"
+            )
+            assert args.kubernetes_colocate_mode != KubernetesColocateMode.PAIRING.value, (
+                "colocated p2p communicates over a node-local Unix socket and requires trainer and engine "
+                f"in the same pod (not --kubernetes-colocate-mode {KubernetesColocateMode.PAIRING.value})"
+            )
+            assert (
+                compute_trainer_num_cells(args, total_gpus=args.actor_num_nodes * args.actor_num_gpus_per_node) == 1
+            ), "colocated p2p requires a single trainer cell so every engine GPU shares its rank with the sender cell"
+            assert args.p2p_transport == "mooncake", (
+                f"--p2p-transport {args.p2p_transport} has no effect with --colocate "
+                "(colocated p2p always uses the local pull transport); omit --p2p-transport"
+            )
+        assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p weight transfer."
 
     if args.update_weight_transfer_mode == "disk-delta":
         assert not args.colocate, (

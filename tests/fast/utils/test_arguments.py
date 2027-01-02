@@ -5891,7 +5891,11 @@ class TestPdWeightUpdateValidation:
                 check_pd_weight_update(args, self.PD)
 
     def test_colocated_runs_are_judged_by_cuda_ipc_not_by_the_unused_mode(self):
-        check_pd_weight_update(self._args(colocate=True, update_weight_transfer_mode="p2p"), self.PD)
+        check_pd_weight_update(self._args(colocate=True, update_weight_transfer_mode="disk-delta"), self.PD)
+
+    def test_colocated_p2p_is_rejected_for_pd(self):
+        with pytest.raises(AssertionError, match="UpdateWeightFromColocatedP2P .* does not support"):
+            check_pd_weight_update(self._args(colocate=True, update_weight_transfer_mode="p2p"), self.PD)
 
     @pytest.mark.parametrize("mode", ["retract", "abort"])
     def test_the_pause_mode_matters_only_when_weights_are_updated(self, mode):

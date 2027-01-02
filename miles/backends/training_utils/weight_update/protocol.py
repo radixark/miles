@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
@@ -88,7 +88,7 @@ class WeightTransferProtocol(ABC):
     def wait_pending_sync(self) -> None:  # noqa: B027 — optional hook
         """Wait for any background weight transfer started by this protocol."""
 
-    def iteration_options(self, iterator: "HfWeightIteratorBase", *, exporting: bool) -> dict[str, bool]:
+    def iteration_options(self, iterator: "HfWeightIteratorBase", *, exporting: bool) -> dict[str, Any]:
         """Extra HF iterator options for this round. By default every base tensor participates."""
         return {}
 

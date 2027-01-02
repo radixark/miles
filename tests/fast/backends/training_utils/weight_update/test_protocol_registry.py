@@ -41,7 +41,7 @@ def _args(mode, *, colocate=False, http_lora_ship="path", plugin=None):
         ("http-lora", False, "path", "http_lora.UpdateWeightHttpLoraPath"),
         ("http-lora", False, "tensors", "http_lora.UpdateWeightHttpLoraTensors"),
         ("broadcast", True, "path", "cuda_ipc.UpdateWeightFromTensor"),
-        ("p2p", True, "path", "cuda_ipc.UpdateWeightFromTensor"),
+        ("p2p", True, "path", "colocated_p2p.UpdateWeightFromColocatedP2P"),
         ("disk-delta", True, "tensors", "cuda_ipc.UpdateWeightFromTensor"),
     ],
 )

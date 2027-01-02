@@ -19,6 +19,7 @@ _PROTOCOL_PATH_OF_MODE = {
 }
 _HTTP_LORA_TENSORS_PROTOCOL_PATH = f"{_PROTOCOLS}.http_lora.UpdateWeightHttpLoraTensors"
 _COLOCATED_PROTOCOL_PATH = f"{_PROTOCOLS}.cuda_ipc.UpdateWeightFromTensor"
+_COLOCATED_P2P_PROTOCOL_PATH = f"{_PROTOCOLS}.colocated_p2p.UpdateWeightFromColocatedP2P"
 
 CUSTOM_MODE = "custom"
 WEIGHT_TRANSFER_MODES = (*_PROTOCOL_PATH_OF_MODE, CUSTOM_MODE)
@@ -43,7 +44,7 @@ def get_weight_transfer_protocol_path(args: Namespace) -> str | CustomFunctionCo
     validate_weight_transfer_mode(args)
     mode = args.update_weight_transfer_mode
     if args.colocate:
-        return _COLOCATED_PROTOCOL_PATH
+        return _COLOCATED_P2P_PROTOCOL_PATH if mode == "p2p" else _COLOCATED_PROTOCOL_PATH
     if mode == CUSTOM_MODE:
         # still the raw path string while arguments are being validated
         return args.custom_weight_transfer_protocol_path

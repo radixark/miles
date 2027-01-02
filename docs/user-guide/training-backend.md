@@ -164,7 +164,8 @@ Three things follow from `--colocate` that are worth knowing before you use it:
   `--sglang-cuda-graph-backend-prefill=disabled` here to avoid an NVLS OOM.
 
 The layout also decides how `update_weights` gets the weights across. Colocated, the engine
-is on the same device, so the actor hands over CUDA IPC handles and nothing crosses the
+is on the same device, so the actor defaults to handing over CUDA IPC handles (or uses the
+local pull path with `--update-weight-transfer-mode p2p`) and nothing crosses the
 network. Disaggregated, the weights have to travel, and `--update-weight-transfer-mode`
 picks how: `broadcast` (the default) sends each tensor over the training-to-engine process group,
 `broadcast_packed` sends one packed byte buffer per bucket,

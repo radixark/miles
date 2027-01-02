@@ -75,8 +75,6 @@ class CaseConfig:
             )
         if self.update_weight_transfer_mode is not None:
             assert self.update_weight_transfer_mode in ("broadcast", "p2p")
-        if self.update_weight_transfer_mode == "p2p" and self.colocate:
-            raise ValueError("p2p weight updates require colocate=False: the engines are written from other GPUs")
         if self.sglang_attn_dp_size is not None and self.rollout_num_gpus_per_engine % self.sglang_attn_dp_size != 0:
             raise ValueError(
                 "SGLang DP attention needs sglang_attn_dp_size dividing the engine TP: "
@@ -248,7 +246,7 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
             )
     if case.sglang_ep_size is not None:
         sglang_args += f"--sglang-expert-parallel-size {case.sglang_ep_size} "
-    if case.update_weight_transfer_mode == "p2p":
+    if case.update_weight_transfer_mode == "p2p" and not case.colocate:
         # publish destination addresses for P2P writes
         sglang_args += "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine "
 
@@ -316,7 +314,9 @@ def execute(case: CaseConfig, *, wandb_file: str) -> None:
         train_script="train_async.py" if case.fully_async else "train.py",
         extra_env_vars={
             # CI hosts lack nvidia_peermem; use dmabuf
-            **({"WITH_NVIDIA_PEERMEM": "0"} if case.update_weight_transfer_mode == "p2p" else {}),
+            **(
+                {"WITH_NVIDIA_PEERMEM": "0"} if case.update_weight_transfer_mode == "p2p" and not case.colocate else {}
+            ),
             # Loosen replay mismatch threshold for GLM-4.7-Flash
             **({"MILES_TEST_R3_THRESHOLD": "0.05"} if case.use_r3 else {}),
         },

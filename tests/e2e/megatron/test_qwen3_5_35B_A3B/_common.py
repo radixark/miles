@@ -78,8 +78,6 @@ class CaseConfig:
             raise ValueError("rollout_num_gpus must be set when colocate is False")
         if self.update_weight_transfer_mode is not None:
             assert self.update_weight_transfer_mode in ("broadcast", "p2p")
-        if self.update_weight_transfer_mode == "p2p" and self.colocate:
-            raise ValueError("p2p weight updates require colocate=False: the engines are written from other GPUs")
         if not self.use_spec and self.enable_mtp_training:
             raise ValueError("without spec there is no draft to train: set enable_mtp_training=False")
         if self.sglang_deepep_dispatcher_output_dtype is not None and not self.use_deepep:
@@ -208,7 +206,7 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
         sglang_args += f"--sglang-attn-dp-size {case.sglang_attn_dp_size} "
     if case.use_r3:
         sglang_args += "--use-rollout-routing-replay "
-    if case.update_weight_transfer_mode == "p2p":
+    if case.update_weight_transfer_mode == "p2p" and not case.colocate:
         # publish destination addresses for P2P writes
         sglang_args += "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine "
     if case.use_deepep:
@@ -279,7 +277,7 @@ def execute(case: CaseConfig, *, wandb_file: str) -> None:
     U = command_utils.default_config().create_backend()
     train_args = build_train_args(case, wandb_file=wandb_file)
     extra_env_vars = {"SGLANG_ENABLE_SPEC_V2": "1"} if case.use_spec else {}
-    if case.update_weight_transfer_mode == "p2p":
+    if case.update_weight_transfer_mode == "p2p" and not case.colocate:
         # CI hosts lack nvidia_peermem; use dmabuf
         extra_env_vars["WITH_NVIDIA_PEERMEM"] = "0"
     U.execute_train(
