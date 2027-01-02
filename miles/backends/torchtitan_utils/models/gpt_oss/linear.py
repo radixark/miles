@@ -16,7 +16,9 @@ def _matmul(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     if padding:
         x = F.pad(x, (0, padding))
         weight = F.pad(weight, (0, padding))
-    return matmul(x, weight)
+    output = matmul(x, weight)
+    assert output.dtype == x.dtype, f"GPT-OSS TPU matmul expected {x.dtype}, got {output.dtype}"
+    return output
 
 
 @spmd.register_autograd_function

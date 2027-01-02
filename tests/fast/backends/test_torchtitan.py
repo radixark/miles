@@ -767,8 +767,8 @@ def test_gated_delta_layers_get_the_tpu_gated_delta_and_attention_layers_tpu_fla
     assert set(inner) == {TpuGatedDeltaInnerAttention.Config, TpuFlashInnerAttention.Config}
 
 
-@pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
-def test_gpt_oss_uses_static_experts_and_fixed_reduction_projections_only_on_tpu(request, tpu):
+@pytest.mark.parametrize("tpu, cp", [(True, 1), (True, 2), (False, 1)], ids=["tpu", "tpu-cp", "gpu"])
+def test_gpt_oss_uses_fixed_reduction_projections_only_for_tpu_cp(request, tpu, cp):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.models.common.linear import ColumnParallelLinear, RowParallelLinear
@@ -781,13 +781,15 @@ def test_gpt_oss_uses_static_experts_and_fixed_reduction_projections_only_on_tpu
     if tpu:
         request.getfixturevalue("on_tpu")
     model = build_model_config(
-        _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"), parallelism=ParallelismConfig()
+        _config_args(titan_model_name="gpt_oss", titan_model_flavor="20b"),
+        parallelism=ParallelismConfig(context_parallel_degree=cp),
     )
+    fixed = tpu and cp > 1
     expected = TpuGptOssGroupedLinear if tpu else GptOssGroupedLinear
     with torch.device("meta"):
         for layer in model.layers:
-            assert type(layer.attention.qkv_linear.wqkv.build()) is (TpuGptOssQKV if tpu else ColumnParallelLinear)
-            assert type(layer.attention.wo.build()) is (TpuGptOssOutput if tpu else RowParallelLinear)
+            assert type(layer.attention.qkv_linear.wqkv.build()) is (TpuGptOssQKV if fixed else ColumnParallelLinear)
+            assert type(layer.attention.wo.build()) is (TpuGptOssOutput if fixed else RowParallelLinear)
             experts = layer.feed_forward.routed_experts
             for config in (experts.w13, experts.w2):
                 linear = config.build()
