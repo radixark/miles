@@ -1,3 +1,4 @@
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -55,6 +56,18 @@ class TestAsyncRm:
                 assert reward[k] == v
         else:
             assert reward == expected
+
+    @pytest.mark.parametrize("rm_type", ["math", "boxed_math"])
+    @pytest.mark.parametrize(
+        "row,response,expected", [('{"label": 0}', r"\boxed{0}", 1), ('{"label": 0}', r"\boxed{1}", 0)]
+    )
+    def test_a_numeric_zero_label_from_jsonl_is_graded(self, mock_args, rm_type, row, response, expected):
+        """A JSONL label keeps its JSON type, so the label of a problem whose answer is 0 arrives as int 0."""
+        mock_args.rm_type = rm_type
+        label = json.loads(row)["label"]
+        assert label == 0 and isinstance(label, int)
+        sample = Sample(prompt="", response=f"The answer is {response}.", label=label)
+        assert run(async_rm(mock_args, sample)) == expected
 
     def test_f1_rm_partial(self, mock_args):
         mock_args.rm_type = "f1"
