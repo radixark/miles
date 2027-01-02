@@ -2,6 +2,8 @@ import logging
 
 from transformers import AutoTokenizer
 
+from miles.utils.chat_template_utils import normalize_tool_arguments
+
 logger = logging.getLogger(__name__)
 
 
@@ -13,7 +15,9 @@ def get_response_lengths(loss_masks: list[list[int]]) -> list[int]:
 class MultiTurnLossMaskGenerator:
     def __init__(self, tokenizer: AutoTokenizer, tokenizer_type: str = "qwen"):
         self.tokenizer = tokenizer
-        self.system_message_length, self.gen_token_length = self.get_system_message_length()
+        if tokenizer_type != "chat_template":
+            # `chat_template` uses neither length, and the probe sends two user messages in a row.
+            self.system_message_length, self.gen_token_length = self.get_system_message_length()
         self.tokenizer_type = tokenizer_type
 
     def get_response_lengths(self, loss_masks: list[list[int]]) -> list[int]:
@@ -159,6 +163,26 @@ class MultiTurnLossMaskGenerator:
         loss_mask = [0] * len(prompt_tokens) + [1] * len(response_tokens)
         return token_ids, loss_mask
 
+    def gen_multi_turn_loss_mask_chat_template(
+        self, messages: list[dict], tools: list[dict] = None
+    ) -> tuple[list[int], list[int]]:
+        # The template's `{% generation %}` blocks mark what the model writes, and Transformers maps
+        # them to tokens. They are not tied to single messages, so `step_loss_mask=0` cannot apply.
+        if any(message.get("step_loss_mask", 1) != 1 for message in messages):
+            raise ValueError("chat_template loss mask does not support step_loss_mask=0")
+        encoded = self.tokenizer.apply_chat_template(
+            normalize_tool_arguments(messages, "dict"),
+            tools=tools,
+            tokenize=True,
+            return_dict=True,
+            return_assistant_tokens_mask=True,
+        )
+        token_ids, loss_mask = encoded["input_ids"], encoded["assistant_masks"]
+        if 1 not in loss_mask:
+            # Transformers only warns when the template has no generation blocks.
+            raise ValueError("chat_template loss mask has no token to train: no generation blocks in the template?")
+        return token_ids, loss_mask
+
     def get_loss_mask(self, messages: list[dict], tools: list[dict] = None) -> tuple[list[int], list[int]]:
         if self.tokenizer_type == "qwen":
             if "<｜Assistant｜>" in self.tokenizer.get_added_vocab():
@@ -169,6 +193,8 @@ class MultiTurnLossMaskGenerator:
             return self.gen_multi_turn_loss_mask_qwen3(messages, tools)
         elif self.tokenizer_type == "distill_qwen":
             return self.gen_multi_turn_loss_mask_distill_qwen(messages, tools)
+        elif self.tokenizer_type == "chat_template":
+            return self.gen_multi_turn_loss_mask_chat_template(messages, tools)
         else:
             raise ValueError(f"Unsupported tokenizer type: {self.tokenizer_type}")
 
