@@ -147,7 +147,7 @@ def test_every_bucket_is_scored_in_the_same_number_of_chunks(log_probs_chunk_siz
 
 
 @pytest.mark.parametrize("entropy_coef", [0.01, 0.0], ids=["torch-scorer", "row-log-prob"])
-@pytest.mark.parametrize("temperature", [1.0, 0.7])
+@pytest.mark.parametrize("temperature", [1.0, 0.7, 0.0])
 def test_forward_log_probs_and_entropy_match(temperature, entropy_coef):
     args = _args(rollout_temperature=temperature, entropy_coef=entropy_coef)
     inputs = _inputs(args)
@@ -180,6 +180,7 @@ def test_forward_log_probs_and_entropy_match(temperature, entropy_coef):
         dict(use_rollout_logprobs=True),
         dict(calculate_per_token_loss=True),
         dict(rollout_temperature=0.7),
+        dict(rollout_temperature=0.0),
         dict(rollout_mask_sums=True),
         dict(use_tis=True, tis_clip=1.5, tis_clip_low=0.5),
         dict(opd_reverse_kl=True),
@@ -193,6 +194,7 @@ def test_forward_log_probs_and_entropy_match(temperature, entropy_coef):
         "rollout-logprobs",
         "per-token",
         "temp",
+        "greedy",
         "rollout-mask-sums",
         "tis",
         "opd",
