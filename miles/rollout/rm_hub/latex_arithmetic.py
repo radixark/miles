@@ -98,9 +98,14 @@ class _Parser:
                     after_slash
                     or token.isdigit()
                     or (previous.kind == "integer" and factor.kind == "integer_fraction")
-                    or (previous.kind == "letter" and token == "(")
                 ):
                     raise UnsupportedLatexError("ambiguous juxtaposition")
+                if previous.kind == "letter" and token == "(":
+                    # In n(n-1) the same symbol is a scalar inside the parentheses.
+                    # Keep f(x+1) and other possible function calls on the original grading path.
+                    letter = previous.text
+                    if not re.fullmatch(rf"\((?:{letter}[+-][0-9]+|[0-9]+[+-]{letter})\)", factor.text):
+                        raise UnsupportedLatexError("possible function call")
             after_slash = token == "/"
             text += f"/{factor.text}" if after_slash else f"*{factor.text}"
             previous = factor
