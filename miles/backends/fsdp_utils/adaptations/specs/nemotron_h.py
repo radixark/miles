@@ -1,7 +1,8 @@
-"""NemotronH (Mamba2 hybrid): a config-time repair of sglang's stale pattern-parsing monkeypatch and a
-packed-doc reset patch."""
+"""NemotronH (Mamba2 hybrid): a config-time repair of sglang's stale pattern-parsing monkeypatch, a
+packed-doc reset patch, and the HF-native unfuse of the MoE variants' batched experts at weight sync."""
 
 from miles.backends.fsdp_utils.adaptations.arch_adapter import ArchAdapter
+from miles.backends.fsdp_utils.adaptations.weight_bridge import is_batched_experts_param, unfuse_batched_experts
 
 
 def _repair_pattern_to_list() -> None:
@@ -40,3 +41,7 @@ class NemotronHAdapter(ArchAdapter):
         from miles.backends.fsdp_utils.models.nemotron_h import apply_nemotron_h_sglang_match_patch
 
         apply_nemotron_h_sglang_match_patch(model)
+
+    def param_transform(self, name, param):
+        # sglang's NemotronH loader only logs a warning for a batched experts tensor and keeps its old experts
+        return unfuse_batched_experts if is_batched_experts_param(name, param) else None

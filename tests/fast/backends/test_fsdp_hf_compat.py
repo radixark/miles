@@ -129,6 +129,43 @@ def test_unfuse_glm4_moe_lite_same_family():
         torch.testing.assert_close(out[f"model.layers.1.mlp.experts.{e}.up_proj.weight"], full[e, two_inter // 2 :, :])
 
 
+def test_nemotron_h_moe_experts_stream_per_expert():
+    # NemotronH's experts are ungated, so transformers batches them as up_proj / down_proj (no gate_up_proj).
+    # sglang's loader skips a batched tensor with only a warning, which leaves the engine's experts stale.
+    from transformers import NemotronHConfig
+    from transformers.models.nemotron_h import NemotronHForCausalLM
+
+    cfg = NemotronHConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        moe_intermediate_size=8,
+        moe_shared_expert_intermediate_size=8,
+        layers_block_type=["attention", "moe"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        n_routed_experts=2,
+        num_experts_per_tok=2,
+        vocab_size=64,
+        pad_token_id=0,
+        head_dim=4,
+    )
+    model = NemotronHForCausalLM(cfg)
+    experts = {name: full for name, full in model.state_dict().items() if ".mixer.experts." in name}
+    assert set(experts) == {"model.layers.1.mixer.experts.up_proj", "model.layers.1.mixer.experts.down_proj"}
+
+    for name, full in experts.items():
+        expand = _adapter("nemotron_h").param_transform(name, full)
+        assert expand is not None, name
+        out = dict(expand(name, full, model))
+        proj = name.rsplit(".", 1)[1]
+        # the checkpoint's own names; sglang maps "backbone." to "model."
+        assert set(out) == {f"backbone.layers.1.mixer.experts.{e}.{proj}.weight" for e in range(2)}
+        for e in range(2):
+            expert = out[f"backbone.layers.1.mixer.experts.{e}.{proj}.weight"]
+            torch.testing.assert_close(expert, full[e])
+            assert expert.is_contiguous()
+
+
 def test_param_transform_gating():
     def applies(name, param, model_type):
         return _adapter(model_type).param_transform(name, param) is not None
@@ -141,6 +178,7 @@ def test_param_transform_gating():
     assert not applies(name, gate_up, "qwen3")  # dense
     # non-expert params are never split
     assert not applies("model.layers.0.self_attn.q_proj.weight", torch.zeros(4, 4), "qwen3_moe")
+    assert not applies("model.layers.0.mixer.up_proj.weight", torch.zeros(4, 4), "nemotron_h")
     # 2D tensor named like an expert param is not the batched layout
     assert not applies(name, torch.zeros(6, 4), "qwen3_moe")
 

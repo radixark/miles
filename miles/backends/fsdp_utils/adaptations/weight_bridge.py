@@ -12,9 +12,13 @@ import torch
 from transformers.core_model_loading import revert_weight_conversion
 
 
+# gate_up_proj: gated MLP experts (qwen3_moe, glm4_moe_lite); up_proj: ungated ones (nemotron_h)
+_BATCHED_EXPERTS_SUFFIXES = (".experts.gate_up_proj", ".experts.up_proj", ".experts.down_proj")
+
+
 def is_batched_experts_param(name: str, param: torch.Tensor) -> bool:
-    """True for the 3D batched-experts tensors transformers>=5.6 fuses (qwen3_moe, glm4_moe_lite, ...)."""
-    return param.dim() == 3 and (name.endswith(".experts.gate_up_proj") or name.endswith(".experts.down_proj"))
+    """True for the 3D batched-experts tensors transformers>=5.6 fuses (qwen3_moe, glm4_moe_lite, nemotron_h, ...)."""
+    return param.dim() == 3 and name.endswith(_BATCHED_EXPERTS_SUFFIXES)
 
 
 def unfuse_batched_experts(
