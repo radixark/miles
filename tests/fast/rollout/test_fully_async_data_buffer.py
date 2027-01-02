@@ -179,6 +179,7 @@ def _make_finished_group(
     status: Sample.Status = Sample.Status.COMPLETED,
     weight_version: int | None = None,
     reward: float = 1.0,
+    response_length: int = 1,
 ) -> list[Sample]:
     spans = (
         [WeightVersionSpan(version=str(weight_version), abs_start=0, abs_end=1)] if weight_version is not None else []
@@ -189,7 +190,7 @@ def _make_finished_group(
             index=group_index * 10 + i,
             prompt=f"prompt {group_index}",
             response="ok",
-            response_length=1,
+            response_length=response_length,
             reward=reward,
             status=status,
             weight_versions=[WeightVersionsPerCall(spans=list(spans))] if spans else [],
@@ -533,13 +534,187 @@ class TestMetricWindows:
         first = under_test.buffer.get_metrics()
         assert first["rollout/fully_async/aborted_groups_filtered"] == 1
         assert first["rollout/fully_async/stale_groups_filtered"] == 1
+        assert first["rollout/fully_async/stale_filtered_samples"] == 2
+        assert first["rollout/fully_async/stale_filtered_groups_within_token_weighted_limit"] == 0
+        assert first["rollout/fully_async/stale_filtered_oldest_lag_mean"] == pytest.approx(8.0)
+        assert first["rollout/fully_async/stale_filtered_token_weighted_staleness"] == pytest.approx(8.0)
         assert first["rollout/raw_reward"] == 1.0
 
         second = under_test.buffer.get_metrics()
         assert second["rollout/fully_async/aborted_groups_filtered"] == 0
         assert second["rollout/fully_async/stale_groups_filtered"] == 0
+        assert second["rollout/fully_async/stale_filtered_samples"] == 0
+        assert second["rollout/fully_async/stale_filtered_groups_within_token_weighted_limit"] == 0
         assert "rollout/fully_async/avg_staleness" not in second
+        assert "rollout/fully_async/stale_filtered_response_len_mean" not in second
+        assert "rollout/fully_async/stale_filtered_truncated_ratio" not in second
+        assert "rollout/fully_async/stale_filtered_oldest_lag_mean" not in second
+        assert "rollout/fully_async/stale_filtered_token_weighted_staleness" not in second
         assert "rollout/raw_reward" not in second
+
+    async def test_stale_filtered_length_and_truncation_match_rollout_metrics_and_ignore_kept_or_aborted(
+        self, caplog
+    ) -> None:
+        """Dropped-stale stats let us compare filtered tails directly against rollout/response_len/mean and truncated_ratio."""
+        under_test = _make_buffer(max_weight_staleness=1, async_data_buffer_capacity_factor=4.0)
+        spans = [WeightVersionsPerCall(spans=[WeightVersionSpan(version="1", abs_start=0, abs_end=1)])]
+        # Flat stale group: 2 samples, one COMPLETED using loss_mask (effective len = 3, raw = 5), one TRUNCATED (len = 9).
+        stale_flat = [
+            Sample(
+                group_index=1,
+                index=10,
+                prompt="p1",
+                response="r1",
+                response_length=5,
+                loss_mask=[1, 0, 1, 0, 1],
+                reward=1.0,
+                status=Sample.Status.COMPLETED,
+                weight_versions=list(spans),
+            ),
+            Sample(
+                group_index=1,
+                index=11,
+                prompt="p1",
+                response="r2",
+                response_length=9,
+                reward=0.0,
+                status=Sample.Status.TRUNCATED,
+                weight_versions=list(spans),
+            ),
+        ]
+        # Nested multi-agent stale group with unequal size (1 sample, TRUNCATED, len = 15) so sample-weighted
+        # (9.0, 2/3) differs from unweighted-by-group (10.5, 3/4).
+        stale_nested = [
+            [
+                Sample(
+                    group_index=2,
+                    index=20,
+                    prompt="p2",
+                    response="r3",
+                    response_length=15,
+                    reward=0.0,
+                    status=Sample.Status.TRUNCATED,
+                    weight_versions=list(spans),
+                )
+            ]
+        ]
+        aborted = _make_finished_group(3, status=Sample.Status.ABORTED, weight_version=1, response_length=999)
+        kept = _make_finished_group(4, status=Sample.Status.COMPLETED, weight_version=10, response_length=500)
+
+        for group in (stale_flat, stale_nested, aborted, kept):
+            await _put(under_test.buffer, group)
+
+        with caplog.at_level(logging.INFO, logger="miles.rollout.fully_async_data_buffer"):
+            assert (await _get_one(under_test.buffer, current_version=10)).group is kept
+
+        metrics = under_test.buffer.get_metrics()
+        assert metrics["rollout/fully_async/stale_groups_filtered"] == 2
+        assert metrics["rollout/fully_async/stale_filtered_samples"] == 3
+        assert metrics["rollout/fully_async/stale_filtered_response_len_mean"] == pytest.approx((3 + 9 + 15) / 3)
+        assert metrics["rollout/fully_async/stale_filtered_truncated_ratio"] == pytest.approx(2 / 3)
+        assert metrics["rollout/fully_async/stale_filtered_oldest_lag_mean"] == pytest.approx(9.0)
+        assert metrics["rollout/fully_async/stale_filtered_token_weighted_staleness"] == pytest.approx(9.0)
+        assert metrics["rollout/fully_async/stale_filtered_groups_within_token_weighted_limit"] == 0
+        assert "token_weighted_lag=9.00, sample_count=2, response_len_mean=6.0, truncated=1" in caplog.text
+        assert "token_weighted_lag=9.00, sample_count=1, response_len_mean=15.0, truncated=1" in caplog.text
+
+    async def test_stale_filtered_token_weighted_lag_and_counterfactual_keep_count(self, caplog) -> None:
+        """Report token-weighted lag and how many dropped groups satisfy token_weighted_lag <= max_weight_staleness."""
+        under_test = _make_buffer(max_weight_staleness=3, async_data_buffer_capacity_factor=5.0)
+
+        def _sample(group_index: int, spans: list[WeightVersionSpan]) -> list[Sample]:
+            return [
+                Sample(
+                    group_index=group_index,
+                    index=group_index,
+                    prompt=f"p{group_index}",
+                    response="r",
+                    response_length=sum(s.abs_end - s.abs_start for s in spans),
+                    reward=1.0,
+                    status=Sample.Status.COMPLETED,
+                    weight_versions=[WeightVersionsPerCall(spans=spans)],
+                )
+            ]
+
+        # At current_version=10, limit=3:
+        # 1) oldest_lag=5 > 3, token_weighted_lag = 10 - (1*5 + 9*9)/10 = 1.4 <= 3 -> would keep
+        mostly_fresh = _sample(1, [WeightVersionSpan("5", 0, 1), WeightVersionSpan("9", 1, 10)])
+        # 2) oldest_lag=6 > 3, token_weighted_lag = 10 - (1*4 + 1*10)/2 = 3.0 <= 3 -> exact boundary, would keep
+        at_limit = _sample(2, [WeightVersionSpan("4", 0, 1), WeightVersionSpan("10", 1, 2)])
+        # 3) oldest_lag=5 > 3, token_weighted_lag = 10 - (4*5 + 1*9)/5 = 4.2 > 3 -> still stale
+        mostly_old = _sample(3, [WeightVersionSpan("5", 0, 4), WeightVersionSpan("9", 4, 5)])
+        # 4) zero-length span at v1: oldest_lag=9 > 3, token_weighted_lag=None -> excluded from token-weighted stats
+        zero_span = _sample(4, [WeightVersionSpan("1", 0, 0)])
+        kept = _sample(5, [WeightVersionSpan("10", 0, 5)])
+
+        for group in (mostly_fresh, at_limit, mostly_old, zero_span, kept):
+            await _put(under_test.buffer, group)
+
+        with caplog.at_level(logging.INFO, logger="miles.rollout.fully_async_data_buffer"):
+            assert (await _get_one(under_test.buffer, current_version=10)).group is kept
+
+        metrics = under_test.buffer.get_metrics()
+        assert metrics["rollout/fully_async/stale_groups_filtered"] == 4
+        assert metrics["rollout/fully_async/stale_filtered_samples"] == 4
+        assert metrics["rollout/fully_async/stale_filtered_groups_within_token_weighted_limit"] == 2
+        assert metrics["rollout/fully_async/stale_filtered_oldest_lag_mean"] == pytest.approx((5 + 6 + 5 + 9) / 4)
+        assert metrics["rollout/fully_async/stale_filtered_token_weighted_staleness"] == pytest.approx(
+            (1.4 * 10 + 3.0 * 2 + 4.2 * 5) / 17
+        )
+        assert "staleness=5 > max=3, token_weighted_lag=1.40" in caplog.text
+        assert "staleness=6 > max=3, token_weighted_lag=3.00" in caplog.text
+        assert "staleness=5 > max=3, token_weighted_lag=4.20" in caplog.text
+        assert "staleness=9 > max=3, sample_count=1" in caplog.text
+
+        after = under_test.buffer.get_metrics()
+        assert after["rollout/fully_async/stale_filtered_samples"] == 0
+        assert after["rollout/fully_async/stale_filtered_groups_within_token_weighted_limit"] == 0
+        assert "rollout/fully_async/stale_filtered_oldest_lag_mean" not in after
+        assert "rollout/fully_async/stale_filtered_token_weighted_staleness" not in after
+
+    async def test_stale_filtered_length_stats_are_recorded_before_unused_handler_mutates_group(self) -> None:
+        """A retry handler may reset prompt_group in place (aliased to group), so stats must be read first."""
+        seen: list[UnusedReason] = []
+
+        def _mutating_handler(prompt_group: list[Sample], reason: UnusedReason) -> None:
+            seen.append(reason)
+            for sample in prompt_group:
+                sample.response_length = 0
+                sample.status = Sample.Status.PENDING
+            prompt_group.clear()
+
+        buffer = DefaultDataBuffer(
+            DataBufferConstructorInput(
+                args=_make_single_policy_args(max_weight_staleness=0, async_data_buffer_capacity_factor=2.0),
+                unused_handler_fn=_mutating_handler,
+            )
+        )
+        stale = _make_finished_group(1, status=Sample.Status.TRUNCATED, weight_version=1, response_length=42)
+        fresh = _make_finished_group(2, status=Sample.Status.COMPLETED, weight_version=5, response_length=10)
+        await _put(buffer, stale)
+        await _put(buffer, fresh)
+        await _get_one(buffer, current_version=5)
+
+        metrics = buffer.get_metrics()
+        assert seen == [UnusedReason.STALE]
+        assert metrics["rollout/fully_async/stale_filtered_response_len_mean"] == pytest.approx(42.0)
+        assert metrics["rollout/fully_async/stale_filtered_truncated_ratio"] == pytest.approx(1.0)
+
+    async def test_stale_filtered_length_metrics_are_omitted_when_only_aborted_or_kept_groups_occur(self) -> None:
+        """With zero stale drops there is no length denominator, matching the other optional window averages."""
+        under_test = _make_buffer(max_weight_staleness=1, async_data_buffer_capacity_factor=2.0)
+        await _put(under_test.buffer, _make_finished_group(1, status=Sample.Status.ABORTED, weight_version=1))
+        await _put(under_test.buffer, _make_finished_group(2, status=Sample.Status.COMPLETED, weight_version=5))
+        await _get_one(under_test.buffer, current_version=5)
+
+        metrics = under_test.buffer.get_metrics()
+        assert metrics["rollout/fully_async/stale_groups_filtered"] == 0
+        assert metrics["rollout/fully_async/stale_filtered_samples"] == 0
+        assert metrics["rollout/fully_async/stale_filtered_groups_within_token_weighted_limit"] == 0
+        assert "rollout/fully_async/stale_filtered_response_len_mean" not in metrics
+        assert "rollout/fully_async/stale_filtered_truncated_ratio" not in metrics
+        assert "rollout/fully_async/stale_filtered_oldest_lag_mean" not in metrics
+        assert "rollout/fully_async/stale_filtered_token_weighted_staleness" not in metrics
 
     async def test_the_queue_size_metric_survives_the_window_reset(self) -> None:
         """Queue depth is a snapshot of what is held, not something accumulated since the last step."""
