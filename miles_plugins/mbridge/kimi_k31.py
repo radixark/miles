@@ -10,8 +10,20 @@ class KimiK31Bridge(KimiK3Bridge):
         f"self_attention.indexer.{name}": [f"language_model.model.layers.{{layer_number}}.self_attn.indexer.{name}"]
         for name in ("wq_b.weight", "wk.weight", "k_norm.weight", "k_norm.bias", "weights_proj.weight")
     }
+    _NATIVE_INDEXER_MAPPING = {
+        f"self_attention.core_attention.indexer.{mcore_leaf}": [
+            f"language_model.model.layers.{{layer_number}}.self_attn.indexer.{hf_leaf}"
+        ]
+        for mcore_leaf, hf_leaf in (
+            ("linear_wq_b.weight", "wq_b.weight"),
+            ("linear_wk.weight", "wk.weight"),
+            ("k_norm.weight", "k_norm.weight"),
+            ("k_norm.bias", "k_norm.bias"),
+            ("linear_weights_proj.weight", "weights_proj.weight"),
+        )
+    }
     # the indexer keys go first: the lookup takes the first keyword contained in the name
-    _ATTENTION_MAPPING = {**_INDEXER_MAPPING, **KimiK3Bridge._ATTENTION_MAPPING}
+    _ATTENTION_MAPPING = {**_NATIVE_INDEXER_MAPPING, **_INDEXER_MAPPING, **KimiK3Bridge._ATTENTION_MAPPING}
 
     def _build_config(self):
         config = super()._build_config()

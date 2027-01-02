@@ -69,8 +69,8 @@ qualification (see the E2E test in the development guide).
 | `deepseek_v4.py` | `DeepseekV4ForCausalLM`, model type `deepseek_v41` only | DeepSeek-V4.1's BF16 or block-32 FP8 dense projections, with fused rows bound as aliases and the loader-dequantized `wo_a` as a computed image of canonical shadows, and ModelOpt NVFP4 or release MXFP4 routed experts |
 | `kimi_k3.py` | `KimiK3ForConditionalGeneration` (`kimi_k3`), `KimiK31ForConditionalGeneration` (`kimi_k31`) | Kimi-K3/K3.1 KDA and MLA layers, K3.1 DSA lightning indexer (with merged `_wk_gate_weight` views and lossless BF16->FP32 `k_norm`), F32 `o_norm` and attention-residual scores as computed images, and compressed-tensors MXFP4 or ModelOpt NVFP4 routed experts |
 
-Kimi-K3 NVFP4 W4A16 (with frozen DSPARK drafting) is exercised end-to-end by
-`tests/e2e/megatron/test_kimi_k3_4layer_nvfp4_w4a16.py`, while Kimi-K3.1, Kimi-K3 MXFP4 and
+Kimi-K3.1 NVFP4 W4A16 (with frozen DFlash2 drafting) is exercised end-to-end by
+`tests/e2e/megatron/test_kimi_k31_4layer_nvfp4_w4a16.py`, while Kimi-K3, Kimi-K3 MXFP4 and
 DeepSeek-V4.1 mirror SGLang main's loaders without end-to-end tests yet. GDN and other
 model mappings are not implemented.
 

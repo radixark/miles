@@ -16,12 +16,13 @@ import torch.distributed as dist
 from megatron.core import parallel_state
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from tests.ci.ci_register import register_cuda_ci
 
 from miles.utils.replay_base import indexer_replay_manager
 from miles_plugins.models.kimi_k3.model import configure_kimi_k3
-from miles_plugins.models.kimi_k31.model import KimiK31DSAAttention, configure_kimi_k31_dsa
+from miles_plugins.models.kimi_k31.model import KimiK31DSAAttention, KimiK31NativeDSAAttention, configure_kimi_k31_dsa
 
 register_cuda_ci(est_time=100, suite="stage-b-2-gpu-h200", labels=["precision"], hardware=["hopper"], num_gpus=2)
 
@@ -36,7 +37,25 @@ DSA_CONFIG = {
 }
 
 
-def _config(cp: int) -> MLATransformerConfig:
+def _config(cp: int, native_cudnn: bool = False) -> MLATransformerConfig:
+    extra = {}
+    if native_cudnn:
+        extra = dict(
+            experimental_attention_variant="dsa",
+            dsa_kernel_backend="cudnn",
+            dsa_indexer_n_heads=DSA_CONFIG["index_num_heads"],
+            dsa_indexer_head_dim=DSA_CONFIG["index_head_dim"],
+            dsa_indexer_topk=DSA_CONFIG["index_topk"],
+            dsa_indexer_topk_backend="flashinfer",
+            dsa_indexer_topk_deterministic=False,
+            dsa_indexer_topk_tie_break=1,
+            dsa_indexer_rope_interleaved=False,
+            dsa_indexer_rotate_activation=False,
+            dsa_indexer_k_norm_epsilon=1e-5,
+            dsa_indexer_k_norm_fp32=True,
+            dsa_indexer_loss_coeff=0.0,
+            cp_comm_type="allgather",
+        )
     config = MLATransformerConfig(
         num_layers=4,
         hidden_size=7168,
@@ -60,10 +79,25 @@ def _config(cp: int) -> MLATransformerConfig:
         moe_ffn_hidden_size=3072,
         moe_latent_size=3584,
         context_parallel_size=cp,
+        **extra,
     )
     configure_kimi_k3(config)
     configure_kimi_k31_dsa(config, DSA_CONFIG, topk_backend="torch")
     return config
+
+
+def _load_native_state(layer: KimiK31NativeDSAAttention, miles_state: dict[str, torch.Tensor]) -> None:
+    rename = {
+        "indexer.wq_b.weight": "core_attention.indexer.linear_wq_b.weight",
+        "indexer.wk.weight": "core_attention.indexer.linear_wk.weight",
+        "indexer.k_norm.weight": "core_attention.indexer.k_norm.weight",
+        "indexer.k_norm.bias": "core_attention.indexer.k_norm.bias",
+        "indexer.weights_proj.weight": "core_attention.indexer.linear_weights_proj.weight",
+    }
+    native_state = {rename.get(k, k): v.clone() for k, v in miles_state.items() if not k.endswith("_extra_state")}
+    missing, unexpected = layer.load_state_dict(native_state, strict=False)
+    missing = [k for k in missing if not k.endswith("_extra_state")]
+    assert not missing and not unexpected, f"state_dict mismatch: missing={missing}, unexpected={unexpected}"
 
 
 def _setup(cp: int):
@@ -131,6 +165,25 @@ def main():
     state = {name: tensor.clone() for name, tensor in reference.state_dict().items()}
     refs = {"native": _run(reference, x, grad, params)}
 
+    fused_calls = []
+    orig_fused = dsa_cudnn_kernels.run_fused_dsa_attention
+
+    def _spy_fused(*args, **kwargs):
+        result = orig_fused(*args, **kwargs)
+        fused_calls.append(result is not None)
+        return result
+
+    dsa_cudnn_kernels.run_fused_dsa_attention = _spy_fused
+    try:
+        native_cp1 = KimiK31NativeDSAAttention(
+            _config(cp=1, native_cudnn=True), layer_number=4, cp_comm_type="allgather"
+        ).cuda()
+        _load_native_state(native_cp1, state)
+        refs["megatron_cudnn"] = _run(native_cp1, x, grad, params)
+    finally:
+        dsa_cudnn_kernels.run_fused_dsa_attention = orig_fused
+    assert fused_calls == [True], f"Kimi-K3.1 native Megatron cuDNN CP=1 must hit fused cuDNN path: {fused_calls}"
+
     indexer_replay_manager.enabled = True
     indexer_replay_manager.enable_check_replay_result = False
     indexer_replay_manager.stage = "replay_forward"
@@ -147,18 +200,40 @@ def main():
     _setup(cp=world)
     rank, cp_group = parallel_state.get_context_parallel_rank(), parallel_state.get_context_parallel_group()
     errors = {}
-    for case in ("replayed", "native"):
+    out_m, dx_m, grads_m = refs["megatron_cudnn"]
+    out_n, dx_n, grads_n = refs["native"]
+    errors["cp1_megatron_vs_miles_out"] = _rel_err(out_n, out_m)
+    errors["cp1_megatron_vs_miles_dx"] = _rel_err(dx_n, dx_m)
+    for name in GRAD_WEIGHTS:
+        errors[f"cp1_megatron_vs_miles_d[{name}]"] = _rel_err(grads_n[name], grads_m[name])
+
+    for case in ("replayed", "native", "megatron_cudnn"):
         indexer_replay_manager.enabled = case == "replayed"
         indexer_replay_manager.enable_check_replay_result = False
         indexer_replay_manager.stage = "replay_forward" if case == "replayed" else "fallthrough"
         indexer_replay_manager.replays.clear()
-        layer = KimiK31DSAAttention(_config(cp=world), layer_number=4, cp_comm_type="p2p").cuda()
-        layer.load_state_dict(state)
-        if case == "replayed":
-            assert layer.indexer_replay.supports_zigzag_cp
-            layer.indexer.forward = _fail_indexer
-            layer.indexer_replay.record(_zigzag(replayed_topk, rank, world))
-        out, dx, grads = _run(layer, _zigzag(x, rank, world), _zigzag(grad, rank, world), params)
+        if case == "megatron_cudnn":
+            fused_calls.clear()
+            dsa_cudnn_kernels.run_fused_dsa_attention = _spy_fused
+            try:
+                layer = KimiK31NativeDSAAttention(
+                    _config(cp=world, native_cudnn=True), layer_number=4, cp_comm_type="allgather"
+                ).cuda()
+                _load_native_state(layer, state)
+                out, dx, grads = _run(layer, _zigzag(x, rank, world), _zigzag(grad, rank, world), params)
+            finally:
+                dsa_cudnn_kernels.run_fused_dsa_attention = orig_fused
+            assert fused_calls == [
+                True
+            ], f"Kimi-K3.1 native Megatron cuDNN CP={world} must hit fused path: {fused_calls}"
+        else:
+            layer = KimiK31DSAAttention(_config(cp=world), layer_number=4, cp_comm_type="p2p").cuda()
+            layer.load_state_dict(state)
+            if case == "replayed":
+                assert layer.indexer_replay.supports_zigzag_cp
+                layer.indexer.forward = _fail_indexer
+                layer.indexer_replay.record(_zigzag(replayed_topk, rank, world))
+            out, dx, grads = _run(layer, _zigzag(x, rank, world), _zigzag(grad, rank, world), params)
         out_ref, dx_ref, grads_ref = refs[case]
         errors[f"{case}_out"] = _rel_err(_zigzag(out_ref, rank, world), out)
         errors[f"{case}_dx"] = _rel_err(_zigzag(dx_ref, rank, world), dx)
