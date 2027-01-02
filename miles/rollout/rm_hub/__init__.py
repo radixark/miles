@@ -134,6 +134,20 @@ async def rule_based_rm(args, sample: Sample, **kwargs):
         raise NotImplementedError("Rule-based RM type is not specified.")
 
 
+async def _score_with_spec_overrides(
+    args, samples: list[Sample], overridden: list[int], **kwargs
+) -> list[int | float]:
+    """Score each `overridden` index by its own spec's function, and the rest as one list by --custom-rm-path."""
+    rest = [i for i in range(len(samples)) if i not in overridden]
+    scoring = [async_rm(args, samples[i], **kwargs) for i in overridden]
+    if rest:
+        scoring.append(batched_async_rm(args, [samples[i] for i in rest], **kwargs))
+    rewards = await asyncio.gather(*scoring)
+    rest_rewards = rewards.pop() if rest else []
+    reward_by_index = dict(zip([*overridden, *rest], [*rewards, *rest_rewards], strict=True))
+    return [reward_by_index[i] for i in range(len(samples))]
+
+
 async def batched_async_rm(
     args,
     samples: list[Sample],
@@ -153,10 +167,12 @@ async def batched_async_rm(
         run_path = _run_custom_rm_path(args)
         spec_paths = [_spec_custom_rm_path(sample) for sample in samples]
         if samples_with_other_path := [i for i, path in enumerate(spec_paths) if path not in (None, run_path)]:
-            raise ValueError(
-                f"reward_spec.custom_rm_path on group samples {samples_with_other_path} differs from "
-                "--custom-rm-path, but --group-rm scores the whole group with that one batched function"
-            )
+            if args.group_rm:
+                raise ValueError(
+                    f"reward_spec.custom_rm_path on group samples {samples_with_other_path} differs from "
+                    "--custom-rm-path, but --group-rm scores the whole group with that one batched function"
+                )
+            return await _score_with_spec_overrides(args, samples, samples_with_other_path, **kwargs)
         rm_function = load_function(args.custom_rm_path)
         fn_args = compute_custom_function_config(args, args.custom_rm_path)
         return await rm_function(fn_args, samples, **kwargs)

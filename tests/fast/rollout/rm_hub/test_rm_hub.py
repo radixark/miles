@@ -3,7 +3,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from miles.rollout.rm_hub import async_rm, batched_async_rm
+from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.async_utils import run
+from miles.utils.function_registry import function_registry
 from miles.utils.types import RewardSpec, Sample
 
 
@@ -135,7 +137,8 @@ class TestBatchedAsyncRm:
         rewards = run(batched_async_rm(mock_args, samples))
         assert rewards == expected
 
-    def test_batched_custom_rm_rejects_another_spec_custom_rm_path(self, mock_args):
+    def test_group_rm_rejects_another_spec_custom_rm_path(self, mock_args):
+        mock_args.group_rm = True
         mock_args.custom_rm_path = "global.batched_fn"
         samples = [
             Sample(prompt="", response="a", label="a"),
@@ -143,6 +146,55 @@ class TestBatchedAsyncRm:
         ]
         with pytest.raises(ValueError, match=r"group samples \[1\]"):
             run(batched_async_rm(mock_args, samples))
+
+    def test_without_group_rm_a_spec_function_scores_each_of_its_samples_alone(self, mock_args):
+        mock_args.group_rm = False
+        mock_args.custom_rm_path = CustomFunctionConfig(path="test.run_hook")
+        samples = [Sample(response=r, reward_spec=RewardSpec(custom_rm_path="test.row_fn")) for r in ("a", "bb")]
+
+        async def run_hook(args, value, **kwargs):
+            pytest.fail("no sample is left for the run hook")
+
+        async def row_fn(args, sample, **kwargs):
+            assert isinstance(sample, Sample)
+            return len(sample.response)
+
+        with function_registry.temporary("test.run_hook", run_hook), function_registry.temporary(
+            "test.row_fn", row_fn
+        ):
+            assert run(batched_async_rm(mock_args, samples)) == [1, 2]
+
+    def _run_mixed_specs(self, args, run_hook, **kwargs):
+        args.group_rm = False
+        args.custom_rm_path = CustomFunctionConfig(path="test.run_hook")
+        paths = [None, "test.row_fn", "test.run_hook", "test.row_fn"]
+        samples = [Sample(index=i, reward_spec=RewardSpec(custom_rm_path=path)) for i, path in enumerate(paths)]
+
+        async def row_fn(args, sample, *, scale=1):
+            return -sample.index * scale
+
+        with function_registry.temporary("test.run_hook", run_hook), function_registry.temporary(
+            "test.row_fn", row_fn
+        ):
+            return run(batched_async_rm(args, samples, **kwargs))
+
+    def test_without_group_rm_the_run_hook_gets_one_list_of_the_samples_no_spec_overrides(self, mock_args):
+        run_hook_calls = []
+
+        async def run_hook(args, samples, *, scale):
+            run_hook_calls.append([sample.index for sample in samples])
+            return [(100 + sample.index) * scale for sample in samples]
+
+        assert self._run_mixed_specs(mock_args, run_hook, scale=10) == [1000, -10, 1020, -30]
+        assert run_hook_calls == [[0, 2]]
+
+    @pytest.mark.parametrize("count", [1, 3])
+    def test_a_run_hook_returning_the_wrong_number_of_rewards_fails_among_spec_overrides(self, mock_args, count):
+        async def run_hook(args, samples, **kwargs):
+            return [0.5] * count
+
+        with pytest.raises(ValueError, match="zip"):
+            self._run_mixed_specs(mock_args, run_hook)
 
     def test_inplace_set_reward_field(self, mock_args):
         mock_args.rm_type = "math"
