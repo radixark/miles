@@ -215,10 +215,14 @@ def test_initialize_does_not_step_scheduler_restored_from_checkpoint(use_checkpo
 def test_initialize_steps_scheduler_when_checkpoint_did_not_restore_it(use_checkpoint_opt_param_scheduler):
     """--no-load-optim skips the scheduler state, so the step count is rebuilt from the iteration."""
     scheduler = _initialize_with_scheduler(
-        use_checkpoint_opt_param_scheduler=use_checkpoint_opt_param_scheduler, no_load_optim=True
+        use_checkpoint_opt_param_scheduler=use_checkpoint_opt_param_scheduler,
+        no_load_optim=True,
+        rollout_batch_size=4,
+        n_samples_per_prompt=4,
     )
 
-    scheduler.step.assert_called_once_with(increment=800)
+    # rollouts 0..100 each trained 2 global batches of 8
+    scheduler.step.assert_called_once_with(increment=101 * 16)
 
 
 def test_initialize_refreshes_scheduler_after_a_release_checkpoint():
@@ -368,6 +372,60 @@ class TestWhereALoadSaysTheRunStarts:
         )
 
         assert (output.loaded_rollout_id, output.start_rollout_id) == (7, 8)
+
+
+@pytest.mark.parametrize(
+    ("rollout_batch_size", "dynamic", "trained_per_rollout"),
+    [
+        (2, False, 8),  # 1 step of 8
+        (4, False, 16),  # 2 steps of 8
+        (5, False, 16),  # 2 steps of 8, the other 4 samples trimmed
+        (5, True, 18),  # 2 steps of 9 on DP 3, the other 2 samples trimmed
+    ],
+    ids=["one-step", "several-steps", "trimmed", "dynamic"],
+)
+def test_a_full_checkpoint_without_scheduler_state_replays_the_samples_its_rollouts_trained(
+    tmp_path: Path, rollout_batch_size: int, dynamic: bool, trained_per_rollout: int
+) -> None:
+    """Under --no-load-optim the scheduler resumes at the samples rollouts 0..100 trained, not at 100 steps."""
+    scheduler = MagicMock()
+    with patch(
+        "miles.backends.megatron_utils.model.get_parallel_state",
+        return_value=types.SimpleNamespace(effective_dp=types.SimpleNamespace(size=3)),
+    ):
+        _load_model_state_with(
+            tmp_path=tmp_path,
+            finetune=False,
+            iteration=100,
+            no_load_optim=True,
+            opt_param_scheduler=scheduler,
+            resume_from_ckpt=True,
+            rollout_batch_size=rollout_batch_size,
+            n_samples_per_prompt=4,
+            use_dynamic_global_batch_size=dynamic,
+            dynamic_global_batch_steps=2,
+        )
+    scheduler.step.assert_called_once_with(increment=101 * trained_per_rollout)
+
+
+def test_a_run_that_starts_at_rollout_zero_from_a_trained_reference_starts_its_schedule_at_zero(
+    tmp_path: Path,
+) -> None:
+    """A bridge --ref-load keeps the reference's iteration, but the new run has trained none of its samples."""
+    scheduler = MagicMock()
+    output = _load_model_state_with(
+        tmp_path=tmp_path,
+        finetune=False,
+        iteration=20,
+        no_load_optim=True,
+        opt_param_scheduler=scheduler,
+        resume_from_ckpt=False,
+        megatron_to_hf_mode="bridge",
+        rollout_batch_size=4,
+        n_samples_per_prompt=4,
+    )
+    assert output.start_rollout_id == 0
+    scheduler.step.assert_called_once_with(increment=0)
 
 
 class TestALoraAdapterThatCarriesItsOwnIteration:
