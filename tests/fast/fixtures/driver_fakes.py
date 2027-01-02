@@ -2,8 +2,10 @@ import asyncio
 from collections import defaultdict
 from collections.abc import Callable
 from functools import partial
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
+
+import pytest
 
 from miles.utils.data import RolloutDataPack
 from miles.utils.object_store import (
@@ -159,6 +161,70 @@ class FakeTrainingModel:
 
     async def dispose(self) -> None:
         self.events.append(f"{self.role}_dispose")
+
+
+class FakeOldActorWeights:
+    """The Megatron actor's --keep-old-actor rule on integer weights (the count of train steps applied), after
+    `_load_auxiliary_checkpoints` and `_update_receiver_weights` in miles/backends/megatron_utils/actor.py."""
+
+    def __init__(self, args: SimpleNamespace) -> None:
+        self._args = args
+        self.tags = {"actor": 0}
+        if args.keep_old_actor:
+            self.tags["old_actor"] = 0
+            if args.update_weights_interval == 1:
+                self.tags["rollout_actor"] = self.tags["actor"]
+        self.engines: int | None = None
+        self.generator_of_rollout: dict[int, int | None] = {}
+        self.denominators: list[int] = []
+        self.generators: list[int | None] = []
+
+    def start_generation(self, rollout_id: int) -> None:
+        self.generator_of_rollout[rollout_id] = self.engines
+
+    def train(self, rollout_id: int) -> None:
+        self.denominators.append(self.tags["old_actor" if self._args.keep_old_actor else "actor"])
+        self.generators.append(self.generator_of_rollout[rollout_id])
+        self.tags["actor"] += 1
+
+    def update_weights(self) -> None:
+        self.engines = self.tags["actor"]
+        if self._args.keep_old_actor:
+            if self._args.update_weights_interval == 1:
+                self.tags["old_actor"] = self.tags["rollout_actor"]
+                self.tags["rollout_actor"] = self.tags["actor"]
+            else:
+                self.tags["old_actor"] = self.tags["actor"]
+
+
+def install_old_actor_weights(
+    monkeypatch: pytest.MonkeyPatch, driver: ModuleType, components: SimpleNamespace, args: SimpleNamespace
+) -> FakeOldActorWeights:
+    """Make the installed driver fakes generate, train and update on one FakeOldActorWeights."""
+    weights = FakeOldActorWeights(args)
+    generate = components.rollout_executor.get
+    train = components.actor_model.train
+    # train_async.py publishes through start_update_weights, train.py through update_weights
+    name = "start_update_weights" if hasattr(driver, "start_update_weights") else "update_weights"
+    publish = getattr(driver, name)
+
+    async def generate_with_engine_weights(rollout_id: int) -> RolloutDataPack:
+        weights.start_generation(rollout_id)
+        return await generate(rollout_id)
+
+    async def train_with_denominator(rollout_id: int, rollout_data: Any, external_data: Any = None) -> Any:
+        weights.train(rollout_id)
+        return await train(rollout_id, rollout_data, external_data=external_data)
+
+    async def update_weights(*update_args: Any, **update_kwargs: Any) -> Any:
+        pending = await publish(*update_args, **update_kwargs)
+        weights.update_weights()
+        return pending
+
+    components.rollout_executor.get = FakeRemoteMethod(generate_with_engine_weights)
+    components.actor_model.train = train_with_denominator
+    monkeypatch.setattr(driver, name, update_weights)
+    return weights
 
 
 class FakeObjectStore(BaseObjectStore):

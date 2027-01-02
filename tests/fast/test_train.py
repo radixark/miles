@@ -1,3 +1,4 @@
+import logging
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +13,7 @@ from tests.fast.fixtures.driver_fakes import (
     FakeRolloutExecutor,
     FakeTrainingModel,
     FakeWorkerManager,
+    install_old_actor_weights,
 )
 
 from miles.backends.megatron_utils.megatron_config import MegatronTrainerConfig
@@ -208,6 +210,106 @@ class TestWeightEqualityCheck:
         await with_disposer(train_driver.train, _startup_info(args))
 
         assert components.inference_controller.check_weights_calls == []
+
+
+class TestKeepOldActor:
+    async def test_keep_old_actor_at_interval_1_logs_a_warning_and_the_run_trains(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ):
+        """The run starts as before; the warning says that this loop's old actor is one update behind."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3, keep_old_actor=True)
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        with caplog.at_level(logging.WARNING, logger=train_driver.__name__):
+            await with_disposer(train_driver.train, _startup_info(args))
+
+        warnings = [record.getMessage() for record in caplog.records if record.name == train_driver.__name__]
+        assert len(warnings) == 1
+        assert warnings[0].startswith("--keep-old-actor with --update-weights-interval 1:")
+        assert "one update older than the weights that generated it" in warnings[0]
+        assert warnings[0].endswith("train_async.py without --fully-async keeps the two matched from a fresh start.")
+        assert components.actor_model.trained == [0, 1, 2]
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason=(
+            "Known limit: this loop generates rollout N+1 after the update that follows train(N), and the "
+            "Megatron actor's interval-1 queue gives train(N+1) the weights of the update before it"
+        ),
+    )
+    async def test_old_actor_holds_the_weights_that_generated_each_rollout(self, monkeypatch: pytest.MonkeyPatch):
+        """--keep-old-actor recomputes the ratio's denominator with old_actor: at every train step it must be
+        the weights the engines served when that rollout's generation started."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3, keep_old_actor=True)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        weights = install_old_actor_weights(monkeypatch, train_driver, components, args)
+
+        await with_disposer(train_driver.train, _startup_info(args))
+
+        assert weights.denominators == weights.generators
+
+    async def test_keep_old_actor_above_interval_1_is_matched_and_logs_no_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ):
+        """This loop updates the engines after every train step, and above interval 1 the Megatron actor copies
+        each update's weights to its old actor: the old actor is the generator of the next rollout."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3, keep_old_actor=True, update_weights_interval=2)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        weights = install_old_actor_weights(monkeypatch, train_driver, components, args)
+
+        with caplog.at_level(logging.WARNING, logger=train_driver.__name__):
+            await with_disposer(train_driver.train, _startup_info(args))
+
+        assert not [record for record in caplog.records if record.name == train_driver.__name__]
+        assert weights.denominators == weights.generators == [0, 1, 2]
+
+    async def test_the_actor_holds_the_weights_that_generated_each_rollout(self, monkeypatch: pytest.MonkeyPatch):
+        """Without --keep-old-actor the denominator comes from the actor, which generated the rollout."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        weights = install_old_actor_weights(monkeypatch, train_driver, components, args)
+
+        await with_disposer(train_driver.train, _startup_info(args))
+
+        assert weights.denominators == weights.generators == [0, 1, 2]
+
+    async def test_keep_old_actor_on_a_backend_without_an_old_actor_logs_no_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ):
+        """Only the Megatron actor reads --keep-old-actor, so the warning has nothing to say on another backend."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3, keep_old_actor=True)
+        args.train_backend = "fsdp"
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        with caplog.at_level(logging.WARNING, logger=train_driver.__name__):
+            await with_disposer(train_driver.train, _startup_info(args))
+
+        assert not [record for record in caplog.records if record.name == train_driver.__name__]
+        assert components.actor_model.trained == [0, 1, 2]
+
+    @pytest.mark.parametrize("get_mismatch_metrics", [False, True])
+    async def test_rollout_logprobs_get_the_warning_only_when_the_old_actor_still_scores(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, get_mismatch_metrics: bool
+    ):
+        """With --use-rollout-logprobs the Megatron actor runs its old actor only for --get-mismatch-metrics."""
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=3, keep_old_actor=True, use_rollout_logprobs=True, get_mismatch_metrics=get_mismatch_metrics
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        with caplog.at_level(logging.WARNING, logger=train_driver.__name__):
+            await with_disposer(train_driver.train, _startup_info(args))
+
+        warnings = [record for record in caplog.records if record.name == train_driver.__name__]
+        assert len(warnings) == int(get_mismatch_metrics)
+        assert components.actor_model.trained == [0, 1, 2]
 
 
 class TestCriticValuesHandoff:

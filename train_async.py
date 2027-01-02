@@ -11,7 +11,7 @@ from miles.ray.placement_group import (
 )
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.ray.specs.train import compute_trainer_configs
-from miles.utils.arguments import validate_async_off_policy_correction
+from miles.utils.arguments import old_actor_scores_rollouts, validate_async_off_policy_correction
 from miles.utils.async_utils import Disposer, eager_create_task, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
@@ -165,6 +165,10 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await inference_controller.prepare_rollout(rollout_id)
         return await rollout_executor.get(rollout_id)
 
+    # Above interval 1 the Megatron actor's old actor holds the last update's weights,
+    # so the driver starts the next rollout after a due update.
+    old_actor_follows_update = old_actor_scores_rollouts(args) and args.update_weights_interval > 1
+
     # async train loop.
     rollout_data_next_future = await eager_create_task(prepare_and_generate(args.start_rollout_id))
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
@@ -180,7 +184,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
         # A fully-async producer keeps generating without a pending get(). When
         # weights will change, defer the next drain so it uses the new version.
-        defer_next_drain = args.fully_async and has_next_rollout and weight_update_due
+        # With an old actor that follows the update, the driver defers it too.
+        defer_next_drain = (args.fully_async or old_actor_follows_update) and has_next_rollout and weight_update_due
         # In non-fully-async mode, defer prefetching N+1 across a scheduled save so
         # step N saves cleanly without waiting on or failing inside N+1.
         defer_next_for_save = not args.fully_async and has_next_rollout and checkpointer.scheduled_save_due(rollout_id)
@@ -228,7 +233,11 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             rollout_data_next_future = None
         await checkpointer.after_train(rollout_id)
 
-        if (defer_next_for_save or defer_next_for_pending_weight_update) and not args.colocate:
+        if (
+            (defer_next_for_save or defer_next_for_pending_weight_update)
+            and not defer_next_drain
+            and not args.colocate
+        ):
             await settle_weight_update()
             rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
