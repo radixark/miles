@@ -1696,6 +1696,12 @@ def miles_validate_args(args):
     if args.no_moe_permute_fusion:
         assert args.train_backend == "megatron", "--no-moe-permute-fusion applies to --train-backend megatron"
         assert not args.moe_permute_fusion, "--moe-permute-fusion and --no-moe-permute-fusion contradict each other"
+    # A custom loss is exempt: it receives args and ref_log_probs, so it may read the coefficient itself.
+    if args.kl_coef != 0 and args.advantage_estimator in ("grpo", "gspo") and args.loss_type != "custom_loss":
+        raise ValueError(
+            f"--advantage-estimator {args.advantage_estimator} does not apply the reward-level KL penalty "
+            "(--kl-coef). Drop it, or add KL to the policy loss with --use-kl-loss and --kl-loss-coef."
+        )
     if args.kl_coef != 0 or args.use_kl_loss:
         if args.train_backend == "megatron":
             # Before the existence check, which would reach object storage for an msc:// path.

@@ -3384,6 +3384,39 @@ def test_critic_rejects_reward_level_kl(tmp_path):
         miles_validate_args(args)
 
 
+def _parse_reward_level_kl_args(tmp_path, *extra):
+    # a valid --ref-load, so the reference checkpoint check has nothing to refuse
+    paths = ["--ref-load", str(tmp_path), "--hf-checkpoint", str(tmp_path)]
+    return get_megatron_arg_parser().parse_args(
+        ["--kl-coef", "0.05", *paths, "--num-rollout", "1", *extra] + REQUIRED_ARGS
+    )
+
+
+@pytest.mark.parametrize("estimator", ["grpo", "gspo"])
+def test_estimators_that_ignore_reward_level_kl_reject_it(tmp_path, estimator):
+    args = _parse_reward_level_kl_args(tmp_path, "--advantage-estimator", estimator)
+
+    with pytest.raises(ValueError, match=f"--advantage-estimator {estimator} does not apply .*--use-kl-loss"):
+        miles_validate_args(args)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--advantage-estimator", "reinforce_plus_plus", "--normalize-advantages"],
+        ["--advantage-estimator", "reinforce_plus_plus_baseline", "--normalize-advantages"],
+        # the custom loss may read the coefficient itself
+        ["--advantage-estimator", "grpo", "--loss-type", "custom_loss", "--custom-loss-function-path", "pkg.loss"],
+    ],
+)
+def test_reward_level_kl_is_accepted_where_it_can_be_applied(tmp_path, extra):
+    args = _parse_reward_level_kl_args(tmp_path, *extra)
+
+    miles_validate_args(args)
+
+    assert args.kl_coef == 0.05
+
+
 class TestDataSourceSelection:
     @pytest.mark.parametrize(
         ("extra", "expected"),

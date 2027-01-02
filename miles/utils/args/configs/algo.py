@@ -147,7 +147,11 @@ class AlgoConfig(BaseConfig):
     kl_coef: A[
         float,
         Arg(
-            help="KL penalty coefficient for reward shaping. This is applied to the reward signal before advantage calculation."
+            help=(
+                "KL penalty coefficient for reward shaping. This is applied to the reward signal before advantage "
+                "calculation, only by the reinforce_plus_plus estimators. It is refused with grpo and gspo (unless "
+                "--loss-type is custom_loss) and with ppo; use --use-kl-loss with --kl-loss-coef there."
+            )
         ),
     ] = 0.00
     loss_type: A[
