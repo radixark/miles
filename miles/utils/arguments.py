@@ -1272,6 +1272,21 @@ def _resolve_sample_ownership_check(args: argparse.Namespace) -> None:
         )
 
 
+def _resolve_tito_model(args: argparse.Namespace) -> str:
+    """Move a Qwen4 run launched as ``qwen4exp``, its only name before ``qwen4`` existed, to ``qwen4``.
+
+    The family decides the template, the engine parsers and the tokenizer, so this runs before all of them.
+    """
+    if (
+        args.tito_model == TITOTokenizerType.QWEN4_EXP.value
+        and args.hf_checkpoint
+        and load_hf_config(args.hf_checkpoint).model_type == "qwen4_moe"
+    ):
+        logger.warning("--tito-model=qwen4exp is for Qwen3.8-Flash-Next; using qwen4 for this Qwen4 checkpoint")
+        return TITOTokenizerType.QWEN4.value
+    return args.tito_model
+
+
 def _resolve_allow_stop_token_replace(args: argparse.Namespace) -> bool:
     if not args.use_session_server:
         if args.allow_stop_token_replace is not None:
@@ -1603,6 +1618,8 @@ def miles_validate_args(args):
             f"--tito-model={args.tito_model} requires --use-session-server; "
             "this flag only configures the session-server TITO middleware."
         )
+
+    args.tito_model = _resolve_tito_model(args)
 
     # DEFAULT uses the checkpoint's native or caller-provided template. Its
     # maximal four-role surface is best-effort rather than a Miles-verified

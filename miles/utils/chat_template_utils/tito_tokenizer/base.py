@@ -156,6 +156,7 @@ class TITOTokenizer:
     # Keys ``postprocess_completion`` adds to a stored assistant message for later
     # renders; a client replaying that turn does not send them back.
     SERVER_MESSAGE_KEYS: tuple[str, ...] = ()
+    comparator_class: type[TokenSeqComparator] = TokenSeqComparator
 
     def __init__(
         self,
@@ -269,7 +270,7 @@ class TITOTokenizer:
     def create_comparator(self) -> TokenSeqComparator:
         """Create a :class:`TokenSeqComparator` configured with this
         tokenizer's model-specific settings."""
-        return TokenSeqComparator(
+        return self.comparator_class(
             self.tokenizer,
             assistant_start_str=self._assistant_start_str,
             special_token_ids=self.special_token_ids,

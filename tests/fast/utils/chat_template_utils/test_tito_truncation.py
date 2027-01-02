@@ -62,6 +62,7 @@ _FAMILIES: dict[TITOTokenizerType, _Family] = {
     TITOTokenizerType.QWEN35: _Family(_ENABLE_THINKING_OFF),
     TITOTokenizerType.QWEN36: _Family(_ENABLE_THINKING_OFF),
     TITOTokenizerType.QWEN38_SMALL: _Family(_ENABLE_THINKING_OFF),
+    TITOTokenizerType.QWEN4: _Family(_ENABLE_THINKING_OFF),
     TITOTokenizerType.NEMOTRON3: _Family(_ENABLE_THINKING_OFF),
     TITOTokenizerType.GLM47: _Family(_ENABLE_THINKING_OFF),
     TITOTokenizerType.GLM53: _Family(),
