@@ -267,7 +267,7 @@ class _FakeRolloutApi:
         speculative_args: dict | None = None,
         draft_shares_target_weights: bool = True,
         unreachable: bool = False,
-        transport: str = "mooncake",
+        transport: str | None = "mooncake",
     ) -> None:
         self.unreachable = unreachable
         self.request_failures: dict[str, Exception] = {}
@@ -299,25 +299,26 @@ class _FakeRolloutApi:
         address_role = "target" if self.draft_shares_target_weights else runner_role
         return hash((self.session_id(rank, address_role), name)) & 0xFFFFFFFF
 
-    async def get_remote_instance_transfer_engine_info(self, rank: int, role: str) -> dict:
-        await self._before_request(f"get_remote_instance_transfer_engine_info {role}")
-        weights = {
-            name: (self.published_address(rank, name, role), self.published_weight_numel, 4)
-            for name in _PUBLISHED_PARAM_NAMES_BY_RUNNER_ROLE[role]
-        }
-        if self.transport == "nixl":
-            return {
+    async def get_rank_info(self, rank: int, role: str) -> dict:
+        await self._before_request(f"get_rank_info {role}")
+        if self.transport is None:
+            transfer_engine_info = None
+        elif self.transport == "nixl":
+            transfer_engine_info = {
                 "transport": "nixl",
-                "agent_name": self.session_id(rank, role),
                 "agent_metadata": base64.b64encode(self.session_id(rank, role).encode()).decode("ascii"),
                 "gpu_id": rank,
-                "weights_info_dict": weights,
             }
-        return {"transport": "mooncake", "session_id": self.session_id(rank, role), "weights_info_dict": weights}
-
-    async def get_parallelism_info(self, rank: int, role: str) -> dict:
-        await self._before_request(f"get_parallelism_info {role}")
-        return {"tp_rank": rank, "global_rank": 10 * self.generation + rank}
+        else:
+            transfer_engine_info = {"transport": "mooncake", "session_id": self.session_id(rank, role)}
+        return {
+            "parallelism_config": {"tp_rank": rank, "global_rank": 10 * self.generation + rank},
+            "weight_locations": {
+                name: (self.published_address(rank, name, role), self.published_weight_numel, 4)
+                for name in _PUBLISHED_PARAM_NAMES_BY_RUNNER_ROLE[role]
+            },
+            "transfer_engine_info": transfer_engine_info,
+        }
 
     async def get_server_info(self) -> dict:
         await self._before_request("get_server_info")

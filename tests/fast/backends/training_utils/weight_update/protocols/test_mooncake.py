@@ -251,3 +251,13 @@ def test_a_rollout_engine_publishing_for_another_transport_is_rejected_at_connec
 
     with pytest.raises(AssertionError, match="publishes its weights for nixl, but --p2p-transport is mooncake"):
         p2p_sender.connect(protocol, [make_rollout_api("cell-a", gpu_count=1, transport="nixl")])
+
+
+def test_a_rollout_engine_publishing_no_transfer_engine_is_rejected_at_connect(
+    p2p_sender: Any, make_rollout_api: Any
+) -> None:
+    """A network transport cannot connect to a rank that published no transfer engine."""
+    protocol = p2p_sender.make_protocol()
+
+    with pytest.raises(AssertionError, match="publishes no transfer engine, but --p2p-transport is mooncake"):
+        p2p_sender.connect(protocol, [make_rollout_api("cell-a", gpu_count=1, transport=None)])
