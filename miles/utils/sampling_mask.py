@@ -37,6 +37,21 @@ class RolloutSamplingMask:
         object.__setattr__(self, "_offsets", owned_offsets)
 
     @classmethod
+    def _from_owned_tensors(cls, ids: torch.Tensor, offsets: torch.Tensor) -> "RolloutSamplingMask":
+        """Construct from already-validated private CPU tensors without copying them a second time."""
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "_ids", ids)
+        object.__setattr__(instance, "_offsets", offsets)
+        return instance
+
+    @classmethod
+    def from_forced_tokens(cls, token_ids: Sequence[int] | torch.Tensor) -> "RolloutSamplingMask":
+        """Build singleton supports for non-sampled tokens without allocating nested Python lists."""
+        owned_ids = _to_owned_cpu_integer_tensor(token_ids, dtype=torch.int32)
+        owned_offsets = torch.arange(owned_ids.numel() + 1, dtype=torch.long, device="cpu")
+        return cls._from_owned_tensors(owned_ids, owned_offsets)
+
+    @classmethod
     def from_mask_list(cls, mask_list: Sequence[Sequence[int]]) -> "RolloutSamplingMask":
         """Build from one mask (the allowed token ids) per response token.
 
@@ -67,7 +82,7 @@ class RolloutSamplingMask:
         for mask in masks:
             offsets.append(mask._offsets[1:] + id_count)
             id_count += mask._ids.numel()
-        return cls(ids=ids, offsets=torch.cat(offsets))
+        return cls._from_owned_tensors(ids, torch.cat(offsets))
 
     def __len__(self) -> int:
         return self._offsets.numel() - 1
@@ -79,7 +94,10 @@ class RolloutSamplingMask:
         if response_length == len(self):
             return self
         id_count = self._offsets[response_length]
-        return type(self)(ids=self._ids[:id_count], offsets=self._offsets[: response_length + 1])
+        return type(self)._from_owned_tensors(
+            self._ids[:id_count].clone(),
+            self._offsets[: response_length + 1].clone(),
+        )
 
     def _as_tensors(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Borrow the private CSR tensors for immediate read-only transport."""

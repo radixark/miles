@@ -8,13 +8,15 @@ from typing import Any
 import numpy as np
 import pybase64
 
+from miles.rollout.generate_utils.chunked_replay import ChunkedReplayBuffers, run_in_rollout_cpu_executor
 from miles.rollout.generate_utils.rollout_topk_logprobs import (
-    append_rollout_topk_logprobs,
     configure_rollout_topk_logprobs_request,
+    decode_rollout_topk_logprobs,
 )
 from miles.rollout.generate_utils.sampling_mask import (
-    append_sampling_metadata,
+    _append_sampling_mask,
     configure_sampling_mask_request,
+    decode_sampling_metadata,
     read_sampled_logprobs,
     should_return_sampling_mask,
 )
@@ -201,8 +203,70 @@ def truncate_to_max_seq_len(args, sample: Sample, tokenizer) -> None:
     sample.status = Sample.Status.TRUNCATED
 
 
+def _decode_response_replay(
+    args,
+    payload: dict,
+    output: dict,
+    *,
+    new_response_tokens: list[int],
+    via_store: bool,
+    sampling_logprobs_mode: str,
+    total_tokens_after: int,
+):
+    """Decode a response's base64 replay payloads (sampling mask, top-k, routed experts, indexer top-k)."""
+    meta_info = output["meta_info"]
+    turn_mask = None
+    mask_log_probs = None
+    if payload.get("return_sampling_mask", False) and not via_store:
+        turn_mask, mask_log_probs = decode_sampling_metadata(
+            new_response_tokens,
+            meta_info,
+            sampling_logprobs_mode=sampling_logprobs_mode,
+        )
+
+    topk_ids = None
+    topk_logps = None
+    if payload.get("top_logprobs_num") or (sampling_logprobs_mode == "support" and not via_store):
+        k = args.rollout_top_logprobs_num
+        if k:
+            topk_ids, topk_logps = decode_rollout_topk_logprobs(
+                meta_info,
+                k,
+                sampling_logprobs_mode=sampling_logprobs_mode,
+            )
+
+    re_patch = None
+    re_start = payload.get("routed_experts_start_len", 0)
+    if (routed_experts := meta_info.get("routed_experts")) is not None:
+        num_tokens = meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1 - re_start
+        re_patch = decode_routed_experts(routed_experts, num_tokens, args.num_layers)
+
+    indexer_rows = None
+    if (indexer_info := meta_info.get("indexer_topk")) is not None:
+        num_layers = meta_info.get("indexer_topk_num_layers")
+        assert num_layers is not None, (
+            "Server returned indexer_topk without indexer_topk_num_layers; "
+            "sglang-miles must include the layer count in meta_info."
+        )
+        expected_num_streams = args.rollout_indexer_topk_num_streams
+        assert expected_num_streams is None or num_layers == expected_num_streams, (
+            f"Server returned indexer_topk with {num_layers} streams but the model has "
+            f"{expected_num_streams} indexer layers; replaying it would map streams to the wrong layers."
+        )
+        indexer_rows = _decode_topk_buffer(indexer_info, total_tokens_after - 1, num_layers, -1)
+
+    return turn_mask, mask_log_probs, topk_ids, topk_logps, re_patch, re_start, indexer_rows
+
+
 async def update_sample_from_response(
-    args, sample: Sample, payload: dict, output: dict, update_loss_mask: bool = False, *, tokenizer=None
+    args,
+    sample: Sample,
+    payload: dict,
+    output: dict,
+    update_loss_mask: bool = False,
+    *,
+    tokenizer=None,
+    replay_buffers: ChunkedReplayBuffers | None = None,
 ):
     """Append SGLang's response to the sample.
 
@@ -214,13 +278,17 @@ async def update_sample_from_response(
         update_loss_mask: Extend ``sample.loss_mask`` with ones for the new output tokens.
         tokenizer: Re-decodes ``sample.response`` when a token-space response is trimmed to ``--max-seq-len``;
             a request without ``return_prompt_token_ids`` never needs it.
+        replay_buffers: Optional ``O(T)`` chunked replay accumulator. When given, per-turn replay arrays
+            are buffered in O(1) instead of concatenated onto ``sample`` on every turn; the caller must
+            call ``replay_buffers.materialize(sample)`` once at episode end.
     """
     # Initialize sample.tokens for the first turn
     if (len(sample.response) == 0) and not sample.tokens:
         sample.tokens = payload["input_ids"]
     adopt_expanded_prompt_ids(sample, payload, output)
 
-    if x := output["meta_info"].get("output_token_logprobs"):
+    meta_info = output["meta_info"]
+    if x := meta_info.get("output_token_logprobs"):
         new_response_tokens = [item[1] for item in x]
         new_response_log_probs = [item[0] for item in x]
     else:
@@ -228,21 +296,56 @@ async def update_sample_from_response(
 
     via_store = payload.get(OUTPUT_STORE_REQUEST_KEY, False)
     sampling_logprobs_mode = payload.get("sampling_logprobs_mode", "selected")
+    has_inline_replay = (
+        (payload.get("return_sampling_mask", False) and not via_store)
+        or bool(payload.get("top_logprobs_num"))
+        or (sampling_logprobs_mode == "support" and not via_store)
+        or meta_info.get("routed_experts") is not None
+        or meta_info.get("indexer_topk") is not None
+    )
+
+    turn_mask = None
+    mask_log_probs = None
+    topk_ids = None
+    topk_logps = None
+    re_patch = None
+    re_start = 0
+    indexer_rows = None
+    if has_inline_replay:
+        (
+            turn_mask,
+            mask_log_probs,
+            topk_ids,
+            topk_logps,
+            re_patch,
+            re_start,
+            indexer_rows,
+        ) = await run_in_rollout_cpu_executor(
+            _decode_response_replay,
+            args,
+            payload,
+            output,
+            new_response_tokens=new_response_tokens,
+            via_store=via_store,
+            sampling_logprobs_mode=sampling_logprobs_mode,
+            total_tokens_after=len(sample.tokens) + len(new_response_tokens),
+        )
+
     if payload.get("return_sampling_mask", False):
         if via_store:
             # Only the mask rows are stored; the sampled tokens' log-probs, one per token, stay in meta_info.
             new_response_log_probs = read_sampled_logprobs(
-                output["meta_info"],
+                meta_info,
                 new_response_tokens,
                 sampling_logprobs_mode=sampling_logprobs_mode,
             )
         else:
-            new_response_log_probs = append_sampling_metadata(
-                sample,
-                new_response_tokens,
-                output["meta_info"],
-                sampling_logprobs_mode=sampling_logprobs_mode,
-            )
+            assert turn_mask is not None and mask_log_probs is not None
+            if replay_buffers is not None:
+                replay_buffers.append_mask(turn_mask, expected_response_length=sample.response_length)
+            else:
+                _append_sampling_mask(sample, turn_mask)
+            new_response_log_probs = mask_log_probs
 
     # Update sample with tokens directly - avoiding re-tokenization
     sample.tokens = sample.tokens + new_response_tokens
@@ -253,37 +356,50 @@ async def update_sample_from_response(
         sample.rollout_log_probs = []
     sample.rollout_log_probs += new_response_log_probs
     # With the output store, the trainer builds support-mode candidates from the stored mask.
-    if payload.get("top_logprobs_num") or (sampling_logprobs_mode == "support" and not via_store):
-        append_rollout_topk_logprobs(
-            sample,
-            output["meta_info"],
-            args.rollout_top_logprobs_num,
-            sampling_logprobs_mode=sampling_logprobs_mode,
-        )
+    if topk_ids is not None and topk_logps is not None:
+        if replay_buffers is not None:
+            replay_buffers.append_topk(topk_ids, topk_logps, args.rollout_top_logprobs_num)
+        else:
+            for name, values in (("rollout_topk_token_ids", topk_ids), ("rollout_topk_log_probs", topk_logps)):
+                previous = getattr(
+                    sample, name
+                )  # config-access-exempt: sample field name is selected from the paired top-k array fields
+                setattr(sample, name, values if previous is None else np.concatenate((previous, values)))
 
     if update_loss_mask:
         if sample.loss_mask is None:
             sample.loss_mask = []
         sample.loss_mask += [1] * len(new_response_tokens)
 
-    sample.rollout_routed_experts = _merge_routed_experts(args, sample, payload, output)
-    sample.rollout_indexer_topk = get_indexer_topk_from_response(args, output, sample)
+    if replay_buffers is not None:
+        if re_patch is not None:
+            replay_buffers.append_routed_experts(re_patch, start=re_start)
+        if indexer_rows is not None:
+            replay_buffers.set_indexer_topk(indexer_rows)
+    else:
+        sample.rollout_routed_experts = _merge_decoded_routed_experts(sample, re_patch, re_start)
+        sample.rollout_indexer_topk = indexer_rows
     if via_store:
         # This response's routed experts, indexer top-k and mask are in the output store: record its rows.
         sample.rollout_store_plan = _append_store_response(
             sample.rollout_store_plan,
             payload,
-            output["meta_info"],
+            meta_info,
             num_tokens=len(sample.tokens),
             response_length=len(new_response_tokens),
         )
 
     # TODO may unify (currently there are both methods inside Sample and separate functions)
-    sample.update_from_meta_info(args, output["meta_info"])
+    sample.update_from_meta_info(args, meta_info)
     if payload.get("return_prompt_token_ids"):
         # Only a token-space media request expands after max_new_tokens was budgeted.
         assert tokenizer is not None, "a token-space request needs the tokenizer to re-decode a trimmed response"
         truncate_to_max_seq_len(args, sample, tokenizer)
+        if replay_buffers is not None:
+            replay_buffers.truncate(
+                max_routed_experts_rows=max(0, len(sample.tokens) - 1),
+                max_response_rows=sample.response_length,
+            )
 
 
 def _append_store_response(
@@ -316,14 +432,9 @@ def get_routed_experts_from_response(args, output, num_tokens: int):
     return None if payload is None else decode_routed_experts(payload, num_tokens, args.num_layers)
 
 
-def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
-    meta_info = output["meta_info"]
-    if (routed_experts := meta_info.get("routed_experts")) is None:
+def _merge_decoded_routed_experts(sample: Sample, patch: np.ndarray | None, start: int):
+    if patch is None:
         return None
-    start = payload.get("routed_experts_start_len", 0)
-    # The engine's token count: it may expand multimodal prompts beyond sample.tokens.
-    num_tokens = meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1 - start
-    patch = decode_routed_experts(routed_experts, num_tokens, args.num_layers)
     if start == 0:
         return patch
     retained = sample.rollout_routed_experts
@@ -333,6 +444,17 @@ def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
     # Rows past start pad a tool observation no forward ran; this response's rows replace them. The rows
     # kept are all forwarded, so they go back to the engine's dtype from the padding's signed one.
     return np.concatenate([retained[:start].astype(patch.dtype, copy=False), patch])
+
+
+def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
+    meta_info = output["meta_info"]
+    if (routed_experts := meta_info.get("routed_experts")) is None:
+        return None
+    start = payload.get("routed_experts_start_len", 0)
+    # The engine's token count: it may expand multimodal prompts beyond sample.tokens.
+    num_tokens = meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1 - start
+    patch = decode_routed_experts(routed_experts, num_tokens, args.num_layers)
+    return _merge_decoded_routed_experts(sample, patch, start)
 
 
 def get_indexer_topk_from_response(args, output, sample):

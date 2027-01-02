@@ -114,20 +114,18 @@ def decode_flat_sampling_mask(
     return ids, lengths, log_probs
 
 
-def append_sampling_metadata(
-    sample: Sample,
+def decode_sampling_metadata(
     output_token_ids: Sequence[int],
     meta_info: dict,
     *,
     aborted: bool = False,
     sampling_logprobs_mode: str = "selected",
-) -> list[float]:
-    """Append SGLang's realized support and return sampled-token log-probs."""
+) -> tuple[RolloutSamplingMask, list[float]]:
+    """Decode and validate one turn's realized sampling support and sampled-token log-probs."""
     finish_reason = meta_info.get("finish_reason") or {}
     no_output_abort = not output_token_ids and (aborted or finish_reason.get("type") == "abort")
     if no_output_abort and "output_token_sampling_mask_flat_b64" not in meta_info:
-        _append_sampling_mask(sample, RolloutSamplingMask.from_mask_list([]))
-        return []
+        return RolloutSamplingMask.from_mask_list([]), []
     if sampling_logprobs_mode not in ("selected", "support"):
         raise ValueError(f"Unsupported sampling logprobs mode: {sampling_logprobs_mode}")
     support_mode = sampling_logprobs_mode == "support"
@@ -138,10 +136,29 @@ def append_sampling_metadata(
         raise ValueError(f"sampling support length {len(lengths)} != token length {len(tokens)}")
     offsets = np.concatenate(([0], np.cumsum(lengths)))
     validate_sampling_support(ids=ids, offsets=offsets, sampled_tokens=tokens, exactly_once=support_mode)
-    _append_sampling_mask(sample, RolloutSamplingMask(ids=torch.from_numpy(ids), offsets=torch.from_numpy(offsets)))
+    mask = RolloutSamplingMask(ids=torch.from_numpy(ids), offsets=torch.from_numpy(offsets))
     # One hit per row: support mode validated each sampled token as unique in its row.
     selected = log_probs[ids == np.repeat(tokens, lengths)] if support_mode else log_probs
-    return selected.tolist()
+    return mask, selected.tolist()
+
+
+def append_sampling_metadata(
+    sample: Sample,
+    output_token_ids: Sequence[int],
+    meta_info: dict,
+    *,
+    aborted: bool = False,
+    sampling_logprobs_mode: str = "selected",
+) -> list[float]:
+    """Append SGLang's realized support and return sampled-token log-probs."""
+    mask, selected = decode_sampling_metadata(
+        output_token_ids,
+        meta_info,
+        aborted=aborted,
+        sampling_logprobs_mode=sampling_logprobs_mode,
+    )
+    _append_sampling_mask(sample, mask)
+    return selected
 
 
 def read_sampled_logprobs(
@@ -165,7 +182,7 @@ def read_sampled_logprobs(
 
 def append_forced_sampling_tokens(sample: Sample, token_ids: Sequence[int]) -> None:
     """Record singleton support for non-sampled tokens inserted by the environment."""
-    sampling_mask = RolloutSamplingMask.from_mask_list([[int(token_id)] for token_id in token_ids])
+    sampling_mask = RolloutSamplingMask.from_forced_tokens(token_ids)
     _append_sampling_mask(sample, sampling_mask)
 
 
@@ -182,7 +199,7 @@ def merge_sampling_masks(
 
     pieces = [masks[0]]
     for observation, mask in zip(observations, masks[1:], strict=True):
-        pieces += [RolloutSamplingMask.from_mask_list([[int(token_id)] for token_id in observation]), mask]
+        pieces += [RolloutSamplingMask.from_forced_tokens(observation), mask]
     return RolloutSamplingMask.concatenate(pieces)
 
 
