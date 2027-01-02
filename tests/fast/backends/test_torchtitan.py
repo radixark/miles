@@ -130,6 +130,7 @@ _PLATFORM_FACTS = (
     "trains_multimodal_encoders",
     "rooted_reduce",
     "premul_sum_reduce",
+    "fsdp_comm_align",
     "weight_transfer_modes",
     "titan_fp8_rowwise",
     "titan_params_on_device",
