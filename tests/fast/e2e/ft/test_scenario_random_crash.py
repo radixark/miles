@@ -152,8 +152,10 @@ class TestTheLaunchedTrainArguments:
             assert launch.value_of("--n-samples-per-eval-prompt") == "1"
             assert launch.value_of("--eval-max-response-len") == "200"
             assert launch.value_of("--eval-top-k") == "1"
+            assert launch.value_of("--rollout-health-check-interval") == "1.0"
         else:
             assert "--eval-interval" not in launch.argv
+            assert "--rollout-health-check-interval" not in launch.argv
         assert not parsed.namespace.colocate
         assert "rollout" not in parsed.ft_components or parsed.partial_target_weight_update
         _assert_the_gpu_layout_is_the_modes(launch.request.num_gpus_per_node, parsed.namespace, mode=mode)
