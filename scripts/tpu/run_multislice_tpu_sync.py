@@ -8,7 +8,8 @@ default) or `tpu_weight_sync.integrations.miles.delta.UpdateWeightTpuDelta` (`tp
 `radixark/tpu-weight-sync`, with zero full-model All-Gather on the trainer.
 
 Roles (run one command per host role; export the same `SGLANG_ADMIN_API_KEY` on every host):
-  * `prepare`: download the HF checkpoint and DAPO / AIME datasets once onto shared storage.
+  * `prepare`: download the HF checkpoint, and for a math run the DAPO / AIME datasets, once onto shared
+    storage; an agent run (`--agent-prompt-data`) fetches the checkpoint only.
   * `sglang`: run on each `2x2x1` rollout host; serves `8 // tp_size` SGLang engines in the foreground.
   * `worker`: run on trainer worker hosts; pass `--trainer-hosts` (recommended: derives rank from local
     IP and rejects rank 0 or order mismatches) or an explicit `--node-rank 1 .. num_nodes-1`, joins Ray
@@ -72,6 +73,12 @@ Args:
     `--check-weight-update-skip-list axis_map` (non-persistent `rotary_emb.axis_map` buffers are
     randomized by `reset_tensors` and not restored by weight sync; checkpoint `visual.*` towers are
     synced via `TitanHfWeightIterator`).
+  --custom-agent-function-path / --agent-prompt-data / --use-session-server / --tito-model: `train`
+    (all four) submits a multi-turn session-server agent run on a JSONL of chat `messages` (readable on
+    every trainer host) instead of the math task, its reward and its eval; the reward and other agent
+    flags go in `--extra-args`, agent env in `--extra-env-vars`. `--max-seq-len` is the model's sequence
+    length less one response. `sglang --tito-model` serves with the family's reasoning and tool-call
+    parsers and refuses a different one in `--sglang-extra-args`; a family that binds none needs them there.
 
 Examples:
   # 8 chips (1x 2x2x1 trainer + 1x 2x2x1 rollout) Qwen3-4B (1-epoch parity with single-host ICI):
@@ -86,6 +93,14 @@ Examples:
       --trainer-hosts <t0>,<t1>,<t2>,<t3>
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3.5-35B-A3B \
       --trainer-hosts <t0>,<t1>,<t2>,<t3> --rollout-hosts <r0>,<r1>,<r2>,<r3> --recipe full
+
+  # 8 chips (1x 2x2x1 trainer + 1x 2x2x1 rollout) Qwen3.5-0.8B multi-turn agent with the prefix cache:
+  SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py sglang --model-name Qwen3.5-0.8B \
+      --tito-model qwen35 --no-disable-radix-cache
+  SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3.5-0.8B \
+      --head-ip <trainer0_ip> --rollout-hosts <rollout0_ip> --recipe two_step \
+      --custom-agent-function-path my_agent.run --agent-prompt-data <messages.jsonl> \
+      --use-session-server v1 --tito-model qwen35 --extra-args "--custom-rm-path my_agent.reward"
 """
 
 import math
@@ -93,6 +108,7 @@ import os
 import shlex
 import socket
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import Literal, get_args
 
 import typer
@@ -103,6 +119,8 @@ from scripts.tpu.torchtitan_launch import (
     QWEN35_TITAN_FP8_FILTER,
     TitanFp8Recipe,
     _clear_chip_masks,
+    _extra_args_int,
+    _extra_args_value,
     prepare_model_and_data,
     tpu_engine_flags,
     tpu_slice_env,
@@ -121,6 +139,10 @@ _DEFAULT_TRAINER_TOPOLOGIES: dict[int, str] = {
 }
 _DAPO_EVAL_DATA = "aime-2024-dapo"
 _DAPO_ROLLOUT_ARGS = "--rm-type dapo --reward-key score --eval-reward-key acc "
+# The agent argv drops the math recipe's --rm-type; one of these must come from --extra-args.
+_REWARD_FLAGS = ("--custom-rm-path", "--rm-type")
+# Opens a session per sample and calls --custom-agent-function-path (docs/user-guide/agentic-rollout.md).
+_AGENT_GENERATE_FUNCTION = "miles.rollout.generate_hub.agentic_tool_call.generate"
 
 # TPU-relevant defaults mirrored from miles/ray/specs/inference.py (compute_inference_engine_env_vars)
 # so externally launched sglang engines match miles-launched ones; caller env vars still win.
@@ -247,6 +269,35 @@ def _split_csv(raw: str) -> list[str]:
     return [item.strip() for item in raw.replace(",", " ").split() if item.strip()]
 
 
+def _tito_tokenizer() -> ModuleType:
+    # Imported on use: it loads sglang and torch, which no role of a run without --tito-model needs.
+    from miles.utils.chat_template_utils import tito_tokenizer
+
+    return tito_tokenizer
+
+
+def _reward_flag_values(extra_args: str) -> dict[str, str]:
+    """The reward flags `--extra-args` sets and their values, as argparse reads `--flag V` and `--flag=V`.
+
+    A flag without a value (last on the line, followed by another flag, or `--flag=`) is refused here: argparse
+    would refuse it too, but only in the submitted job.
+    """
+    tokens = shlex.split(extra_args)
+    values: dict[str, str] = {}
+    for index, token in enumerate(tokens):
+        flag, joined, value = token.partition("=")
+        if flag not in _REWARD_FLAGS:
+            continue
+        if not joined:
+            value = tokens[index + 1] if index + 1 < len(tokens) else ""
+            if value.startswith("-"):
+                value = ""
+        if not value:
+            raise ValueError(f"--extra-args {flag} needs a value: `{flag} V` or `{flag}=V`")
+        values[flag] = value
+    return values
+
+
 def _validate_topology_devices(topology: str, expected_devices: int) -> None:
     parts = [part.strip() for part in topology.split(",") if part.strip()]
     try:
@@ -312,6 +363,11 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     weight_update_timeout: float = 600.0
     update_weights_timeout: float | None = None
     graceful_ray_stop: bool = True
+    # Multi-turn agent run through the session server; `train` needs all four, `sglang` reads --tito-model.
+    custom_agent_function_path: str = ""
+    agent_prompt_data: str = ""
+    use_session_server: Literal["v1", "v2"] | None = None
+    tito_model: str = ""
     extra_args: str = ""
 
     def __post_init__(self) -> None:
@@ -396,6 +452,42 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
                 f"(built-in defaults cover {sorted(_DEFAULT_TRAINER_TOPOLOGIES)})"
             )
         _validate_topology_devices(self.resolved_trainer_topology, self.effective_num_nodes * self.num_gpus_per_node)
+        self._validate_agent_args()
+
+    def _validate_agent_args(self) -> None:
+        if self.tito_model:
+            tito_models = tuple(t.value for t in _tito_tokenizer().TITOTokenizerType)
+            if self.tito_model not in tito_models:
+                raise ValueError(f"--tito-model {self.tito_model!r}: expected one of {tito_models}")
+        if self.use_session_server is not None and self.use_session_server not in ("v1", "v2"):
+            raise ValueError(f"--use-session-server {self.use_session_server!r}: expected v1 or v2")
+        partners = {
+            "--agent-prompt-data": self.agent_prompt_data,
+            "--use-session-server": self.use_session_server,
+            "--tito-model": self.tito_model,
+        }
+        if not self.custom_agent_function_path:
+            # --tito-model alone is the `sglang` role's flag; `train` refuses it without an agent.
+            if given := [flag for flag, value in partners.items() if value and flag != "--tito-model"]:
+                raise ValueError(f"{', '.join(given)} requires --custom-agent-function-path")
+            return
+        if missing := [flag for flag, value in partners.items() if not value]:
+            raise ValueError(f"--custom-agent-function-path requires {', '.join(missing)}")
+        # without a reward flag miles fails at the first scored group, after the model and engines are up
+        if not _reward_flag_values(self.extra_args):
+            raise ValueError(
+                "--custom-agent-function-path needs a reward: --custom-rm-path or --rm-type in --extra-args"
+            )
+        if _RECIPES[self.recipe].enable_eval:
+            raise ValueError(
+                f"--recipe {self.recipe} evaluates on a single-turn math set, which an agent run cannot answer; "
+                "use two_step, smoke or bench and set the run length in --extra-args"
+            )
+        if self.effective_max_response_len >= self.model.seq_len:
+            raise ValueError(
+                f"--extra-args --rollout-max-response-len {self.effective_max_response_len} leaves no room for a "
+                f"prompt in the {self.model.seq_len}-token context of {self.model_name}"
+            )
 
     @property
     def effective_num_nodes(self) -> int:
@@ -407,6 +499,12 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     @property
     def model(self) -> _MultiSliceModel:
         return _MODELS[self.model_name]
+
+    @property
+    def effective_max_response_len(self) -> int:
+        """The preset's response length, or the one `--extra-args --rollout-max-response-len` sets (it comes last)."""
+        override = _extra_args_int(self.extra_args, "--rollout-max-response-len")
+        return self.model.default_max_resp if override is None else override
 
     @property
     def effective_tp_size(self) -> int:
@@ -492,6 +590,20 @@ def _trainer_env(args: ScriptArgs) -> dict[str, str]:
     )
 
 
+def _tito_parser_args(args: ScriptArgs) -> str:
+    """The parsers miles binds to --tito-model, less those --sglang-extra-args names (a different one is refused)."""
+    if not args.tito_model:
+        return ""
+    given = {
+        flag: _extra_args_value(args.sglang_extra_args, flag) for flag in ("--reasoning-parser", "--tool-call-parser")
+    }
+    reasoning_parser, tool_call_parser = _tito_tokenizer().resolve_reasoning_and_tool_call_parser(
+        args.tito_model, given["--reasoning-parser"], given["--tool-call-parser"]
+    )
+    bound = {"--reasoning-parser": reasoning_parser, "--tool-call-parser": tool_call_parser}
+    return "".join(f"{flag} {value} " for flag, value in bound.items() if value is not None and given[flag] is None)
+
+
 def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = False) -> str:
     model = args.model
     tp_size = args.effective_tp_size
@@ -554,6 +666,7 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if rollout_fp8 else ''}"
         f"{'--enable-return-routed-experts ' if args.routing_replay else ''}"
         f"{f'--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine_slot{slot} ' if args.compile_cache_dir else ''}"
+        f"{_tito_parser_args(args)}"
         f"{extra_sglang}"
         f"--host 0.0.0.0 --port {port} --nccl-port {nccl_port}"
     )
@@ -561,6 +674,7 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
 
 
 def _prepare(args: ScriptArgs) -> None:
+    """Fetch the checkpoint; the math sets too unless the run brings its own prompts (`--agent-prompt-data`)."""
     model = args.model
     dataset_cmds: list[str] = []
     if model.needs_dapo_eval:
@@ -573,6 +687,7 @@ def _prepare(args: ScriptArgs) -> None:
         args,
         [f"hf download Qwen/{model.name} --local-dir {args.model_dir}/{model.name}"],
         dataset_cmds,
+        math_datasets=not args.custom_agent_function_path,
     )
 
 
@@ -645,13 +760,57 @@ def _wait_for_ray_gpus(args: ScriptArgs, expected_gpus: int) -> None:
     U.exec_command_cpu("ray status")
 
 
+def _math_task_args(args: ScriptArgs) -> str:
+    model = args.model
+    return (
+        f"--prompt-data {args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl "
+        "--input-key prompt "
+        "--label-key label "
+        "--apply-chat-template "
+        """--apply-chat-template-kwargs '{"enable_thinking":false}' """
+        "--rollout-shuffle "
+        f"{model.rollout_args}"
+    )
+
+
+def _sequence_budget_args(args: ScriptArgs) -> str:
+    """The prompt budget of a math run, or the sample budget of an agent run.
+
+    A math prompt is bounded by `--rollout-max-prompt-len`: the context less the preset's response. An agent may
+    start a turn anywhere under `--max-seq-len`, and that turn's response must still fit the engine's context (the
+    preset's sequence length, also the longest sample the trainer takes), so its budget is the context less the
+    response length in effect, the one `--extra-args --rollout-max-response-len` sets included. An explicit
+    `--max-seq-len` in `--extra-args` stands as given.
+    """
+    model = args.model
+    if not args.custom_agent_function_path:
+        return f"--rollout-max-prompt-len {model.seq_len - model.default_max_resp} "
+    if _extra_args_value(args.extra_args, "--max-seq-len") is not None:
+        return ""
+    return f"--max-seq-len {model.seq_len - args.effective_max_response_len} "
+
+
+def _agent_task_args(args: ScriptArgs) -> str:
+    """The prompts stay `messages` lists (no --apply-chat-template): the session server renders every turn."""
+    return (
+        f"--prompt-data {shlex.quote(args.agent_prompt_data)} "
+        "--input-key messages "
+        """--apply-chat-template-kwargs '{"enable_thinking":false}' """
+        "--rollout-shuffle "
+        f"--custom-generate-function-path {_AGENT_GENERATE_FUNCTION} "
+        f"--custom-agent-function-path {shlex.quote(args.custom_agent_function_path)} "
+        f"--use-session-server {args.use_session_server} "
+        f"--tito-model {args.tito_model} "
+    )
+
+
 app = typer.Typer()
 
 
 @app.command()
 @command_utils.dataclass_cli
 def prepare(args: ScriptArgs) -> None:
-    """Download the model checkpoint and DAPO / AIME datasets."""
+    """Download the model checkpoint, and for a math run the DAPO / AIME datasets."""
     _prepare(args)
 
 
@@ -704,6 +863,8 @@ def train(args: ScriptArgs) -> None:
     engine_addrs = args.resolved_engine_addrs
     if not engine_addrs:
         raise ValueError("train requires --rollout-hosts or --rollout-engine-addrs")
+    if args.tito_model and not args.custom_agent_function_path:
+        raise ValueError("train: --tito-model requires --custom-agent-function-path")
     _prepare(args)
     _clear_chip_masks()
     U = args.create_backend()
@@ -723,18 +884,12 @@ def train(args: ScriptArgs) -> None:
     ckpt_args = f"--hf-checkpoint {args.model_dir}/{model.name}"
 
     rollout_args = (
-        f"--prompt-data {args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl "
-        "--input-key prompt "
-        "--label-key label "
-        "--apply-chat-template "
-        """--apply-chat-template-kwargs '{"enable_thinking":false}' """
-        "--rollout-shuffle "
-        f"{model.rollout_args}"
+        f"{_agent_task_args(args) if args.custom_agent_function_path else _math_task_args(args)}"
         f"{'--num-epoch 1 ' if recipe.num_rollout is None else f'--num-rollout {recipe.num_rollout} '}"
         f"--rollout-batch-size {rollout_bs} "
         f"--n-samples-per-prompt {n_samples} "
         f"--rollout-max-response-len {model.default_max_resp} "
-        f"--rollout-max-prompt-len {model.seq_len - model.default_max_resp} "
+        f"{_sequence_budget_args(args)}"
         "--rollout-temperature 1 "
         f"--global-batch-size {global_bs} "
     )

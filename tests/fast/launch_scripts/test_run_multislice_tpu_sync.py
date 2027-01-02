@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -362,3 +363,243 @@ def test_tpu_delta_protocol_and_validation(monkeypatch: pytest.MonkeyPatch) -> N
     submit_overlap = [c for c in rec.commands if "ray job submit" in c][0]
     assert "--tpu-sync-return-after-d2h" in submit_overlap
     assert "--no-tpu-sync-return-after-d2h" not in submit_overlap
+
+
+_AGENT_KWARGS = dict(
+    model_name="Qwen3.5-0.8B",
+    recipe="two_step",
+    head_ip="10.0.0.1",
+    rollout_hosts="10.0.1.1",
+    custom_agent_function_path="my_agent.run",
+    agent_prompt_data="/root/datasets/agent/messages.jsonl",
+    use_session_server="v1",
+    tito_model="qwen35",
+    extra_args="--custom-rm-path my_agent.reward",
+)
+_MATH_ONLY_FLAGS = ("--label-key", "--apply-chat-template ", "--rm-type", "--reward-key", "--rollout-max-prompt-len")
+_AGENT_ONLY_FLAGS = ("--custom-agent-function-path", "--use-session-server", "--tito-model", "--max-seq-len")
+
+
+def _train_submit(launcher, rec, **kwargs) -> str:
+    rec.commands.clear()
+    launcher.train(**kwargs)
+    (submit,) = [c for c in rec.commands if "ray job submit" in c]
+    return submit
+
+
+def test_agent_run_train_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+
+    submit = _train_submit(
+        launcher,
+        rec,
+        **{**_AGENT_KWARGS, "extra_args": "--custom-rm-path my_agent.reward --custom-agent-function-mode inline"},
+        extra_env_vars='{"MY_AGENT_ENDPOINT": "http://10.0.2.1:8000"}',
+    )
+    assert "--prompt-data /root/datasets/agent/messages.jsonl --input-key messages " in submit
+    assert "--custom-generate-function-path miles.rollout.generate_hub.agentic_tool_call.generate " in submit
+    assert "--custom-agent-function-path my_agent.run --use-session-server v1 --tito-model qwen35 " in submit
+    # seq_len 8192 less the preset's 4096-token response
+    assert "--rollout-max-response-len 4096 --max-seq-len 4096 " in submit
+    for flag in _MATH_ONLY_FLAGS:
+        assert flag not in submit
+    assert "dapo-math-17k.jsonl" not in submit.split("ray job submit")[1]
+    assert "--eval-interval" not in submit
+    # the trainer and weight-sync halves are the math run's
+    assert "--seq-length 8192" in submit
+    assert "--update-weight-transfer-mode custom" in submit
+    assert (
+        "--custom-weight-transfer-protocol-path tpu_weight_sync.integrations.miles.raiden.UpdateWeightTpuSync"
+        in submit
+    )
+    # --extra-args follows every flag the launcher writes, so its train.py flags win
+    extra_args = "--custom-rm-path my_agent.reward --custom-agent-function-mode inline"
+    assert submit.index("--tito-model") < submit.index("--num-gpus-per-node 8") < submit.index(extra_args)
+    # --extra-env-vars reaches the job the agent runs in
+    assert '"MY_AGENT_ENDPOINT": "http://10.0.2.1:8000"' in submit
+
+
+def test_agent_max_seq_len_follows_the_response_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+
+    def agent_submit(extra_args: str) -> str:
+        return _train_submit(launcher, rec, **{**_AGENT_KWARGS, "extra_args": f"--custom-rm-path r {extra_args}"})
+
+    # A longer response in --extra-args lowers the default budget so prompt + response stay in the 8192 context.
+    for override in ("--rollout-max-response-len 6144", "--rollout-max-response-len=6144"):
+        submit = agent_submit(override)
+        assert "--rollout-max-response-len 4096 --max-seq-len 2048 " in submit
+        assert submit.index("--max-seq-len 2048") < submit.index(override)
+    # An explicit budget is kept as given; the launcher writes none of its own.
+    submit = agent_submit("--rollout-max-response-len 6144 --max-seq-len 8192")
+    assert submit.count("--max-seq-len") == 1
+    assert "--max-seq-len 8192" in submit
+    # A response that fills the context leaves no prompt: refused before anything runs.
+    rec.commands.clear()
+    with pytest.raises(
+        ValueError, match="--rollout-max-response-len 8192 leaves no room for a prompt in the 8192-token"
+    ):
+        launcher.ScriptArgs(**{**_AGENT_KWARGS, "extra_args": "--custom-rm-path r --rollout-max-response-len 8192"})
+    assert not rec.commands
+
+    # The math run's prompt budget does not move: the dataset's prompts are bounded on their own.
+    submit = _train_submit(
+        launcher,
+        rec,
+        model_name="Qwen3.5-0.8B",
+        recipe="two_step",
+        head_ip="10.0.0.1",
+        rollout_hosts="10.0.1.1",
+        extra_args="--rollout-max-response-len 6144",
+    )
+    assert "--rollout-max-response-len 4096 --rollout-max-prompt-len 4096 " in submit
+    assert "--max-seq-len" not in submit
+
+
+_MATH_DATASET_STEPS = ("dapo-math-17k", "aime-2024", "tools/add_dapo_answer_instruction.py")
+
+
+def test_agent_run_prepares_the_checkpoint_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+
+    # `prepare` and `train` (which prepares first) fetch the checkpoint; the prompts come from --agent-prompt-data.
+    for role in (launcher.prepare, launcher.train):
+        rec.commands.clear()
+        role(**_AGENT_KWARGS)
+        assert "hf download Qwen/Qwen3.5-0.8B --local-dir /root/models/Qwen3.5-0.8B" in rec.commands
+        setup = [c for c in rec.commands if "ray " not in c]
+        for step in _MATH_DATASET_STEPS:
+            assert not [c for c in setup if step in c], (step, setup)
+
+    # The math run of the same model still downloads both sets and derives the DAPO eval set.
+    rec.commands.clear()
+    launcher.prepare(model_name="Qwen3.5-0.8B")
+    assert rec.commands == [
+        "mkdir -p /root/models /root/datasets",
+        "hf download Qwen/Qwen3.5-0.8B --local-dir /root/models/Qwen3.5-0.8B",
+        "hf download --repo-type dataset zhuzilin/dapo-math-17k --local-dir /root/datasets/dapo-math-17k",
+        "hf download --repo-type dataset zhuzilin/aime-2024 --local-dir /root/datasets/aime-2024",
+        "[ -f /root/datasets/aime-2024-dapo/aime-2024-dapo.jsonl ] || python3 tools/add_dapo_answer_instruction.py "
+        "--src /root/datasets/aime-2024/aime-2024.jsonl --dst /root/datasets/aime-2024-dapo/aime-2024-dapo.jsonl",
+    ]
+
+
+def test_math_run_has_no_agent_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+
+    submit = _train_submit(
+        launcher, rec, model_name="Qwen3.5-0.8B", recipe="two_step", head_ip="10.0.0.1", rollout_hosts="10.0.1.1"
+    )
+    for flag in (*_AGENT_ONLY_FLAGS, "--custom-generate-function-path"):
+        assert flag not in submit
+    assert (
+        "--prompt-data /root/datasets/dapo-math-17k/dapo-math-17k.jsonl --input-key prompt --label-key label "
+        "--apply-chat-template --apply-chat-template-kwargs '{\"enable_thinking\":false}' --rollout-shuffle "
+        "--rm-type dapo --reward-key score --eval-reward-key acc --num-rollout 2 "
+    ) in submit
+    assert "--rollout-max-response-len 4096 --rollout-max-prompt-len 4096 --rollout-temperature 1 " in submit
+
+    rec.commands.clear()
+    launcher.sglang(model_name="Qwen3.5-0.8B")
+    assert "-parser" not in rec.commands[0]
+
+
+def test_math_run_does_not_import_the_tito_tokenizer() -> None:
+    # The TITO registry loads sglang and torch; only --tito-model may pull them into the launcher's process.
+    probe = (
+        "import sys; from scripts.tpu import run_multislice_tpu_sync as launcher; "
+        "launcher.ScriptArgs({kwargs}); "
+        "print('miles.utils.chat_template_utils.tito_tokenizer' in sys.modules)"
+    )
+    for kwargs, loaded in (("", "False"), ("tito_model='qwen35'", "True")):
+        proc = subprocess.run(
+            [sys.executable, "-c", probe.format(kwargs=kwargs)], cwd=REPO_ROOT, capture_output=True, text=True
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip().splitlines()[-1] == loaded
+
+
+def test_sglang_serves_the_parsers_bound_to_tito_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from miles.utils.chat_template_utils import resolve_reasoning_and_tool_call_parser
+
+    launcher, rec = _load_launcher(monkeypatch)
+    reasoning_parser, tool_call_parser = resolve_reasoning_and_tool_call_parser("qwen35")
+    bound = f"--reasoning-parser {reasoning_parser} --tool-call-parser {tool_call_parser} "
+
+    # The flags of the train role are accepted as they are; four TP2 engines keep their device offsets.
+    launcher.sglang(**_AGENT_KWARGS, disable_radix_cache=False)
+    cmd = rec.commands[0]
+    assert cmd.count(bound) == 4
+    assert "--disable-radix-cache" not in cmd
+    for offset in (0, 2, 4, 6):
+        assert f"SGLANG_TPU_SHARED_SLICE={offset},8,127.0.0.1:30108" in cmd
+        assert f"--base-gpu-id {offset} " in cmd
+
+    # --tito-model alone is enough for this role; a parser --sglang-extra-args names is not repeated.
+    rec.commands.clear()
+    launcher.sglang(
+        model_name="Qwen3-4B", tp_size=8, tito_model="qwen3", sglang_extra_args="--tool-call-parser=qwen --foo"
+    )
+    cmd = rec.commands[0]
+    assert "--reasoning-parser qwen3 --tool-call-parser=qwen --foo --host" in cmd
+    assert cmd.count("--tool-call-parser") == 1
+
+    # A family that binds no parser adds none.
+    rec.commands.clear()
+    launcher.sglang(model_name="Qwen3-4B", tp_size=8, tito_model="default")
+    assert "-parser" not in rec.commands[0]
+
+    rec.commands.clear()
+    with pytest.raises(ValueError, match="tool-call-parser='qwen' disagrees .* tito_model='qwen35': 'qwen3_coder'"):
+        launcher.sglang(model_name="Qwen3.5-0.8B", tito_model="qwen35", sglang_extra_args="--tool-call-parser qwen")
+    with pytest.raises(ValueError, match="reasoning-parser='glm45' disagrees"):
+        launcher.sglang(model_name="Qwen3.5-0.8B", tito_model="qwen35", sglang_extra_args="--reasoning-parser glm45")
+    assert not rec.commands
+
+
+def test_agent_validation_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+
+    def without(*names: str) -> dict:
+        return {key: value for key, value in _AGENT_KWARGS.items() if key not in names}
+
+    with pytest.raises(ValueError, match="--custom-agent-function-path requires --use-session-server$"):
+        launcher.ScriptArgs(**without("use_session_server"))
+    with pytest.raises(ValueError, match="--custom-agent-function-path requires --agent-prompt-data, --tito-model$"):
+        launcher.ScriptArgs(**without("agent_prompt_data", "tito_model"))
+    with pytest.raises(ValueError, match="^--use-session-server requires --custom-agent-function-path$"):
+        launcher.ScriptArgs(use_session_server="v2")
+    with pytest.raises(ValueError, match="^--agent-prompt-data, --use-session-server requires"):
+        launcher.ScriptArgs(**without("custom_agent_function_path"))
+    with pytest.raises(ValueError, match="needs a reward: --custom-rm-path or --rm-type in --extra-args"):
+        launcher.ScriptArgs(**{**_AGENT_KWARGS, "extra_args": "--num-rollout 3"})
+    # Either reward flag, in the space or the equals form, as RewardModelConfig reads them.
+    for reward in (
+        "--rm-type dapo",
+        "--rm-type=dapo",
+        "--custom-rm-path my_agent.reward",
+        "--custom-rm-path=my_agent.reward",
+    ):
+        launcher.ScriptArgs(**{**_AGENT_KWARGS, "extra_args": f"--num-rollout 3 {reward} --rollout-shuffle"})
+    # A reward flag without a value is refused at launch, as argparse would refuse it in the job.
+    for bare in (
+        "--custom-rm-path",
+        "--rm-type",
+        "--custom-rm-path=",
+        "--custom-rm-path --num-rollout 3",
+        "--rm-type ''",
+    ):
+        flag = bare.split("=")[0].split()[0]
+        with pytest.raises(ValueError, match=f"^--extra-args {flag} needs a value: `{flag} V` or `{flag}=V`$"):
+            launcher.ScriptArgs(**{**_AGENT_KWARGS, "extra_args": bare})
+    with pytest.raises(ValueError, match="--tito-model 'qwen35-typo': expected one of"):
+        launcher.ScriptArgs(tito_model="qwen35-typo")
+    with pytest.raises(ValueError, match="--use-session-server 'v3': expected v1 or v2"):
+        launcher.ScriptArgs(**{**_AGENT_KWARGS, "use_session_server": "v3"})
+    for recipe in ("full", "epoch"):
+        with pytest.raises(ValueError, match=f"--recipe {recipe} evaluates on a single-turn math set"):
+            launcher.ScriptArgs(**{**_AGENT_KWARGS, "recipe": recipe})
+    # --tito-model alone configures engines; the train role would submit a math run and drop it.
+    with pytest.raises(ValueError, match="train: --tito-model requires --custom-agent-function-path"):
+        launcher.train(model_name="Qwen3.5-0.8B", head_ip="10.0.0.1", rollout_hosts="10.0.1.1", tito_model="qwen35")
+    assert not rec.commands

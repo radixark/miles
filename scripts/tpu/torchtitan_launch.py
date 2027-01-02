@@ -281,8 +281,8 @@ def _validate_engine_layout(args: ScriptArgs) -> None:
     # --sglang-ep-size == --rollout-num-gpus-per-engine (--engine-tp) == the trainer ranks (4)
 
 
-def _extra_args_int(extra_args: str, flag: str) -> int | None:
-    """The last value `flag` takes in `extra_args` (`--flag N` or `--flag=N`), as train.py's argparse reads it."""
+def _extra_args_value(extra_args: str, flag: str) -> str | None:
+    """The last value `flag` takes in `extra_args` (`--flag V` or `--flag=V`), as argparse reads it."""
     tokens = shlex.split(extra_args)
     value = None
     for i, token in enumerate(tokens):
@@ -290,6 +290,12 @@ def _extra_args_int(extra_args: str, flag: str) -> int | None:
             value = tokens[i + 1]
         elif token.startswith(f"{flag}="):
             value = token.split("=", 1)[1]
+    return value
+
+
+def _extra_args_int(extra_args: str, flag: str) -> int | None:
+    """The positive integer `flag` takes in `extra_args`, if it is there."""
+    value = _extra_args_value(extra_args, flag)
     if value is None:
         return None
     if int(value) <= 0:
@@ -589,16 +595,23 @@ def _sglang_server_command(args: ScriptArgs, model: TitanTpuModel, index: int) -
 
 
 def prepare_model_and_data(
-    args: ScriptArgs, model_commands: Sequence[str], dataset_commands: Sequence[str] = ()
+    args: ScriptArgs,
+    model_commands: Sequence[str],
+    dataset_commands: Sequence[str] = (),
+    *,
+    math_datasets: bool = True,
 ) -> None:
     """Make the checkpoint with `model_commands`, fetch the datasets, then derive any with `dataset_commands`.
 
-    Each command skips what is already there.
+    `math_datasets=False` stops after the checkpoint: a run that brings its own prompts needs neither
+    DAPO-Math-17k nor AIME. Each command skips what is already there.
     """
     U = args.create_backend()
     U.exec_command_cpu(f"mkdir -p {args.model_dir} {args.data_dir}")
     for command in model_commands:
         U.exec_command_cpu(command)
+    if not math_datasets:
+        return
     U.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
     U.hf_download_dataset("zhuzilin/aime-2024", data_dir=args.data_dir)
     for command in dataset_commands:
