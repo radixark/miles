@@ -154,6 +154,17 @@ def compute_numeric_versions_of_spans(spans: list[WeightVersionSpan]) -> list[in
     return [int(span.version) for span in spans if str(span.version).isdigit()]
 
 
+def select_reward_value(reward, reward_key: str | None):
+    """The ``reward_key`` entry of a dict reward, or the reward itself without a key.
+
+    An unscored sample, such as an aborted one, keeps its None reward under a key too, so consumers
+    see it exactly as they would without one.
+    """
+    if not reward_key or reward is None:
+        return reward
+    return reward[reward_key]
+
+
 @dataclass(frozen=True)
 class RewardSpec:
     """Per-sample spec of how the response is scored; intentionally decoupled from adapter routing."""
@@ -347,7 +358,7 @@ class Sample:
         return sample
 
     def get_reward_value(self, args) -> float:
-        return self.reward if not args.reward_key else self.reward[args.reward_key]
+        return select_reward_value(self.reward, args.reward_key)
 
     @property
     def effective_response_length(self):
