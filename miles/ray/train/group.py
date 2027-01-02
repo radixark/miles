@@ -566,6 +566,12 @@ class TrainerController:
             failed_cell_ids=list(output.failed_cell_ids),
         )
         if output.pending_weight_update:
+            if chosen_cell is None:
+                self._pending_weight_update_cell = None
+                self._pending_weight_update_event_payload = None
+                raise NonRetryableError(
+                    "pending_weight_update is not supported with partial-target multi-cell weight updates"
+                )
             self._pending_weight_update_cell = chosen_cell
             self._pending_weight_update_event_payload = event_payload
         else:
