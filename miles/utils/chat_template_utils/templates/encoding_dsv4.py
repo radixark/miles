@@ -53,9 +53,15 @@ def decode_dsml_to_arguments(tool_name: str, tool_args: dict[str, tuple[str, str
         Dict with "name" and "arguments" (JSON string) keys.
     """
 
+    def _reject_constant(raw: str):
+        raise ValueError(f"Invalid JSON constant: {raw}")
+
     def _decode_value(key: str, value: str, string: str):
         if string == "true":
             value = to_json(value)
+        else:
+            # Validate a single value, keeping the sampled spelling even for large numbers.
+            json.loads(value, parse_int=str, parse_float=str, parse_constant=_reject_constant)
         return f"{to_json(key)}: {value}"
 
     tool_args_json = (

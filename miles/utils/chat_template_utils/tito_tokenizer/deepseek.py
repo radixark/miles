@@ -270,33 +270,32 @@ class DeepSeekV4TITOTokenizer(TITOTokenizer):
         template_args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Reparse complete V4 turns and retain the recipe whitespace path for other formats."""
+        text = self.tokenizer.decode(completion_token_ids, skip_special_tokens=False)
         if template_args is not None and self.tool_call_parser == "deepseekv4":
             thinking_mode = "thinking" if deepseek.V4.render_thinking_enabled(template_args) else "chat"
-            completion_text = self.tokenizer.decode(completion_token_ids, skip_special_tokens=False)
             meta_info = choice.setdefault("meta_info", {})
             meta_info["miles_response_parser"] = "encoding_dsv4"
             try:
-                parsed = encoding_dsv4.parse_message_from_completion_text(completion_text, thinking_mode)
+                parsed = encoding_dsv4.parse_message_from_completion_text(text, thinking_mode)
                 tool_calls = [
                     {**upstream_call, "function": parsed_call["function"]}
                     for upstream_call, parsed_call in zip(
                         assistant_message.get("tool_calls") or [], parsed["tool_calls"], strict=True
                     )
                 ]
-            except (AssertionError, ValueError) as exc:
+            except (AssertionError, RecursionError, ValueError) as exc:
                 meta_info["miles_response_parse_error"] = str(exc)
-                return assistant_message
-            restored = {
-                **assistant_message,
-                "content": parsed["content"],
-                "reasoning_content": parsed["reasoning_content"] or None,
-            }
-            if tool_calls:
-                restored["tool_calls"] = tool_calls
-            choice["message"] = restored
-            return restored
+            else:
+                restored = {
+                    **assistant_message,
+                    "content": parsed["content"],
+                    "reasoning_content": parsed["reasoning_content"] or None,
+                }
+                if tool_calls:
+                    restored["tool_calls"] = tool_calls
+                choice["message"] = restored
+                return restored
 
-        text = self.tokenizer.decode(completion_token_ids, skip_special_tokens=False)
         whitespace = deepseek.stripped_content_whitespace(text, assistant_message.get("content") or "")
         if not whitespace:
             return assistant_message

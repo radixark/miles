@@ -855,6 +855,25 @@ class TestDeepSeekV4CompletionPostprocess:
         assert choice["meta_info"]["miles_response_parser"] == "encoding_dsv4"
         assert error in choice["meta_info"]["miles_response_parse_error"]
 
+    def test_truncated_turn_keeps_stripped_whitespace_in_session_only(self, tmp_path):
+        upstream = {"role": "assistant", "content": "Hi", "reasoning_content": "r"}
+        choice, stored = self._postprocess(self._tito(tmp_path), "r</think>\n\nHi", upstream)
+
+        assert "missing EOS token" in choice["meta_info"]["miles_response_parse_error"]
+        assert choice["message"] is upstream
+        assert stored == {**upstream, "content_leading_whitespace": "\n\n"}
+
+    @pytest.mark.parametrize("value", ["Paris", "NaN"])
+    def test_invalid_tool_argument_keeps_upstream_function(self, tmp_path, value):
+        block = _DSV4_TOOL_CALL_BLOCK.replace('string="true">Paris', f'string="false">{value}')
+        call = {"id": "call_0", "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'}}
+        upstream = {"role": "assistant", "content": "", "tool_calls": [call]}
+        choice, stored = self._postprocess(self._tito(tmp_path), f"r</think>{block}{_DSV4_EOS}", upstream)
+
+        assert stored is upstream
+        assert choice["message"] is upstream
+        assert "miles_response_parse_error" in choice["meta_info"]
+
     def test_v41_keeps_sglang_message(self, tmp_path):
         tito = self._tito(tmp_path, DeepSeekV41TITOTokenizer)
         upstream = {"role": "assistant", "content": "Hi", "reasoning_content": "r", "tool_calls": None}
