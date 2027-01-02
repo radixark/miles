@@ -72,7 +72,8 @@ class _RecordingHandle:
 
 
 class TestConnectRolloutEnginesFromDistributed:
-    def test_group_init_starts_all_engines_before_local_join_with_heterogeneous_offsets(self) -> None:
+    @pytest.mark.parametrize("address,host", [("10.0.0.1", "10.0.0.1"), ("2001:db8::1", "[2001:db8::1]")])
+    def test_group_init_starts_all_engines_before_local_join_with_heterogeneous_offsets(self, address, host) -> None:
         """Every engine is asked to join, at its own rank offset, before rank zero blocks on the handshake."""
         started = threading.Semaphore(0)
         release = threading.Event()
@@ -89,7 +90,7 @@ class TestConnectRolloutEnginesFromDistributed:
             patch(f"{_BROADCAST_MODULE}.ray") as ray_mock,
             patch(f"{_BROADCAST_MODULE}.init_process_group", side_effect=join) as init_process_group,
         ):
-            ray_mock._private.services.get_node_ip_address.return_value = "10.0.0.1"
+            ray_mock._private.services.get_node_ip_address.return_value = address
             result = connect_rollout_engines_from_distributed(
                 "miles-pp_0",
                 engines,
@@ -99,13 +100,13 @@ class TestConnectRolloutEnginesFromDistributed:
         assert result is group
         master_port = engines[0].calls[0][1][1]
         assert [engine.calls for engine in engines] == [
-            [("init_weights_update_group", ("10.0.0.1", master_port, 1, 8, "miles-pp_0"), {"backend": "nccl"})],
-            [("init_weights_update_group", ("10.0.0.1", master_port, 3, 8, "miles-pp_0"), {"backend": "nccl"})],
-            [("init_weights_update_group", ("10.0.0.1", master_port, 7, 8, "miles-pp_0"), {"backend": "nccl"})],
+            [("init_weights_update_group", (address, master_port, 1, 8, "miles-pp_0"), {"backend": "nccl"})],
+            [("init_weights_update_group", (address, master_port, 3, 8, "miles-pp_0"), {"backend": "nccl"})],
+            [("init_weights_update_group", (address, master_port, 7, 8, "miles-pp_0"), {"backend": "nccl"})],
         ]
         assert init_process_group.call_args.kwargs == {
             "backend": "nccl",
-            "init_method": f"tcp://10.0.0.1:{master_port}",
+            "init_method": f"tcp://{host}:{master_port}",
             "world_size": 8,
             "rank": 0,
             "group_name": "miles-pp_0",
