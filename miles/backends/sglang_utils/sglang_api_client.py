@@ -37,10 +37,12 @@ def resolve_admin_api_key(flag: str | None) -> str | None:
 
 
 def _compute_headers(api_key: str | None) -> dict[str, str]:
-    return {
+    headers = {
         "Content-Type": "application/json; charset=utf-8",
-        "Authorization": f"Bearer {api_key}",
     }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
 
 
 async def probe_server_healthy(server_url: str, api_key: str | None, timeout: float | httpx.Timeout = 5.0) -> bool:

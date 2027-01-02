@@ -675,7 +675,6 @@ class TestLoadLoraAdapterFromTensors:
                     },
                     "headers": {
                         "Content-Type": "application/json; charset=utf-8",
-                        "Authorization": "Bearer None",
                     },
                 },
             )
@@ -947,3 +946,8 @@ class TestWorkerTypeInfer:
         """A mode miles does not know must fail closed instead of being served as regular."""
         with pytest.raises(ValueError):
             WorkerType.from_server_info({"disaggregation_mode": "something_new"})
+
+
+@pytest.mark.parametrize("key", [None, ""])
+def test_no_authorization_header_without_key(key):
+    assert sglang_api_client._compute_headers(key) == {"Content-Type": "application/json; charset=utf-8"}
