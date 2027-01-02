@@ -131,7 +131,7 @@ The hook registers these command-line arguments from `MisConfig`:
 - `tis_mode`: Mode for IS. Allowed mode: **truncate**, **clip**, **mask**.
 - `tis_lower_bound`, `tis_upper_bound`: Bounds for IS weights.
 - `tis_level`: Allowed levels: **token**, **sequence**, **geometric**. See explanations below.
-- `tis_batch_normalize`: Normalize IS weights to mean=1.0 across batch
+- `tis_batch_normalize`: Normalize IS weights to mean=1.0 within each micro-batch on each DP rank, not across the whole training step. With **sequence** or **geometric** level, a sequence alone in its micro-batch is normalized to weight 1.0, so IS has no effect on it.
 
 
 `use_rs`: Enable rejection sampling. When choosing to use rejection sampling, the tokens/sequences with an IS weight out of threshold will be directly masked. Those rejected tokens/sequences will not be considered for loss averaging.

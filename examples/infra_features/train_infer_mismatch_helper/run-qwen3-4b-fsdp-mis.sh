@@ -140,7 +140,7 @@ CUSTOM_ARGS=(
    # Per-token veto threshold. If any token ratio < this, zero the entire sequence weight, the sequences won't have gradient
    # Note: float number must be written with dot e.g. 1.0e-4, not 1e-4
    --rs-veto-threshold 1.0e-4
-   # Batch normalization: normalize IS weights to mean=1.0 across entire batch
+   # Batch normalization: normalize IS weights to mean=1.0 within each micro-batch on each DP rank
    # This reduces variance in gradient updates
    --tis-batch-normalize
    --custom-tis-function-path examples.infra_features.train_infer_mismatch_helper.mis.compute_mis_weights_fsdp
