@@ -16,7 +16,7 @@ from miles.utils.seqlen_balancing import (
     first_fit_decreasing_pack,
     get_seqlen_balanced_partitions,
 )
-from miles.utils.trie.pack import build_trie, pack_trie_bins
+from miles.utils.trie.pack import pack_trie_schedule, trie_token_count
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +102,41 @@ def rows_left_out(
     return set(sorted(without_gradient, key=lambda row: (lengths[row], row))[num_kept - num_trained :])
 
 
+def _expand_trie_bins_by_splitting(
+    bins: list[list[int]],
+    weights: list[int],
+    target_count: int,
+    lengths: list[int],
+    trie_tokens: Sequence[Sequence[int]],
+) -> None:
+    """Grow trie bins in place to ``target_count`` by cutting along DFS prefix order.
+
+    A contiguous cut in DFS order keeps sibling subtrees together instead of alternating
+    samples from the same prompt into both halves.
+    """
+    while len(bins) < target_count:
+        candidates = [(weights[idx], idx) for idx, batch in enumerate(bins) if len(batch) > 1]
+        if not candidates:
+            break
+        _, idx = max(candidates)
+        batch = bins[idx]
+        total = sum(lengths[i] for i in batch)
+        best_cut = 1
+        best_diff = total
+        prefix_sum = 0
+        for cut in range(1, len(batch)):
+            prefix_sum += lengths[batch[cut - 1]]
+            diff = abs(total - 2 * prefix_sum)
+            if diff < best_diff:
+                best_diff = diff
+                best_cut = cut
+        left, right = batch[:best_cut], batch[best_cut:]
+        bins[idx] = left
+        bins.append(right)
+        weights[idx] = trie_token_count([trie_tokens[i] for i in left])
+        weights.append(trie_token_count([trie_tokens[i] for i in right]))
+
+
 def _pack_dynamic_batches(
     lengths: list[int],
     *,
@@ -122,9 +157,20 @@ def _pack_dynamic_batches(
                 f"(--max-tokens-per-gpu={max_tokens}, padding multiple={pad_multiple})"
             )
         trie_tokens = [tokens[i] for i in rows]
-        tries = pack_trie_bins(trie_tokens, width)
-        bins = [list(packed.tags) for packed in tries]
-    elif workloads is not None:
+        scheduled = pack_trie_schedule(trie_tokens, width)
+        bins = [tags for tags, _ in scheduled]
+        weights: list[int] = [num_tokens for _, num_tokens in scheduled]
+        target = max((len(bins) + align_to - 1) // align_to * align_to, align_to)
+        if target != len(bins):
+            _expand_trie_bins_by_splitting(bins, weights, target, lengths, trie_tokens)
+            assert (
+                len(bins) == target
+            ), f"{len(lengths)} rows cannot fill {target} micro-batches after maximal splitting"
+        bins = [sorted(batch) for batch in bins]
+        logger.info(f"Trie packing: {sum(lengths)} tokens -> {sum(weights)} distinct tokens in {len(bins)} rows")
+        return bins, weights
+
+    if workloads is not None:
         # FLOPs balancing estimates the bin count without enforcing a per-bin token cap.
         count = max(1, (sum(lengths) + max_tokens - 1) // max_tokens)
         if count >= len(lengths):
@@ -139,20 +185,8 @@ def _pack_dynamic_batches(
         expand_bins_by_splitting(bins, target, lengths)
         assert len(bins) == target, f"{len(lengths)} rows cannot fill {target} micro-batches after maximal splitting"
 
-    if tokens is not None:
-        # Splitting loses sharing between the halves. Only rebuild the affected tries.
-        sizes = {packed.tags: packed.trie.num_tokens for packed in tries}
-        weights = []
-        for batch in bins:
-            tags = tuple(batch)
-            if tags not in sizes:
-                sizes[tags] = build_trie([trie_tokens[i] for i in batch]).trie.num_tokens
-            weights.append(sizes[tags])
-        logger.info(f"Trie packing: {sum(lengths)} tokens -> {sum(weights)} distinct tokens in {len(bins)} rows")
-    else:
-        costs = workloads if workloads is not None else lengths
-        weights = [sum(costs[i] for i in batch) for batch in bins]
-    return bins, weights
+    costs = workloads if workloads is not None else lengths
+    return bins, [sum(costs[i] for i in batch) for batch in bins]
 
 
 def build_dp_schedule(

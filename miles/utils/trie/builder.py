@@ -14,14 +14,22 @@ def _common_prefix_end(
     end: int,
 ) -> int:
     """First position in ``[start, end)`` where the sequences differ, else ``end``."""
-    # Whole-slice equality is a single C-level tuple compare, an order of
-    # magnitude cheaper per token than a Python loop, and sequences that share a
-    # long prompt agree over the whole run far more often than they diverge.
-    if seq_a[start:end] == seq_b[start:end]:
-        return end
-    for position in range(start, end):
-        if seq_a[position] != seq_b[position]:
-            return position
+    # Fixed-size C-level tuple slice compares stay L1-friendly on 100k+ sequences
+    # and binary-search only the single chunk where they diverge.
+    chunk_size = 4096
+    pos = start
+    while pos < end:
+        chunk_end = min(pos + chunk_size, end)
+        if seq_a[pos:chunk_end] != seq_b[pos:chunk_end]:
+            lo, hi = pos, chunk_end
+            while lo + 1 < hi:
+                mid = (lo + hi) // 2
+                if seq_a[lo:mid] == seq_b[lo:mid]:
+                    lo = mid
+                else:
+                    hi = mid
+            return lo
+        pos = chunk_end
     return end
 
 
@@ -131,6 +139,66 @@ class TokenTrieBuilder:
                 terminals=[(token_seq_entry, len(token_seq))],
             )
         self._tags.append(tag)
+
+    def _subtree_max_lengths(self) -> dict[int, int]:
+        postorder: list[_TrieNode] = []
+        pending = [self._root]
+        while pending:
+            node = pending.pop()
+            postorder.append(node)
+            pending.extend(node.children.values())
+        max_length_by_node_id: dict[int, int] = {}
+        for node in reversed(postorder):
+            max_length = max((end for _, end in node.terminals), default=0)
+            for child in node.children.values():
+                child_max = max_length_by_node_id[id(child)]
+                if child_max > max_length:
+                    max_length = child_max
+            max_length_by_node_id[id(node)] = max_length
+        return max_length_by_node_id
+
+    def _collect_dfs_tags(self, start_node: _TrieNode, max_length_by_node_id: dict[int, int]) -> list[int]:
+        tags: list[int] = []
+        pending = [start_node]
+        while pending:
+            node = pending.pop()
+            if node.terminals:
+                for entry, _ in sorted(node.terminals, key=lambda terminal: terminal[1], reverse=True):
+                    tags.append(self._tags[entry])
+            if node.children:
+                ordered_children = sorted(
+                    node.children.values(),
+                    key=lambda child: max_length_by_node_id[id(child)],
+                    reverse=True,
+                )
+                pending.extend(reversed(ordered_children))
+        return tags
+
+    def dfs_tags(self) -> list[int]:
+        """Inserted tags in depth-first prefix order (longest-leaf child subtrees first)."""
+        return self._collect_dfs_tags(self._root, self._subtree_max_lengths())
+
+    def prefix_order(self) -> list[int]:
+        """Sample tags grouped by shared prefixes and ordered by longest sample descending.
+
+        A branch only forms a sticky group once its shared prefix is at least 5% of its longest
+        sample, so incidental chat-template or first-token overlaps do not pull short samples
+        ahead of long ones and degrade bin packing.
+        """
+        max_length_by_node_id = self._subtree_max_lengths()
+        units: list[tuple[int, list[int]]] = []
+        pending = [self._root]
+        while pending:
+            node = pending.pop()
+            node_max = max_length_by_node_id[id(node)]
+            if node is not self._root and node.end * 20 >= node_max:
+                units.append((node_max, self._collect_dfs_tags(node, max_length_by_node_id)))
+            else:
+                for entry, end in node.terminals:
+                    units.append((end, [self._tags[entry]]))
+                pending.extend(reversed(node.children.values()))
+        units.sort(key=lambda unit: unit[0], reverse=True)
+        return [tag for _, tags in units for tag in tags]
 
     def flatten(self) -> TriePackedSequences:
         """Flatten depth-first, recording each sequence's tag, the segment holding its last token and its length,

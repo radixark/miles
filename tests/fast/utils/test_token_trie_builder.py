@@ -9,6 +9,7 @@ import pytest
 
 from miles.utils.trie.builder import TokenTrieBuilder, _common_prefix_end
 from miles.utils.trie.compressed import CompressedTrieSegment, TriePackedSequences
+from miles.utils.trie.pack import pack_trie_bins, pack_trie_schedule, trie_token_count
 
 
 def _read_back(packed: TriePackedSequences) -> list[tuple[int, ...]]:
@@ -203,3 +204,74 @@ def test_common_prefix_end_finds_the_first_difference():
         expected = next((position for position in range(start, end) if seq_a[position] != seq_b[position]), end)
 
         assert _common_prefix_end(seq_a, seq_b, start, end) == expected
+
+
+@pytest.mark.parametrize("diff_pos", [0, 17, 4095, 4096, 4097, 8192, 10000])
+def test_common_prefix_end_handles_multi_chunk_sequences(diff_pos):
+    base = tuple(range(10000))
+    other = base if diff_pos == 10000 else base[:diff_pos] + (-1,) + base[diff_pos + 1 :]
+    assert _common_prefix_end(base, other, 0, len(base)) == diff_pos
+    assert _common_prefix_end(base, other, min(diff_pos, 100), len(base)) == diff_pos
+
+
+def test_pack_trie_bins_keeps_interleaved_grpo_prompts_together():
+    """Equal-length prompts whose response lengths interleave must stay grouped rather than
+    filling the first bin with one sample from each prompt."""
+    rng = random.Random(7)
+    seqs = []
+    for _ in range(16):
+        prompt = [rng.randrange(1, 50000) for _ in range(512)]
+        for _ in range(8):
+            seqs.append(prompt + [rng.randrange(1, 50000) for _ in range(rng.randrange(128, 384))])
+
+    bins = pack_trie_bins(seqs, max_bin_width=8192)
+    distinct_tokens = sum(packed.trie.num_tokens for packed in bins)
+    raw_tokens = sum(len(seq) for seq in seqs)
+
+    assert len(bins) <= 6
+    assert distinct_tokens < int(raw_tokens * 0.55)
+
+
+def test_pack_trie_bins_prefers_sharing_bin_over_tighter_unshared_bin():
+    """When two bins both fit a sample, pick the one that adds fewer tokens rather than the tighter non-sharing one."""
+    # Bin 0 gets unshared B (90); Bin 1 gets A1 (40 shared + 40 tail = 80; 90 + 80 > 160 so separate bin).
+    # Sample A2 (40 shared + 25 tail = 65) fits in both: Bin 0 has rem=5 (cost=65), Bin 1 has rem=55 (cost=25).
+    prompt_a = list(range(1, 41))
+    sample_a1 = prompt_a + list(range(100, 140))  # len 80
+    sample_b = list(range(500, 590))  # len 90
+    sample_a2 = prompt_a + list(range(200, 225))  # len 65, shares 40 with A
+
+    bins = pack_trie_bins([sample_a1, sample_b, sample_a2], max_bin_width=160)
+
+    assert len(bins) == 2
+    assert sorted(packed.tags for packed in bins) == [(0, 2), (1,)]
+
+
+def test_prefix_order_does_not_regress_ffd_on_short_shared_header():
+    """An incidental short header shared across bimodal lengths must not pull short samples ahead of long ones."""
+    rng = random.Random(33)
+    header = list(range(1, 16))
+    seqs = [header + [rng.randrange(1, 10)] + [rng.randrange(100, 50000) for _ in range(210)] for _ in range(6)] + [
+        header + [rng.randrange(1, 10)] + [rng.randrange(100, 50000) for _ in range(100)] for _ in range(12)
+    ]
+
+    bins = pack_trie_bins(seqs, max_bin_width=340)
+    assert len(bins) == 8
+
+
+def test_pack_trie_schedule_matches_pack_trie_bins():
+    rng = random.Random(11)
+    seqs = []
+    for _ in range(6):
+        prompt = [rng.randrange(1, 1000) for _ in range(64)]
+        for _ in range(4):
+            seqs.append(prompt + [rng.randrange(1, 1000) for _ in range(rng.randrange(16, 48))])
+
+    packed = pack_trie_bins(seqs, max_bin_width=512)
+    scheduled = pack_trie_schedule(seqs, max_bin_width=512)
+
+    assert len(scheduled) == len(packed)
+    for (dfs_tags, num_tokens), bin_packed in zip(scheduled, packed, strict=True):
+        assert tuple(sorted(dfs_tags)) == bin_packed.tags
+        assert num_tokens == bin_packed.trie.num_tokens
+        assert trie_token_count([seqs[i] for i in dfs_tags]) == num_tokens
