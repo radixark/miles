@@ -16,6 +16,7 @@ import torch.distributed as dist
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase, WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
+from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_dtypes import read_checkpoint_dtypes
 from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import (
     iter_checkpoint_tower_units,
 )
@@ -37,6 +38,23 @@ class MegatronHfWeightIteratorBase(HfWeightIteratorBase):
             and self.quantization_config["quant_method"] == "compressed-tensors"
             else None
         )
+        # disk-delta patches the checkpoint's bytes; the other transfers send each weight in the trainer's dtype
+        self._checkpoint_dtypes = (
+            read_checkpoint_dtypes(self.args.hf_checkpoint)
+            if self.args.update_weight_transfer_mode == "disk-delta"
+            else {}
+        )
+
+    def iter_hf_weights(self, weights, **kwargs):
+        for bucket in super().iter_hf_weights(weights, **kwargs):
+            bucket[:] = [(name, self._to_checkpoint_dtype(name, tensor)) for name, tensor in bucket]
+            yield bucket
+
+    def _to_checkpoint_dtype(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        # quantized weights are not plain floats: the quantizer already writes the checkpoint's layout
+        if tensor.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            return tensor
+        return tensor.to(self._checkpoint_dtypes.get(name, tensor.dtype))
 
     def _hf_atomic_update_groups(self):
         return get_hf_atomic_update_groups(self.model_name, q_lora_rank=self.args.backend.q_lora_rank)

@@ -1,12 +1,8 @@
 import functools
-import glob
-import json
-import os
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 
-import safetensors
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
@@ -16,6 +12,7 @@ from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.torchtitan_utils import lora_names
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
+from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_dtypes import read_checkpoint_dtypes
 from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import (
     checkpoint_tower_names,
     has_checkpoint_towers,
@@ -32,7 +29,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._engine_dtypes = _checkpoint_dtypes(self.args.hf_checkpoint)
+        self._engine_dtypes = read_checkpoint_dtypes(self.args.hf_checkpoint)
         hf_config = load_hf_config(self.args.hf_checkpoint)
         text_config = (
             getattr(hf_config, "text_config", None)
@@ -412,29 +409,3 @@ class _StageLayout:
             dist.broadcast(tensor, src=holders[0], group=self.broadcast_group)
             yield name, tensor
             del tensor
-
-
-_SAFETENSORS_DTYPES = {
-    "BF16": torch.bfloat16,
-    "F16": torch.float16,
-    "F32": torch.float32,
-    "F64": torch.float64,
-}
-
-
-def _checkpoint_dtypes(hf_checkpoint: str) -> dict[str, torch.dtype]:
-    index_path = os.path.join(hf_checkpoint, "model.safetensors.index.json")
-    if os.path.isfile(index_path):
-        with open(index_path) as f:
-            shards = sorted(set(json.load(f)["weight_map"].values()))
-    else:
-        shards = sorted(os.path.basename(p) for p in glob.glob(os.path.join(hf_checkpoint, "*.safetensors")))
-
-    dtypes: dict[str, torch.dtype] = {}
-    for shard in shards:
-        with safetensors.safe_open(os.path.join(hf_checkpoint, shard), framework="pt") as handle:
-            for name in handle.keys():
-                dtype = _SAFETENSORS_DTYPES.get(handle.get_slice(name).get_dtype())
-                if dtype is not None:
-                    dtypes[name] = dtype
-    return dtypes
