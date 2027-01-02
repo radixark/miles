@@ -408,7 +408,12 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         self.optimizer.zero_grad(set_to_none=True)
 
     def _apply_step(self) -> StepMetrics:
-        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.backend.clip_grad).full_tensor()
+        clip_grad = self.args.backend.clip_grad
+        if clip_grad > 0:
+            grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), clip_grad)
+        else:  # Megatron's convention: a limit of 0 or below disables clipping.
+            grad_norm = torch.nn.utils.get_total_norm(p.grad for p in self.model.parameters() if p.grad is not None)
+        grad_norm = grad_norm.full_tensor()
         self.optimizer.step()
         self.lr_scheduler.step()
         return StepMetrics(
