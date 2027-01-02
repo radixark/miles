@@ -293,6 +293,7 @@
        "examples/on-policy-distillation/qwen3-5-35b-selfdistill",
        "examples/ppo",
        "examples/retool-v2",
+       "examples/robot-use",
        "examples/swe-agent-harbor-docker",
        "examples/tpu",
        "examples/text-to-sql"

@@ -90,6 +90,9 @@ def iter_py_launch_scripts() -> list[PyLaunchScript]:
     paths = sorted(
         [
             *(REPO_ROOT / "scripts").rglob("run_*.py"),
+            REPO_ROOT / "examples/robot_use/run_robot_use_pyrua_coder.py",
+            REPO_ROOT / "examples/robot_use/run_robot_use_zap.py",
+            REPO_ROOT / "examples/robot_use/run_robot_use_pear.py",
             REPO_ROOT / "examples/multi_lora/serve_qwen3_30b_a3b_tinker.py",
             REPO_ROOT / "examples/experimental/beam_swe/run_beam_swe.py",
             REPO_ROOT / "examples/geo3k_vlm/run_geo3k_qwen3_8_27b.py",

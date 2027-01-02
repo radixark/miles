@@ -1,0 +1,11 @@
+{
+  "env": {
+    "suite": [
+      "libero_goal",
+      "libero_spatial",
+      "libero_object"
+    ],
+    "task_id": "0-9",
+    "trial_id": "0-39"
+  }
+}
