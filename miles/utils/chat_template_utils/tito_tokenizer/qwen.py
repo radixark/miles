@@ -53,6 +53,7 @@ class Qwen3TITOTokenizer(TITOTokenizer):
         self._newline_id: int = nl_ids[0]
         self._im_end_id: int = tokenizer.convert_tokens_to_ids("<|im_end|>")
         self.trailing_token_ids = frozenset({self._newline_id})
+        self.end_of_turn_id = self._im_end_id
 
     def merge_tokens(
         self,
