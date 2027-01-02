@@ -21,7 +21,7 @@ def _normalize_text(text: str) -> str:
 
 # Match keywords case-insensitively, but require a standalone capital for the choice.
 _LETTER = r"\(?([A-Z])\)?(?![A-Za-z0-9])"
-_FILLER = r"(?:(?!(?:not|never|no)\b)[a-z]+\s+)?"
+_FILLER = r"(?:(?!(?:not|never|no|neither)\b)[a-z]+\s+)?"
 # "Answer A is wrong" mentions an option. "The answer is A" and "I choose A"
 # commit to one, and either can correct the other later in the response.
 _ANSWER_PREFIX = r"(?i:answer(?=\s+is\b|\s*[:\-]|[ \t]*\n)|my choice|correct option)\b\s*(?i:is\b)?\s*[:\-]?\s*"
@@ -35,12 +35,17 @@ _LETTER_PATTERNS = [
     r"^(?i:option|choice|answer)\s+" + _LETTER + r"(?=[.!]\s|\s+(?i:because|since)\b)",
     r"(?:[,:]\s*|\b(?i:therefore|thus|so)\s+)(?i:option|choice|answer)\s+" + _LETTER + r"[.!]?$",
 ]
-_STANDALONE_CHOICE = r"(?:(?i:option|choice)\s+)?" + _LETTER + r"[.!]?"
-_ANSWER_LINE = r"(?i:(?:the\s+)?(?:final\s+)?answer\b(?:\s+is\b)?)\s*[:\-]?\s*" + _STANDALONE_CHOICE
+_CHOICE = r"(?:(?i:option|choice)\s+)?" + _LETTER
+_STANDALONE_CHOICE = _CHOICE + r"[.!]?"
+_ANSWER_HEADING = r"(?i:(?:the\s+)?(?:final\s+)?answer\b(?:\s+is\b)?)\s*[:\-]?\s*"
+_ANSWER_LINE = _ANSWER_HEADING + _STANDALONE_CHOICE
+# Require a complete list. In "Answer: A, A = 1, B = 2" the assignments explain a single choice.
+_LIST_SEPARATOR = r"(?:\s*[,/]\s*(?:(?i:or|and)\s+)?|\s+(?i:or|and|nor)\s+)"
+_CHOICE_LIST = rf"(?:{_ANSWER_HEADING})?{_CHOICE}(?:{_LIST_SEPARATOR}{_CHOICE})+[.!]?"
 # Read the label before stripping markup. A value can itself contain nested
 # LaTeX or assignments such as \boxed{\text{D: A = 1, B = 2}}.
 _BOXED_LABEL = r"(?:\${1,2}|\\\[)?\s*\\boxed\{(?:\\text\{)?\(?([A-Z])\)?:\s+\S.*\}"
-_ALTERNATIVE = re.compile(r"\s+(?i:or|and)\s+(?:(?i:option|choice)\s+)?" + _LETTER)
+_ALTERNATIVE = re.compile(r"(?:\s+(?i:or|and|nor)\s+|\s*/\s*)" + _CHOICE)
 # An option label at the start of the answer, e.g. "C. 42 eV" or "(C) 42 eV" inside a box.
 # The text after it must not be another option label, so "(A) (B) (C) (D)" is not a commitment.
 _LEADING_LABEL = r"\s*\(?([A-Z])(?:[.:]|\))\s+(?!\(?[A-Z](?:[.:)\s]|$))\S.*"
@@ -48,7 +53,9 @@ _LEADING_LABEL = r"\s*\(?([A-Z])(?:[.:]|\))\s+(?!\(?[A-Z](?:[.:)\s]|$))\S.*"
 _TRAILING_LETTER = r"(?:^|[^\w(])\(?([A-Z])\)?[.!]?\s*$"
 # Exclude lists, negations and incidental option mentions from the trailing-letter fallback.
 _NOT_COMMITTED_TAIL = (
-    r"(?:\b[A-Z]\)?\s*(?:[,./;]|\bor\b|\band\b)?|(?i:\b(?:not|never|no|option|choice|answer)))\s*\(?$"
+    r"(?:\b[A-Z]\)?\s*(?:[,./;]|\b(?i:or|and|nor)\b)?"
+    r"|(?i:\b(?:not|never|no|neither|nor|option|choice|answer|except"
+    r"|rule[ds]?\s+out|reject(?:ed|s)?|eliminate[ds]?|exclude[ds]?|not\s+(?:choose|pick|select))))\s*\(?$"
 )
 
 
@@ -76,6 +83,8 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
     match = re.fullmatch(_STANDALONE_CHOICE, last_line) or re.fullmatch(_ANSWER_LINE, last_line)
     if match and match.group(1) in valid_letters:
         return match.group(1)
+    if re.fullmatch(_CHOICE_LIST, last_line):
+        return None
 
     final_line = visible.rstrip(" \t\r\n$").rsplit("\n", 1)[-1].strip()
     match = re.fullmatch(_BOXED_LABEL, final_line)

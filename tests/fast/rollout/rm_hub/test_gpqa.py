@@ -251,6 +251,14 @@ class TestExtractLetterFromResponse:
             ("\\boxed{C}\nActually, the final answer is D.", "D"),
             ("The answer is not option C.", None),
             ("The answer is A or B.", None),
+            ("The answer is (A)/(B).", None),
+            ("Final answer: A, B, or C.", None),
+            ("I choose B. The answer is neither A nor C.", "B"),
+            ("The answer is A, not B.", "A"),
+            ("The answer is: A, A = 1, B = 2", "A"),
+            ("The answer is B, I am sure.", "B"),
+            ("Answer: A/B.\nActually, the answer is C.", "C"),
+            ("I ruled out A. Therefore, B.", "B"),
             ("I choose option C. The final answer is B.", "B"),
             ("\\[\\boxed{B}\\]", "B"),
             ("The answer is \\(\\boxed{B}\\)", "B"),
@@ -323,6 +331,23 @@ class TestComputeGpqaReward:
             compute_gpqa_reward("The product depends on which hydride shifts; both pathways look plausible.", label)
             == 0.0
         )
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            "I rule out A.",
+            "We ruled out (B).",
+            "I reject C.",
+            "We can eliminate D.",
+            "I did not choose A.",
+            "Answer: A/B.",
+            "I choose C.\nThe answer is: A, B.",
+            "The answer is A, B, or C.",
+            "The answer is neither A nor B.",
+        ],
+    )
+    def test_eliminations_and_lists_earn_no_reward(self, response):
+        assert all(compute_gpqa_reward(response, label) == 0.0 for label in "ABCD")
 
     @pytest.mark.parametrize(
         "response,label,metadata,expected",
