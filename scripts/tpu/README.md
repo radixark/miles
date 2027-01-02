@@ -223,8 +223,9 @@ Operational notes for multi-slice runs:
   onto any trainer worker node, not only host `0`. Point `--data-dir` (and pre-staged `--model-dir`)
   to shared storage mounted on every trainer host.
 - **Presets, recipes & overrides:** Supported `--model-name` presets are `Qwen3-4B`, `Qwen3.5-0.8B`,
-  and `Qwen3.5-35B-A3B`; add `--fully-async` to submit `train_async.py`, `--recipe epoch` for one
-  pass over `dapo-math-17k` (`--num-epoch 1`, matching the single-host Qwen3-4B ICI recipe), and
+  and `Qwen3.5-35B-A3B`; add `--fully-async` or `--async-train` (one-step async, without
+  `--fully-async`) to submit `train_async.py`, `--recipe epoch` for one pass over `dapo-math-17k`
+  (`--num-epoch 1`, matching the single-host Qwen3-4B ICI recipe), and
   `--max-running-requests` / `--disable-radix-cache` (`--no-disable-radix-cache`) /
   `--sglang-extra-args` to tune `sglang.launch_server`. `Qwen3.5-*` presets enable
   `--disable-radix-cache` by default so SGLang's 5x RadixCache Mamba/GDN slot reservation does not

@@ -15,10 +15,10 @@ Roles (run one command per host role; export the same `SGLANG_ADMIN_API_KEY` on 
     with `MILES_RAY_NODE_RANK`, and blocks.
   * `train`: run on trainer head host (rank 0); starts Ray (or uses `MILES_SCRIPT_EXTERNAL_RAY=1`),
     waits for all trainer hosts' devices when `--num-nodes > 1`, and submits `train.py` (or
-    `train_async.py` with `--fully-async`). Note: when `MILES_SCRIPT_EXTERNAL_RAY=1`, `InfoActor` reads
-    `MILES_RAY_NODE_RANK` from each node's already-running raylet process, so every trainer host must
-    export `MILES_RAY_NODE_RANK=<0..num_nodes-1>` (matching `--trainer-hosts` order, head = `0`) before
-    `ray start`.
+    `train_async.py` with `--async-train` / `--fully-async`). Note: when `MILES_SCRIPT_EXTERNAL_RAY=1`,
+    `InfoActor` reads `MILES_RAY_NODE_RANK` from each node's already-running raylet process, so every
+    trainer host must export `MILES_RAY_NODE_RANK=<0..num_nodes-1>` (matching `--trainer-hosts` order,
+    head = `0`) before `ray start`.
 
 Args:
   --model-name: Qwen3-4B, Qwen3.5-0.8B, or Qwen3.5-35B-A3B; also the checkpoint directory under
@@ -52,6 +52,8 @@ Args:
   --rollout-fp8 / --train-fp8 / --titan-fp8-recipe: online channelwise W8A8 FP8 on rollout and/or
     trainer (rollout_fp8 defaults to True for Qwen3.5-35B-A3B, False for dense models).
   --fully-async: launch `train_async.py` with `--fully-async`.
+  --async-train: launch `train_async.py` without `--fully-async` (samples are one weight update old;
+    log-probs are recomputed by the current actor unless `--extra-args "--use-rollout-logprobs"`).
   --routing-replay: enable MoE rollout routing replay (`--enable-return-routed-experts` /
     `--use-rollout-routing-replay`).
   --optimizer-cpu-offload: offload optimizer state to host RAM (`--optimizer-cpu-offload`). Combine
@@ -300,6 +302,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     train_fp8: bool = False
     titan_fp8_recipe: TitanFp8Recipe | None = None
     fully_async: bool = False
+    async_train: bool = False
     routing_replay: bool = False
     optimizer_cpu_offload: bool = False
     weight_transfer_protocol: WeightTransferProtocol = "tpu-sync"
@@ -338,6 +341,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             raise ValueError(
                 f"--titan-fp8-recipe {self.titan_fp8_recipe!r}: expected one of {get_args(TitanFp8Recipe)}"
             )
+        if self.async_train and self.fully_async:
+            raise ValueError("pass only one of --async-train (one-step async) and --fully-async")
         if self.train_fp8 and not self.effective_rollout_fp8:
             raise ValueError("--train-fp8 requires --rollout-fp8")
         if self.weight_transfer_protocol not in get_args(WeightTransferProtocol):
@@ -842,7 +847,7 @@ def train(args: ScriptArgs) -> None:
         train_args=train_args,
         num_gpus_per_node=args.num_gpus_per_node,
         megatron_model_type=None,
-        train_script="train_async.py" if args.fully_async else "train.py",
+        train_script="train_async.py" if (args.async_train or args.fully_async) else "train.py",
         extra_env_vars=_trainer_env(args),
         before_ray_job_submit=before_submit,
     )
