@@ -2,10 +2,11 @@ import copy
 import importlib
 import inspect
 import logging
+import math
 import os
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from types import MethodType, ModuleType
 
@@ -19,21 +20,22 @@ from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import ContextParallelTransform, TokenDispatcherTransform
 from torchtitan.config.transform.apply import transform_model_config_
-from torchtitan.distributed.activation_remat import FullActivationRematConfig
+from torchtitan.distributed.activation_remat import ActivationRematConfig, FullActivationRematConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.activation import SwiGLU
 from torchtitan.models.common.attention import (
+    Attention,
     FlexInnerAttention,
-    GQAttention,
     InnerAttention,
     MLAAttention,
     SlidingWindowFlexInnerAttention,
 )
-from torchtitan.models.common.attention.cp_attention import AllGatherKVFlexInnerAttention, Ulysses
-from torchtitan.models.common.attention.gdn import InnerGDN
+from torchtitan.models.common.attention.cp_attention import AllGatherKVFlexInnerAttention, CPInnerAttention, Ulysses
+from torchtitan.models.common.attention.gdn import GDN, InnerGDN
 from torchtitan.models.common.attention.kda import InnerKDA
+from torchtitan.models.common.attention.linear_attention import LinearAttention
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE, RoutedExperts
 from torchtitan.models.common.multimodal import MultimodalModel
@@ -50,6 +52,7 @@ from miles.backends.training_utils.weight_update.protocol import (
     get_weight_transfer_protocol_class,
     resolve_weight_transfer_protocol_args,
 )
+from miles.platforms import current_platform
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.hf_utils.config import load_hf_config
 
@@ -109,11 +112,19 @@ def build_model_config(
         if platforms.current_platform.flex_attention:
             cp_attention = {FlexInnerAttention: AllGatherKVFlexInnerAttention}
         else:
-            _check_heads_divide_across_cp(
+            repeats_kv_heads = _check_heads_divide_across_cp(
                 model, cp=parallelism.context_parallel_degree, tp=parallelism.tensor_parallel_degree
             )
-            cp_attention = {TpuFlashInnerAttention: UlyssesTpuFlashInnerAttention}
+            cp_attention = {
+                TpuFlashInnerAttention: (
+                    KVRepeatUlyssesTpuFlashInnerAttention if repeats_kv_heads else UlyssesTpuFlashInnerAttention
+                ),
+                TpuGatedDeltaInnerAttention: UlyssesTpuGatedDeltaInnerAttention,
+            }
         model = transform_model_config_(model, [ContextParallelTransform(inner_attention_map=cp_attention)])
+        if args.backend.titan_cp_exchange == "all_gather":
+            for _, inner, _, _ in model.traverse(CPInnerAttention.Config):
+                inner.all_gather_exchange = True
     return model
 
 
@@ -236,48 +247,174 @@ class UlyssesTpuFlashInnerAttention(Ulysses, TpuFlashInnerAttention):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Ulysses.Config, TpuFlashInnerAttention.Config):
-        pass
+        all_gather_exchange: bool = False
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.all_gather_exchange = config.all_gather_exchange
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs) -> torch.Tensor:
         group = spmd_mesh_group(MeshAxisName.CP)
         # [tokens / cp, heads, dim] -> [tokens, heads / cp, dim]
-        q, k, v = (_cp_all_to_all(x, group, split_dim=1, concat_dim=0) for x in (q, k, v))
+        q, k, v = (_cp_exchange(x, group, 1, 0, all_gather=self.all_gather_exchange) for x in (q, k, v))
         out = super().forward(q, k, v, **kwargs)
-        return _cp_all_to_all(out, group, split_dim=0, concat_dim=1)
+        return _cp_exchange(out, group, 0, 1, all_gather=self.all_gather_exchange)
 
 
-def _cp_all_to_all(x: torch.Tensor, group: dist.ProcessGroup, *, split_dim: int, concat_dim: int) -> torch.Tensor:
+class KVRepeatUlyssesTpuFlashInnerAttention(CPInnerAttention, TpuFlashInnerAttention):
+    """UlyssesTpuFlashInnerAttention for fewer key/value heads than CP ranks: each key/value head is repeated until
+    they divide, so every rank receives the ones its query heads read, and autograd sums the copies' gradients.
+
+    Not an `Ulysses` subclass: torchtitan's validation requires an `Ulysses` attention's key/value heads to divide.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(CPInnerAttention.Config, TpuFlashInnerAttention.Config):
+        all_gather_exchange: bool = False
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.all_gather_exchange = config.all_gather_exchange
+
+    @staticmethod
+    def prepare_cp_metadata(attention_metadata: torch.Tensor, *, permutation: torch.Tensor | None) -> torch.Tensor:
+        if permutation is not None:
+            raise ValueError("head-parallel context parallelism needs contiguous token shards, not a permutation")
+        return attention_metadata
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs) -> torch.Tensor:
+        group = spmd_mesh_group(MeshAxisName.CP)
+        repeat = _kv_head_repeat(k.shape[1], group.size())
+        k, v = (x.repeat_interleave(repeat, dim=1) for x in (k, v))
+        q, k, v = (_cp_exchange(x, group, 1, 0, all_gather=self.all_gather_exchange) for x in (q, k, v))
+        out = super().forward(q, k, v, **kwargs)
+        return _cp_exchange(out, group, 0, 1, all_gather=self.all_gather_exchange)
+
+
+def _kv_head_repeat(n_kv_heads: int, cp: int) -> int:
+    """How often each key/value head is repeated so that `cp` ranks get whole ones: 1 when they already divide."""
+    return cp // math.gcd(n_kv_heads, cp)
+
+
+# this rank's CP rank as an int64 [1] tensor, set once by the trainer. Module-level so torch.compile lifts it as a graph
+# input: every CP rank then compiles one program, where a Python int would bake the rank into each rank's own program
+_cp_rank_I: torch.Tensor | None = None
+
+
+def set_cp_rank(rank: int, device: torch.device) -> None:
+    global _cp_rank_I
+    _cp_rank_I = torch.tensor([rank], dtype=torch.int64, device=device)
+
+
+def _cp_rank() -> torch.Tensor:
+    if _cp_rank_I is None:
+        raise RuntimeError(
+            "a context-parallel forward ran before set_cp_rank() was called in this process (TitanTrainer does it "
+            "at construction; a probe or test has to call it itself)"
+        )
+    return _cp_rank_I
+
+
+def _cp_local_share(x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+    """This CP rank's slice of a per-head parameter every rank holds whole; its gradient reaches only this slice, and
+    the data-parallel gradient reduction sums the ranks' slices."""
+    chunks = x.reshape(group.size(), x.shape[0] // group.size(), *x.shape[1:])
+    return chunks.index_select(0, _cp_rank()).squeeze(0)
+
+
+def _cp_exchange(
+    x: torch.Tensor, group: dist.ProcessGroup, split_dim: int, concat_dim: int, *, all_gather: bool
+) -> torch.Tensor:
     """Split `split_dim` across the group's ranks and concatenate what they send along `concat_dim`.
 
     A functional collective with equal splits: torch_tpu lowers it inside a compiled block, where Ulysses'
-    `spmd.redistribute` (an autograd.Function Dynamo does not trace) cannot run.
+    `spmd.redistribute` (an autograd.Function Dynamo does not trace) cannot run. `all_gather` (--titan-cp-exchange
+    all_gather) gathers every rank's whole tensor and keeps this rank's slice: the same result for CP times the
+    received bytes.
     """
     size = group.size()
     shape = list(x.shape)
-    chunks = x.reshape(*shape[:split_dim], size, shape[split_dim] // size, *shape[split_dim + 1 :])
-    received = funcol.all_to_all_single_autograd(chunks.movedim(split_dim, 0).contiguous(), None, None, group)
+    if all_gather:
+        received = funcol.all_gather_tensor_autograd(x.unsqueeze(0).contiguous(), 0, group)
+    else:
+        chunks = x.reshape(*shape[:split_dim], size, shape[split_dim] // size, *shape[split_dim + 1 :])
+        received = funcol.all_to_all_single_autograd(chunks.movedim(split_dim, 0).contiguous(), None, None, group)
     # eager funcol returns an AsyncCollectiveTensor; a traced one is already waited, and torch_tpu rejects a second wait
     if isinstance(received, funcol.AsyncCollectiveTensor):
         received = received.wait()
+    if all_gather:
+        share = shape[split_dim] // size
+        dim = split_dim + 1
+        blocks = received.reshape(*received.shape[:dim], size, share, *received.shape[dim + 1 :])
+        received = blocks.index_select(dim, _cp_rank()).squeeze(dim)
     shape[split_dim] //= size
     shape[concat_dim] *= size
     return received.movedim(0, concat_dim).reshape(shape)
 
 
-def _check_heads_divide_across_cp(model: BaseModel.Config, *, cp: int, tp: int) -> None:
-    """Ulysses splits each rank's heads (a tensor-parallel share of them) across the CP ranks."""
+@dataclass(kw_only=True, slots=True)
+class FullRematKeepingUlyssesAttention(ActivationRematConfig):
+    """torchtitan's FullActivationRematConfig, except that blocks whose attention runs Ulysses around the TPU flash
+    kernel retain that inner attention: replaying it (exchange + kernel + exchange) in backward never finished on
+    TPU. Without such blocks it is FullActivationRematConfig."""
+
+    save_regions: list[str] = field(default_factory=list)
+
+    def apply(self, model, **kwargs) -> None:
+        ActivationRematConfig.apply(self, model, **kwargs)
+        ulysses = (UlyssesTpuFlashInnerAttention, KVRepeatUlyssesTpuFlashInnerAttention)
+        blocks = list(model.get_submodule("layers").children())
+        kept = [block for block in blocks if any(isinstance(module, ulysses) for module in block.modules())]
+        for block in kept:
+            block.configure_remat_regions(["*.inner_attention"], self.recompute_regions)
+        # logged at every CP degree: a CP 1 run (nothing retained) and a CP > 1 run do not share a remat policy
+        logger.info(
+            "remat: %d of %d blocks retain their Ulysses attention region (*.inner_attention)", len(kept), len(blocks)
+        )
+
+
+def _full_remat_config() -> ActivationRematConfig:
+    # the TPU flash kernel's replay is the one region full remat cannot replay; every other platform replays all
+    if current_platform.titan_cp_retains_flash_attention:
+        return FullRematKeepingUlyssesAttention()
+    return FullActivationRematConfig()
+
+
+def _check_heads_divide_across_cp(model: BaseModel.Config, *, cp: int, tp: int) -> bool:
+    """Ulysses splits each rank's heads (a tensor-parallel share of them) across the CP ranks.
+
+    Returns whether some attention's key/value heads must be repeated to divide (`_kv_head_repeat`).
+    """
     if isinstance(model, GptOssModel.Config):
         raise NotImplementedError(
             "GPT-OSS does not support Ulysses context parallelism on TPU because its per-head sinks are not sharded over CP."
         )
+    shards = tp * cp
+    repeats_kv_heads = False
     for layer in model.layers:
-        for _, attention, _, _ in layer.traverse(GQAttention.Config):
-            n_kv_heads = attention.n_heads if attention.n_kv_heads is None else attention.n_kv_heads
-            if attention.n_heads % (tp * cp) or n_kv_heads % (tp * cp):
+        for _, attention, _, _ in layer.traverse(Attention.Config):
+            if isinstance(attention, LinearAttention.Config):
+                continue
+            n_kv_heads = (
+                getattr(attention, "n_kv_heads", None)  # config-access-exempt: MLA attention has no n_kv_heads
+                or attention.n_heads
+            )
+            # a repeat must keep each query head reading one key/value head; a TP shard of them is not repeated
+            can_repeat = tp == 1 and (attention.n_heads // n_kv_heads) % _kv_head_repeat(n_kv_heads, cp) == 0
+            if attention.n_heads % shards or (n_kv_heads % shards and not can_repeat):
                 raise ValueError(
                     f"Ulysses context parallelism shards attention heads across {tp} TP x {cp} CP ranks; "
-                    f"{attention.n_heads} query and {n_kv_heads} key/value heads do not divide by {tp * cp}"
+                    f"{attention.n_heads} query and {n_kv_heads} key/value heads do not divide by {shards}"
                 )
+            repeats_kv_heads |= n_kv_heads % shards != 0
+        for _, gated_delta, _, _ in layer.traverse(GDN.Config):
+            n_key_heads = gated_delta.in_proj_q.out_features // gated_delta.key_head_dim
+            if n_key_heads % cp or gated_delta.n_heads % cp:
+                raise ValueError(
+                    f"context parallelism shards the gated delta-net heads across {cp} CP ranks; "
+                    f"{n_key_heads} key and {gated_delta.n_heads} value heads do not divide by {cp}"
+                )
+    return repeats_kv_heads
 
 
 def _check_gated_delta_runs_without_tp(model: BaseModel.Config, *, tp: int) -> None:
@@ -338,6 +475,49 @@ class TpuGatedDeltaInnerAttention(InnerAttention):
             value_head_dim=value_head_dim,
             segment_ids=attention_metadata,
         )
+
+
+class UlyssesTpuGatedDeltaInnerAttention(Ulysses, TpuGatedDeltaInnerAttention):
+    """TpuGatedDeltaInnerAttention under CP, head-parallel as Ulysses is for attention: the convolutions and the
+    recurrence run in order through whole sequences, so all-to-alls trade the token shard for a head shard (whole key
+    heads and the value heads that read them) and the kernel runs every token with this rank's per-head parameters.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Ulysses.Config, TpuGatedDeltaInnerAttention.Config):
+        all_gather_exchange: bool = False
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.all_gather_exchange = config.all_gather_exchange
+
+    def forward(
+        self,
+        query_TC: torch.Tensor,
+        key_TC: torch.Tensor,
+        value_TC: torch.Tensor,
+        a_TH: torch.Tensor,
+        b_TH: torch.Tensor,
+        conv_q_weight_C1W: torch.Tensor,
+        conv_k_weight_C1W: torch.Tensor,
+        conv_v_weight_C1W: torch.Tensor,
+        A_log_H: torch.Tensor,
+        dt_bias_H: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        group = spmd_mesh_group(MeshAxisName.CP)
+        # [tokens / cp, channels] -> [tokens, channels / cp]; channels are head-major
+        tokens = (
+            _cp_exchange(x, group, 1, 0, all_gather=self.all_gather_exchange)
+            for x in (query_TC, key_TC, value_TC, a_TH, b_TH)
+        )
+        params = (
+            _cp_local_share(x, group)
+            for x in (conv_q_weight_C1W, conv_k_weight_C1W, conv_v_weight_C1W, A_log_H, dt_bias_H)
+        )
+        out_THV = super().forward(*tokens, *params, **kwargs)
+        # [tokens, value heads / cp, dim] -> [tokens / cp, value heads, dim]
+        return _cp_exchange(out_THV, group, 0, 1, all_gather=self.all_gather_exchange)
 
 
 class TpuKimiDeltaInnerAttention(InnerAttention):
@@ -701,7 +881,7 @@ def build_trainer_config(
         ),
         optim=_optim_config(args),
         checkpointer=_checkpointer_config(args, dump_subdir=dump_subdir, with_lora=with_lora),
-        activation_remat=FullActivationRematConfig() if args.backend.gradient_checkpointing else None,
+        activation_remat=_full_remat_config() if args.backend.gradient_checkpointing else None,
         loss=RLLossAdapter.Config(),
         debug=DebugConfig(seed=args.backend.seed, distinct_seed_mesh_axes=["pp", "dp_shard"]),
     )

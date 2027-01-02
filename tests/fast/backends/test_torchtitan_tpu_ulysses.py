@@ -4,6 +4,8 @@ The all-to-alls must hand the kernel every token of its heads, and the segment i
 gradients equal one rank attending over the whole sequence.
 """
 
+import functools
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -44,21 +46,25 @@ def _forward_backward(attention, q, k, v, grad_out, segment_ids):
     return out.detach(), q.grad, k.grad, v.grad
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
-    init_gloo(rank, world_size, port=port)
-    from miles.backends.torchtitan_utils import config
-
-    # the kernel needs jax and torch_tpu; the CP plumbing around it does not
+def use_dense_kernel(config) -> None:
+    """The kernel needs jax and torch_tpu; the CP plumbing around it does not."""
     config.TpuFlashInnerAttention.__init__ = lambda self, _config: config.InnerAttention.__init__(self)
     config.TpuFlashInnerAttention.forward = _dense_segment_causal_attention
     config.spmd_mesh_group = lambda axis: torch.distributed.group.WORLD
+    config.set_cp_rank(torch.distributed.get_rank(), torch.device("cpu"))
 
+
+def _worker(rank: int, world_size: int, port: int, *, all_gather: bool) -> None:
+    init_gloo(rank, world_size, port=port)
+    from miles.backends.torchtitan_utils import config
+
+    use_dense_kernel(config)
     q, k, v, grad_out, positions = _inputs()
     segment_ids = config.TpuFlashInnerAttention.Config().build_attention_metadata(positions)
     expected = _forward_backward(config.TpuFlashInnerAttention(None), q, k, v, grad_out, segment_ids)
 
     shard = slice(rank * len(positions) // world_size, (rank + 1) * len(positions) // world_size)
-    ulysses = config.UlyssesTpuFlashInnerAttention(None)
+    ulysses = config.UlyssesTpuFlashInnerAttention.Config(all_gather_exchange=all_gather).build()
     got = _forward_backward(ulysses, q[shard], k[shard], v[shard], grad_out[shard], segment_ids)
 
     for name, actual, full in zip(("out", "dq", "dk", "dv"), got, expected, strict=True):
@@ -66,5 +72,6 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         torch.testing.assert_close(actual, full[shard], rtol=0, atol=0, msg=lambda m, name=name: f"{name}: {m}")
 
 
-def test_ulysses_cp_equals_attention_over_the_whole_sequence():
-    run_multiprocess(_worker, world_size=2)
+@pytest.mark.parametrize("all_gather", [False, True], ids=["all_to_all", "all_gather"])
+def test_ulysses_cp_equals_attention_over_the_whole_sequence(all_gather):
+    run_multiprocess(functools.partial(_worker, all_gather=all_gather), world_size=2)

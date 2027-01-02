@@ -102,6 +102,10 @@ class TitanTrainer(Configurable):
             self.engine.parallelism_context = parallelism
         self.engine.initialize(hf_assets_path=config.hf_assets_path)
         self.parallelism = self.engine.parallelism_context
+        if self.parallelism.cp_enabled:
+            from miles.backends.torchtitan_utils.config import set_cp_rank
+
+            set_cp_rank(self.parallelism.get_mesh("cp").get_local_rank(), self.engine.device)
         self.model_parts = self.engine.model_parts
         if not platforms.current_platform.premul_sum_reduce:
             _force_sum_reduction(self.model_parts)

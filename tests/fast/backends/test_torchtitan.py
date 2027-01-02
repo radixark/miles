@@ -43,6 +43,7 @@ def _args(**overrides) -> Namespace:
         update_weight_transfer_mode="broadcast",
         titan_fsdp_gather_once=False,
         titan_moe_capacity_factor=None,
+        titan_cp_exchange="all_to_all",
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
         expert_model_parallel_size=1,
@@ -133,6 +134,7 @@ _PLATFORM_FACTS = (
     "weight_transfer_modes",
     "titan_fp8_rowwise",
     "titan_params_on_device",
+    "titan_gated_delta_context_parallel",
     "titan_auto_skip_actor_forward_only",
 )
 
@@ -411,10 +413,29 @@ def test_a_static_shape_platform_compiles_static_graphs_for_every_pass_and_bucke
         assert torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
 
 
-def test_context_parallelism_is_rejected_for_qwen3_5(monkeypatch):
+@pytest.mark.parametrize("model", ["qwen3_5", "qwen3_6", "qwen3_8"])
+def test_context_parallelism_is_rejected_for_qwen3_5(monkeypatch, model):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
-    with pytest.raises(ValueError, match="context parallelism"):
-        validate_torchtitan_args(_args(titan_model_name="qwen3_5", context_parallel_size=2))
+    with pytest.raises(ValueError, match="gated delta-net layers have no context-parallel form on cuda"):
+        validate_torchtitan_args(_args(titan_model_name=model, context_parallel_size=2))
+
+
+@pytest.mark.parametrize("model", ["qwen3_5", "qwen3_6", "qwen3_8"])
+def test_tpu_accepts_context_parallelism_for_qwen3_5(monkeypatch, on_tpu, model):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    validate_torchtitan_args(_tpu_args(titan_model_name=model, context_parallel_size=2))
+
+
+def test_the_all_gather_cp_exchange_needs_head_parallel_context_parallelism(monkeypatch, on_tpu):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="expected one of"):
+        validate_torchtitan_args(_tpu_args(context_parallel_size=2, titan_cp_exchange="ring"))
+    with pytest.raises(ValueError, match="needs --context-parallel-size > 1"):
+        validate_torchtitan_args(_tpu_args(titan_cp_exchange="all_gather"))
+    validate_torchtitan_args(_tpu_args(context_parallel_size=2, titan_cp_exchange="all_gather"))
+    monkeypatch.setattr(platforms.current_platform, "flex_attention", True)
+    with pytest.raises(ValueError, match="without flex attention"):
+        validate_torchtitan_args(_tpu_args(context_parallel_size=2, titan_cp_exchange="all_gather"))
 
 
 def test_unsupported_flags_are_rejected_rather_than_ignored(monkeypatch):
@@ -590,6 +611,7 @@ def _config_args(
         optimizer_cpu_offload=False,
         titan_fsdp_gather_once=False,
         titan_moe_capacity_factor=None,
+        titan_cp_exchange="all_to_all",
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
@@ -963,18 +985,95 @@ def test_tpu_context_parallelism_shards_heads_around_the_flash_attention(on_tpu)
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
 
-    from miles.backends.torchtitan_utils.config import UlyssesTpuFlashInnerAttention, build_model_config
+    from miles.backends.torchtitan_utils.config import (
+        KVRepeatUlyssesTpuFlashInnerAttention,
+        UlyssesTpuFlashInnerAttention,
+        build_model_config,
+    )
 
     # qwen3 0.6B: 16 query heads, 8 key/value heads
     model = build_model_config(_config_args(), parallelism=ParallelismConfig(context_parallel_degree=8))
     assert {type(layer.attention.inner_attention) for layer in model.layers} == {UlyssesTpuFlashInnerAttention.Config}
-    with pytest.raises(ValueError, match="16 query and 8 key/value heads do not divide by 16"):
-        build_model_config(_config_args(), parallelism=ParallelismConfig(context_parallel_degree=16))
+    # 16 ranks: each key/value head is repeated once, so each rank gets the one its query head reads
+    model = build_model_config(_config_args(), parallelism=ParallelismConfig(context_parallel_degree=16))
+    assert {type(layer.attention.inner_attention) for layer in model.layers} == {
+        KVRepeatUlyssesTpuFlashInnerAttention.Config
+    }
+    with pytest.raises(ValueError, match="16 query and 8 key/value heads do not divide by 32"):
+        build_model_config(_config_args(), parallelism=ParallelismConfig(context_parallel_degree=32))
     # each rank holds a tensor-parallel share of the heads
     with pytest.raises(ValueError, match="2 TP x 8 CP ranks"):
         build_model_config(
             _config_args(), parallelism=ParallelismConfig(context_parallel_degree=8, tensor_parallel_degree=2)
         )
+
+
+def test_key_value_heads_repeat_only_as_often_as_the_ranks_need():
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import _kv_head_repeat
+
+    assert [_kv_head_repeat(2, cp) for cp in (1, 2, 4, 8, 16)] == [1, 1, 2, 4, 8]
+    assert [_kv_head_repeat(4, cp) for cp in (2, 4, 8, 16)] == [1, 1, 2, 4]
+    assert _kv_head_repeat(8, 12) == 3
+
+
+def test_tpu_context_parallelism_runs_the_gated_delta_net_head_parallel(on_tpu):
+    """Under CP both sequence mixers of qwen3_5 get a head-parallel form; the delta-net heads must divide by CP."""
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from miles.backends.torchtitan_utils.config import (
+        KVRepeatUlyssesTpuFlashInnerAttention,
+        UlyssesTpuFlashInnerAttention,
+        UlyssesTpuGatedDeltaInnerAttention,
+        build_model_config,
+    )
+
+    # qwen3_5 debugmodel: 4 query and 2 key/value attention heads; 2 key and 4 value delta-net heads
+    args = _config_args(titan_model_name="qwen3_5", titan_model_flavor="debugmodel")
+    model = build_model_config(args, parallelism=ParallelismConfig(context_parallel_degree=2))
+    inner = {type(layer.attention.inner_attention) for layer in model.layers}
+    assert inner == {UlyssesTpuFlashInnerAttention.Config, UlyssesTpuGatedDeltaInnerAttention.Config}
+    with pytest.raises(ValueError, match="2 key and 4 value heads do not divide by 4"):
+        build_model_config(args, parallelism=ParallelismConfig(context_parallel_degree=4))
+    # Qwen3.5-35B-A3B: 2 key/value attention heads, 16 key and 32 value delta-net heads
+    args = _config_args(titan_model_name="qwen3_5", titan_model_flavor="35B-A3B")
+    model = build_model_config(args, parallelism=ParallelismConfig(context_parallel_degree=16))
+    inner = {type(layer.attention.inner_attention) for layer in model.layers}
+    assert inner == {KVRepeatUlyssesTpuFlashInnerAttention.Config, UlyssesTpuGatedDeltaInnerAttention.Config}
+    with pytest.raises(ValueError, match="16 key and 32 value heads do not divide by 32"):
+        build_model_config(args, parallelism=ParallelismConfig(context_parallel_degree=32))
+    # --titan-cp-exchange all_gather reaches every head-parallel layer
+    args = _config_args(titan_model_name="qwen3_5", titan_model_flavor="debugmodel", titan_cp_exchange="all_gather")
+    model = build_model_config(args, parallelism=ParallelismConfig(context_parallel_degree=2))
+    assert {layer.attention.inner_attention.all_gather_exchange for layer in model.layers} == {True}
+
+
+@pytest.mark.parametrize("cp", [1, 2])
+def test_full_remat_keeps_only_the_ulysses_attention_region(on_tpu, monkeypatch, cp):
+    """Under CP the full-attention blocks retain their Ulysses inner attention; every other region is replayed."""
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.qwen3_5.model import Qwen35Attention
+
+    from miles.backends.torchtitan_utils import config as titan_config
+
+    # the flash kernel needs jax and torch_tpu; the remat regions do not
+    monkeypatch.setattr(
+        titan_config.TpuFlashInnerAttention,
+        "__init__",
+        lambda self, config: titan_config.InnerAttention.__init__(self),
+    )
+    args = _config_args(titan_model_name="qwen3_5", titan_model_flavor="debugmodel")
+    with torch.device("meta"):
+        model = titan_config.build_model_config(
+            args, parallelism=ParallelismConfig(context_parallel_degree=cp)
+        ).build()
+    titan_config.FullRematKeepingUlyssesAttention().apply(model)
+    full_attention = [isinstance(block.attention, Qwen35Attention) for block in model.layers.children()]
+    retained = [not block.attention.remat_should_recompute("inner_attention") for block in model.layers.children()]
+    assert any(full_attention) and not all(full_attention)
+    assert retained == ([cp > 1 and full for full in full_attention])
 
 
 class _Mesh:
