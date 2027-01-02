@@ -3,7 +3,11 @@ from argparse import Namespace
 import torch
 import torch.distributed as dist
 
-from miles.backends.training_utils.data.context_parallel import get_logits_and_tokens_offset_with_cp
+from miles.backends.training_utils.data.context_parallel import (
+    get_logits_and_tokens_offset_with_cp,
+    slice_log_prob_with_cp,
+)
+from miles.backends.training_utils.loss.hub.folia_credit import FoliaCredit, compute_folia_credit
 from miles.backends.training_utils.loss.hub.math_utils import (
     get_advantages_and_returns_batch,
     get_grpo_returns,
@@ -24,6 +28,10 @@ def compute_advantages(
     response_lengths: list[int],
     values: list[torch.Tensor] | None = None,
     max_seq_lens: list[int] | None = None,
+    *,
+    truncated: list[bool] | None = None,
+    bootstrap_values: list[float | torch.Tensor | None] | None = None,
+    folia_credit: list[FoliaCredit | None] | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Dispatch to the configured advantage estimator.
 
@@ -44,6 +52,9 @@ def compute_advantages(
         response_lengths: List length `B`; `response_lengths[i] = R_i`.
         values: `None` or list length `B`; `values[i]` has shape `[C_i]`. PPO requires this input.
         max_seq_lens: `None` or list length `B`; `max_seq_lens[i] = P_i`. Required for BSHD with CP.
+        truncated: Optional per-row token-budget cutoff flags for PPO.
+        bootstrap_values: Optional continuing-state values for truncated PPO rows.
+        folia_credit: Optional per-row turn data. A missing row keeps its original advantages.
 
     `C_i = R_i` when CP size is 1. With CP size greater than 1, `0 <= C_i <= R_i`; `C_i` can be zero and can differ across ranks. THD partitions a sequence of length `T_i`, while BSHD partitions the padded maximum sequence length, so the two formats do not guarantee the same `C_i`.
 
@@ -75,6 +86,8 @@ def compute_advantages(
             loss_masks=loss_masks,
             gamma=args.gamma,
             lambd=args.lambd,
+            truncated=truncated,
+            bootstrap_values=bootstrap_values,
         )
 
     elif args.advantage_estimator == "reinforce_plus_plus":
@@ -102,6 +115,23 @@ def compute_advantages(
 
     else:
         raise NotImplementedError(f"advantage_estimator {args.advantage_estimator} is not supported. ")
+
+    if folia_credit is not None:
+        # Some estimators alias advantages and returns. Leave their targets intact.
+        advantages = list(advantages)
+        for i, (advantage, turns) in enumerate(zip(advantages, folia_credit, strict=True)):
+            if turns is None:
+                continue
+            # Normalize once in full response coordinates, including turns split across CP ranks.
+            credit = compute_folia_credit(loss_masks[i], **turns)
+            local = slice_log_prob_with_cp(
+                credit,
+                total_lengths[i],
+                response_lengths[i],
+                qkv_format=args.qkv_format,
+                max_token_len=max_seq_lens[i] if max_seq_lens is not None else None,
+            )
+            advantages[i] = advantage + local.to(advantage)
 
     return advantages, returns
 

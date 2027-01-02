@@ -653,6 +653,14 @@ def get_reinforce_plus_plus_baseline_advantages(
     return unwhitened_advantages
 
 
+def _bootstrap_value(value: float | torch.Tensor, like: torch.Tensor) -> float | torch.Tensor:
+    if not isinstance(value, torch.Tensor):
+        return value
+    if value.numel() != 1:
+        raise ValueError("bootstrap_value must be a scalar")
+    return value.detach().reshape(()).to(like)
+
+
 def get_advantages_and_returns(
     total_len: int,
     response_len: int,
@@ -660,6 +668,9 @@ def get_advantages_and_returns(
     rewards: torch.Tensor,
     gamma: float,
     lambd: float,
+    *,
+    truncated: bool = False,
+    bootstrap_value: float | torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Function that computes advantages and returns from rewards and values.
     Calculated as in the original PPO paper: https://arxiv.org/abs/1707.06347
@@ -676,6 +687,9 @@ def get_advantages_and_returns(
     Input:
     - values: Tensor of shape (response_size,)
     - rewards: Tensor of shape (response_size,)
+    - truncated: Whether the rollout stopped at a continuing state.
+    - bootstrap_value: V(s_T) after the last action, replicated on all CP ranks.
+      A terminal rollout or a missing estimate keeps the zero boundary.
 
     Output:
     - advantages: Tensor of shape (response_size,)
@@ -693,8 +707,9 @@ def get_advantages_and_returns(
     lastgaelam = 0
     advantages_reversed = []
 
+    boundary = _bootstrap_value(bootstrap_value, full_values) if truncated and bootstrap_value is not None else 0.0
     for t in reversed(range(response_len)):
-        nextvalues = full_values[t + 1] if t < response_len - 1 else 0.0
+        nextvalues = full_values[t + 1] if t < response_len - 1 else boundary
         delta = full_rewards[t] + gamma * nextvalues - full_values[t]
         lastgaelam = delta + gamma * lambd * lastgaelam
         advantages_reversed.append(lastgaelam)
@@ -723,6 +738,9 @@ def get_advantages_and_returns_batch(
     gamma,
     lambd,
     chunked: bool = True,
+    *,
+    truncated: list[bool] | None = None,
+    bootstrap_values: list[float | torch.Tensor | None] | None = None,
 ):
     """
     Batched GAE with CP support, computed over trainable tokens only.
@@ -737,9 +755,8 @@ def get_advantages_and_returns_batch(
         response token.
       - Fully masked samples get zero advantages and returns; their terminal
         reward is dropped.
-      - Truncated sequences use the same zero bootstrap as terminated ones:
-        the value after the last trainable token is taken as 0 and the
-        observed terminal reward is still applied.
+      - Only a truncated row with a supplied continuing-state value
+        bootstraps. The observed terminal reward is still applied.
       - This function outputs zero advantages and returns at masked positions.
         Downstream transforms may still shift these entries to nonzero values
         (advantage whitening applies its affine transform to every position,
@@ -760,6 +777,8 @@ def get_advantages_and_returns_batch(
         qkv_format:        str, sequence layout used to split tensors across CP ranks
         max_seq_lens:      list[int] of BSHD padded lengths, or None for THD
         loss_masks:        list[Tensor], full-response masks, each has shape [R_i]
+        truncated:         optional per-row token-budget cutoff flags
+        bootstrap_values:  optional V(s_T) per row, replicated on all CP ranks
     Output:
         advantages_list:   list[Tensor], each current-CP-rank tensor has shape [C_i]
         returns_list:      list[Tensor], same shape
@@ -771,6 +790,10 @@ def get_advantages_and_returns_batch(
         assert B == len(rewards_list)
         assert B == len(terminal_rewards)
         assert B == len(loss_masks)
+        if bootstrap_values is not None and len(bootstrap_values) != B:
+            raise ValueError("bootstrap_values must have one entry per sample")
+        if bootstrap_values is not None and truncated is not None and len(truncated) != B:
+            raise ValueError("truncated must have one entry per sample")
 
         cp_size = get_parallel_state().cp.size
         if cp_size > 1 and qkv_format == "bshd":
@@ -825,6 +848,12 @@ def get_advantages_and_returns_batch(
                 packed_values[i, :K] = full_values_list[i][idx]
                 packed_rewards[i, :K] = full_rewards_list[i][idx]
                 packed_rewards[i, K - 1] += terminal_rewards[i]
+                if bootstrap_values is not None and truncated is not None and truncated[i]:
+                    value = bootstrap_values[i]
+                    if value is not None:
+                        # Fold gamma * V(s_T) into the last real delta. Both GAE
+                        # kernels can then keep their zero-padded boundary.
+                        packed_rewards[i, K - 1] += gamma * _bootstrap_value(value, packed_values)
 
         if max_len == 0:
             packed_advantages = torch.zeros(B, 0, device=device, dtype=dtype)
