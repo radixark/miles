@@ -162,6 +162,22 @@ class TestRolloutExecutorOutputSnapshotter:
         assert output.data == [Sample(index=7, tokens=[1, 2])]
         assert output.metadata == {"prompt_group_sizes": [1]}
 
+    def test_a_capture_shares_arrays_and_copies_everything_else(self) -> None:
+        """A long-context batch's routing arrays take tens of GiB, so a capture must not double them."""
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
+        sample = Sample(tokens=[1, 2], rollout_log_probs=[0.5], metadata={"turns": [1]})
+        sample.rollout_routed_experts = np.zeros((1, 2, 4), dtype=np.uint8)
+        snapshotter.capture(trainer_model_id=None, rollout_id=3, data=[sample], metadata={})
+
+        [entry] = snapshotter._snapshots.values()
+        [copied] = entry.data
+
+        assert copied.rollout_routed_experts is sample.rollout_routed_experts
+        assert (copied.tokens, copied.rollout_log_probs, copied.metadata) == ([1, 2], [0.5], {"turns": [1]})
+        assert copied.tokens is not sample.tokens
+        assert copied.rollout_log_probs is not sample.rollout_log_probs
+        assert copied.metadata["turns"] is not sample.metadata["turns"]
+
     def test_replayed_outputs_are_isolated_from_later_mutations(self, tmp_path: Path) -> None:
         """A replayed batch is mutated by conversion, and a save before training must not follow."""
         snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
