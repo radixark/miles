@@ -378,6 +378,9 @@ def gather_compressed_cp(t: torch.Tensor, cp_group, seq_rows: torch.Tensor | Non
 
 
 class DeepSeekV41Attention(MegatronModule):
+    # Reads the contiguous token layout of --allgather-cp; see verify_allgather_cp_support.
+    supports_allgather_cp = True
+
     def __init__(
         self,
         config: TransformerConfig,
