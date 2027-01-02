@@ -862,6 +862,44 @@ class TestDetachAndReattach:
         with pytest.raises(AssertionError, match="no longer locked"):
             lock.reattach()
 
+    @pytest.mark.asyncio
+    async def test_disabling_detach_releases_a_lock_that_was_left_detached(self):
+        """When no call is left to reattach, a lock that stays detached blocks every later acquirer for good."""
+        lock = ContextLock("test")
+        await lock.acquire()
+        lock.detach()
+
+        with lock.detach_disabled():
+            assert not lock.locked
+
+    @pytest.mark.asyncio
+    async def test_a_detach_while_it_is_disabled_releases_the_lock(self):
+        """A holder that detaches then would hand the lock to a reattach that will never come."""
+        lock = ContextLock("test")
+        await lock.acquire()
+
+        with lock.detach_disabled():
+            assert lock.locked and lock.held_in_current_context
+            lock.detach()
+
+            assert not lock.locked and not lock.held_in_current_context
+
+    @pytest.mark.asyncio
+    async def test_a_detach_after_the_disabled_block_keeps_the_lock_for_its_reattach(self):
+        """The block ends, also when its body raises, and the next owner pairs detach and reattach as before."""
+        lock = ContextLock("test")
+        with pytest.raises(RuntimeError, match="the body failed"):
+            with lock.detach_disabled():
+                raise RuntimeError("the body failed")
+        await lock.acquire()
+
+        lock.detach()
+
+        assert lock.locked
+        lock.reattach()
+        lock.release()
+        assert not lock.locked
+
 
 class TestWithReleased:
     @pytest.mark.asyncio
