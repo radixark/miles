@@ -199,6 +199,7 @@ def _merge_turns(turns: list[Sample], tokenizer) -> Sample:
         rollout_sampling_mask=merge_sampling_masks(turns, observations),
         teacher_log_probs=_merge_optional_per_token("teacher_log_probs"),
         opd_reverse_kl=_merge_optional_per_token("opd_reverse_kl"),
+        token_loss_weights=_merge_optional_per_token("token_loss_weights"),
         rollout_routed_experts=last.rollout_routed_experts,
         rollout_indexer_topk=last.rollout_indexer_topk,
         rollout_store_plan=store_plan,
