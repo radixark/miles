@@ -88,6 +88,8 @@ def build_model_config(
         if hf_assets_path is None:
             raise ValueError(f"{module.__name__} sizes its model from the HF config; pass hf_assets_path")
         kwargs["hf_config"] = load_hf_config(hf_assets_path)
+    if "hf_assets_path" in inspect.signature(builder).parameters:
+        kwargs["hf_assets_path"] = hf_assets_path
     model = builder(args.backend.titan_model_flavor, **kwargs)
     _disable_load_balancing(model)
     if not platforms.current_platform.grouped_mm:
