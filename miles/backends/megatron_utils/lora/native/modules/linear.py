@@ -239,8 +239,11 @@ class PhasedLoRAAdapter(NativeLoRAAdapter):
     TP collective after A."""
 
     def forward(self, x: torch.Tensor, base_module: nn.Module, *_host_args) -> torch.Tensor:
-        down = self.project_down(self.prepare_input(x, base_module))
-        return self.project_up(self.reduce_down(down))
+        return self.project_up(self._low_rank(x, base_module))
+
+    def _low_rank(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
+        """Return the low-rank activations after any tensor-parallel communication."""
+        return self.reduce_down(self.project_down(self.prepare_input(x, base_module)))
 
     def prepare_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
         """The input A reads: dropout and any TP / SP input mapping."""
@@ -564,6 +567,33 @@ class LoRASplitQKV(LoRASplitAdapter):
         return delta.index_select(-1, self.out_perm)
 
 
+class _GateUpSum(torch.autograd.Function):
+    """``out + scale * [down_gate @ gate_B^T | down_up @ up_B^T]`` with no full-width delta beside the sum.
+
+    Write both projections into the result, then add the host output in the same order as the unfused path.
+    The backward only needs the low-rank activations and the two B matrices.
+    """
+
+    @staticmethod
+    def forward(ctx, out, down, gate_b, up_b, scale):
+        ctx.save_for_backward(down, gate_b, up_b)
+        ctx.scale = scale
+        rows = down.reshape(-1, down.shape[-1])
+        summed = out.new_empty(out.shape)
+        halves = summed.view(rows.shape[0], 2 * gate_b.shape[0]).chunk(2, dim=-1)
+        for b, part, half in zip((gate_b, up_b), rows.chunk(2, dim=-1), halves, strict=True):
+            torch.mm(part, b.t(), out=half)
+        return torch.add(out, summed, alpha=scale, out=summed)
+
+    @staticmethod
+    def backward(ctx, grad):
+        down, gate_b, up_b = ctx.saved_tensors
+        grad_gate, grad_up = (grad * ctx.scale).reshape(-1, grad.shape[-1]).chunk(2, dim=-1)
+        gate, up = down.reshape(-1, down.shape[-1]).chunk(2, dim=-1)
+        grad_down = torch.cat((grad_gate @ gate_b, grad_up @ up_b), dim=-1).view_as(down)
+        return grad, grad_down, grad_gate.t() @ gate, grad_up.t() @ up, None
+
+
 class LoRASplitFC1(LoRASplitAdapter):
     """Independent gate/up adapters whose delta is packed into one fused FC1 output."""
 
@@ -585,6 +615,22 @@ class LoRASplitFC1(LoRASplitAdapter):
         )
         self.inter_local = inter_local
 
+    def add_gate_up(self, out: torch.Tensor, x: torch.Tensor, host: nn.Module, *args) -> torch.Tensor:
+        """Apply both projections without keeping a separate full-width delta."""
+        # Hooks must see the original adapter call. Autocast must choose the GEMM dtype before any out= write.
+        hooked = self._forward_hooks or self._forward_pre_hooks or self._backward_hooks or self._backward_pre_hooks
+        if (
+            hooked
+            or nn.modules.module._has_any_global_hook()
+            or out.is_meta
+            or torch.is_autocast_enabled(out.device.type)
+        ):
+            return self.add_delta(out, self(x, host, *args))
+        down = self._low_rank(x, host)
+        if not (out.dtype == down.dtype == self.gate_B.dtype == self.up_B.dtype):
+            return self.add_delta(out, self.project_up(down))
+        return _GateUpSum.apply(out, down, self.gate_B, self.up_B, self.context.lora.scale)
+
 
 def attach_delta_forward(
     module: nn.Module,
@@ -599,6 +645,15 @@ def attach_delta_forward(
     are forwarded to the delta, which may ignore them. A TE ``LayerNormLinear`` host
     feeds the delta the norm output it computed itself.
     """
+
+    def apply(out, x, host, *args):
+        return add_delta(out, delta(x, host, *args))
+
+    _attach_to_output(module, apply, host_returns_bias=host_returns_bias)
+
+
+def _attach_to_output(module: nn.Module, apply: Callable[..., torch.Tensor], *, host_returns_bias: bool) -> None:
+    """Pass the host output and the exact input to its linear projection to the adapter."""
     original = module.forward
 
     if hasattr(
@@ -613,25 +668,28 @@ def attach_delta_forward(
                 out, bias, normed = original(x, *args, **kwargs)
             else:
                 (out, normed), bias = original(x, *args, **kwargs)
-            return add_delta(out, delta(normed, module, *args)), bias
+            return apply(out, normed, module, *args), bias
 
     elif host_returns_bias:
 
         def forward(x, *args, **kwargs):
             out, bias = original(x, *args, **kwargs)
-            return add_delta(out, delta(x, module, *args)), bias
+            return apply(out, x, module, *args), bias
 
     else:
 
         def forward(x, *args, **kwargs):
-            return add_delta(original(x, *args, **kwargs), delta(x, module, *args))
+            return apply(original(x, *args, **kwargs), x, module, *args)
 
     module.forward = forward
 
 
 def attach_adapter_forward(module: nn.Module, adapter: NativeLoRAAdapter | NativeMultiLoRASlots) -> None:
     """Make a one-host adapter's forward the delta of ``module``."""
-    attach_delta_forward(module, adapter, adapter.add_delta, host_returns_bias=adapter.host_returns_bias)
+    if isinstance(adapter, LoRASplitFC1) and len(adapter.projection_specs) == 2:
+        _attach_to_output(module, adapter.add_gate_up, host_returns_bias=adapter.host_returns_bias)
+    else:
+        attach_delta_forward(module, adapter, adapter.add_delta, host_returns_bias=adapter.host_returns_bias)
     adapter.bind_host(module)
 
 
