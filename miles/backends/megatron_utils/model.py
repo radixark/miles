@@ -488,7 +488,8 @@ def run_forward_backward_pass(
 
     sampling_mask_keys = (
         ("rollout_sampling_mask_ids", "rollout_sampling_mask_offsets")
-        if args.use_sampling_support_replay and args.loss_type in ("policy_loss", "score_centering", "custom_loss")
+        if args.use_sampling_support_replay
+        and args.loss_type in ("policy_loss", "fipo_loss", "score_centering", "custom_loss")
         else ()
     )
 
@@ -584,7 +585,8 @@ def run_forward_backward_pass(
             forward_kwargs.update(lm_head_kwargs)
 
             output_tensor = model(
-                **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+                **forward_kwargs,
+                fp32_output=args.loss_type not in ("policy_loss", "fipo_loss", "sft_loss", "score_centering"),
             )
             if lm_head is not None:
                 batch["lm_head"] = lm_head

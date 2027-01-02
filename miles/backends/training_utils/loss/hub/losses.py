@@ -6,6 +6,7 @@ import torch
 
 from miles.backends.training_utils.data.context_parallel import all_gather_with_cp
 from miles.backends.training_utils.loss.hub.corrections import truncated_importance_sampling
+from miles.backends.training_utils.loss.hub.fipo import FipoConfig, compute_fipo_influence_per_sample
 from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy, get_values
 from miles.backends.training_utils.loss.hub.math_utils import (
     compute_approx_kl,
@@ -347,9 +348,9 @@ def policy_loss_function(
         if args.kl_loss_coef != 0:
             loss = loss + args.kl_loss_coef * kl_loss
 
-    # make sure the gradient could backprop correctly; fp32 sum avoids fp16 inf -> nan
+    # Keep an empty rank in backward without reading potentially infinite logits.
     if log_probs.numel() == 0:
-        loss += 0 * logits.sum(dtype=torch.float32)
+        loss += logits[:0].sum(dtype=torch.float32)
 
     train_rollout_logprob_abs_diff = None
     train_rollout_kl = None
@@ -411,6 +412,58 @@ def policy_loss_function(
         reported_loss["opd_reverse_kl"] = sum_of_sample_mean(opd_reverse_kl).clone().detach()
 
     return loss, reported_loss
+
+
+def fipo_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Weight the PPO surrogate by detached Future-KL influence before OPSM and TIS."""
+    config = FipoConfig.from_args(args)
+    layout = response_layout(args, batch, logits, sum_of_sample_mean)
+    stats: dict[str, torch.Tensor] = {}
+
+    def fipo_pg_loss(
+        *,
+        args: Namespace,
+        log_probs: torch.Tensor,
+        old_log_probs: torch.Tensor,
+        ppo_kl: torch.Tensor,
+        advantages: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        weight, token_stats = compute_fipo_influence_per_sample(
+            log_probs=layout.per_sample(log_probs),
+            old_log_probs=layout.per_sample(old_log_probs),
+            advantages=layout.per_sample(advantages),
+            loss_masks=batch["loss_masks"],
+            config=config,
+            eps_clip_c=args.eps_clip_c,
+            device=log_probs.device,
+            dtype=log_probs.dtype,
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
+            qkv_format=args.qkv_format,
+            max_seq_lens=batch.get("max_seq_lens"),
+        )
+        stats.update(token_stats)
+        pg_losses, clipfrac = compute_policy_loss(
+            ppo_kl, advantages, args.eps_clip, args.eps_clip_high, args.eps_clip_c
+        )
+        return pg_losses * weight.to(pg_losses.dtype), clipfrac
+
+    loss, reported = policy_loss_function(args, batch, logits, sum_of_sample_mean, pg_loss_fn=fipo_pg_loss)
+    # Influence describes the original response, even if a custom TIS function rejects tokens.
+    metrics = {
+        "fipo_future_kl": stats["future_kl"],
+        "fipo_influence_weight": stats["influence_weight"],
+        "fipo_clipfrac": stats["clipped"].float(),
+        "fipo_safety_keep_ratio": (~stats["safety_triggered"]).float(),
+        "fipo_participating_frac": stats["participating"].float(),
+    }
+    reported.update({key: layout.sum_of_sample_mean(value).detach() for key, value in metrics.items()})
+    return loss, reported
 
 
 def value_loss_function(
@@ -534,6 +587,8 @@ def get_loss_function(args: Namespace, loss_fn: str | None = None) -> LossFuncti
             return score_centering_loss_function
         case "policy_loss":
             return policy_loss_function
+        case "fipo_loss":
+            return fipo_loss_function
         case "value_loss":
             return value_loss_function
         case "sft_loss":

@@ -2,6 +2,11 @@ import argparse
 
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
+from miles.utils.fipo import FIPO_VALID_KL_MODES, FipoConfig
+
+
+def _parse_optional_float(value: str) -> float | None:
+    return None if value.strip().lower() in ("none", "null") else float(value)
 
 
 class AlgoConfig(BaseConfig):
@@ -153,13 +158,36 @@ class AlgoConfig(BaseConfig):
     loss_type: A[
         str,
         Arg(
-            choices=["policy_loss", "sft_loss", "custom_loss", "score_centering"],
+            choices=["policy_loss", "fipo_loss", "sft_loss", "custom_loss", "score_centering"],
             help=(
-                "Choose loss type, currently support ppo policy_loss or sft_loss, "
-                "if custom_loss is set, we will use the function path from `--custom-loss-function-path`."
+                "Choose policy_loss for PPO, fipo_loss for Future-KL weighted PPO, sft_loss for supervised "
+                "fine-tuning, score_centering for score centering, or custom_loss with --custom-loss-function-path."
             ),
         ),
     ] = "policy_loss"
+    fipo_gamma: A[float, Arg(help="Per-token discount for future KL.")] = FipoConfig.gamma
+    fipo_alpha: A[float, Arg(help="Scale future KL before exponentiation.")] = FipoConfig.alpha
+    fipo_kl_mode: A[str, Arg(choices=list(FIPO_VALID_KL_MODES), help="Token KL estimator.")] = FipoConfig.kl_mode
+    fipo_clip_low: A[float | None, Arg(type_parser=_parse_optional_float, help="Lower influence bound or none.")] = (
+        FipoConfig.clip_low
+    )
+    fipo_clip_high: A[float | None, Arg(type_parser=_parse_optional_float, help="Upper influence bound or none.")] = (
+        FipoConfig.clip_high
+    )
+    fipo_safety_threshold: A[
+        float | None,
+        Arg(type_parser=_parse_optional_float, help="Ratio triggering the negative-advantage cap or none."),
+    ] = FipoConfig.safety_threshold
+    fipo_safety_min_weight: A[float, Arg(help="Minimum influence when the safety cap applies.")] = (
+        FipoConfig.safety_min_weight
+    )
+    fipo_dual_clip_participation_mask: A[
+        bool, Arg(action=argparse.BooleanOptionalAction, help="Exclude ratios above --eps-clip-c from future KL.")
+    ] = FipoConfig.dual_clip_participation_mask
+    fipo_max_future_kl: A[float, Arg(help="Absolute limit on scaled future KL before exponentiation.")] = (
+        FipoConfig.max_future_kl
+    )
+    fipo_chunk_size: A[int, Arg(help="Block width of the discounted suffix scan.")] = FipoConfig.chunk_size
     score_centering_is: A[str, Arg(choices=["none", "tis", "mis"])] = "none"
     score_centering_tis_clip: A[float, Arg()] = 2.0
     score_centering_mis_low: A[float, Arg()] = 0.5

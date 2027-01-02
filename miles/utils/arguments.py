@@ -58,6 +58,7 @@ from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType, re
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.file_arg_utils import resolve_file_arg
+from miles.utils.fipo import validate_fipo_args
 from miles.utils.function_registry import load_function
 from miles.utils.hf_utils.config import is_dsa, load_hf_config
 from miles.utils.logging_utils import configure_logger_raw
@@ -507,6 +508,7 @@ def parse_args_and_get_parser(
     _check_weight_update_replay_load_format(args, sglang=sglang)
     _check_pd_weight_update_args(args, sglang=sglang)
     validate_score_centering_args(args, sglang=sglang)
+    validate_fipo_args(args)
     args.require_prefill_weight_versions = _resolve_require_prefill_weight_versions(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
