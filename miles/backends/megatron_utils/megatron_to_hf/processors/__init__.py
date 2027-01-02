@@ -74,6 +74,11 @@ def quantize_params(args, megatron_name, converted_named_params, quantization_co
         return quantize_params_mxfp8(args, megatron_name, converted_named_params, quantization_config)
     elif quantization_config["quant_method"] == "mxfp4":
         return quantize_expert_slab_params_mxfp4(megatron_name, converted_named_params)
+    elif (
+        quantization_config["quant_method"] == "modelopt"
+        and quantization_config.get("quant_algo") == "MIXED_PRECISION"
+    ):
+        return _quantize_params_modelopt_mixed(args, megatron_name, converted_named_params, quantization_config)
     elif quantization_config.get("quant_algo") == "NVFP4" or quantization_config["quant_method"] == "nvfp4":
         return quantize_params_nvfp4(args, megatron_name, converted_named_params, quantization_config)
     elif quantization_config["quant_method"] == "inkling2":
@@ -83,3 +88,30 @@ def quantize_params(args, megatron_name, converted_named_params, quantization_co
             packed_weight_basenames is not None
         ), "compressed-tensors quantization needs the checkpoint's packed weight names"
         return quantize_params_compressed_tensors(converted_named_params, quantization_config, packed_weight_basenames)
+
+
+def _quantize_params_modelopt_mixed(args, megatron_name, converted_named_params, quantization_config):
+    """Each module in ``quantized_layers`` takes its own quant_algo; every other weight stays unquantized."""
+
+    def quant_algo(name: str) -> str | None:
+        module = name.removesuffix(".weight")
+        if ".mlp.experts." in module:
+            module = module.split(".experts.", 1)[0] + ".experts"
+        return (quantization_config["quantized_layers"].get(module) or {}).get("quant_algo")
+
+    algos = {quant_algo(name) for name, _ in converted_named_params}
+    if algos <= {None}:
+        return converted_named_params
+    if algos == {"NVFP4"} and is_routed_expert_param(megatron_name):
+        return quantize_params_nvfp4(args, megatron_name, converted_named_params, {"quant_algo": "NVFP4"})
+    if algos == {"FP8"} and not is_routed_expert_param(megatron_name):
+        return [named for name, weight in converted_named_params for named in _quantize_fp8_per_tensor(name, weight)]
+    raise NotImplementedError(f"ModelOpt {algos} is not supported for {megatron_name}")
+
+
+def _quantize_fp8_per_tensor(name: str, weight: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
+    """The weight and its scale. The engine keeps its input_scale, which comes from calibration, not from weights."""
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    scale = weight.abs().amax().float().clamp(min=1e-12) / fp8_max
+    quantized = (weight.float() / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+    return [(name, quantized), (name.replace(".weight", ".weight_scale"), scale)]
