@@ -49,7 +49,7 @@ def parse_latex_arithmetic(latex: str) -> LatexArithmetic:
 @dataclass(frozen=True)
 class _Factor:
     text: str
-    kind: str  # "integer", "letter", "integer_fraction", "parenthesized_atom" or "group"
+    kind: str  # "integer", "letter", "integer_fraction" or "group"
 
 
 class _Parser:
@@ -98,8 +98,7 @@ class _Parser:
                     after_slash
                     or token.isdigit()
                     or (previous.kind == "integer" and factor.kind == "integer_fraction")
-                    or (previous.kind == "letter" and factor.kind == "parenthesized_atom")
-                    or (previous.text in ("f", "g", "h", "p") and token == "(")
+                    or (previous.kind == "letter" and token == "(")
                 ):
                     raise UnsupportedLatexError("ambiguous juxtaposition")
             after_slash = token == "/"
@@ -134,7 +133,7 @@ class _Parser:
         if token == "(":
             text = self.parse_sum()
             self._expect(")")
-            return _Factor(f"({text})", "parenthesized_atom" if _ATOM_REGEX.fullmatch(text) else "group")
+            return _Factor(f"({text})", "group")
         raise UnsupportedLatexError(f"unsupported {token!r}")
 
     def _parse_fraction(self) -> _Factor:

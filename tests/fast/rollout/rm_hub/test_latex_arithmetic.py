@@ -14,6 +14,8 @@ from miles.rollout.rm_hub.math_utils import grade_answer_verl
         (r"\left(\frac{x}{2}\right)^2", "(((x)/(2)))^2", False),
         (r"\frac12\frac13", "((1)/(2))*((1)/(3))", False),
         (r"2\sqrt{3}\,\pi - x^{-1}", "2*sqrt(3)*pi-x^-1", False),
+        (r"Q\cdot(2x)", "q*(2*x)", False),
+        (r"2(x+1)", "2*(x+1)", False),
     ],
 )
 def test_keeps_the_grouping(latex, text, has_compound_fraction):
@@ -47,6 +49,10 @@ def test_keeps_the_grouping(latex, text, has_compound_fraction):
         "((x+1)^2+1)^2",
         "P(x)",
         "P(2x)",
+        "Q(2x)",
+        r"R\left(2x\right)",
+        r"v(x+1)^2",
+        "u(x+1)",
         r"1\,000^2",
         "sqrt(3)",
         "2pi",
@@ -70,6 +76,7 @@ def test_refuses_what_it_cannot_read_exactly(latex):
         (r"1/\frac{1+1}{3}", "3/2"),
         (r"\frac{x}{2}^2", r"\frac{x^2}{2+2}"),
         (r"\frac{1+\frac12\frac13}{2}", "7/12"),
+        (r"\frac{Q\cdot(2x)+Q\cdot(3x)}{2}", r"\frac{Q\cdot(5x)}{2}"),
         # read by the normalized comparison
         (r"x^{\frac{1}{2n}}", r"x^{\frac{1}{2\cdot n}}"),
         (r"(\frac{1}{2x},3)", r"(\frac{1}{2\cdot x},3)"),
@@ -110,6 +117,8 @@ def test_equal_fractions_are_accepted(answer, label):
         (r"\frac{1e-3}{2}", "(e-3)/2"),
         (r"\frac{X+1}{2}", "(x+1)/2"),
         (r"\frac{1}{2x}+P(x)", "1/(2x)+p*x"),
+        (r"\frac{1}{2}+\sqrt3", r"\frac{1}{2+\sqrt3}"),
+        (r"\frac{Q(2x)+Q(3x)}{2}", r"\frac{Q(5x)}{2}"),
         (r"\frac{P(2x)+P(3x)}{2}", r"\frac{P(5x)}{2}"),
         (r"\frac{1}{1\,000^2+2}", "1/2"),
         (r"\frac{1+1\,234^2}{2}", "54757/2"),
