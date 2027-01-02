@@ -189,13 +189,6 @@ def get_tito_tokenizer(
         raise ValueError("tokenizer must not be None")
     if isinstance(tokenizer_type, str):
         tokenizer_type = TITOTokenizerType(tokenizer_type)
-    # Existing Qwen4 runs used the Flash-Next alias before a native registration existed.
-    if tokenizer_type == TITOTokenizerType.QWEN4_EXP:
-        tokenize_segment = getattr(
-            tokenizer, "tokenize_segment", None
-        )  # config-access-exempt: only the native Qwen4 tokenizer exposes segment encoding
-        if callable(tokenize_segment):
-            tokenizer_type = TITOTokenizerType.QWEN4
     cls = TITOTokenizerType.get_tokenizer_class(tokenizer_type)
     kwargs: dict[str, Any] = {"chat_template_kwargs": chat_template_kwargs}
     if assistant_start_str is not None:

@@ -1,18 +1,11 @@
 """Qwen4 has separate control IDs and ordinary text with the same spelling."""
 
 import re
-from types import SimpleNamespace
 
 import pytest
 from tests.fast.utils.chat_template_utils.tito_families import load_family_tito
 
-from miles.utils.chat_template_utils.tito_tokenizer import (
-    Qwen4TITOTokenizer,
-    Qwen38SmallTITOTokenizer,
-    TITOTokenizerType,
-    extract_template_args,
-    get_tito_tokenizer,
-)
+from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType, extract_template_args, get_tito_tokenizer
 from miles.utils.chat_template_utils.token_seq_comparator import MismatchType
 
 
@@ -61,14 +54,6 @@ literal = _tok.tokenize_segment
 @pytest.fixture
 def tito():
     return get_tito_tokenizer(_tok, "qwen4")
-
-
-def test_only_native_qwen4_uses_segment_encoding(tito):
-    assert isinstance(tito, Qwen4TITOTokenizer)
-    assert isinstance(get_tito_tokenizer(_tok, "qwen4exp"), Qwen4TITOTokenizer)
-    assert type(get_tito_tokenizer(_tok, "qwen38small")) is Qwen38SmallTITOTokenizer
-    legacy = SimpleNamespace(encode=encode, convert_tokens_to_ids=_tok.convert_tokens_to_ids)
-    assert type(get_tito_tokenizer(legacy, "qwen4exp")) is Qwen38SmallTITOTokenizer
 
 
 @pytest.mark.parametrize("role", ["user", "tool"])
