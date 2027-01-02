@@ -226,9 +226,22 @@ def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None
 
 
 def _prune_interrupted_checkpoints(base_dir: Path) -> None:
-    for old in base_dir.iterdir():
-        if re.fullmatch(r"\.iter_[0-9]{7,}\.interrupted-[0-9]+", old.name) and not old.is_symlink() and old.is_dir():
-            shutil.rmtree(old)
+    try:
+        entries = list(base_dir.iterdir())
+    except OSError as exc:
+        logger.warning(f"[FSDP] Could not list checkpoints in {base_dir}: {exc}")
+        return
+
+    for old in entries:
+        try:
+            if (
+                re.fullmatch(r"\.iter_[0-9]{7,}\.interrupted-[0-9]+", old.name)
+                and not old.is_symlink()
+                and old.is_dir()
+            ):
+                shutil.rmtree(old)
+        except OSError as exc:
+            logger.warning(f"[FSDP] Could not prune interrupted checkpoint {old}: {exc}")
 
 
 def save(
@@ -270,7 +283,7 @@ def save(
 
     with agree_on_failure_context(context="creating FSDP checkpoint directories"):
         if dist.get_rank() == 0:
-            # Keep only the most recent interrupted save in this root, even across repeated crashes.
+            # Pruning is best-effort, but the retry must start with a clean directory.
             if checkpoint_dir.is_dir() and step_id > (read_checkpoint_tracker_iteration(base_dir) or 0):
                 _prune_interrupted_checkpoints(base_dir)
                 stale = checkpoint_dir.rename(base_dir / f".{checkpoint_dir.name}.interrupted-{time.time_ns()}")

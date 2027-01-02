@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -137,6 +138,25 @@ def test_retries_keep_only_the_latest_interrupted_checkpoint(tmp_path, monkeypat
         assert (tmp_path / checkpoint.CHECKPOINT_TRACKER_FILENAME).read_text() == "2"
         assert link.is_symlink()
         assert notes.is_dir()
+
+
+@pytest.mark.parametrize("target, method", [(Path, "iterdir"), (checkpoint.shutil, "rmtree")])
+def test_prune_failure_warns_and_still_publishes(tmp_path, monkeypatch, single_rank_gloo, caplog, target, method):
+    _fake_dcp_save(monkeypatch)
+    old = tmp_path / ".iter_0000002.interrupted-1"
+    old.mkdir()
+    step = tmp_path / "iter_0000003"
+    step.mkdir()
+    (step / "partial").touch()
+
+    with patch.object(target, method, side_effect=PermissionError("cleanup denied")):
+        checkpoint.save(_actor(tmp_path), iteration=2, save_root=tmp_path)
+
+    assert any(r.levelname == "WARNING" and "cleanup denied" in r.getMessage() for r in caplog.records)
+    assert old.is_dir()
+    assert not (step / "partial").exists()
+    assert (step / "model/.metadata").read_text() == "shards"
+    assert (tmp_path / checkpoint.CHECKPOINT_TRACKER_FILENAME).read_text() == "3"
 
 
 def test_load_skips_empty_optimizer_dirs_left_by_older_no_save_optim_saves(tmp_path, monkeypatch, single_rank_gloo):
