@@ -67,5 +67,26 @@ def test_rope_backward_is_not_identity():
     torch.testing.assert_close(base.grad[..., :-ROPE_DIM], grad_out[..., :-ROPE_DIM])
 
 
+def test_rope_rows_past_int32_offsets():
+    # 9 rows with a row stride just above 2**28 elements: row 8 starts past element 2**31, as in
+    # q[b, s, heads, 512][..., -64:] with b * s * heads >= 2**22. Memory in front of q catches a wrapped offset.
+    seqlen, row_stride, pad = 9, 2**28 + 512, 2**31
+    if torch.cuda.mem_get_info()[0] < (pad + seqlen * row_stride) * 2 + (2 << 30):
+        pytest.skip("needs about 10 GiB of free GPU memory")
+    torch.manual_seed(0)
+    buf = torch.zeros(pad + seqlen * row_stride, device="cuda", dtype=torch.bfloat16)
+    x = buf[pad:].view(1, seqlen, 1, row_stride)[..., -ROPE_DIM:]
+    x.copy_(torch.randn(1, seqlen, 1, ROPE_DIM, device="cuda"))
+    expected = x.clone()
+    freqs_cis = _freqs_cis(seqlen)
+
+    apply_rotary_emb(x, freqs_cis)
+    apply_rotary_emb_reference(expected, freqs_cis)
+
+    torch.testing.assert_close(x, expected, rtol=1e-2, atol=3e-2)
+    assert not buf[:pad].any()
+    del buf
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
