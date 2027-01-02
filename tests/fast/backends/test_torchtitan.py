@@ -632,6 +632,31 @@ def test_a_tied_checkpoint_is_refused_under_pipeline_parallelism(tmp_path, singl
         )
 
 
+@pytest.mark.parametrize(
+    "checkpoint, tied",
+    [
+        ({"model_type": "muse_glimmer", "text_config": {"tie_word_embeddings": True}}, True),
+        ({"model_type": "qwen3_5", "tie_word_embeddings": True, "text_config": {}}, True),
+        ({"model_type": "qwen3_vl", "tie_word_embeddings": True, "text_config": {}}, True),
+        ({"model_type": "qwen3_vl_moe", "tie_word_embeddings": False, "text_config": {}}, False),
+        ({"model_type": "qwen3_5", "tie_word_embeddings": False, "text_config": {"tie_word_embeddings": True}}, False),
+        ({"model_type": "qwen3_5", "text_config": {"tie_word_embeddings": True}}, False),
+    ],
+)
+def test_multimodal_checkpoint_weight_tying(tmp_path, single_gpu_dims, checkpoint, tied):
+    from miles.backends.torchtitan_utils.config import build_trainer_config
+
+    hf = _checkpoint_dir(tmp_path, **checkpoint)
+    config = build_trainer_config(_config_args(), hf_assets_path=hf, lr_total_steps=1, dump_subdir="x")
+    assert config.model.enable_weight_tying is tied
+    assert config.checkpoint_model.enable_weight_tying is tied
+    if tied:
+        with pytest.raises(ValueError, match="ties lm_head"):
+            build_trainer_config(
+                _config_args(pipeline_model_parallel_size=2), hf_assets_path=hf, lr_total_steps=1, dump_subdir="x"
+            )
+
+
 def test_the_lr_schedule_follows_miles_flags_not_torchtitan_defaults(tmp_path, single_gpu_dims):
     pytest.importorskip("torchtitan")
     from miles.backends.torchtitan_utils.config import build_trainer_config
