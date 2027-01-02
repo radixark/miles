@@ -671,6 +671,19 @@ class TestGetWorkerAddrs:
 
 
 class TestPinToHead:
+    @pytest.mark.parametrize("pinned", [False, True])
+    async def test_the_manager_itself_follows_the_head_pinning_flag(
+        self, fake_ray_cluster: FakeRayCluster, monkeypatch: pytest.MonkeyPatch, pinned: bool
+    ):
+        """Losing the manager's node ends the run, so the flag must pin the manager as well as its workers."""
+        monkeypatch.setattr(
+            ray_worker_manager, "compute_ray_pin_head_options", lambda: {"scheduling_strategy": "head-affinity"}
+        )
+        args = worker_manager_args(pin_rollout_manager_to_head=pinned)
+        handle = RayWorkerManager.launch(args, [], {}, comm_backend=WorkerCommBackend.RAY)
+
+        assert handle.options.get("scheduling_strategy") == ("head-affinity" if pinned else None)
+
     async def test_a_pinned_worker_keeps_its_resources_and_gains_head_affinity(
         self, fake_ray_cluster: FakeRayCluster, monkeypatch: pytest.MonkeyPatch
     ):
