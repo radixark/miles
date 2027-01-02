@@ -6,6 +6,7 @@ from collections.abc import Callable
 import torch
 
 from miles.backends.training_utils.data.sampling_mask import rollout_topk_candidate_ids
+from miles.backends.training_utils.loss.hub.logit_processors import SelectedTokenLogProbs
 from miles.backends.training_utils.loss.hub.math_utils import compute_approx_kl
 from miles.backends.training_utils.loss.hub.response_layout import response_layout
 from miles.backends.training_utils.loss.hub.score_centering import (
@@ -122,13 +123,27 @@ def score_centering_loss_function(
         ids = torch.cat((tokens.unsqueeze(-1), candidate_ids), dim=-1)
         return score_candidates(args, chunk, ids, chunk_size=layout.chunk_size)
 
+    candidate_ids = layout.rows_at_positions(candidates, fill=-1)
+    if isinstance(logits, SelectedTokenLogProbs):
+        with_entropy = args.entropy_coef != 0 or args.observe_training_entropy
+        scored = logits.response_slices(
+            args=args,
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
+            with_entropy=with_entropy,
+            entropy_requires_grad=args.entropy_coef != 0,
+            candidate_ids=candidate_ids,
+        )
+    else:
+        scored = layout.map_logit_rows(logits, score, side=candidates, side_fill=-1)
+
     return score_centering_objective(
         args,
-        scored=layout.map_logit_rows(logits, score, side=candidates, side_fill=-1),
+        scored=scored,
         active=layout.loss_masks().bool(),
         rollout_log_probs=layout.rows(batch["rollout_log_probs"]),
         advantages=layout.rows(batch["advantages"]),
-        candidate_ids=layout.rows_at_positions(candidates, fill=-1),
+        candidate_ids=candidate_ids,
         rollout_head_log_probs=layout.rows_at_positions(head_log_probs),
         ref_log_probs=layout.rows(batch["ref_log_probs"]) if args.use_kl_loss else None,
         reduce=layout.sum_of_sample_mean,

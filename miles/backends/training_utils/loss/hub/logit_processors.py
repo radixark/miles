@@ -1,5 +1,6 @@
 from argparse import Namespace
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from typing import Protocol
 
 import torch
@@ -38,6 +39,123 @@ class LMHead(Protocol):
 
     def project(self, hidden_rows: torch.Tensor) -> torch.Tensor:  # [n, H] -> this rank's [n, V / TP] logits
         ...
+
+
+@dataclass
+class TokenLogProbs:
+    """Backend-computed per-token log-probs (and entropies) passed in place of [1, T, V] logits.
+
+    log_probs[0, p] is the log-prob of token p + 1 under the logits at position p.
+    """
+
+    log_probs: torch.Tensor
+    entropy: torch.Tensor | None = None
+
+    @property
+    def device(self) -> torch.device:
+        return self.log_probs.device
+
+    def sum(self, dtype: torch.dtype | None = None) -> torch.Tensor:
+        total = self.log_probs.sum(dtype=dtype)
+        return total if self.entropy is None else total + self.entropy.sum(dtype=dtype)
+
+    def response_slices(
+        self,
+        *,
+        args: Namespace,
+        total_lengths: list[int],
+        response_lengths: list[int],
+        with_entropy: bool,
+        entropy_requires_grad: bool,
+    ) -> dict[str, list[torch.Tensor]]:
+        assert (
+            args.qkv_format == "thd" and get_parallel_state().cp.size == 1 and not args.true_on_policy_mode
+        ), "TokenLogProbs supports thd packing without context parallelism only"
+        assert not with_entropy or self.entropy is not None, "entropy was requested but the backend did not compute it"
+        log_probs, entropy, end = [], [], 0
+        for total_length, response_length in zip(total_lengths, response_lengths, strict=True):
+            end += total_length
+            start = end - response_length
+            log_probs.append(self.log_probs[0, start - 1 : end - 1])
+            if with_entropy:
+                chunk = self.entropy[0, start - 1 : end - 1]
+                entropy.append(chunk if entropy_requires_grad else chunk.detach())
+        return {"log_probs": log_probs, **({"entropy": entropy} if with_entropy else {})}
+
+
+@dataclass
+class SelectedTokenLogProbs:
+    """Backend-computed candidate log-probs [1, T, 1 + K] (and entropy [1, T]) in place of [1, T, V] logits.
+
+    selected[0, p, :] holds log-probs of [token_{p+1}, cand_0..cand_{K-1}] under the logits at position p.
+    """
+
+    selected: torch.Tensor
+    entropy: torch.Tensor | None = None
+
+    @property
+    def device(self) -> torch.device:
+        return self.selected.device
+
+    def sum(self, dtype: torch.dtype | None = None) -> torch.Tensor:
+        total = self.selected.sum(dtype=dtype)
+        return total if self.entropy is None else total + self.entropy.sum(dtype=dtype)
+
+    def response_slices(
+        self,
+        *,
+        args: Namespace,
+        total_lengths: list[int],
+        response_lengths: list[int],
+        with_entropy: bool,
+        entropy_requires_grad: bool,
+        candidate_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        assert (
+            args.qkv_format == "thd" and get_parallel_state().cp.size == 1 and not args.true_on_policy_mode
+        ), "SelectedTokenLogProbs supports thd packing without context parallelism only"
+        need_stored_entropy = with_entropy and not args.use_sampling_support_replay
+        assert (
+            not need_stored_entropy or self.entropy is not None
+        ), "entropy was requested but the backend did not compute it"
+        selected_parts, entropy_parts, end = [], [], 0
+        for total_length, response_length in zip(total_lengths, response_lengths, strict=True):
+            end += total_length
+            start = end - response_length
+            selected_parts.append(self.selected[0, start - 1 : end - 1])
+            if need_stored_entropy:
+                chunk = self.entropy[0, start - 1 : end - 1]
+                entropy_parts.append(chunk if entropy_requires_grad else chunk.detach())
+        selected = torch.cat(selected_parts, dim=0)
+        result: dict[str, torch.Tensor] = {}
+        if args.use_kl_loss:
+            result["kl_log_probs"] = selected[:, 0]
+        entropy = torch.cat(entropy_parts, dim=0) if need_stored_entropy else None
+        if args.use_sampling_support_replay:
+            assert candidate_ids is not None, "sampling-support replay requires candidate_ids"
+            selected, entropy = _renormalize_over_support(selected, candidate_ids >= 0, with_entropy=with_entropy)
+            if with_entropy and not entropy_requires_grad and entropy is not None:
+                entropy = entropy.detach()
+        result["selected"] = selected
+        if with_entropy:
+            result["entropy"] = entropy
+        return result
+
+
+def _renormalize_over_support(
+    selected: torch.Tensor, in_support: torch.Tensor, *, with_entropy: bool
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``[N, 1 + K]`` log-probs renormalized over each row's sampling support, and the entropy over it.
+
+    ``in_support`` ``[N, K]`` marks the candidates in the support. A row without one keeps its log-probs.
+    """
+    head = selected[:, 1:].masked_fill(~in_support, -torch.inf)
+    normalizer = torch.logsumexp(head, dim=-1, keepdim=True)
+    selected = selected - torch.where(in_support.any(-1, keepdim=True), normalizer, 0.0)
+    if not with_entropy:
+        return selected, None
+    head = selected[:, 1:].masked_fill(~in_support, -torch.inf)
+    return selected, -(head.exp() * torch.where(torch.isfinite(head), head, 0.0)).sum(-1)
 
 
 def _flatten_logits(logits: torch.Tensor, qkv_format: str, max_seq_lens: list[int] | None) -> torch.Tensor:
@@ -247,6 +365,45 @@ def get_log_probs_and_entropy(
         a list of `[R]` tensors.
     """
     assert non_loss_data
+    if isinstance(logits, TokenLogProbs):
+        if rollout_sampling_mask is not None or args.loss_type == "score_centering":
+            raise ValueError("TokenLogProbs supports neither sampling-mask replay nor score centering")
+        return logits.response_slices(
+            args=args,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            with_entropy=with_entropy,
+            entropy_requires_grad=entropy_requires_grad,
+        )
+    if isinstance(logits, SelectedTokenLogProbs):
+        if rollout_sampling_mask is None:
+            return TokenLogProbs(logits.selected[..., 0], logits.entropy).response_slices(
+                args=args,
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+                with_entropy=with_entropy,
+                entropy_requires_grad=entropy_requires_grad,
+            )
+        assert (
+            args.qkv_format == "thd" and get_parallel_state().cp.size == 1 and not args.true_on_policy_mode
+        ), "SelectedTokenLogProbs supports thd packing without context parallelism only"
+        log_probs_list, entropy_list, end = [], [], 0
+        for total_length, response_length, mask in zip(
+            total_lengths, response_lengths, rollout_sampling_mask, strict=True
+        ):
+            end += total_length
+            start = end - response_length
+            sel = logits.selected[0, start - 1 : end - 1]
+            _, mask_offsets = mask._as_tensors()
+            lengths = mask_offsets.diff().to(sel.device)
+            k = sel.size(-1) - 1
+            assert (lengths <= k).all(), f"sampling support size {int(lengths.max())} exceeds candidate width {k}"
+            in_support = torch.arange(k, device=sel.device) < lengths[:, None]
+            sel, ent = _renormalize_over_support(sel, in_support, with_entropy=with_entropy)
+            log_probs_list.append(sel[:, 0])
+            if with_entropy:
+                entropy_list.append(ent if entropy_requires_grad else ent.detach())
+        return {"log_probs": log_probs_list, **({"entropy": entropy_list} if with_entropy else {})}
     if rollout_sampling_mask is not None:
         for sample_index, (sampling_mask, response_length) in enumerate(
             zip(rollout_sampling_mask, response_lengths, strict=True)
