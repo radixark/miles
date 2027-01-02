@@ -223,7 +223,7 @@ Operational notes for multi-slice runs:
   onto any trainer worker node, not only host `0`. Point `--data-dir` (and pre-staged `--model-dir`)
   to shared storage mounted on every trainer host.
 - **Presets, recipes & overrides:** Supported `--model-name` presets are `Qwen3-4B`, `Qwen3.5-0.8B`,
-  and `Qwen3.5-35B-A3B`; add `--fully-async` to submit `train_async.py`, `--recipe epoch` for one
+  `Qwen3.5-35B-A3B`, and `Qwen3-0.6B` (GSM8K, below); add `--fully-async` to submit `train_async.py`, `--recipe epoch` for one
   pass over `dapo-math-17k` (`--num-epoch 1`, matching the single-host Qwen3-4B ICI recipe), and
   `--max-running-requests` / `--disable-radix-cache` (`--no-disable-radix-cache`) /
   `--sglang-extra-args` to tune `sglang.launch_server`. `Qwen3.5-*` presets enable
@@ -242,6 +242,27 @@ Operational notes for multi-slice runs:
   `--check-weight-update-skip-list axis_map` in `--extra-args`: Qwen3.5 models keep non-persistent
   `rotary_emb.axis_map` buffers that `reset_tensors` randomizes without weight sync restoring them
   (checkpoint `visual.*` towers are synced by `TitanHfWeightIterator`).
+
+### GSM8K smoke (`Qwen3-0.6B`)
+
+`--model-name Qwen3-0.6B` trains on GSM8K. `prepare` fetches `zhuzilin/gsm8k` into `<data-dir>/gsm8k`, whose
+`train.parquet` and `test.parquet` hold each question as chat `messages` (the system turn asks for a `\boxed{}`
+answer) and its answer as `label`, so `train` reads them as they are (`--input-key messages`) and grades them with
+`--rm-type math`. The preset reads the prompts in file order (`--no-rollout-shuffle`) with thinking off, caps prompts
+at 512 tokens (no GSM8K prompt is that long) and responses at 2048 in a 4096-token context, and serves 8 TP1 engines
+per rollout host. The smoke run, on one 2x2x1 trainer host and one 2x2x1 rollout host:
+
+```bash
+python3 scripts/tpu/run_multislice_tpu_sync.py prepare --model-name Qwen3-0.6B
+SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py sglang --model-name Qwen3-0.6B
+SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3-0.6B \
+  --head-ip <trainer0_ip> --rollout-hosts <rollout0_ip> --recipe two_step
+```
+
+`two_step` is the shortest run that samples from trained weights: the trainer sends its initial weights, trains on
+rollout 0 (prompts 0-7 of `train.parquet`, 4 samples each), sends the update, and rollout 1 (prompts 8-15) samples
+from it. Each step should log a nonzero `train/grad_norm` (zero means every prompt's samples scored alike). `bench`
+runs 4 rollouts of 128 prompts x 16 samples; `full` and `epoch` evaluate on `test.parquet`.
 
 ## Notes
 

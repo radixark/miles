@@ -8,7 +8,8 @@ default) or `tpu_weight_sync.integrations.miles.delta.UpdateWeightTpuDelta` (`tp
 `radixark/tpu-weight-sync`, with zero full-model All-Gather on the trainer.
 
 Roles (run one command per host role; export the same `SGLANG_ADMIN_API_KEY` on every host):
-  * `prepare`: download the HF checkpoint and DAPO / AIME datasets once onto shared storage.
+  * `prepare`: download the HF checkpoint and DAPO / AIME datasets (plus GSM8K for Qwen3-0.6B) once
+    onto shared storage.
   * `sglang`: run on each `2x2x1` rollout host; serves `8 // tp_size` SGLang engines in the foreground.
   * `worker`: run on trainer worker hosts; pass `--trainer-hosts` (recommended: derives rank from local
     IP and rejects rank 0 or order mismatches) or an explicit `--node-rank 1 .. num_nodes-1`, joins Ray
@@ -21,13 +22,15 @@ Roles (run one command per host role; export the same `SGLANG_ADMIN_API_KEY` on 
     `ray start`.
 
 Args:
-  --model-name: Qwen3-4B, Qwen3.5-0.8B, or Qwen3.5-35B-A3B; also the checkpoint directory under
-    --model-dir. Note: Qwen3.5-0.8B on DAPO-Math-17k with max_resp=4096 hits ~90-97% truncation
+  --model-name: Qwen3-4B, Qwen3.5-0.8B, Qwen3.5-35B-A3B, or Qwen3-0.6B; also the checkpoint directory
+    under --model-dir. Note: Qwen3.5-0.8B on DAPO-Math-17k with max_resp=4096 hits ~90-97% truncation
     (`grad_norm=0`) and is intended for fast connectivity/weight-sync smoke runs (`two_step` /
     `smoke`); for 0.8B convergence runs, raise `--rollout-max-response-len` via `--extra-args` or
-    switch to an easier dataset (e.g. GSM8K).
-  --recipe: two_step, smoke, bench, full (100 rollouts + eval), or epoch (one pass over dapo-math-17k
-    with `--num-epoch 1` + eval, matching the single-host Qwen3-4B ICI recipe).
+    switch to an easier dataset (e.g. GSM8K). Qwen3-0.6B trains on GSM8K (`zhuzilin/gsm8k`) in file
+    order with TP1 engines and evaluates on its test split; `two_step` is its smoke run
+    (scripts/tpu/README.md, "GSM8K smoke").
+  --recipe: two_step, smoke, bench, full (100 rollouts + eval), or epoch (one pass over the training
+    prompts with `--num-epoch 1` + eval, matching the single-host Qwen3-4B ICI recipe).
   --num-nodes: trainer slice host count (1 for 2x2x1, 2 for 2x2x2, 4 for 2x2x4, ...; inferred from
     --trainer-hosts when omitted, defaults to 1).
   --head-ip: IP of trainer host 0 (Ray head and torch.distributed MASTER_ADDR); defaults to
@@ -159,6 +162,17 @@ class _MultiSliceModel:
     eval_data: str = "aime-2024"
     needs_dapo_eval: bool = False
     train_args: str = ""
+    # the training prompts: a file under --data-dir and the key holding each prompt (DAPO-Math-17k by default)
+    prompt_data: str = "dapo-math-17k/dapo-math-17k.jsonl"
+    input_key: str = "prompt"
+    # a Hugging Face dataset `prepare` fetches into --data-dir besides DAPO-Math-17k and AIME-2024
+    hf_dataset: str = ""
+    # False reads the prompts in file order (--no-rollout-shuffle)
+    rollout_shuffle: bool = True
+    # None: the context the response leaves (seq_len - default_max_resp)
+    max_prompt_len: int | None = None
+    # the eval recipes' --eval-prompt-data as (name, file under --data-dir); None: AIME from eval_data
+    eval_prompt_data: tuple[str, str] | None = None
 
 
 _MODELS: dict[str, _MultiSliceModel] = {
@@ -222,6 +236,30 @@ _MODELS: dict[str, _MultiSliceModel] = {
         eval_data=_DAPO_EVAL_DATA,
         needs_dapo_eval=True,
     ),
+    # GSM8K smoke preset. zhuzilin/gsm8k ships train / test parquet splits of {messages, label}, whose system turn
+    # asks for a \boxed{} answer that `--rm-type math` grades. The prompts are read in file order, so every run
+    # trains on the same batches.
+    "Qwen3-0.6B": _MultiSliceModel(
+        name="Qwen3-0.6B",
+        titan_model_name="qwen3",
+        titan_model_flavor="0.6B",
+        default_tp=1,
+        default_ep=1,
+        seq_len=4096,
+        default_max_resp=2048,
+        default_rollout_bs=128,
+        default_n_samples=16,
+        max_running_requests=128,
+        default_mem_fraction_static=0.70,
+        train_args="--titan-fsdp-gather-once ",
+        prompt_data="gsm8k/train.parquet",
+        input_key="messages",
+        hf_dataset="zhuzilin/gsm8k",
+        rollout_shuffle=False,
+        # GSM8K prompts stay far below this under the Qwen3 chat template, so the cap drops none of them
+        max_prompt_len=512,
+        eval_prompt_data=("gsm8k", "gsm8k/test.parquet"),
+    ),
 }
 
 
@@ -268,7 +306,7 @@ def _validate_topology_devices(topology: str, expected_devices: int) -> None:
 @dataclass
 class ScriptArgs(command_utils.ExecuteTrainConfig):
     run_id: str = field(default_factory=lambda: command_utils.create_run_id())
-    model_name: Literal["Qwen3-4B", "Qwen3.5-0.8B", "Qwen3.5-35B-A3B"] = "Qwen3-4B"
+    model_name: Literal["Qwen3-4B", "Qwen3.5-0.8B", "Qwen3.5-35B-A3B", "Qwen3-0.6B"] = "Qwen3-4B"
     recipe: Literal["two_step", "smoke", "bench", "full", "epoch"] = "full"
     model_dir: str = "/root/models"
     data_dir: str = "/root/datasets"
@@ -574,6 +612,8 @@ def _prepare(args: ScriptArgs) -> None:
         [f"hf download Qwen/{model.name} --local-dir {args.model_dir}/{model.name}"],
         dataset_cmds,
     )
+    if model.hf_dataset:
+        args.create_backend().hf_download_dataset(model.hf_dataset, data_dir=args.data_dir)
 
 
 def _resolve_local_ip(head_ip: str) -> str:
@@ -651,7 +691,7 @@ app = typer.Typer()
 @app.command()
 @command_utils.dataclass_cli
 def prepare(args: ScriptArgs) -> None:
-    """Download the model checkpoint and DAPO / AIME datasets."""
+    """Download the model checkpoint and DAPO / AIME datasets (plus GSM8K for Qwen3-0.6B)."""
     _prepare(args)
 
 
@@ -722,28 +762,31 @@ def train(args: ScriptArgs) -> None:
 
     ckpt_args = f"--hf-checkpoint {args.model_dir}/{model.name}"
 
+    max_prompt_len = model.seq_len - model.default_max_resp if model.max_prompt_len is None else model.max_prompt_len
     rollout_args = (
-        f"--prompt-data {args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl "
-        "--input-key prompt "
+        f"--prompt-data {args.data_dir}/{model.prompt_data} "
+        f"--input-key {model.input_key} "
         "--label-key label "
         "--apply-chat-template "
         """--apply-chat-template-kwargs '{"enable_thinking":false}' """
-        "--rollout-shuffle "
+        # train.py shuffles unless told otherwise, so file order takes the explicit flag
+        f"{'--rollout-shuffle ' if model.rollout_shuffle else '--no-rollout-shuffle '}"
         f"{model.rollout_args}"
         f"{'--num-epoch 1 ' if recipe.num_rollout is None else f'--num-rollout {recipe.num_rollout} '}"
         f"--rollout-batch-size {rollout_bs} "
         f"--n-samples-per-prompt {n_samples} "
         f"--rollout-max-response-len {model.default_max_resp} "
-        f"--rollout-max-prompt-len {model.seq_len - model.default_max_resp} "
+        f"--rollout-max-prompt-len {max_prompt_len} "
         "--rollout-temperature 1 "
         f"--global-batch-size {global_bs} "
     )
 
     eval_args = ""
     if recipe.enable_eval:
+        eval_name, eval_file = model.eval_prompt_data or ("aime", f"{model.eval_data}/{model.eval_data}.jsonl")
         eval_args = (
             "--eval-interval 10 "
-            f"--eval-prompt-data aime {args.data_dir}/{model.eval_data}/{model.eval_data}.jsonl "
+            f"--eval-prompt-data {eval_name} {args.data_dir}/{eval_file} "
             "--n-samples-per-eval-prompt 4 "
             f"--eval-max-response-len {model.default_max_resp} "
             "--eval-top-p 1 "
