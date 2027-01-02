@@ -38,7 +38,7 @@ def _int32_payload(rows):
 def test_decode_reads_the_default_int32_payload():
     rows = _routing(9, dtype=np.int32)
     out = decode_routed_experts(_int32_payload(rows), 9, 3)
-    assert out.dtype == np.int32
+    assert out.dtype == np.uint8
     np.testing.assert_array_equal(out, rows)
     np.testing.assert_array_equal(
         decode_routed_experts(_int32_payload(rows), 8, 3, allow_extra_tail_row=True), rows[:8]
@@ -46,6 +46,25 @@ def test_decode_reads_the_default_int32_payload():
     with pytest.raises(ValueError):
         decode_routed_experts(_int32_payload(rows[:, :2]), 9, 3)
     assert decode_routed_experts(_int32_payload(rows[:0]), 0, 3).shape == (0, 3, 0)
+
+
+@pytest.mark.parametrize(
+    ("values", "expected_dtype"),
+    [
+        ([0, 1, 127, 255], np.uint8),
+        ([-1, 0, 127, 255], np.int16),
+        ([0, 256, 383, 32767], np.int16),
+        ([-32768, 0, 1, 32767], np.int16),
+        ([0, 1, 32768, 65535], np.int32),
+        ([-32769, 0, 1, 2], np.int32),
+    ],
+)
+def test_decode_int32_narrows_to_smallest_lossless_dtype(values, expected_dtype):
+    rows = np.asarray(values, dtype=np.int32).reshape(1, 2, 2)
+    out = decode_routed_experts(_int32_payload(rows), 1, 2)
+    assert out.dtype == expected_dtype
+    assert out.dtype in ROUTED_EXPERTS_DTYPES
+    np.testing.assert_array_equal(out, rows)
 
 
 def test_decode_drops_only_an_allowed_stop_edge_tail_row():
@@ -97,6 +116,23 @@ def test_additional_r3_replaces_the_padded_rows_of_a_tool_observation():
     merged = _merge_routed_experts(SimpleNamespace(num_layers=3), sample, payload, {"meta_info": meta_info})
     np.testing.assert_array_equal(merged, rows)
     assert merged.dtype == rows.dtype  # the padding's signed dtype does not outlive the padding
+
+
+def test_additional_r3_preserves_wider_retained_dtype_when_patch_narrows():
+    # A >256-expert model (e.g., 384 experts) may retain int16 rows while a short raw-int32
+    # incremental patch only hits experts <= 255 and narrows to uint8; merging must promote
+    # instead of wrapping retained values into uint8.
+    retained = _routing(6, num_experts=384, dtype=np.int16, seed=1)
+    retained[0, 0, 0] = 300
+    patch_rows = _routing(4, num_experts=128, dtype=np.int32, seed=2)
+    sample = Sample(tokens=list(range(7)), rollout_routed_experts=retained)
+    payload = {"input_ids": list(range(8)), "return_routed_experts": True, "routed_experts_start_len": 6}
+
+    sample.tokens = list(range(11))
+    meta_info = {"routed_experts": _int32_payload(patch_rows), "prompt_tokens": 8, "completion_tokens": 3}
+    merged = _merge_routed_experts(SimpleNamespace(num_layers=3), sample, payload, {"meta_info": meta_info})
+    assert merged.dtype == np.int16
+    np.testing.assert_array_equal(merged, np.concatenate((retained, patch_rows.astype(np.int16))))
 
 
 def test_num_forwarded_rows_leaves_out_only_trailing_padding():

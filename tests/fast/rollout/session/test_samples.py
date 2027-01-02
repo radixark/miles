@@ -906,7 +906,8 @@ class TestAdditionR3Assembly:
         assert merged_addition.tokens == merged_full.tokens == accumulated
         assert merged_addition.loss_mask == merged_full.loss_mask
         assert merged_addition.rollout_log_probs == merged_full.rollout_log_probs
-        assert merged_addition.rollout_routed_experts.dtype == np.int32
+        assert merged_addition.rollout_routed_experts.dtype == merged_full.rollout_routed_experts.dtype
+        assert merged_addition.rollout_routed_experts.dtype == (np.int32 if encoding == ZSTD else np.uint8)
         assert np.array_equal(merged_addition.rollout_routed_experts, merged_full.rollout_routed_experts)
         assert np.array_equal(merged_addition.rollout_routed_experts, full)
 

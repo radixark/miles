@@ -2,9 +2,10 @@
 
 SGLang returns raw int32 rows by default and, with ``--sglang-routed-experts-encoding zstd``,
 its compressed payload (``sglang.srt.state_capturer.routed_experts_codec``), whose rows
-arrive in the capturer's narrow host dtype; rollout keeps them that narrow and the
-trainer widens them before padding. The codec is imported only for a zstd payload, so
-Miles also runs on SGLang builds without it.
+arrive in the capturer's narrow host dtype. Both paths keep rollout rows in a narrow dtype
+from ``ROUTED_EXPERTS_DTYPES`` (``uint8`` / ``int16`` / ``int32``) — raw int32 payloads are
+losslessly narrowed on decode — and the trainer widens them to ``int32`` before padding.
+The codec is imported only for a zstd payload, so Miles also runs on SGLang builds without it.
 """
 
 import numpy as np
@@ -54,9 +55,23 @@ def decode_routed_experts(
     return rows
 
 
+def _narrow_routed_experts(rows: np.ndarray) -> np.ndarray:
+    """Store decoded expert IDs in the narrowest lossless dtype of ``ROUTED_EXPERTS_DTYPES``."""
+    if rows.size == 0:
+        return rows
+    lo = int(rows.min())
+    hi = int(rows.max())
+    if 0 <= lo and hi <= 255:
+        return rows.astype(np.uint8)
+    if -32768 <= lo and hi <= 32767:
+        return rows.astype(np.int16)
+    return rows
+
+
 def _decode_int32(payload: str, num_tokens: int, num_layers: int) -> np.ndarray:
-    """Raw int32 rows, whose topk is recovered from the payload length."""
+    """Raw int32 rows, whose topk is recovered from the payload length, narrowed losslessly."""
     flat = np.frombuffer(pybase64.b64decode(payload, validate=True), dtype=np.int32)
     if flat.size == 0:  # no rows, so no topk to recover
         return flat.reshape(0, num_layers, 0)
-    return flat.reshape(-1, num_layers, flat.size // (num_tokens * num_layers))
+    rows = flat.reshape(-1, num_layers, flat.size // (num_tokens * num_layers))
+    return _narrow_routed_experts(rows)
