@@ -9,7 +9,9 @@ from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 _FIXED_TS = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
-def _make_event(*, rollout_id: int, engine_checksums: list[dict[str, str]]) -> InferenceEngineWeightChecksumEvent:
+def _make_event(
+    *, rollout_id: int, engine_checksums: list[dict[str, str]], layouts: list[str] | None = None
+) -> InferenceEngineWeightChecksumEvent:
     return InferenceEngineWeightChecksumEvent(
         timestamp=_FIXED_TS,
         source=SimpleProcessIdentity(component="main"),
@@ -18,7 +20,12 @@ def _make_event(*, rollout_id: int, engine_checksums: list[dict[str, str]]) -> I
         debug_trainer_load_state_timestamp=0.0,
         debug_weight_update_id=f"update-{rollout_id + 1}",
         engine_snapshots=[
-            dict(cell_id=f"cell-{index}", workers_hash=f"incarnation-{index}", tensor_checksums=checksums)
+            dict(
+                cell_id=f"cell-{index}",
+                workers_hash=f"incarnation-{index}",
+                tensor_checksums=checksums,
+                layout=layouts[index] if layouts else "",
+            )
             for index, checksums in enumerate(engine_checksums)
         ],
     )
@@ -85,3 +92,14 @@ class TestCheck:
         mismatches = check(events)
         assert len(mismatches) == 1
         assert "version_2/" in mismatches[0].label_a
+
+    def test_engines_are_compared_only_with_engines_of_their_own_layout(self) -> None:
+        """Rank 0 holds the whole tensor at TP1 and half of it at TP2, so comparing them stopped healthy runs; a stale
+        engine must still be found among its equals."""
+        tp1, tp2, stale = {"rank0/w": "whole"}, {"rank0/w": "half-0", "rank1/w": "half-1"}, {"rank0/w": "old"}
+        layouts = ["tp1-dp1-pp1", "tp2-dp1-pp1", "tp1-dp1-pp1"]
+
+        assert check([_make_event(rollout_id=0, engine_checksums=[tp1, tp2, tp1], layouts=layouts)]) == []
+
+        [mismatch] = check([_make_event(rollout_id=0, engine_checksums=[tp1, tp2, stale], layouts=layouts)])
+        assert (mismatch.label_a, mismatch.label_b) == ("version_1/cell_cell-0", "version_1/cell_cell-2")

@@ -21,6 +21,7 @@ class WeightMovementIssue(FrozenStrictBaseModel):
     debug_trainer_load_state_timestamp: float
     weight_version_before: int
     weight_version_after: int
+    engine_layout: str
     kind: Literal["tensor_set_changed", "unchanged_tensors", "unchanged_weights"]
     description: str
 
@@ -30,12 +31,13 @@ class WeightMovementIssue(FrozenStrictBaseModel):
 
 
 def check(events: list[Event], *, include_latest: bool = False) -> list[WeightMovementIssue]:
-    """Check: every tensor changes between adjacent published versions of one trainer load state."""
+    """Check: every tensor changes between adjacent published versions of one trainer load state, separately for each
+    engine layout."""
     latest = max(
         (event.timestamp for event in events if isinstance(event, (WeightUpdateResultEvent, TrainGroupStepEndEvent))),
         default=None,
     )
-    versions: dict[tuple[str | None, float], dict[int, dict[str, str]]] = {}
+    versions: dict[tuple[str | None, float, str], dict[int, dict[str, str]]] = {}
     first_observed_at: dict[tuple[str | None, float], datetime] = {}
     for event in sorted(events, key=lambda event: event.timestamp):
         if not isinstance(event, InferenceEngineWeightChecksumEvent):
@@ -45,10 +47,11 @@ def check(events: list[Event], *, include_latest: bool = False) -> list[WeightMo
         lineage = (event.trainer_model_id, event.debug_trainer_load_state_timestamp)
         first_observed_at.setdefault(lineage, event.timestamp)
         for snapshot in event.engine_snapshots:
-            versions.setdefault(lineage, {}).setdefault(event.weight_version, snapshot.tensor_checksums)
+            by_version = versions.setdefault((*lineage, snapshot.layout), {})
+            by_version.setdefault(event.weight_version, snapshot.tensor_checksums)
 
     issues: list[WeightMovementIssue] = []
-    for (trainer_model_id, load_state_timestamp), by_version in versions.items():
+    for (trainer_model_id, load_state_timestamp, layout), by_version in versions.items():
         args = trainer_args(
             events,
             names=_APPLICABILITY_ARG_NAMES,
@@ -74,6 +77,7 @@ def check(events: list[Event], *, include_latest: bool = False) -> list[WeightMo
                     debug_trainer_load_state_timestamp=load_state_timestamp,
                     weight_version_before=before,
                     weight_version_after=after,
+                    engine_layout=layout,
                     kind=kind,
                     description=description,
                 )

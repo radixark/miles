@@ -1135,7 +1135,12 @@ class TestUpdateWeights:
         )
         body = {
             "success": True,
-            "ranks": [{"checksums": {"w": "checksum-7"}, "parallelism_info": [{"role": "target", "rank": 0}]}],
+            "ranks": [
+                {
+                    "checksums": {"w": "checksum-7"},
+                    "parallelism_info": [{"role": "target", "rank": 0, "tp_size": 1, "dp_size": 1, "pp_size": 1}],
+                }
+            ],
         }
         return MagicMock(
             start_update_weights=AsyncMock(return_value=info),

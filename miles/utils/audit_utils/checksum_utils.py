@@ -15,6 +15,8 @@ class InferenceEngineChecksumSnapshot(FrozenStrictBaseModel):
     cell_id: str = Field(min_length=1)
     workers_hash: str = Field(min_length=1)
     tensor_checksums: InferenceEngineChecksums = Field(min_length=1)
+    # from describe_inference_engine_layout; empty in events written before it was recorded
+    layout: str = ""
 
 
 def merge_inference_engine_ranks(engine_body: dict[str, Any]) -> InferenceEngineChecksums:
@@ -32,6 +34,13 @@ def merge_inference_engine_ranks(engine_body: dict[str, Any]) -> InferenceEngine
         for name, value in rank_info["checksums"].items():
             merged[f"rank{rank}/{name}"] = value
     return merged
+
+
+def describe_inference_engine_layout(engine_body: dict[str, Any]) -> str:
+    """How the engine splits the model over its ranks. Rank r of two engines holds the same tensors only if this is
+    equal, so checksums of engines that differ in it say nothing about each other."""
+    target = next(info for info in engine_body["ranks"][0]["parallelism_info"] if info["role"] == "target")
+    return f"tp{target['tp_size']}-dp{target['dp_size']}-pp{target['pp_size']}"
 
 
 def diff_inference_engine_checksums(expected: InferenceEngineChecksums, actual: InferenceEngineChecksums) -> list[str]:
