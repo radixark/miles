@@ -1,3 +1,4 @@
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -5,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from miles.rollout import data_source
 from miles.rollout.data_source import (
     DataSource,
     LegacyRolloutDataSourceWithBuffer,
@@ -117,3 +119,60 @@ def test_a_mix_checkpoint_starts_the_single_dataset_over_without_the_flag(tmp_pa
     source.sample_group_index = source.sample_index = 0
     source.load_sample_ids(tmp_path)
     assert (source.sample_group_index, source.sample_index) == (5, 10)
+
+
+class _WordTokenizer:
+    def __call__(self, prompts, add_special_tokens=False):
+        return {"input_ids": [prompt.split() for prompt in prompts]}
+
+
+def _global_dataset_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompts: list[str], *, max_prompt_len: int | None
+) -> RolloutDataSource:
+    monkeypatch.setattr(data_source, "_load_prompt_tokenizer_and_processor", lambda args: (_WordTokenizer(), None))
+    prompt_data = tmp_path / "prompts.jsonl"
+    prompt_data.write_text("".join(json.dumps({"input": prompt}) + "\n" for prompt in prompts))
+    args = _make_args(
+        rollout_global_dataset=True,
+        prompt_data=str(prompt_data),
+        rollout_max_prompt_len=max_prompt_len,
+        rollout_seed=42,
+        n_samples_per_prompt=2,
+        input_key="input",
+        label_key=None,
+        metadata_key="metadata",
+        tool_key=None,
+        multimodal_keys=None,
+        multimodal_token_space_processing=False,
+        inline_media=False,
+        shared_media_dir=None,
+        apply_chat_template=False,
+        apply_chat_template_kwargs={},
+    )
+    return RolloutDataSource(args)
+
+
+class TestADatasetWithoutPrompts:
+    def test_a_dataset_empty_after_filtering_fails_at_startup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An empty dataset answers every request with no group, and the rollout loop asks again without yielding."""
+        with pytest.raises(ValueError, match=r"prompts\.jsonl has no prompts within --rollout-max-prompt-len 1$"):
+            _global_dataset_source(tmp_path, monkeypatch, ["two words", "three words here"], max_prompt_len=1)
+
+    @pytest.mark.parametrize("max_prompt_len", [None, 4])
+    def test_a_data_file_without_rows_fails_at_startup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_prompt_len: int | None
+    ) -> None:
+        """The same refusal with and without a length limit, not an index error from the filter."""
+        named_limit = "$" if max_prompt_len is None else f" within --rollout-max-prompt-len {max_prompt_len}$"
+        with pytest.raises(ValueError, match=rf"prompts\.jsonl has no prompts{named_limit}"):
+            _global_dataset_source(tmp_path, monkeypatch, [], max_prompt_len=max_prompt_len)
+
+    def test_one_prompt_within_the_limit_is_enough(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A dataset shorter than a request wraps around, so every request still returns groups."""
+        source = _global_dataset_source(tmp_path, monkeypatch, ["short", "three words here"], max_prompt_len=1)
+
+        groups = source.get_samples(2)
+
+        assert [[sample.prompt for sample in group] for group in groups] == [["short", "short"]] * 2
