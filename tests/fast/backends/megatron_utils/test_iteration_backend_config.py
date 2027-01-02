@@ -108,6 +108,11 @@ class TestBackendTrainLoopOptions:
         monkeypatch.setattr(MTPLossLoggingHelper, "tracker", {"values": torch.tensor(8.0)})
         monkeypatch.setattr(MTPLossLoggingHelper, "reduce_loss_in_tracker", reduced)
         monkeypatch.setattr(MTPLossLoggingHelper, "clean_loss_in_tracker", cleaned)
+        monkeypatch.setattr(
+            model_sdk.module,
+            "_reduce_moe_aux_losses",
+            lambda config, num_microbatches: {"load_balancing_loss": torch.tensor(float(num_microbatches))},
+        )
         event_logger = EventLogger(log_dir=tmp_path, source=SimpleProcessIdentity(component="main"))
         monkeypatch.setattr(event_logger_module, "_event_logger", event_logger)
 
@@ -127,6 +132,7 @@ class TestBackendTrainLoopOptions:
         records = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
         [metric] = [record for record in records if record["type"] == "metric"]
         assert metric["metrics"]["train/mtp_loss"] == expected
+        assert metric["metrics"]["train/load_balancing_loss"] == 4.0
         assert outcome == TrainStepOutcome.NORMAL
         assert disable.call_count == collect.call_count == int(manual_gc)
         reduced.assert_called_once_with()

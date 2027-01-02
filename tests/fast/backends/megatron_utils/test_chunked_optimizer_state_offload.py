@@ -256,7 +256,7 @@ class TestTrainStepChunkedOffloadWiring:
 
         events: list[str] = []
         optimizer = _RecordingChunkedOptimizer(events=events)
-        model_config = SimpleNamespace()
+        model_config = SimpleNamespace(num_moe_experts=None)
         args = with_backend_values(
             train_one_step_env.args,
             chunked_optimizer_state_offload=True,
