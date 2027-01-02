@@ -1733,6 +1733,12 @@ def miles_validate_args(args):
             parse_teacher_urls(args.opd_teacher_urls)  # fail fast on malformed/duplicate entries
 
         if args.opd_type == "megatron":
+            if args.train_backend != "megatron":
+                raise ValueError(
+                    f"--opd-type megatron requires --train-backend megatron, got {args.train_backend}: "
+                    "the teacher is loaded in the Megatron trainer. "
+                    "Use --opd-type sglang to get teacher log-probs from an external server instead."
+                )
             if args.opd_teacher_load is None:
                 raise ValueError(
                     "--opd-teacher-load is required when --opd-type=megatron. "

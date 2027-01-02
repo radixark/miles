@@ -2543,6 +2543,45 @@ class TestMtpTrainingValidation:
         assert warned is expect_warning
 
 
+class TestOpdTeacherBackendValidation:
+    """Only the Megatron trainer loads an OPD teacher; an SGLang teacher scores during rollout, whatever the trainer."""
+
+    def _validate_torch_native(self, backend, build_parser, extra):
+        parser = build_parser(extra_args_provider=get_miles_extra_args_provider())
+        args = parser.parse_args(
+            ["--train-backend", backend, "--use-opd", "--num-rollout", "1"]
+            + extra
+            + DYNAMIC_BATCH_ARGS
+            + REQUIRED_ARGS
+        )
+        miles_validate_args(args)
+        return args
+
+    @pytest.mark.parametrize("teacher_exists", [True, False])
+    @pytest.mark.parametrize(
+        "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
+    )
+    def test_torch_native_rejects_an_in_trainer_teacher(self, tmp_path, backend, build_parser, teacher_exists):
+        """The backend is refused before the teacher path is checked, so fixing the path is never suggested first."""
+        teacher = tmp_path if teacher_exists else tmp_path / "missing"
+        with pytest.raises(ValueError, match=f"requires --train-backend megatron, got {backend}.*--opd-type sglang"):
+            self._validate_torch_native(
+                backend, build_parser, ["--opd-type", "megatron", "--opd-teacher-load", str(teacher)]
+            )
+
+    @pytest.mark.parametrize(
+        "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
+    )
+    def test_torch_native_accepts_an_sglang_teacher(self, backend, build_parser):
+        args = self._validate_torch_native(backend, build_parser, ["--opd-type", "sglang"])
+        assert args.opd_type == "sglang"
+
+    def test_megatron_accepts_an_in_trainer_teacher(self, tmp_path):
+        args = _parse_megatron_args(["--use-opd", "--opd-type", "megatron", "--opd-teacher-load", str(tmp_path)])
+        miles_validate_args(args)
+        assert args.opd_teacher_load == str(tmp_path)
+
+
 class TestCriticSaveDerivation:
     def _validate(self, extra):
         parser = get_megatron_arg_parser()

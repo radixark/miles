@@ -19,7 +19,8 @@ class OnPolicyDistillationConfig(BaseConfig):
             help=(
                 "Type of on-policy distillation. "
                 "'sglang': Teacher log-probs are obtained from external SGLang server during rollout. "
-                "'megatron': Teacher model is loaded via --opd-teacher-load and forwarded during training."
+                "'megatron': Teacher model is loaded via --opd-teacher-load and forwarded during training; "
+                "requires --train-backend megatron."
             ),
         ),
     ] = None

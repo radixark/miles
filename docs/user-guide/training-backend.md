@@ -491,6 +491,9 @@ Attention needs none of this. `--attn-implementation` is passed straight to `fro
 
 **No LoRA.** [LoRA](/advanced/lora) needs Megatron-LM or torchtitan.
 
+**No in-trainer distillation teacher.** `--opd-type megatron` is rejected; see
+[On-Policy Distillation](/advanced/on-policy-distillation#two-teacher-modes).
+
 </Warning>
 
 For large models, multi-rack jobs, or any recipe whose fit depends on tensor, pipeline or
@@ -645,8 +648,8 @@ because that check compares the engine against the original HF checkpoint.
 `miles/backends/torchtitan_utils/models/`.** There is no per-architecture spec to write; a
 new model is a Python package that assembles torchtitan's own blocks.
 
-**No Muon (`--optimizer adam` only), no on-policy distillation, and
-`--ref-update-interval` is rejected** rather than silently ignored.
+**No Muon (`--optimizer adam` only), no in-trainer distillation teacher
+(`--opd-type megatron`), and `--ref-update-interval` is rejected** rather than silently ignored.
 
 **Host offload is FSDP2's, validated on `glm5_next` only.** `--optimizer-cpu-offload` keeps the
 weights, gradients and Adam state on the host and steps Adam on the CPU, and
