@@ -420,6 +420,11 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
                 # The turn is rolled back to this point when the expansion leaves no room for a response.
                 checkpoint = _checkpoint_before_observation(sample)
                 mm_token_expansion_start_len = checkpoint.num_tokens
+            elif budget is not None and len(obs_prompt_ids) > budget:
+                # The legacy processor already expanded the media. A partial observation could split an image.
+                sample.status = Sample.Status.TRUNCATED
+                break
+
             obs_log_probs = [0.0] * len(obs_prompt_ids)
             _append_to_sample(sample, response_tokens, obs_prompt_ids, obs_log_probs, loss_mask_val=0)
             budget = _update_budget(budget, len(obs_prompt_ids))
