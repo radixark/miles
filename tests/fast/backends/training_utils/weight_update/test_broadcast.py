@@ -13,6 +13,9 @@ from miles.backends.training_utils.weight_update.protocols.broadcast import (
     disconnect_rollout_engines_from_distributed,
     update_weights_from_distributed,
 )
+from miles.platforms import Platform, current_platform
+from miles.platforms.neuron import NeuronPlatform
+from miles.platforms.xpu import XpuPlatform
 from miles.utils import async_utils
 
 _BROADCAST_MODULE = "miles.backends.training_utils.weight_update.protocols.broadcast"
@@ -246,3 +249,153 @@ class TestUpdateWeightFromDistributedLoraBaseResync:
             protocol = UpdateWeightFromDistributed(Namespace(check_weight_update_equal=checker))
 
         assert protocol.needs_base_resync_for_lora is checker
+
+
+class TestPlatformWeightSyncGroup:
+    """A platform whose devices no shared group spans (one runtime world per process) broadcasts host tensors."""
+
+    def test_the_group_uses_the_platforms_weight_sync_backend_on_both_sides(self, monkeypatch) -> None:
+        monkeypatch.setattr(current_platform, "weight_sync_backend", "gloo")
+        engines = [_GatedEngine(threading.Semaphore(0), threading.Event()) for _ in range(2)]
+        for engine in engines:
+            engine._release.set()
+        with (
+            patch(f"{_BROADCAST_MODULE}.ray") as ray_mock,
+            patch(f"{_BROADCAST_MODULE}.init_process_group") as init_process_group,
+        ):
+            ray_mock._private.services.get_node_ip_address.return_value = "10.0.0.1"
+            connect_rollout_engines_from_distributed("miles-pp_0", engines, engine_gpu_counts=[4, 4])
+
+        assert [engine.calls[0][2] for engine in engines] == [{"backend": "gloo"}, {"backend": "gloo"}]
+        assert init_process_group.call_args.kwargs["backend"] == "gloo"
+
+    @pytest.mark.parametrize("transfer_mode", ["broadcast", "broadcast_packed"])
+    def test_tensors_are_staged_on_the_platforms_weight_sync_device_before_any_engine_is_asked(
+        self, monkeypatch, transfer_mode
+    ) -> None:
+        monkeypatch.setattr(current_platform, "weight_sync_device", "meta")
+        engine = _GatedEngine(threading.Semaphore(0), threading.Event())
+        engine._release.set()
+        broadcast_tensors: list[torch.Tensor] = []
+
+        def broadcast(tensor, src, group=None, async_op=False):
+            broadcast_tensors.append(tensor)
+            return _RecordingHandle()
+
+        flatten = MagicMock(return_value=torch.zeros(12))
+        with (
+            patch(f"{_BROADCAST_MODULE}.dist") as dist_mock,
+            patch(f"{_BROADCAST_MODULE}._flatten_weight_bucket", flatten),
+        ):
+            dist_mock.broadcast.side_effect = broadcast
+            async_utils.wait_futures(
+                update_weights_from_distributed(
+                    "miles-pp_0", MagicMock(), [engine], _BASE_NAMED_TENSORS, transfer_mode=transfer_mode
+                )
+            )
+
+        assert broadcast_tensors and {tensor.device.type for tensor in broadcast_tensors} == {"meta"}
+        assert [tensor.shape for tensor in broadcast_tensors] == (
+            [torch.Size([12])] if transfer_mode == "broadcast_packed" else [t.shape for _, t in _BASE_NAMED_TENSORS]
+        )
+
+    @pytest.mark.parametrize("device_type, backend", [("cuda", "nccl"), ("xpu", "xccl")])
+    def test_the_group_keeps_the_training_worlds_backend_by_default(self, monkeypatch, device_type, backend) -> None:
+        """A platform that names no weight-sync backend forms the group on its `dist_backend`."""
+        monkeypatch.setattr(current_platform, "device_type", device_type)
+        assert current_platform.weight_sync_backend is None and current_platform.dist_backend == backend
+        engine = _GatedEngine(threading.Semaphore(0), threading.Event())
+        engine._release.set()
+        with (
+            patch(f"{_BROADCAST_MODULE}.ray") as ray_mock,
+            patch(f"{_BROADCAST_MODULE}.init_process_group") as init_process_group,
+        ):
+            ray_mock._private.services.get_node_ip_address.return_value = "10.0.0.1"
+            connect_rollout_engines_from_distributed("miles-pp_0", [engine], engine_gpu_counts=[4])
+
+        assert engine.calls[0][2] == {"backend": backend}
+        assert init_process_group.call_args.kwargs["backend"] == backend
+
+    @pytest.mark.parametrize("platform, backend", [(Platform, "nccl"), (XpuPlatform, "xccl")])
+    def test_cuda_and_xpu_name_no_weight_sync_backend_or_device(self, platform, backend) -> None:
+        """Their group stays on the training world's backend, and they broadcast from where the trainer holds the
+        tensors."""
+        assert (platform.weight_sync_backend, platform.weight_sync_device) == (None, None)
+        assert platform().dist_backend == backend
+
+    def test_neuron_broadcasts_host_tensors_over_gloo(self, monkeypatch) -> None:
+        """A process holds one Neuron runtime world, so the trainer and the engines share no device group."""
+        assert (NeuronPlatform.weight_sync_backend, NeuronPlatform.weight_sync_device) == ("gloo", "cpu")
+        monkeypatch.setattr(current_platform, "weight_sync_backend", NeuronPlatform.weight_sync_backend)
+        monkeypatch.setattr(current_platform, "weight_sync_device", NeuronPlatform.weight_sync_device)
+        engine = _GatedEngine(threading.Semaphore(0), threading.Event())
+        engine._release.set()
+        broadcast_tensors: list[torch.Tensor] = []
+
+        def broadcast(tensor, src, group=None, async_op=False):
+            broadcast_tensors.append(tensor)
+            return _RecordingHandle()
+
+        with (
+            patch(f"{_BROADCAST_MODULE}.ray") as ray_mock,
+            patch(f"{_BROADCAST_MODULE}.init_process_group") as init_process_group,
+            patch(f"{_BROADCAST_MODULE}.dist") as dist_mock,
+        ):
+            ray_mock._private.services.get_node_ip_address.return_value = "10.0.0.1"
+            dist_mock.broadcast.side_effect = broadcast
+            group = connect_rollout_engines_from_distributed("miles-pp_0", [engine], engine_gpu_counts=[4])
+            async_utils.wait_futures(
+                update_weights_from_distributed("miles-pp_0", group, [engine], _BASE_NAMED_TENSORS)
+            )
+
+        assert engine.calls[0][2] == {"backend": "gloo"}
+        assert init_process_group.call_args.kwargs["backend"] == "gloo"
+        assert [tensor.device.type for tensor in broadcast_tensors] == ["cpu"] * len(_BASE_NAMED_TENSORS)
+        for sent, (_, held) in zip(broadcast_tensors, _BASE_NAMED_TENSORS, strict=True):
+            assert torch.equal(sent, held)
+
+
+class TestStagingFailureLeavesNoReceiverWaiting:
+    """Staging copies run before any engine is asked to receive: a failed copy (the first or a later one) leaves no
+    engine posted on the collective and nothing broadcast."""
+
+    @pytest.mark.parametrize(
+        "transfer_mode, failing_copy", [("broadcast", 1), ("broadcast", 2), ("broadcast_packed", 1)]
+    )
+    def test_a_failed_staging_copy_asks_no_engine_and_broadcasts_nothing(
+        self, monkeypatch, transfer_mode, failing_copy
+    ) -> None:
+        monkeypatch.setattr(current_platform, "weight_sync_device", "meta")
+        copies = []
+        original_to = torch.Tensor.to
+        flatten = MagicMock(return_value=torch.zeros(12))
+
+        def to(self, *args, **kwargs):
+            # count only the staging copies (to the platform's "meta" device), not a .to() another thread makes
+            if args[:1] == ("meta",):
+                copies.append(args)
+                if len(copies) == failing_copy:
+                    raise RuntimeError("staging copy failed")
+            return original_to(self, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "to", to)
+        engine = _GatedEngine(threading.Semaphore(0), threading.Event())
+        engine._release.set()
+        submitted = []
+
+        def submit(coro):
+            submitted.append(coro)
+            coro.close()  # never awaited: the request is recorded when it is submitted, not when it runs
+            return MagicMock()
+
+        with (
+            patch(f"{_BROADCAST_MODULE}.dist") as dist_mock,
+            patch(f"{_BROADCAST_MODULE}.async_utils.submit", side_effect=submit),
+            patch(f"{_BROADCAST_MODULE}._flatten_weight_bucket", flatten),
+            pytest.raises(RuntimeError, match="staging copy failed"),
+        ):
+            update_weights_from_distributed(
+                "miles-pp_0", MagicMock(), [engine], _BASE_NAMED_TENSORS, transfer_mode=transfer_mode
+            )
+        assert submitted == []
+        dist_mock.broadcast.assert_not_called()

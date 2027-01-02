@@ -18,6 +18,10 @@ class NeuronPlatform(Platform):
     # neuron compiles each new shape into its own NEFF; dynamic-shape helpers stay eager
     dynamic_shapes = False
     nvml_numa_affinity = False
+    # a process holds one Neuron runtime world, so no device group spans the trainer and an engine: the broadcast
+    # weight sync sends host tensors over gloo
+    weight_sync_backend = "gloo"
+    weight_sync_device = "cpu"
     # FlexAttention lowers through inductor/Triton, which neuron lacks
     flex_attention = False
     # gather's scatter_add backward races the collectives and reads out of bounds
