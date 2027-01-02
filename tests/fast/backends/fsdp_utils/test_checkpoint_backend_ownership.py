@@ -13,6 +13,18 @@ __all__ = ["cpu_checkpoint_actor"]
 
 
 class TestBackendCheckpointOwnership:
+    def test_eval_only_loads_weights_without_training_state(self, cpu_checkpoint_actor: SimpleNamespace) -> None:
+        actor = cpu_checkpoint_actor
+        expected = actor.model.weight.detach().clone()
+        checkpoint.save(actor=actor, iteration=6, save_root=actor.args.backend.save)
+        with torch.no_grad():
+            actor.model.weight.zero_()
+        del actor.optimizer, actor.lr_scheduler
+        payload = checkpoint.load(actor=actor)
+        checkpoint.finalize_load(actor=actor, checkpoint_payload=payload)
+        torch.testing.assert_close(actor.model.weight, expected)
+        assert actor.args.start_rollout_id == 7
+
     @pytest.mark.parametrize("save_optimizer", [False, True])
     @pytest.mark.parametrize("load_optimizer", [False, True])
     def test_checkpoint_roundtrip_obeys_backend_optimizer_options_and_restores_progress(

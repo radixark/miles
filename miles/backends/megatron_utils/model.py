@@ -207,6 +207,9 @@ def setup_model_and_optimizer(
     if lora_attached:
         freeze_router_expert_bias(model)
 
+    if args.num_rollout == 0 and args.lora_adapter_convert_save is None:
+        return model, None, None
+
     if args.debug_disable_optimizer:
         if is_first_replica_megatron_main_rank():
             logger.warning(
