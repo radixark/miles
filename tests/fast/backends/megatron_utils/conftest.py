@@ -89,6 +89,9 @@ def runtime_args() -> argparse.Namespace:
         moe_aux_loss_coeff=None,
         moe_router_load_balancing_type=None,
         moe_z_loss_coeff=None,
+        moe_router_freeze_gate=False,
+        freeze_e_score_correction_bias=False,
+        moe_router_dtype=None,
     )
     return argparse.Namespace(
         backend=backend,
