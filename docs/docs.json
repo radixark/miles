@@ -244,6 +244,7 @@
       "group": "Scale & Reliability",
       "pages": [
        "advanced/fault-tolerance",
+       "advanced/dynamo",
        "advanced/pd-disaggregation",
        "advanced/p2p-weight-transfer",
        "advanced/mooncake-rollout-transfer",
