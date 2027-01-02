@@ -5,6 +5,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from miles.rollout.generate_utils.generate_endpoint_utils import compute_routing_headers, router_routes_by_key
+from miles.rollout.generate_utils.input_logprob_temperature import (
+    set_input_logprob_temperature,
+    validate_input_logprob_temperature,
+)
 from miles.utils.http_utils import post
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, lora_rollout_enabled
 from miles.utils.media_refs import has_media, rollout_media_payload
@@ -27,8 +31,7 @@ def _build_prefill_scoring_payload(
     prompt_len = len(sample.tokens) - sample.response_length
     if prompt_len <= 0:
         raise ValueError(
-            "Cannot recompute rollout logprobs via prefill without at least one prompt token: "
-            f"tokens={len(sample.tokens)}, response_length={sample.response_length}"
+            f"Cannot recompute rollout logprobs via prefill without at least one prompt token: tokens={len(sample.tokens)}, response_length={sample.response_length}"
         )
 
     payload = {
@@ -55,6 +58,7 @@ def _build_prefill_scoring_payload(
         image_data = sample.multimodal_inputs["images"]
         payload["image_data"] = [encode_image_for_rollout_engine(image) for image in image_data]
 
+    set_input_logprob_temperature(payload, args.rollout_temperature)
     return payload
 
 
@@ -89,6 +93,8 @@ def _build_batch_prefill_scoring_payload(
     }
     if (lora_path := next(iter(lora_paths))) is not None:
         batch_payload["lora_path"] = lora_path
+    if "input_logprob_temperature" in payloads[0]:
+        batch_payload["input_logprob_temperature"] = payloads[0]["input_logprob_temperature"]
     return batch_payload
 
 
@@ -102,9 +108,7 @@ def _extract_response_logprobs(sample: Sample, meta_info: Mapping[str, Any]) -> 
     scored_tokens = [item[1] for item in response_items]
     if scored_tokens != response_tokens:
         raise ValueError(
-            "SGLang prefill scoring token alignment mismatch: "
-            f"expected response tail {response_tokens[:8]}... len={len(response_tokens)}, "
-            f"got {scored_tokens[:8]}... len={len(scored_tokens)}"
+            f"SGLang prefill scoring token alignment mismatch: expected response tail {response_tokens[:8]}... len={len(response_tokens)}, got {scored_tokens[:8]}... len={len(scored_tokens)}"
         )
 
     response_logprobs = [item[0] for item in response_items]
@@ -132,6 +136,7 @@ async def recompute_rollout_logprobs_via_prefill(
 
     payload = _build_prefill_scoring_payload(args, sample, sampling_params)
     output = await post(url, payload, headers=headers)
+    validate_input_logprob_temperature(payload, output)
     sample.rollout_log_probs = _extract_response_logprobs(sample, output["meta_info"])
     sample.metadata["rollout_log_probs_source"] = "sglang_prefill_recompute"
 
@@ -171,11 +176,16 @@ async def recompute_samples_rollout_logprobs_via_prefill(
                 raise ValueError(f"SGLang batch prefill scoring returned {type(outputs).__name__}, expected list")
             if len(outputs) != len(batch_samples):
                 raise ValueError(
-                    "SGLang batch prefill scoring output count mismatch: "
-                    f"expected {len(batch_samples)}, got {len(outputs)}"
+                    f"SGLang batch prefill scoring output count mismatch: expected {len(batch_samples)}, got {len(outputs)}"
                 )
-            for sample, output in zip(batch_samples, outputs, strict=True):
-                sample.rollout_log_probs = _extract_response_logprobs(sample, output["meta_info"])
+            for output in outputs:
+                validate_input_logprob_temperature(payload, output)
+            batch_logprobs = [
+                _extract_response_logprobs(sample, output["meta_info"])
+                for sample, output in zip(batch_samples, outputs, strict=True)
+            ]
+            for sample, logprobs in zip(batch_samples, batch_logprobs, strict=True):
+                sample.rollout_log_probs = logprobs
                 sample.metadata["rollout_log_probs_source"] = "sglang_prefill_recompute"
         return
 

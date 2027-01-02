@@ -23,13 +23,17 @@ class TestOpdConfigurationContract:
         with pytest.raises(ValueError, match="Unknown OPD reward weight mode"):
             _get_reward_weight_mode(Namespace(opd_reward_weight_mode="typo"))
 
+    @pytest.mark.parametrize("temperature", [1.0, 0.7])
     @pytest.mark.parametrize("timeout", [None, 3.25])
     async def test_sampled_token_scoring_uses_selected_teacher_and_configured_timeout(
-        self, monkeypatch: pytest.MonkeyPatch, timeout: float | None
+        self, monkeypatch: pytest.MonkeyPatch, timeout: float | None, temperature: float
     ) -> None:
         """The non-top-k path forwards the selected teacher, input tokens, and optional timeout."""
         calls: list[tuple[str, dict, float | None]] = []
         reply = {"meta_info": {"input_token_logprobs": [[-0.4, 2]]}}
+
+        if temperature != 1.0:
+            reply["meta_info"]["input_logprob_temperature"] = temperature
 
         async def fake_post_json(url: str, payload: dict, timeout_secs: float | None = None) -> dict:
             calls.append((url, payload, timeout_secs))
@@ -37,6 +41,7 @@ class TestOpdConfigurationContract:
 
         monkeypatch.setattr(on_policy_distillation, "_post_json", fake_post_json)
         args = Namespace(
+            rollout_temperature=temperature,
             opd_log_prob_top_k=0,
             opd_teacher_urls=["math=http://math/generate"],
             opd_teacher_key="task",
@@ -54,4 +59,8 @@ class TestOpdConfigurationContract:
         assert calls[0][1]["input_ids"] == [1, 2]
         assert calls[0][1]["sampling_params"]["max_new_tokens"] == 0
         assert calls[0][1]["return_logprob"] is True
+        if temperature == 1.0:
+            assert "input_logprob_temperature" not in calls[0][1]
+        else:
+            assert calls[0][1]["input_logprob_temperature"] == temperature
         assert calls[0][2] == timeout
