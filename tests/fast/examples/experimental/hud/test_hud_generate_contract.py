@@ -14,7 +14,7 @@ def test_hud_screenshot_width_preserves_default_and_explicit_recipe(
     settings: dict[str, int], expected_width: int
 ) -> None:
     """Omitted screenshot width retains 640 while the 2048 recipe can explicitly select 512."""
-    config = rollout.HudConfig(hud_env_dir="/hud", hud_snapshot_name="snapshot", **settings)
+    config = rollout.HudConfig(hud_env_dir="/hud", **settings)
 
     assert config.hud_shot_width == expected_width
 

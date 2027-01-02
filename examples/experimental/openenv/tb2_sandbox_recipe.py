@@ -82,8 +82,9 @@ _ENV_SRC_ITEMS = (
 # value without three copies of this getenv.
 COMMAND_TIMEOUT_S = int(os.getenv("TB2_COMMAND_TIMEOUT_S", "900"))
 
-# The command to start the env server inside a task sandbox (a provider may
-# not run the image CMD — Daytona doesn't). /opt/envserver and /opt/tb2-tasks
+# The command to start the env server inside a task sandbox. Each provider
+# module passes it when it creates a sandbox instead of baking it into the
+# image, so the knobs in it stay runtime. /opt/envserver and /opt/tb2-tasks
 # are baked by server_layer_commands.
 SERVER_CMD = (
     "TB2_TASKS_DIR=/opt/tb2-tasks "
@@ -156,6 +157,24 @@ def sandbox_labels(task_dir: Path) -> dict[str, str]:
     if run_id:
         labels["openenv-run-id"] = run_id
     return labels
+
+
+# How far past the episode cap a sandbox may live (an estimate): room for the
+# close that follows the cap, not for more episode.
+_MAX_LIFETIME_SLACK_S = 30 * 60
+
+
+def max_lifetime_s() -> int:
+    """Seconds after its create at which a sandbox should end no matter what.
+
+    The keepalive below holds a sandbox for as long as this process lives, so
+    one the episode failed to close would outlive it by as much. A provider
+    that enforces a maximum age gets this one.
+    """
+    # imported on use: the bake CLIs run without the agent loop's dependencies (openai)
+    import openenv_agent_function
+
+    return int(openenv_agent_function.MAX_ROLLOUT_TIME_S) + _MAX_LIFETIME_SLACK_S
 
 
 def start_keepalive(beat, thread_name: str, *, interval_s: float, max_consecutive_failures: int) -> None:

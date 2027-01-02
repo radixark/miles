@@ -136,8 +136,8 @@ def _agent_function():
 
 
 # Throttle text every provider shares: an HTTP 429 surfaced as a message
-# rather than a typed error. A backend adds its own vocabulary (Daytona's
-# "throttler", Modal's "resource exhausted").
+# rather than a typed error. A backend adds its own vocabulary (Modal's
+# "resource exhausted", Novita's "quota").
 _THROTTLE_TEXT = ("too many requests", "429", "rate limit")
 
 

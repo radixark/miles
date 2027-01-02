@@ -26,13 +26,13 @@ class TestExampleHookRegistration:
             ),
             (
                 "examples.experimental.hud.rollout.generate",
-                ["--hud-env-dir", "/hud", "--hud-snapshot-name", "snapshot", "--hud-max-steps", "13"],
+                ["--hud-env-dir", "/hud", "--hud-max-steps", "13"],
                 "hud_max_steps",
                 13,
             ),
             (
                 "examples.experimental.hud.rollout.reward_func",
-                ["--hud-env-dir", "/hud", "--hud-snapshot-name", "snapshot", "--hud-max-sandboxes", "5"],
+                ["--hud-env-dir", "/hud", "--hud-max-sandboxes", "5"],
                 "hud_max_sandboxes",
                 5,
             ),

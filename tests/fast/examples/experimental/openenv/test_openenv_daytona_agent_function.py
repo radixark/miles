@@ -19,25 +19,16 @@ import openenv_daytona_agent_function as odaf
 import pytest
 
 
-class _Throttled(Exception):
-    def __str__(self):
-        return "ThrottlerException: Too Many Requests"
-
-
 # --- start hook -------------------------------------------------------------
 
 
 def test_start_hook_creates_per_task_and_closes_by_deleting(monkeypatch):
-    """The sandbox is per-task (tasks_dir/task_id) and close_fn must DELETE it:
-    a stopped-but-kept Daytona sandbox still occupies the org's quota."""
+    """The sandbox is per-task (tasks_dir/task_id) and close_fn must DELETE it,
+    through the materializer's own delete: a leftover sandbox takes up one of
+    the organization's concurrent sandboxes."""
     deleted = []
     created = {}
-
-    class _FakeDaytona:
-        def delete(self, sandbox):
-            deleted.append(sandbox)
-
-    client = _FakeDaytona()
+    client = object()
 
     def fake_create(daytona, task_dir, **kwargs):
         created.update(daytona=daytona, task_dir=task_dir, kwargs=kwargs)
@@ -45,6 +36,7 @@ def test_start_hook_creates_per_task_and_closes_by_deleting(monkeypatch):
 
     monkeypatch.setattr(odaf.tb2_sandbox_daytona, "make_daytona", lambda: client)
     monkeypatch.setattr(odaf.tb2_sandbox_daytona, "create_task_sandbox", fake_create)
+    monkeypatch.setattr(odaf.tb2_sandbox_daytona, "delete_sandbox", lambda *args: deleted.append(args))
 
     close_fn, url = odaf._start_sandbox("regex-chess", "/tasks")
 
@@ -55,37 +47,46 @@ def test_start_hook_creates_per_task_and_closes_by_deleting(monkeypatch):
     # the materialization's own default, so the two cannot drift apart.
     assert created["kwargs"] == {}
     close_fn()
-    assert deleted == ["sandbox-handle"]
+    assert deleted == [(client, "sandbox-handle")]
 
 
 # --- throttle classification ------------------------------------------------
 
 
-def test_is_throttle_error_classification():
-    assert odaf._is_throttle_error(_Throttled())
-    assert odaf._is_throttle_error(Exception("HTTP 429"))
-    assert odaf._is_throttle_error(Exception("throttler tripped"))  # this backend's own vocabulary
-    assert not odaf._is_throttle_error(RuntimeError("image build failed"))
+@pytest.fixture
+def fake_v2(monkeypatch):
+    v2 = types.ModuleType("daytona.v2")
+    v2.RateLimitError = type("RateLimitError", (Exception,), {})
+    v2.LimitExceededError = type("LimitExceededError", (v2.RateLimitError,), {})
+    monkeypatch.setitem(sys.modules, "daytona", types.ModuleType("daytona"))
+    monkeypatch.setitem(sys.modules, "daytona.v2", v2)
+    return v2
 
 
-def test_is_throttle_error_quota_exhaustion():
-    """Org capacity errors are retryable: failing immediately aborts the episode
-    and discards the whole group."""
-    assert odaf._is_throttle_error(Exception("Failed to create sandbox: Total CPU limit exceeded. Max allowed: 500."))
-    assert odaf._is_throttle_error(Exception("Failed to create sandbox: Total memory limit exceeded."))
-    assert not odaf._is_throttle_error(RuntimeError("task.toml is missing docker_image"))
+def test_is_throttle_error_retries_throttling_but_not_an_exhausted_limit(fake_v2):
+    """Waiting clears a throttle. An exhausted organization limit is the 429
+    Daytona returns when its own queue cannot take the create either."""
+    assert odaf._is_throttle_error(fake_v2.RateLimitError("slow down"))
+    assert not odaf._is_throttle_error(fake_v2.LimitExceededError("limit exceeded: too many requests, HTTP 429"))
 
 
-def test_is_throttle_error_typed_daytona_class():
-    """The SDK's typed rate-limit error is recognized even when its message
-    carries no throttle keywords."""
-    errors = pytest.importorskip("daytona.common.errors")
-    assert odaf._is_throttle_error(errors.DaytonaRateLimitError("slow down"))
+def test_is_throttle_error_reads_the_type_not_the_message(fake_v2):
+    """A failed build's message carries its log, where 429 can be any digits;
+    retrying a build that cannot succeed would hold a create slot each time."""
+    assert not odaf._is_throttle_error(RuntimeError("image img_1 is failed: ... sha256:b71429f0 ... exit code: 1"))
+
+
+def test_is_throttle_error_typed_daytona_classes():
+    """The same decisions on the installed SDK's own classes."""
+    v2 = pytest.importorskip("daytona.v2")
+    assert odaf._is_throttle_error(v2.RateLimitError("slow down", status_code=429, code="RATE_LIMITED"))
+    assert odaf._is_throttle_error(v2.OverloadedError("queue is full", status_code=429, code="OVERLOADED"))
+    assert not odaf._is_throttle_error(v2.LimitExceededError("max_queued_vms", status_code=429))
+    assert not odaf._is_throttle_error(v2.QueueTimeoutError("sbx_1", "error", operation="create"))
 
 
 def test_is_throttle_error_without_the_sdk_installed(monkeypatch):
-    """The typed check is best-effort: the backend still classifies by text when the
-    SDK (or that class) is absent, rather than failing the classification."""
-    monkeypatch.setitem(sys.modules, "daytona.common.errors", types.ModuleType("daytona.common.errors"))
-    assert odaf._is_throttle_error(Exception("HTTP 429"))
+    """Classification runs on the failure path: it must not replace the error it
+    was asked about with an ImportError."""
+    monkeypatch.setitem(sys.modules, "daytona.v2", None)
     assert not odaf._is_throttle_error(RuntimeError("image build failed"))

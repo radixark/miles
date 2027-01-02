@@ -71,16 +71,24 @@ what each one does differently for this recipe.
 ### Daytona
 
 Builds each image declaratively per episode, straight from the image
-definition: the first episode of a task pays the build and later ones hit
-Daytona's build cache, keyed by definition hash. No named snapshot is involved,
-so nothing accumulates against the org's snapshot quota — and correspondingly
-there is nothing to pre-build ahead of a run.
+definition: the first episode of a task pays the build, and later ones find the
+image an unchanged definition already has. The images carry no name, so there is
+nothing to pre-build ahead of a run and nothing to clean up after one: Daytona
+deletes an image seven days after the last sandbox created from it.
 
 ```bash
-pip install daytona
+pip install 'daytona>=2.20,<3'   # the v2 API; 2.20 is the first release that handles queued starts
 export OPENENV_TB2_TASKS_DIR=/workspace/terminal-bench-2   # the checkout from step 1
 OPENENV_SANDBOX_BACKEND=daytona python run-openenv-tbench2.py
 ```
+
+A create that finds no free capacity waits in Daytona's
+[queue](https://www.daytona.com/docs/lifecycle#capacity-queue) instead of
+failing. The recipe gives the image and the sandbox 30 minutes together; a
+sandbox that has not started by then is deleted and its episode dropped. Keep
+concurrent episodes within the organization's
+[concurrent-sandbox limit](https://www.daytona.com/docs/limits#organization-limits),
+or the surplus spends its wall clock in that queue.
 
 ### E2B or AgentENV
 
@@ -181,11 +189,11 @@ resurfaces as a rollout that burns GPUs to score zeros. Both scripts exercise
 exactly what step 2 provisioned and honor the same `OPENENV_SANDBOX_BACKEND`,
 so both cost provider time; scope them to a few tasks unless you want the full
 sweep. [`scan_golden.py`](scan_golden.py) replays each task's official solution
-through the full sandbox and scoring path; expect 82/89 to pass, since the rest
-have upstream-broken solutions, and pass `--logs` to capture the failure
-evidence. [`eval_tbench2_via_api.py`](eval_tbench2_via_api.py) runs the same
-agentic loop with any OpenAI-compatible API standing in for the policy, which
-also gives a baseline solve-rate to compare training against.
+through the full sandbox and scoring path; expect about 80 of 89 to pass, since
+the rest have upstream-broken solutions or base images, and pass `--logs` to
+capture the failure evidence. [`eval_tbench2_via_api.py`](eval_tbench2_via_api.py)
+runs the same agentic loop with any OpenAI-compatible API standing in for the
+policy, which also gives a baseline solve-rate to compare training against.
 
 ## 4. Launch training
 
@@ -214,7 +222,7 @@ fails.
 | `--prompt-data` | `/root/tbench2_train.jsonl` | Prompt set from step 1 |
 | `--num-rollout` | (launcher) | Number of GRPO steps |
 | `OPENENV_MAX_TURNS` | `30` | Max agent turns per episode |
-| `OPENENV_MAX_ROLLOUT_TIME_SECONDS` | `3600` | Per-episode wall-clock cap; a straggler that exceeds it is terminated and scored 0. An E2B sandbox's `max_lifetime_secs` metadata is 30 minutes past it, for servers that end a sandbox at that age |
+| `OPENENV_MAX_ROLLOUT_TIME_SECONDS` | `3600` | Per-episode wall-clock cap; a straggler that exceeds it is terminated and scored 0. A Daytona sandbox is deleted 30 minutes past it. An E2B sandbox's `max_lifetime_secs` metadata is the same age, for servers that end a sandbox at it |
 | `--dump-details <dir>` | off | Dump per-episode tokens/logprobs/masks/reward for inspection |
 | `WANDB_KEY`, `--wandb-project`, `--wandb-team` | — | W&B logging |
 
@@ -230,7 +238,7 @@ knobs — the ones shared by every backend (`<BACKEND>` is `DAYTONA`, `E2B`,
 | `OPENENV_<BACKEND>_CREATE_CONCURRENCY` | `4` | Max in-flight creates. Size it to what the endpoint can host — one self-hosted AgentENV machine took 16; on Modal the ceiling above it is the plan's container concurrency |
 | `OPENENV_<BACKEND>_CREATE_MAX_RETRIES` | `8` | How many throttled creates to retry before giving up (the backoff curve itself is not tunable) |
 | `OPENENV_<BACKEND>_READY_TIMEOUT_S` | `300` | How long the env server has to become ready after its sandbox exists. Modal records a TCP readiness event first; every backend then verifies /health through the client-facing URL |
-| `OPENENV_E2B_SANDBOX_TTL_S` / `OPENENV_NOVITA_SANDBOX_TTL_S` | `1800` | E2B and Novita sandbox TTL, re-armed by a keepalive thread while the creating process lives (Daytona's equivalent backstop is its own auto-stop/auto-delete, not a knob). Novita refuses a value above 3600 without its `long_running` marker |
+| `OPENENV_E2B_SANDBOX_TTL_S` / `OPENENV_NOVITA_SANDBOX_TTL_S` | `1800` | E2B and Novita sandbox TTL, re-armed by a keepalive thread while the creating process lives (Daytona's equivalent is a 30-minute idle timeout, not a knob). Novita refuses a value above 3600 without its `long_running` marker |
 | `OPENENV_E2B_THROTTLE_PATTERNS` | — | Extra comma-separated lowercase substrings that count as retryable capacity errors. Exists for self-hosted AgentENV, which words "at capacity" however its operator deployed it |
 | `OPENENV_E2B_URL_SCHEME` | `https` | Scheme for the per-sandbox URL — set `http` for a plain-HTTP self-hosted AgentENV gateway |
 | `OPENENV_MODAL_APP` | `openenv-tbench2` | App the sandboxes are created under; what a sweep scopes to in a shared workspace |

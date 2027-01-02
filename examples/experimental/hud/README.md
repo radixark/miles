@@ -24,6 +24,7 @@ not know which taskset it is running.
 | `--custom-rm-path` | [`rollout.py`](rollout.py) `reward_func` — the task template's own grade |
 | `--hud-*` arguments | [`run_hud2048.py`](run_hud2048.py) |
 | the agent | [`agent.py`](agent.py) + [`computer_tool.py`](computer_tool.py) |
+| the sandbox | [`daytona_runtime.py`](daytona_runtime.py) — HUD's runtime provider, on Daytona's v2 API |
 | sglang ↔ HUD token contract | [`sglang_compat.py`](sglang_compat.py) |
 
 ## How the pieces divide
@@ -45,7 +46,7 @@ on `reach_score` with a retuned target.
 ## Running it
 
 ```bash
-pip install hud daytona asyncssh asyncvnc    # the harness's extra deps
+pip install 'hud>=0.6.13,<0.6.22' 'daytona>=2.20,<3' asyncssh asyncvnc    # the harness's extra deps
 hud init v6browser --preset browser          # downloads the starter into ./v6browser
 
 # Give the page the whole screen. As scaffolded, the browser's own chrome takes
@@ -80,10 +81,11 @@ the model learns to reliably reach the board and spend its full move budget
 rather than to play brilliantly, which is what a linear score reward buys
 first.
 
-The env snapshot is built by Daytona cloud-side from the package's
-`Dockerfile.hud` on first use and rebuilt whenever the package's content hash
+The env image is built by Daytona cloud-side from the package's
+`Dockerfile.hud` on first use and again whenever the package's content
 changes — a laptop and a training node each build their own unless the
-directory is byte-identical (mind stray `__pycache__`).
+directory is byte-identical (mind stray `__pycache__`). The whole directory is
+uploaded for the build, so list secrets such as `.env` in its `.dockerignore`.
 
 ## Pointing it at another taskset
 

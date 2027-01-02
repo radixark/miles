@@ -83,8 +83,21 @@ environment, not from the key file, so export it on the host that runs
 mkdir -p ~/.config/daytona && echo dtn_... > ~/.config/daytona/api_key   # or export DAYTONA_API_KEY
 ```
 
-Accounts carry a total-disk quota: keep concurrent sandboxes × per-sandbox disk
-under it. A Harbor recipe sizes that disk with `HARBOR_OVERRIDE_STORAGE_MB`.
+The key works for both versions of Daytona's API. The SDK has to match the
+version a recipe calls:
+
+- **OpenEnv and HUD** call the v2 API: `pip install 'daytona>=2.20,<3'`. It runs
+  on Daytona Cloud only: `DAYTONA_API_URL` is ignored, and a self-hosted Daytona
+  needs the 0.x SDK, which these two no longer support. Sandboxes count against
+  the organization's
+  [concurrent-sandbox limit](https://www.daytona.com/docs/limits#organization-limits).
+- **Harbor**, at the branch its recipes pin, and **NeMo Gym** call the v0 API,
+  which needs `daytona<1`. For Harbor, install `'daytona<1'` next to
+  `harbor[daytona]`, which on its own picks a 2.x SDK the branch cannot use. On
+  v0, accounts carry a total-disk quota: keep concurrent sandboxes × per-sandbox
+  disk under it. A Harbor recipe sizes that disk with
+  `HARBOR_OVERRIDE_STORAGE_MB`. New Daytona accounts can create only
+  [GPU sandboxes](https://www.daytona.com/docs/v0/quickstart) on v0.
 
 ## Modal
 

@@ -8,6 +8,7 @@ from miles.rollout.agentic.credentials import (
     PROVIDER_CREDENTIALS,
     credential_available,
     forward_address,
+    preflight_daytona_v2,
     preflight_sdk,
     provision_provider,
     resolve_provider_api_key,
@@ -182,6 +183,26 @@ def test_preflight_skips_floor_without_package_metadata(monkeypatch, capsys):
     monkeypatch.setattr(credentials.importlib.metadata, "version", raise_not_found)
     preflight_sdk("fakesdk", "pip install fakesdk", "2.12")  # no error
     assert "cannot verify fakesdk>=2.12" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("installed", ["0.245.0", "2.19.1"])
+def test_preflight_daytona_v2_refuses_an_older_sdk(monkeypatch, installed):
+    monkeypatch.setitem(sys.modules, "daytona", types.ModuleType("daytona"))
+    monkeypatch.setattr(credentials.importlib.metadata, "version", lambda name: installed)
+    with pytest.raises(RuntimeError, match=r"daytona>=2\.20 \(installed: .*pip install 'daytona>=2\.20,<3'"):
+        preflight_daytona_v2()
+
+
+def test_preflight_daytona_v2_accepts_the_floor(monkeypatch):
+    monkeypatch.setitem(sys.modules, "daytona", types.ModuleType("daytona"))
+    monkeypatch.setattr(credentials.importlib.metadata, "version", lambda name: "2.20.0")
+    preflight_daytona_v2()
+
+
+def test_daytona_entry_itself_takes_either_sdk():
+    """Harbor launches read the same entry, and the Harbor branch the docs pin
+    needs the 0.x SDK: a floor here would refuse the only SDK it works with."""
+    assert "sdk_min_version" not in PROVIDER_CREDENTIALS["daytona"]
 
 
 def test_version_tuple_reads_leading_numbers():
