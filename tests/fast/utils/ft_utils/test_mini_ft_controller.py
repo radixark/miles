@@ -117,6 +117,7 @@ class TestMaybeStartMiniFtController:
         mini_ft_controller.maybe_start_mini_ft_controller(
             argparse.Namespace(
                 mini_ft_controller_enable=True,
+                api_server_host="127.0.0.1",
                 api_server_port=8080,
                 mini_ft_controller_poll_interval=0.0,
                 mini_ft_controller_resume_delay=0.0,

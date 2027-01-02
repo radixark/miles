@@ -12,11 +12,14 @@ from typing import Any
 import httpx
 
 from miles.utils.ft_utils.api_server.models import Cell, CellList, CellPatch, CellPatchSpec, TriState
+from miles.utils.http_utils import wrap_ipv6
 from miles.utils.pydantic_utils import StrictBaseModel
 from miles.utils.tracking_utils.structured_log import log_structured
 from miles.utils.workers.types import ClusterBackend
 
 logger = logging.getLogger(__name__)
+
+_LOOPBACK_OF_WILDCARD_HOST = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}
 
 
 # ------------------------ entrypoint ------------------------
@@ -27,7 +30,7 @@ def maybe_start_mini_ft_controller(args: Any) -> None:
         return
 
     runner = _MiniFTControllerRunner(
-        api_server_url=f"http://127.0.0.1:{args.api_server_port}",
+        api_server_url=_compute_api_server_url(host=args.api_server_host, port=args.api_server_port),
         poll_interval=args.mini_ft_controller_poll_interval,
         resume_delay=args.mini_ft_controller_resume_delay,
         cells_auto_resume=ClusterBackend(args.cluster_backend).auto_resumes_cells(),
@@ -39,6 +42,11 @@ def maybe_start_mini_ft_controller(args: Any) -> None:
     thread = threading.Thread(target=_run, daemon=True)
     thread.start()
     logger.info("Started mini FT controller on daemon thread")
+
+
+def _compute_api_server_url(*, host: str, port: int) -> str:
+    """A wildcard is an address to bind, not one to dial, so it is reached through its family's loopback."""
+    return f"http://{wrap_ipv6(_LOOPBACK_OF_WILDCARD_HOST.get(host, host))}:{port}"
 
 
 # ------------------------ HTTP transport + thread runner ------------------------
@@ -54,7 +62,8 @@ class _MiniFTControllerRunner:
         cells_auto_resume: bool,
     ) -> None:
         url = api_server_url.rstrip("/")
-        self._client = httpx.AsyncClient(base_url=url, timeout=30.0)
+        # trust_env=False: the api server is in this process, so a proxy from the environment must not carry its requests
+        self._client = httpx.AsyncClient(base_url=url, timeout=30.0, trust_env=False)
         self._cells_auto_resume = cells_auto_resume
         self._controller = _MiniFTController(
             get_cells=self._get_cells,

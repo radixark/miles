@@ -51,7 +51,7 @@ def _injected(monkeypatch, fake: _FakeDeployment) -> None:
 
 
 def _args(**overrides) -> Namespace:
-    fields = dict(deploy_component="trainer", api_server_port=0, ft_components=[])
+    fields = dict(deploy_component="trainer", api_server_host="127.0.0.1", api_server_port=0, ft_components=[])
     fields.update(overrides)
     return Namespace(**fields)
 
@@ -88,7 +88,7 @@ class TestServeDeployedWorkers:
 
 class TestServingTheFaultToleranceOfItsOwnCells:
     def test_a_trainer_deployment_answers_for_its_own_ranks(self, monkeypatch):
-        """Nothing else can: the mini controller dials 127.0.0.1, so cells are only reachable from their own half."""
+        """Nothing else can: the mini controller dials its own deployment's api server, so each half heals only its cells."""
         fake = _FakeDeployment()
         _injected(monkeypatch, fake)
 
@@ -100,6 +100,18 @@ class TestServingTheFaultToleranceOfItsOwnCells:
         assert fake.api_server_calls[0]["ft_components"] == ["train"]
         assert fake.api_server_calls[0]["trainer_models"] == {"actor": "trainer-handle"}
         assert fake.api_server_calls[0]["inference_controller"] is None
+
+    def test_a_trainer_deployment_binds_the_requested_api_server_host(self, monkeypatch):
+        """A split run honours --api-server-host like any other, or a remote controller could never reach it."""
+        fake = _FakeDeployment()
+        _injected(monkeypatch, fake)
+
+        deployment_entrypoint._maybe_serve_fault_tolerance(
+            _args(api_server_host="0.0.0.0", api_server_port=18080, ft_components=["train"]),
+            component=DeployComponent.TRAINER,
+        )
+
+        assert fake.api_server_calls[0]["host"] == "0.0.0.0"
 
     def test_a_deployment_without_an_api_server_port_starts_nothing(self, monkeypatch):
         """Port zero is how a run says it wants no api server, and a split run must not override that."""
