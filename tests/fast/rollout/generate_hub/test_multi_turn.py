@@ -554,6 +554,36 @@ class TestRespectMaxSeqLen:
         verify_samples(result.sample, expected)
 
     @pytest.mark.parametrize(
+        "generation_env",
+        [{"args_kwargs": {"max_seq_len": len(TwoTurnStub.SECOND_PROMPT_TOKEN_IDS) - 3}}],
+        indirect=True,
+    )
+    def test_long_tool_observation_is_trimmed_to_max_seq_len(self, variant, generation_env):
+        """A tool observation that overshoots --max-seq-len is trimmed, not kept (#5177).
+
+        max_new_tokens caps only the generated tokens, so the observation appended after the
+        first turn carried the sample 3 tokens past the limit -- COMPLETED when the loop exited
+        right after the tool call, or TRUNCATED-but-over-limit on the next turn. The fix trims
+        the observation to the limit and marks the sample TRUNCATED.
+        """
+        if is_agentic_variant(variant):
+            pytest.skip("TODO: implement")
+        S = TwoTurnStub
+        generation_env.mock_server.process_fn = S.process_fn
+        max_seq_len = generation_env.args.max_seq_len
+
+        result = _run_generate(variant, generation_env, make_sample(prompt=S.PROMPT))
+
+        sample = result.sample[-1] if isinstance(result.sample, list) else result.sample
+        # the appended observation is cut back to exactly the limit instead of overshooting by 3
+        assert len(sample.tokens) == max_seq_len
+        assert sample.status == Sample.Status.TRUNCATED
+        # the first response survived; the 3-token cut fell inside the tool observation
+        full_output_len = len(S.SECOND_PROMPT_TOKEN_IDS) - len(S.FIRST_PROMPT_TOKEN_IDS)
+        assert sample.response_length == full_output_len - 3
+        sample.validate()
+
+    @pytest.mark.parametrize(
         "generation_env,expected_max_new_tokens",
         [
             (
