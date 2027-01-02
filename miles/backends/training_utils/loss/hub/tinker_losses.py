@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 
 from miles.backends.training_utils.data.context_parallel import get_local_response_loss_masks, slice_log_prob_with_cp
+from miles.backends.training_utils.data.sampling_mask import get_rollout_sampling_masks
 from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.types import RolloutBatch
@@ -22,26 +23,67 @@ DRO_DEFAULTS = {"beta": 0.05}
 
 
 def _target_logprobs(args: Namespace, batch: RolloutBatch, logits: torch.Tensor) -> list[torch.Tensor]:
-    # Tinker targets are explicit labels: splice them over the response region of the gather sequence
-    label_tokens = [
-        torch.cat([tokens[: len(tokens) - len(targets)], _as_tensor_like(targets, tokens)])
-        for tokens, targets in zip(batch["unconcat_tokens"], batch["target_tokens"], strict=True)
+    """Score explicit response labels, keeping the candidate axis even for a single column."""
+    sequences = batch["unconcat_tokens"]
+    targets = [
+        _as_tensor_like(values, tokens) for tokens, values in zip(sequences, batch["target_tokens"], strict=True)
     ]
-    outputs = get_log_probs_and_entropy(
-        logits,
-        args=args,
-        unconcat_tokens=label_tokens,
-        total_lengths=batch["total_lengths"],
-        response_lengths=batch["response_lengths"],
-        with_entropy=False,
-        max_seq_lens=batch.get("max_seq_lens", None),
-        response_only_logits=batch.get("response_only_logits", False),
-    )
-    return outputs["log_probs"]
+    multi_target = any(target.ndim == 2 for target in targets)
+    sampling_masks = get_rollout_sampling_masks(batch) if multi_target and args.use_sampling_support_replay else None
+
+    def score(labels: list[torch.Tensor]) -> list[torch.Tensor]:
+        label_tokens = []
+        for tokens, label in zip(sequences, labels, strict=True):
+            prompt = tokens[: len(tokens) - len(label)]
+            if label.ndim == 2:
+                prompt = prompt[:, None].expand(-1, label.size(1))
+            label_tokens.append(torch.cat([prompt, label]))
+        return get_log_probs_and_entropy(
+            logits.clone() if multi_target and args.log_probs_backend == "fused" else logits,
+            args=args,
+            unconcat_tokens=label_tokens,
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
+            with_entropy=False,
+            max_seq_lens=batch.get("max_seq_lens", None),
+            response_only_logits=batch.get("response_only_logits", False),
+            rollout_sampling_mask=sampling_masks,
+        )["log_probs"]
+
+    if not multi_target:
+        return score(targets)
+
+    widths = [target.size(1) if target.ndim == 2 else 1 for target in targets]
+    if min(widths) < 1:
+        raise ValueError("target_tokens must have at least one candidate per position")
+    if (
+        len({target.shape[1:] for target in targets}) == 1
+        and args.log_probs_backend == "torch"
+        and args.loss_type != "score_centering"
+    ):
+        return [log_prob.reshape(-1, widths[0]) for log_prob in score(targets)]
+
+    # All-gather CP needs uniform shapes. Keep every rank on the same column schedule and discard fillers.
+    columns = [
+        score(
+            [
+                target[:, column % width] if target.ndim == 2 else target
+                for target, width in zip(targets, widths, strict=True)
+            ]
+        )
+        for column in range(max(widths))
+    ]
+    return [
+        torch.stack(parts[:width], dim=-1) if target.ndim == 2 else parts[0]
+        for target, width, parts in zip(targets, widths, zip(*columns, strict=True), strict=True)
+    ]
 
 
 def _as_tensor_like(values, reference: torch.Tensor) -> torch.Tensor:
-    return torch.as_tensor(values, dtype=reference.dtype, device=reference.device)
+    tensor = torch.as_tensor(values, dtype=reference.dtype, device=reference.device)
+    if reference.ndim == 2 and tensor.ndim == 1:
+        return tensor[:, None].expand_as(reference)
+    return tensor
 
 
 def _local_response_values(args: Namespace, batch: RolloutBatch, values: list) -> list:
@@ -62,7 +104,7 @@ def _local_response_values(args: Namespace, batch: RolloutBatch, values: list) -
 
 
 def _local_response_masks(args: Namespace, batch: RolloutBatch, log_probs: list[torch.Tensor]) -> list[torch.Tensor]:
-    """This CP rank's slice of each loss mask; a DP-padding datum is all zeros and must not reach the objective."""
+    """Broadcast each local token mask across candidates, including zero masks for DP padding."""
     local_masks = get_local_response_loss_masks(
         batch["total_lengths"],
         batch["response_lengths"],
@@ -90,23 +132,19 @@ def _gather_per_datum_outputs(
             args, batch, [torch.arange(n, device=logprobs[0].device) for n in response_lengths]
         )
         logprobs = [
-            logprob.new_zeros(n).index_copy_(0, positions, logprob)
+            logprob.new_zeros((n, *logprob.shape[1:])).index_copy_(0, positions, logprob)
             for logprob, positions, n in zip(logprobs, local_positions, response_lengths, strict=True)
         ]
-    losses_and_logprobs = torch.cat([torch.stack([local_loss.detach() for local_loss in per_datum_losses]), *logprobs])
+    losses = torch.stack([local_loss.detach() for local_loss in per_datum_losses])
+    losses_and_logprobs = torch.cat([losses, *(logprob.flatten() for logprob in logprobs)])
     if parallel_state.cp.size > 1:
         dist.all_reduce(losses_and_logprobs, group=parallel_state.cp.group)
-    losses_and_logprobs = losses_and_logprobs.cpu()
-    num_datums = len(logprobs)
-    full_losses = [full_loss.clone() for full_loss in losses_and_logprobs[:num_datums].unbind()]
-    full_logprobs = [
-        logprob.clone()
-        for logprob in losses_and_logprobs[num_datums:].split([logprob.numel() for logprob in logprobs])
-    ]
+    sizes = [len(logprobs), *(logprob.numel() for logprob in logprobs)]
+    full_losses, *flat_logprobs = losses_and_logprobs.cpu().split(sizes)
     return [
-        {"sample_index": sample_index, "logprobs": full_logprob, "loss": full_loss}
-        for sample_index, full_logprob, full_loss in zip(
-            batch["sample_indices"], full_logprobs, full_losses, strict=True
+        {"sample_index": sample_index, "logprobs": flat.view_as(logprob).clone(), "loss": full_loss.clone()}
+        for sample_index, flat, logprob, full_loss in zip(
+            batch["sample_indices"], flat_logprobs, logprobs, full_losses, strict=True
         )
     ]
 

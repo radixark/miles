@@ -278,6 +278,11 @@ def compute_policy_loss(
     return pg_losses, clipfrac
 
 
+def _gather_token_log_probs(log_probs: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+    indices = tokens.unsqueeze(-1) if tokens.ndim == 1 else tokens
+    return log_probs.gather(-1, indices).view_as(tokens)
+
+
 def compute_log_probs(
     logits: torch.Tensor,
     tokens: torch.Tensor,
@@ -288,15 +293,19 @@ def compute_log_probs(
     sampling_mask: torch.Tensor | None = None,
     debug_unified_grad_fused_logprob: bool = False,
 ):
+    """Score [T] or [T, K] targets. The TP path consumes its fp32 scratch logits in place.
+
+    Single labels retain the [T, 1] TP result ([T] in true-on-policy mode). Matrices return [T, K].
+    """
     logits = _apply_sampling_mask(logits, sampling_mask, inplace=not true_on_policy_mode)
     if true_on_policy_mode:
         full_logits = _gather_true_on_policy_full_logits(logits, process_group, vocab_size=vocab_size)
         log_probs = torch.log_softmax(full_logits, dim=-1)
-        return log_probs.gather(dim=-1, index=tokens.unsqueeze(-1)).squeeze(-1)
+        return _gather_token_log_probs(log_probs, tokens)
 
-    # [seq, 1]: the shape callers have always received
-    logits = logits.unsqueeze(1)
-    tokens = tokens.unsqueeze(1)
+    if tokens.ndim == 1 or tokens.size(-1) == 1:
+        logits = logits.unsqueeze(1)
+        tokens = tokens.reshape(-1, 1)
 
     if debug_unified_grad_fused_logprob and not torch.is_grad_enabled():
         with torch.enable_grad():
@@ -312,11 +321,13 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
     Megatron's unfused vocab-parallel cross entropy, bit for bit, so every backend and install runs one
     implementation. Like it, the forward works in place on fp32 ``logits`` (callers pass a copy).
     The gradient comes back in the input's dtype; Megatron's fused version always rounds it to bf16.
+    An optional trailing target dimension shares the normalization across all candidates for a row.
     """
 
     @staticmethod
     def forward(ctx, logits: torch.Tensor, target: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
         ctx.input_dtype = logits.dtype
+        ctx.multi_target = target.ndim == logits.ndim
         logits = logits.float()
         logits_max = logits.max(dim=-1)[0]
         dist.all_reduce(logits_max, op=dist.ReduceOp.MAX, group=group)
@@ -327,22 +338,30 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         vocab_start = group.rank() * partition_vocab_size
         target_mask = (target < vocab_start) | (target >= vocab_start + partition_vocab_size)
         masked_target = (target - vocab_start).masked_fill(target_mask, 0)
-        predicted_logits = logits.gather(-1, masked_target.unsqueeze(-1)).squeeze(-1).masked_fill(target_mask, 0.0)
+        indices = masked_target if ctx.multi_target else masked_target.unsqueeze(-1)
+        predicted_logits = logits.gather(-1, indices).view_as(target).masked_fill_(target_mask, 0.0)
         exp_logits = logits.exp_()
-        sum_exp_logits = exp_logits.sum(dim=-1)
+        sum_exp_logits = exp_logits.sum(dim=-1, keepdim=ctx.multi_target)
 
-        # one all-reduce for both, as in Megatron
-        predicted_and_sum = torch.cat((predicted_logits, sum_exp_logits))
+        # Keep Megatron's single-label packing; candidate rows pack K logits and one denominator.
+        dim = -1 if ctx.multi_target else 0
+        sizes = (predicted_logits.size(dim), sum_exp_logits.size(dim))
+        predicted_and_sum = torch.cat((predicted_logits, sum_exp_logits), dim=dim)
         dist.all_reduce(predicted_and_sum, op=dist.ReduceOp.SUM, group=group)
-        predicted_logits, sum_exp_logits = predicted_and_sum.split(predicted_logits.size(0))
+        predicted_logits, sum_exp_logits = predicted_and_sum.split(sizes, dim=dim)
 
-        softmax = exp_logits.div_(sum_exp_logits.unsqueeze(-1))
+        softmax = exp_logits.div_(sum_exp_logits.view_as(logits_max).unsqueeze(-1))
         ctx.save_for_backward(softmax, target_mask, masked_target)
         return torch.log(sum_exp_logits) - predicted_logits
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         softmax, target_mask, masked_target = ctx.saved_tensors
+        if ctx.multi_target:
+            grad_input = softmax * grad_output.sum(dim=-1, keepdim=True)
+            grad_input.scatter_add_(-1, masked_target, -grad_output.masked_fill(target_mask, 0.0))
+            return grad_input.to(ctx.input_dtype), None, None
+
         # softmax - one_hot(target); the one-hot lives on the rank owning the target
         grad_input = softmax.scatter_add_(-1, masked_target.unsqueeze(-1), -(~target_mask).unsqueeze(-1).float())
         return grad_input.mul_(grad_output.unsqueeze(-1)).to(ctx.input_dtype), None, None
@@ -384,6 +403,11 @@ class _OneHotVocabParallelCrossEntropy(torch.autograd.Function):
 
 def vocab_parallel_cross_entropy(logits: torch.Tensor, target: torch.Tensor, group: dist.ProcessGroup):
     if not platforms.current_platform.gather_backward:
+        if target.ndim == logits.ndim:
+            return torch.stack(
+                [_OneHotVocabParallelCrossEntropy.apply(logits, column, group) for column in target.unbind(-1)],
+                dim=-1,
+            )
         return _OneHotVocabParallelCrossEntropy.apply(logits, target, group)
     return _VocabParallelCrossEntropy.apply(logits, target, group)
 
@@ -1130,7 +1154,7 @@ def calculate_log_probs_and_entropy(
             if with_entropy:
                 entropy = compute_entropy(logits)
     else:
-        log_prob = logits.new_zeros((0,), dtype=torch.float32)
+        log_prob = logits.new_zeros(tokens.shape, dtype=torch.float32)
         if with_entropy:
             entropy = logits.new_zeros((0,), dtype=torch.float32)
 
@@ -1152,7 +1176,7 @@ def _calculate_log_probs_and_entropy_true_on_policy(
     Args:
         logits: Aligned local logits of shape ``[R, V_local]`` (already
             response-sliced and temperature-scaled by ``_iter_response_chunks``).
-        tokens: Target tokens of shape ``[R]``.
+        tokens: Target tokens of shape ``[R]`` or ``[R, K]``.
         tp_group: Tensor-parallel process group for vocab gather.
         with_entropy: If True, also compute entropy.
         entropy_requires_grad: If False, compute entropy as an observed metric
@@ -1165,11 +1189,11 @@ def _calculate_log_probs_and_entropy_true_on_policy(
             log-probabilities. Entropy remains normalized over the full vocab.
 
     Returns:
-        Tuple of ``(log_probs, entropy)`` where *log_probs* has shape ``[R]``
+        Tuple of ``(log_probs, entropy)`` where *log_probs* matches the target shape
         and *entropy* has shape ``[R]`` or is ``None``.
     """
     if logits.size(0) == 0:
-        log_prob = logits.new_zeros((0,))
+        log_prob = logits.new_zeros(tokens.shape)
         entropy = logits.new_zeros((0,)) if with_entropy else None
         return log_prob, entropy
 
@@ -1203,7 +1227,7 @@ def _calculate_log_probs_and_entropy_true_on_policy(
     ):
         log_probs_full = torch.log_softmax(full_logits_chunk, dim=-1)
         _maybe_dump_top_logprob_backward("log_probs_full", log_probs_full)
-        log_prob_chunks.append(torch.gather(log_probs_full, dim=-1, index=tokens_chunk.unsqueeze(-1)).squeeze(-1))
+        log_prob_chunks.append(_gather_token_log_probs(log_probs_full, tokens_chunk))
 
         if with_entropy:
             entropy_logits_chunk = entropy_logits_chunks[chunk_index]
