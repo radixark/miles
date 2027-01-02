@@ -1084,6 +1084,7 @@ def calculate_log_probs_and_entropy(
     temperature: float = 1.0,
     debug_unified_grad_fused_logprob: bool = False,
 ):
+    assert temperature > 0, f"temperature {temperature}: resolve greedy (0) with math_utils.scaling_temperature"
     if true_on_policy:
         assert temperature == 1.0, "true-on-policy scales logits in _iter_response_chunks"
         return _calculate_log_probs_and_entropy_true_on_policy(

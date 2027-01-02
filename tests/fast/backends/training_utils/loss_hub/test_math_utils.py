@@ -16,6 +16,12 @@ def test_true_vocab_size_counts_all_shards_and_excludes_padding():
 
 
 class TestCalculateLogProbsAndEntropy:
+    @pytest.mark.parametrize("temperature", [0.0, -1.0])
+    def test_rejects_nonpositive_scaling_temperature(self, temperature, fused_cross_entropy_calls):
+        with pytest.raises(AssertionError, match="scaling_temperature"):
+            calculate_log_probs_and_entropy(torch.ones(1, 2), torch.tensor([0]), None, temperature=temperature)
+        assert not fused_cross_entropy_calls
+
     @pytest.mark.parametrize(("chunk_size", "expected_calls"), [(-1, 1), (2, 2)])
     def test_calculate_log_probs_propagates_the_debug_grad_contract_with_and_without_chunking(
         self,
