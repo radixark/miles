@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -409,10 +410,16 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
     def _apply_step(self) -> StepMetrics:
         grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.backend.clip_grad).full_tensor()
+        grad_norm_val = float(grad_norm.item())
+        if not math.isfinite(grad_norm_val):
+            raise RuntimeError(
+                f"FSDP cannot apply the optimizer step with a non-finite gradient norm of {grad_norm_val}"
+            )
+
         self.optimizer.step()
         self.lr_scheduler.step()
         return StepMetrics(
-            grad_norm=float(grad_norm.item()),
+            grad_norm=grad_norm_val,
             extra_metrics={f"lr-pg_{i}": group["lr"] for i, group in enumerate(self.optimizer.param_groups)},
         )
 
