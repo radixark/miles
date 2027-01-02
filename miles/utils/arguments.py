@@ -2952,9 +2952,11 @@ def _sample_without_loss_has_no_gradient(args) -> bool:
     if (
         # the MTP heads train on every forwarded token, whatever its advantage or loss mask
         args.enable_mtp_training
-        # a custom model or loss may add such terms
+        # a custom model, loss, TIS, or PG reducer may add terms or normalize over every sample (incl. masked ones)
         or args.custom_model_provider_path is not None
         or args.loss_type == "custom_loss"
+        or args.custom_tis_function_path is not None
+        or args.custom_pg_loss_reducer_function_path is not None
         # the per-token loss is normalized by the tokens the trainer sees, and a fully masked sample counts as one
         or args.calculate_per_token_loss
         # witness ids and sample ownership are allocated for every row before the delayed split
@@ -2991,7 +2993,4 @@ def _zero_advantage_has_no_gradient(args) -> bool:
         # loss terms that do not carry the advantage
         and args.entropy_coef == 0
         and not args.use_kl_loss
-        # user functions may add such terms
-        and args.custom_tis_function_path is None
-        and args.custom_pg_loss_reducer_function_path is None
     )
