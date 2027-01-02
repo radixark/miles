@@ -598,12 +598,16 @@ def get_reinforce_plus_plus_returns(
         else:
             full_kl_response = local_kl_chunk
 
+        # A fully masked sample retained for batch-level reductions has no terminal token.
+        # Use the full mask: a CP rank can own no trainable tokens in an otherwise active response.
+        trainable_indices = loss_masks[i].nonzero(as_tuple=True)[0]
+        if trainable_indices.numel() == 0:
+            final_returns_chunks.append(torch.zeros_like(local_kl_chunk))
+            continue
+
         # Step 3: Compute returns on full response kl tensor.
         token_level_rewards = -kl_coef * full_kl_response
-        full_mask = loss_masks[i]
-        assert full_mask.sum().item() > 0, f"Sequence at index {i} is fully masked."
-        last_idx = full_mask.nonzero(as_tuple=True)[0][-1]
-        token_level_rewards[last_idx] += rewards[i]
+        token_level_rewards[trainable_indices[-1]] += rewards[i]
 
         returns_for_seq = torch.zeros_like(token_level_rewards)
         running_return = 0.0

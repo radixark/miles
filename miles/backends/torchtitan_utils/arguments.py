@@ -261,6 +261,26 @@ def _validate_platform_args(args) -> None:
             f"--max-tokens-per-gpu {args.max_tokens_per_gpu} exceeds --seq-length {args.seq_length}, "
             "the shape every microbatch pads to"
         )
+    if args.use_dynamic_batch_size:
+        # Import here to keep rollout data and its optional dependencies out of parser initialization.
+        from miles.utils.data import padded_token_count
+
+        if args.data_pad_size_multiplier <= 0:
+            raise ValueError("--data-pad-size-multiplier must be positive")
+        pad_size = args.tensor_model_parallel_size * args.data_pad_size_multiplier
+        # Both schedulers pack raw lengths. A sample longer than the budget gets a bin of its own.
+        for option, length in (
+            ("--max-tokens-per-gpu", args.max_tokens_per_gpu),
+            ("--max-seq-len", args.max_seq_len) if args.max_seq_len is not None else ("--seq-length", args.seq_length),
+        ):
+            padded = padded_token_count(length, pad_size)
+            if padded > args.seq_length:
+                raise ValueError(
+                    f"{option} {length} pads to {padded} tokens, exceeding --seq-length {args.seq_length} "
+                    f"(--tensor-model-parallel-size {args.tensor_model_parallel_size} x "
+                    f"--data-pad-size-multiplier {args.data_pad_size_multiplier}). "
+                    "Choose a padding multiple that divides --seq-length."
+                )
     if not args.use_dynamic_batch_size and args.micro_batch_size > 1:
         raise ValueError(
             f"--micro-batch-size {args.micro_batch_size} can pack more than --seq-length {args.seq_length} "
