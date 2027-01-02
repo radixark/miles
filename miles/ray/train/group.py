@@ -239,6 +239,9 @@ class TrainerController:
 
                 log_structured(logger.info, tag="ft", op="train", phase="start", rollout=rollout_id, attempt=attempt)
                 await self._refresh_cells(rollout_id=rollout_id)
+                # A sleeping worker wakes itself inside train. After an offload this call resumes the checks:
+                # each checker waits first_wait again, so a wake-up shorter than first_wait gets no probe.
+                self._health_checker_activeness.bump_active(True)
                 snapshot_alive_cells, results = await self._gather_all_alive_and_catch(
                     lambda cell: cell.train(
                         rollout_id=rollout_id,

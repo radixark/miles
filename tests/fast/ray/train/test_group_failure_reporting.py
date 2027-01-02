@@ -1,16 +1,18 @@
+import asyncio
 import logging
 from types import SimpleNamespace
 
 import pytest
 import ray
 from tests.ci.ci_register import register_cpu_ci
-from tests.fast.ray.train.conftest import get_raw_actor_handles, make_alive_cell, make_cell
+from tests.fast.ray.train.conftest import get_raw_actor_handles, make_alive_cell, make_cell, make_indep_dp_info
 
-from miles.backends.training_utils.types import TrainStepOutcome
+from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.ray.train.group import TrainerController
 from miles.utils import object_store
 from miles.utils.data import RolloutDataPack
 from miles.utils.ft_utils.health_checker import ActivenessTracker
+from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.object_store import _MooncakeStoreObjectRef
 from miles.utils.retry_utils import NonRetryableError
 
@@ -341,6 +343,7 @@ class _ActivenessRecordingCell:
         self.cell_id = cell_id
         self.cell_index = int(cell_id.rsplit("-", 1)[1])
         self.tracker: ActivenessTracker | None = None
+        self.indep_dp_info: IndepDPInfo | None = None
         self.calls: list[tuple[str, bool]] = []
 
     @property
@@ -351,8 +354,16 @@ class _ActivenessRecordingCell:
     def is_uninitialized(self) -> bool:
         return False
 
+    @property
+    def state_name(self) -> str:
+        return "StateAllocatedAlive"
+
     async def execute(self, fn_name: str, **_kwargs) -> None:
         self.calls.append((fn_name, self.tracker.get().active))
+
+    async def train(self, **_kwargs) -> list[TrainStepOutput]:
+        self.calls.append(("train", self.tracker.get().active))
+        return [TrainStepOutput(outcome=TrainStepOutcome.NORMAL)]
 
 
 class TestOffloadOnloadBracketsHealthChecking:
@@ -371,6 +382,26 @@ class TestOffloadOnloadBracketsHealthChecking:
         assert group._health_checker_activeness.get().active
         for cell in cells:
             assert cell.calls == [("sleep", False), ("wake_up", False)]
+
+    async def test_health_checks_are_on_again_from_the_train_request_that_follows_an_offload(self):
+        """The colocated loop never calls onload(): a sleeping worker wakes itself inside train. Checks left off
+        report every cell as Unknown for the rest of the run, so a cell that stops answering is never replaced."""
+        cells = [_ActivenessRecordingCell(f"trainer-actor-{cell_index}") for cell_index in range(2)]
+        group = _make_controller(cells)
+        for cell in cells:
+            cell.tracker = group._health_checker_activeness
+            cell.indep_dp_info = make_indep_dp_info(cell_index=cell.cell_index, alive_cell_indices=[0, 1])
+
+        await group.offload()
+        assert not group._health_checker_activeness.get().active
+
+        await asyncio.wait_for(group.train(3, _DUMMY_DATA_PACK), timeout=60)
+
+        # The checks are off during the sleep request and on from the train request that wakes the worker.
+        # Each checker waits first_wait again after a resume; a wake-up shorter than that gets no probe.
+        for cell in cells:
+            assert cell.calls == [("sleep", False), ("train", True)]
+        assert group._health_checker_activeness.get().active
 
 
 class TestMultipleCellsStillTolerateFailures:
