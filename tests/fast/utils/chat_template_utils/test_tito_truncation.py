@@ -427,14 +427,13 @@ def test_markers_in_turn_are_declared(family_tito, fixture):
 
 def test_registered_families_declare_a_closer():
     without_closer = {TITOTokenizerType.DEFAULT}
-    # Families with custom closers (multi-message turns, XTML tags, or dual end-of-turn tokens) have
-    # test files of their own (test_inkling_truncation.py, test_muse_spark_truncation.py,
-    # test_kimi_k3_tito.py, test_gemma4_tito.py).
+    # Families with custom closers exercise their token protocols in their own test files.
     own_closer = {
         TITOTokenizerType.INKLING,
         TITOTokenizerType.MUSE_SPARK,
         TITOTokenizerType.KIMI_K3,
         TITOTokenizerType.GEMMA4,
+        TITOTokenizerType.ERGO,
     }
     for tito_type in TITOTokenizerType:
         cls = TITOTokenizerType.get_tokenizer_class(tito_type)
