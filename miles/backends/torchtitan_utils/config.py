@@ -44,6 +44,7 @@ from miles.backends.torchtitan_utils import float8, lora
 from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
+from miles.backends.torchtitan_utils.local_token_dispatcher import PermuteLocalTokenDispatcher
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
 from miles.backends.training_utils.weight_update.protocol import (
@@ -97,6 +98,15 @@ def build_model_config(
             dispatcher=AllGatherTokenDispatcher, kwargs={"capacity_factor": args.backend.titan_moe_capacity_factor}
         )
         model = transform_model_config_(model, [dispatcher])
+    elif parallelism.expert_parallel_degree == 1 and platforms.current_platform.permute_local_moe_dispatcher:
+        model = transform_model_config_(model, [TokenDispatcherTransform(dispatcher=PermuteLocalTokenDispatcher)])
+        replaced = sum(
+            1
+            for _, routed_experts, _, _ in model.traverse(RoutedExperts.Config)
+            if isinstance(routed_experts.token_dispatcher, PermuteLocalTokenDispatcher.Config)
+        )
+        if replaced:
+            logger.info("Replaced %d local MoE token dispatcher(s) with PermuteLocalTokenDispatcher", replaced)
     if not platforms.current_platform.flex_attention:
         _replace_inner_attention(model)
         _check_gated_delta_runs_without_tp(model, tp=parallelism.tensor_parallel_degree)
