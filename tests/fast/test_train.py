@@ -176,6 +176,54 @@ class TestFinalEval:
         assert "onload_weights" not in events[events.index("actor_train:2") :]
 
 
+def _handoffs(events: list[str], rollout_ids: range) -> list[list[str]]:
+    """The driver events between each rollout's training and its weight update."""
+    return [events[events.index(f"actor_train:{i}") : events.index(f"update_weights:{i}")] for i in rollout_ids]
+
+
+class TestPrePublicationClear:
+    async def test_a_disaggregated_trainer_updates_without_a_forced_clear(self, monkeypatch: pytest.MonkeyPatch):
+        """No engine shares a disaggregated trainer's devices, so its weight update follows the step directly instead
+        of waiting for a full collection on every rank, as train_async.py's disaggregated loop already does."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3)
+        _install_driver_fakes(monkeypatch, args, events)
+
+        await with_disposer(train_driver.train, _startup_info(args))
+
+        assert [event for event in events if event.startswith("update_weights:")] == [
+            "update_weights:None",
+            "update_weights:0",
+            "update_weights:1",
+        ]
+        assert "actor_clear_memory" not in events
+
+    async def test_a_colocated_trainer_clears_before_every_update(self, monkeypatch: pytest.MonkeyPatch):
+        """A colocated engine onloads into the memory the clear releases, so the clear stays."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3, colocate=True, offload_train=False)
+        _install_driver_fakes(monkeypatch, args, events)
+
+        await with_disposer(train_driver.train, _startup_info(args))
+
+        assert [handoff.count("actor_clear_memory") for handoff in _handoffs(events, range(2))] == [1, 1]
+        assert events.count("actor_clear_memory") == 2
+
+    @pytest.mark.parametrize("colocate", [False, True])
+    async def test_an_offloaded_trainer_offloads_before_every_update(
+        self, monkeypatch: pytest.MonkeyPatch, colocate: bool
+    ):
+        """--offload-train still moves the trainer off its devices before each update, colocated or not."""
+        events: list[str] = []
+        args = _make_args(num_rollout=3, colocate=colocate, offload_train=True)
+        _install_driver_fakes(monkeypatch, args, events)
+
+        await with_disposer(train_driver.train, _startup_info(args))
+
+        assert [handoff.count("actor_offload") for handoff in _handoffs(events, range(2))] == [1, 1]
+        assert "actor_clear_memory" not in events
+
+
 class TestWeightEqualityCheck:
     async def test_weight_equality_check_is_routed_to_the_inference_controller(self, monkeypatch: pytest.MonkeyPatch):
         """--check-weight-update-equal must reach the inference controller with every comparison option intact."""
