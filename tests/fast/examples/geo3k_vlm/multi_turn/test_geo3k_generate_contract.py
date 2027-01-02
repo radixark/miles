@@ -345,6 +345,60 @@ async def test_an_observation_whose_media_leaves_no_room_is_rolled_back(
     assert sample.status == Sample.Status.TRUNCATED
 
 
+@pytest.mark.parametrize("expanded_before_abort", [False, True], ids=["aborted-in-queue", "aborted-after-expand"])
+async def test_an_aborted_turn_rolls_back_the_pending_multimodal_observation(
+    monkeypatch: pytest.MonkeyPatch, expanded_before_abort: bool
+) -> None:
+    """When turn k+1 aborts after turn k appended a multimodal observation in token space, the
+    trailing observation and its media ref are rolled back so tokens, multimodal_inputs, and
+    held rollout_routed_experts remain consistent."""
+    env = SimpleNamespace(reset=Mock(), close=Mock())
+    held_r3 = np.full((1, 2, 3), 7, dtype=np.int32)  # turn 0: [10, 20] -> 1 row
+    sample = Sample(
+        prompt="question",
+        tokens=[10],
+        loss_mask=[],
+        rollout_log_probs=[],
+        multimodal_inputs={"images": ["a.png"]},
+    )
+    turn = {"n": 0}
+
+    async def infer(url, sample, sampling_params, image_data, mm_token_expansion_start_len, *, args):
+        if turn["n"] == 0:
+            turn["n"] += 1
+            sample.rollout_routed_experts = held_r3.copy()
+            return "answer", [20], [-0.2], "stop"
+        turn["n"] += 1
+        if expanded_before_abort:
+            expanded = {"prompt_token_ids": [10, 20, 30, 9, 9, 31]}
+            adopt_expanded_prompt_ids(sample, {"return_prompt_token_ids": True}, expanded)
+            sample.rollout_routed_experts = np.concatenate(
+                [sample.rollout_routed_experts, np.full((4, 2, 3), 8, dtype=np.int32)]
+            )
+            return "", [40], [-0.4], "abort"
+        # Aborted while queued: no expansion, no output tokens, no new routed_experts rows.
+        return "", [], [], "abort"
+
+    await _run(
+        monkeypatch,
+        env=env,
+        state=_state(max_seq_len=32, token_space=True),
+        sample=sample,
+        budget=31,
+        max_turns=4,
+        infer=infer,
+        env_step=Mock(return_value=([30, 31], ["b.png"], {"images": ["b.png"]}, None, False)),
+    )
+
+    assert sample.tokens == [10, 20]
+    assert sample.loss_mask == [1]
+    assert sample.rollout_log_probs == [-0.2]
+    assert sample.response_length == 1
+    assert sample.multimodal_inputs == {"images": ["a.png"]}
+    assert sample.status == Sample.Status.ABORTED
+    np.testing.assert_array_equal(sample.rollout_routed_experts, held_r3)
+
+
 @pytest.mark.parametrize("request_priority", [None, 0, 5])
 async def test_inference_step_forwards_request_priority_when_set(
     monkeypatch: pytest.MonkeyPatch, request_priority: int | None
