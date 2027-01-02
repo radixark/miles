@@ -203,7 +203,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
                 part.cpu()
             torch.accelerator.empty_cache()
 
-    def _restore_published_weight_version(self, start_rollout_id: int) -> None:
+    def _read_published_weight_version(self, start_rollout_id: int) -> int:
         # the rollout side resumes from the adapter's save, which --load may not be
         training_state = (
             None if self.args.lora_adapter_path is None else read_training_state(self.args.lora_adapter_path)
@@ -214,9 +214,8 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
             and "weight_version" in training_state
             and training_state["iteration"] == start_rollout_id - 1
         ):
-            self._published_weight_version = training_state["weight_version"]
-            return
-        super()._restore_published_weight_version(start_rollout_id)
+            return training_state["weight_version"]
+        return super()._read_published_weight_version(start_rollout_id)
 
     def _save_checkpoint(self, rollout_id: int, *, save_root: str) -> PendingSave | None:
         if is_lora_enabled(self.args):

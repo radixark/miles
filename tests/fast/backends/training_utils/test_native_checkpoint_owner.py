@@ -111,6 +111,50 @@ class TestPublishedWeightVersionResume:
 
         assert seen == ["4"]
 
+    def test_non_zero_rank_on_node_local_storage_receives_rank0_version(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Only rank 0 writes published_weight_version; ranks on other nodes receive it via Gloo broadcast."""
+        monkeypatch.setattr(dist, "is_available", lambda: True)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_rank", lambda: 8)
+        monkeypatch.setattr(base_module, "get_gloo_group", lambda: "gloo")
+
+        def fake_broadcast(obj_list: list, *, src: int, group: object) -> None:
+            assert src == 0 and group == "gloo"
+            obj_list[0] = (6, None)
+
+        monkeypatch.setattr(dist, "broadcast_object_list", fake_broadcast)
+
+        actor = _make_actor(load=str(tmp_path))
+        actor._restore_published_weight_version(start_rollout_id=4)
+
+        assert actor._published_weight_version == 6
+
+    def test_rank0_restore_error_broadcasts_before_raising(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A rank-0 restore failure must still enter the collective so peer ranks fail together instead of hanging."""
+        monkeypatch.setattr(dist, "is_available", lambda: True)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(base_module, "get_gloo_group", lambda: "gloo")
+        saving = _make_actor(save=str(tmp_path))
+        saving.save_model(rollout_id=3)
+
+        broadcasted: list[tuple[int, Exception | None]] = []
+
+        def record_broadcast(obj_list: list, *, src: int, group: object) -> None:
+            assert src == 0 and group == "gloo"
+            broadcasted.append(obj_list[0])
+
+        monkeypatch.setattr(dist, "broadcast_object_list", record_broadcast)
+
+        with pytest.raises(AssertionError, match="published_weight_version"):
+            _make_actor(load=str(tmp_path))._restore_published_weight_version(start_rollout_id=10)
+
+        assert len(broadcasted) == 1 and isinstance(broadcasted[0][1], AssertionError)
+
 
 def test_a_save_into_a_subdir_puts_the_checkpoint_and_its_weight_version_there(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
