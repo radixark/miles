@@ -985,6 +985,50 @@ class TestMarkWeightsReady:
         assert router.calls[0][1]["bootstrap_port"] == 8998
 
 
+class TestDispatchDuringWeightUpdate:
+    async def test_only_a_serving_receiver_is_withdrawn_until_success(self, cell_env):
+        router = _RecordingRouterApiClient()
+        cell = _make_cell(router=router)
+        await cell.init()
+        await cell.tick()
+        await cell.prepare_weight_update()
+        assert router.calls == []
+        await cell.mark_weights_ready(weight_version="1")
+
+        await cell.prepare_weight_update()
+        assert cell.is_pending_weights
+        assert [name for name, _ in router.calls] == ["add_worker", "remove_worker"]
+
+        await cell.prepare_weight_update()
+        await cell.mark_weights_ready(weight_version="2")
+        assert cell.is_serving
+        assert [name for name, _ in router.calls] == ["add_worker", "remove_worker", "add_worker"]
+
+    async def test_colocated_engines_keep_their_existing_dispatch_gate(self, cell_env):
+        router = _RecordingRouterApiClient()
+        cell = _make_cell(router=router, args_overrides={"colocate": True})
+        await cell.init()
+        await cell.tick()
+        await cell.mark_weights_ready()
+
+        await cell.prepare_weight_update()
+
+        assert cell.is_serving
+        assert [name for name, _ in router.calls] == ["add_worker"]
+
+    async def test_failed_removal_keeps_the_cell_serving(self, cell_env, instant_retry_sleeps):
+        router = _FailingRouterApiClient(failures=999)
+        cell = _make_cell(router=router)
+        await cell.init()
+        await cell.tick()
+        await cell.mark_weights_ready()
+
+        with pytest.raises(RuntimeError):
+            await cell.prepare_weight_update()
+
+        assert cell.is_serving
+
+
 class TestDispose:
     async def test_a_serving_cell_is_withdrawn_from_the_router(self, cell_env):
         """Leaving it registered would route requests at an engine that is going away."""

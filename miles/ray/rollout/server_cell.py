@@ -312,10 +312,14 @@ class ServerCell:
     async def prepare_weight_update(self) -> None:
         if self.serving_registry.withdraw_before_update:
             await self.serving_registry.unregister(worker_url=self.server_url)
-            if self.is_serving:
-                self._change_state(
-                    "withdraw_for_weight_update", StateServing, StatePendingWeights(addr_info=self._state.addr_info)
-                )
+        elif self.is_serving and not self.args.colocate:
+            await self._unregister_from_router()
+        else:
+            return
+        if self.is_serving:
+            self._change_state(
+                "withdraw_for_weight_update", StateServing, StatePendingWeights(addr_info=self._state.addr_info)
+            )
 
     async def _register_with_router(self, addr_info: CellAddrInfo, *, weight_version: str | None = None) -> None:
         await self.serving_registry.register(
@@ -412,7 +416,7 @@ class ServerCell:
                 raise
 
     async def pause_generation(self, mode: str):
-        if self.meta.update_weights:
+        if self.meta.update_weights and self.serving_registry.withdraw_before_update:
             await self.prepare_weight_update()
         result = await self.api_client.pause_generation(mode=mode)
         self._driver_paused = True
