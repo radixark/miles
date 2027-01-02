@@ -123,29 +123,33 @@ def test_combine_long_offsets(tokens):
 def test_ple_gate_long_offsets(tokens):
     rows = _rows(tokens)
     key, query, value = _input(tokens), _input(tokens, phase=3), _input(tokens, C, phase=5)
-    wk, wq = [_input(1, phase=p, dtype=torch.float32).flatten() * 0.05 for p in (1, 2)]
+    wk, wq, wc = [_input(1, phase=p, dtype=torch.float32).flatten() * 0.05 for p in (1, 2, 4)]
     key_ref, query_ref = [x[rows].float().requires_grad_() for x in (key, query)]
-    # Independent per-row weights and per-stream values expose the partial gradients.
-    wk_ref, wq_ref = [w.expand(len(rows), -1).clone().requires_grad_() for w in (wk, wq)]
+    wk_ref, wq_ref, wc_ref = [w.clone().requires_grad_() for w in (wk, wq, wc)]
     value_ref = value[rows].float()[:, None, :].expand(-1, N, -1).clone().requires_grad_()
     kn, rk = _norm_reference(key_ref, wk_ref)
     qn, rq = _norm_reference(query_ref, wq_ref)
     score = (kn * qn).reshape(-1, N, C).sum(-1) / math.sqrt(C)
     gates_ref = torch.sigmoid(torch.where(score >= 0, 1.0, -1.0) * score.abs().clamp_min(1e-6).sqrt())
-    expected = (gates_ref[..., None] * value_ref).flatten(1)
+    gated_ref = (gates_ref[..., None] * value_ref).flatten(1)
+    normed_ref, rc_ref = _norm_reference(gated_ref, wc_ref)
 
     gated = torch.empty(tokens, W, device="cuda")
-    gates, rstdk, rstdq = [torch.empty(tokens, N, device="cuda") for _ in range(3)]
+    normed = torch.empty(tokens, W, device="cuda")
+    gates, rstdk, rstdq, rstdc = [torch.empty(tokens, N, device="cuda") for _ in range(4)]
     ple._ple_gate_fwd_kernel[(tokens * N,)](
         key,
         query,
         value,
         wk,
         wq,
+        wc,
         gated,
+        normed,
         gates,
         rstdk,
         rstdq,
+        rstdc,
         tokens,
         N=N,
         C=C,
@@ -153,43 +157,67 @@ def test_ple_gate_long_offsets(tokens):
         SQRTC=math.sqrt(C),
         BLOCK_C=4096,
     )
-    for actual, ref in [(gated, expected), (gates, gates_ref), (rstdk, rk), (rstdq, rq)]:
+    for actual, ref in [
+        (gated, gated_ref),
+        (normed, normed_ref),
+        (gates, gates_ref),
+        (rstdk, rk),
+        (rstdq, rq),
+        (rstdc, rc_ref),
+    ]:
         _check(actual, rows, ref)
-    del gated, actual
+    del gated, normed, actual
 
-    dout = _input(tokens, phase=6)
-    expected.backward(dout[rows].float())
+    # Sparse upstream gradients expose per-row input grads and full weight-grad reductions.
+    dout = torch.zeros(tokens, W, device="cuda", dtype=torch.bfloat16)
+    dout[rows] = _input(len(rows), phase=6)
+    dnormed = torch.zeros(tokens, W, device="cuda", dtype=torch.float32)
+    dnormed[rows] = _input(len(rows), phase=8, dtype=torch.float32)
+    (gated_ref * dout[rows].float() + normed_ref * dnormed[rows]).sum().backward()
+
+    bt = 128
+    n_chunks = (tokens + bt - 1) // bt
     dkey, dquery = torch.empty_like(key), torch.empty_like(query)
-    dvalue, dwk, dwq = [torch.empty(tokens, W, device="cuda") for _ in range(3)]
-    ple._ple_gate_bwd_kernel[(tokens * N,)](
+    dvalue = torch.empty(tokens, N, C, device="cuda")
+    dwk_part, dwq_part, dwc_part = [torch.empty(n_chunks, W, device="cuda") for _ in range(3)]
+    ple._ple_norm_and_gate_bwd_chunked_kernel[(n_chunks, N)](
         dout,
+        dnormed,
         key,
         query,
         value,
         wk,
         wq,
+        wc,
         gates,
         rstdk,
         rstdq,
+        rstdc,
         dkey,
         dquery,
         dvalue,
-        dwk,
-        dwq,
+        dwk_part,
+        dwq_part,
+        dwc_part,
         tokens,
         N=N,
         C=C,
         SQRTC=math.sqrt(C),
+        BLOCK_T=bt,
         BLOCK_C=4096,
     )
     for actual, ref in [
         (dkey, key_ref.grad),
         (dquery, query_ref.grad),
-        (dvalue, value_ref.grad.flatten(1)),
-        (dwk, wk_ref.grad),
-        (dwq, wq_ref.grad),
+        (dvalue.flatten(1), value_ref.grad.flatten(1)),
     ]:
         _check(actual, rows, ref)
+    for actual, ref in [
+        (dwk_part.sum(dim=0), wk_ref.grad),
+        (dwq_part.sum(dim=0), wq_ref.grad),
+        (dwc_part.sum(dim=0), wc_ref.grad),
+    ]:
+        torch.testing.assert_close(actual, ref, rtol=2e-2, atol=2e-3)
 
 
 @pytest.mark.parametrize("tokens", LONG_LENGTHS)
@@ -209,8 +237,10 @@ def test_ple_segmented_conv_long_offsets(tokens):
     expected = gated[rows].float() + F.silu(pre_ref)
 
     out, pre = torch.empty_like(gated), torch.empty_like(normed)
-    grid = (tokens, W // 256)
-    ple._ple_conv_fwd_kernel[grid](normed, gated, weight, lo, out, pre, tokens, W, K=kernel, DIL=dilation, BLOCK_W=256)
+    bt_fwd, bw = 64, 256
+    ple._ple_conv_fwd_chunked_kernel[((tokens + bt_fwd - 1) // bt_fwd, W // bw)](
+        normed, gated, weight, lo, out, pre, tokens, W, K=kernel, DIL=dilation, BLOCK_T=bt_fwd, BLOCK_W=bw
+    )
     _check(out, rows, expected)
     _check(pre, rows, pre_ref)
     del out, gated
@@ -220,29 +250,33 @@ def test_ple_segmented_conv_long_offsets(tokens):
     dout = torch.zeros(tokens, W, device="cuda", dtype=torch.bfloat16)
     dout[rows] = _input(len(rows), phase=7)
     expected.backward(dout[rows].float())
-    dnormed, dgated = torch.empty_like(normed), torch.empty_like(normed)
-    dweight = torch.zeros_like(weight)
-    ple._ple_conv_bwd_kernel[grid](
-        dout,
-        pre,
+
+    sig = torch.sigmoid(pre)
+    dconv = dout.float() * sig * (1.0 + pre * (1.0 - sig))
+    bt_bwd = 128
+    n_chunks = (tokens + bt_bwd - 1) // bt_bwd
+    dnormed = torch.empty_like(normed)
+    dweight_part = torch.empty(n_chunks, W, kernel, device="cuda")
+    ple._ple_conv_bwd_chunked_kernel[(n_chunks, W // bw)](
+        dconv,
         normed,
         weight,
         lo,
         hi,
         dnormed,
-        dweight,
-        dgated,
+        dweight_part,
         tokens,
         W,
         K=kernel,
         DIL=dilation,
-        BLOCK_W=256,
+        BLOCK_T=bt_bwd,
+        BLOCK_W=bw,
     )
+    dweight = dweight_part.sum(dim=0)
     checked_rows, inverse = source_rows.clamp_min(0).flatten().unique(return_inverse=True)
     dx_ref = torch.zeros(len(checked_rows), W, device="cuda")
     dx_ref.index_add_(0, inverse, samples.grad.flatten(0, 1))
     _check(dnormed, checked_rows, dx_ref)
-    _check(dgated, checked_rows, dout[checked_rows])
     torch.testing.assert_close(dweight, weight_ref.grad, rtol=2e-2, atol=2e-3)
 
 
