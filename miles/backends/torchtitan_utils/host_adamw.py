@@ -7,6 +7,7 @@ save and load read and write them in place.
 """
 
 import logging
+from contextlib import contextmanager
 
 import torch
 from torch.distributed.tensor import DTensor
@@ -35,8 +36,10 @@ class HostAdamW:
     afterwards only this step writes the params.
     """
 
-    def __init__(self, optimizer: torch.optim.Optimizer):
+    def __init__(self, optimizer: torch.optim.Optimizer, *, threads: int = 0):
         self.optimizer = optimizer
+        # intra-op threads for the host step; 0 keeps the process's own count
+        self.threads = threads
         self.params = [p for group in optimizer.param_groups for p in group["params"] if p.requires_grad]
         self.state = {p: self._host_state(p) for p in self.params}
         self.masters: dict[torch.Tensor, torch.Tensor] = {}
@@ -72,7 +75,8 @@ class HostAdamW:
             self.host.state[master] = self.state[p]
         logger.info(
             f"host AdamW over {len(self.params)} device params "
-            f"({sum(m.numel() for m in self.masters.values()) * 4 / 1e9:.1f} GB fp32 master per rank)"
+            f"({sum(m.numel() for m in self.masters.values()) * 4 / 1e9:.1f} GB fp32 master per rank), "
+            f"{self.threads or torch.get_num_threads()} intra-op threads for the step"
         )
 
     @torch.no_grad()
@@ -91,7 +95,8 @@ class HostAdamW:
         parked = {self.masters[p]: self.masters[p].grad for p in self.params if p.grad is None}
         for master in parked:
             master.grad = None
-        self.host.step()
+        with _intra_op_threads(self.threads):
+            self.host.step()
         for master, grad in parked.items():
             master.grad = grad
         for p in live:
@@ -116,6 +121,20 @@ class HostAdamW:
         self.host = None
 
 
+@contextmanager
+def _intra_op_threads(threads: int):
+    # fused AdamW on the CPU is elementwise, so its result does not depend on the thread count
+    if threads <= 0:
+        yield
+        return
+    before = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(before)
+
+
 def _clip_per_tensor(parameters, max_norm, *, parallelism_context):
     # foreach clipping fuses one in-place mul over every device grad view; on TPU that program's scratch is all of
     # them (29 GB per rank on Qwen3-30B-A3B over 4 devices)
@@ -124,8 +143,9 @@ def _clip_per_tensor(parameters, max_norm, *, parallelism_context):
     )
 
 
-def install_host_adamw(optim) -> None:
-    """`optim` is the engine's `Optim`: its optimizers step on the host, and its clipper goes per tensor."""
+def install_host_adamw(optim, *, threads: int = 0) -> None:
+    """`optim` is the engine's `Optim`: its optimizers step on the host with `threads` intra-op threads (0: the
+    process's own count), and its clipper goes per tensor."""
     for optimizer in optim.optimizers:
-        HostAdamW(optimizer)
+        HostAdamW(optimizer, threads=threads)
     optim.gradient_clipper.clip_grad_norm_ = _clip_per_tensor

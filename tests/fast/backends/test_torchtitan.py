@@ -75,6 +75,7 @@ def _args(**overrides) -> Namespace:
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
         titan_params_on_device=False,
+        titan_host_adamw_threads=0,
         # read by the padded-rows loss layout's startup check on a static-shape platform
         train_backend="torchtitan",
         loss_type="policy_loss",
@@ -594,6 +595,7 @@ def _config_args(
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
         titan_params_on_device=False,
+        titan_host_adamw_threads=0,
         save=None,
         load=None,
         async_save=False,
@@ -1761,6 +1763,25 @@ def test_titan_params_on_device_is_tpu_only_and_needs_the_host_optimizer_alone(m
     for kl in ({"kl_coef": 0.1}, {"use_kl_loss": True}):
         with pytest.raises(ValueError, match="no HBM for the reference model"):
             validate_torchtitan_args(_tpu_args(**{**on, **kl}))
+
+
+def test_torchtitan_parser_exposes_host_adamw_threads():
+    parser = arguments.build_torchtitan_parser()
+    assert parser.parse_args(["--titan-host-adamw-threads", "24"]).titan_host_adamw_threads == 24
+    assert parser.parse_args([]).titan_host_adamw_threads == 0
+
+
+def test_host_adamw_threads_need_the_host_optimizer(monkeypatch, on_tpu):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    on = dict(
+        titan_params_on_device=True, optimizer_cpu_offload=True, offload_train=False, kl_coef=0.0, use_kl_loss=False
+    )
+    validate_torchtitan_args(_tpu_args(**on, titan_host_adamw_threads=24))
+    validate_torchtitan_args(_tpu_args(titan_host_adamw_threads=0))
+    with pytest.raises(ValueError, match="runs under --titan-params-on-device only"):
+        validate_torchtitan_args(_tpu_args(titan_host_adamw_threads=24))
+    with pytest.raises(ValueError, match="expected 0 or more"):
+        validate_torchtitan_args(_tpu_args(**on, titan_host_adamw_threads=-1))
 
 
 def _make_tower_iterator(hf_checkpoint, *, gather_pp: bool):

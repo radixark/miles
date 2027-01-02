@@ -104,3 +104,8 @@ def test_titan_params_on_device_turns_fsdp_cpu_offload_off(tmp_path, monkeypatch
     config = build_trainer_config(args, hf_assets_path=hf, lr_total_steps=1, dump_subdir="actor")
 
     assert config.params_on_device and not config.training.enable_cpu_offload
+    assert config.host_adamw_threads == 0
+
+    args = _config_args(optimizer_cpu_offload=True, titan_params_on_device=True, titan_host_adamw_threads=24)
+    config = build_trainer_config(args, hf_assets_path=hf, lr_total_steps=1, dump_subdir="actor")
+    assert config.host_adamw_threads == 24
