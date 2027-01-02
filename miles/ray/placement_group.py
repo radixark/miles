@@ -546,6 +546,14 @@ class PendingWeightUpdate:
     def done(self) -> bool:
         return self._settle_task is not None and self._settle_task.done()
 
+    @property
+    def weight_version(self) -> int | None:
+        return self._output.weight_version
+
+    @property
+    def rollout_id(self) -> int | None:
+        return self._rollout_id
+
     async def abort(self) -> None:
         await self._inference_controller.abort_update_weights()
 
