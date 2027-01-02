@@ -222,7 +222,14 @@ def assert_sample_bitwise_equal(
 
 
 @contextmanager
-def _serve_session(*, backend_url: str, hf_checkpoint: str, version: str) -> Iterator[SimpleNamespace]:
+def _serve_session(
+    *,
+    backend_url: str,
+    hf_checkpoint: str,
+    version: str,
+    enable_thinking: bool = False,
+    session_message_matcher: str = "strict",
+) -> Iterator[SimpleNamespace]:
     port = find_available_port(31000)
     instance_id = f"session-parity-{version}"
     session_addr = f"127.0.0.1:{port}"
@@ -230,7 +237,7 @@ def _serve_session(*, backend_url: str, hf_checkpoint: str, version: str) -> Ite
         miles_router_timeout=_CHAT_TIMEOUT_SECS,
         hf_checkpoint=hf_checkpoint,
         chat_template_path=None,
-        apply_chat_template_kwargs={"enable_thinking": False},
+        apply_chat_template_kwargs={"enable_thinking": enable_thinking},
         tito_model="qwen3",
         use_session_server=version,
         use_rollout_routing_replay=False,
@@ -248,6 +255,7 @@ def _serve_session(*, backend_url: str, hf_checkpoint: str, version: str) -> Ite
         partial_rollout=False,
         max_seq_len=None,
         session_verify_cycles=1,
+        session_message_matcher=session_message_matcher,
         session_sample_picker_path=_PICKER_PATH,
         session_sample_postprocessor_path=_POSTPROCESSOR_PATH,
     )
@@ -262,6 +270,7 @@ def _serve_session(*, backend_url: str, hf_checkpoint: str, version: str) -> Ite
         tito_model=args.tito_model,
         use_session_server=args.use_session_server,
         pause_generation_mode=args.pause_generation_mode,
+        session_message_matcher=args.session_message_matcher,
         session_sample_picker_path=args.session_sample_picker_path,
         session_sample_postprocessor_path=args.session_sample_postprocessor_path,
     )

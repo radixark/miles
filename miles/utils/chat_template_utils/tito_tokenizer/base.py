@@ -158,6 +158,7 @@ class TITOTokenizer:
     # Keys ``postprocess_completion`` adds to a stored assistant message for later
     # renders; a client replaying that turn does not send them back.
     SERVER_MESSAGE_KEYS: tuple[str, ...] = ()
+    comparator_class: type[TokenSeqComparator] = TokenSeqComparator
 
     def __init__(
         self,
@@ -271,7 +272,7 @@ class TITOTokenizer:
     def create_comparator(self) -> TokenSeqComparator:
         """Create a :class:`TokenSeqComparator` configured with this
         tokenizer's model-specific settings."""
-        return TokenSeqComparator(
+        return self.comparator_class(
             self.tokenizer,
             assistant_start_str=self._assistant_start_str,
             special_token_ids=self.special_token_ids,
@@ -418,6 +419,29 @@ class TITOTokenizer:
             roles = [msg["role"] for msg in appended_messages] if appended_messages else ["generation_prompt"]
             raise ValueError(f"rendered suffix diff failed for {roles}")
         return self._encode_text(text_with[len(text_without) :])
+
+    def _token_id_suffix(
+        self,
+        base_messages: list[dict[str, Any]],
+        appended_messages: list[dict[str, Any]],
+        *,
+        template_args: dict[str, Any] | None = None,
+        add_generation_prompt: bool = False,
+    ) -> list[int]:
+        """``_tokenize_rendered_suffix`` for a renderer whose token IDs its rendered text does not determine."""
+        ids_without = self.apply_chat_template(
+            base_messages, add_generation_prompt=False, tokenize=True, template_args=template_args
+        )
+        ids_with = self.apply_chat_template(
+            base_messages + appended_messages,
+            add_generation_prompt=add_generation_prompt,
+            tokenize=True,
+            template_args=template_args,
+        )
+        if ids_with[: len(ids_without)] != ids_without:
+            roles = [msg["role"] for msg in appended_messages] if appended_messages else ["generation_prompt"]
+            raise ValueError(f"rendered suffix diff failed for {roles}")
+        return ids_with[len(ids_without) :]
 
     def tokenize_additional_messages(
         self,

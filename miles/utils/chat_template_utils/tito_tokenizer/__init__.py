@@ -31,6 +31,7 @@ from miles.utils.chat_template_utils.tito_tokenizer.deepseek import (
     DeepSeekV32TITOTokenizer,
     DeepSeekV41TITOTokenizer,
 )
+from miles.utils.chat_template_utils.tito_tokenizer.ergo import ErgoTITOTokenizer
 from miles.utils.chat_template_utils.tito_tokenizer.gemma import Gemma4TITOTokenizer
 from miles.utils.chat_template_utils.tito_tokenizer.glm import GLM47TITOTokenizer, GLM53TITOTokenizer
 from miles.utils.chat_template_utils.tito_tokenizer.inkling import InklingTITOTokenizer
@@ -49,12 +50,14 @@ from miles.utils.chat_template_utils.tito_tokenizer.qwen import (
     Qwen38SmallTITOTokenizer,
     QwenNextTITOTokenizer,
 )
+from miles.utils.chat_template_utils.tito_tokenizer.qwen4 import Qwen4TITOTokenizer
 
 __all__ = [
     "ALL_APPEND_ROLES",
     "DeepSeekV32TITOTokenizer",
     "DeepSeekV41TITOTokenizer",
     "DeepSeekV4TITOTokenizer",
+    "ErgoTITOTokenizer",
     "FixedTemplate",
     "GLM47TITOTokenizer",
     "GLM53TITOTokenizer",
@@ -71,6 +74,7 @@ __all__ = [
     "Qwen36TITOTokenizer",
     "Qwen38SmallTITOTokenizer",
     "Qwen3TITOTokenizer",
+    "Qwen4TITOTokenizer",
     "QwenNextTITOTokenizer",
     "TEMPLATE_DIR",
     "TITOTokenizer",
@@ -96,6 +100,7 @@ class TITOTokenizerType(StrEnum):
     QWEN36 = "qwen36"
     QWEN38_SMALL = "qwen38small"
     QWEN4_EXP = "qwen4exp"
+    QWEN4 = "qwen4"
     QWENNEXT = "qwennext"
     GLM47 = "glm47"
     GLM53 = "glm53"
@@ -110,6 +115,7 @@ class TITOTokenizerType(StrEnum):
     DEEPSEEKV41 = "deepseekv41"
     INKLING = "inkling"
     MUSE_SPARK = "muse_spark"
+    ERGO = "ergo"
     GEMMA4 = "gemma4"
 
     @classmethod
@@ -126,6 +132,8 @@ class TITOTokenizerType(StrEnum):
                 return Qwen36TITOTokenizer
             case cls.QWEN38_SMALL | cls.QWEN4_EXP:
                 return Qwen38SmallTITOTokenizer
+            case cls.QWEN4:
+                return Qwen4TITOTokenizer
             case cls.QWENNEXT:
                 return QwenNextTITOTokenizer
             case cls.GLM47:
@@ -154,6 +162,8 @@ class TITOTokenizerType(StrEnum):
                 return InklingTITOTokenizer
             case cls.MUSE_SPARK:
                 return MuseSparkTITOTokenizer
+            case cls.ERGO:
+                return ErgoTITOTokenizer
             case cls.GEMMA4:
                 return Gemma4TITOTokenizer
             case _:

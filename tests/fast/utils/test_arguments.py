@@ -3167,6 +3167,29 @@ class TestTitoFixedTemplateConfiguration:
             expected["reasoning_effort"] = effort
         assert args.apply_chat_template_kwargs == expected
 
+    @pytest.mark.parametrize(
+        ("family", "model_type", "resolved", "template", "parsers"),
+        [
+            ("qwen4", "qwen4_moe", "qwen4", None, ("qwen4", "qwen4")),
+            ("qwen4exp", "qwen4_moe", "qwen4", None, ("qwen4", "qwen4")),
+            (
+                "qwen4exp",
+                "qwen4_exp",
+                "qwen4exp",
+                "qwen3.8_small_and_flash_next_fixed.jinja",
+                ("qwen3", "qwen3_coder"),
+            ),
+        ],
+    )
+    def test_qwen4_checkpoint_moves_every_family_setting(self, family, model_type, resolved, template, parsers):
+        args = self._parse(["--use-session-server", "--tito-model", family, "--hf-checkpoint", "/ckpt"])
+        with patch("miles.utils.arguments.load_hf_config", return_value=SimpleNamespace(model_type=model_type)):
+            miles_validate_args(args)
+        assert args.tito_model == resolved
+        assert (args.chat_template_path and os.path.basename(args.chat_template_path)) == template
+        assert args.sglang_chat_template == args.chat_template_path
+        assert (args.sglang_reasoning_parser, args.sglang_tool_call_parser) == parsers
+
     def test_glm53_uses_native_template(self):
         args = self._parse(["--use-session-server", "--tito-model", "glm53"])
         miles_validate_args(args)

@@ -18,6 +18,7 @@ FAMILY_CHECKPOINTS = {
     TITOTokenizerType.QWEN35: "Qwen/Qwen3.5-0.8B",
     TITOTokenizerType.QWEN36: "Qwen/Qwen3.6-35B-A3B",
     TITOTokenizerType.QWEN38_SMALL: "Qwen/Qwen3.8-27B",
+    TITOTokenizerType.QWEN4: "Qwen/Qwen4-35B-A3B",
     TITOTokenizerType.QWENNEXT: "Qwen/Qwen3-4B-Thinking-2507",
     TITOTokenizerType.GLM47: "zai-org/GLM-4.7-Flash",
     TITOTokenizerType.GLM53: "zai-org/GLM-5.3",
@@ -32,6 +33,7 @@ FAMILY_CHECKPOINTS = {
     TITOTokenizerType.DEEPSEEKV41: "deepseek-ai/DeepSeek-V4.1-Flash",
     TITOTokenizerType.INKLING: "thinkingmachines/Inkling-Small",
     TITOTokenizerType.MUSE_SPARK: "RadixArk/Muse-Spark-Open-last4-partial",
+    TITOTokenizerType.ERGO: "Amazon-FMR/Ergo",
     TITOTokenizerType.GEMMA4: "google/gemma-4-26B-A4B-it",
 }
 _TOKENIZER_FILES = [

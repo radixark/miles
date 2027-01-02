@@ -1412,12 +1412,14 @@ class TestParserBinding:
             (TITOTokenizerType.QWEN36, "qwen3", "qwen3_coder"),
             (TITOTokenizerType.QWEN38_SMALL, "qwen3", "qwen3_coder"),
             (TITOTokenizerType.QWEN4_EXP, "qwen3", "qwen3_coder"),
+            (TITOTokenizerType.QWEN4, "qwen4", "qwen4"),
             (TITOTokenizerType.QWENNEXT, "qwen3", "qwen"),
             (TITOTokenizerType.GLM47, "glm45", "glm47"),
             (TITOTokenizerType.NEMOTRON3, "nemotron_3", "qwen3_coder"),
             (TITOTokenizerType.KIMI25, None, None),
             (TITOTokenizerType.KIMI26, "kimi_k2", "kimi_k2_raw_id"),
             (TITOTokenizerType.KIMI_K3, "kimi_k3", "kimi_k3"),
+            (TITOTokenizerType.ERGO, "ergo", "ergo"),
             (TITOTokenizerType.MINIMAX_M25, "minimax-append-think", "minimax-m2"),
             (TITOTokenizerType.MINIMAX_M27, "minimax-append-think", "minimax-m2"),
             (TITOTokenizerType.DEEPSEEKV32, "deepseek-v3", "deepseekv32"),
@@ -1441,6 +1443,7 @@ class TestParserBinding:
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN36) == ("qwen3", "qwen3_coder")
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN38_SMALL) == ("qwen3", "qwen3_coder")
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN4_EXP) == ("qwen3", "qwen3_coder")
+        assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN4) == ("qwen4", "qwen4")
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.GLM47) == ("glm45", "glm47")
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.GLM53) == ("glm45", "glm47")
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.DEEPSEEKV4) == ("deepseek-v4", "deepseekv4")

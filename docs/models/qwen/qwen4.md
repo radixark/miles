@@ -46,8 +46,8 @@ The launcher is the Qwen3.8-Next one, `scripts/run_qwen3_8_next.py`; `--model-na
 
 Start from [`radixark/miles:dev`](/developer/ci/02-docker-build). The SGLang engine must serve
 `Qwen4MoeForConditionalGeneration` and normalize Qwen4's chat requests (its `reasoning_effort`
-levels and keeping `</think>` for the reasoning parser); that support is not on `sglang-miles`
-yet, so check the engine before launching:
+levels and keeping `</think>` for the reasoning parser). For [TITO sessions](/user-guide/agentic-rollout),
+use `--tito-model qwen4` with an engine that provides both `qwen4` parsers. Check the engine before launching:
 
 ```bash
 python -m sglang.launch_server --model-path /root/models/Qwen4-35B-A3B --trust-remote-code \

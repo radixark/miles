@@ -26,6 +26,7 @@ from miles.utils.chat_template_utils.tito_tokenizer import (
 
 _EXPECTED_FIXED_TEMPLATES = {
     TITOTokenizerType.QWEN3: ("qwen3_fixed.jinja", {"clear_thinking": False}),
+    TITOTokenizerType.QWEN4: (None, {"preserve_thinking": True}),
     TITOTokenizerType.QWEN35: ("qwen3.5_fixed.jinja", {"preserve_thinking": True}),
     TITOTokenizerType.QWEN36: ("qwen3.6_fixed.jinja", {"preserve_thinking": True}),
     TITOTokenizerType.QWEN38_SMALL: (
@@ -50,6 +51,7 @@ _EXPECTED_FIXED_TEMPLATES = {
     TITOTokenizerType.DEEPSEEKV41: (None, {}),
     TITOTokenizerType.INKLING: ("inkling_fixed.jinja", {}),
     TITOTokenizerType.MUSE_SPARK: ("muse_spark_fixed.jinja", {}),
+    TITOTokenizerType.ERGO: (None, {}),
     TITOTokenizerType.GEMMA4: ("gemma4_fixed.jinja", {"preserve_thinking": True, "enable_thinking": True}),
 }
 
