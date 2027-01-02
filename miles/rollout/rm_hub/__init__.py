@@ -23,10 +23,10 @@ from .math_utils import grade_answer_verl
 _BOXED_GRADES_ORIGINAL_RESPONSE = {"math", "deepscaler", "gemma_math"}
 
 
-async def remote_rm(args, sample: Sample):
+async def remote_rm(args, sample: Sample, response: str | None = None):
     payload = {
         "prompt": sample.prompt,
-        "response": sample.response,
+        "response": sample.response if response is None else response,
         "label": sample.label,
     }
     session_kwargs = {}
@@ -101,7 +101,7 @@ async def rule_based_rm(args, sample: Sample, **kwargs):
     # This function is intended for remote or time-consuming reward model evaluation.
     # Implement the actual logic as needed.
     if rm_type == "remote_rm":
-        return await remote_rm(args, sample)
+        return await remote_rm(args, sample, response=response)
     elif rm_type == "deepscaler":
         # DeepScaleR-style strict grading: requires an end-of-reasoning delimiter (see miles.utils.reasoning),
         # grades only what follows it, and returns 0 when none is present.
