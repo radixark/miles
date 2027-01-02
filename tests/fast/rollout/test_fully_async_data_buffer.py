@@ -485,6 +485,50 @@ class TestCapacity:
         assert (await waiting).group is group
 
 
+# ============================== cancelled get ===============================
+
+
+async def _python_311_wait_for(awaitable, timeout):
+    """Stand-in for asyncio.wait_for of CPython 3.11: it waits in a task of its own and drops its caller's cancel that
+    comes after that task finished (asyncio/tasks.py: `except CancelledError: if fut.done(): return fut.result()`)."""
+    inner = asyncio.ensure_future(awaitable)
+    try:
+        await asyncio.wait({inner}, timeout=timeout)
+    except asyncio.CancelledError:
+        if inner.done():
+            return inner.result()
+        inner.cancel()
+        await asyncio.wait({inner})
+        raise
+    if not inner.done():
+        inner.cancel()
+        await asyncio.wait({inner})
+        raise TimeoutError
+    return inner.result()
+
+
+class TestCancelledGet:
+    @pytest.mark.parametrize("wait_for", [asyncio.wait_for, _python_311_wait_for], ids=["this_python", "python_311"])
+    async def test_a_get_cancelled_in_the_step_of_a_put_that_leaves_its_batch_short_ends_cancelled(
+        self, monkeypatch, wait_for
+    ) -> None:
+        """A worker that dies right after a put cancels the waiting drain, and that put's wakeup may not hide it."""
+        monkeypatch.setattr(asyncio, "wait_for", wait_for)
+        under_test = _make_buffer(rollout_batch_size=2)
+        waiting = asyncio.create_task(under_test.buffer.get(num_groups=2))
+        await _settle()
+        assert not waiting.done()
+
+        put_suspended: list[bool] = []
+        asyncio.get_running_loop().call_soon(put_suspended.append, True)
+        await _put(under_test.buffer, _make_finished_group(1))
+        assert not put_suspended
+        waiting.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(waiting), timeout=1)
+
+
 # =========================== no progress warning ============================
 
 
