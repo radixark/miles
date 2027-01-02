@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import logging
 import re
 import sys
 from argparse import Namespace
@@ -43,6 +44,7 @@ def _args(**overrides) -> Namespace:
         update_weight_transfer_mode="broadcast",
         titan_fsdp_gather_once=False,
         titan_moe_capacity_factor=None,
+        titan_moe_combine_onehot=None,
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
         expert_model_parallel_size=1,
@@ -134,6 +136,7 @@ _PLATFORM_FACTS = (
     "titan_fp8_rowwise",
     "titan_params_on_device",
     "titan_auto_skip_actor_forward_only",
+    "moe_combine_onehot",
 )
 
 
@@ -225,6 +228,45 @@ def test_moe_capacity_factor_needs_the_static_shape_ep_dispatcher(monkeypatch, o
     monkeypatch.setattr(platforms.current_platform, "dynamic_shapes", True)
     with pytest.raises(ValueError, match="static-shape EP dispatcher"):
         validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=2.0))
+
+
+def test_torchtitan_parser_leaves_the_moe_combine_onehot_unset():
+    parser = arguments.build_torchtitan_parser()
+    assert parser.parse_args([]).titan_moe_combine_onehot is None
+    assert parser.parse_args(["--titan-moe-combine-onehot"]).titan_moe_combine_onehot is True
+    assert parser.parse_args(["--no-titan-moe-combine-onehot"]).titan_moe_combine_onehot is False
+
+
+def test_an_unset_moe_combine_onehot_takes_the_platform_default_under_the_static_shape_ep_dispatcher(
+    monkeypatch, request, caplog
+):
+    """False on the base platform and wherever the AllGather dispatcher does not run; True with the TPU facts and
+    EP > 1; an explicit value wins there and is refused where the dispatcher does not run."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    assert platforms.Platform.moe_combine_onehot is False
+    with caplog.at_level(logging.INFO, logger=arguments.__name__):
+        args = _args()
+        validate_torchtitan_args(args)
+    assert args.titan_moe_combine_onehot is False
+    assert "--titan-moe-combine-onehot" not in caplog.text
+    with pytest.raises(ValueError, match="static-shape EP dispatcher's combine"):
+        validate_torchtitan_args(_args(titan_moe_combine_onehot=True))
+
+    request.getfixturevalue("on_tpu")
+    assert platforms.current_platform.moe_combine_onehot is True
+    args = _tpu_args()  # EP 1: torchtitan's own dispatcher
+    validate_torchtitan_args(args)
+    assert args.titan_moe_combine_onehot is False
+    with pytest.raises(ValueError, match="static-shape EP dispatcher's combine"):
+        validate_torchtitan_args(_tpu_args(titan_moe_combine_onehot=True))
+    with caplog.at_level(logging.INFO, logger=arguments.__name__):
+        args = _tpu_args(expert_model_parallel_size=4)
+        validate_torchtitan_args(args)
+    assert args.titan_moe_combine_onehot is True
+    assert "--titan-moe-combine-onehot unset: True (the " in caplog.text
+    args = _tpu_args(expert_model_parallel_size=4, titan_moe_combine_onehot=False)
+    validate_torchtitan_args(args)
+    assert args.titan_moe_combine_onehot is False
 
 
 @pytest.mark.parametrize(
@@ -590,6 +632,7 @@ def _config_args(
         optimizer_cpu_offload=False,
         titan_fsdp_gather_once=False,
         titan_moe_capacity_factor=None,
+        titan_moe_combine_onehot=False,
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
@@ -728,7 +771,8 @@ def test_mla_keeps_its_wrapper_and_runs_tpu_flash_attention_inside_it(on_tpu):
     assert {type(wrapper.inner_attention) for wrapper in mla} == {TpuFlashInnerAttention.Config}
 
 
-def test_build_model_config_passes_moe_capacity_factor_to_allgather_dispatcher(on_tpu):
+@pytest.mark.parametrize("combine_onehot", [False, True])
+def test_build_model_config_passes_moe_capacity_factor_and_combine_to_allgather_dispatcher(on_tpu, combine_onehot):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.models.common.moe import RoutedExperts
@@ -737,7 +781,12 @@ def test_build_model_config_passes_moe_capacity_factor_to_allgather_dispatcher(o
     from miles.backends.torchtitan_utils.config import build_model_config
 
     model = build_model_config(
-        _config_args(titan_model_name="glm4_moe_lite", titan_model_flavor="4layer", titan_moe_capacity_factor=2.0),
+        _config_args(
+            titan_model_name="glm4_moe_lite",
+            titan_model_flavor="4layer",
+            titan_moe_capacity_factor=2.0,
+            titan_moe_combine_onehot=combine_onehot,
+        ),
         parallelism=ParallelismConfig(expert_parallel_degree=2),
     )
     dispatchers = [
@@ -748,6 +797,7 @@ def test_build_model_config_passes_moe_capacity_factor_to_allgather_dispatcher(o
     assert dispatchers
     assert {type(d) for d in dispatchers} == {AllGatherTokenDispatcher.Config}
     assert {d.capacity_factor for d in dispatchers} == {2.0}
+    assert {d.combine_onehot for d in dispatchers} == {combine_onehot}
 
 
 def test_gated_delta_layers_get_the_tpu_gated_delta_and_attention_layers_tpu_flash(on_tpu):
