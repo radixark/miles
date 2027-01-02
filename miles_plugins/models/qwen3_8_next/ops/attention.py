@@ -4,9 +4,12 @@ Each full-attention layer keeps ``indexer_budget`` key tokens per query and atte
 only those.
 """
 
+from collections import deque
+
 import torch
 from megatron.core.parallel_state import get_tensor_model_parallel_group, get_tensor_model_parallel_world_size
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+from megatron.core.tensor_parallel.random import is_checkpointing
 from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.module import MegatronModule
 from torch import Tensor
@@ -89,9 +92,29 @@ class Qwen38NextAttention(SelfAttention):
         self.core_attention = Qwen38NextQSACoreAttention(config, layer_number, owner=self)
         self._qsa_selection = None
         self._qsa_block_form = None
+        self._qsa_recompute_fifo: deque[tuple[Tensor, tuple]] = deque()
 
     def forward(self, hidden_states: Tensor, *args, **kwargs):
         packed = kwargs.get("packed_seq_params")
+        ckpt = bool(is_checkpointing())
+        is_recompute = ckpt and torch.is_grad_enabled()
+        is_ckpt_orig = ckpt and not torch.is_grad_enabled()
+
+        if is_recompute and self._qsa_recompute_fifo:
+            self._qsa_selection, self._qsa_block_form = self._qsa_recompute_fifo.popleft()
+            self._qsa_cu_seqlens = (
+                getattr(
+                    packed, "cu_seqlens_q", None
+                )  # config-access-exempt: packed-sequence implementations may omit cumulative lengths
+                if packed is not None
+                else None
+            )
+            try:
+                return super().forward(hidden_states, *args, **kwargs)
+            finally:
+                self._qsa_selection = None
+                self._qsa_cu_seqlens = None
+                self._qsa_block_form = None
 
         indexer_states = hidden_states
         if getattr(
@@ -142,6 +165,8 @@ class Qwen38NextAttention(SelfAttention):
             ok = (merged >= seg_lo) & (merged <= pack_pos) & (merged >= 0)
             self._qsa_selection = torch.where(ok, merged, torch.full_like(merged, -1))
             self._qsa_block_form = self._publish_block_form(self._qsa_selection, positions, seq_start, seq)
+            if is_ckpt_orig:
+                self._qsa_recompute_fifo.append((self._qsa_selection, self._qsa_block_form))
         try:
             return super().forward(hidden_states, *args, **kwargs)
         finally:
