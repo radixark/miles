@@ -561,6 +561,24 @@ def test_each_distributed_optimizers_gloo_leader_exports_and_imports_its_paramet
     assert not hung and process.exitcode == 0
 
 
+@pytest.mark.parametrize("available", [False, True])
+def test_adapter_import_only_releases_accelerator_cache_when_available(monkeypatch, available):
+    events = []
+    slots = SimpleNamespace(bf16_adapter_key_style="peft", slot_parameters=lambda slot: [])
+    chunk = SimpleNamespace(start_param_sync=lambda *, force_sync: events.append(("sync", force_sync)))
+    members = lora_checkpoint.DistributedOptimizerMembers(
+        slots, SimpleNamespace(chained_optimizers=[]), [chunk], precision_aware=False
+    )
+    members._imported = {}, None
+    monkeypatch.setattr(lora_checkpoint, "_build_cast_main_to_params_fn", lambda *a, **kw: lambda: None)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: available)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: events.append("release"))
+
+    members.finish_import_adapter_state(0)
+
+    assert events == (["release", ("sync", True)] if available else [("sync", True)])
+
+
 class _LedElsewhere(torch.Tensor):
     """A parameter another rank leads: exporting this rank's pieces must never read or copy it."""
 
