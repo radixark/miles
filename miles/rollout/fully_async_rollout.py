@@ -286,11 +286,19 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         self._admission_changed.set()
 
     def save(self, directory: Path) -> None:
-        state = _FullyAsyncRolloutState(
-            retry_buffer=list(self._retry_buffer),
-            running=[_copy_and_reset_for_retry(x.prompt_group) for x in self._running_tasks],
-            output=self._output.state_dict(),
-        )
+        if self.args.async_checkpoint_results == "keep":
+            state = _FullyAsyncRolloutState(
+                retry_buffer=list(self._retry_buffer),
+                running=[_copy_and_reset_for_retry(x.prompt_group) for x in self._running_tasks],
+                output=self._output.state_dict(),
+            )
+        else:
+            finished = [_copy_and_reset_for_retry(x) for x in self._output.held_prompt_groups()]
+            state = _FullyAsyncRolloutState(
+                retry_buffer=[*finished, *self._retry_buffer],
+                running=[_copy_and_reset_for_retry(x.prompt_group) for x in self._running_tasks],
+                output=None,
+            )
         save_simple_checkpoint(directory=directory, data=state)
 
     def load(self, directory: Path) -> None:
@@ -298,7 +306,8 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         state: _FullyAsyncRolloutState = load_simple_checkpoint(directory=directory)
         assert not self._retry_buffer, "restore the fully async rollout state before any group was recycled"
         self._retry_buffer = deque([*state.retry_buffer, *state.running])
-        self._output.load_state_dict(state.output)
+        if state.output is not None:
+            self._output.load_state_dict(state.output)
 
     def drop_saved_in_flight(self, directory: Path) -> None:
         state: _FullyAsyncRolloutState = load_simple_checkpoint(directory=directory)
@@ -307,7 +316,8 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         samples = [sample for group in prompt_groups for sample in group]
         SampleOwnershipRecorder.log_dropped_samples(args=self.args, samples=samples, reason="data_reset_on_load")
         # the finished groups are in the buffer's own layout, which a custom buffer class may change
-        self._output.drop_saved_state(state.output, reason="data_reset_on_load")
+        if state.output is not None:
+            self._output.drop_saved_state(state.output, reason="data_reset_on_load")
         logger.info(f"Dropped {len(prompt_groups)} saved queued or running prompt groups drawn from the reset data")
 
 
@@ -321,6 +331,7 @@ class _RunningTask:
 class _FullyAsyncRolloutState:
     retry_buffer: list[list[Sample]]
     running: list[list[Sample]]
+    # the data buffer's state_dict; None when saved with --async-checkpoint-results regenerate
     output: Any
 
 

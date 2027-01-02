@@ -880,6 +880,7 @@ def _fully_async_candidate_args(**overrides) -> SimpleNamespace:
     """A namespace shaped like the parsed args `_resolve_rollout_functions` reads."""
     defaults = dict(
         fully_async=False,
+        async_checkpoint_results="keep",
         multi_lora=False,
         rollout_function_path=None,
         eval_function_path=None,
@@ -943,6 +944,14 @@ def test_an_ordinary_rollout_function_path_stays_untouched():
 
     assert args.fully_async is False
     assert args.rollout_function_path == "pkg.CustomRolloutFn"
+
+
+def test_a_regenerating_checkpoint_is_refused_outside_fully_async():
+    """No other rollout checkpoint holds finished samples, so the flag would be accepted and do nothing."""
+    args = _fully_async_candidate_args(async_checkpoint_results="regenerate")
+
+    with pytest.raises(AssertionError, match="--async-checkpoint-results regenerate needs --fully-async"):
+        _resolve_rollout_functions(args)
 
 
 def test_fully_async_rejects_abort_pause_mode():
