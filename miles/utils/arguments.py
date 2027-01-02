@@ -434,6 +434,8 @@ def parse_args_and_get_parser(
             args.moe_token_dispatcher_type = "alltoall"
 
         validate_lora_args_after_megatron(args)
+        # FSDP and torchtitan reach the platform's hook through validate_platform_args; Megatron reads no capability
+        current_platform.validate_args(args)
 
         if args.pipeline_model_parallel_size == 1:
             assert args.decoder_first_pipeline_num_layers is None and args.decoder_last_pipeline_num_layers is None, (
