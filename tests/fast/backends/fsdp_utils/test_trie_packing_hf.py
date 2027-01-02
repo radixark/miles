@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 from tests.fast.backends.fsdp_utils.reference_flash_attn import flash_attn_varlen_func, use_reference_flash_attn_4
 from tests.fast.backends.training_utils.data.test_trie_packing import _samples as _grpo_token_seqs
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import (
     Glm4MoeLiteConfig,
     Qwen3_5MoeTextConfig,
@@ -226,6 +227,8 @@ def _log_probs(logits, targets):
     return torch.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
 
 
+# Match the trie reference's unfused attention. CPU flash SDPA can round shared-prefix gradients differently.
+@sdpa_kernel(SDPBackend.MATH)
 def _solo(model, samples) -> torch.Tensor:
     model.set_attn_implementation("sdpa")
     out = []
