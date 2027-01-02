@@ -6,6 +6,8 @@ live only on the host; the device optimizer's state holds them as host-backed DT
 save and load read and write them in place.
 """
 
+import ctypes
+import gc
 import logging
 
 import torch
@@ -25,6 +27,28 @@ def _local(tensor: torch.Tensor) -> torch.Tensor:
 def _as_param_dtensor(local: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
     # from_local would move the host shard onto the param's device mesh
     return DTensor(local, param._spec, requires_grad=False) if isinstance(param, DTensor) else local
+
+
+def _return_freed_heap() -> None:
+    """Collect garbage, then hand glibc's freed heap back to the OS (a no-op off glibc or under another allocator)."""
+    gc.collect()
+    try:
+        malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
+    except (OSError, AttributeError):
+        return
+    malloc_trim(0)
+
+
+# once per process: with pipeline parallelism every model part has its own HostAdamW, and gc.collect() is process-wide
+_heap_returned = False
+
+
+def _return_freed_heap_once() -> None:
+    global _heap_returned
+    if _heap_returned:
+        return
+    _heap_returned = True
+    _return_freed_heap()
 
 
 class HostAdamW:
@@ -96,6 +120,8 @@ class HostAdamW:
             master.grad = grad
         for p in live:
             _local(p).copy_(self.masters[p], non_blocking=True)
+        # the first step's freed heap stays resident and later steps reuse it without growing it
+        _return_freed_heap_once()
         return None
 
     @torch.no_grad()
@@ -112,6 +138,7 @@ class HostAdamW:
         for group, loaded in zip(self.optimizer.param_groups, state_dict["param_groups"], strict=True):
             group.update({k: v for k, v in loaded.items() if k not in ("params", "param_names")})
         # the masters are re-read from the device params at the next step, which then hold the loaded weights
+        # (the heap trim stays once per process by design: a reload after the first step is not trimmed again)
         self.masters.clear()
         self.host = None
 
