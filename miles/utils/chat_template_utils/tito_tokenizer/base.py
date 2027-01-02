@@ -317,6 +317,7 @@ class TITOTokenizer:
         choice: dict[str, Any],
         assistant_message: dict[str, Any],
         completion_token_ids: list[int],
+        template_args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Postprocess an upstream completion and return the message to store.
 

@@ -104,6 +104,7 @@ class InklingTITOTokenizer(TITOTokenizer):
         choice: dict[str, Any],
         assistant_message: dict[str, Any],
         completion_token_ids: list[int],
+        template_args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self._response_parser is None:
             self._response_parser = InklingResponseParser(self.tokenizer)

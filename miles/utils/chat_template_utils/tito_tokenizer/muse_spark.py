@@ -262,6 +262,7 @@ class MuseSparkTITOTokenizer(TITOTokenizer):
         choice: dict[str, Any],
         assistant_message: dict[str, Any],
         completion_token_ids: list[int],
+        template_args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Store a turn cut by length as sampled plus its closer; the client's message is not changed.
 
