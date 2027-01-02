@@ -287,6 +287,7 @@ class MixedRolloutDataSource(DataSource):
         self.args = args
         self.dataset_configs = load_rollout_data_config(args.rollout_data_yaml_config)
         self.dataset_sha256 = {config.name: _check_dataset_sha256(config) for config in self.dataset_configs}
+        self.row_slices = {config.name: _row_slice(config.path) for config in self.dataset_configs}
         for config in self.dataset_configs:
             for function_path in (config.custom_generate_function_path, config.custom_agent_function_path):
                 if function_path is not None:
@@ -352,6 +353,7 @@ class MixedRolloutDataSource(DataSource):
             "sample_group_index": self.sample_group_index,
             "sample_index": self.sample_index,
             "sha256": self.dataset_sha256,
+            "row_slices": self.row_slices,
             "settings": {config.name: _resumed_settings(config) for config in self.dataset_configs},
         }
         save_simple_checkpoint(directory=directory, data=state_dict)
@@ -386,6 +388,11 @@ class MixedRolloutDataSource(DataSource):
                 raise RolloutDataResumeMismatch(
                     f"rollout dataset {name!r} changed since the checkpoint was saved: sha256 was {saved}, "
                     f"now {self.dataset_sha256[name]}{_RESET_HINT}"
+                )
+        for name, saved in state_dict.get("row_slices", {}).items():
+            if saved != self.row_slices[name]:
+                raise RolloutDataResumeMismatch(
+                    f"rollout dataset {name!r} changed row slice from {saved} to {self.row_slices[name]}{_RESET_HINT}"
                 )
         # a dataset filtered shorter since the save (e.g. a lower max_prompt_len) cannot resume at its position
         if too_far := {n: o for n, o in state_dict["offsets"].items() if o > len(self.datasets[n])}:
@@ -461,6 +468,11 @@ _RESUME_FREE_FIELDS = {"name", "path", "samples_per_step", "sha256"}
 
 def _resumed_settings(config: RolloutDatasetConfig) -> dict:
     return config.model_dump(exclude=_RESUME_FREE_FIELDS, exclude_none=True)
+
+
+def _row_slice(path: str) -> tuple[int, int | None]:
+    _, rows = _parse_generalized_path(path)
+    return (rows.start or 0, rows.stop) if rows is not None else (0, None)
 
 
 def _hash_file(path: str) -> str:
