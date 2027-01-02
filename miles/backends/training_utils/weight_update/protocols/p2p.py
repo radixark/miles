@@ -1,11 +1,13 @@
 import logging
 from argparse import Namespace
-from collections.abc import Callable, Iterator, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Hashable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 import torch.distributed as dist
+from sglang.srt.server_args import ServerArgs
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
@@ -24,16 +26,20 @@ from miles.backends.training_utils.weight_update.protocols.utils.model_replica i
     ModelReplicas,
     RolloutEngineRankConfig,
     assert_replica_matches_shard,
+    compute_engine_layout_key,
     compute_param_group_nbytes,
     pack_into_buffers,
+    parse_engine_server_args,
+    query_engine_server_info,
     query_rollout_engine_rank_configs,
-    query_runner_roles,
+    resolve_runner_roles,
 )
 from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_rank_assignment import (
+    RolloutEngineRankAssignment,
     assign_rollout_engine_ranks,
 )
 from miles.backends.training_utils.weight_update.protocols.utils.transfer_buffers import PendingWrite, TransferBuffers
-from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.distributed_utils import agree_on_failure_context, get_gloo_group
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +78,7 @@ class UpdateWeightP2P(WeightTransferProtocol):
             raise NotImplementedError("Rollout pipeline parallelism is not tested yet.")
         self.global_rank = dist.get_rank(group=get_gloo_group())
         self._hf_tensor_specs: dict[str, HfTensorSpec] | None = None
-        self._model_replicas_by_runner_role: dict[str, ModelReplicas] = {}
+        self._model_replicas_by_runner_key: dict[tuple[str, Hashable], ModelReplicas] = {}
         self._transport: P2PTransport | None = None
         self._transfer_buffers: TransferBuffers | None = None
         self._runner_senders: list[_RunnerSender] = []
@@ -199,18 +205,33 @@ class UpdateWeightP2P(WeightTransferProtocol):
             for api_client, cell_id in zip(rollout_engines, engine_cell_ids, strict=True)
         }
         self._runner_senders = []
-        assignments = assign_rollout_engine_ranks(parallel_state, placement, engine_gpu_counts)
+        server_args_by_engine_ind, assignments = self._plan_assignments(
+            engine_cell_ids, engine_gpu_counts, parallel_state, placement
+        )
         self.is_sender = bool(assignments)
 
         if self.is_sender:
-            runner_roles = query_runner_roles(self.cell_updaters_of_cell_id, engine_cell_ids, assignments, selector)
-            configs_by_runner_role = {
-                runner_role: query_rollout_engine_rank_configs(
-                    self.cell_updaters_of_cell_id, engine_cell_ids, assignments, runner_role
+            assignments_by_layout_key: dict[Hashable, list[RolloutEngineRankAssignment]] = defaultdict(list)
+            for assignment in assignments:
+                assignments_by_layout_key[assignment.layout_key].append(assignment)
+
+            runner_roles_by_layout_key: dict[Hashable, tuple[str, ...]] = {}
+            configs_by_layout_and_role: dict[tuple[Hashable, str], dict[int, RolloutEngineRankConfig]] = {}
+            for layout_key, layout_assignments in assignments_by_layout_key.items():
+                runner_roles = resolve_runner_roles(
+                    layout_assignments, selector, server_args_by_engine_ind=server_args_by_engine_ind
                 )
-                for runner_role in runner_roles
-            }
-            if not any(configs_by_runner_role.values()):
+                runner_roles_by_layout_key[layout_key] = runner_roles
+                for runner_role in runner_roles:
+                    configs_by_layout_and_role[(layout_key, runner_role)] = query_rollout_engine_rank_configs(
+                        self.cell_updaters_of_cell_id,
+                        engine_cell_ids,
+                        layout_assignments,
+                        runner_role,
+                        server_args_by_engine_ind=server_args_by_engine_ind,
+                    )
+
+            if not any(configs_by_layout_and_role.values()):
                 self.is_sender = False
                 return
             if self._transport is None:
@@ -219,33 +240,91 @@ class UpdateWeightP2P(WeightTransferProtocol):
                     if self.args.p2p_transport == NixlTransport.name
                     else MooncakeTransport()
                 )
-            remote_shards_by_runner_role = self._transport.connect(
-                self.cell_updaters_of_cell_id, engine_cell_ids, assignments, runner_roles
-            )
-            for runner_role in runner_roles:
-                if (
-                    runner_sender := self._connect_runner(
-                        runner_role=runner_role,
-                        configs_by_rollout_engine_rank=configs_by_runner_role[runner_role],
-                        remote_shards_by_rollout_engine_rank=remote_shards_by_runner_role[runner_role],
-                        engine_cell_ids=engine_cell_ids,
-                    )
-                ) is not None:
-                    self._runner_senders.append(runner_sender)
+            self._transport.reset_connections()
+            for layout_key, layout_assignments in assignments_by_layout_key.items():
+                runner_roles = runner_roles_by_layout_key[layout_key]
+                if not runner_roles:
+                    continue
+                remote_shards_by_runner_role = self._transport.query_shards(
+                    self.cell_updaters_of_cell_id, engine_cell_ids, layout_assignments, runner_roles
+                )
+                for runner_role in runner_roles:
+                    if (
+                        runner_sender := self._connect_runner(
+                            runner_role=runner_role,
+                            layout_key=layout_key,
+                            configs_by_rollout_engine_rank=configs_by_layout_and_role[(layout_key, runner_role)],
+                            remote_shards_by_rollout_engine_rank=remote_shards_by_runner_role[runner_role],
+                            engine_cell_ids=engine_cell_ids,
+                        )
+                    ) is not None:
+                        self._runner_senders.append(runner_sender)
             self.is_sender = bool(self._runner_senders)
+
+    def _plan_assignments(
+        self,
+        engine_cell_ids: Sequence[str],
+        engine_gpu_counts: Sequence[int] | None,
+        parallel_state: ParallelState,
+        placement: WeightUpdatePlacement,
+    ) -> tuple[dict[int, ServerArgs | None], list[RolloutEngineRankAssignment]]:
+        """Return the server args of every engine, None for one that cannot be queried, and the engine ranks this
+        trainer rank writes to. They are assigned within each shard layout, so engines of different layouts never
+        share a model replica."""
+        if not engine_cell_ids:
+            return {}, []
+        server_info_by_engine_ind, layout_keys = self._read_engine_layouts(engine_cell_ids, engine_gpu_counts)
+        with agree_on_failure_context(context="[p2p] build the server args of the rollout engines"):
+            for engine_ind, server_info in server_info_by_engine_ind.items():
+                cell_updater = self.cell_updaters_of_cell_id[engine_cell_ids[engine_ind]]
+                if server_info is None and not cell_updater.is_errored:
+                    cell_updater.mark_errored(RuntimeError("rank 0 could not query the server info of this cell"))
+            server_args_by_engine_ind = parse_engine_server_args(server_info_by_engine_ind)
+        assignments = assign_rollout_engine_ranks(
+            parallel_state, placement, engine_gpu_counts, engine_layout_keys=layout_keys
+        )
+        return server_args_by_engine_ind, assignments
+
+    def _read_engine_layouts(
+        self, engine_cell_ids: Sequence[str], engine_gpu_counts: Sequence[int]
+    ) -> tuple[dict[int, dict | None], list[Hashable]]:
+        """Rank 0 queries every engine once and sends the other ranks what it read and the layout key of each engine,
+        so that every rank plans by the same layouts."""
+        layouts: list[Any] = [None, None]
+        with agree_on_failure_context(context="[p2p] read the layouts of the rollout engines"):
+            if self.global_rank == 0:
+                server_info_by_engine_ind = query_engine_server_info(self.cell_updaters_of_cell_id, engine_cell_ids)
+                server_args_by_engine_ind = parse_engine_server_args(server_info_by_engine_ind)
+                layout_keys = [
+                    # an engine that cannot be queried shares its replica with none
+                    (
+                        ("unreachable", engine_ind)
+                        if server_args is None
+                        else compute_engine_layout_key(server_args, gpu_count)
+                    )
+                    for (engine_ind, server_args), gpu_count in zip(
+                        server_args_by_engine_ind.items(), engine_gpu_counts, strict=True
+                    )
+                ]
+                layouts = [server_info_by_engine_ind, layout_keys]
+        dist.broadcast_object_list(layouts, src=0, group=get_gloo_group())
+        server_info_by_engine_ind, layout_keys = layouts
+        return server_info_by_engine_ind, layout_keys
 
     def _connect_runner(
         self,
         runner_role: str,
+        layout_key: Hashable,
         configs_by_rollout_engine_rank: dict[int, RolloutEngineRankConfig],
         remote_shards_by_rollout_engine_rank: dict[int, list[RemoteShard]],
         engine_cell_ids: Sequence[str],
     ) -> _RunnerSender | None:
-        if runner_role not in self._model_replicas_by_runner_role:
-            self._model_replicas_by_runner_role[runner_role] = ModelReplicas(
+        cache_key = (runner_role, layout_key)
+        if cache_key not in self._model_replicas_by_runner_key:
+            self._model_replicas_by_runner_key[cache_key] = ModelReplicas(
                 model_path=self.args.hf_checkpoint, transfer_buffer_device=self._transport.transfer_buffer_device
             )
-        model_replicas = self._model_replicas_by_runner_role[runner_role]
+        model_replicas = self._model_replicas_by_runner_key[cache_key]
         replica_targets = []
         for rollout_engine_rank, all_remote_shards in remote_shards_by_rollout_engine_rank.items():
             remote_shards = [
