@@ -424,6 +424,7 @@ def test_post_save_hook_finalizes_async_save_on_every_rank(
     actor.model = actor.optimizer = actor.opt_param_scheduler = actor.adapter_slots = None
     actor._schedule_first_rollout = None
     actor._async_save_root = actor._unsynced_save = None
+    monkeypatch.setattr(actor_module, "clear_memory", lambda **kwargs: None)
     monkeypatch.setattr(actor_module, "save", lambda *args, **kwargs: events.append("save"))
     monkeypatch.setattr(actor_module, "is_lora_model", lambda model: True)
     monkeypatch.setattr(actor_module, "is_empty_async_queue", lambda: True)
