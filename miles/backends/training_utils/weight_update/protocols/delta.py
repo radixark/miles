@@ -94,6 +94,8 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
     # Each tensor is diffed and written on its own, so an expert never has to leave the rank that holds it, and
     # the gathered tensors can be divided among the ranks that hold them.
     required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, spread_across_replicas=True)
+    # A delta patches the bytes the canonical checkpoint stores for a tensor, and a name it lacks is refused.
+    requires_checkpoint_tensor_names = True
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)

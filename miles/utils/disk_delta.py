@@ -88,6 +88,9 @@ class CheckpointIndex:
                     shape=tuple(info["shape"]),
                 )
 
+    def __contains__(self, name: str) -> bool:
+        return name in self._locations
+
     def validate(self, name: str, *, dtype: str, shape: tuple[int, ...], nbytes: int) -> None:
         loc = self._locations.get(name)
         if loc is None:

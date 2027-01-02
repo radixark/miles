@@ -57,6 +57,8 @@ class WeightTransferProtocol(ABC):
     yields_rank_local_experts: ClassVar[bool] = False
     # --save-engine-weights-format values this protocol writes itself; "hf" (the update's own buckets) needs none.
     engine_weights_formats: ClassVar[tuple[str, ...]] = ()
+    # True when the protocol takes only the tensors --hf-checkpoint stores, under the names it stores them.
+    requires_checkpoint_tensor_names: ClassVar[bool] = False
     needs_base_resync_for_lora: bool = False
 
     def __init__(self, args: Namespace) -> None:
