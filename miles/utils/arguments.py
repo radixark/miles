@@ -2883,8 +2883,9 @@ def hf_validate_args(args, hf_config):
             "--micro-batch-size 1 without --use-dynamic-batch-size, or --qkv-format bshd."
         )
 
-    # MiniMax-M3 names the dense width dense_intermediate_size and the expert width intermediate_size
-    if hasattr(hf_config, "dense_intermediate_size"):  # config-access-exempt: model-specific key
+    # MiniMax-M3 and Inkling use separate widths for dense layers and experts.
+    # Inkling2 uses intermediate_size for both, even when the config also carries a dense width.
+    if hf_config.model_type.startswith("minimax_m3") or hf_config.model_type in ("inkling_text", "inkling_model"):
         dense_ffn_key, moe_ffn_key = "dense_intermediate_size", "intermediate_size"
     # Ergo's intermediate_size is the SwiGLU width of its dense flavor; the MoE flavor's dense block has its own
     elif hf_config.model_type == "ergo":

@@ -5230,6 +5230,41 @@ class TestLoRATypeResolution:
             validate_lora_args_after_megatron(args)
 
 
+def _ffn_width_args(**overrides):
+    return SimpleNamespace(
+        model_name="",
+        context_parallel_size=1,
+        hidden_size=1024,
+        num_attention_heads=8,
+        num_layers=6,
+        untie_embeddings_and_output_weights=True,
+        layernorm_epsilon=1e-5,
+        rotary_base=10000.0,
+        **overrides,
+    )
+
+
+def test_dense_width_follows_the_model_recipe():
+    inkling = SimpleNamespace(
+        model_type="inkling_text", dense_intermediate_size=16384, intermediate_size=2048, hidden_size=1024
+    )
+    hf_validate_args(_ffn_width_args(ffn_hidden_size=16384, moe_ffn_hidden_size=2048), inkling)
+    with pytest.raises(AssertionError, match="dense_intermediate_size in hf config 16384"):
+        hf_validate_args(_ffn_width_args(ffn_hidden_size=2048, moe_ffn_hidden_size=2048), inkling)
+
+    inkling2 = SimpleNamespace(
+        model_type="inkling2_text", dense_intermediate_size=16384, intermediate_size=2048, hidden_size=1024
+    )
+    hf_validate_args(_ffn_width_args(ffn_hidden_size=2048, moe_ffn_hidden_size=2048), inkling2)
+
+    minimax = SimpleNamespace(
+        model_type="minimax_m3_vl_text", dense_intermediate_size=12288, intermediate_size=3072, hidden_size=1024
+    )
+    hf_validate_args(_ffn_width_args(ffn_hidden_size=12288, moe_ffn_hidden_size=3072), minimax)
+    with pytest.raises(AssertionError, match="dense_intermediate_size in hf config 12288"):
+        hf_validate_args(_ffn_width_args(ffn_hidden_size=3072, moe_ffn_hidden_size=3072), minimax)
+
+
 def _compile_warmup_args(**overrides) -> SimpleNamespace:
     defaults = dict(
         train_backend="torchtitan",
