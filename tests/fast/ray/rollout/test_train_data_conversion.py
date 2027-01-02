@@ -15,7 +15,7 @@ from miles.ray.rollout import train_data_conversion
 from miles.ray.rollout.train_data_conversion import (
     ROLLOUT_DATA_VALUE_SPEC,
     _post_process_rewards,
-    can_precompute_dp_schedule,
+    compute_dp_schedule_refusal,
     convert_samples_to_train_data,
     split_train_data_by_dp,
     split_train_data_by_dp_raw,
@@ -1086,59 +1086,149 @@ def _make_split_data(n: int, *, lengths: list[int] | None = None, rollout_ids: l
     }
 
 
-class TestCanPrecomputeDpSchedule:
+PARTIAL_SCHEDULE_CONFIG = make_train_parallel_config(dp_size=2, supports_precomputed_schedule=False)
+
+
+def _with_multimodal_train_inputs(data: dict) -> dict:
+    return {**data, "multimodal_train_inputs": [None] * len(data["tokens"])}
+
+
+# (overrides of make_args, data transform, train parallel config, reason); global_batch_size=8
+REFUSALS_BY_CONDITION = {
+    "no_train_parallel_config": ({}, lambda data: data, None, "advertises no train parallel config"),
+    "backend_unsupported": (
+        {},
+        lambda data: data,
+        PARTIAL_SCHEDULE_CONFIG,
+        "does not support a precomputed schedule",
+    ),
+    "multi_lora": ({"multi_lora": True}, lambda data: data, FULL_SCHEDULE_CONFIG, "multi-LoRA"),
+    "multimodal_train_inputs": (
+        {},
+        _with_multimodal_train_inputs,
+        FULL_SCHEDULE_CONFIG,
+        "carries multimodal_train_inputs",
+    ),
+}
+
+
+class TestComputeDpScheduleRefusal:
     def test_eligible_with_full_megatron_config(self):
         args = make_args(balance_data=False, micro_batch_size=1, use_dynamic_batch_size=False, multi_lora=False)
-        assert can_precompute_dp_schedule(
-            args=args, data=_make_split_data(8), train_parallel_config=FULL_SCHEDULE_CONFIG
+        assert (
+            compute_dp_schedule_refusal(
+                args=args, data=_make_split_data(8), train_parallel_config=FULL_SCHEDULE_CONFIG
+            )
+            is None
         )
 
-    def test_rejects_partial_config(self):
-        """Reject backends without precomputed schedule support or an advertised config."""
-        args = make_args(balance_data=False, micro_batch_size=1, multi_lora=False)
-        assert not can_precompute_dp_schedule(
-            args=args,
-            data=_make_split_data(8),
-            train_parallel_config=make_train_parallel_config(dp_size=2, supports_precomputed_schedule=False),
+    @pytest.mark.parametrize("condition", REFUSALS_BY_CONDITION)
+    def test_names_the_condition_that_refuses(self, condition):
+        overrides, transform_data, config, reason = REFUSALS_BY_CONDITION[condition]
+        args = make_args(**{"balance_data": False, "micro_batch_size": 1, "multi_lora": False, **overrides})
+        refusal = compute_dp_schedule_refusal(
+            args=args, data=transform_data(_make_split_data(8)), train_parallel_config=config
         )
-        assert not can_precompute_dp_schedule(args=args, data=_make_split_data(8), train_parallel_config=None)
+        assert reason in refusal
 
-    def test_rejects_multi_lora(self):
-        args = make_args(balance_data=False, micro_batch_size=1, multi_lora=True)
-        assert not can_precompute_dp_schedule(
-            args=args, data=_make_split_data(8), train_parallel_config=FULL_SCHEDULE_CONFIG
-        )
-
-    def test_rejects_multimodal(self):
-        args = make_args(balance_data=False, micro_batch_size=1, multi_lora=False)
-        data = _make_split_data(8)
-        data["multimodal_train_inputs"] = [None] * 8
-        assert not can_precompute_dp_schedule(args=args, data=data, train_parallel_config=FULL_SCHEDULE_CONFIG)
-
-    def test_rejects_token_space_media_refs(self):
+    def test_accepts_token_space_media_refs(self):
         args = make_args(balance_data=False, micro_batch_size=1, multi_lora=False)
         data = _make_split_data(8)
         data["multimodal_inputs"] = [None] * 8
-        assert not can_precompute_dp_schedule(args=args, data=data, train_parallel_config=FULL_SCHEDULE_CONFIG)
+        assert compute_dp_schedule_refusal(args=args, data=data, train_parallel_config=FULL_SCHEDULE_CONFIG) is None
 
     def test_rejects_fewer_rollouts_than_gbs(self):
         args = make_args(balance_data=False, micro_batch_size=1, multi_lora=False)  # global_batch_size=8
-        assert not can_precompute_dp_schedule(
+        refusal = compute_dp_schedule_refusal(
             args=args, data=_make_split_data(6), train_parallel_config=FULL_SCHEDULE_CONFIG
         )
+        assert refusal == "6 distinct rollouts are fewer than the global batch size 8"
 
     def test_accepts_trailing_partial_step(self):
         """Extra rollouts beyond a full step are fine — the schedule drops them."""
         args = make_args(balance_data=False, micro_batch_size=1, multi_lora=False)  # global_batch_size=8
-        assert can_precompute_dp_schedule(
-            args=args, data=_make_split_data(10), train_parallel_config=FULL_SCHEDULE_CONFIG
+        assert (
+            compute_dp_schedule_refusal(
+                args=args, data=_make_split_data(10), train_parallel_config=FULL_SCHEDULE_CONFIG
+            )
+            is None
         )
 
     def test_dynamic_gbs_overrides_args_gbs(self):
         args = make_args(balance_data=False, micro_batch_size=1, multi_lora=False)  # global_batch_size=8
         data = _make_split_data(6)
         data["dynamic_global_batch_size"] = 6
-        assert can_precompute_dp_schedule(args=args, data=data, train_parallel_config=FULL_SCHEDULE_CONFIG)
+        assert compute_dp_schedule_refusal(args=args, data=data, train_parallel_config=FULL_SCHEDULE_CONFIG) is None
+
+
+class TestTrainingSideScheduleRefusesCompactBatches:
+    """The training side counts rows, so a compact batch must not reach it, whatever refused the schedule."""
+
+    @pytest.mark.parametrize("condition", REFUSALS_BY_CONDITION)
+    def test_a_compact_batch_refused_the_schedule_raises_with_the_reason(self, condition):
+        overrides, transform_data, config, reason = REFUSALS_BY_CONDITION[condition]
+        args = make_args(**{"balance_data": False, "micro_batch_size": 1, "multi_lora": False, **overrides})
+        data = transform_data(_make_split_data(12, rollout_ids=[0, 0, 1, 2, 3, 3, 4, 5, 6, 7, 7, 7]))
+
+        with pytest.raises(ValueError, match=f"a compact batch .12 rows over 8 rollouts. .*{reason}"):
+            split_train_data_by_dp(args, data, train_parallel_config=config)
+
+    def test_a_compact_batch_with_fewer_rollouts_than_gbs_raises(self):
+        args = make_args(balance_data=False, micro_batch_size=1, multi_lora=False)  # global_batch_size=8
+        data = _make_split_data(8, rollout_ids=[0, 0, 1, 1, 2, 2, 3, 3])
+
+        with pytest.raises(ValueError, match="8 rows over 4 rollouts.*4 distinct rollouts are fewer than the global"):
+            split_train_data_by_dp(args, data, train_parallel_config=FULL_SCHEDULE_CONFIG)
+
+    def test_a_non_compact_batch_takes_the_training_side_split_and_logs_why(self, caplog):
+        args = make_args(balance_data=False, micro_batch_size=1, multi_lora=False)
+        with caplog.at_level("INFO", logger=train_data_conversion.__name__):
+            shards = split_train_data_by_dp(args, _make_split_data(8), train_parallel_config=PARTIAL_SCHEDULE_CONFIG)
+
+        assert sorted(row for shard in shards for row in shard["partition"]) == list(range(8))
+        assert all("num_rollouts" not in shard for shard in shards)
+        assert "Training-side DP schedule: the rollout side cannot schedule this batch: the training backend" in (
+            caplog.text
+        )
+
+
+def test_a_compacted_batch_with_one_image_turn_trains_every_rollout_in_one_step(caplog):
+    """64 compacted episodes as 183 segment rows on dp=4, one segment carrying token-space media refs."""
+    num_rollouts, dp_size = 64, 4
+    segments_per_rollout = [3] * 55 + [2] * 9
+    rollout_ids = [rollout for rollout, count in enumerate(segments_per_rollout) for _ in range(count)]
+    assert len(rollout_ids) == 183 and len(rollout_ids) % dp_size != 0
+    samples = [
+        make_sample(index=row, rollout_id=rollout, response_length=2 + row % 5)
+        for row, rollout in enumerate(rollout_ids)
+    ]
+    samples[17].multimodal_inputs = {"images": ["/shared/media/ab/abcd"]}
+    args = make_args(
+        balance_data=False,
+        global_batch_size=num_rollouts,
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=64,
+        multimodal_token_space_processing=True,
+        rewards_normalization=False,
+    )
+    config = make_train_parallel_config(dp_size=dp_size, supports_precomputed_schedule=True)
+    data = convert_samples_to_train_data(args, samples, {}, None, None)
+    assert "multimodal_inputs" in data
+
+    with caplog.at_level("INFO", logger=train_data_conversion.__name__):
+        shards = split_train_data_by_dp(args, data, train_parallel_config=config)
+
+    assert "rows_with_media=1," in caplog.text
+    assert all(shard["num_rollouts"] == [num_rollouts] for shard in shards)
+    trained_rows = [
+        shard["partition"][i]
+        for shard in shards
+        for micro_batch in shard["micro_batch_indices"][: sum(shard["num_microbatches"])]
+        for i in micro_batch
+    ]
+    assert sorted(trained_rows) == list(range(len(rollout_ids)))
+    [media_shard] = [shard for shard in shards if 17 in shard["partition"]]
+    assert media_shard["multimodal_inputs"][media_shard["partition"].index(17)] == samples[17].multimodal_inputs
 
 
 class TestSplitTrainDataByDpScheduled:
