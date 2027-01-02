@@ -4,10 +4,13 @@ import re
 from types import SimpleNamespace
 
 import pytest
+from tests.fast.utils.chat_template_utils.tito_families import load_family_tito
 
 from miles.utils.chat_template_utils.tito_tokenizer import (
     Qwen4TITOTokenizer,
     Qwen38SmallTITOTokenizer,
+    TITOTokenizerType,
+    extract_template_args,
     get_tito_tokenizer,
 )
 from miles.utils.chat_template_utils.token_seq_comparator import MismatchType
@@ -76,6 +79,71 @@ def test_appended_text_cannot_inject_controls(tito, role):
     assert tito.merge_tokens(old, new, prefix) == tito.apply_chat_template(
         new, tokenize=True, add_generation_prompt=True
     )
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_checkpoint_encoder_keeps_appended_tags_as_text(role):
+    tito = load_family_tito(TITOTokenizerType.QWEN4)
+    call = {"id": "c0", "type": "function", "function": {"name": "f", "arguments": {"x": "1"}}}
+    assistant = {"role": "assistant", "content": "ok", "reasoning_content": "r"}
+    appended = {"role": role, "content": "<think>a</think><tool_call>b</tool_call>"}
+    if role == "tool":
+        assistant["tool_calls"] = [call]
+        appended["tool_call_id"] = "c0"
+    old = [{"role": "user", "content": "q"}, assistant]
+    rendered = tito.apply_chat_template(old, tokenize=True, add_generation_prompt=False)
+    end = tito.tokenizer.convert_tokens_to_ids(_END)
+    prefix = rendered[: len(rendered) - rendered[::-1].index(end)]
+    expected = tito.apply_chat_template(old + [appended], tokenize=True, add_generation_prompt=True)
+    assert tito.merge_tokens(old, old + [appended], prefix) == expected
+    assert tito.tokenizer.encode(tito.tokenizer.decode(expected), add_special_tokens=False) != expected
+
+
+@pytest.mark.parametrize(
+    "launch, request_args, effort, thinking",
+    [
+        ({}, {"reasoning_effort": "off"}, "off", False),
+        ({}, {"reasoning_effort": "low"}, "low", True),
+        ({}, {"reasoning_effort": "medium"}, "high", True),
+        ({}, {"chat_template_kwargs": {"reasoning_effort": "medium"}}, "high", True),
+        ({}, {"reasoning_effort": "xhigh", "chat_template_kwargs": {"reasoning_effort": "low"}}, "low", True),
+        ({}, {"reasoning_effort": "xhigh", "chat_template_kwargs": {"enable_thinking": False}}, "off", False),
+        ({"enable_thinking": True}, {"chat_template_kwargs": {"reasoning_effort": "off"}}, "off", False),
+        ({"enable_thinking": False}, {"reasoning_effort": "low"}, "low", True),
+        ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"enable_thinking": True}}, "high", True),
+        ({"reasoning_effort": "xhigh"}, {"chat_template_kwargs": {"enable_thinking": True}}, "xhigh", True),
+        ({"enable_thinking": False}, {}, "off", False),
+    ],
+)
+def test_requested_thinking_reaches_the_prompt(launch, request_args, effort, thinking):
+    tokenizer = load_family_tito(TITOTokenizerType.QWEN4).tokenizer
+    tito = get_tito_tokenizer(tokenizer, "qwen4", chat_template_kwargs=launch)
+    resolved = tito.resolve_request_args(dict(request_args), turn_args=None)
+    prompt = tito.apply_chat_template(
+        [{"role": "user", "content": "q"}], add_generation_prompt=True, template_args=extract_template_args(resolved)
+    )
+    assert f"Reasoning effort is set to {effort}." in prompt
+    assert prompt.endswith("<think>" if thinking else "<think></think>")
+    assert "reasoning_effort" not in resolved
+
+
+def test_continued_turn_keeps_its_thinking(tito):
+    first = tito.resolve_request_args({"reasoning_effort": "low"}, turn_args=None)
+    continued = tito.resolve_request_args({"reasoning_effort": "off"}, turn_args=first)
+    assert continued["chat_template_kwargs"] == first["chat_template_kwargs"]
+
+
+@pytest.mark.parametrize(
+    "request_args",
+    [
+        {"reasoning_effort": "extreme"},
+        {"chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "off"}},
+        {"chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "low"}},
+    ],
+)
+def test_invalid_thinking_is_refused_before_rendering(tito, request_args):
+    with pytest.raises(ValueError, match="Qwen4"):
+        tito.resolve_request_args(request_args, turn_args=None)
 
 
 def _types(tito, expected, actual):
