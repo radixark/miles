@@ -164,13 +164,21 @@ Three things follow from `--colocate` that are worth knowing before you use it:
   `--sglang-cuda-graph-backend-prefill=disabled` here to avoid an NVLS OOM.
 
 The layout also decides how `update_weights` gets the weights across. Colocated, the engine
-is on the same device, so the actor hands over CUDA IPC handles and nothing crosses the
-network. Disaggregated, the weights have to travel, and `--update-weight-transfer-mode`
+is on the same device, so the actor hands over CUDA IPC handles after the trainer gathers
+the weights. Disaggregated, the weights have to travel, and `--update-weight-transfer-mode`
 picks how: `broadcast` (the default) sends each tensor over the training-to-engine process group,
 `broadcast_packed` sends one packed byte buffer per bucket,
 `p2p` uses [RDMA point-to-point](/advanced/p2p-weight-transfer), and
 [`disk-delta`](/advanced/disaggregated-rollout) publishes only the bytes that changed since
 the last sync for each engine to pull.
+
+For full-parameter Kimi K3.1 with MXFP4 rollout, opt into `--colocate --update-weight-transfer-mode ipc-ep-local`
+with `--model-name kimi_k31 --megatron-to-hf-mode raw`. Each pipeline stage must share its GPUs with
+one complete SGLang engine. Set trainer EP, engine TP and engine EP to the same size, with
+expert TP and expert DP both 1. Each GPU gathers its own experts across pipeline stages and
+hands them to the matching engine rank. Shared weights still use the usual gathers.
+This requires static, contiguous expert placement. The mode rejects incompatible layouts.
+Omit the transfer flag to keep the default colocated path.
 
 On a node with fewer than 8 usable GPUs, set `--num-gpus-per-node` too, otherwise the
 rollout side still assumes 8. And `--fully-async` cannot be colocated: its whole point is

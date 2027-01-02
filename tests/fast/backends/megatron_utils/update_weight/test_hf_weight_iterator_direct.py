@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -161,7 +162,7 @@ class TestLocalExpertPlacement:
         )
 
         HfWeightIteratorDirect.build(
-            None,
+            SimpleNamespace(update_weight_transfer_mode="custom"),
             None,
             required_placement=WeightUpdatePlacement(gather_pp=True, gather_ep=False),
             model_name="m",
@@ -396,3 +397,124 @@ class TestGatherToTheYieldingRank:
         named_params, loaded, gathers = self._run(monkeypatch, 10, [None, None, None, None])
 
         assert (named_params, loaded, gathers) == ([], [], [])
+
+
+class TestAlignedExpertIPC:
+    @pytest.fixture
+    def build(self, monkeypatch):
+        from tests.fast.fixtures.args_fixtures import make_trainer_config
+        from miles.backends.megatron_utils.update_weight import hf_weight_iterator
+        from miles.utils.types import ParamInfo
+
+        def make(owner, *, corrupt=None):
+            # Two pipeline stages, two ranks per engine. Include expert 10 to exercise numeric ordering.
+            pp = SimpleNamespace(size=2, group=object())
+            ep = SimpleNamespace(size=2, rank=owner, group=object())
+            parallel = SimpleNamespace(
+                ep=ep, pp=pp, etp=SimpleNamespace(size=1), edp=SimpleNamespace(size=1, rank=0), tp_dp_cp=ep
+            )
+            monkeypatch.setattr(direct_module, "get_parallel_state", lambda: parallel)
+            monkeypatch.setattr(direct_module.dist, "get_rank", lambda: owner)
+            monkeypatch.setattr(direct_module.dist, "get_world_size", lambda: 4)
+            monkeypatch.setattr(direct_module.dist, "get_process_group_ranks", lambda group: [owner, owner + 2])
+            monkeypatch.setattr(direct_module, "get_gloo_group", lambda: None)
+
+            def gather(out, obj, group):
+                out[:] = [obj] * 4
+                if corrupt == "peer":
+                    out[-1] = "rejected"
+
+            monkeypatch.setattr(direct_module.dist, "all_gather_object", gather)
+            infos = []
+            packed = set()
+            for layer in (1, 2):
+                for expert in range(owner * 6, owner * 6 + 6):
+                    for fc in (1, 2):
+                        name = f"module.module.decoder.layers.{layer}.mlp.experts.linear_fc{fc}.weight{expert}"
+                        shape = torch.Size((64 if fc == 1 else 32, 32))
+                        infos.append(
+                            ParamInfo(name, torch.bfloat16, shape, {}, shape.numel() * 2, owner + 2 * (layer - 1))
+                        )
+                    for i in (1, 2, 3):
+                        packed.add(f"language_model.model.layers.{layer}.block_sparse_moe.experts.{expert}.w{i}")
+            if corrupt == "missing":
+                infos.pop()
+            if corrupt == "duplicate":
+                infos.append(infos[0])
+            if corrupt == "route":
+                infos[0] = replace(infos[0], src_rank=1 - owner)
+            if corrupt == "unpacked":
+                packed.pop()
+            if corrupt == "column":
+                monkeypatch.setattr(direct_module.dist, "get_process_group_ranks", lambda group: [0, 1])
+            monkeypatch.setattr(hf_weight_iterator, "get_packed_weight_basenames", lambda path: packed)
+            monkeypatch.setattr(
+                direct_module, "_get_megatron_local_param_infos", lambda *a, **kw: ([], list(reversed(infos)))
+            )
+            args = make_trainer_config(
+                vocab_size=32,
+                num_experts=12,
+                num_layers=3,
+                update_weight_buffer_size=8192,
+                update_weight_transfer_mode="ipc-ep-local",
+            )
+            quant = {
+                "quant_method": "compressed-tensors",
+                "format": "mxfp4-pack-quantized",
+                "config_groups": {
+                    "group_0": {
+                        "weights": {
+                            "group_size": 32,
+                            "type": "float",
+                            "num_bits": 4,
+                            "scale_dtype": "torch.uint8",
+                            "symmetric": True,
+                        }
+                    }
+                },
+            }
+            return (
+                HfWeightIteratorDirect.build(
+                    args,
+                    [],
+                    required_placement=WeightUpdatePlacement(gather_pp=True, gather_ep=False),
+                    model_name="kimi_k31",
+                    quantization_config=quant,
+                ),
+                pp.group,
+            )
+
+        return make
+
+    def test_pp_only_gather_preserves_packed_weights_and_scales(self, build):
+        from miles.utils.mxfp4 import quantize_mxfp4
+
+        seen = set()
+        sizes = []
+        for owner in (0, 1):
+            iterator, pp = build(owner)
+            assert not iterator.placement.gather_ep
+            assert all([g._group for g in batch.gathers] == [pp] for batch in iterator._expert_batches)
+            sizes.append([len(batch.param_infos) for batch in iterator._expert_batches])
+            infos = [i for batch in iterator._expert_batches for i in batch.param_infos]
+            assert [int(i.name.split(".weight")[-1]) for i in infos[:12:2]] == list(range(6 * owner, 6 * owner + 6))
+            weights = [(i.name, torch.arange(i.shape.numel()).reshape(i.shape).to(torch.bfloat16)) for i in infos]
+            tensors = dict(pair for unit in iterator._convert_to_hf_param_units(weights) for pair in unit)
+            assert len(tensors) == 2 * 6 * 3 * 2
+            assert seen.isdisjoint(tensors)
+            seen.update(tensors)
+            for name, tensor in weights:
+                layer = name.split(".")[4]
+                expert = name.split(".weight")[-1]
+                projections = zip((1, 3), tensor.chunk(2), strict=True) if "fc1" in name else [(2, tensor)]
+                for i, value in projections:
+                    prefix = f"language_model.model.layers.{layer}.block_sparse_moe.experts.{expert}.w{i}"
+                    packed, scale = quantize_mxfp4(value, 32)
+                    assert torch.equal(tensors[f"{prefix}.weight_packed"], packed)
+                    assert torch.equal(tensors[f"{prefix}.weight_scale"], scale)
+        assert sizes[0] == sizes[1]
+
+    @pytest.mark.parametrize("corrupt", ["missing", "duplicate", "route", "unpacked", "column", "peer"])
+    def test_rejects_invalid_roster_before_publication(self, build, corrupt):
+        with pytest.raises(ValueError, match="EP-local IPC"):
+            build(0, corrupt=corrupt)

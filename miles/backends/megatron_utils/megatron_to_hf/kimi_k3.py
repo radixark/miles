@@ -58,6 +58,10 @@ _LAYER_NAMES = {
 }
 
 
+def expert_prefix(layer: str | int, expert: str | int) -> str:
+    return f"{_PREFIX}.layers.{layer}.block_sparse_moe.experts.{expert}"
+
+
 def convert_kimi_k3_to_hf(args, name, param):
     del args
 
@@ -73,14 +77,14 @@ def convert_kimi_k3_to_hf(args, name, param):
     expert_match = re.fullmatch(r"mlp\.experts\.(linear_fc[12])\.weight(\d+)", rest)
     if expert_match is not None:
         projection, expert_idx = expert_match.groups()
-        expert_prefix = f"{layer_prefix}.block_sparse_moe.experts.{expert_idx}"
+        prefix = expert_prefix(layer_idx, expert_idx)
         if projection == "linear_fc1":
             gate, up = param.chunk(2, dim=0)
             return [
-                (f"{expert_prefix}.w1.weight", gate),
-                (f"{expert_prefix}.w3.weight", up),
+                (f"{prefix}.w1.weight", gate),
+                (f"{prefix}.w3.weight", up),
             ]
-        return [(f"{expert_prefix}.w2.weight", param)]
+        return [(f"{prefix}.w2.weight", param)]
 
     if rest == "mlp.linear_fc1.weight":
         gate, up = param.chunk(2, dim=0)
