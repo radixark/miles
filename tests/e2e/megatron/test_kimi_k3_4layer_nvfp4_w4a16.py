@@ -221,8 +221,8 @@ def execute():
     ckpt_args = (
         f"--hf-checkpoint {MODEL_DIR}/{NVFP4_MODEL_NAME}/ "
         f"--ref-load {MODEL_DIR}/{BF16_MODEL_NAME}_torch_dist "
-        f"--save /root/shared_data/{RUN_ID}/checkpoints --save-interval 2 "
-        "--save-engine-weights-interval 2 "
+        f"--save /root/shared_data/{RUN_ID}/checkpoints --save-interval 3 "
+        "--save-engine-weights-interval 3 "
         "--save-engine-weights-format gpu-delta "
         "--megatron-to-hf-mode raw "
         "--model-name kimi_k3 "
@@ -237,8 +237,9 @@ def execute():
         "--rollout-shuffle "
         "--balance-data "
         "--rm-type deterministic_random "
-        # Three rollouts: v1 initial sync (no-op), v2 cold delta, v3 warm delta for the perf gate.
-        "--num-rollout 3 "
+        # Four rollouts: v1 initial sync (no-op), v2 cold delta, v3-v5 warm deltas for the perf gate.
+        # The first save follows v3, so the gate has a warm delta without checkpoint writeback on the same disk.
+        "--num-rollout 4 "
         "--rollout-batch-size 4 "
         "--n-samples-per-prompt 4 "
         "--rollout-max-response-len 256 "
