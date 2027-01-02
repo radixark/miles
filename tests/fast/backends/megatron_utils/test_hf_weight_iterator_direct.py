@@ -71,7 +71,7 @@ def _install_import_stubs(monkeypatch):
 
 
 @pytest.fixture
-def direct_module(monkeypatch):
+def direct_module():
     module_names = [
         "miles.backends.megatron_utils.sglang",
         "miles.backends.megatron_utils.megatron_to_hf",
@@ -81,21 +81,39 @@ def direct_module(monkeypatch):
         "miles.backends.megatron_utils.named_weights",
         "miles.backends.megatron_utils.update_weight.hf_weight_iterator_direct",
     ]
-    saved_modules = {name: sys.modules.get(name) for name in module_names}
-    for name in module_names:
-        sys.modules.pop(name, None)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        # A sibling test imports the iterator during collection. A from-import can
+        # reuse the package attribute even after its sys.modules entry is gone.
+        for name in module_names:
+            package, _, attr = name.rpartition(".")
+            if package in sys.modules:
+                monkeypatch.delitem(vars(sys.modules[package]), attr, raising=False)
+            monkeypatch.delitem(sys.modules, name, raising=False)
 
-    _install_import_stubs(monkeypatch)
+        try:
+            _install_import_stubs(monkeypatch)
 
-    from miles.backends.megatron_utils.update_weight import hf_weight_iterator_direct
+            from miles.backends.megatron_utils.update_weight import hf_weight_iterator_direct
 
-    yield hf_weight_iterator_direct
+            yield hf_weight_iterator_direct
+        finally:
+            # Drop fresh imports before monkeypatch restores the original bindings.
+            for name in reversed(module_names):
+                package, _, attr = name.rpartition(".")
+                if package in sys.modules:
+                    vars(sys.modules[package]).pop(attr, None)
+                sys.modules.pop(name, None)
 
-    for name, module in saved_modules.items():
-        if module is None:
-            sys.modules.pop(name, None)
-        else:
-            sys.modules[name] = module
+
+def test_direct_module_uses_stub_even_if_iterator_was_already_imported(monkeypatch, request):
+    from miles.backends.megatron_utils import update_weight
+
+    cached = SimpleNamespace(monkey_patch_torch_reductions=object())
+    monkeypatch.setattr(update_weight, "hf_weight_iterator_direct", cached, raising=False)
+
+    iterator = request.getfixturevalue("direct_module")
+    patch_torch = sys.modules["sglang.srt.utils.patch_torch"]
+    assert iterator.monkey_patch_torch_reductions is patch_torch.monkey_patch_torch_reductions
 
 
 def _param(name: str, size: int) -> ParamInfo:
