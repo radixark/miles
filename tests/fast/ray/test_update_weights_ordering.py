@@ -1,19 +1,23 @@
 import asyncio
+import contextlib
 import logging
 from argparse import Namespace
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from tests.fast.ray.checksum_fixtures import make_checksum_controller
 from tests.fast.ray.rollout.conftest import make_args
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.ray.rollout.cell_state import CellAddrInfo, StateServing
 from miles.ray.rollout.inference_controller import InferenceController
-from miles.ray.rollout.server_cell import ServerCellMetadata
+from miles.ray.rollout.rollout_server import RolloutServer
+from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils.audit_utils.checksum_utils import InferenceEngineChecksumSnapshot
 from miles.utils.audit_utils.event_logger.logger import EventLogger, read_events, set_event_logger
@@ -21,6 +25,9 @@ from miles.utils.audit_utils.event_logger.models import InferenceEngineWeightChe
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.context_lock import ContextLock
 from miles.utils.ft_utils.health_checker import ActivenessTracker
+from miles.utils.workers.rpc.client.handle import RpcWorkerHandle
+from miles.utils.workers.rpc.common.protocol import CALL_STATUS_PATH, SUBMIT_PATH
+from miles.utils.workers.rpc.server.app import create_rpc_app
 
 
 class _OrderRecordingInferenceController:
@@ -550,6 +557,352 @@ class TestTheChecksumRecordKeepsOnlyThisPublication:
 
         assert self._recorded(event_log_dir) == []
         assert "Could not record inference engine checksum observation" in caplog.text
+
+
+class _RemoteInferenceController:
+    """What a worker handle does with ``start_update_weights``: the controller runs the call to its end although
+    the caller's task is cancelled. A test holds the call before the controller starts it, or once the controller
+    has answered and the caller has not read the answer yet."""
+
+    def __init__(self, controller: InferenceController, *, hold_after_the_answer: bool) -> None:
+        self._controller = controller
+        self._hold_after_the_answer = hold_after_the_answer
+        self.held = asyncio.Event()
+        self.release = asyncio.Event()
+        self.abort_ended = asyncio.Event()
+
+    def __getattr__(self, name: str):
+        return getattr(self._controller, name)
+
+    async def start_update_weights(self, **kwargs: object):
+        async def call():
+            if not self._hold_after_the_answer:
+                self.held.set()
+                await self.release.wait()
+            info = await self._controller.start_update_weights(**kwargs)
+            if self._hold_after_the_answer:
+                self.held.set()
+                await self.release.wait()
+            return info
+
+        return await asyncio.shield(asyncio.ensure_future(call()))
+
+    async def abort_update_weights(self) -> None:
+        try:
+            await self._controller.abort_update_weights()
+        finally:
+            self.abort_ended.set()
+
+
+_START_REQUEST = ("POST", SUBMIT_PATH.format(method_name="start_update_weights"))
+_START_ANSWER = ("GET", CALL_STATUS_PATH.format(call_id=""))
+_ABORT_REQUEST = ("POST", SUBMIT_PATH.format(method_name="abort_update_weights"))
+
+
+class _HeldRequest:
+    def __init__(self) -> None:
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
+
+class _HoldingRpcTransport(httpx.AsyncBaseTransport):
+    """The rpc server of a worker, in memory. It holds the first request of each kind in ``holds`` before the
+    server sees it, until the test releases it, and records the requests that the server has accepted."""
+
+    def __init__(self, app: Any, *, holds: list[tuple[str, str]]) -> None:
+        self._inner = httpx.ASGITransport(app=app)
+        self.holds = {kind: _HeldRequest() for kind in holds}
+        self.accepted: list[tuple[str, str]] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        for (method, path), held in self.holds.items():
+            if request.method == method and request.url.path.startswith(path) and not held.reached.is_set():
+                held.reached.set()
+                await held.release.wait()
+        response = await self._inner.handle_async_request(request)
+        self.accepted.append((request.method, request.url.path))
+        return response
+
+
+@contextlib.asynccontextmanager
+async def _rpc_handle_onto(
+    controller: InferenceController, *, holds: list[tuple[str, str]]
+) -> AsyncIterator[tuple[RpcWorkerHandle, _HoldingRpcTransport]]:
+    app = create_rpc_app(controller)
+    async with app.router.lifespan_context(app):
+        transport = _HoldingRpcTransport(app, holds=holds)
+        async with httpx.AsyncClient(transport=transport) as http_client:
+            handle = RpcWorkerHandle(InferenceController, server_url="http://testserver", http_client=http_client)
+            yield handle, transport
+
+
+class _WithdrawingRegistry:
+    """A serving registry that takes an engine out of service before an update, and records what it is asked."""
+
+    withdraw_before_update = True
+    needs_cleanup = False
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def for_worker(self, *, worker_name: str, api_key: str | None) -> "_WithdrawingRegistry":
+        return self
+
+    async def register(self, **kwargs: object) -> None:
+        self.calls.append("register")
+
+    async def unregister(self, *, worker_url: str) -> None:
+        self.calls.append("unregister")
+
+    async def check_health(self, *, worker_url: str, serving: bool) -> None:
+        pass
+
+
+@pytest.fixture
+async def make_controller_with_a_serving_cell() -> (
+    AsyncIterator[Callable[[], tuple[InferenceController, ServerCell, _WithdrawingRegistry]]]
+):
+    """Controllers of one real cell that serves behind a registry of its own. Every cell is disposed at the end."""
+    cells: list[ServerCell] = []
+
+    def make() -> tuple[InferenceController, ServerCell, _WithdrawingRegistry]:
+        controller = make_checksum_controller(args=_orchestration_args(), snapshot={}, check_weights=None)
+        registry = _WithdrawingRegistry()
+        cell = ServerCell(
+            args=make_args(),
+            meta=ServerCellMetadata(
+                model_id="default",
+                worker_type=WorkerType.REGULAR,
+                cell_id="cell-0",
+                num_gpus_per_engine=1,
+                gpu_offset=0,
+                sglang_api_key=None,
+                worker_name="cell-0-0",
+                needs_offload=False,
+                update_weights=True,
+                health_check_timeout_seconds=20,
+                workers_hash="incarnation-0",
+            ),
+            provider=AsyncMock(),
+            serving_registry=registry,
+        )
+        cells.append(cell)
+        cell._state = StateServing(
+            addr_info=CellAddrInfo(server_url="http://engine:30000", bootstrap_port=None, gate_url=None)
+        )
+        controller.servers = {
+            "default": RolloutServer(
+                all_server_cells={"cell-0": cell},
+                args=make_args(colocate=False),
+                context_lock=controller.context_lock,
+                engine_provider=AsyncMock(),
+                serving_registry=registry,
+            )
+        }
+        return controller, cell, registry
+
+    yield make
+
+    for cell in cells:
+        await cell.dispose()
+
+
+def _controller_with_a_disposable_server(*, snapshot: dict[str, str]) -> InferenceController:
+    controller = make_checksum_controller(args=_orchestration_args(), snapshot=snapshot, check_weights=None)
+    controller.servers["default"].dispose = AsyncMock()
+    return controller
+
+
+def _cancellable_update(inference_controller: object) -> tuple[asyncio.Task, MagicMock]:
+    from miles.ray.placement_group import update_weights
+
+    actor_model = _actor_model([])
+    rollout_executor = SimpleNamespace(set_weight_version=AsyncMock())
+    update = asyncio.create_task(
+        update_weights(_orchestration_args(), actor_model, rollout_executor, inference_controller)
+    )
+    return update, actor_model
+
+
+class TestACancelledUpdateLeavesNoWindowOpen:
+    @pytest.mark.parametrize("hold_after_the_answer", [False, True], ids=["call-in-flight", "answer-unread"])
+    async def test_a_cancel_while_the_window_opens_closes_it(self, hold_after_the_answer: bool) -> None:
+        """The window that an abandoned start_update_weights opens has no owner: the controller's lock stays held,
+        and its dispose, like every later call, waits for ever."""
+        controller = _controller_with_a_disposable_server(snapshot={"cell-0": "incarnation-0"})
+        remote = _RemoteInferenceController(controller, hold_after_the_answer=hold_after_the_answer)
+        update, actor_model = _cancellable_update(remote)
+
+        async with asyncio.timeout(5):
+            await remote.held.wait()
+            update.cancel()
+            await asyncio.sleep(0)
+            remote.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await update
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+            assert not controller.context_lock.locked
+            await controller.dispose()
+        actor_model.update_weights.assert_not_awaited()
+        assert controller.servers["default"].all_server_cells["cell-0"].is_pending_weights
+
+    @pytest.mark.parametrize("hold_after_the_answer", [False, True], ids=["call-in-flight", "answer-unread"])
+    async def test_a_second_cancel_leaves_at_once_and_the_window_is_closed_without_the_caller(
+        self, hold_after_the_answer: bool
+    ) -> None:
+        """A caller that is cancelled again stops waiting. If the close were its own work, the window would stay
+        open: the close has to go on until the call has ended, whoever waits for it."""
+        controller = _controller_with_a_disposable_server(snapshot={"cell-0": "incarnation-0"})
+        remote = _RemoteInferenceController(controller, hold_after_the_answer=hold_after_the_answer)
+        update, actor_model = _cancellable_update(remote)
+
+        async with asyncio.timeout(5):
+            await remote.held.wait()
+            update.cancel()
+            await asyncio.sleep(0)
+            update.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await update
+            assert not remote.release.is_set() and not remote.abort_ended.is_set()
+
+            remote.release.set()
+            await remote.abort_ended.wait()
+            assert not controller.context_lock.locked
+            await controller.dispose()
+        actor_model.update_weights.assert_not_awaited()
+
+    @pytest.mark.parametrize("cancels", [1, 2], ids=["the-caller-waits", "the-caller-has-left"])
+    async def test_a_close_that_fails_is_raised_to_a_caller_that_waits_and_logged_for_one_that_left(
+        self, cancels: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Once the caller has left, nothing awaits the close, so a failure would otherwise be seen by nobody."""
+        controller = _controller_with_a_disposable_server(snapshot={"cell-0": "incarnation-0"})
+        controller.abort_update_weights = AsyncMock(side_effect=RuntimeError("the controller is unreachable"))
+        remote = _RemoteInferenceController(controller, hold_after_the_answer=False)
+        update, _actor_model_mock = _cancellable_update(remote)
+
+        with caplog.at_level(logging.ERROR, logger="miles.ray.placement_group"):
+            async with asyncio.timeout(5):
+                await remote.held.wait()
+                for _ in range(cancels):
+                    update.cancel()
+                    await asyncio.sleep(0)
+                remote.release.set()
+                with pytest.raises(RuntimeError if cancels == 1 else asyncio.CancelledError):
+                    await update
+                await remote.abort_ended.wait()
+                for _ in range(5):
+                    await asyncio.sleep(0)
+
+        logged = "Could not close the update window of a cancelled update_weights" in caplog.text
+        assert logged == (cancels == 2)
+
+    async def test_a_cancelled_start_that_fails_is_followed_by_no_abort(self) -> None:
+        """An abort closes whichever window is open. A start that failed opened none, so a window that is open
+        afterwards is another updater's, and the cleanup must leave it alone."""
+        controller = _controller_with_a_disposable_server(snapshot={"cell-0": "incarnation-0"})
+        controller._health_monitoring_pause = AsyncMock(side_effect=RuntimeError("the cells are not ready"))
+        remote = _RemoteInferenceController(controller, hold_after_the_answer=False)
+        update, actor_model = _cancellable_update(remote)
+
+        async with asyncio.timeout(5):
+            await remote.held.wait()
+            update.cancel()
+            await asyncio.sleep(0)
+            remote.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await update
+
+            assert not remote.abort_ended.is_set()
+            assert not controller.context_lock.locked
+            await controller.dispose()
+        actor_model.update_weights.assert_not_awaited()
+
+
+class TestACancelledUpdateOverRpcLeavesNoWindowOpen:
+    """With the rpc worker backend every call of the controller is a request that the caller's task sends: the
+    server runs an accepted call to its end, and a request that a cancel stops before it is sent never arrives."""
+
+    async def test_a_cancel_while_the_call_is_in_flight_sends_one_abort(self) -> None:
+        controller = _controller_with_a_disposable_server(snapshot={})
+
+        async with _rpc_handle_onto(controller, holds=[_START_ANSWER]) as (handle, transport):
+            update, actor_model = _cancellable_update(handle)
+            async with asyncio.timeout(5):
+                await transport.holds[_START_ANSWER].reached.wait()
+                update.cancel()
+                await asyncio.sleep(0)
+                transport.holds[_START_ANSWER].release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await update
+
+                assert transport.accepted.count(_ABORT_REQUEST) == 1
+                assert not controller.context_lock.locked
+                await handle.dispose()
+        actor_model.update_weights.assert_not_awaited()
+
+    async def test_a_second_cancel_while_the_abort_is_being_sent_does_not_drop_it(self) -> None:
+        controller = _controller_with_a_disposable_server(snapshot={})
+
+        async with _rpc_handle_onto(controller, holds=[_START_ANSWER, _ABORT_REQUEST]) as (handle, transport):
+            update, actor_model = _cancellable_update(handle)
+            async with asyncio.timeout(5):
+                await transport.holds[_START_ANSWER].reached.wait()
+                update.cancel()
+                await asyncio.sleep(0)
+                transport.holds[_START_ANSWER].release.set()
+                await transport.holds[_ABORT_REQUEST].reached.wait()
+                assert controller.context_lock.locked
+                update.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await update
+                assert _ABORT_REQUEST not in transport.accepted
+
+                transport.holds[_ABORT_REQUEST].release.set()
+                await handle.dispose()  # waits for the controller's lock, which only the abort frees
+                assert transport.accepted.count(_ABORT_REQUEST) == 1
+                assert not controller.context_lock.locked
+        actor_model.update_weights.assert_not_awaited()
+
+    async def test_a_cancelled_start_leaves_its_cells_as_a_failed_update_does(
+        self, make_controller_with_a_serving_cell: Callable[[], tuple[InferenceController, ServerCell, Any]]
+    ) -> None:
+        """abort_update_weights releases the lock and re-admits no cell. A registry that withdraws an engine
+        before an update therefore keeps a serving cell withdrawn after an update that fails. A start request
+        that the cancel finds unsent is still sent, so its cell is left the same way."""
+        from miles.ray.placement_group import update_weights
+
+        failed_controller, failed_cell, failed_registry = make_controller_with_a_serving_cell()
+        failing_actor_model = _actor_model([])
+        failing_actor_model.update_weights = AsyncMock(side_effect=RuntimeError("the trainer is unreachable"))
+        with pytest.raises(RuntimeError, match="the trainer is unreachable"):
+            await update_weights(
+                _orchestration_args(),
+                failing_actor_model,
+                SimpleNamespace(set_weight_version=AsyncMock()),
+                failed_controller,
+            )
+        assert not failed_controller.context_lock.locked and not failed_cell.is_serving
+
+        controller, cell, registry = make_controller_with_a_serving_cell()
+        async with _rpc_handle_onto(controller, holds=[_START_REQUEST]) as (handle, transport):
+            update, actor_model = _cancellable_update(handle)
+            async with asyncio.timeout(5):
+                await transport.holds[_START_REQUEST].reached.wait()
+                update.cancel()
+                await asyncio.sleep(0)
+                transport.holds[_START_REQUEST].release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await update
+
+                assert transport.accepted.count(_START_REQUEST) == 1
+                assert transport.accepted.count(_ABORT_REQUEST) == 1
+                assert not controller.context_lock.locked
+                assert (type(cell._state), registry.calls) == (type(failed_cell._state), failed_registry.calls)
+                await handle.dispose()
+        actor_model.update_weights.assert_not_awaited()
 
 
 class TestChecksumCollectionOwnsTheUpdateWindow:

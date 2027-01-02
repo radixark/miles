@@ -517,6 +517,52 @@ def _assert_external_trainer_in_run(identity: DeploymentIdentity, *, args, train
     ), f"{TRAINER_CONTROLLER_ADDRS_FLAG} keys trainer {identity.trainer_id!r} under {trainer_id!r}"
 
 
+# keeps a window cleanup alive after its cancelled caller has left: the event loop holds tasks by weak reference only
+_WINDOW_CLEANUPS: set[asyncio.Task[None]] = set()
+
+
+async def _start_update_weights(inference_controller: BaseWorkerHandle, *, model_id: str | None) -> UpdatableEngines:
+    """Open the update window on the inference controller.
+
+    The controller runs the call to its end although this task is cancelled. The window it opens then has no
+    owner: the controller's lock stays held, and every later call of the controller waits for it, its dispose
+    too. So a cancel starts a cleanup task, which waits for the call's end and closes the window it opened, and
+    waits for that task before it goes on. A second cancel ends only this wait: the cleanup goes on without its
+    caller.
+
+    The cleanup has no time limit: a call that never ends holds it, and the first cancel with it. It runs on this
+    event loop and ends with it. It closes the window with abort_update_weights, which releases the lock and does
+    not re-admit a cell that the start withdrew. A call that fails for this caller and still ends on the
+    controller (a lost reply, a client timeout) leaves its window open, with or without a cancel: an abort closes
+    whichever window is open, so only a call that is known to have opened one is followed by it. Only this call
+    is covered: the calls that close a window its caller owns are sent by the caller's task, and a cancel can
+    still drop them."""
+    start = asyncio.ensure_future(inference_controller.start_update_weights(model_id=model_id))
+    try:
+        return await asyncio.shield(start)
+    except asyncio.CancelledError:
+        cleanup = asyncio.create_task(_close_abandoned_window(inference_controller, start=start))
+        _WINDOW_CLEANUPS.add(cleanup)
+        cleanup.add_done_callback(_WINDOW_CLEANUPS.discard)
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            cleanup.add_done_callback(_log_failed_window_cleanup)  # no caller is left to raise its failure to
+            raise
+        raise
+
+
+async def _close_abandoned_window(inference_controller: BaseWorkerHandle, *, start: asyncio.Future) -> None:
+    await asyncio.wait({start})
+    if not start.cancelled() and start.exception() is None:
+        await inference_controller.abort_update_weights()
+
+
+def _log_failed_window_cleanup(cleanup: asyncio.Task[None]) -> None:
+    if not cleanup.cancelled() and cleanup.exception() is not None:
+        logger.error("Could not close the update window of a cancelled update_weights", exc_info=cleanup.exception())
+
+
 class PendingWeightUpdate:
     """Deferred end_update_weights + rollout version commit for a background weight transfer."""
 
@@ -635,7 +681,7 @@ async def start_update_weights(
             FaultHookName.ORCHESTRATOR_STEP_END, rollout_id=rollout_id, trainer_model_id=trainer_model_id
         )
 
-    info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
+    info: UpdatableEngines = await _start_update_weights(inference_controller, model_id=trainer_model_id)
     replay_checkpoint_dir = None
     try:
         output: WeightUpdateOutput = await actor_model.update_weights(
