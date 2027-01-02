@@ -8,11 +8,14 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+import torch
 from tests.fast.fixtures.args_fixtures import make_trainer_args
 
 from miles.backends.megatron_utils.checkpoint_request import CHECKPOINT_LOAD_FIELDS, MegatronCkptLoadConfig
+from miles.backends.megatron_utils.lora.native.modules.linear import NativeLoRAAdapter
 from miles.backends.megatron_utils.megatron_config import has_megatron_checkpoint
 from miles.utils.init_once import InitOnce
+from miles.utils.tensor_backper import TensorBackuper
 
 _ACTOR_MODULE_NAME = "miles.backends.megatron_utils.actor"
 
@@ -218,6 +221,169 @@ def test_auxiliary_load_restores_arguments_after_failure(actor_module, monkeypat
 
     assert vars(args) == original_args
     worker.weights_backuper.backup.assert_not_called()
+
+
+class _ToyNativeAdapter(NativeLoRAAdapter):
+    def __init__(self, dim: int = 8, rank: int = 2) -> None:
+        super().__init__("model.layers.0.self_attn.q_proj.", (), tp_rank=0)
+        self.lora_A = torch.nn.Parameter(torch.randn(rank, dim))
+        self.lora_B = torch.nn.Parameter(torch.zeros(dim, rank))
+
+    def export_plan(self, gather):
+        return []
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x @ self.lora_A.T @ self.lora_B.T
+
+
+class _ToyNativeLoRAModel(torch.nn.Module):
+    def __init__(self, dim: int = 8, rank: int = 2) -> None:
+        super().__init__()
+        self.proj = torch.nn.Linear(dim, dim, bias=False)
+        self.adapter = _ToyNativeAdapter(dim=dim, rank=rank)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj(x) + self.adapter(x)
+
+
+class TestAuxiliaryBaseCheckpointZeroesLoRAAdapters:
+    @pytest.mark.parametrize("resumed", [False, True], ids=["fresh-start", "resume-from-lora-adapter-path"])
+    @pytest.mark.parametrize("aux_tag", ["ref", "teacher"])
+    def test_native_lora_auxiliary_backup_excludes_resumed_adapter(
+        self, actor_module, monkeypatch, tmp_path, resumed, aux_tag
+    ):
+        """A base checkpoint carries no adapter tensors, so ref/teacher backups must zero any live native adapter."""
+        torch.manual_seed(0)
+        chunks = [_ToyNativeLoRAModel(), _ToyNativeLoRAModel()]
+        base_weights = [{"proj.weight": torch.randn(8, 8)} for _ in chunks]
+        aux_weights = [{"proj.weight": torch.randn(8, 8)} for _ in chunks]
+        trained_lora_b = [torch.randn(8, 2) for _ in chunks]
+
+        def fake_load_model_state(*_args, **_kwargs):
+            for chunk, base, lora_b in zip(chunks, base_weights, trained_lora_b, strict=True):
+                chunk.load_state_dict(base, strict=False)
+                if resumed:
+                    chunk.adapter.lora_B.data.copy_(lora_b)
+            return SimpleNamespace(start_rollout_id=0, schedule_first_rollout=None)
+
+        def fake_load_checkpoint(*_args, **_kwargs):
+            for chunk, aux in zip(chunks, aux_weights, strict=True):
+                assert chunk.adapter.sharded_state_dict() == {}
+                chunk.load_state_dict(aux, strict=False)
+
+        monkeypatch.setattr(actor_module, "load_model_state", fake_load_model_state)
+        monkeypatch.setattr(actor_module, "load_checkpoint", fake_load_checkpoint)
+        monkeypatch.setattr(actor_module, "clear_memory", lambda *a, **k: None)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+
+        args = _args(
+            tmp_path,
+            lora_rank=2,
+            lora_adapter_path=str(tmp_path / "run/iter_6/adapter") if resumed else None,
+            ref_load=str(tmp_path / "ref_base"),
+            opd_teacher_load=str(tmp_path / "teacher_base"),
+        )
+        actor = _actor(actor_module, role="actor", args=args)
+        actor.with_ref = aux_tag == "ref"
+        actor.with_opd_teacher = aux_tag == "teacher"
+        actor.model = chunks
+        actor._named_actor_weights = lambda **_: [
+            (f"vp_stages.{idx}.{name}", param)
+            for idx, chunk in enumerate(chunks)
+            for name, param in chunk.named_parameters()
+        ]
+        actor.weights_backuper = TensorBackuper.create(source_getter=actor._actor_weights_to_back_up)
+
+        actor._load_state_core(
+            checkpointing_context={},
+            overrider_for_loading={},
+            resume_from_ckpt=resumed,
+            adapter_no_load_optim=False,
+        )
+
+        x = torch.randn(4, 8)
+        with torch.no_grad():
+            # After _load_state_core, the live model is switched back to "actor" with the resumed adapter intact.
+            for chunk, base, lora_b in zip(chunks, base_weights, trained_lora_b, strict=True):
+                expected_actor = x @ base["proj.weight"].T
+                if resumed:
+                    expected_actor = expected_actor + x @ chunk.adapter.lora_A.T @ lora_b.T
+                assert torch.allclose(chunk(x), expected_actor)
+
+            actor._switch_model(aux_tag)
+            for chunk, aux in zip(chunks, aux_weights, strict=True):
+                assert torch.equal(chunk(x), x @ aux["proj.weight"].T)
+
+    def test_bridge_lora_ref_backup_excludes_resumed_adapter(self, actor_module, monkeypatch, tmp_path):
+        """Bridge AdapterWrapper parameters are zeroed in the ref backup while keeping the actor adapter intact."""
+        torch.manual_seed(0)
+
+        class _FakeAdapterWrapper(torch.nn.Module):
+            def __init__(self, to_wrap: torch.nn.Module, adapter: torch.nn.Module) -> None:
+                super().__init__()
+                self.to_wrap = to_wrap
+                self.adapter = adapter
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.to_wrap(x) + self.adapter(x)
+
+        bridge_mod = ModuleType("megatron.bridge")
+        peft_mod = ModuleType("megatron.bridge.peft")
+        wrapper_mod = ModuleType("megatron.bridge.peft.adapter_wrapper")
+        wrapper_mod.AdapterWrapper = _FakeAdapterWrapper
+        for name, mod in (
+            ("megatron.bridge", bridge_mod),
+            ("megatron.bridge.peft", peft_mod),
+            ("megatron.bridge.peft.adapter_wrapper", wrapper_mod),
+        ):
+            monkeypatch.setitem(sys.modules, name, mod)
+
+        base_layer = torch.nn.Linear(8, 8, bias=False)
+        adapter_layer = torch.nn.Linear(8, 8, bias=False)
+        model = _FakeAdapterWrapper(base_layer, adapter_layer)
+        base_weight = torch.randn(8, 8)
+        ref_weight = torch.randn(8, 8)
+        trained_adapter_weight = torch.randn(8, 8)
+
+        def fake_load_model_state(*_args, **_kwargs):
+            base_layer.weight.data.copy_(base_weight)
+            adapter_layer.weight.data.copy_(trained_adapter_weight)
+            return SimpleNamespace(start_rollout_id=0, schedule_first_rollout=None)
+
+        def fake_load_checkpoint(*_args, **_kwargs):
+            # Base checkpoint load updates only the wrapped base module, leaving the adapter untouched.
+            base_layer.weight.data.copy_(ref_weight)
+
+        monkeypatch.setattr(actor_module, "load_model_state", fake_load_model_state)
+        monkeypatch.setattr(actor_module, "load_checkpoint", fake_load_checkpoint)
+        monkeypatch.setattr(actor_module, "clear_memory", lambda *a, **k: None)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+
+        args = _args(
+            tmp_path,
+            lora_rank=2,
+            lora_adapter_path=str(tmp_path / "run/iter_6/adapter"),
+            ref_load=str(tmp_path / "ref_base"),
+        )
+        actor = _actor(actor_module, role="actor", args=args)
+        actor.with_ref = True
+        actor.model = [model]
+        actor._named_actor_weights = lambda **_: list(model.named_parameters())
+        actor.weights_backuper = TensorBackuper.create(source_getter=actor._actor_weights_to_back_up)
+
+        actor._load_state_core(
+            checkpointing_context={},
+            overrider_for_loading={},
+            resume_from_ckpt=True,
+            adapter_no_load_optim=False,
+        )
+
+        x = torch.randn(4, 8)
+        with torch.no_grad():
+            assert torch.allclose(model(x), x @ base_weight.T + x @ trained_adapter_weight.T)
+
+            actor._switch_model("ref")
+            assert torch.equal(model(x), x @ ref_weight.T)
 
 
 @pytest.mark.parametrize("recovering", [False, True])
